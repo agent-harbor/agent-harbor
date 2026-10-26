@@ -97,12 +97,9 @@ struct ManagedDirectory {
     descriptor: File,
 }
 
-// `CharacterDevice` is only ever CONSTRUCTED by the `#[cfg(unix)]` stat path
-// (Windows has no character-device entry kind), but it is still MATCHED on
-// cross-platform code paths, so the variant must exist everywhere. Silence the
-// never-constructed lint instead of `#[cfg]`-gating the variant, which would
-// break those matches.
-#[cfg_attr(not(unix), allow(dead_code))]
+// `CharacterDevice` is a Unix character device (`/dev/null`, a terminal) or,
+// on Windows, the Win32 null device `NUL`: a sink that is written to as is,
+// never rotated or locked.
 enum EntryKind {
     Missing,
     Regular,
@@ -351,6 +348,12 @@ impl ManagedLog {
     }
 }
 
+/// Whether `name` is the Win32 null device (`NUL`, in any case).
+#[cfg(not(unix))]
+fn is_windows_null_device(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| name.eq_ignore_ascii_case("NUL"))
+}
+
 fn usable_parent(path: &Path) -> io::Result<&Path> {
     Ok(path
         .parent()
@@ -545,6 +548,14 @@ impl ManagedDirectory {
 
     #[cfg(not(unix))]
     fn entry_kind(&self, name: &OsStr) -> io::Result<EntryKind> {
+        // `NUL` names the null device in every directory, and has no file
+        // metadata: querying it fails with `ERROR_INVALID_FUNCTION` ("Incorrect
+        // function", os error 1). It is the `--log-file` every internal helper
+        // (`ah server run-as-user`, `ah server workspace-op`, …) is started
+        // with on Windows, as `/dev/null` is on Unix.
+        if is_windows_null_device(name) {
+            return Ok(EntryKind::CharacterDevice);
+        }
         match fs::symlink_metadata(self.display_path(name)) {
             Ok(metadata) if metadata.file_type().is_symlink() => Ok(EntryKind::Symlink),
             Ok(metadata) if metadata.file_type().is_file() => Ok(EntryKind::Regular),
@@ -874,6 +885,11 @@ impl ManagedDirectory {
 
     #[cfg(not(unix))]
     fn open_special_sink(&self, name: &OsStr) -> io::Result<File> {
+        if is_windows_null_device(name) {
+            // The device namespace spelling, which no directory can shadow
+            // (<https://learn.microsoft.com/en-us/windows/win32/fileio/naming-a-file#win32-device-namespaces>).
+            return OpenOptions::new().write(true).open(r"\\.\NUL");
+        }
         OpenOptions::new().append(true).open(self.display_path(name))
     }
 }
@@ -944,6 +960,41 @@ fn open_directory_component(parent: &File, name: &OsStr, create: bool) -> io::Re
         ));
     }
     Ok(directory)
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::{FileLoggingConfig, SecureFileWriter};
+    use crate::LogFormat;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    /// `--log-file NUL` (what every internal helper is started with on
+    /// Windows) is the null device: logging initializes and writes go
+    /// nowhere, instead of failing with "Incorrect function" before the
+    /// helper runs.
+    #[test]
+    fn the_windows_null_device_is_a_log_sink() {
+        let log = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-logging")
+            .join(format!("null-device-{}.log", std::process::id()));
+        std::fs::create_dir_all(log.parent().expect("parent")).expect("log dir");
+        for spelling in ["NUL", "nul"] {
+            let mut writer = SecureFileWriter::new(
+                Path::new(spelling),
+                FileLoggingConfig::default(),
+                LogFormat::Plaintext,
+            )
+            .unwrap_or_else(|err| panic!("{spelling}: {err:#}; see {}", log.display()));
+            writer.write_all(b"into the null device\n").expect("write");
+            writer.flush().expect("flush");
+            std::fs::write(&log, format!("{spelling}: ok\n")).expect("test log");
+        }
+        assert!(
+            !Path::new("NUL.lock").exists(),
+            "no lock file is created for the device"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

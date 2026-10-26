@@ -29,6 +29,27 @@ export interface MockConfig {
   attestation_required?: boolean;
 }
 
+/** Toggles of the per-provider vendor fixtures (M2). */
+export interface VendorConfig {
+  flag_automation?: boolean;
+  pat_max_days?: number;
+  google_device_bound?: boolean;
+}
+
+/** The per-provider vendor fixtures (`/vendor/<provider>/...`). */
+export type VendorProvider = 'openai' | 'xai' | 'google' | 'github' | 'cursor';
+
+/** What the vendor fixtures observed. */
+export interface VendorReport {
+  sign_ins: Record<string, number>;
+  second_factors: Record<string, number>;
+  consents_approved: Record<string, number>;
+  consents_denied: Record<string, number>;
+  credentials_issued: Record<string, number>;
+  flagged_blocks: number;
+  code_replays: Record<string, number>;
+}
+
 /** The provider-class login shapes the mock serves. */
 export type ProviderClass = 'password' | 'totp' | 'webauthn' | 'oauth' | 'email';
 
@@ -104,6 +125,40 @@ export class CredMockServer {
   /** URL of a provider-class login page. */
   loginUrl(providerClass: ProviderClass): string {
     return `${this.baseUrl}/${providerClass}/login`;
+  }
+
+  /** URL of a per-provider vendor fixture page (`/vendor/<provider>/<path>`). */
+  vendorUrl(provider: VendorProvider, path: string): string {
+    return `${this.baseUrl}/vendor/${provider}/${path.replace(/^\//, '')}`;
+  }
+
+  /** Overwrite the vendor fixtures' toggles (M2). */
+  async setVendorConfig(config: VendorConfig = {}): Promise<void> {
+    const body = {
+      flag_automation: false,
+      pat_max_days: 365,
+      google_device_bound: true,
+      ...config,
+    };
+    const resp = await fetch(`${this.baseUrl}/api/vendor/config`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) throw new Error(`setVendorConfig failed: ${resp.status}`);
+  }
+
+  /** Forget the vendor fixtures' flows, sessions and issued credentials. */
+  async resetVendor(): Promise<void> {
+    const resp = await fetch(`${this.baseUrl}/api/vendor/reset`, { method: 'POST' });
+    if (!resp.ok) throw new Error(`resetVendor failed: ${resp.status}`);
+  }
+
+  /** What the vendor fixtures observed (sign-ins, consents, flagged blocks, ...). */
+  async vendorReport(): Promise<VendorReport> {
+    const resp = await fetch(`${this.baseUrl}/api/vendor/report`);
+    if (!resp.ok) throw new Error(`vendorReport failed: ${resp.status}`);
+    return (await resp.json()) as VendorReport;
   }
 
   /** Overwrite the mock's runtime toggles. */

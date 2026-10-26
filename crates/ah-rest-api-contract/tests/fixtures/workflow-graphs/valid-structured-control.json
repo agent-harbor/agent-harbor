@@ -1,0 +1,374 @@
+{
+  "context": {
+    "assets": {
+      "scripts/prepare.mjs": "console.log('prepare');\n"
+    }
+  },
+  "definition": {
+    "assets": [
+      {
+        "digest": "sha256:3db096187562bcd6d8384a3a33e1e659c2bf73ca6663d861786235f7232255d7",
+        "path": "scripts/prepare.mjs",
+        "requiredCapabilities": [
+          "os.linux"
+        ]
+      }
+    ],
+    "body": {
+      "id": "main",
+      "kind": "sequence",
+      "steps": [
+        {
+          "asset": "scripts/prepare.mjs",
+          "description": "Collect inputs.",
+          "id": "prepare",
+          "input": {
+            "ticket": {
+              "op": "ref",
+              "path": "input.ticket"
+            }
+          },
+          "kind": "script",
+          "outputSchema": {
+            "properties": {
+              "files": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "ready": {
+                "type": "boolean"
+              }
+            },
+            "type": "object"
+          }
+        },
+        {
+          "branches": [
+            {
+              "id": "review-a",
+              "input": {
+                "files": {
+                  "op": "ref",
+                  "path": "prepare.files"
+                }
+              },
+              "kind": "session",
+              "outputSchema": {
+                "properties": {
+                  "verdict": {
+                    "enum": [
+                      "clean",
+                      "dirty"
+                    ]
+                  }
+                },
+                "required": [
+                  "verdict"
+                ],
+                "type": "object"
+              },
+              "prompt": "Review A.\nTab\there \u0001 é 𝄞   \"q\" \\ /",
+              "requires": [
+                {
+                  "attributes": {
+                    "arch": "x86_64",
+                    "distro": "nixos"
+                  },
+                  "feature": "os.linux"
+                }
+              ],
+              "role": "reviewer",
+              "tier": "heavy"
+            },
+            {
+              "id": "branch-b",
+              "kind": "sequence",
+              "steps": [
+                {
+                  "id": "review-b",
+                  "kind": "session",
+                  "outputSchema": {
+                    "properties": {
+                      "verdict": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "prompt": "Review B.",
+                  "requires": [
+                    {
+                      "name": "os.linux",
+                      "scopeRequired": "singleton",
+                      "versionReq": ">=1.0, <2.0"
+                    },
+                    {
+                      "attributeConstraints": [
+                        {
+                          "one_of": {
+                            "key": "os",
+                            "values": [
+                              "linux",
+                              "macos"
+                            ]
+                          }
+                        }
+                      ],
+                      "attributes": {
+                        "gpu": true
+                      },
+                      "feature": "desktop.automation"
+                    }
+                  ],
+                  "role": "reviewer"
+                },
+                {
+                  "id": "after-a",
+                  "kind": "wait",
+                  "until": {
+                    "node": "review-a",
+                    "on": "operation"
+                  }
+                }
+              ]
+            }
+          ],
+          "id": "reviews",
+          "join": {
+            "mode": "all"
+          },
+          "kind": "parallel"
+        },
+        {
+          "branches": [
+            {
+              "extension": "acme.x",
+              "id": "fast",
+              "kind": "extension",
+              "version": "1"
+            },
+            {
+              "extension": "acme.x",
+              "id": "slow",
+              "kind": "extension",
+              "version": "1"
+            }
+          ],
+          "id": "race",
+          "join": {
+            "count": 1,
+            "mode": "quorum",
+            "onFailed": "exclude"
+          },
+          "kind": "parallel"
+        },
+        {
+          "id": "clean",
+          "kind": "condition",
+          "test": {
+            "args": [
+              {
+                "left": {
+                  "op": "ref",
+                  "path": "review-a.verdict"
+                },
+                "op": "eq",
+                "right": {
+                  "op": "literal",
+                  "value": "clean"
+                }
+              },
+              {
+                "left": {
+                  "op": "ref",
+                  "path": "after-a.verdict"
+                },
+                "op": "eq",
+                "right": {
+                  "op": "literal",
+                  "value": "clean"
+                }
+              },
+              {
+                "op": "ref",
+                "path": "prepare.ready"
+              },
+              {
+                "left": {
+                  "arg": {
+                    "op": "ref",
+                    "path": "prepare.files"
+                  },
+                  "op": "length"
+                },
+                "op": "ge",
+                "right": {
+                  "op": "literal",
+                  "value": 1
+                }
+              }
+            ],
+            "op": "and"
+          },
+          "whenFalse": {
+            "id": "ask",
+            "kind": "wait",
+            "timeoutSeconds": 3600,
+            "until": {
+              "on": "humanResponse",
+              "question": "Reviews disagree; merge anyway?"
+            }
+          },
+          "whenTrue": {
+            "action": "slack.post",
+            "id": "notify",
+            "input": {
+              "text": {
+                "op": "literal",
+                "value": {
+                  "a": [
+                    1.5e-7,
+                    -3,
+                    100,
+                    true,
+                    null,
+                    0.1,
+                    123456.789
+                  ],
+                  "z": 1,
+                  "é": 1.5,
+                  "￿": 2.5e-12,
+                  "𝄞": 0.0001
+                }
+              }
+            },
+            "kind": "action"
+          }
+        },
+        {
+          "as": "item",
+          "body": {
+            "id": "fix",
+            "input": {
+              "path": {
+                "op": "ref",
+                "path": "item.path"
+              }
+            },
+            "kind": "session",
+            "prompt": "Fix one item.",
+            "role": "implementation"
+          },
+          "id": "per-item",
+          "itemKey": "id",
+          "items": {
+            "op": "ref",
+            "path": "input.items"
+          },
+          "kind": "forEach",
+          "maxConcurrency": 2
+        },
+        {
+          "id": "until-deadline",
+          "kind": "wait",
+          "until": {
+            "at": {
+              "op": "ref",
+              "path": "input.deadline"
+            },
+            "on": "deadline"
+          }
+        },
+        {
+          "id": "ticket-closed",
+          "kind": "wait",
+          "timeoutSeconds": 86400,
+          "until": {
+            "correlation": {
+              "op": "ref",
+              "path": "input.ticket"
+            },
+            "event": "ticket.closed",
+            "on": "event"
+          }
+        },
+        {
+          "extension": "acme.audit",
+          "id": "audit",
+          "kind": "extension",
+          "payload": {
+            "anything": [
+              1,
+              {
+                "a": 1,
+                "b": 2
+              }
+            ]
+          },
+          "version": "2"
+        },
+        {
+          "extension": "acme.x",
+          "id": "audit2",
+          "kind": "extension",
+          "version": "1"
+        }
+      ]
+    },
+    "id": "review-and-notify",
+    "inputSchema": {
+      "properties": {
+        "deadline": {
+          "type": "string"
+        },
+        "items": {
+          "items": {
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "ticket": {
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "output": {
+      "op": "ref",
+      "path": "review-b.verdict"
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "policies": {
+      "completion": {
+        "kind": "outputPredicate",
+        "predicate": {
+          "op": "exists",
+          "path": "review-b.verdict"
+        }
+      },
+      "resources": {
+        "maxConcurrency": 4,
+        "maxDepth": 6
+      }
+    },
+    "schemaVersion": 1
+  },
+  "description": "Every node kind and join, typed ports through waits and loop variables, a concurrent wait, canonical numbers, escapes and key order.",
+  "expect": {
+    "canonical": "{\"assets\":[{\"digest\":\"sha256:3db096187562bcd6d8384a3a33e1e659c2bf73ca6663d861786235f7232255d7\",\"path\":\"scripts/prepare.mjs\",\"requiredCapabilities\":[\"os.linux\"]}],\"body\":{\"id\":\"main\",\"kind\":\"sequence\",\"steps\":[{\"asset\":\"scripts/prepare.mjs\",\"description\":\"Collect inputs.\",\"id\":\"prepare\",\"input\":{\"ticket\":{\"op\":\"ref\",\"path\":\"input.ticket\"}},\"kind\":\"script\",\"outputSchema\":{\"properties\":{\"files\":{\"items\":{\"type\":\"string\"},\"type\":\"array\"},\"ready\":{\"type\":\"boolean\"}},\"type\":\"object\"}},{\"branches\":[{\"id\":\"review-a\",\"input\":{\"files\":{\"op\":\"ref\",\"path\":\"prepare.files\"}},\"kind\":\"session\",\"outputSchema\":{\"properties\":{\"verdict\":{\"enum\":[\"clean\",\"dirty\"]}},\"required\":[\"verdict\"],\"type\":\"object\"},\"prompt\":\"Review A.\\nTab\\there \\u0001 é 𝄞   \\\"q\\\" \\\\ /\",\"requires\":[{\"attribute_constraints\":[{\"equals\":{\"key\":\"arch\",\"value\":\"x86_64\"}},{\"equals\":{\"key\":\"distro\",\"value\":\"nixos\"}}],\"name\":\"os.linux\",\"scope_required\":null,\"version_req\":\"*\"}],\"role\":\"reviewer\",\"tier\":\"heavy\"},{\"id\":\"branch-b\",\"kind\":\"sequence\",\"steps\":[{\"id\":\"review-b\",\"kind\":\"session\",\"outputSchema\":{\"properties\":{\"verdict\":{\"type\":\"string\"}},\"type\":\"object\"},\"prompt\":\"Review B.\",\"requires\":[{\"attribute_constraints\":[],\"name\":\"os.linux\",\"scope_required\":\"singleton\",\"version_req\":\">=1.0, <2.0\"},{\"attribute_constraints\":[{\"one_of\":{\"key\":\"os\",\"values\":[\"linux\",\"macos\"]}},{\"equals\":{\"key\":\"gpu\",\"value\":true}}],\"name\":\"desktop.automation\",\"scope_required\":null,\"version_req\":\"*\"}],\"role\":\"reviewer\"},{\"id\":\"after-a\",\"kind\":\"wait\",\"until\":{\"node\":\"review-a\",\"on\":\"operation\"}}]}],\"id\":\"reviews\",\"join\":{\"mode\":\"all\",\"onFailed\":\"fail\"},\"kind\":\"parallel\"},{\"branches\":[{\"extension\":\"acme.x\",\"id\":\"fast\",\"kind\":\"extension\",\"payload\":null,\"version\":\"1\"},{\"extension\":\"acme.x\",\"id\":\"slow\",\"kind\":\"extension\",\"payload\":null,\"version\":\"1\"}],\"id\":\"race\",\"join\":{\"count\":1,\"mode\":\"quorum\",\"onFailed\":\"exclude\"},\"kind\":\"parallel\"},{\"id\":\"clean\",\"kind\":\"condition\",\"test\":{\"args\":[{\"left\":{\"op\":\"ref\",\"path\":\"review-a.verdict\"},\"op\":\"eq\",\"right\":{\"op\":\"literal\",\"value\":\"clean\"}},{\"left\":{\"op\":\"ref\",\"path\":\"after-a.verdict\"},\"op\":\"eq\",\"right\":{\"op\":\"literal\",\"value\":\"clean\"}},{\"op\":\"ref\",\"path\":\"prepare.ready\"},{\"left\":{\"arg\":{\"op\":\"ref\",\"path\":\"prepare.files\"},\"op\":\"length\"},\"op\":\"ge\",\"right\":{\"op\":\"literal\",\"value\":1}}],\"op\":\"and\"},\"whenFalse\":{\"id\":\"ask\",\"kind\":\"wait\",\"timeoutSeconds\":3600,\"until\":{\"on\":\"humanResponse\",\"question\":\"Reviews disagree; merge anyway?\"}},\"whenTrue\":{\"action\":\"slack.post\",\"id\":\"notify\",\"input\":{\"text\":{\"op\":\"literal\",\"value\":{\"a\":[1.5e-7,-3,100,true,null,0.1,123456.789],\"z\":1,\"é\":1.5,\"￿\":2.5e-12,\"𝄞\":0.0001}}},\"kind\":\"action\"}},{\"as\":\"item\",\"body\":{\"id\":\"fix\",\"input\":{\"path\":{\"op\":\"ref\",\"path\":\"item.path\"}},\"kind\":\"session\",\"prompt\":\"Fix one item.\",\"role\":\"implementation\"},\"id\":\"per-item\",\"itemKey\":\"id\",\"items\":{\"op\":\"ref\",\"path\":\"input.items\"},\"kind\":\"forEach\",\"maxConcurrency\":2},{\"id\":\"until-deadline\",\"kind\":\"wait\",\"until\":{\"at\":{\"op\":\"ref\",\"path\":\"input.deadline\"},\"on\":\"deadline\"}},{\"id\":\"ticket-closed\",\"kind\":\"wait\",\"timeoutSeconds\":86400,\"until\":{\"correlation\":{\"op\":\"ref\",\"path\":\"input.ticket\"},\"event\":\"ticket.closed\",\"on\":\"event\"}},{\"extension\":\"acme.audit\",\"id\":\"audit\",\"kind\":\"extension\",\"payload\":{\"anything\":[1,{\"a\":1,\"b\":2}]},\"version\":\"2\"},{\"extension\":\"acme.x\",\"id\":\"audit2\",\"kind\":\"extension\",\"payload\":null,\"version\":\"1\"}]},\"id\":\"review-and-notify\",\"inputSchema\":{\"properties\":{\"deadline\":{\"type\":\"string\"},\"items\":{\"items\":{\"properties\":{\"id\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"array\"},\"ticket\":{\"type\":\"string\"}},\"type\":\"object\"},\"output\":{\"op\":\"ref\",\"path\":\"review-b.verdict\"},\"outputSchema\":{\"type\":\"object\"},\"policies\":{\"completion\":{\"kind\":\"outputPredicate\",\"predicate\":{\"op\":\"exists\",\"path\":\"review-b.verdict\"}},\"resources\":{\"maxConcurrency\":4,\"maxDepth\":6}},\"schemaVersion\":1}",
+    "diagnostics": [],
+    "digest": "sha256:9f7c4b1537e6f07bdf3c162be03e60b4dd50ddd3d14103fe572232322d1eacb7"
+  }
+}

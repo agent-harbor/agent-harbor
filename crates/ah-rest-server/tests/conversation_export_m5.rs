@@ -103,12 +103,16 @@ async fn spawn_export_server(
         ahr_event_writers: None,
         tray_metrics: None,
         multi_server_tray: None,
+        servers_catalog_observer: None,
         task_context_files: Arc::new(TaskContextFileRegistry::new()),
         pdf_renderer,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+        ui_auth: Default::default(),
+        data_access: Default::default(),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
         workspace_events: Default::default(),
         side_effects: Default::default(),
+        cache_warmth: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
         manager_thinking_assistants: Arc::new(
@@ -348,6 +352,7 @@ fn sample_task_request() -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 

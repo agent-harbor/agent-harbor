@@ -9,20 +9,19 @@ on:
       - dev
 
 jobs:
-  # Runner-mode switch (metacraft-dev-guidelines ci-workflow-standards.md,
-  # "The CI_RUNNER_MODE runner-mode switch"): the org/repo variable
-  # `CI_RUNNER_MODE` picks GitHub-hosted (`preferred`) or the self-hosted
-  # `fallback` capability labels for the job below.
-  choose-runner:
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
-    with:
-      preferred: ubuntu-latest
-      fallback: '["self-hosted","linux","x64"]'
-
+  # Runner-mode switch, inline form (metacraft-dev-guidelines
+  # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):
+  # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
+  # any other value resolves to the self-hosted labels (fail-safe). No
+  # preflight job, so a saturated fleet does not queue a job twice.
+  #
+  # Self-hosted case: the agent-harbor ah-sandbox pool (AH8 W3 trusted
+  # tenant). This workflow only runs on push to `dev`, so it never carries
+  # PR content into a sandbox. The selector is `[ah-sandbox]` alone: the
+  # sandbox runner advertises that label and not `self-hosted`/`linux`/`x64`.
   status:
     name: CI Status
-    needs: choose-runner
-    runs-on: ${{ fromJson(needs.choose-runner.outputs.runs_on) }}
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["ah-sandbox"]') }}
     timeout-minutes: 5
     steps:
       - name: CI Status

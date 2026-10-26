@@ -17,6 +17,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::error;
 
+/// The configuration key of the default agent selections: a top-level array
+/// of `AgentChoice` entries (`specs/Configuration.md`, `default-agents`).
+const DEFAULT_AGENTS_KEY: &str = "default-agents";
+
 /// Configuration scope determines which configuration file to write to
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConfigurationScope {
@@ -1423,10 +1427,10 @@ impl SettingsDialogState {
     /// The edit is applied as a **patch onto the existing file**: only the keys
     /// this dialog owns are set, so every foreign key (`[servers.*]`, anything
     /// else an operator or another writer put there) survives the save
-    /// (Self-Hosted-Fleet M8). The User scope commits through the
-    /// compare-and-swap path (M9), lossless against a concurrent editor; other
-    /// scopes use the shared atomic writer (write-to-temp + rename, symlink- and
-    /// mode-preserving) with a `.toml.backup` of the previous file.
+    /// (Self-Hosted-Fleet M8). Every writable scope commits through the
+    /// compare-and-swap path (M9): lossless against a concurrent editor,
+    /// comment- and format-preserving, symlink- and mode-preserving, with a
+    /// `.toml.backup` of the previous file.
     pub fn save_to_scope(&self, _settings: &Settings) -> Result<(), std::io::Error> {
         let config_path = self.resolved_config_path().ok_or_else(|| {
             std::io::Error::new(
@@ -1454,66 +1458,51 @@ impl SettingsDialogState {
             std::fs::copy(&config_path, &backup_path)?;
         }
 
-        if matches!(self.config_scope, ConfigurationScope::User) {
-            // Compare-and-swap commit: never clobbers a change made by a
-            // concurrent editor between the base read and the swap. The patch
-            // merges the dialog-owned keys onto whatever is on disk at commit
-            // time, so foreign keys survive even under a race.
-            let patch = |base: &str| -> anyhow::Result<String> {
-                self.patched_document(base).map_err(|e| anyhow::anyhow!(e))
-            };
-            config_core::writer::commit_patch_cas(
-                &config_path,
-                &patch,
-                &config_core::writer::CasOptions::default(),
-            )
-            .map_err(|err| std::io::Error::other(format!("{err:#}")))?;
-        } else {
-            // Read-modify-write through the shared atomic writer, merging the
-            // dialog-owned keys onto the existing file so foreign keys survive.
-            let base = match std::fs::read_to_string(&config_path) {
-                Ok(text) => text,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(err) => return Err(err),
-            };
-            let rendered = self
-                .patched_document(&base)
-                .map_err(|e| std::io::Error::other(format!("TOML generation failed: {}", e)))?;
-            self.atomic_write(&config_path, &rendered)?;
-        }
+        // Every writable scope commits through the compare-and-swap path
+        // (Self-Hosted-Fleet M9): never clobbers a change made by a concurrent
+        // editor between the base read and the swap. The patch merges the
+        // dialog-owned keys onto whatever is on disk at commit time, so foreign
+        // keys and comments survive even under a race.
+        let patch = |base: &str| -> anyhow::Result<String> {
+            self.patched_document(base).map_err(|e| anyhow::anyhow!(e))
+        };
+        config_core::writer::commit_patch_cas(
+            &config_path,
+            &patch,
+            &config_core::writer::CasOptions::default(),
+        )
+        .map_err(|err| std::io::Error::other(format!("{err:#}")))?;
 
         Ok(())
     }
 
     /// Apply the dialog-owned keys onto the existing TOML document `base`,
-    /// preserving every other key, and render the result.
+    /// preserving every other key, comment and the file's formatting, and
+    /// render the result.
     ///
     /// This is a pure function of the current file contents, so it is safe to
     /// re-apply after a compare-and-swap conflict (the signature
     /// `commit_patch_cas` expects).
     fn patched_document(&self, base: &str) -> Result<String, String> {
-        let mut document: toml::Value = if base.trim().is_empty() {
-            toml::Value::Table(Default::default())
-        } else {
-            base.parse::<toml::Value>()
-                .map_err(|e| format!("failed to parse existing config: {e}"))?
-        };
+        let path = self.resolved_config_path().unwrap_or_default();
+        let mut document = config_core::writer::parse_config_document(base, &path)
+            .map_err(|e| format!("failed to parse existing config: {e:#}"))?;
         for (key, value) in self.owned_edits()? {
-            config_core::writer::insert_toml_dotted(&mut document, &key, value)
+            config_core::writer::set_dotted_item(&mut document, &key, &value)
                 .map_err(|e| format!("{e:#}"))?;
         }
         for key in self.owned_removals() {
-            config_core::writer::remove_toml_dotted(&mut document, key)
+            config_core::writer::remove_dotted_item(&mut document, key)
                 .map_err(|e| format!("{e:#}"))?;
         }
-        toml::to_string_pretty(&document).map_err(|e| format!("failed to serialize config: {e}"))
+        Ok(document.to_string())
     }
 
     /// The dotted keys the Settings dialog OWNS, as typed TOML values.
     ///
     /// Everything not listed here is foreign and is left untouched by a save.
     /// Mirrors the sections the dialog used to write wholesale (`[general]`,
-    /// `[agent]`, `[default-agents]`, `[keyboard]`), but as per-key edits so a
+    /// `[agent]`, `default-agents`, `[keyboard]`), but as per-key edits so a
     /// foreign key living inside one of those tables survives too.
     fn owned_edits(&self) -> Result<Vec<(String, toml::Value)>, String> {
         use toml::Value as V;
@@ -1602,11 +1591,19 @@ impl SettingsDialogState {
             edits.push(("agent.mcp-config-path".into(), V::String(path.clone())));
         }
 
+        // `default-agents` is a top-level array of `AgentChoice` entries
+        // (`specs/Configuration.md`: "`default-agents`: array"; the schema's
+        // `default_agents: Option<Vec<AgentChoice>>`), written as
+        // `[[default-agents]]` tables. The dialog used to write it as
+        // `[default-agents] agents = [...]`, a table, which the schema
+        // rejects, and a rejected key drops the whole layer: one save with an
+        // agent selected made the next start ignore the entire user file.
+        // Setting the top-level key replaces such a table too.
         if !self.active_agents.enabled_agents.is_empty() {
             let json = serde_json::to_value(&self.active_agents.enabled_agents)
                 .map_err(|e| format!("failed to serialize default agents: {e}"))?;
             if let Some(array) = Self::json_to_toml(&json) {
-                edits.push(("default-agents.agents".into(), array));
+                edits.push((DEFAULT_AGENTS_KEY.into(), array));
             }
         }
 
@@ -1633,14 +1630,17 @@ impl SettingsDialogState {
             removals.push("agent.mcp-config-path");
         }
         if self.active_agents.enabled_agents.is_empty() {
-            removals.push("default-agents.agents");
+            // The whole key, whichever shape a file has it in: removing only
+            // `default-agents.agents` from the old table left an empty
+            // `[default-agents]` table, which the schema rejects as well.
+            removals.push(DEFAULT_AGENTS_KEY);
         }
         removals
     }
 
     /// Convert a JSON value to a TOML value, dropping `null` (TOML has no null).
     ///
-    /// Used for `default-agents.agents`, whose entries serialize through
+    /// Used for `default-agents`, whose entries serialize through
     /// `serde_json` (their `settings` map is `serde_json::Value`).
     fn json_to_toml(value: &serde_json::Value) -> Option<toml::Value> {
         use serde_json::Value as J;
@@ -1670,18 +1670,6 @@ impl SettingsDialogState {
                 toml::Value::Table(table)
             }
         })
-    }
-
-    /// Perform atomic write of content to file path.
-    ///
-    /// Delegates to the shared config writer: write-to-temp + rename for
-    /// atomicity, and — when `path` is a dotfiles-managed symlink — the
-    /// resolved target file is replaced while the link itself survives. A link
-    /// into a read-only location (e.g. `/nix/store`) is an error, never a
-    /// silent replacement of the link with a regular file.
-    fn atomic_write(&self, path: &std::path::Path, content: &str) -> Result<(), std::io::Error> {
-        config_core::writer::write_text_atomically(path, content)
-            .map_err(|err| std::io::Error::other(format!("{err:#}")))
     }
 
     /// Cycle configuration scope

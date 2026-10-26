@@ -356,6 +356,7 @@ mod tests {
     /// an `Untrusted` participant (wrapped in the `<participant_message>`
     /// envelope). Operator/viewer stay untrusted (only admin is promoted).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_channel_sender_trust_follows_rbac() {
         use ah_rest_api_contract::render_attributed_message;
 
@@ -399,6 +400,7 @@ mod tests {
 
     /// Default policy: no rows → Allow("operator") regardless of roles.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn default_policy_allows_as_operator() {
         let store = fresh_store().await;
         let policy = ChatRbacPolicy::new(store);
@@ -425,6 +427,7 @@ mod tests {
 
     /// Opt-in policy: configured mappings resolve roles to allow tiers.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn opt_in_policy_admin_member_mapping() {
         let store = fresh_store().await;
         store
@@ -470,6 +473,7 @@ mod tests {
     /// Deny dominates: a user with both admin AND a deny mapping is
     /// denied.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn deny_dominates() {
         let store = fresh_store().await;
         store
@@ -509,6 +513,7 @@ mod tests {
 
     /// Tenant-wide rows apply to every workspace under that tenant.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn tenant_wide_row_applies_to_every_workspace() {
         let store = fresh_store().await;
         store
@@ -537,6 +542,7 @@ mod tests {
 
     /// Empty platform-role list under an opt-in policy → Deny.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn empty_roles_under_opt_in_denies() {
         let store = fresh_store().await;
         store

@@ -7,12 +7,22 @@
 # Integration test for M2.b1: Drive a GTK fixture login form end to end,
 # filling fields by accessibility path, submitting with desktop_do_action,
 # and asserting success through a follow-up accessibility read.
+#
+# Substrate-aware (support/linux_desktop_lib.sh). On the GuiAssert substrate,
+# the Linux default, the script starts a private GuiAssert session with Agent
+# Harbor's GTK 4 fixture, every step is required (a failing verb, or a typed
+# value that cannot be read back, is a FAIL, not a SKIP or a warning), and the
+# typed text is read back as the entry's `value` (Agent Harbor's node field).
+# On the native substrate (AH_DESKTOP_SUBSTRATE=native) the script reads
+# whatever desktop Appium reaches and skips without Appium, as before
+# (native-only: the Appium precondition and the lenient read-back).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+# shellcheck source=support/linux_desktop_lib.sh
+source "$SCRIPT_DIR/support/linux_desktop_lib.sh"
 
 # Only run on Linux
 if [[ "$(uname -s)" != "Linux" ]]; then
@@ -26,31 +36,42 @@ if ! command -v jq &>/dev/null; then
   exit 0
 fi
 
-# Check for Appium
-if ! curl -s http://127.0.0.1:4723/status >/dev/null 2>&1; then
-  echo "SKIP: Appium is not running at http://127.0.0.1:4723"
-  exit 0
+echo "==> Building ah CLI..."
+cu_build_ah || {
+  echo "FAIL: failed to build ah-cli"
+  exit 1
+}
+cu_detect_substrate || {
+  echo "FAIL: could not determine the selected desktop substrate"
+  exit 1
+}
+if cu_native; then
+  # Native-only precondition: the native tree backend is Appium.
+  if ! curl -s http://127.0.0.1:4723/status >/dev/null 2>&1; then
+    echo "SKIP: Appium is not running at http://127.0.0.1:4723"
+    exit 0
+  fi
+else
+  cu_ga_fixture_session form
 fi
 
-echo "==> Building ah CLI..."
-cargo build -p ah-cli --quiet 2>/dev/null || cargo build -p ah-cli
-
-AH="$TARGET_ROOT/debug/ah"
+# entry_text JSON: the first entry's text, from its value (Agent Harbor's
+# node field for a text field's content) or its text or name.
+entry_text() {
+  jq -r '.[0].value // .[0].text // .[0].name // ""' <<<"$1"
+}
 
 # ---------------------------------------------------------------------------
 # Step 1: Discover the form — find text entry elements
 # ---------------------------------------------------------------------------
 echo "==> Step 1: Discovering form elements..."
-ENTRIES=$("$AH" desktop find --role "text" --state "editable" --json 2>/dev/null) || {
-  echo "SKIP: desktop find command failed (Appium/AT-SPI may not be configured)"
-  exit 0
-}
+ENTRIES=$("$AH" desktop find --role "text" --state "editable" --json 2>/dev/null) ||
+  cu_soft_fail "desktop find command failed (Appium/AT-SPI may not be configured)"
 ENTRY_COUNT=$(echo "$ENTRIES" | jq 'length')
 echo "  Found $ENTRY_COUNT editable text element(s)"
 
 if [[ "$ENTRY_COUNT" -lt 1 ]]; then
-  echo "SKIP: No editable text entries found — GTK fixture may not be running"
-  exit 0
+  cu_soft_fail "No editable text entries found — GTK fixture may not be running"
 fi
 
 # Get the path of the first text entry
@@ -61,10 +82,8 @@ echo "  Using entry at: $ENTRY_PATH"
 # Step 2: Focus and type into the field
 # ---------------------------------------------------------------------------
 echo "==> Step 2: Focusing and typing into entry..."
-FOCUS_RESULT=$("$AH" desktop focus "$ENTRY_PATH" --json 2>/dev/null) || {
-  echo "SKIP: desktop focus command failed"
-  exit 0
-}
+FOCUS_RESULT=$("$AH" desktop focus "$ENTRY_PATH" --json 2>/dev/null) ||
+  cu_soft_fail "desktop focus command failed"
 FOCUS_OK=$(echo "$FOCUS_RESULT" | jq -r '.success')
 if [[ "$FOCUS_OK" != "true" ]]; then
   echo "FAIL: Focus on '$ENTRY_PATH' failed"
@@ -73,10 +92,8 @@ if [[ "$FOCUS_OK" != "true" ]]; then
 fi
 echo "  Focus succeeded."
 
-TYPE_RESULT=$("$AH" desktop type "testuser" --json 2>/dev/null) || {
-  echo "SKIP: desktop type command failed"
-  exit 0
-}
+TYPE_RESULT=$("$AH" desktop type "testuser" --json 2>/dev/null) ||
+  cu_soft_fail "desktop type command failed"
 TYPE_OK=$(echo "$TYPE_RESULT" | jq -r '.success')
 if [[ "$TYPE_OK" != "true" ]]; then
   echo "FAIL: Type command failed"
@@ -87,9 +104,12 @@ echo "  Typed 'testuser'."
 
 # Verify the typed text was actually entered
 ENTRY_READ=$("$AH" desktop find --role "text" --state "editable" --json 2>/dev/null || echo "[]")
-ENTRY_TEXT=$(echo "$ENTRY_READ" | jq -r '.[0].name // .[0].text // ""')
+ENTRY_TEXT=$(entry_text "$ENTRY_READ")
 if echo "$ENTRY_TEXT" | grep -qi "testuser"; then
   echo "  Verified: entry contains 'testuser'."
+elif cu_guiassert; then
+  echo "FAIL: the entry does not hold the typed text (got: '$ENTRY_TEXT')"
+  exit 1
 else
   echo "  WARNING: Could not verify entry text (got: '$ENTRY_TEXT'). Continuing anyway."
 fi
@@ -102,8 +122,7 @@ BUTTONS=$("$AH" desktop find --role "push button" --json 2>/dev/null)
 BUTTON_COUNT=$(echo "$BUTTONS" | jq 'length')
 
 if [[ "$BUTTON_COUNT" -lt 1 ]]; then
-  echo "SKIP: No push buttons found — GTK fixture may not have a submit button"
-  exit 0
+  cu_soft_fail "No push buttons found — GTK fixture may not have a submit button"
 fi
 
 # Try to find a button named "Submit", "Login", "OK", or "Sign In"; fall back to first
@@ -120,10 +139,8 @@ else
 fi
 
 echo "==> Step 4: Clicking submit button via do_action..."
-ACTION_RESULT=$("$AH" desktop action "$SUBMIT_PATH" click --json 2>/dev/null) || {
-  echo "SKIP: desktop action command failed"
-  exit 0
-}
+ACTION_RESULT=$("$AH" desktop action "$SUBMIT_PATH" click --json 2>/dev/null) ||
+  cu_soft_fail "desktop action command failed"
 ACTION_OK=$(echo "$ACTION_RESULT" | jq -r '.success')
 if [[ "$ACTION_OK" != "true" ]]; then
   echo "FAIL: Action 'click' on '$SUBMIT_PATH' failed"
@@ -156,9 +173,12 @@ fi
 
 # Verify the username entry still contains the typed text
 ENTRIES_AFTER=$("$AH" desktop find --role "text" --state "editable" --json 2>/dev/null || echo "[]")
-ENTRY_TEXT_AFTER=$(echo "$ENTRIES_AFTER" | jq -r '.[0].name // .[0].text // ""')
+ENTRY_TEXT_AFTER=$(entry_text "$ENTRIES_AFTER")
 if echo "$ENTRY_TEXT_AFTER" | grep -qi "testuser"; then
   echo "  Verified: entry still contains 'testuser' after submit."
+elif cu_guiassert; then
+  echo "FAIL: the entry lost the typed text after submit (got: '$ENTRY_TEXT_AFTER')"
+  exit 1
 else
   echo "  WARNING: Could not verify entry text after submit (got: '$ENTRY_TEXT_AFTER')."
 fi
@@ -167,10 +187,8 @@ fi
 # Step 6: Test key press
 # ---------------------------------------------------------------------------
 echo "==> Step 6: Testing key press (Tab)..."
-KEY_RESULT=$("$AH" desktop key "Tab" --json 2>/dev/null) || {
-  echo "SKIP: desktop key command failed"
-  exit 0
-}
+KEY_RESULT=$("$AH" desktop key "Tab" --json 2>/dev/null) ||
+  cu_soft_fail "desktop key command failed"
 KEY_OK=$(echo "$KEY_RESULT" | jq -r '.success')
 if [[ "$KEY_OK" != "true" ]]; then
   echo "FAIL: Key press 'Tab' failed"

@@ -161,6 +161,13 @@ pub struct ExecutionProfileBody {
     /// never secret values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_refs: Option<Vec<String>>,
+    /// **Grant**: the sensitive data sources the run may read
+    /// (`llm-chat-history`, `email:alice@corp.example`, `directory:finance`;
+    /// `specs/Sensitive-Data-Sources.md` § "Session availability"). Intersected
+    /// like `capabilities`; an unset grant grants nothing. A source is readable
+    /// only when its own `agent-access = "granted"` as well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_sources: Option<Vec<String>>,
     /// **Grants**: tool scopes (each list is a grant).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<ProfileTools>,

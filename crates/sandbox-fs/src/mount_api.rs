@@ -275,6 +275,41 @@ pub fn bind_directory_onto_itself(dir: BorrowedFd<'_>, writable: Option<bool>) -
     Ok(())
 }
 
+/// Attach a read-only recursive clone of the mount tree at `source` onto
+/// `target`, like `bwrap --ro-bind`. The read-only flag is set on the
+/// detached clone before it is attached, so the new mount is never writable,
+/// not even briefly.
+///
+/// `target` is resolved like any mount target (symbolic links are followed);
+/// a caller that must not bind over a link's destination checks that
+/// `target` is canonical first.
+pub fn bind_readonly(source: &Path, target: &Path) -> Result<()> {
+    let tree = clone_tree(source)?;
+    let attr = MountAttr {
+        attr_set: MOUNT_ATTR_RDONLY,
+        ..MountAttr::default()
+    };
+    // SAFETY: valid fd, empty path, and a valid `mount_attr` of the size
+    // passed; the kernel only reads from them.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_mount_setattr,
+            tree.as_raw_fd(),
+            c"".as_ptr(),
+            AT_RECURSIVE | libc::AT_EMPTY_PATH as libc::c_uint,
+            &attr as *const MountAttr,
+            std::mem::size_of::<MountAttr>(),
+        )
+    };
+    if rc != 0 {
+        return Err(last_error(
+            "mount_setattr(RDONLY) on the detached clone of",
+            source,
+        ));
+    }
+    attach_tree(&tree, target)
+}
+
 /// Recreate `target` (as a directory, or an empty file when `like_file`) so a
 /// mount can be attached to it after its parent was covered.
 pub fn ensure_mountpoint(target: &Path, like_file: bool) -> Result<()> {

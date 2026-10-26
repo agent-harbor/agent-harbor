@@ -1181,6 +1181,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_run_basic_command() {
         let cli = TestRunCli::parse_from(["test", "--", "cargo", "test"]);
 
@@ -1190,6 +1191,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_run_with_selectors() {
         let cli = TestRunCli::parse_from([
             "test", "--host", "linux-vm", "--host", "macos-vm", "--tag", "os=linux", "--tag",
@@ -1204,6 +1206,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_run_with_all_flag() {
         let cli = TestRunCli::parse_from(["test", "--all", "--", "echo", "hello"]);
 
@@ -1211,6 +1214,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_run_with_fence() {
         let cli = TestRunCli::parse_from(["test", "--fence", "--", "npm", "test"]);
 
@@ -1218,6 +1222,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_run_with_json() {
         let cli = TestRunCli::parse_from(["test", "--json", "--", "cargo", "build"]);
 
@@ -1225,6 +1230,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_run_with_transports() {
         let cli = TestRunCli::parse_from([
             "test",
@@ -1242,6 +1248,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_run_with_config_options() {
         let cli = TestRunCli::parse_from([
             "test",
@@ -1263,6 +1270,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_run_command_is_required_at_runtime() {
         // After M28 the parser also accepts repeated `--command CMD`
         // flags for sharding, so a bare `run` invocation parses cleanly.
@@ -1280,6 +1288,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_sync_fence_default() {
         let cli = TestSyncFenceCli::parse_from(["test"]);
 
@@ -1289,6 +1298,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_sync_fence_with_timeout() {
         let cli = TestSyncFenceCli::parse_from(["test", "--timeout", "60"]);
 
@@ -1296,6 +1306,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_sync_fence_with_project_dir() {
         let cli = TestSyncFenceCli::parse_from(["test", "--project-dir", "/path/to/project"]);
 
@@ -1306,6 +1317,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_sync_fence_with_json() {
         let cli = TestSyncFenceCli::parse_from(["test", "--json"]);
 
@@ -1317,6 +1329,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_list_default() {
         let cli = TestListCli::parse_from(["test"]);
 
@@ -1327,6 +1340,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_list_with_selectors() {
         let cli = TestListCli::parse_from(["test", "--tag", "os=linux", "--json"]);
 
@@ -1341,6 +1355,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_slurp_with_path() {
         let cli = TestSlurpCli::parse_from(["test", "--path", "/var/log/app.log"]);
 
@@ -1349,6 +1364,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_slurp_with_dest() {
         let cli =
             TestSlurpCli::parse_from(["test", "--path", "/remote/file", "--dest", "/local/dest"]);
@@ -1358,6 +1374,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_slurp_with_selectors() {
         let cli =
             TestSlurpCli::parse_from(["test", "--host", "linux-vm", "--path", "/var/log/syslog"]);
@@ -1366,6 +1383,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_slurp_path_or_fileset_required_at_runtime() {
         // After M28 slurp accepts either `<FILESET>` (positional) or
         // `--path` — neither is required at parse time. The runtime guard
@@ -1382,6 +1400,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tag_valid() {
         let tag = parse_tag("os=linux").unwrap();
         assert_eq!(tag.key, "os");
@@ -1389,6 +1408,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tag_with_equals_in_value() {
         let tag = parse_tag("key=value=with=equals").unwrap();
         assert_eq!(tag.key, "key");
@@ -1396,12 +1416,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tag_invalid_no_equals() {
         let result = parse_tag("invalid");
         assert!(result.is_err());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tag_invalid_empty_key() {
         // This will succeed but with empty key - validation is up to caller
         let tag = parse_tag("=value").unwrap();
@@ -1414,12 +1436,14 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_transport_direct() {
         assert_eq!(parse_transport("direct").unwrap(), TransportMethod::Direct);
         assert_eq!(parse_transport("DIRECT").unwrap(), TransportMethod::Direct);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_transport_connect() {
         assert_eq!(
             parse_transport("connect").unwrap(),
@@ -1428,11 +1452,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_transport_relay() {
         assert_eq!(parse_transport("relay").unwrap(), TransportMethod::Relay);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_transport_invalid() {
         assert!(parse_transport("invalid").is_err());
     }
@@ -1442,6 +1468,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_selector_args_to_target_selector() {
         let args = SelectorArgs {
             hosts: vec!["host1".to_string(), "host2".to_string()],
@@ -1464,6 +1491,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_follower_info_from_fleet_host() {
         let host = FleetHost {
             name: "test-host".to_string(),

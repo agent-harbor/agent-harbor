@@ -24,8 +24,9 @@ use crate::{
     storage::{
         lock_account_credentials, read_account_credentials, write_account_credentials_while_locked,
     },
-    types::{Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, VerifyResult},
+    types::{Account, AccountStatus, AgentSoftware, HealthTelemetry, VerifyResult},
 };
+use ah_account_limits::{HeaderWindow, LimitProvider, parse_limit_headers};
 use chrono::{DateTime, Utc};
 use reqwest::{StatusCode, header::HeaderMap};
 use std::collections::HashMap;
@@ -117,6 +118,11 @@ pub struct AccountHealthResult {
     pub skipped: bool,
     /// Reason for skipping (if skipped)
     pub skip_reason: Option<String>,
+    /// The limit windows the provider probe's response headers reported, read
+    /// with the shared header table. The caller records them in the account
+    /// limits store (`specs/Account-Limits-Dashboard.md`, milestone AL9);
+    /// they never reach `telemetry`.
+    pub limit_windows: Vec<HeaderWindow>,
 }
 
 /// Summary of a health check run across multiple accounts
@@ -177,6 +183,7 @@ pub async fn check_account_health(
         error: None,
         skipped: false,
         skip_reason: None,
+        limit_windows: Vec::new(),
     };
 
     // Check if we should skip due to backoff (unless forced)
@@ -317,21 +324,17 @@ pub async fn check_account_health(
                         }
 
                         let telemetry_update = probe.telemetry;
-                        // Merge telemetry updates
-                        if let Some(rate_limits) = telemetry_update.rate_limits {
-                            result.telemetry.rate_limits = Some(rate_limits);
-                        }
+                        // Merge telemetry updates. Limit windows are handed to the
+                        // caller for the account limits store, not kept here.
+                        result.limit_windows = telemetry_update.limit_windows;
                         if telemetry_update.expires_at_observed {
                             result.telemetry.expires_at = telemetry_update.expires_at;
                         }
                         if let Some(plan_tier) = telemetry_update.plan_tier {
-                            result.telemetry.plan_tier = Some(plan_tier);
+                            result.telemetry.observe_plan_tier(&plan_tier, Utc::now());
                         }
 
-                        result.telemetry.record_success(
-                            result.telemetry.rate_limits.clone(),
-                            result.telemetry.plan_tier.clone(),
-                        );
+                        result.telemetry.record_success(result.telemetry.plan_tier.clone());
                         result.new_status = AccountStatus::Active;
 
                         info!(
@@ -359,7 +362,7 @@ pub async fn check_account_health(
                 }
             } else {
                 // Skip API probe - just mark as successful based on credential readability
-                result.telemetry.record_success(None, None);
+                result.telemetry.record_success(None);
                 result.new_status = AccountStatus::Active;
 
                 info!(
@@ -477,7 +480,7 @@ pub async fn check_health_status(
 /// Telemetry data extracted from a credential probe.
 #[derive(Clone, Default)]
 struct ApiProbeTelemetry {
-    rate_limits: Option<RateLimitInfo>,
+    limit_windows: Vec<HeaderWindow>,
     expires_at: Option<DateTime<Utc>>,
     expires_at_observed: bool,
     plan_tier: Option<String>,
@@ -684,6 +687,18 @@ async fn probe_claude_credentials(
             });
         }
 
+        // A `claude setup-token` credential (`CLAUDE_CODE_OAUTH_TOKEN`) is
+        // granted only `user:inference`: it can make no metadata or profile
+        // call, and an inference call would spend model quota
+        // (specs/Account-Limits-Dashboard.md AL-AREQ11, Open Question 2). So
+        // it is never sent; it is checked structurally and by the expiry the
+        // stored payload states. Before AL-INVALID-FIX this shape fell
+        // through to "missing required credential fields" and was recorded
+        // `invalid` with status `error`, although the token served inference.
+        if crate::provider_headers::claude_setup_token(credential_data).is_some() {
+            return probe_claude_setup_token(credential_data, Utc::now());
+        }
+
         // Check for session token (Claude Code uses this)
         let has_session = credential_data
             .get("sessionKey")
@@ -703,6 +718,32 @@ async fn probe_claude_credentials(
             ))
         }
     }
+}
+
+/// The structural check of a Claude setup-token payload at `now`: its stated
+/// `expires_at` (RFC 3339 or epoch seconds/milliseconds, as
+/// [`crate::login_driver::setup_token_credential_json`] and the importers
+/// write it) is recorded, and a past one is `expired`. No request is made, so
+/// the outcome is never provider-verified.
+fn probe_claude_setup_token(
+    credential_data: &serde_json::Value,
+    now: DateTime<Utc>,
+) -> std::result::Result<ApiProbeOutcome, ApiProbeError> {
+    let expires_at = credential_data
+        .get("expires_at")
+        .and_then(crate::vault_payload::parse_timestamp);
+    if expires_at.is_some_and(|expires_at| expires_at <= now) {
+        return Err(ApiProbeError::Expired {
+            message: "Claude setup token is past its stated expiry".to_string(),
+            provider_attempted: false,
+        });
+    }
+    debug!("Claude setup token structurally validated; it is never sent by verify");
+    Ok(ApiProbeOutcome::structural(ApiProbeTelemetry {
+        expires_at,
+        expires_at_observed: expires_at.is_some(),
+        ..Default::default()
+    }))
 }
 
 async fn probe_claude_api_key(
@@ -781,40 +822,20 @@ fn claude_models_url(base_url: &str) -> std::result::Result<String, ApiProbeErro
 fn telemetry_from_claude_headers(headers: &HeaderMap) -> ApiProbeTelemetry {
     // Rate limit response headers are documented by Anthropic:
     // https://docs.anthropic.com/en/api/rate-limits
-    let requests_limit = parse_u64_header(headers, "anthropic-ratelimit-requests-limit");
-    let requests_remaining = parse_u64_header(headers, "anthropic-ratelimit-requests-remaining");
-    let reset_at = parse_datetime_header(headers, "anthropic-ratelimit-requests-reset");
-
-    let rate_limits =
-        if requests_limit.is_some() || requests_remaining.is_some() || reset_at.is_some() {
-            Some(RateLimitInfo {
-                requests_used: requests_limit
-                    .zip(requests_remaining)
-                    .map(|(limit, remaining)| limit.saturating_sub(remaining)),
-                requests_limit,
-                requests_remaining,
-                reset_at,
-                window_seconds: None,
-                observed_at: Utc::now(),
-                usage_percent: None,
-                ..Default::default()
-            })
-        } else {
-            None
-        };
-
+    // They are read with the one header table the proxy's passive recorder
+    // and the fault classifier share (`ah_account_limits::headers`), as the
+    // API-key tier windows (`per_minute`, scopes `requests`, `tokens`, ...).
+    let pairs = headers
+        .iter()
+        .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)));
     ApiProbeTelemetry {
-        rate_limits,
+        limit_windows: parse_limit_headers(
+            LimitProvider::AnthropicApi,
+            pairs,
+            Utc::now().timestamp_millis(),
+        ),
         ..Default::default()
     }
-}
-
-fn parse_u64_header(headers: &HeaderMap, name: &str) -> Option<u64> {
-    headers.get(name)?.to_str().ok()?.parse().ok()
-}
-
-fn parse_datetime_header(headers: &HeaderMap, name: &str) -> Option<DateTime<Utc>> {
-    headers.get(name)?.to_str().ok()?.parse().ok()
 }
 
 fn redact_probe_message(message: String, secret: &str) -> String {
@@ -1163,7 +1184,7 @@ mod tests {
         assert!(telemetry.next_verify_after.is_some());
 
         // Record success
-        telemetry.record_success(None, None);
+        telemetry.record_success(None);
 
         // Verify reset
         assert_eq!(
@@ -1441,11 +1462,21 @@ mod tests {
         assert!(result.is_ok(), "Should accept provider-verified api_key");
         let outcome = result.unwrap();
         assert_eq!(outcome.api_verified, Some(true));
-        let rate_limits =
-            outcome.telemetry.rate_limits.expect("rate limit headers should be captured");
-        assert_eq!(rate_limits.requests_limit, Some(100));
-        assert_eq!(rate_limits.requests_remaining, Some(42));
-        assert_eq!(rate_limits.requests_used, Some(58));
+        // The headers are captured as the API-key requests window, for the
+        // account limits store (AL9), with the same counts as before.
+        let requests = outcome
+            .telemetry
+            .limit_windows
+            .iter()
+            .find(|window| window.scope == "requests")
+            .expect("rate limit headers should be captured");
+        assert_eq!(
+            requests.window_kind,
+            ah_account_limits::WindowKind::PerMinute
+        );
+        assert_eq!(requests.limit_value, Some(100.0));
+        assert_eq!(requests.used, Some(58.0));
+        assert_eq!(requests.unit.as_deref(), Some("requests"));
     }
 
     #[tokio::test]
@@ -1561,6 +1592,96 @@ mod tests {
                 .expect("recorded mock requests")
                 .is_empty(),
             "structural OAuth verification must not make an API-key HTTP probe"
+        );
+    }
+
+    /// AL-INVALID-FIX: `ah credentials verify` of a Claude setup token
+    /// (`CLAUDE_CODE_OAUTH_TOKEN`, scope `user:inference` only) recorded
+    /// `invalid` and status `error` for a token that served inference: the
+    /// payload has none of `api_key`, `claudeAiOauth` or `sessionKey`, so the
+    /// probe fell through to "missing required credential fields". The
+    /// token can make no metadata call, and an inference call would spend
+    /// quota, so it is checked structurally (and by its stated expiry) with
+    /// no request at all.
+    #[tokio::test]
+    async fn test_health_check_accepts_claude_setup_token_without_http_probe() {
+        let _log = TestLog::new("health_check_claude_setup_token");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let mut account = create_test_account("test-setup-token", AgentSoftware::Claude);
+        let token = "sk-ant-oat01-INVENTED-VERIFY-0001";
+        let credential_data = serde_json::json!({
+            "CLAUDE_CODE_OAUTH_TOKEN": token,
+            "token_kind": "setup-token",
+            "expires_at": "2099-01-01T00:00:00Z",
+        });
+        crate::storage::write_account_credentials(&config, &account, &credential_data, None, None)
+            .await
+            .expect("write setup-token credentials");
+
+        let options = HealthCheckOptions {
+            provider_probe: claude_probe_config_for(&mock_server),
+            ..Default::default()
+        };
+        let result = check_account_health(&config, &mut account, &options).await;
+
+        assert!(result.error.is_none(), "error: {:?}", result.error);
+        assert_eq!(result.api_verified, None, "no provider request is made");
+        assert_eq!(result.new_status, AccountStatus::Active);
+        assert_eq!(account.status, AccountStatus::Active);
+        assert_eq!(
+            result.telemetry.last_verify_result,
+            Some(VerifyResult::Success)
+        );
+        assert_eq!(
+            result.telemetry.expires_at,
+            Some("2099-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap())
+        );
+        assert!(
+            !result.telemetry.verify_notes.as_deref().unwrap_or_default().contains(token),
+            "telemetry must not expose the token"
+        );
+        assert!(
+            mock_server
+                .received_requests()
+                .await
+                .expect("recorded mock requests")
+                .is_empty(),
+            "a setup token must never be sent by verify"
+        );
+    }
+
+    /// A setup token past its stated expiry is `expired`, not `invalid`,
+    /// and still makes no request.
+    #[tokio::test]
+    async fn test_health_check_marks_expired_claude_setup_token_expired() {
+        let _log = TestLog::new("health_check_expired_claude_setup_token");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let mut account = create_test_account("test-setup-token-expired", AgentSoftware::Claude);
+        let credential_data = serde_json::json!({
+            "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-INVENTED-VERIFY-0002",
+            "token_kind": "setup-token",
+            "expires_at": "2001-01-01T00:00:00Z",
+        });
+        crate::storage::write_account_credentials(&config, &account, &credential_data, None, None)
+            .await
+            .expect("write setup-token credentials");
+
+        let options = HealthCheckOptions {
+            provider_probe: claude_probe_config_for(&mock_server),
+            ..Default::default()
+        };
+        let result = check_account_health(&config, &mut account, &options).await;
+
+        assert_eq!(result.new_status, AccountStatus::Expired);
+        assert_eq!(
+            result.telemetry.last_verify_result,
+            Some(VerifyResult::Expired)
+        );
+        assert!(
+            mock_server.received_requests().await.expect("recorded").is_empty(),
+            "an expired setup token makes no request either"
         );
     }
 

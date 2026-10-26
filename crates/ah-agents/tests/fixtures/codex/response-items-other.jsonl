@@ -1,0 +1,16 @@
+{"timestamp":"2026-09-20T10:00:00.000Z","type":"session_meta","payload":{"id":"0199bbbb-0000-7000-8000-000000000b10","timestamp":"2026-09-20T10:00:00.000Z","cwd":"/workspace","originator":"codex_cli_rs","cli_version":"0.159.2"}}
+{"timestamp":"2026-09-20T10:00:01.000Z","type":"response_item","payload":{"type":"agent_message","author":"/root","recipient":"/root/reviewer","content":[{"type":"input_text","text":"Review greet.txt."}]}}
+{"timestamp":"2026-09-20T10:00:02.000Z","type":"response_item","payload":{"type":"agent_message","id":"amsg_0002","author":"/root","recipient":"/root/tester","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/tester\nSender: /root\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"ZW5jcnlwdGVk"}]}}
+{"timestamp":"2026-09-20T10:00:03.000Z","type":"response_item","payload":{"type":"agent_message","author":"/root/tester","recipient":"/root","content":[]}}
+{"timestamp":"2026-09-20T10:00:04.000Z","type":"response_item","payload":{"type":"ghost_snapshot","ghost_commit":{"id":"0000000000000000000000000000000000000aaa","parent":"0000000000000000000000000000000000000bbb","preexisting_untracked_dirs":[],"preexisting_untracked_files":["notes.txt"]}}}
+{"timestamp":"2026-09-20T10:00:05.000Z","type":"response_item","payload":{"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"list_events"}]}}
+{"timestamp":"2026-09-20T10:00:06.000Z","type":"response_item","payload":{"type":"configuration_update","reasoning":{"effort":"high"}}}
+{"timestamp":"2026-09-20T10:00:07.000Z","type":"response_item","payload":{"type":"compaction","encrypted_content":"ZW5jcnlwdGVk"}}
+{"timestamp":"2026-09-20T10:00:08.000Z","type":"response_item","payload":{"type":"compaction_summary","encrypted_content":"ZW5jcnlwdGVk"}}
+{"timestamp":"2026-09-20T10:00:09.000Z","type":"response_item","payload":{"type":"context_compaction","encrypted_content":"ZW5jcnlwdGVk"}}
+{"timestamp":"2026-09-20T10:00:10.000Z","type":"response_item","payload":{"type":"tool_search_call","status":"completed","execution":"server","arguments":{"query":"calendar"}}}
+{"timestamp":"2026-09-20T10:00:11.000Z","type":"response_item","payload":{"type":"tool_search_output","status":"completed","execution":"server","tools":[]}}
+{"timestamp":"2026-09-20T10:00:12.000Z","type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}}
+{"timestamp":"2026-09-20T10:00:13.000Z","type":"event_msg","payload":{"type":"error","message":"stream disconnected before completion","codex_error_info":"other"}}
+{"timestamp":"2026-09-20T10:00:14.000Z","type":"event_msg","payload":{"type":"sub_agent_activity","event_id":"evt_0001","occurred_at_ms":1789903214000,"agent_thread_id":"0199bbbb-0000-7000-8000-000000000c10","agent_path":"/root/tester","kind":"started"}}
+{"timestamp":"2026-09-20T10:00:15.000Z","type":"response_item","payload":{"type":"a_payload_type_from_a_future_codex","x":1}}

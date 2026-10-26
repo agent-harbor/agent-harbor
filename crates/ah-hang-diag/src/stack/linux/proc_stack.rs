@@ -301,6 +301,16 @@ pub fn list_threads(pid: u32) -> Result<Vec<u32>, StackSampleError> {
 ///
 /// This is useful for checking permissions before attempting to sample.
 ///
+/// The check is an actual **read**, not a `stat`. The kernel creates
+/// `/proc/<pid>/stack` for every process of this user — it is mode `0400`
+/// and owned by them — and refuses the read itself with `EPERM` unless the
+/// reader holds `CAP_SYS_ADMIN`. So on an ordinary unprivileged Linux host
+/// the file exists for every pid and is readable for none, and a `stat`
+/// answers `true` everywhere: L2 then passes its own availability gate and
+/// fails one sampling call later, reporting "L2 sampling failed" where the
+/// truth is "L2 is unavailable on this host". A read costs one `openat` and
+/// one `read` of a file whose content is a few hundred bytes.
+///
 /// # Arguments
 ///
 /// * `pid` - The process ID to check
@@ -310,7 +320,7 @@ pub fn list_threads(pid: u32) -> Result<Vec<u32>, StackSampleError> {
 /// `true` if the stack file can be read, `false` otherwise.
 pub fn can_read_stack(pid: u32) -> bool {
     let path = format!("/proc/{}/stack", pid);
-    fs::metadata(&path).is_ok()
+    fs::read(&path).is_ok()
 }
 
 #[cfg(test)]

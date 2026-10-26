@@ -87,6 +87,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_registry_join_and_leave() {
         let mut registry = ChannelRegistry::default();
         let mut config = HashMap::new();

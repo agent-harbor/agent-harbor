@@ -334,6 +334,7 @@ mod tests {
     /// this seam exists "so the LR1 integration tests can pin the
     /// expected invocation without spawning real systemd". Pin it.
     #[test]
+    #[serial_test::parallel(env)]
     fn systemd_argv_starts_the_named_unit() {
         let argv = LinuxSystemdActivator::build_argv("ah-enrollment-daemon");
         assert_eq!(argv.first().map(String::as_str), Some("systemctl"));
@@ -355,6 +356,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn scm_candidates_try_the_per_executor_instance_before_the_host_service() {
         let names = WindowsScmActivator::candidate_service_names("exec-7");
         assert_eq!(
@@ -368,6 +370,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn scm_candidates_do_not_repeat_the_host_service_name() {
         let names = WindowsScmActivator::candidate_service_names("ah-enrollment-daemon");
         assert_eq!(
@@ -380,6 +383,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn scm_candidates_fall_back_to_the_host_service_for_an_empty_id() {
         assert_eq!(
             WindowsScmActivator::candidate_service_names(""),
@@ -393,6 +397,7 @@ mod tests {
     /// fallback path rather than erroring out with that string.
     #[cfg(target_os = "windows")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn windows_activator_is_no_longer_a_not_implemented_stub() {
         // Point the fallback spawn at a binary that exits immediately so
         // the test leaves nothing behind.

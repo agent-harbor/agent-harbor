@@ -83,7 +83,10 @@
 //! [`HangEvidenceBundle`]: ah_hang_diag::HangEvidenceBundle
 //! [`BlockedCategory`]: ah_hang_diag::BlockedCategory
 
-use ah_hang_diag::{LadderEvent, StallConclusion, StallDelivery, StallReminder, StallSubject};
+use ah_hang_diag::{
+    BehaviourConclusion, BehaviourEvent, LadderEvent, StallConclusion, StallDelivery,
+    StallReminder, StallSubject,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{debug, warn};
 
@@ -101,6 +104,15 @@ pub const STALL_CONCLUDED: &str = "stall.concluded";
 /// reminder that replaces the standing entry for it.
 pub const PROCESS_TIMEOUT: &str = "process.timeout";
 
+/// `loop.detected` — the agent loop detector concluded that the agent keeps
+/// repeating itself (`specs/Agent-Anti-Halting.md` § "Agent Loop Detector").
+pub const LOOP_DETECTED: &str = "loop.detected";
+
+/// `thinking.stall` — the thinking-stall detector concluded that the agent
+/// has made no meaningful progress for the configured timeout
+/// (`specs/Agent-Anti-Halting.md` § "Agent Thinking Stall Detector").
+pub const THINKING_STALL: &str = "thinking.stall";
+
 /// Set (by the REST executor) on a session's recorder when the session's
 /// server keeps no agent notification queue the recorder could publish to:
 /// the queue is a SQLite store, and a server whose database is PostgreSQL
@@ -113,6 +125,20 @@ pub const NOTIFICATION_QUEUE_UNAVAILABLE_ENV: &str = "AH_NOTIFICATION_QUEUE_UNAV
 /// bundle path: it prints the referenced evidence bundle, framed as external
 /// content.
 pub const EVIDENCE_SHOW_COMMAND: &str = "ah agent evidence show";
+
+/// The command that shows a backgrounded command's current screen, before
+/// its id (`specs/Agent-Anti-Halting.md` § "CLI Commands for Background
+/// Process Interaction").
+pub const PTY_SNAPSHOT_COMMAND: &str = "ah agent pty-snapshot";
+
+/// The command that types into a backgrounded command, before its id.
+pub const SEND_KEYS_COMMAND: &str = "ah agent send-keys";
+
+/// The command that terminates a backgrounded command, before its id.
+pub const KILL_COMMAND: &str = "ah agent kill";
+
+/// The command that lists every backgrounded command of the session.
+pub const LIST_BACKGROUND_COMMAND: &str = "ah agent list-background";
 
 /// The validated [`EventKind`] for [`STALL_CONCLUDED`].
 ///
@@ -136,15 +162,114 @@ pub fn process_timeout_kind() -> EventKind {
     EventKind::new(PROCESS_TIMEOUT).expect("`process.timeout` is a valid event kind")
 }
 
+/// The validated [`EventKind`] for [`LOOP_DETECTED`].
+///
+/// # Panics
+///
+/// Never in practice: the literal is checked by
+/// `the_class_one_kinds_are_valid_event_kinds`.
+#[must_use]
+pub fn loop_detected_kind() -> EventKind {
+    EventKind::new(LOOP_DETECTED).expect("`loop.detected` is a valid event kind")
+}
+
+/// The validated [`EventKind`] for [`THINKING_STALL`].
+///
+/// # Panics
+///
+/// Never in practice: the literal is checked by
+/// `the_class_one_kinds_are_valid_event_kinds`.
+#[must_use]
+pub fn thinking_stall_kind() -> EventKind {
+    EventKind::new(THINKING_STALL).expect("`thinking.stall` is a valid event kind")
+}
+
 /// Register **exactly** the kinds the class-1 producer ships, in class 1: the
-/// conclusion and its periodic reminder.
+/// hang ladder's conclusion and its periodic reminder, and the two
+/// behavioural detectors' conclusions.
 ///
 /// A separate registrar, like every other producer's, because admission
 /// follows a detector: a process that does not run the Anti-Halting Monitor
-/// has nothing that could conclude a stall and must not be admitting the kinds.
+/// has nothing that could conclude a stall and must not be admitting the
+/// kinds. All four belong to that one detector — the monitor owns the hang
+/// ladder, the loop detector and the thinking-stall detector — so they share
+/// its registrar rather than pretending to come from three.
 pub fn register_anti_halting_producer(allowlist: &mut AdmissionAllowlist) {
     allowlist.register(stall_concluded_kind(), AdmissionClass::HaltingAndStalls);
     allowlist.register(process_timeout_kind(), AdmissionClass::HaltingAndStalls);
+    allowlist.register(loop_detected_kind(), AdmissionClass::HaltingAndStalls);
+    allowlist.register(thinking_stall_kind(), AdmissionClass::HaltingAndStalls);
+}
+
+/// The coalescing key of a behavioural detector's conclusion: the detector
+/// and the session, never the pattern.
+///
+/// One line per detector per session: a loop that turns from a
+/// `command_loop` into an `oscillation` is the same standing condition said
+/// better, not a second one, and the monitor retracts the old pattern before
+/// it concludes the new one either way.
+#[must_use]
+pub fn behaviour_correlation_id(subject_session: &str, is_loop: bool) -> String {
+    let detector = if is_loop { "loop" } else { "thinking_stall" };
+    format!("behaviour:{detector}:{subject_session}")
+}
+
+/// Compose the `summary` of a `loop.detected` or `thinking.stall` event.
+///
+/// **Reads only substrate-computed fields** of the conclusion: the closed
+/// vocabulary pattern, the repetition count or the elapsed time, and the
+/// session. Never the repeated command, the path read or the test name —
+/// text the agent assembled, often out of a file it read, which must not
+/// reach a `trust: substrate` summary (`ah_hang_diag::BehaviourConclusion`).
+#[must_use]
+pub fn behaviour_summary(subject_session: &str, conclusion: &BehaviourConclusion) -> String {
+    if conclusion.pattern.is_loop() {
+        format!(
+            "the agent in session {subject_session} is looping: {} ({}), {} times so far — it \
+             is not making progress by repeating this",
+            conclusion.pattern.description(),
+            conclusion.pattern.code(),
+            conclusion.repetitions,
+        )
+    } else {
+        format!(
+            "the agent in session {subject_session} has made no meaningful progress for {}: {} \
+             ({}) — no file written, no output produced and no new command run in that time",
+            human_duration(conclusion.lasted),
+            conclusion.pattern.description(),
+            conclusion.pattern.code(),
+        )
+    }
+}
+
+/// The event a behavioural conclusion publishes: [`Trust::Substrate`],
+/// correlated per detector and session ([`behaviour_correlation_id`]).
+///
+/// No `follow_up`: there is no bundle to read and no process to drive. What
+/// the reader needs is the fact, which the summary states in full.
+///
+/// [`Trust::Substrate`]: crate::model::Trust::Substrate
+#[must_use]
+pub fn behaviour_event(
+    source: &str,
+    subject_session: &str,
+    conclusion: &BehaviourConclusion,
+) -> NewEvent {
+    let kind = if conclusion.pattern.is_loop() {
+        loop_detected_kind()
+    } else {
+        thinking_stall_kind()
+    };
+    NewEvent::substrate(
+        kind,
+        EventSeverity::Warning,
+        source,
+        behaviour_summary(subject_session, conclusion),
+    )
+    .with_correlation_id(behaviour_correlation_id(
+        subject_session,
+        conclusion.pattern.is_loop(),
+    ))
 }
 
 /// The coalescing key of a stall: the monitored command **instance** inside
@@ -168,6 +293,46 @@ pub fn evidence_follow_up(conclusion: &StallConclusion) -> Option<String> {
         "{EVIDENCE_SHOW_COMMAND} {}",
         shell_quoted_path(path)
     ))
+}
+
+/// The commands that drive a taken-over command, named with its id: what a
+/// reminder adds to its `follow_up` for a command Agent Harbor owns. `None`
+/// when the command's id is not a plain identifier.
+///
+/// The id is admitted only as a [`PointerId`]: the follow-up is a command
+/// line a reader may run, and the monitor's own `cmd-<uuid>` always is one,
+/// so anything else is withheld rather than quoted.
+#[must_use]
+pub fn background_follow_up(subject: &StallSubject) -> Option<String> {
+    let id = PointerId::new("command id", &subject.command_id).ok()?;
+    Some(format!(
+        "{PTY_SNAPSHOT_COMMAND} {id}; {SEND_KEYS_COMMAND} {id} \"y\" --enter; \
+         {KILL_COMMAND} {id}; {LIST_BACKGROUND_COMMAND}"
+    ))
+}
+
+/// The `follow_up` of a `process.timeout` reminder: the evidence bundle, and
+/// — for a command the `auto_background` takeover actually detached
+/// ([`StallReminder::background_managed`]) — the commands that drive it.
+///
+/// A taken-over command is still running, Agent Harbor owns it, and the
+/// reader can inspect it, type into it or end it; a reminder is also the only
+/// place a reader whose context no longer holds the `[AH-ANTI-HALT]` block
+/// gets the command's id back. A command that merely *resolved* to
+/// `auto_background` and was never detached is still the agent's, so its
+/// reminder names no such command.
+#[must_use]
+pub fn reminder_follow_up(reminder: &StallReminder) -> Option<String> {
+    let evidence = evidence_follow_up(&reminder.diagnosis);
+    let interaction = reminder
+        .background_managed
+        .then(|| background_follow_up(reminder.subject()))
+        .flatten();
+    match (evidence, interaction) {
+        (Some(evidence), Some(interaction)) => Some(format!("{evidence}; {interaction}")),
+        (Some(evidence), None) => Some(evidence),
+        (None, interaction) => interaction,
+    }
 }
 
 /// Compose the `summary` of a `stall.concluded` event.
@@ -270,7 +435,7 @@ pub fn process_timeout_event(
         process_timeout_summary(subject_session, reminder),
     )
     .with_correlation_id(stall_correlation_id(subject_session, reminder.subject()));
-    match evidence_follow_up(&reminder.diagnosis) {
+    match reminder_follow_up(reminder) {
         Some(follow_up) => event.with_follow_up(follow_up),
         None => event,
     }
@@ -426,6 +591,79 @@ impl AgentSessionProgress {
     }
 }
 
+impl AgentSessionProgress {
+    /// Publish **one** `loop.detected` / `thinking.stall` for `conclusion`
+    /// into `recipient_session`'s queue, about the agent running in
+    /// `subject_session`.
+    ///
+    /// `Ok(None)` when the conclusion was delivered in-band
+    /// ([`StallDelivery::InBand`]), for the same reason a `stall.concluded`
+    /// is not published then. No behavioural conclusion resolves to in-band
+    /// today (there is no command to detach), and the arm is here so that
+    /// the decision is honoured rather than assumed.
+    pub async fn publish_behaviour_conclusion(
+        &self,
+        org_id: &str,
+        recipient_session: &str,
+        subject_session: &str,
+        conclusion: &BehaviourConclusion,
+    ) -> Result<Option<NotificationEvent>, QueueError> {
+        match conclusion.delivery {
+            StallDelivery::InBand => Ok(None),
+            StallDelivery::Monitor => {
+                let event = behaviour_event(self.source(), subject_session, conclusion);
+                self.queue().append(org_id, recipient_session, event).await.map(Some)
+            }
+        }
+    }
+
+    /// Retract the standing `loop.detected` (`is_loop`) or `thinking.stall`
+    /// entry for `subject_session`, because the pattern stopped.
+    ///
+    /// `Ok(None)` when nothing stood — the detector never concluded, or the
+    /// entry was already retracted.
+    pub async fn withdraw_behaviour_conclusion(
+        &self,
+        org_id: &str,
+        recipient_session: &str,
+        subject_session: &str,
+        is_loop: bool,
+    ) -> Result<Option<Retraction>, QueueError> {
+        let kind = if is_loop {
+            loop_detected_kind()
+        } else {
+            thinking_stall_kind()
+        };
+        let correlation = behaviour_correlation_id(subject_session, is_loop);
+        let Some(standing) = self
+            .queue()
+            .find_live_correlated(org_id, recipient_session, &kind, &correlation)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.queue().retract(org_id, recipient_session, standing.id).await.map(Some)
+    }
+}
+
+/// What [`AntiHaltingChannel::observe_behaviour`] did with one behavioural
+/// event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BehaviourOutcome {
+    /// The conclusion was published.
+    Published(NotificationEvent),
+    /// The conclusion had already reached the agent in-band; nothing was
+    /// published.
+    DeliveredInBand,
+    /// A standing conclusion was retracted because the pattern stopped.
+    Retracted(Retraction),
+    /// The pattern stopped with nothing standing for it.
+    NothingStanding,
+    /// The subject session is in a planned rate/usage-limit wait-out
+    /// (`RAR5`): the watchdog is paused and nothing was published.
+    SuppressedDuringRateLimitWait,
+}
+
 /// What [`AntiHaltingChannel::observe`] did with one ladder event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LadderOutcome {
@@ -542,6 +780,94 @@ impl AntiHaltingChannel {
         }
     }
 
+    /// Act on one **behavioural** event: the agent loop detector's or the
+    /// thinking-stall detector's conclusion, or its clearing.
+    ///
+    /// The ladder's contract, applied to the detectors that watch the agent
+    /// rather than one command: a conclusion publishes one line, its
+    /// clearing retracts it, and nothing else is published. The monitor
+    /// emits a conclusion once per standing pattern
+    /// (`AntiHaltingMonitor::check_loop_detection`), so this does not have to
+    /// de-duplicate; what it does have to do is honour the same
+    /// rate-limit-wait suppression, because an agent waiting out a provider
+    /// limit on purpose is neither looping nor stalling.
+    pub async fn observe_behaviour(
+        &self,
+        event: &BehaviourEvent,
+    ) -> Result<BehaviourOutcome, QueueError> {
+        match event {
+            BehaviourEvent::LoopConcluded(_) | BehaviourEvent::StallConcluded(_)
+                if self
+                    .progress
+                    .rate_limit_wait(&self.org_id, &self.subject_session)
+                    .await
+                    .is_some() =>
+            {
+                Ok(BehaviourOutcome::SuppressedDuringRateLimitWait)
+            }
+            BehaviourEvent::LoopConcluded(conclusion)
+            | BehaviourEvent::StallConcluded(conclusion) => Ok(
+                match self
+                    .progress
+                    .publish_behaviour_conclusion(
+                        &self.org_id,
+                        &self.recipient_session,
+                        &self.subject_session,
+                        conclusion,
+                    )
+                    .await?
+                {
+                    Some(event) => BehaviourOutcome::Published(event),
+                    None => BehaviourOutcome::DeliveredInBand,
+                },
+            ),
+            BehaviourEvent::LoopResolved | BehaviourEvent::StallResolved => {
+                let is_loop = matches!(event, BehaviourEvent::LoopResolved);
+                Ok(
+                    match self
+                        .progress
+                        .withdraw_behaviour_conclusion(
+                            &self.org_id,
+                            &self.recipient_session,
+                            &self.subject_session,
+                            is_loop,
+                        )
+                        .await?
+                    {
+                        Some(retraction) => BehaviourOutcome::Retracted(retraction),
+                        None => BehaviourOutcome::NothingStanding,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Consume `events` — the behavioural detectors' — until every sender is
+    /// gone, acting on each. The behavioural half of [`Self::run`], and it
+    /// swallows failures for the same reason.
+    pub async fn run_behaviour(self, mut events: UnboundedReceiver<BehaviourEvent>) {
+        while let Some(event) = events.recv().await {
+            match self.observe_behaviour(&event).await {
+                Ok(outcome) => debug!(
+                    component = "ah-notification-routing",
+                    operation = "anti_halting_behaviour",
+                    recipient_session = %self.recipient_session,
+                    subject_session = %self.subject_session,
+                    outcome = ?outcome,
+                    "observed a behavioural detector event"
+                ),
+                Err(error) => warn!(
+                    component = "ah-notification-routing",
+                    operation = "anti_halting_behaviour",
+                    recipient_session = %self.recipient_session,
+                    subject_session = %self.subject_session,
+                    "could not publish a behavioural detector event to the notification \
+                     channel: {error}"
+                ),
+            }
+        }
+    }
+
     /// Consume `events` until every sender is gone, acting on each.
     ///
     /// Never fails the monitor it serves: a conclusion that could not be
@@ -596,14 +922,21 @@ mod tests {
     fn the_class_one_kinds_are_valid_event_kinds() {
         assert_eq!(stall_concluded_kind().as_str(), STALL_CONCLUDED);
         assert_eq!(process_timeout_kind().as_str(), PROCESS_TIMEOUT);
+        assert_eq!(loop_detected_kind().as_str(), LOOP_DETECTED);
+        assert_eq!(thinking_stall_kind().as_str(), THINKING_STALL);
     }
 
     #[test]
     fn the_registrar_admits_the_conclusion_and_its_reminder_in_class_one() {
         let mut allowlist = AdmissionAllowlist::new();
         register_anti_halting_producer(&mut allowlist);
-        assert_eq!(allowlist.len(), 2);
-        for kind in [stall_concluded_kind(), process_timeout_kind()] {
+        assert_eq!(allowlist.len(), 4);
+        for kind in [
+            stall_concluded_kind(),
+            process_timeout_kind(),
+            loop_detected_kind(),
+            thinking_stall_kind(),
+        ] {
             assert_eq!(allowlist.admit(&kind), Ok(AdmissionClass::HaltingAndStalls));
         }
     }
@@ -619,6 +952,7 @@ mod tests {
                 stalled_for: Duration::from_secs(7 * 60 + 1),
                 ..conclusion(Some("/evidence/2026-10-18/def-456.json"), "def-456")
             },
+            background_managed: false,
             reminder: 2,
             next_in: Duration::from_secs(240),
         };
@@ -647,6 +981,58 @@ mod tests {
         assert!(
             !summary.contains("SYSTEM") && summary.contains("withheld"),
             "{summary}"
+        );
+    }
+
+    /// A reminder about a command Agent Harbor **owns** tells the reader how
+    /// to drive it; one about a command that merely resolved to
+    /// `auto_background` and was never detached does not, because there is no
+    /// background process for those commands to reach.
+    #[test]
+    fn only_a_taken_over_commands_reminder_names_the_interaction_commands() {
+        let diagnosis = conclusion(Some("/evidence/2026-10-18/def-456.json"), "def-456");
+        let owned = StallReminder {
+            diagnosis: diagnosis.clone(),
+            background_managed: true,
+            reminder: 2,
+            next_in: Duration::from_secs(240),
+        };
+        let follow_up = reminder_follow_up(&owned).expect("a follow-up");
+        assert_eq!(
+            follow_up,
+            "ah agent evidence show /evidence/2026-10-18/def-456.json; \
+             ah agent pty-snapshot cmd-7; ah agent send-keys cmd-7 \"y\" --enter; \
+             ah agent kill cmd-7; ah agent list-background"
+        );
+        assert_eq!(
+            process_timeout_event("executor:a", "ses_child", &owned).follow_up.as_deref(),
+            Some(follow_up.as_str()),
+            "the published reminder carries it"
+        );
+
+        let not_owned = StallReminder {
+            background_managed: false,
+            ..owned.clone()
+        };
+        assert_eq!(
+            reminder_follow_up(&not_owned).as_deref(),
+            Some("ah agent evidence show /evidence/2026-10-18/def-456.json"),
+            "a command nothing owns gets no interaction commands"
+        );
+
+        // The id is a command line the reader may run, so one that is not a
+        // plain identifier is withheld rather than quoted.
+        let hostile = StallReminder {
+            diagnosis: StallConclusion {
+                subject: StallSubject::new("cmd-7; rm -rf /", 4242),
+                ..diagnosis
+            },
+            ..owned
+        };
+        let withheld = reminder_follow_up(&hostile).expect("a follow-up");
+        assert!(
+            !withheld.contains("rm -rf") && !withheld.contains("pty-snapshot"),
+            "a command id that is not a plain identifier names nothing: {withheld}"
         );
     }
 

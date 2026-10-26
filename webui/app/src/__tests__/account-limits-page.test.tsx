@@ -1,0 +1,430 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Account-Limits-Dashboard AL5 — the `/portal/account-limits` route's data
+ * flow: the sign-in notice on `401 data-auth-required`, the live stream, the
+ * 60 s polling fallback and reopening a stream the browser gave up on; (AL11b)
+ * the Refresh buttons: the POST with `X-AH-Requested-With: webui`, the
+ * outcome from the stream, a `409` backoff and a server with no scheduler; and
+ * (AL7) the card a `#<account_id>` fragment names.
+ *
+ * The real route, view model, component and REST client run in jsdom; only
+ * the two browser boundaries are replaced. Mock justification: `fetch` is a
+ * fake answering `GET /api/v1/account-limits` and the refresh POSTs (scripted
+ * per test, since a 202, a 409 and a 503 are what the page must react to), and
+ * `EventSource` (which jsdom does not implement) is a fake the test drives,
+ * because what is under test is how the page reacts to a stream that
+ * delivers, drops or is refused, and
+ * to the passage of 60 s — states a real server cannot be made to produce on
+ * cue, and time a unit test cannot wait out. jsdom lays nothing out, so the
+ * AL7 fragment test records `scrollIntoView` calls rather than scrolling.
+ * The real server, stream and sign-in are exercised end to end by
+ * `webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts`.
+ * Every account name and device id is an invented fixture.
+ */
+
+import { MetaProvider } from '@solidjs/meta';
+import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
+import { cleanup, render, screen } from '@solidjs/testing-library';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type {
+  AccountLimitWindow,
+  AccountLimits,
+  AccountLimitsList,
+} from '@agent-harbor/rest-client';
+
+import { DATA_AUTH_REQUIRED_PROBLEM } from '../lib/chat-history-access';
+import PortalAccountLimitsPage from '../routes/portal/account-limits';
+
+const MINUTE = 60_000;
+const POLL_MS = 60_000;
+
+function window(overrides: Partial<AccountLimitWindow> = {}): AccountLimitWindow {
+  const now = Date.now();
+  return {
+    window_kind: 'rolling_5h',
+    scope: '',
+    label: null,
+    used_percent: 40,
+    used: null,
+    limit_value: null,
+    unit: null,
+    status: 'ok',
+    reset_at_ms: now + 30 * MINUTE,
+    window_seconds: 18_000,
+    observed_at_ms: now - MINUTE,
+    freshness: 'fresh',
+    source: 'proxy_header',
+    source_detail: null,
+    device_id: 'device-al5-fixture',
+    ...overrides,
+  };
+}
+
+function account(): AccountLimits {
+  return {
+    account_id: 'claude:work-a',
+    agent: 'claude',
+    name: 'work-a',
+    limit_provider: 'anthropic',
+    plan_tier: null,
+    signed_in: 'signed_in',
+    availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+    windows: [window()],
+    credentials: [],
+    collectors: [],
+    no_limit_source: false,
+  };
+}
+
+function list(): AccountLimitsList {
+  return { now_ms: Date.now(), accounts: [account()] };
+}
+
+function json(status: number, body: unknown, type = 'application/json'): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': type } });
+}
+
+/** A fake `EventSource` the test drives; see the module documentation. */
+class FakeEventSource {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSED = 2;
+  static instances: FakeEventSource[] = [];
+
+  readonly url: string;
+  readyState = FakeEventSource.CONNECTING;
+  onerror: ((event: Event) => void) | null = null;
+  private readonly listeners = new Map<string, Array<(event: Event) => void>>();
+
+  constructor(url: string) {
+    this.url = url;
+    FakeEventSource.instances.push(this);
+  }
+
+  addEventListener(type: string, listener: (event: Event) => void): void {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+  }
+
+  close(): void {
+    this.readyState = FakeEventSource.CLOSED;
+  }
+
+  /** The server sends an event. */
+  emit(type: string, data: unknown): void {
+    this.readyState = FakeEventSource.OPEN;
+    const event = new MessageEvent(type, { data: JSON.stringify(data) });
+    for (const listener of this.listeners.get(type) ?? []) listener(event);
+  }
+
+  /** The connection fails; `giveUp` is the browser not retrying (a refused stream). */
+  fail(giveUp: boolean): void {
+    this.readyState = giveUp ? FakeEventSource.CLOSED : FakeEventSource.CONNECTING;
+    const event = new Event('error');
+    this.onerror?.(event);
+    for (const listener of this.listeners.get('error') ?? []) listener(event);
+  }
+}
+
+let listCalls = 0;
+let answer: () => Response;
+/** The refresh POSTs the page sent (AL11b), with their `X-AH-Requested-With`. */
+let refreshPosts: Array<{ path: string; requestedWith: string | null }> = [];
+let refreshAnswer: () => Response;
+
+/** Let the page's promise chains (fetch, JSON, `.then`) settle. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+}
+
+/** Render the route at `path` (which may carry a `#<account_id>` fragment). */
+function renderPage(path = '/'): void {
+  const history = createMemoryHistory();
+  history.set({ value: path });
+  render(() => (
+    <MemoryRouter history={history}>
+      <Route
+        path="/"
+        component={() => (
+          <MetaProvider>
+            <PortalAccountLimitsPage />
+          </MetaProvider>
+        )}
+      />
+    </MemoryRouter>
+  ));
+}
+
+function liveLabel(): string {
+  return screen.getByTestId('account-limits-live').textContent ?? '';
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'setTimeout', 'clearTimeout'] });
+  FakeEventSource.instances = [];
+  listCalls = 0;
+  answer = () => json(200, list());
+  vi.stubGlobal('EventSource', FakeEventSource);
+  refreshPosts = [];
+  refreshAnswer = () => json(503, { type: 'about:blank', title: 'no scheduler', status: 503 });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request =
+        input instanceof Request
+          ? input
+          : new Request(new URL(String(input), 'http://localhost'), init);
+      const path = new URL(request.url, 'http://localhost').pathname;
+      if (path.endsWith('/refresh') && request.method === 'POST') {
+        refreshPosts.push({ path, requestedWith: request.headers.get('x-ah-requested-with') });
+        return refreshAnswer();
+      }
+      if (path !== '/api/v1/account-limits') {
+        return json(404, { type: 'about:blank', title: 'not found', status: 404 });
+      }
+      listCalls += 1;
+      return answer();
+    }),
+  );
+});
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe('the account limits page', () => {
+  it('shows the sign-in notice on 401 data-auth-required, and opens no stream and no poll', async () => {
+    answer = () =>
+      json(
+        401,
+        { type: DATA_AUTH_REQUIRED_PROBLEM, title: 'Sign in required', status: 401 },
+        'application/problem+json',
+      );
+    renderPage();
+    await settle();
+
+    const notice = screen.getByTestId('account-limits-sign-in-required');
+    expect(notice.textContent).toContain('ah webui --open');
+    expect(screen.queryByTestId('account-limits-dashboard')).toBeNull();
+    expect(FakeEventSource.instances).toHaveLength(0);
+
+    await vi.advanceTimersByTimeAsync(3 * POLL_MS);
+    expect(listCalls).toBe(1);
+  });
+
+  it('polls every 60 s while the stream is down, and reopens a stream the browser gave up on', async () => {
+    renderPage();
+    await settle();
+    expect(listCalls).toBe(1);
+    expect(FakeEventSource.instances).toHaveLength(1);
+    const first = FakeEventSource.instances[0]!;
+    expect(new URL(first.url, 'http://localhost').pathname).toBe('/api/v1/account-limits/events');
+
+    first.emit('snapshot', list());
+    await settle();
+    expect(liveLabel()).toContain('Live');
+
+    // The daemon refuses the reconnect (e.g. while it restarts): the browser
+    // gives up on this stream, and the page falls back to polling.
+    first.fail(true);
+    await settle();
+    expect(liveLabel()).toContain('Updating every 60 s');
+
+    await vi.advanceTimersByTimeAsync(POLL_MS - 1);
+    expect(listCalls).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    await settle();
+    expect(listCalls).toBe(2);
+    // The poll succeeded, so the daemon answers again: a new stream is opened.
+    expect(FakeEventSource.instances).toHaveLength(2);
+    const second = FakeEventSource.instances[1]!;
+
+    second.emit('window_updated', {
+      account_id: 'claude:work-a',
+      availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+      window: window({ used_percent: 95, status: 'warning', observed_at_ms: Date.now() }),
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(liveLabel()).toContain('Live');
+    expect(screen.getByTestId('limit-window-claude-work-a-rolling_5h--percent').textContent).toBe(
+      '95%',
+    );
+
+    // Live again: no more polling.
+    await vi.advanceTimersByTimeAsync(3 * POLL_MS);
+    expect(listCalls).toBe(2);
+  });
+
+  it('keeps a stream the browser is retrying, and stops polling once it delivers again', async () => {
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', list());
+    await settle();
+
+    stream.fail(false);
+    await settle();
+    expect(liveLabel()).toContain('Updating every 60 s');
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await settle();
+    expect(listCalls).toBe(2);
+    // Still retrying: no second stream.
+    expect(FakeEventSource.instances).toHaveLength(1);
+
+    stream.emit('snapshot', list());
+    await settle();
+    expect(liveLabel()).toContain('Live');
+    await vi.advanceTimersByTimeAsync(3 * POLL_MS);
+    expect(listCalls).toBe(2);
+  });
+
+  it('turns a 401 during polling into the sign-in notice and stops polling', async () => {
+    renderPage();
+    await settle();
+    FakeEventSource.instances[0]!.fail(true);
+    await settle();
+
+    answer = () =>
+      json(
+        401,
+        { type: DATA_AUTH_REQUIRED_PROBLEM, title: 'Sign in required', status: 401 },
+        'application/problem+json',
+      );
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    await settle();
+    expect(listCalls).toBe(2);
+    expect(screen.getByTestId('account-limits-sign-in-required')).toBeTruthy();
+    expect(screen.queryByTestId('account-limits-dashboard')).toBeNull();
+    expect(FakeEventSource.instances).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(3 * POLL_MS);
+    expect(listCalls).toBe(2);
+  });
+
+  it('marks and scrolls to the card a `#<account_id>` fragment names (AL7)', async () => {
+    // jsdom lays nothing out and has no `scrollIntoView`; the spy records
+    // which element the page asked the browser to bring into view.
+    const scrolled: Element[] = [];
+    const original = Element.prototype.scrollIntoView;
+    Element.prototype.scrollIntoView = function (this: Element) {
+      scrolled.push(this);
+    };
+    try {
+      answer = () =>
+        json(200, {
+          now_ms: Date.now(),
+          accounts: [account(), { ...account(), account_id: 'claude:work-b', name: 'work-b' }],
+        });
+      renderPage('/#claude%3Awork-b');
+      await settle();
+
+      const target = screen.getByTestId('account-limits-card-claude-work-b');
+      expect(target.id).toBe('claude:work-b');
+      expect(target.getAttribute('data-focused')).toBe('true');
+      expect(
+        screen.getByTestId('account-limits-card-claude-work-a').getAttribute('data-focused'),
+      ).toBeNull();
+      expect(scrolled).toEqual([target]);
+      expect(document.activeElement).toBe(target);
+
+      // The one-second ticks re-render the page; it does not scroll again.
+      await vi.advanceTimersByTimeAsync(3_000);
+      await settle();
+      expect(scrolled).toHaveLength(1);
+    } finally {
+      Element.prototype.scrollIntoView = original;
+    }
+  });
+
+  it('refreshes a card: posts with the WebUI header, follows the stream, words a 409 (AL11b)', async () => {
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', list());
+    await settle();
+
+    const button = screen.getByRole('button', { name: 'Refresh limits of work-a (claude)' });
+    const line = screen.getByTestId('account-limits-refresh-status-claude-work-a');
+    refreshAnswer = () => json(202, { refresh_id: 'r-1', accounts: ['claude:work-a'] });
+    button.click();
+    await settle();
+    expect(refreshPosts).toEqual([
+      { path: '/api/v1/account-limits/claude%3Awork-a/refresh', requestedWith: 'webui' },
+    ]);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(line.textContent).toBe('Refreshing…');
+    // Pressing it again while it runs sends nothing.
+    button.click();
+    await settle();
+    expect(refreshPosts).toHaveLength(1);
+
+    stream.emit('refresh_started', {
+      refresh_id: 'r-1',
+      account_id: 'claude:work-a',
+      now_ms: Date.now(),
+    });
+    stream.emit('refresh_finished', {
+      refresh_id: 'r-1',
+      account_id: 'claude:work-a',
+      outcome: 'ok',
+      collector: 'anthropic.oauth_usage',
+      windows: 4,
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(button.hasAttribute('aria-disabled')).toBe(false);
+    expect(line.textContent).toBe('Refreshed from the provider API (4 windows)');
+
+    // The next press is refused: backing off, with the time it ends.
+    const until = new Date(Date.now() + 2 * 60 * MINUTE);
+    refreshAnswer = () => json(409, { reason: 'backoff', until_ms: until.getTime() });
+    button.click();
+    await settle();
+    expect(refreshPosts).toHaveLength(2);
+    const clock = `${String(until.getHours()).padStart(2, '0')}:${String(until.getMinutes()).padStart(2, '0')}`;
+    expect(line.textContent).toContain('Backing off until');
+    expect(line.textContent).toContain(clock);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    // The card is the same element throughout.
+    expect(screen.getByTestId('account-limits-refresh-claude-work-a')).toBe(button);
+  });
+
+  it('refreshes all accounts and says which were skipped (AL11b)', async () => {
+    renderPage();
+    await settle();
+    FakeEventSource.instances[0]!.emit('snapshot', list());
+    await settle();
+    refreshAnswer = () =>
+      json(202, {
+        refresh_id: 'all-1',
+        accounts: [],
+        skipped: [{ account_id: 'claude:work-a', reason: 'no_collector' }],
+      });
+    screen.getByTestId('account-limits-refresh-all').click();
+    await settle();
+    expect(refreshPosts).toEqual([
+      { path: '/api/v1/account-limits/refresh', requestedWith: 'webui' },
+    ]);
+    expect(screen.getByTestId('account-limits-refresh-all-status').textContent).toBe(
+      'No account could be refreshed now; 1 account not refreshed (each card says why)',
+    );
+    expect(screen.getByTestId('account-limits-refresh-status-claude-work-a').textContent).toBe(
+      'No refresh source yet for this account',
+    );
+  });
+
+  it('says why a refresh failed when the server runs no scheduler (AL11b)', async () => {
+    renderPage();
+    await settle();
+    screen.getByTestId('account-limits-refresh-claude-work-a').click();
+    await settle();
+    expect(screen.getByTestId('account-limits-refresh-status-claude-work-a').textContent).toBe(
+      'No refresh is possible here: refresh runs in the Agent Harbor daemon',
+    );
+  });
+});

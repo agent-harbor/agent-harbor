@@ -40,12 +40,26 @@ pub mod pull_rpc_dispatcher;
 // `ExecuteAgent` results, so a mid-run QUIC reconnect resumes the agent's work
 // instead of discarding it.
 pub mod agent_result_retention;
+// The executor side of the hosted workspace verb: a hosted task's `.ah/` state,
+// a hosted session's workspace inspection, snapshots, seek views and forks,
+// confined below the workspace root (Hosted-Tenant-Isolation §"The server's own
+// filesystem").
+pub mod executor_workspace;
 // SC7 — in-VM `LocalServices` impl that spawns the agent CLI when the
 // dispatcher routes an `ExecuteAgent` request to it.
 pub mod in_vm_local_services;
 // Self-Hosted-Fleet M5 — the executor's recording-upload token, issued by the
 // hub over the enrollment's SVID-authenticated connection.
 pub mod recording_credentials;
+// Fleet-Session-Archive FSA7 — the executor's half of resuming an archived
+// session on an enrolled executor (`ResumeAgent`).
+pub mod archived_resume_executor;
+// Fleet-Session-Archive FSA7b — the executor's half of resuming a native
+// session in its own store, in place (`ResumeAgent` with a native source).
+pub mod native_resume_executor;
+// Graph-Workflows — the executor's half of a hosted operation execution
+// (`ExecuteOperation`): runs an operation's pinned program contained.
+pub mod operation_runner;
 // LR1 — production ServiceActivator implementations.
 pub mod service_activator;
 // Durable-Execution-State-and-HA M8b — emergency safety controller: the
@@ -151,6 +165,15 @@ pub enum ServerCommands {
     /// already the agent user.
     #[command(name = "read-workspace-file", hide = true)]
     ReadWorkspaceFile(in_vm_local_services::ReadWorkspaceFileArgs),
+    /// Internal helper: perform one hosted workspace operation (JSON on
+    /// stdin, JSON on stdout).
+    ///
+    /// The executor daemon runs it through `drop-privs-exec` (Unix) or
+    /// `run-as-user` (Windows) so a tenant's workspace operation runs as the
+    /// session's own identity, never with the daemon's privilege
+    /// (`specs/Executor-Enrollment.md` §6.9).
+    #[command(name = "workspace-op", hide = true)]
+    WorkspaceOp(executor_workspace::WorkspaceOpArgs),
     /// SC22 C2 — Install the unified Agent Harbor server as a macOS
     /// LaunchAgent (per-user) or LaunchDaemon (system-wide). Copies
     /// `com.agent-harbor.server.plist` into the matching launchd
@@ -187,7 +210,9 @@ pub enum ServerCommands {
 impl ServerArgs {
     pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
-            Some(ServerCommands::Start(args)) => apply_server_start_defaults(args).run().await,
+            Some(ServerCommands::Start(args)) => {
+                apply_server_start_defaults(with_server_config(args, config)).run().await
+            }
             Some(ServerCommands::ExecutorGateway(args)) => args.run_executor_gateway().await,
             Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
@@ -198,6 +223,7 @@ impl ServerArgs {
             Some(ServerCommands::NativeSessionEvents(args)) => args.run().await,
             Some(ServerCommands::CollectOutputFiles(args)) => args.run().await,
             Some(ServerCommands::ReadWorkspaceFile(args)) => args.run().await,
+            Some(ServerCommands::WorkspaceOp(args)) => args.run().await,
             #[cfg(target_os = "macos")]
             Some(ServerCommands::Install(args)) => args.run().await,
             Some(ServerCommands::Autostart(args)) => args.run(json).await,
@@ -210,9 +236,24 @@ impl ServerArgs {
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.
-            None => apply_server_start_defaults(self.access_point).run().await,
+            None => {
+                apply_server_start_defaults(with_server_config(self.access_point, config))
+                    .run()
+                    .await
+            }
         }
     }
+}
+
+/// Hand `ah server start` the server keys of the configuration `ah` loaded
+/// (global `--config` included), so the REST stack applies them exactly as
+/// `ah-rest-server --config` applies its TOML file's.
+fn with_server_config(
+    mut args: AccessPointArgs,
+    config: &crate::config::ConfigResult,
+) -> AccessPointArgs {
+    args.server_llm_proxy = Some(crate::llm_proxy_client::server_llm_proxy_section(config));
+    args
 }
 
 /// Fill in SC2 defaults so `ah server start` boots a complete loopback

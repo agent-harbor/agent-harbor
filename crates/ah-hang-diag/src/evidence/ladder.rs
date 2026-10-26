@@ -210,6 +210,27 @@ pub struct StallReminder {
     /// always [`StallDelivery::Monitor`]: reminders go to the queue whatever
     /// delivered the conclusion.
     pub diagnosis: StallConclusion,
+    /// Whether the command this reminder is about is one **Agent Harbor
+    /// owns**: the `auto_background` takeover detached it from the agent's
+    /// tool call and the session's background manager now holds its tree.
+    ///
+    /// Not what delivered the reminder — that is always the queue — but what
+    /// a reader can *do* about the command. A taken-over one can be inspected,
+    /// typed into and killed, so its reminder names
+    /// `ah agent pty-snapshot|send-keys|kill|list-background` in its
+    /// `follow_up`: a reader whose context no longer holds the
+    /// `[AH-ANTI-HALT]` block gets the command's id back from every reminder.
+    /// A command that merely *resolved* to `auto_background` and was never
+    /// detached (no transport, a refused manager, a takeover that failed) is
+    /// still the agent's, and its reminder must not advertise commands for a
+    /// process nothing owns.
+    ///
+    /// Set by the owner of the takeover, on success
+    /// (`AntiHaltingMonitor::record_taken_over`). `#[serde(default)]` keeps a
+    /// record written before this field readable; it reads as `false`, the
+    /// conservative answer.
+    #[serde(default)]
+    pub background_managed: bool,
     /// Which reminder this is for the command: 1 for the first.
     pub reminder: u32,
     /// How long after this reminder the next one is due, if the command is
@@ -343,6 +364,7 @@ mod tests {
         assert!(
             !LadderEvent::Reminded(StallReminder {
                 diagnosis: conclusion.clone(),
+                background_managed: false,
                 reminder: 1,
                 next_in: Duration::from_secs(120),
             })

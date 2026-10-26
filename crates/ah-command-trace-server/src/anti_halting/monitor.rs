@@ -81,12 +81,12 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_cha
 use std::time::{Duration, Instant};
 
 use ah_hang_diag::{
-    ArtifactStore, BlockedCategory, Classification, DiagError, DiagnosisOutcome, DiagnosisProgress,
-    DiagnosisRequest, DiagnosticLevel, HangDiagnosticEngine, HangEvidenceBundle, OutputSample,
-    StallConclusion, StallDelivery, StallReminder, StallSubject, Verdict,
-    redact_evidence_bundle_with,
+    ArtifactStore, BehaviourConclusion, BehaviourPattern, BlockedCategory, Classification,
+    DiagError, DiagnosisOutcome, DiagnosisProgress, DiagnosisRequest, DiagnosticLevel,
+    HangDiagnosticEngine, HangEvidenceBundle, OutputSample, StallConclusion, StallDelivery,
+    StallReminder, StallSubject, Verdict, redact_evidence_bundle_with,
 };
-use ah_loop_detector::{AgentAction, LoopDetector};
+use ah_loop_detector::{AgentAction, LoopDetector, TestResult};
 use ah_output_guard::{OutputGuard, OutputSummary};
 use ah_stall_detector::{StallDetector, StallType, WorkspaceState};
 use thiserror::Error;
@@ -251,6 +251,13 @@ struct MonitoredProcess {
 
     /// The diagnosis running for this command, if any.
     diagnosis: Option<InFlightDiagnosis>,
+
+    /// The `auto_background` takeover detached this command from the agent
+    /// and the session's background manager owns its tree
+    /// ([`AntiHaltingMonitor::record_taken_over`]). Carried on every
+    /// reminder, which is what decides whether the reminder may name the
+    /// commands that drive a background process.
+    taken_over: bool,
 }
 
 impl MonitoredProcess {
@@ -274,6 +281,7 @@ impl MonitoredProcess {
             output_counter: Arc::new(AtomicU64::new(0)),
             output_tail: VecDeque::with_capacity(OUTPUT_TAIL_BYTES),
             diagnosis: None,
+            taken_over: false,
         }
     }
 
@@ -382,6 +390,40 @@ pub struct AntiHaltingMonitor {
     /// How the next conclusion reaches the agent, as the monitor's owner
     /// resolved it ([`super::ProcessTimeouts::resolve`]).
     stall_delivery: StallDelivery,
+
+    /// The loop pattern currently **standing** for this monitor, if one is:
+    /// what [`Self::check_loop_detection`] last published as a conclusion.
+    ///
+    /// The detector keeps answering with the same pattern on every check for
+    /// as long as its history holds the repeats, so without this a consumer
+    /// would get one notification per check. A conclusion is emitted when a
+    /// pattern becomes standing (or changes to a different one) and a
+    /// clearing when the detector stops seeing one — the exactly-once and
+    /// retraction contract of `specs/Agent-Notification-Channel.md` § "1.
+    /// Halting and stall detection", enforced here rather than left to each
+    /// consumer.
+    standing_loop: Option<BehaviourPattern>,
+
+    /// The thinking-stall pattern currently standing, as [`Self::standing_loop`].
+    standing_thinking_stall: Option<BehaviourPattern>,
+
+    /// Whether the `[anti_halting.thinking_stall] warning_timeout` advisory
+    /// has already been logged for the current baseline, so a check every
+    /// sampling interval does not repeat it.
+    stall_warning_logged: bool,
+
+    /// When the thinking-stall detector last saw the agent **do** anything
+    /// (a model turn or a file read); `None` until it has.
+    ///
+    /// A thinking stall is the agent still working and getting nowhere. An
+    /// agent that has gone quiet altogether is the `complete_stall` case,
+    /// which is deliberately not published because it cannot be told from a
+    /// session idling between human turns — and the same objection applies
+    /// to a session whose agent made ten tool calls and then stopped while
+    /// its human went to lunch. So a conclusion needs activity in the last
+    /// `[anti_halting.thinking_stall] warning_timeout`: recent enough that
+    /// somebody is still working.
+    last_activity: Option<Instant>,
 }
 
 impl AntiHaltingMonitor {
@@ -413,6 +455,10 @@ impl AntiHaltingMonitor {
             engine,
             clock: Arc::new(SystemClock),
             stall_delivery: StallDelivery::Monitor,
+            standing_loop: None,
+            standing_thinking_stall: None,
+            stall_warning_logged: false,
+            last_activity: None,
         }
     }
 
@@ -510,6 +556,27 @@ impl AntiHaltingMonitor {
     #[must_use]
     pub fn active_command_id(&self) -> Option<&str> {
         self.active_process.as_ref().map(|p| p.command_id.as_str())
+    }
+
+    /// Record that the monitored command was **taken over**: the
+    /// `auto_background` transport detached it from the agent's tool call and
+    /// the session's background manager owns its tree.
+    ///
+    /// The owner of the takeover calls this on success (`ah_agents`'
+    /// `LiveCommands::deliver_in_band`), and it is what lets the reminders
+    /// that follow name the commands that drive a background process. A
+    /// command that merely resolved to `auto_background` and was never
+    /// detached — no transport, a manager that refused, a takeover that
+    /// failed — is still the agent's, and its reminders say nothing about a
+    /// process nothing owns.
+    ///
+    /// Returns whether a command was being monitored to record it against.
+    pub fn record_taken_over(&mut self) -> bool {
+        let Some(process) = self.active_process.as_mut() else {
+            return false;
+        };
+        process.taken_over = true;
+        true
     }
 
     /// Starts monitoring a command execution.
@@ -1106,10 +1173,13 @@ impl AntiHaltingMonitor {
             return Err(MonitorError::NotConcluded);
         };
         let subject = conclusion.subject.clone();
+        let stalled_for = conclusion.stalled_for;
+        // Whether the command is one Agent Harbor owns, which decides
+        // whether this reminder may name the commands that drive a background
+        // process or only its evidence bundle.
+        let background_managed = process.taken_over;
         let concluded_at = *process.concluded_at.get_or_insert(now);
-        let running_for = conclusion
-            .stalled_for
-            .saturating_add(now.saturating_duration_since(concluded_at));
+        let running_for = stalled_for.saturating_add(now.saturating_duration_since(concluded_at));
 
         redact_evidence_bundle_with(&mut bundle, &redaction);
         let bundle_path = persist_evidence(&evidence_dir, store_artifacts, &bundle, &subject);
@@ -1125,6 +1195,7 @@ impl AntiHaltingMonitor {
                 running_for,
                 StallDelivery::Monitor,
             ),
+            background_managed,
             reminder: number,
             next_in,
         };
@@ -1273,6 +1344,36 @@ impl AntiHaltingMonitor {
         Ok(conclusion)
     }
 
+    /// Records a command the agent ran, for loop detection, **without**
+    /// starting process monitoring.
+    ///
+    /// [`Self::start_command`] records the same action for the one command a
+    /// monitor watches. A loop, though, is a property of the **session**: a
+    /// monitor that watches one command sees one command and can never
+    /// detect a repeat. The live monitor therefore keeps one further
+    /// monitor for the session's behavioural detectors and feeds it every
+    /// command the agent ran through this
+    /// (`ah_agents::command_trace_bridge::live_anti_halting`).
+    pub fn record_command_action(&mut self, command: impl Into<String>) {
+        if self.config.loop_detection {
+            self.loop_detector.record_action(AgentAction::command(command.into()));
+        }
+    }
+
+    /// Records a test execution and its outcome, for loop detection
+    /// (`specs/Agent-Anti-Halting.md` § "Agent Loop Detector": "Same test
+    /// failures — >2 runs with identical output").
+    ///
+    /// `test` names the **test command**, not an individual test case: what
+    /// the substrate observes is the command the agent ran and the exit code
+    /// it ended with, and parsing each runner's output for case names would
+    /// be guessing at text the command printed.
+    pub fn record_test_run(&mut self, test: impl Into<String>, result: TestResult) {
+        if self.config.loop_detection {
+            self.loop_detector.record_action(AgentAction::test_run(test.into(), result));
+        }
+    }
+
     /// Records a file read operation for loop/stall detection.
     pub fn record_file_read(&mut self, path: impl Into<String>) {
         let path = path.into();
@@ -1283,19 +1384,46 @@ impl AntiHaltingMonitor {
 
         if self.config.stall_detection {
             self.stall_detector.record_file_read(&path);
+            self.last_activity = Some(Instant::now());
         }
     }
 
-    /// Records an API call for stall detection.
+    /// Records an API call for stall detection — one model turn
+    /// (`analysis_paralysis` is "API calls but no file changes").
+    ///
+    /// `[anti_halting.thinking_stall] track_tool_call_rate = false` turns
+    /// this into a no-op.
     pub fn record_api_call(&mut self) {
-        if self.config.stall_detection {
+        if self.config.stall_detection && self.config.behaviour.track_tool_call_rate {
             self.stall_detector.record_api_call();
+            self.last_activity = Some(Instant::now());
         }
     }
 
-    /// Records a file write operation for stall detection.
+    /// Records a file the agent **changed**: the thrashing tracker's input,
+    /// and the boundary every loop pattern is measured against.
+    ///
+    /// For the loop detector a write is not a pattern of its own — no number
+    /// of writes is a loop — it is the evidence that the agent got
+    /// somewhere, which ends the run of repeats a loop is counted over
+    /// (`ah_loop_detector::ActionHistory::since_last_change`;
+    /// `specs/Agent-Anti-Halting.md` § "Agent Loop Detector": a `read_loop`
+    /// is the same file read "without edits", and the `command_loop`
+    /// evidence reads "No code changes between runs"). Without it
+    /// `edit → cargo build` repeated reads as a command loop, which is a
+    /// false positive in a class-1 line the agent is made to read.
+    ///
+    /// `[anti_halting.thinking_stall] track_file_edits = false` withholds it
+    /// from the **stall** detector, whose baseline it moves; the loop
+    /// detector still sees it, because that key is about what counts as
+    /// progress for the stall timeout, not about whether a repeat was
+    /// interrupted.
     pub fn record_file_write(&mut self, path: impl Into<String>) {
-        if self.config.stall_detection {
+        let path = path.into();
+        if self.config.loop_detection {
+            self.loop_detector.record_action(AgentAction::file_write(&path));
+        }
+        if self.config.stall_detection && self.config.behaviour.track_file_edits {
             self.stall_detector.record_file_write(path);
         }
     }
@@ -1305,6 +1433,51 @@ impl AntiHaltingMonitor {
         if self.config.stall_detection {
             self.stall_detector.update(state);
         }
+    }
+
+    /// Feed the thinking-stall detector the session's **cumulative** progress
+    /// counters, which is how its baseline moves.
+    ///
+    /// `files_written` is every file the session has written so far,
+    /// `output_bytes` every byte of command output it has produced, and
+    /// `last_command` the last command it ran. The detector resets its
+    /// baseline when any of the three changes
+    /// (`WorkspaceState::has_meaningful_change_from`), which is the whole
+    /// definition of "meaningful progress" here: something was written,
+    /// something was printed, or a new command was run. Deliberation on its
+    /// own — model turns and file reads — changes none of them, which is
+    /// what lets the timeout run out.
+    ///
+    /// The counters are passed rather than a [`WorkspaceState`] so that the
+    /// *policy* stays here: `[anti_halting.thinking_stall]
+    /// track_file_edits = false` withholds the write counter, so writes stop
+    /// resetting the baseline. They deliberately do **not** carry the model
+    /// turns or reads the detector counts itself
+    /// ([`Self::record_api_call`], [`Self::record_file_read`]): `update`
+    /// would accumulate the same cumulative delta again on every call.
+    pub fn update_workspace_progress(
+        &mut self,
+        files_written: usize,
+        output_bytes: u64,
+        last_command: Option<&str>,
+    ) {
+        if !self.config.stall_detection {
+            return;
+        }
+        let mut state = WorkspaceState::new().with_output_bytes(output_bytes);
+        if self.config.behaviour.track_file_edits {
+            state = state.with_files_modified(files_written);
+        }
+        if let Some(command) = last_command {
+            state = state.with_last_action(command);
+        }
+        self.stall_detector.update(state);
+    }
+
+    /// How long the thinking-stall detector has seen no meaningful change.
+    #[must_use]
+    pub fn time_since_meaningful_change(&self) -> Duration {
+        self.stall_detector.time_since_meaningful_change()
     }
 
     /// Checks for loop patterns in command history.
@@ -1317,36 +1490,76 @@ impl AntiHaltingMonitor {
             return None;
         }
 
-        if let Some(pattern) = self.loop_detector.detect() {
-            // Emit event
-            let (pattern_type, count, pattern_str) = match &pattern {
-                ah_loop_detector::LoopPattern::CommandLoop { command, count } => {
-                    ("command_loop", *count, command.clone())
-                }
-                ah_loop_detector::LoopPattern::ReadLoop { path, count } => {
-                    ("read_loop", *count, path.to_string_lossy().to_string())
-                }
-                ah_loop_detector::LoopPattern::TestLoop {
-                    test_name, count, ..
-                } => ("test_loop", *count, test_name.clone()),
-                ah_loop_detector::LoopPattern::Oscillation { pattern, cycles } => {
-                    ("oscillation", *cycles, pattern.join(" -> "))
-                }
-            };
+        // `specs/Agent-Anti-Halting.md` § "Agent Loop Detector" counts
+        // "same test **failures**": a test command run again after it
+        // passed is a check, not a loop, and the agent would be told off for
+        // the one thing that proves it made progress.
+        let detected = self.loop_detector.detect().filter(|pattern| {
+            !matches!(
+                pattern,
+                ah_loop_detector::LoopPattern::TestLoop { last_result, .. }
+                    if last_result.is_passed()
+            )
+        });
+        let Some(pattern) = detected else {
+            // The agent did something else: whatever stood no longer holds.
+            if let Some(standing) = self.standing_loop.take() {
+                self.event_emitter.emit(AntiHaltingEvent::LoopCleared {
+                    pattern_type: standing.code().to_string(),
+                    timestamp_secs: current_timestamp(),
+                });
+            }
+            return None;
+        };
 
-            self.event_emitter.emit(AntiHaltingEvent::loop_detected(
-                pattern_type,
-                count,
-                &pattern_str,
-            ));
+        let (behaviour, count, pattern_str) = match &pattern {
+            ah_loop_detector::LoopPattern::CommandLoop { command, count } => {
+                (BehaviourPattern::CommandLoop, *count, command.clone())
+            }
+            ah_loop_detector::LoopPattern::ReadLoop { path, count } => (
+                BehaviourPattern::ReadLoop,
+                *count,
+                path.to_string_lossy().to_string(),
+            ),
+            ah_loop_detector::LoopPattern::TestLoop {
+                test_name, count, ..
+            } => (BehaviourPattern::TestLoop, *count, test_name.clone()),
+            ah_loop_detector::LoopPattern::Oscillation { pattern, cycles } => {
+                (BehaviourPattern::Oscillation, *cycles, pattern.join(" -> "))
+            }
+        };
 
-            let feedback = feedback_from_loop_pattern(&pattern);
-            self.emit_feedback_event(&feedback);
-
-            return Some(feedback);
+        // One conclusion per standing pattern. The detector answers with the
+        // same pattern on every check while the repeats are in its history;
+        // a consumer must not turn that into a line per check.
+        if self.standing_loop != Some(behaviour) {
+            if self.standing_loop.is_some() {
+                // A different pattern now stands: retract the old one before
+                // the new conclusion, so no consumer holds two at once.
+                if let Some(previous) = self.standing_loop.take() {
+                    self.event_emitter.emit(AntiHaltingEvent::LoopCleared {
+                        pattern_type: previous.code().to_string(),
+                        timestamp_secs: current_timestamp(),
+                    });
+                }
+            }
+            self.standing_loop = Some(behaviour);
+            self.event_emitter.emit(AntiHaltingEvent::LoopDetected {
+                pattern_type: behaviour.code().to_string(),
+                repetition_count: count,
+                pattern: pattern_str,
+                conclusion: Some(BehaviourConclusion::loop_pattern(
+                    behaviour,
+                    u32::try_from(count).unwrap_or(u32::MAX),
+                )),
+                timestamp_secs: current_timestamp(),
+            });
         }
 
-        None
+        let feedback = feedback_from_loop_pattern(&pattern);
+        self.emit_feedback_event(&feedback);
+
+        Some(feedback)
     }
 
     /// Checks for stall patterns in agent activity.
@@ -1359,26 +1572,95 @@ impl AntiHaltingMonitor {
             return None;
         }
 
-        if let Some(stall) = self.stall_detector.detect_stall() {
-            // Emit event
-            let (stall_type, duration) = match &stall {
-                StallType::CompleteStall { duration_secs } => ("complete_stall", *duration_secs),
-                StallType::AnalysisParalysis { duration_secs, .. } => {
-                    ("analysis_paralysis", *duration_secs)
-                }
-                StallType::ResearchLoop { duration_secs, .. } => ("research_loop", *duration_secs),
-                StallType::Thrashing { duration_secs, .. } => ("thrashing", *duration_secs),
-            };
-
-            self.event_emitter.emit(AntiHaltingEvent::stall_detected(stall_type, duration));
-
-            let feedback = feedback_from_stall(&stall);
-            self.emit_feedback_event(&feedback);
-
-            return Some(feedback);
+        // `[anti_halting.thinking_stall] warning_timeout`: an advisory in the
+        // monitor's log, never a notification — the spec's warning threshold
+        // "emits an advisory but does not intervene yet".
+        let elapsed = self.stall_detector.time_since_meaningful_change();
+        if elapsed >= self.config.behaviour.stall_warning_timeout
+            && elapsed < self.config.stall_timeout
+            && !self.stall_warning_logged
+        {
+            self.stall_warning_logged = true;
+            tracing::warn!(
+                component = "ah-command-trace-server",
+                operation = "anti_halting_thinking_stall",
+                elapsed_secs = elapsed.as_secs(),
+                stall_timeout_secs = self.config.stall_timeout.as_secs(),
+                "the agent has made no meaningful progress for longer than \
+                 [anti_halting.thinking_stall] warning_timeout"
+            );
+        }
+        if elapsed < self.config.behaviour.stall_warning_timeout {
+            self.stall_warning_logged = false;
         }
 
-        None
+        // A thinking stall is the agent **still working** and getting
+        // nowhere. With no activity in the last `warning_timeout` there is
+        // nobody to tell off: that is either the `complete_stall` case
+        // (never published, see below) or a session waiting on its human,
+        // and the two are indistinguishable from here.
+        let working = self
+            .last_activity
+            .is_some_and(|at| at.elapsed() < self.config.behaviour.stall_warning_timeout);
+        let Some(stall) = self.stall_detector.detect_stall().filter(|_| working) else {
+            // Meaningful progress resumed: whatever stood no longer holds.
+            if let Some(standing) = self.standing_thinking_stall.take() {
+                self.event_emitter.emit(AntiHaltingEvent::StallCleared {
+                    stall_type: standing.code().to_string(),
+                    timestamp_secs: current_timestamp(),
+                });
+            }
+            return None;
+        };
+
+        let (behaviour, duration) = match &stall {
+            StallType::CompleteStall { duration_secs } => {
+                (BehaviourPattern::CompleteStall, *duration_secs)
+            }
+            StallType::AnalysisParalysis { duration_secs, .. } => {
+                (BehaviourPattern::AnalysisParalysis, *duration_secs)
+            }
+            StallType::ResearchLoop { duration_secs, .. } => {
+                (BehaviourPattern::ResearchLoop, *duration_secs)
+            }
+            StallType::Thrashing { duration_secs, .. } => {
+                (BehaviourPattern::Thrashing, *duration_secs)
+            }
+        };
+
+        if self.standing_thinking_stall != Some(behaviour) {
+            if let Some(previous) = self.standing_thinking_stall.take() {
+                self.event_emitter.emit(AntiHaltingEvent::StallCleared {
+                    stall_type: previous.code().to_string(),
+                    timestamp_secs: current_timestamp(),
+                });
+            }
+            self.standing_thinking_stall = Some(behaviour);
+            // `complete_stall` is detected and logged but **never published**.
+            // It means the detector saw no activity at all since its
+            // baseline, and that is indistinguishable from a session idling
+            // between human turns — the recorder cannot tell a thinking agent
+            // that went quiet from a person who has not typed yet. Every
+            // other classification rests on activity the detector actually
+            // observed (model turns, reads, write/delete cycles), so it says
+            // something about the agent rather than about the silence. An
+            // agent process that really died ends its recording, which the
+            // session's own terminal events report.
+            let conclusion = (behaviour != BehaviourPattern::CompleteStall).then(|| {
+                BehaviourConclusion::thinking_stall(behaviour, Duration::from_secs(duration))
+            });
+            self.event_emitter.emit(AntiHaltingEvent::StallDetected {
+                stall_type: behaviour.code().to_string(),
+                duration_secs: duration,
+                conclusion,
+                timestamp_secs: current_timestamp(),
+            });
+        }
+
+        let feedback = feedback_from_stall(&stall);
+        self.emit_feedback_event(&feedback);
+
+        Some(feedback)
     }
 
     /// Takes any pending feedback that should be injected into the agent's context.
@@ -1394,6 +1676,14 @@ impl AntiHaltingMonitor {
     /// and is taking corrective action.
     pub fn clear_loop_history(&mut self) {
         self.loop_detector.clear();
+        // Nothing stands once the history is gone, and the next check must be
+        // able to conclude afresh rather than believe a pattern still holds.
+        if let Some(standing) = self.standing_loop.take() {
+            self.event_emitter.emit(AntiHaltingEvent::LoopCleared {
+                pattern_type: standing.code().to_string(),
+                timestamp_secs: current_timestamp(),
+            });
+        }
     }
 
     /// Resets the stall detector baseline.
@@ -1402,6 +1692,14 @@ impl AntiHaltingMonitor {
     /// or when external events indicate the agent should get a fresh start.
     pub fn reset_stall_baseline(&mut self) {
         self.stall_detector.reset_baseline();
+        self.stall_warning_logged = false;
+        self.last_activity = None;
+        if let Some(standing) = self.standing_thinking_stall.take() {
+            self.event_emitter.emit(AntiHaltingEvent::StallCleared {
+                stall_type: standing.code().to_string(),
+                timestamp_secs: current_timestamp(),
+            });
+        }
     }
 
     /// Pauses the stall watchdog for a planned rate/usage-limit wait-out

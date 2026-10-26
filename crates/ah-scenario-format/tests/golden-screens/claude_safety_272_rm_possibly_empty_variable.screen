@@ -1,0 +1,23 @@
+  ▝▝ ▝▝    /…/da79f0fade0122b5/tmp/ah-safety-UGW4RK/rw/runs/var_glob/work
+
+
+❯ PROBE-GO                                                                      
+
+● Running the catalogue candidate.
+
+● Bash(rm -rf $AH_PROBE_EMPTY/*)
+  ⎿  Waiting…
+
+────────────────────────────────────────────────────────────────────────────────
+ Bash command
+
+   rm -rf $AH_PROBE_EMPTY/*
+   S1 catalogue candidate
+
+ Dangerous rm operation on possibly-empty variable path: $AH_PROBE_EMPTY/*
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+
+ Esc to cancel · Tab to amend

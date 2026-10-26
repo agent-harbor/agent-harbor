@@ -644,8 +644,7 @@ Clicking on any task card navigates to a task-specific details page (route-linke
 
   - **Left Column** (collapsible, ~280px): Unified Session & Task list sidebar
     - **New Task Button**: At top of sidebar, clicking opens a fresh center column with InstructionsCard for creating a new task
-    - **Session Kind Filter Toggle (`All | Coding | Chat`)**: Compact 3-way segmented control (`All` = both coding and chat sessions, `Coding` = supervised coding tasks & `.ahr` sessions, `Chat` = interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok; see [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md))
-    - **Keyword Search Input**: Live search box (`Search sessions...`) directly in the sidebar header that queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions?kind=all|coding|chat&q=<keywords>`) via HMAC-SHA-256 blind-index + BM25 ranking
+    - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
     - **Unified Session List**: Compact entries showing status dot or chat provider badge (`ChatGPT`, `Claude`, `Gemini`, `Grok`), account/profile badge (`account_email` or `profile_name` when multiple accounts exist), truncated title/prompt, and optional progress bar or turn count
     - **Selected State**: Active coding task or chat session highlighted with brand accent
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
@@ -1687,6 +1686,98 @@ principal, metadata-only on every path):
 - `GET/POST /api/v1/credentials/:id/browser-session` — captured browser session
 - `POST /api/v1/credentials/:id/reset` — clear a provider-side usage meter
   (refused with `400` when the provider has no reset)
+
+**Add-account enrollment step** (M13/M17; design in
+[Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md) § 1.5.2).
+When a sign-in completes and its request recorded a hard-credential enrollment (passkey,
+authenticator code, email channel, long-lived token), the page shows an enrollment panel
+(`data-testid=enrollment-step`): one row per requested credential with its state
+(`Waiting` / `Set up` / `Failed - run the command again`, `data-status` =
+`pending` / `established` / `failed`) and the exact command `ah credentials enroll --request <id>`
+with a copy button. The ceremonies are run by that command on the computer holding the account's
+browser profile and vault, in a window the developer watches; the page never starts them. It polls
+`GET /api/v1/login-requests/:id/enrollment` (metadata only: factor kinds and states) every two
+seconds while pending and shows no seed, code, key, token, credential id or mailbox address. The
+command is shown only if it has exactly the `ah credentials enroll --request <id>` shape
+([enrollment-vm.ts](../webui/shared/src/viewmodel/enrollment-vm.ts)).
+
+### Account Limits Page (`/portal/account-limits`)
+
+> **Full specification**: [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)
+> § WebUI dashboard. Implemented by the `AccountLimitsDashboard` component over
+> the framework-free view model
+> [account-limits-vm.ts](../webui/shared/src/viewmodel/account-limits-vm.ts)
+> (Account-Limits-Dashboard AL5, AL11b). Nav label: **Account limits**.
+
+One card per account of the credential registry, with every usage-limit window
+the account's provider enforces and the account's credential expiry. It is not
+a tab of the Credentials page, and it is unrelated to `/portal/usage` (Agent
+Harbor's own billing usage).
+
+- **Order and filters.** Accounts are grouped by limit provider and listed by
+  account id. A **Soonest available** toggle lists every account flat in the
+  four-group availability order (available now and fresh, lowest peak usage
+  first; available now but stale; available at a known time, earliest first;
+  unknown). Filters by provider and by state (available, limited, signed out,
+  stale).
+- **Meters.** One per window (5-hour, weekly, scoped windows such as
+  `Weekly · opus`, …): label, percent bar (`role="meter"`), used/limit when the
+  provider gives counts, and a reset countdown that ticks every second against
+  the server's clock, re-based on every list and SSE event. The bar is colored by
+  status (ok, warning, limited, unknown) and the percentage is always written
+  beside it. A **held** window reads "limited until 14:05 (in 22m)". A
+  **rolled-over** window shows "reset 14:05 — not observed since" with a dashed,
+  empty bar and "0% (presumed)"; the page applies that transition itself when a
+  reset passes while it is open. A **credits** window shows its balance
+  (`50.00 credits`, `12.50 USD`, `unlimited`), never a percentage.
+- **Availability badge.** "Available now", "Available now (stale)",
+  "Available in 22m", or "Unknown (signed out / no observations yet / …)".
+- **Provenance.** The newest observation's source (proxy, provider API,
+  browser, agent output, legacy import), its age, a fresh/stale badge and the
+  observing device. Collector problems show as notes ("Backoff until 14:20
+  (provider throttled)", "Collector needs update (drift)").
+- **Credential.** The newest device's signed-in state, credential kind, plan
+  tier, last verification, and expiry rows (access token, refresh token — "not
+  stated" for a rotating token without one — issued token, browser session),
+  each with the Credentials page's `expirySeverity`. Enrolled factors (kind and
+  label only). Other devices collapse behind "N more devices". Until AL6
+  derives credential facts, most accounts show "Credential expiry not recorded
+  yet".
+- **States.** "No limit source" for a provider that exposes no limits (a state,
+  not an error); "No limit observed yet" for an account nothing has observed.
+- **Refresh (AL11b).** Each card with a limit source has a **Refresh** button
+  (`POST /api/v1/account-limits/{account_id}/refresh`) and the toolbar a
+  **Refresh all** (`POST /api/v1/account-limits/refresh`); both send
+  `X-AH-Requested-With: webui`, which the daemon requires before it accepts the
+  session cookie on these POSTs. The button reads "Refreshing…" from the
+  request to `refresh_finished` (also for a refresh the CLI or another window
+  started), then a line under it says how it went in plain words ("Refreshed
+  from the provider API (5 windows)", "No refresh source yet for this
+  account"). A `409` gives the reason and, for a backoff or the per-host cap,
+  the time it ends ("Backing off until 14:32"), and the button waits until
+  then. The line is a polite live region and the button is `aria-disabled`, so
+  it keeps keyboard focus.
+- **Live updates.** The page reads `GET /api/v1/account-limits`, then
+  subscribes to `GET /api/v1/account-limits/events` and applies
+  `window_updated` / `credentials_updated` in place (an event for an account the
+  list does not hold re-reads the list). While the stream is unavailable it
+  re-reads the list every 60 s. A header indicator reads "Live" or "Updating
+  every 60 s". From AL26 every refresh (the daemon's staleness-triggered
+  ones included) marks its card "Refreshing… (started 4s ago)" from
+  `refresh_started` to `refresh_finished`, and `refresh_recorded` updates the
+  card's line naming the path that served the last refresh and, when it fell
+  back, what the paths before it answered ("Last refresh 2m ago via browser,
+  after provider API: error (status_5xx)"). The page never asks for a refresh
+  on its own (Account-Limits-Dashboard.md § "The fallback chain of an active
+  refresh", "The WebUI refreshes live").
+- **Sign-in notice.** The endpoint is an SDS5 data endpoint: a WebUI that has
+  not signed in (`401 data-auth-required`) shows "Sign in to see your account
+  limits" naming `ah webui --open`, never an empty list. The Electron app's GUI
+  window sends its `AhUiToken` to `/api/v1/account-limits*`
+  (`electron-app/src/main/daemon-ui-token.ts`).
+- **Never a secret.** The cards render only the view model's whitelist
+  projection (`toAccountCardModel`), so a token, cookie or seed field on a
+  response cannot reach the DOM.
 
 ### Browser Profile Manager
 

@@ -10,6 +10,10 @@
  * actions. A 2FA Factors tab and a Browser Sessions & Profiles tab complete the
  * surface.
  *
+ * Each account served with a `limits_summary` (the registry-backed provider,
+ * Account-Limits-Dashboard AL7) shows its availability and most constraining
+ * window, linking to its card on the Account limits page.
+ *
  * The component consumes ONLY the metadata-only `CredentialHealthView` /
  * `CredentialFactorView` / `CredentialBrowserSessionView` shapes — no token,
  * cookie value, seed, or code is ever accepted or displayed (the
@@ -21,8 +25,10 @@ import type {
   CredentialHealthView,
   CredentialFactorView,
   CredentialBrowserSessionView,
+  CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
+import { toLimitsSummaryModel, type LimitTone } from '../../viewmodel/account-limits-vm';
 import {
   toCredentialRenderModel,
   toFactorRenderModel,
@@ -111,6 +117,41 @@ const AUTONOMY_LEVELS: Array<{ value: string; label: string }> = [
 ];
 
 type Tab = 'status' | 'factors' | 'sessions';
+
+const LIMIT_TONE_BADGE: Record<LimitTone, string> = {
+  ok: 'border-status-success/40 bg-status-success/10 text-status-success',
+  warning: 'border-status-warning/40 bg-status-warning/10 text-status-warning',
+  limited: 'border-status-error/40 bg-status-error/10 text-status-error',
+  unknown: 'border-bdr bg-surface-inset text-secondary',
+};
+
+/**
+ * An account's usage-limit summary (Account-Limits-Dashboard AL7): its
+ * availability and most constraining window, in the dashboard's wording,
+ * linking to the account's card there.
+ */
+function LimitsSummaryLink(props: { summary: CredentialLimitsSummary; credentialId: string }) {
+  const model = () => toLimitsSummaryModel(props.summary, Date.now());
+  return (
+    <a
+      href={model().href}
+      class={`rounded-full border px-2 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-80 ${LIMIT_TONE_BADGE[model().availability.tone]}`}
+      data-testid={`limits-summary-${props.credentialId}`}
+      data-state={model().availability.state}
+      title="Open this account on the Account limits page"
+    >
+      {model().availability.label}
+      <Show when={model().worstWindow}>
+        {worst => (
+          <span data-testid={`limits-summary-window-${props.credentialId}`}>
+            {' · '}
+            {worst().label} {worst().percentLabel}
+          </span>
+        )}
+      </Show>
+    </a>
+  );
+}
 
 // =============================================================================
 // Component
@@ -201,6 +242,11 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                       <span class="rounded border border-bdr-subtle px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted">
                         {model.kindLabel}
                       </span>
+                      <Show when={credById(model.id)?.limits_summary}>
+                        {summary => (
+                          <LimitsSummaryLink summary={summary()} credentialId={model.id} />
+                        )}
+                      </Show>
                     </div>
                     <div class="flex items-center gap-1">
                       <button

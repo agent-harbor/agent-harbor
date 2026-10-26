@@ -566,6 +566,42 @@ pub struct SessionListSnapshot {
     pub(crate) persisted_agent_config_states: HashMap<String, PersistedAgentConfigState>,
 }
 
+/// The priority a session created from `request` starts at
+/// (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle).
+///
+/// The request's own level wins. Without one, a session started by another
+/// session (`parentSessionId`) inherits its parent's level at creation; any
+/// other session starts at `normal`. The CLI applies `[inbox]
+/// default-priority` before it sends the request, so the configured default is
+/// already in `request.priority` when one is set.
+///
+/// A parent that cannot be found is not an error here: the request's other
+/// uses of `parentSessionId` decide that, and a session must not fail to start
+/// over its sort order. A store that cannot be read is an error.
+pub(crate) async fn creation_priority<S: SessionStore + ?Sized>(
+    store: &S,
+    request: &CreateTaskRequest,
+) -> anyhow::Result<ah_domain_types::SessionPriority> {
+    if let Some(priority) = request.priority {
+        return Ok(priority);
+    }
+    let Some(parent_id) = request.parent_session_id.as_deref() else {
+        return Ok(ah_domain_types::SessionPriority::default());
+    };
+    let parent = store.get_session(parent_id).await.map_err(|error| {
+        anyhow::anyhow!("failed to read parent session {parent_id} for its priority: {error:#}")
+    })?;
+    Ok(
+        parent.map(|parent| parent.session.priority).unwrap_or_else(|| {
+            warn!(
+                parent_session_id = %parent_id,
+                "parent session not found while resolving a child's priority; using normal"
+            );
+            ah_domain_types::SessionPriority::default()
+        }),
+    )
+}
+
 pub(crate) fn sort_sessions_newest_first(sessions: &mut [Session]) {
     sessions.sort_by(|left, right| {
         right.started_at.cmp(&left.started_at).then_with(|| right.id.cmp(&left.id))
@@ -650,6 +686,29 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()>;
+    /// Change a session's user-set priority (`specs/Inbox-Prioritization.md`)
+    /// and return the level it had, or `None` when the store holds no record of
+    /// the session that could carry a level.
+    ///
+    /// Records no event: the caller decides whether the change is worth a
+    /// `priority_changed` timeline entry (it is not when the level is
+    /// unchanged). Stores whose full-row writes could race a concurrent
+    /// lifecycle update override this with a write of the priority alone; the
+    /// default suits stores whose `update_session` replaces the whole session.
+    async fn set_session_priority(
+        &self,
+        session_id: &str,
+        priority: ah_domain_types::SessionPriority,
+    ) -> anyhow::Result<Option<ah_domain_types::SessionPriority>> {
+        let Some(mut session) = self.get_session(session_id).await? else {
+            return Ok(None);
+        };
+        let previous = session.session.priority;
+        session.session.priority = priority;
+        session.touch();
+        self.update_session(session_id, &session).await?;
+        Ok(Some(previous))
+    }
     async fn insert_session(
         &self,
         session: InternalSession,
@@ -920,6 +979,13 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
     /// runs, so a stale concurrent replay cannot recreate a cleared target.
     async fn clear_persisted_delivery_publications(&self, _operation_id: &str) {}
 
+    /// Tell `observer` of every event this store publishes from now on,
+    /// after storing it. Returns whether the store supports observers; the
+    /// default (a store that keeps no live event path of its own) does not.
+    fn add_event_observer(&self, _observer: Arc<dyn SessionEventObserver>) -> bool {
+        false
+    }
+
     /// Optional subscription for live session events (used by mock implementations).
     async fn subscribe_session_events(
         &self,
@@ -990,6 +1056,44 @@ fn is_legacy_unscoped_session_tenant(org_id: &str) -> bool {
     org_id == "default" || TenantId::new(org_id).is_err()
 }
 
+/// Something told of every event a session store has stored and is
+/// publishing to its live subscribers: the cache-warmth tracker
+/// ([`crate::cache_warmth::CacheWarmthTracker`]) recomputes its estimate from
+/// them. Called on the publishing task, after the event is durable; it must
+/// not block (hand the work to a task of its own).
+pub trait SessionEventObserver: Send + Sync {
+    fn observe(&self, session_id: &str, event: &SessionEvent);
+}
+
+/// The observers of one store; clones share the list, so a store built for
+/// another database principal over the same runtime state notifies them too.
+#[derive(Clone, Default)]
+pub struct SessionEventObservers(Arc<std::sync::RwLock<Vec<Arc<dyn SessionEventObserver>>>>);
+
+impl SessionEventObservers {
+    /// Tell `observer` of every later event.
+    pub fn add(&self, observer: Arc<dyn SessionEventObserver>) {
+        self.0.write().unwrap_or_else(|poison| poison.into_inner()).push(observer);
+    }
+
+    /// Tell every observer of `event`.
+    pub fn notify(&self, session_id: &str, event: &SessionEvent) {
+        // Clone the list out of the lock so an observer cannot deadlock a
+        // concurrent `add`.
+        let observers = self.0.read().unwrap_or_else(|poison| poison.into_inner()).clone();
+        for observer in observers {
+            observer.observe(session_id, event);
+        }
+    }
+}
+
+impl std::fmt::Debug for SessionEventObservers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.0.read().map(|list| list.len()).unwrap_or_default();
+        f.debug_struct("SessionEventObservers").field("count", &count).finish()
+    }
+}
+
 /// In-memory session store implementation (for development/testing)
 pub struct InMemorySessionStore {
     inspection: ah_local_db::session_git_state::MemoryStore,
@@ -999,6 +1103,8 @@ pub struct InMemorySessionStore {
     parent_registry: tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>,
     /// Optional AHR event writer for persisting events to AHR files.
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
+    /// Told of every published event ([`SessionStore::add_event_observer`]).
+    event_observers: SessionEventObservers,
 }
 
 impl InMemorySessionStore {
@@ -1009,6 +1115,7 @@ impl InMemorySessionStore {
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: None,
+            event_observers: SessionEventObservers::default(),
         }
     }
 
@@ -1020,6 +1127,7 @@ impl InMemorySessionStore {
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: Some(ahr_event_writers),
+            event_observers: SessionEventObservers::default(),
         }
     }
 }
@@ -1032,12 +1140,18 @@ impl Default for InMemorySessionStore {
 
 #[async_trait::async_trait]
 impl SessionStore for InMemorySessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
+        self.event_observers.add(observer);
+        true
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
         crate::sub_session_workspace::refuse_server_owned_launch_labels(&request.labels)
             .map_err(anyhow::Error::msg)?;
         let mut session_ids = Vec::new();
         let now = Utc::now();
         let now_ms = now.timestamp_millis() as u64;
+        let priority = creation_priority(self, request).await?;
 
         for agent_config in &request.agents {
             // Create multiple sessions based on agent count
@@ -1121,6 +1235,7 @@ impl SessionStore for InMemorySessionStore {
                         events: format!("/api/v1/sessions/{}/events", session_id),
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
+                    priority,
                 };
 
                 let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
@@ -1383,6 +1498,7 @@ impl SessionStore for InMemorySessionStore {
             );
             let _ = tx.send(event.clone());
         }
+        self.event_observers.notify(session_id, &event);
 
         if !matches!(event, SessionEvent::SubAgent(_)) {
             let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
@@ -1511,6 +1627,7 @@ impl InMemorySessionStore {
             );
             let _ = tx.send(event.clone());
         }
+        self.event_observers.notify(session_id, &event);
 
         // Fan-out to parent session (if registered)
         // Don't fan out SubAgent events to avoid infinite recursion
@@ -1684,6 +1801,9 @@ pub struct DatabaseSessionStore {
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
     /// events a finalized delivery would publish; nothing else changes.
     inbound_messages: Option<ah_notification_routing::AgentSessionProgress>,
+    /// Told of every published event ([`SessionStore::add_event_observer`]);
+    /// shared with the stores built over the same runtime state.
+    event_observers: SessionEventObservers,
     /// Test-support seam into the session insert (see [`SessionInsertProbe`]).
     #[cfg(feature = "test-support")]
     insert_probe: Option<Arc<dyn SessionInsertProbe>>,
@@ -1708,11 +1828,180 @@ pub struct DatabaseSessionStore {
 #[async_trait::async_trait]
 pub trait SessionInsertProbe: Send + Sync + std::fmt::Debug {
     /// `session_id`'s row is written (uncommitted); its launch parameters are
-    /// not.
-    async fn row_written(&self, session_id: &str);
+    /// not. An error fails the insert here, as a failed commit would: the
+    /// transaction is rolled back and the insert returns the error.
+    async fn row_written(&self, session_id: &str) -> anyhow::Result<()>;
+}
+
+/// The cache entries an insert of one session published before its row
+/// committed, taken back out unless the insert reports them committed.
+///
+/// The session store publishes a new session to its caches FIRST (see
+/// `list_sessions`: the executor's poll reads the cache in that window). An
+/// insert that then fails must not leave the session there: it would still be
+/// served by id and listed as `queued`, over whatever its caller rolled back
+/// (a branch's workspace copy and AgentHarborFS branch record).
+///
+/// [`Self::forget`] removes the entries; [`Self::committed`] keeps them. An
+/// insert future dropped before either (its request was cancelled) may have
+/// been dropped inside its commit, which can still land: a spawned task (`Drop`
+/// cannot await) removes the entries only when the row is not in the database,
+/// and does not mark the session deleted, so a commit that lands after the
+/// check leaves an ordinary session the executor's updates re-cache.
+struct UncommittedSessionCache {
+    session_id: String,
+    /// Where the row would be, for the dropped-insert check; `None` when the
+    /// insert cannot name its tenant (it then fails before writing a row).
+    rows: Option<DbSessionStore>,
+    sessions: Arc<tokio::sync::RwLock<HashMap<String, InternalSession>>>,
+    deleted_sessions: Arc<tokio::sync::RwLock<HashSet<String>>>,
+    session_task_ids: Arc<tokio::sync::RwLock<HashMap<String, String>>>,
+    session_team_ids: Arc<tokio::sync::RwLock<HashMap<String, Option<String>>>>,
+    broadcasters: Arc<tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>>,
+    events: Arc<tokio::sync::RwLock<HashMap<String, Vec<SessionEvent>>>>,
+    armed: bool,
+}
+
+impl UncommittedSessionCache {
+    fn new(store: &DatabaseSessionStore, session_id: &str, org_id: Option<&str>) -> Self {
+        let rows = DatabaseSessionStore::tenant_context_for_optional_tenant_id(org_id)
+            .ok()
+            .map(|tenant| store.db_session_store(&tenant));
+        Self {
+            session_id: session_id.to_string(),
+            rows,
+            sessions: Arc::clone(&store.sessions),
+            deleted_sessions: Arc::clone(&store.deleted_sessions),
+            session_task_ids: Arc::clone(&store.session_task_ids),
+            session_team_ids: Arc::clone(&store.session_team_ids),
+            broadcasters: Arc::clone(&store.broadcasters),
+            events: Arc::clone(&store.events),
+            armed: true,
+        }
+    }
+
+    /// The row committed: the cache entries are the session's own.
+    fn committed(mut self) {
+        self.armed = false;
+    }
+
+    /// The insert failed: remove what it published.
+    async fn forget(mut self) {
+        self.armed = false;
+        self.remove(true).await;
+    }
+
+    /// Remove the entries; `mark_deleted` only when the row is known never to
+    /// commit (the insert returned its error).
+    async fn remove(&self, mark_deleted: bool) {
+        let id = self.session_id.as_str();
+        {
+            // As `delete_session` does: under the sessions lock, and marked
+            // deleted, so a late update from a copy the executor took in the
+            // window (it may have started the queued session) cannot put the
+            // session back.
+            let mut sessions = self.sessions.write().await;
+            if mark_deleted {
+                self.deleted_sessions.write().await.insert(id.to_string());
+            }
+            sessions.remove(id);
+        }
+        self.session_task_ids.write().await.remove(id);
+        self.session_team_ids.write().await.remove(id);
+        self.broadcasters.write().await.remove(id);
+        self.events.write().await.remove(id);
+    }
+}
+
+impl Drop for UncommittedSessionCache {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let pending = Self {
+            session_id: std::mem::take(&mut self.session_id),
+            rows: self.rows.take(),
+            sessions: Arc::clone(&self.sessions),
+            deleted_sessions: Arc::clone(&self.deleted_sessions),
+            session_task_ids: Arc::clone(&self.session_task_ids),
+            session_team_ids: Arc::clone(&self.session_team_ids),
+            broadcasters: Arc::clone(&self.broadcasters),
+            events: Arc::clone(&self.events),
+            armed: false,
+        };
+        runtime.spawn(async move {
+            let committed = match pending.rows.as_ref() {
+                Some(rows) => rows.get(&pending.session_id).await.map(|row| row.is_some()),
+                None => Ok(false),
+            };
+            match committed {
+                Ok(false) => pending.remove(false).await,
+                Ok(true) => {}
+                Err(error) => warn!(
+                    session_id = %pending.session_id,
+                    error = %error,
+                    "a cancelled session insert could not tell whether its row committed; \
+                     its cache entries are kept"
+                ),
+            }
+        });
+    }
 }
 
 impl DatabaseSessionStore {
+    /// The fallible half of [`SessionStore::insert_session_for_team`], after
+    /// the caches are published: the session's events and its row (with its
+    /// launch parameters, in one transaction). Returns as soon as the row
+    /// commits.
+    async fn persist_inserted_session(
+        &self,
+        session: &InternalSession,
+        session_id: &str,
+        record: &SessionRecord,
+        launch_params: Option<TaskLaunchParamsRecord>,
+        team: Option<&ah_local_db::TeamId>,
+    ) -> anyhow::Result<()> {
+        let session_id = session_id.to_string();
+
+        let (tx, _) = broadcast::channel(128);
+        for (idx, event) in session.events.iter().enumerate() {
+            let _ = tx.send(event.clone());
+            self.persist_event_to_sqlite(&session_id, event).await?;
+            self.write_event_to_ahr_and_index(&session_id, event, idx as u32).await;
+        }
+        self.broadcasters.write().await.insert(session_id.clone(), tx);
+        self.events.write().await.insert(session_id.clone(), session.events.clone());
+
+        let tenant =
+            Self::tenant_context_for_optional_tenant_id(session.session.org_id.as_deref())?;
+        let session_store = self.db_session_store(&tenant).with_team(team.cloned());
+        // The row and its launch parameters commit TOGETHER. A `queued` row is
+        // runnable by every executor polling the shared database, and the
+        // labels that decide how it runs live in the launch parameters:
+        // committed separately, an executor on another replica listed the
+        // session in between as an unlabelled "Unknown task" and launched an
+        // operation's execution session as an agent.
+        match launch_params {
+            Some(mut launch_params) => {
+                launch_params.session_id = session_id.clone();
+                let pending = session_store.insert_pending(record).await?;
+                #[cfg(feature = "test-support")]
+                if let Some(probe) = self.insert_probe.as_ref() {
+                    probe.row_written(&session_id).await?;
+                }
+                pending.commit_with_launch_params(&launch_params).await?;
+            }
+            None => session_store.insert(record).await?,
+        }
+        // Nothing is awaited between the commit and the caller's
+        // `UncommittedSessionCache::committed`, so a cancelled insert never
+        // takes a committed session back out of the cache.
+        Ok(())
+    }
+
     /// Install a [`SessionInsertProbe`] (tests of the insert window only).
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
@@ -1756,6 +2045,7 @@ impl DatabaseSessionStore {
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            event_observers: SessionEventObservers::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1811,6 +2101,7 @@ impl DatabaseSessionStore {
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            event_observers: SessionEventObservers::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -1843,6 +2134,7 @@ impl DatabaseSessionStore {
             events: Arc::clone(&self.events),
             event_append_locks: Arc::clone(&self.event_append_locks),
             delivery_projection_publications: Arc::clone(&self.delivery_projection_publications),
+            event_observers: self.event_observers.clone(),
             broadcasters: Arc::clone(&self.broadcasters),
             observed_timelines: Arc::clone(&self.observed_timelines),
             sessions: Arc::clone(&self.sessions),
@@ -2090,6 +2382,8 @@ impl DatabaseSessionStore {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: session.session.priority,
+            governing_data_sources: Vec::new(),
         })
     }
 
@@ -2257,6 +2551,7 @@ impl DatabaseSessionStore {
                     events: format!("/api/v1/sessions/{}/events", session_id),
                     logs: format!("/api/v1/sessions/{}/logs", session_id),
                 },
+                priority: record.priority,
             },
             logs: vec![],            // TODO: Implement log storage
             events: vec![],          // TODO: Implement event storage
@@ -2299,6 +2594,10 @@ impl DatabaseSessionStore {
         if persisted.session.head_snapshot.is_some() {
             cached.session.head_snapshot = persisted.session.head_snapshot;
         }
+        // The column is never NULL, so the durable row always knows the
+        // priority, and it is the one place a change is written
+        // (`set_session_priority`).
+        cached.session.priority = persisted.session.priority;
         cached
     }
 
@@ -2340,9 +2639,18 @@ impl DatabaseSessionStore {
             };
             persisted
         };
-        let refreshed =
-            Self::merge_cached_session_with_persisted(cached_session, persisted_session);
-        self.sessions.write().await.insert(session_id.to_string(), refreshed.clone());
+        // Merge over the entry the cache holds NOW, not over `cached_session`:
+        // that copy was read before the database load above, and an
+        // `update_session` that landed meanwhile (an executor recording the
+        // workspace mount path, say) must not be undone by writing the older
+        // copy back. The cache-only fields (the workspace among them) would be
+        // lost for good, since the durable row does not carry them. Readers
+        // that refresh concurrently with writers are routine: the cache-warmth
+        // tracker reads each session on its first live event.
+        let mut sessions = self.sessions.write().await;
+        let current = sessions.get(session_id).cloned().unwrap_or(cached_session);
+        let refreshed = Self::merge_cached_session_with_persisted(current, persisted_session);
+        sessions.insert(session_id.to_string(), refreshed.clone());
         Ok(refreshed)
     }
 
@@ -2688,6 +2996,7 @@ impl DatabaseSessionStore {
                 "DatabaseSessionStore: no broadcaster found for session"
             );
         }
+        self.event_observers.notify(session_id, &event);
 
         Ok(())
     }
@@ -2707,8 +3016,9 @@ impl DatabaseSessionStore {
                 tool_execution_id = tool_id.as_deref().unwrap_or(""),
                 "REST DatabaseSessionStore: broadcasting uploaded recording event"
             );
-            let _ = sender.send(event);
+            let _ = sender.send(event.clone());
         }
+        self.event_observers.notify(session_id, &event);
     }
 
     /// Persist and publish a parent wrapper in the same order as a normal
@@ -3123,6 +3433,11 @@ where
 
 #[async_trait::async_trait]
 impl SessionStore for DatabaseSessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
+        self.event_observers.add(observer);
+        true
+    }
+
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
         matches!(
             self.database_access,
@@ -3199,6 +3514,7 @@ impl SessionStore for DatabaseSessionStore {
             .map_err(anyhow::Error::msg)?;
         let mut session_ids = Vec::new();
         let owning_team = team.cloned();
+        let priority = creation_priority(self, request).await?;
 
         for agent_config in &request.agents {
             for instance in 0..agent_config.count {
@@ -3293,6 +3609,7 @@ impl SessionStore for DatabaseSessionStore {
                             events: format!("/api/v1/sessions/{}/events", session_id),
                             logs: format!("/api/v1/sessions/{}/logs", session_id),
                         },
+                        priority,
                     },
                     logs: vec![],
                     events: vec![status_event.clone()],
@@ -3307,6 +3624,10 @@ impl SessionStore for DatabaseSessionStore {
                 );
 
                 let runtime_config_json = persisted_runtime_config_json(&internal_session);
+                // Taken back out of the cache if the row below never commits,
+                // as in `insert_session_for_team`.
+                let uncommitted =
+                    UncommittedSessionCache::new(self, &session_id, request.org_id.as_deref());
                 // Publish the authoritative nullable team scope before the
                 // cache row. A concurrent team-scoped list can therefore never
                 // observe a team-owned session as an unscoped cache-only row.
@@ -3328,12 +3649,15 @@ impl SessionStore for DatabaseSessionStore {
                 }
                 self.broadcasters.write().await.insert(session_id.clone(), tx);
                 self.write_event_to_ahr_and_index(&session_id, &status_event, 0).await;
-                self.persist_event_to_sqlite(&session_id, &status_event).await?;
+                if let Err(error) = self.persist_event_to_sqlite(&session_id, &status_event).await {
+                    uncommitted.forget().await;
+                    return Err(error);
+                }
                 if let Some(sender) = self.broadcasters.read().await.get(&session_id) {
                     let _ = sender.send(status_event);
                 }
 
-                {
+                let persisted: anyhow::Result<()> = async {
                     // DB writes scoped to avoid holding the connection across awaits
                     let tenant =
                         Self::tenant_context_for_optional_tenant_id(request.org_id.as_deref())?;
@@ -3385,6 +3709,8 @@ impl SessionStore for DatabaseSessionStore {
                         effective_allowed_providers: None,
                         effective_allowed_accounts: None,
                         history_exposed_repositories: Vec::new(),
+                        priority,
+                        governing_data_sources: Vec::new(),
                     };
                     let task_launch_params = TaskLaunchParamsRecord {
                         id: 0, // Will be set by database
@@ -3417,8 +3743,15 @@ impl SessionStore for DatabaseSessionStore {
                     session_store
                         .insert_with_launch_params(&session_record, &task_launch_params)
                         .await?;
-                    self.record_session_git(&internal_session.session).await;
+                    Ok(())
                 }
+                .await;
+                if let Err(error) = persisted {
+                    uncommitted.forget().await;
+                    return Err(error);
+                }
+                uncommitted.committed();
+                self.record_session_git(&internal_session.session).await;
 
                 session_ids.push(session_id.clone());
             }
@@ -3446,6 +3779,12 @@ impl SessionStore for DatabaseSessionStore {
         let session_id = session.session.id.clone();
         let record = Self::record_for_insert(&session, task_id.clone())?;
 
+        // The cache is published before the row commits (see `list_sessions`),
+        // so an insert that fails from here on takes it back out: a caller
+        // that answered with an error — a branch whose rollback deletes the
+        // workspace the session names — must leave no session behind.
+        let uncommitted =
+            UncommittedSessionCache::new(self, &session_id, session.session.org_id.as_deref());
         self.session_team_ids.write().await.insert(
             session_id.clone(),
             team.map(|team| team.as_str().to_string()),
@@ -3458,40 +3797,20 @@ impl SessionStore for DatabaseSessionStore {
             self.deleted_sessions.write().await.remove(&session_id);
             sessions.insert(session_id.clone(), session.clone());
         }
-
-        let (tx, _) = broadcast::channel(128);
-        for (idx, event) in session.events.iter().enumerate() {
-            let _ = tx.send(event.clone());
-            self.persist_event_to_sqlite(&session_id, event).await?;
-            self.write_event_to_ahr_and_index(&session_id, event, idx as u32).await;
-        }
-        self.broadcasters.write().await.insert(session_id.clone(), tx);
-        self.events.write().await.insert(session_id.clone(), session.events.clone());
-
-        let tenant =
-            Self::tenant_context_for_optional_tenant_id(session.session.org_id.as_deref())?;
-        let session_store = self.db_session_store(&tenant).with_team(team.cloned());
-        // The row and its launch parameters commit TOGETHER. A `queued` row is
-        // runnable by every executor polling the shared database, and the
-        // labels that decide how it runs live in the launch parameters:
-        // committed separately, an executor on another replica listed the
-        // session in between as an unlabelled "Unknown task" and launched an
-        // operation's execution session as an agent.
-        match launch_params {
-            Some(mut launch_params) => {
-                launch_params.session_id = session_id.clone();
-                let pending = session_store.insert_pending(&record).await?;
-                #[cfg(feature = "test-support")]
-                if let Some(probe) = self.insert_probe.as_ref() {
-                    probe.row_written(&session_id).await;
-                }
-                pending.commit_with_launch_params(&launch_params).await?;
+        let result = self
+            .persist_inserted_session(&session, &session_id, &record, launch_params, team)
+            .await;
+        match result {
+            Ok(()) => {
+                uncommitted.committed();
+                self.record_session_git(&session.session).await;
+                Ok(())
             }
-            None => session_store.insert(&record).await?,
+            Err(error) => {
+                uncommitted.forget().await;
+                Err(error)
+            }
         }
-        self.record_session_git(&session.session).await;
-
-        Ok(())
     }
 
     async fn cache_persisted_session(
@@ -3820,6 +4139,11 @@ impl SessionStore for DatabaseSessionStore {
                 if record.starting_point_fallback_reason.is_none() {
                     record.starting_point_fallback_reason = existing.starting_point_fallback_reason;
                 }
+                // A lifecycle update is often written from a copy of the
+                // session read before a concurrent `PATCH` changed its
+                // priority. The priority is changed only through
+                // `set_session_priority`, so the stored level is kept here.
+                record.priority = existing.priority;
             } else {
                 // `update` affects no rows in this branch, but carrying the
                 // binding closes the read-before-insert TOCTOU when the insert
@@ -3841,6 +4165,43 @@ impl SessionStore for DatabaseSessionStore {
         }
 
         Ok(())
+    }
+
+    /// Write the priority alone, to the durable row and to the cached copy.
+    ///
+    /// Not the default read-modify-write: lifecycle writers hold copies of the
+    /// session across awaits, and `update_session` keeps the stored priority
+    /// so that none of them can revert a change made here in the meantime.
+    async fn set_session_priority(
+        &self,
+        session_id: &str,
+        priority: ah_domain_types::SessionPriority,
+    ) -> anyhow::Result<Option<ah_domain_types::SessionPriority>> {
+        let Some(current) = self.get_session(session_id).await? else {
+            return Ok(None);
+        };
+        let previous = current.session.priority;
+        let tenant = self.tenant_context_for_session_record(session_id, Some(&current)).await?;
+        let persisted =
+            self.db_session_store(&tenant).update_priority(session_id, priority).await?;
+        let cached = {
+            let mut sessions = self.sessions.write().await;
+            match sessions.get_mut(session_id) {
+                Some(session) => {
+                    session.session.priority = priority;
+                    session.touch();
+                    true
+                }
+                None => false,
+            }
+        };
+        if !persisted && !cached {
+            // Resolved by `get_session` but held by neither: nothing exists
+            // that could carry the new level, and saying it changed would be
+            // a lie the next read exposes.
+            return Ok(None);
+        }
+        Ok(Some(previous))
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
@@ -4509,6 +4870,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_projection_retries_only_the_failed_publication_target() -> anyhow::Result<()>
     {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4562,6 +4924,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn concurrent_delivery_projection_waits_for_the_real_publication_result()
     -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4635,6 +4998,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_recovery_rehydrates_parent_fanout_from_the_durable_dag() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("delivery-recovery-durable-parent-fanout")?;
@@ -4707,6 +5071,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn historical_task_launch_agent_config_classifier_is_exact() -> anyhow::Result<()> {
         let mut log = TestLog::new("historical-task-launch-agent-config-classifier")?;
         let accepted = [
@@ -4871,6 +5236,7 @@ mod tests {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         }
     }
 
@@ -4908,6 +5274,7 @@ mod tests {
     // Real file-backed SQLite and production store/cache/reload. No store,
     // filesystem, database, configuration or wait result is substituted.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_output_survives_durable_reload_cache_and_legacy_absence() -> anyhow::Result<()>
     {
         use sqlx::Row;
@@ -4973,6 +5340,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn batch_event_refresh_preserves_an_event_appended_after_the_snapshot() -> anyhow::Result<()> {
         let mut log = TestLog::new("batch-event-refresh-concurrent-append")?;
         let session_id = "session-concurrent-terminal".to_string();
@@ -5028,6 +5396,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persisted_starting_point_build_is_discarded_when_canonical_identity_differs()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("discard-stale-starting-point-build-metadata")?;
@@ -5057,6 +5426,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_preserves_from_snapshot_as_starting_point_base() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = DatabaseSessionStore::new(Arc::clone(&db));
@@ -5103,6 +5473,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_projection_naming_no_parent_does_not_erase_a_recorded_parent()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("projection-must-not-erase-recorded-parentage")?;
@@ -5154,6 +5525,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_round_trips_filesystem_starting_point_selection_after_cold_reload()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("filesystem-starting-point-selection-cold-reload")?;
@@ -5234,6 +5606,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_starting_point_fallback_reason_to_rest_session()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("starting-point-fallback-reason-rest-session")?;
@@ -5290,6 +5663,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("starting-point-selection-rest-session-cold-reload")?;
@@ -5410,6 +5784,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_session_info_serializes_starting_point_selection_metadata() -> anyhow::Result<()> {
         let mut log = TestLog::new("task-session-info-starting-point-selection")?;
         let starting_point_id = "sp-m64-task-session";
@@ -5482,6 +5857,7 @@ mod tests {
     /// listing showed it again, and its status change was appended to the
     /// event log, which is what a dormant `GET /sessions/{id}` is rebuilt from.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_late_update_does_not_resurrect_a_deleted_session() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("late-update-does-not-resurrect-deleted-session")?;
@@ -5530,7 +5906,45 @@ mod tests {
         Ok(())
     }
 
+    /// A read that refreshes the cache while a writer updates the session
+    /// keeps the writer's cache-only fields. The interleaving is the one a
+    /// concurrent `get_session` hits: it copies the cached entry, an
+    /// `update_session` lands (here, the workspace mount path, which the
+    /// durable row does not carry), and only then does the read write its
+    /// merged copy back. Driven step by step through the store's own refresh,
+    /// so the race is reproduced deterministically; real in-memory database.
     #[tokio::test]
+    async fn database_store_refresh_keeps_a_concurrent_update() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+
+        // The reader's copy, taken before the update.
+        let reader_copy = store.sessions.read().await.get(&session_id).cloned().expect("cached");
+        let tenant =
+            store.tenant_context_for_session_record(&session_id, Some(&reader_copy)).await?;
+
+        let mut updated = store.get_session(&session_id).await?.expect("the created session");
+        updated.session.workspace.mount_path = "/workspaces/updated".to_string();
+        store.update_session(&session_id, &updated).await?;
+
+        let refreshed =
+            store.refresh_cached_session_from_db(&session_id, reader_copy, &tenant).await?;
+        assert_eq!(
+            refreshed.session.workspace.mount_path,
+            "/workspaces/updated"
+        );
+        let read_back = store.get_session(&session_id).await?.expect("the session");
+        assert_eq!(
+            read_back.session.workspace.mount_path, "/workspaces/updated",
+            "a refresh that raced the update wrote its older copy back"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_get_session_refreshes_stale_cached_lifecycle_from_db()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("get-session-refreshes-stale-cache")?;
@@ -5563,6 +5977,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_get_session_for_tenant_refreshes_stale_unscoped_cache_from_db()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("get-session-for-tenant-refreshes-stale-cache")?;
@@ -5589,6 +6004,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_list_sessions_for_tenant_filters_after_refreshing_stale_cache()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("list-sessions-for-tenant-refreshes-stale-cache")?;
@@ -5647,6 +6063,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_does_not_readd_another_team_from_warm_cache()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-team-cache-isolation")?;
@@ -5700,6 +6117,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_decodes_only_requested_persisted_rows()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-bounds-decoding")?;
@@ -5741,6 +6159,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_preserves_cache_only_create_race() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("database-session-prefix-cache-only-race")?;
@@ -5770,6 +6189,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_preserves_task_filtered_cache_only_create_race()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-task-cache-only-race")?;
@@ -5832,6 +6252,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_cache_only_create_race_stays_with_owning_team_before_and_after_row()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-cache-only-owning-team-race")?;
@@ -6107,6 +6528,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_rejects_mismatched_org_filter() -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-org-filter")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -6133,6 +6555,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_prefix_sort_is_stable_for_equal_timestamps() -> anyhow::Result<()> {
         let mut log = TestLog::new("session-prefix-stable-equal-timestamps")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -6158,6 +6581,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_db_fallback_preserves_vm_workspace_metadata() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = DatabaseSessionStore::new(Arc::clone(&db));
@@ -6230,6 +6654,7 @@ mod tests {
                     events: format!("/api/v1/sessions/{session_id}/events"),
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
+                priority: Default::default(),
             },
             logs: Vec::new(),
             events: Vec::new(),
@@ -6297,6 +6722,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_list_sessions_for_tenant_filters_status_from_persisted_rows()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("list-sessions-for-tenant-status-filter")?;
@@ -6343,6 +6769,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_initial_and_updated_status_events_to_ahr() -> anyhow::Result<()>
     {
         let tmp = tempfile::tempdir()?;
@@ -6376,6 +6803,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_indexes_session_events_for_default_policy() -> anyhow::Result<()> {
         let mut log = TestLog::new("indexes-session-events-default-policy")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -6483,6 +6911,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_serializes_concurrent_session_event_producers() -> anyhow::Result<()> {
         const PRODUCER_COUNT: usize = 48;
 
@@ -6572,6 +7001,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn shared_runtime_state_delivers_worker_events_to_serving_subscribers()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("shared-runtime-worker-event-delivery")?;
@@ -6609,6 +7039,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_get_session_events_prefers_durable_sqlite_history_over_stale_cache()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("get-session-events-prefers-durable-history")?;
@@ -6656,6 +7087,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_keeps_sqlite_event_log_empty_for_ahr_only_policy() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("ahr-only-sqlite-event-log-empty")?;
@@ -6699,6 +7131,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_delete_session_removes_cached_tenant_session() -> anyhow::Result<()> {
         let mut log = TestLog::new("delete-session-removes-cached-tenant-session")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -6744,6 +7177,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_parent_fanout_events_to_ahr() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = recording_store(tmp.path()).await?;
@@ -6786,6 +7220,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_add_session_log_preserves_history_and_activity() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = recording_store(tmp.path()).await?;
@@ -6854,6 +7289,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_published_parent_fanout_events_to_history_and_ahr()
     -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -6905,6 +7341,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_delete_preserves_remaining_parent_fanout() -> anyhow::Result<()> {
         let mut log = TestLog::new("delete-preserves-remaining-parent-fanout")?;
         let tmp = tempfile::tempdir()?;

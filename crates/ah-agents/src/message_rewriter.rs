@@ -337,6 +337,7 @@ mod tests {
 
     /// Verifies MessageRewriter creation with session ID.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_new() {
         let rewriter = MessageRewriter::new("session-123".to_string(), None);
         assert_eq!(rewriter.our_session_id, "session-123");
@@ -347,6 +348,7 @@ mod tests {
 
     /// Verifies MessageRewriter creation with both session IDs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_new_with_agent_session_id() {
         let rewriter = MessageRewriter::new(
             "session-123".to_string(),
@@ -361,6 +363,7 @@ mod tests {
 
     /// Verifies client request ID rewriting to UUID.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rewrite_client_request() {
         let mut rewriter = MessageRewriter::new("session-123".to_string(), None);
 
@@ -381,6 +384,7 @@ mod tests {
 
     /// Verifies response messages are not rewritten (no method).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rewrite_client_request_no_method() {
         let mut rewriter = MessageRewriter::new("session-123".to_string(), None);
 
@@ -397,6 +401,7 @@ mod tests {
 
     /// Verifies agent session ID replaced with our session ID.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rewrite_agent_message_session_id() {
         let mut rewriter =
             MessageRewriter::new("our-session".to_string(), Some("agent-session".to_string()));
@@ -420,6 +425,7 @@ mod tests {
 
     /// Verifies agent request ID rewritten and restorable.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rewrite_agent_message_request_id() {
         let mut rewriter = MessageRewriter::new("session-123".to_string(), None);
 
@@ -444,6 +450,7 @@ mod tests {
 
     /// Verifies request ID registration and single-use restoration.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_register_and_restore_request_id() {
         let mut rewriter = MessageRewriter::new("session-123".to_string(), None);
 
@@ -462,6 +469,7 @@ mod tests {
 
     /// Verifies request-to-session mapping retrieval and removal.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_take_request_session() {
         let mut rewriter = MessageRewriter::new("session-123".to_string(), None);
 
@@ -475,6 +483,7 @@ mod tests {
 
     /// Verifies terminal/create method detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_terminal_create() {
         let message = json!({
             "jsonrpc": "2.0",
@@ -503,6 +512,7 @@ mod tests {
     /// schema.json `EnvVariable` / `CreateTerminalRequest.env` and
     /// vendor/agent-client-protocol-schema/rust/client.rs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_terminal_create_params() {
         let message = json!({
             "jsonrpc": "2.0",
@@ -536,6 +546,7 @@ mod tests {
     /// the ACP schema and must NOT silently "work". After the fix it parses to
     /// an empty env (rather than swallowing the wrong shape as valid vars).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_terminal_create_params_object_env_is_not_schema() {
         let message = json!({
             "jsonrpc": "2.0",
@@ -558,6 +569,7 @@ mod tests {
 
     /// Verifies terminal/create param extraction with minimal fields.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_terminal_create_params_minimal() {
         let message = json!({
             "jsonrpc": "2.0",
@@ -576,6 +588,7 @@ mod tests {
 
     /// Verifies None returned for non-terminal/create messages.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_terminal_create_params_invalid() {
         let message = json!({
             "jsonrpc": "2.0",

@@ -204,6 +204,48 @@ impl InUseChecker for DefaultInUseChecker {
     }
 }
 
+/// In-use checker that adds the starting points held by the daemon's sandbox
+/// jobs (Direct-Sandbox-Launch.md § Starting a job from a starting point,
+/// "Cleanup": a starting point a live job's branch descends from is in use
+/// and never evicted) to another checker.
+///
+/// The held set is read once from the durable sandbox-job ledger when the
+/// checker is built. When the ledger cannot be read, every starting point is
+/// treated as in use (fail closed).
+pub struct SandboxJobsInUseChecker<C> {
+    inner: C,
+    held: Option<std::collections::BTreeSet<String>>,
+}
+
+impl<C: InUseChecker> SandboxJobsInUseChecker<C> {
+    /// Read the ledger at `ledger_dir` (a missing ledger holds nothing).
+    pub fn new(inner: C, ledger_dir: &std::path::Path) -> Self {
+        let held = match ah_rest_server::sandbox_jobs::starting_points_in_use(ledger_dir) {
+            Ok(held) => Some(held),
+            Err(err) => {
+                warn!(
+                    error = %format!("{err:#}"),
+                    ledger = %ledger_dir.display(),
+                    "cannot read the sandbox-job ledger; treating every starting point as in use"
+                );
+                None
+            }
+        };
+        Self { inner, held }
+    }
+}
+
+#[async_trait::async_trait]
+impl<C: InUseChecker> InUseChecker for SandboxJobsInUseChecker<C> {
+    async fn is_in_use(&self, id: &str) -> bool {
+        self.held.as_ref().is_none_or(|held| held.contains(id)) || self.inner.is_in_use(id).await
+    }
+
+    async fn is_artifact_in_use(&self, artifact_identity: &str) -> bool {
+        self.inner.is_artifact_in_use(artifact_identity).await
+    }
+}
+
 /// Production in-use checker backed by the local session store.
 pub struct SessionStoreInUseChecker {
     sessions: SessionStore,
@@ -1713,7 +1755,10 @@ impl GcStartingPointsArgs {
     pub async fn run_with_db(&self, db: &Database) -> Result<()> {
         let verifier = ProviderSnapshotVerifier;
         let tenant = TenantContext::default();
-        let checker = SessionStoreInUseChecker::new(db, &tenant);
+        let checker = SandboxJobsInUseChecker::new(
+            SessionStoreInUseChecker::new(db, &tenant),
+            &crate::sandbox_jobs::daemon_sandbox_ledger_dir(),
+        );
         let image_backend =
             ProductionImageGcBackend::with_default_backends_async(db, &tenant).await?;
         self.run_with_db_and_deps(db, &verifier, &checker, &image_backend).await
@@ -4013,8 +4058,6 @@ mod zfs_gc_tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::{HashMap, VecDeque};
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     #[cfg(unix)]
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4162,6 +4205,7 @@ mod zfs_gc_tests {
     /// `ah gc zfs-snapshots` runs without `--dataset-prefix`, because the
     /// inventory enumerates the whole pool and lets this check reject them.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unset_authority_property_is_reported_as_unset_not_inherited() {
         let unset = "ah:owner\t-\t-\n\
                      ah:branch\t-\t-\n\
@@ -4185,6 +4229,7 @@ mod zfs_gc_tests {
     /// A genuinely inherited property is still refused — a marker on an ancestor
     /// must not authorize destroying a descendant AH never created — and says so.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_inherited_authority_property_is_refused_and_named_as_inherited() {
         let inherited = "ah:owner\tah-local\tinherited from rpool\n\
                          ah:branch\tbranch-x\tinherited from rpool\n\
@@ -4256,13 +4301,6 @@ mod zfs_gc_tests {
     }
 
     #[cfg(unix)]
-    fn make_executable(path: &std::path::Path) {
-        let mut permissions = std::fs::metadata(path).expect("script metadata").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).expect("chmod script");
-    }
-
-    #[cfg(unix)]
     fn fake_zfs_sudo_path_guard(fake_bin: &std::path::Path) -> EnvVarGuard {
         let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
         path.push(":");
@@ -4314,10 +4352,8 @@ exit 1
 "#;
         let zfs_path = fake_bin.join("zfs");
         let sudo_path = fake_bin.join("sudo");
-        std::fs::write(&zfs_path, zfs_script).expect("write fake zfs");
-        std::fs::write(&sudo_path, sudo_script).expect("write fake sudo");
-        make_executable(&zfs_path);
-        make_executable(&sudo_path);
+        ah_test_process_tree::write_executable(&zfs_path, zfs_script).expect("write fake zfs");
+        ah_test_process_tree::write_executable(&sudo_path, sudo_script).expect("write fake sudo");
         std::fs::write(argv_log, "").expect("initialize argv log");
     }
 
@@ -4342,6 +4378,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_uses_canonical_default_deployment_id() {
         let _log = test_log("canonical-default-deployment");
         assert_eq!(DEFAULT_AH_DEPLOYMENT_ID, "ah-local");
@@ -4349,8 +4386,10 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn system_zfs_gc_runner_falls_back_to_sudo_for_list() {
-        let _env_lock = ENV_LOCK.lock().expect("environment lock");
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
@@ -4385,8 +4424,10 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn system_zfs_gc_runner_falls_back_to_sudo_for_destroy() {
-        let _env_lock = ENV_LOCK.lock().expect("environment lock");
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
@@ -4415,8 +4456,10 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn system_zfs_gc_runner_requests_exact_authority_values_and_sources() {
-        let _env_lock = ENV_LOCK.lock().expect("environment lock");
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
@@ -4447,6 +4490,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_uses_lifecycle_not_session_or_branch_names() {
         let _log = test_log("lifecycle-not-session-or-branch-name");
         let old = old_zfs_creation_epoch();
@@ -4482,6 +4526,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_branch_clone_flag_does_not_authorize_name_only_cleanup() {
         let _log = test_log("branch-clone-flag-not-authority");
         let old = old_zfs_creation_epoch();
@@ -4506,6 +4551,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_dataset_prefix_filters_candidates() {
         let _log = test_log("dataset-prefix");
         let old = old_zfs_creation_epoch();
@@ -4545,6 +4591,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_destroys_clones_before_snapshots() {
         let _log = test_log("destroy-order");
         let old = old_zfs_creation_epoch();
@@ -4590,6 +4637,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_revalidates_authority_before_mutation() {
         let log = write_test_log(
             "apply-revalidates-authority",
@@ -4639,6 +4687,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_protects_active_leases_partial_metadata_and_non_ah_names() {
         let _log = test_log("lease-and-ownership-protection");
         let old = old_zfs_creation_epoch();
@@ -4674,6 +4723,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_lifecycle_protects_retained_snapshots_until_explicitly_included() {
         let log = write_test_log(
             "retained-lifecycle-protection",
@@ -4712,6 +4762,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_ephemeral_branch_named_clone_uses_lifecycle_and_precedes_origin() {
         let log = write_test_log(
             "ephemeral-branch-clone-lifecycle",
@@ -4747,6 +4798,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_unknown_lifecycle_is_never_authorized_by_ah_name() {
         let _log = test_log("unknown-lifecycle-name-not-authority");
         let old = old_zfs_creation_epoch();
@@ -4763,6 +4815,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_skips_too_recent_resources() {
         let _log = test_log("apply-skips-too-recent");
         let old = old_zfs_creation_epoch();
@@ -4819,6 +4872,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_protects_missing_or_unparseable_creation_times() {
         let _log = test_log("apply-protects-missing-unparseable");
         let runner = FakeZfsRunner::default()
@@ -4884,6 +4938,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_min_age_zero_still_requires_valid_creation_timestamps() {
         let _log = test_log("min-age-zero");
         let runner = FakeZfsRunner::default()
@@ -4900,6 +4955,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_inherited_authority_without_destructive_commands() {
         let log = write_test_log(
             "inherited-authority-no-command",
@@ -4932,6 +4988,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_default_received_and_duplicate_authority_without_commands() {
         let log = write_test_log(
             "nonlocal-duplicate-authority-no-command",
@@ -4987,6 +5044,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_zero_negative_and_malformed_expiries_without_commands() {
         let log = write_test_log(
             "invalid-expiries-no-command",
@@ -5045,6 +5103,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_clone_origin_identity_mismatch_without_commands() {
         let log = write_test_log(
             "origin-identity-mismatch-no-command",
@@ -5077,6 +5136,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_multiple_clones_for_one_origin_without_commands() {
         let log = write_test_log(
             "multiple-clones-one-origin-no-command",
@@ -5103,6 +5163,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_duplicate_and_ambiguous_list_rows_without_commands() {
         let log = write_test_log(
             "duplicate-ambiguous-list-no-command",
@@ -5132,6 +5193,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_protected_clone_makes_shared_origin_closure_non_deletable() {
         let log = write_test_log(
             "protected-clone-shared-origin-no-command",
@@ -5173,6 +5235,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_clone_failure_never_attempts_origin_destroy() {
         let log = write_test_log(
             "clone-failure-preserves-origin",
@@ -5200,6 +5263,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_min_age_zero_with_valid_timestamp_deletes_exact_pair() {
         let log = write_test_log(
             "min-age-zero-valid-pair",
@@ -5230,6 +5294,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn retained_include_does_not_bypass_owner_lease_or_age_checks() {
         let log = write_test_log(
             "retained-include-normal-gates",
@@ -5287,5 +5352,75 @@ exit 1
         assert!(report.candidates.is_empty(), "log={}", log.display());
         assert_eq!(report.protected.len(), 3, "log={}", log.display());
         assert!(runner.commands().is_empty(), "log={}", log.display());
+    }
+}
+
+#[cfg(test)]
+mod sandbox_job_in_use_tests {
+    //! The sandbox-job half of the in-use check reads a real ledger directory
+    //! written in the server's on-disk record format; no doubles.
+    use super::*;
+
+    fn record(id: &str, state: &str, starting_point: &str, branch: bool) -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "tenant": "t",
+            "idempotencyKey": null,
+            "ownsWorkingDirectory": false,
+            "workingDirectory": "/w",
+            "cleanupPayload": {},
+            "workspaceBranch": branch.then(|| serde_json::json!({
+                "execPath": "/w", "workingCopy": "isolated", "provider": "zfs",
+                "cleanupToken": "tok"
+            })),
+            "job": {
+                "id": id, "name": id, "substrate": "local-sandbox", "state": state,
+                "terminationReason": null, "exitCode": null, "error": null, "labels": {},
+                "command": ["true"], "createdAt": "2026-09-24T12:00:00Z", "startedAt": null,
+                "endedAt": null, "expiresAt": "2026-09-24T18:00:00Z",
+                "tombstoneExpiresAt": null, "ttlSeconds": 21600, "idleTimeoutSeconds": null,
+                "cleanupToken": "t",
+                "host": { "serverId": "s", "os": "linux", "arch": "x86_64" },
+                "links": { "self": "/a", "logs": "/b" },
+                "startingPoint": {
+                    "snapshotId": starting_point, "repo": "r", "ref": null,
+                    "kind": "clean-build", "sourceCommit": "c",
+                    "createdAt": "2026-09-24T11:00:00Z"
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn starting_points_held_by_sandbox_jobs_are_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, state, sp, branch) in [
+            ("sbj_live", "running", "sp-live", true),
+            ("sbj_pending_drop", "destroyed", "sp-pending-drop", true),
+            ("sbj_done", "exited", "sp-done", false),
+        ] {
+            std::fs::write(
+                dir.path().join(format!("{id}.json")),
+                serde_json::to_vec(&record(id, state, sp, branch)).unwrap(),
+            )
+            .unwrap();
+        }
+        let checker = SandboxJobsInUseChecker::new(DefaultInUseChecker, dir.path());
+        assert!(checker.is_in_use("sp-live").await);
+        assert!(
+            checker.is_in_use("sp-pending-drop").await,
+            "its branch still exists"
+        );
+        assert!(!checker.is_in_use("sp-done").await);
+        assert!(!checker.is_in_use("sp-other").await);
+
+        // No ledger: nothing held.
+        let none = SandboxJobsInUseChecker::new(DefaultInUseChecker, &dir.path().join("missing"));
+        assert!(!none.is_in_use("sp-live").await);
+        // An unreadable ledger fails closed.
+        let file = dir.path().join("sbj_live.json");
+        let closed = SandboxJobsInUseChecker::new(DefaultInUseChecker, &file);
+        assert!(closed.is_in_use("anything").await);
     }
 }

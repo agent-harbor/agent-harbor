@@ -274,9 +274,11 @@ impl InMemoryBackend {
     ///     Two branches then share one `ContentId` at refcount 1, so deleting
     ///     in either would free content the other is still reading.
     ///
-    /// The real gap is that bulk discard is not implemented either:
-    /// `FsCore::branch_delete` reclaims nothing (it has its own TODO), and
-    /// per-branch backing storage does not exist yet. Tracked as M7 in
+    /// Bulk discard exists for persistent stores: `FsCore::branch_delete`
+    /// and `snapshot_delete` remove the blobs no remaining branch or
+    /// snapshot references (specs/AgentHarborFS/AgentHarborFS-Persistence.md
+    /// § Reclaiming space). Scratch cores, this backend included, still
+    /// reclaim nothing; tracked as M7 in
     /// milestones/AgentHarborFS/Adapter-Thinning.milestones.org.
     #[allow(dead_code)]
     fn decrement_refcount(&self, id: ContentId) {
@@ -588,6 +590,27 @@ pub struct HostFsBackend {
     /// the daemon hit EMFILE because every handle stayed open forever.
     /// `None` means caching is disabled and every I/O reopens the blob.
     file_handles: Mutex<Option<LruCache<ContentId, Arc<Mutex<File>>>>>,
+}
+
+/// Open a blob only to flush it to stable storage.
+///
+/// On Windows `sync_data` is `FlushFileBuffers`, which requires a handle with
+/// write access: on the read-only handle `File::open` returns it fails with
+/// `ERROR_ACCESS_DENIED` ("Access is denied"), which failed every commit of a
+/// persistent store there, and so every snapshot of the REST server's
+/// AgentHarborFS snapshot service
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers>).
+/// Elsewhere a read-only handle can be flushed, and a sealed blob may not be
+/// writable at all, so it is opened read-only.
+fn open_blob_for_flush(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        OpenOptions::new().read(true).write(true).open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
 }
 
 impl HostFsBackend {
@@ -1009,7 +1032,7 @@ impl StorageBackend for HostFsBackend {
         let passthrough: Vec<ContentId> =
             self.passthrough_written.lock().unwrap().drain().collect();
         for id in written.iter().chain(passthrough.iter()) {
-            match File::open(self.content_path(*id)) {
+            match open_blob_for_flush(&self.content_path(*id)) {
                 Ok(file) => file.sync_data()?,
                 // Removed since (a clone replaced it): nothing to flush.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1066,14 +1089,19 @@ impl StorageBackend for HostFsBackend {
                 refcounts.insert(id, 1);
                 Ok(id)
             }
-            Err(crate::reflink::ReflinkError::Unsupported)
-            | Err(crate::reflink::ReflinkError::NotEligible(_)) => {
-                // Caller falls back to read_to_end + allocate. Release the
-                // reserved name.
+            Err(error) => {
+                // The caller falls back to read_to_end + allocate, under a
+                // name of its own, so release the reserved one whatever the
+                // failure. An I/O error (the source not opening, say) used to
+                // keep it: an empty blob nothing referenced, which outlived
+                // the branch that copied the file up and stayed until the
+                // store was next opened and swept.
                 let _ = fs::remove_file(&dst_path);
-                Err(FsError::Unsupported)
+                match error {
+                    crate::reflink::ReflinkError::Io(e) => Err(FsError::Io(e)),
+                    _ => Err(FsError::Unsupported),
+                }
             }
-            Err(crate::reflink::ReflinkError::Io(e)) => Err(FsError::Io(e)),
         }
     }
 
@@ -1567,6 +1595,23 @@ mod tests {
             let _ = backend.read(*id, 0, &mut buf).unwrap();
         }
         assert_eq!(backend.cached_handle_count(), 4);
+    }
+
+    /// A reflink that fails leaves no blob behind, whatever the failure.
+    /// An I/O error (here: a source that does not exist) used to keep the
+    /// name the backend had reserved for the clone, an empty blob that
+    /// nothing referenced; a copy-up through an interposed session left one
+    /// per file until the store was next opened and swept.
+    #[test]
+    fn hostfs_a_failed_reflink_leaves_no_blob() {
+        let dir = temp_root();
+        let backend = HostFsBackend::new(dir.path().to_path_buf()).unwrap();
+        let missing = dir.path().join("no-such-source");
+        assert!(backend.allocate_from_reflink(&missing).is_err());
+        assert!(
+            backend.blob_ids().unwrap().is_empty(),
+            "a failed reflink left a blob behind"
+        );
     }
 
     /// A host restarted on the same backstore root gets a fresh backend.

@@ -77,6 +77,30 @@ impl Candidate {
         parse_field(&self.plaintext, &["last_refresh"])
     }
 
+    /// Whether the payload is a holder tombstone: a top-level `"tombstone":
+    /// true` (a registry-credential envelope with no credential).
+    pub fn is_tombstone(&self) -> bool {
+        serde_json::from_slice::<serde_json::Value>(&self.plaintext)
+            .ok()
+            .and_then(|value| value.get("tombstone").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false)
+    }
+
+    /// The removal time of a deletion tombstone (top-level `deleted_at`),
+    /// if this payload is one.
+    fn deleted_at(&self) -> Option<DateTime<Utc>> {
+        parse_field(&self.plaintext, &["deleted_at"])
+    }
+
+    /// When the account this envelope describes was created
+    /// (`account.created`), the moment that tells a re-created account from
+    /// a stale copy of a removed one.
+    fn account_created(&self) -> Option<DateTime<Utc>> {
+        let value: serde_json::Value = serde_json::from_slice(&self.plaintext).ok()?;
+        let text = value.get("account")?.get("created")?.as_str()?;
+        DateTime::parse_from_rfc3339(text).ok().map(|dt| dt.with_timezone(&Utc))
+    }
+
     /// Parse the expiry field (`expiresAt` or `expires_at`), if present.
     fn expires_at(&self) -> Option<DateTime<Utc>> {
         parse_field(&self.plaintext, &["expiresAt", "expires_at"])
@@ -93,6 +117,21 @@ impl Candidate {
 /// stable choice, so re-running the resolver is idempotent and a no-op pull does
 /// not thrash the local copy).
 pub fn resolve(local: &Candidate, remote: &Candidate) -> Winner {
+    // 0. A holder tombstone (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held
+    //    logins) always beats a sealed copy: a single holder took custody,
+    //    and reviving the copy it replaced would hand the rotating token to
+    //    every device again. A deletion tombstone beats any copy of the account
+    //    created before the removal (Self-Hosted-Fleet G9c). Two tombstones fall
+    //    through to freshness.
+    match (local.is_tombstone(), remote.is_tombstone()) {
+        (true, false) => {
+            return tombstone_vs_live(local.deleted_at(), remote, Winner::Local, Winner::Remote);
+        }
+        (false, true) => {
+            return tombstone_vs_live(remote.deleted_at(), local, Winner::Remote, Winner::Local);
+        }
+        _ => {}
+    }
     // 1. last_refresh — the most direct "refreshed last" signal.
     if let Some(w) = compare_opt(local.last_refresh(), remote.last_refresh()) {
         return w;
@@ -112,6 +151,22 @@ pub fn resolve(local: &Candidate, remote: &Candidate) -> Winner {
     }
     // Total tie: prefer the server-ordered (remote) copy for idempotence.
     Winner::Remote
+}
+
+/// A tombstone against a live copy. A holder tombstone always wins. A deletion
+/// tombstone wins unless the live copy's account was created AFTER the removal
+/// (the operator re-added the name), which is the only way a removed account
+/// comes back through sync; a refresh of an old copy never revives it.
+fn tombstone_vs_live(
+    deleted_at: Option<DateTime<Utc>>,
+    live: &Candidate,
+    tombstone_side: Winner,
+    live_side: Winner,
+) -> Winner {
+    match (deleted_at, live.account_created()) {
+        (Some(deleted), Some(created)) if created > deleted => live_side,
+        _ => tombstone_side,
+    }
 }
 
 /// Compare two optional timestamps. Returns the winner when one is strictly
@@ -165,6 +220,32 @@ mod tests {
             obj.insert("expiresAt".into(), ea.into());
         }
         serde_json::to_vec(&serde_json::Value::Object(obj)).expect("payload serializes")
+    }
+
+    /// A holder tombstone beats a sealed copy whatever the copy's freshness,
+    /// in both directions; two tombstones resolve by freshness.
+    #[test]
+    fn holder_tombstone_always_wins_a_conflict() {
+        let copy = Candidate::new(payload(Some("2099-01-01T00:00:00Z"), None), Some(i64::MAX));
+        let tombstone = |refresh: &str| {
+            Candidate::new(
+                serde_json::to_vec(&serde_json::json!({
+                    "format": "ah-registry-credential/v1",
+                    "tombstone": true,
+                    "credential": null,
+                    "last_refresh": refresh,
+                }))
+                .expect("json"),
+                None,
+            )
+        };
+        let old = tombstone("2026-01-01T00:00:00Z");
+        let new = tombstone("2026-02-01T00:00:00Z");
+        assert!(old.is_tombstone() && !copy.is_tombstone());
+        assert_eq!(resolve(&old, &copy), Winner::Local);
+        assert_eq!(resolve(&copy, &old), Winner::Remote);
+        assert_eq!(resolve(&new, &old), Winner::Local);
+        assert_eq!(resolve(&old, &new), Winner::Remote);
     }
 
     /// test_sync_conflict_resolves_by_freshness — two versions of the SAME
@@ -272,5 +353,46 @@ mod tests {
             Winner::Remote,
             "total tie -> remote (idempotent)"
         );
+    }
+
+    /// A deletion tombstone (Self-Hosted-Fleet G9c) beats a copy of the account
+    /// that predates the removal, whatever that copy's refresh time, and loses
+    /// to an account created after it.
+    #[test]
+    fn deletion_tombstone_beats_older_copies_but_not_a_re_created_account() {
+        let tombstone = Candidate::new(
+            serde_json::to_vec(&serde_json::json!({
+                "format": "ah-registry-credential/v1",
+                "tombstone": true,
+                "deleted_at": "2026-10-20T10:00:00Z",
+                "credential": null,
+                "last_refresh": "2026-10-20T10:00:00Z",
+            }))
+            .unwrap(),
+            None,
+        );
+        let live = |created: &str, refreshed: &str| {
+            Candidate::new(
+                serde_json::to_vec(&serde_json::json!({
+                    "format": "ah-registry-credential/v1",
+                    "account": { "name": "work", "created": created },
+                    "credential": { "token": "invented" },
+                    "last_refresh": refreshed,
+                }))
+                .unwrap(),
+                Some(i64::MAX),
+            )
+        };
+        // An old copy refreshed AFTER the removal does not revive the account.
+        let stale = live("2026-10-01T00:00:00Z", "2026-10-21T00:00:00Z");
+        assert_eq!(resolve(&stale, &tombstone), Winner::Remote);
+        assert_eq!(resolve(&tombstone, &stale), Winner::Local);
+        // An account created after the removal wins.
+        let recreated = live("2026-10-20T11:00:00Z", "2026-10-20T11:00:00Z");
+        assert_eq!(resolve(&recreated, &tombstone), Winner::Local);
+        assert_eq!(resolve(&tombstone, &recreated), Winner::Remote);
+        // A copy with no readable creation time cannot prove it is newer.
+        let unknown = Candidate::new(payload(Some("2026-10-25T00:00:00Z"), None), None);
+        assert_eq!(resolve(&unknown, &tombstone), Winner::Remote);
     }
 }

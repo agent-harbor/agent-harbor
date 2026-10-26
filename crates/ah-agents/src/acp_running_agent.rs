@@ -305,6 +305,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn adapter_session_id_matches_inner() {
         let tmp = tempfile::tempdir().unwrap();
         let session = AcpAgentSession::new("sid-abc".into(), test_config(tmp.path().to_path_buf()))
@@ -316,6 +317,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn keystrokes_rejected_for_acp() {
         let tmp = tempfile::tempdir().unwrap();
         let session = AcpAgentSession::new("sid".into(), test_config(tmp.path().to_path_buf()))
@@ -329,6 +331,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn raw_line_translates_to_raw_event_when_unstructured() {
         let line = r#"{"jsonrpc":"2.0","id":42,"result":{"ok":true}}"#;
         let events = parse_raw_line_to_session_events(line);
@@ -340,6 +343,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn raw_line_translates_session_update_to_canonical_event() {
         // A session/update notification carrying an agent_message_chunk
         // should fan out into a non-raw, structured SessionEvent via the

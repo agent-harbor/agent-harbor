@@ -34,6 +34,7 @@ We'll aim to collect the following information for all agent types supported by 
 - Amp
 - Groq Code CLI
 - Grok Build CLI
+- Muse Code
 
 # <Agent Tool> — Integration Notes
 
@@ -133,6 +134,31 @@ token_lifetime: null # "1y" | "7-90d" | "configurable" | null
 subscription_backed: false # does the headless token draw the subscription entitlement?
 multi_executor: per-executor # shareable | per-executor
 ```
+
+### Credential switching
+
+**Required.** How a running session of this agent can be switched to another
+account, measured — never assumed — with the agent's vanilla configuration by
+`scripts/probe_agent_credential_switch.py`
+([Credential-Switching-Measurement.md](Credential-Switching-Measurement.md)),
+for **every pinned version** (`just probe-agent-credential-switch-versions <agent> pinned`;
+the merge gate `just check-agent-credential-switch-coverage` fails without it)
+and, for the default version, every other method
+(`just probe-agent-credential-switch-methods <agent>`). Generate the tables with
+`just probe-agent-credential-switch-render <agent>` and record:
+
+- the native login file(s) the probe rewrites and how the agent reaches the
+  probe (`HTTPS_PROXY` + CA trust, or the base-URL setting it needs instead);
+- per **version range**, method by method (native file with the retryable
+  status, with `401`, the next turn; second-session login; programmatic login;
+  the agent's own UI): does the retry use the new account, after how many
+  attempts, what else changes (headers, refresh grants, revocations, a lost
+  turn), and whether a browser or device-code step was needed;
+- the probe configuration and date of each range's records;
+- the strategy [Credential-Switching.md § Decision rules](Credential-Switching.md#decision-rules)
+  selects for each range, and, where it is proxy-side substitution, the records
+  that rule the other methods out;
+- what still needs a real test account.
 
 ### Agent Harbor Output Options Mapping
 

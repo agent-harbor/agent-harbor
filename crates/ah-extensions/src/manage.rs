@@ -501,61 +501,71 @@ pub fn write_extras_default(
     add: bool,
 ) -> Result<Vec<String>> {
     let path = scope.config_path(paths)?;
-
-    let mut document = if path.exists() {
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("failed to read config '{}'", path.display()))?;
-        if content.trim().is_empty() {
-            toml::Value::Table(Default::default())
-        } else {
-            content
-                .parse::<toml::Value>()
-                .with_context(|| format!("failed to parse config '{}'", path.display()))?
-        }
-    } else {
-        toml::Value::Table(Default::default())
-    };
-
     let identity = ref_identity(element);
-    let mut array: Vec<toml::Value> = document
-        .get("extensions")
-        .and_then(|e| e.get("default"))
-        .and_then(|d| d.as_array())
-        .cloned()
-        .unwrap_or_default();
-    array.retain(|value| {
-        value.as_str().map(|entry| ref_identity(entry) != identity).unwrap_or(true)
-    });
-    if add {
-        array.push(toml::Value::String(element.to_string()));
-    }
 
-    let result: Vec<String> =
-        array.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect();
+    // A format-preserving patch committed through the shared compare-and-swap
+    // writer (`specs/Configuration.md`, "Writing configuration files"): it
+    // creates the directory, keeps the file's mode, writes through a
+    // dotfiles-managed symlink, keeps every comment and other key, and is
+    // re-applied on top of a concurrent change instead of overwriting it. The
+    // list it leaves is recorded on every run, so the result is the last one.
+    let result = std::cell::RefCell::new(Vec::<String>::new());
+    let edit = |document: &mut config_core::writer::toml_edit::Document| -> Result<()> {
+        let mut entries: Vec<toml::Value> = Vec::new();
+        if let Some(existing) = document
+            .get("extensions")
+            .and_then(|extensions| extensions.as_table_like())
+            .and_then(|extensions| extensions.get("default"))
+            .and_then(|default| default.as_array())
+        {
+            for value in existing.iter() {
+                // Non-string entries are kept as they are (the loader reports
+                // them); only string references take part in identity.
+                let kept = match value.as_str() {
+                    Some(entry) => (ref_identity(entry) != identity)
+                        .then(|| toml::Value::String(entry.to_string())),
+                    None => format!("v = {}", value.to_string().trim())
+                        .parse::<toml::Table>()
+                        .ok()
+                        .and_then(|mut table| table.remove("v")),
+                };
+                if let Some(kept) = kept {
+                    entries.push(kept);
+                }
+            }
+        }
+        if add {
+            entries.push(toml::Value::String(element.to_string()));
+        }
+        *result.borrow_mut() =
+            entries.iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
 
-    // Ensure the `[extensions]` table exists, then set/remove `default`.
-    let table = document
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("config root of '{}' is not a table", path.display()))?;
-    let extras = table
-        .entry("extensions".to_string())
-        .or_insert_with(|| toml::Value::Table(Default::default()));
-    let extras_table = extras
-        .as_table_mut()
-        .ok_or_else(|| anyhow::anyhow!("[extensions] in '{}' is not a table", path.display()))?;
-    if array.is_empty() {
-        extras_table.remove("default");
-    } else {
-        extras_table.insert("default".to_string(), toml::Value::Array(array));
-    }
-
-    let rendered = toml::to_string_pretty(&document)
-        .with_context(|| format!("failed to serialize config '{}'", path.display()))?;
-    // The shared config writer creates the directory, writes atomically, keeps
-    // the file's mode, and writes through a dotfiles-managed symlink instead
-    // of replacing it.
-    config_core::writer::write_text_atomically(&path, &rendered)?;
-    Ok(result)
+        let root = document.as_table_mut();
+        if root.get("extensions").is_some_and(|item| item.as_table_like().is_none()) {
+            anyhow::bail!("[extensions] in '{}' is not a table", path.display());
+        }
+        if entries.is_empty() {
+            // No `default = []`: an empty list would wholesale-clear lower scopes.
+            if let Some(extensions) =
+                root.get_mut("extensions").and_then(|item| item.as_table_like_mut())
+            {
+                extensions.remove("default");
+            }
+        } else {
+            config_core::writer::set_item_at(
+                document,
+                &["extensions", "default"],
+                &toml::Value::Array(entries),
+            )?;
+        }
+        Ok(())
+    };
+    config_core::writer::edit_config_cas(
+        &path,
+        &edit,
+        &config_core::writer::CasOptions::default(),
+    )?;
+    Ok(result.into_inner())
 }
 
 /// Add `name` to the `[extensions] default` set at `scope`. When `from` is set, the
@@ -892,3 +902,63 @@ pub use installed_extras as installed_extensions;
 pub use installed_extras as list_installed;
 /// Alias for `installed_extras` under the `Extension` terminology.
 pub use installed_extras as list_installed_extensions;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Self-Hosted-Fleet M9: `ah extras add/remove` edit `[extensions] default`
+    /// as a format-preserving patch through the compare-and-swap writer.
+    /// Comments and unrelated keys survive, and an edit made in an editor inside
+    /// the race window is kept rather than overwritten.
+    #[test]
+    fn test_extras_default_write_keeps_comments_and_a_concurrent_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let user = dir.path().join("config.toml");
+        std::fs::write(
+            &user,
+            "# mine\nui = \"tui\" # keep\n\n# my extras\n[extensions]\ndefault = [\"alpha\"]\n",
+        )
+        .unwrap();
+        let paths = Paths {
+            system: dir.path().join("system.toml"),
+            user: user.clone(),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+
+        let added = config_core::writer::test_hooks::with_external_edit_before_publish(
+            |target| {
+                let mut text = std::fs::read_to_string(target).unwrap();
+                text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
+                std::fs::write(target, text).unwrap();
+            },
+            || write_extras_default(ExtrasScope::User, &paths, "beta@1.0.0", true),
+        )
+        .expect("add");
+        assert_eq!(added, vec!["alpha".to_string(), "beta@1.0.0".to_string()]);
+
+        let removed =
+            write_extras_default(ExtrasScope::User, &paths, "alpha", false).expect("remove");
+        assert_eq!(removed, vec!["beta@1.0.0".to_string()]);
+        let emptied =
+            write_extras_default(ExtrasScope::User, &paths, "beta", false).expect("remove last");
+        assert!(emptied.is_empty());
+
+        let text = std::fs::read_to_string(&user).unwrap();
+        for kept in [
+            "# mine",
+            "ui = \"tui\" # keep",
+            "# my extras",
+            "# from an editor",
+            "theirs = true",
+        ] {
+            assert!(text.contains(kept), "lost `{kept}`:\n{text}");
+        }
+        assert!(
+            !text.contains("default"),
+            "an emptied list is removed, not `[]`:\n{text}"
+        );
+    }
+}

@@ -476,12 +476,16 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
     let ca_pem = setup.ca_pem();
     log.check(ALPHA_KEY != BETA_KEY, "the two fake keys differ");
 
+    // Each capture session belongs to its own AH session: a capture session
+    // of the same AH session would keep that session's account (Q34).
+    let next_session = AtomicUsize::new(0);
     let session = |account: Option<&str>| {
+        let ah_session_id = format!("s-{}", next_session.fetch_add(1, Ordering::SeqCst));
         let body = match account {
-            Some(account) => {
-                serde_json::json!({"ah_session_id": "s", "agent": "claude", "account": account})
-            }
-            None => serde_json::json!({"ah_session_id": "s", "agent": "claude"}),
+            Some(account) => serde_json::json!({
+                "ah_session_id": ah_session_id, "agent": "claude", "account": account
+            }),
+            None => serde_json::json!({"ah_session_id": ah_session_id, "agent": "claude"}),
         };
         let addr = proxy.addr();
         let ca_pem = ca_pem.clone();
@@ -548,14 +552,15 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
         "the alpha session still injects alpha's key",
     );
 
-    // Phase 3: no account named -> the host's default, re-read when it
-    // changes.
+    // Phase 3: no account named -> the proxy host selects; its configured
+    // default is the preferred account while it has room (decision Q33,
+    // `remote_account_selection.rs` covers the cap), re-read when it changes.
     let default = session(None).await;
     base_url_key(default.clone()).await;
     let seen = provider.next_request(&mut log).await;
     log.check(
         seen.header_values("x-api-key") == vec![HOST_CLAUDE_KEY.to_string()],
-        "an unnamed account is the host's default",
+        "an unnamed session prefers the host's default",
     );
     setup.set_default_account("claude", "beta");
     let switched = session(None).await;
@@ -569,7 +574,7 @@ async fn remote_injection_resolves_account_from_proxy_host_registry() {
     log.check(accepted == 5, "five requests reached the provider");
 
     // Negative control: a device with no permitted account is refused before
-    // any upstream connection — no account and no host default, or a named
+    // any upstream connection — an agent without any account, or a named
     // account the host does not have.
     for (body, code) in [
         (
@@ -911,7 +916,10 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
             format!("/p/{PROVIDER_HOST}/v1/messages/count_tokens"),
         ),
         (&auth_two, format!("/p/{PROVIDER_HOST}/v1/messages")),
-        (&auth_two, format!("/p/{PROVIDER_HOST}/v1/models")),
+        (
+            &auth_two,
+            format!("/p/{PROVIDER_HOST}/v1/messages/count_tokens"),
+        ),
     ] {
         let response = fetch(
             proxy.addr(),
@@ -1001,7 +1009,7 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
-            for file in ["session.json", "requests.jsonl"] {
+            for file in ["session.json", "requests.jsonl", "events.jsonl"] {
                 let mode =
                     std::fs::metadata(root.join(id).join(file)).expect("stat").permissions().mode();
                 log.check(mode & 0o077 == 0, format!("{file} is private"));
@@ -1011,7 +1019,8 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
 
     // Negative control: no credential or token is in any log.
     let tree = read_tree(&root);
-    log.check(tree.len() == 4, "two sessions, two files each");
+    // session.json, requests.jsonl and events.jsonl (the account events).
+    log.check(tree.len() == 6, "two sessions, three files each");
     for (path, text) in &tree {
         assert_absent(
             &mut log,
@@ -1026,12 +1035,18 @@ const OPENCODE_HOST: &str = "opencode.ai";
 const OPENAI_HOST: &str = "api.openai.com";
 const CLOUD_CODE_HOST: &str = "cloudcode-pa.googleapis.com";
 
-/// An intercepted host no stored credential belongs to — OpenCode's gateway
-/// (the registry holds no OpenCode accounts) and Gemini's Cloud Code host —
-/// is refused with `remote_proxy_no_injection_rule` before any upstream
-/// connection, whichever session asks, instead of forwarding the agent's own
-/// credential; and a credential is never presented to another provider's
-/// host (`remote_proxy_host_not_served_by_account`).
+/// A credential is never presented to a host it does not belong to, before
+/// any upstream connection and whichever session asks, instead of the
+/// agent's own credential being forwarded: another provider's host, and
+/// OpenCode's gateway for a session whose account is not an OpenCode key
+/// (`remote_proxy_host_not_served_by_account`; since OpenCode accounts are
+/// storable, G5, the gateway has an injection rule, so no provider host is
+/// left without one: `remote_proxy_no_injection_rule` is pinned by
+/// `intercepted_hosts_without_injection_rule_are_pinned`). An OpenCode
+/// session without an OpenCode account or a held ChatGPT or grok login is
+/// `remote_proxy_no_account`. The Cloud Code host has a
+/// rule for agy's Google login only (decision Q32), so a Gemini API key is
+/// not presented there either.
 #[tokio::test]
 async fn remote_injection_refuses_hosts_without_injection_rule() {
     let mut log = TestLog::new("remote_injection_refuses_hosts_without_injection_rule");
@@ -1062,7 +1077,7 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
     ];
 
     // OpenCode cannot even open a session: the proxy host holds no OpenCode
-    // account to present.
+    // account and no held login of a family that serves OpenCode (Q39).
     let response = open_capture_session(
         proxy.addr(),
         &ca_pem,
@@ -1085,19 +1100,19 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
             &claude,
             "claude",
             OPENCODE_HOST,
-            "remote_proxy_no_injection_rule",
+            "remote_proxy_host_not_served_by_account",
         ),
         (
             &codex,
             "codex",
             OPENCODE_HOST,
-            "remote_proxy_no_injection_rule",
+            "remote_proxy_host_not_served_by_account",
         ),
         (
             &gemini,
             "gemini",
             CLOUD_CODE_HOST,
-            "remote_proxy_no_injection_rule",
+            "remote_proxy_host_not_served_by_account",
         ),
         (
             &claude,
@@ -1144,13 +1159,17 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
         "no refused request opened a provider connection",
     );
 
-    // Vacuity guard: the same sessions are served at their own hosts.
-    for (auth, host) in [(&claude, PROVIDER_HOST), (&codex, OPENAI_HOST)] {
+    // Vacuity guard: the same sessions are served at their own hosts, on a
+    // path each host's allowlist names (decision Q42).
+    for (auth, host, path) in [
+        (&claude, PROVIDER_HOST, "/v1/messages"),
+        (&codex, OPENAI_HOST, "/v1/chat/completions"),
+    ] {
         let response = fetch(
             proxy.addr(),
             &ca_pem,
             &post_with(
-                &format!("/p/{host}/v1/chat/completions"),
+                &format!("/p/{host}{path}"),
                 PUBLIC_NAME,
                 Some(auth),
                 agent_headers,

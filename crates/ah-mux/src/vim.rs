@@ -27,11 +27,9 @@ impl VimMultiplexer {
     #[instrument]
     pub fn new() -> Result<Self, MuxError> {
         debug!("Creating new Vim multiplexer");
-        let use_neovim = Command::new("nvim")
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
+        let mut probe = Command::new("nvim");
+        probe.arg("--version");
+        let use_neovim = crate::utils::probe_succeeds(probe);
 
         if !Self::is_available() {
             error!("Neither Vim nor Neovim are available");
@@ -47,16 +45,12 @@ impl VimMultiplexer {
     #[instrument]
     pub fn is_available() -> bool {
         debug!("Checking Vim/Neovim availability");
-        let nvim_available = Command::new("nvim")
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
-        let vim_available = Command::new("vim")
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
+        let mut nvim_probe = Command::new("nvim");
+        nvim_probe.arg("--version");
+        let nvim_available = crate::utils::probe_succeeds(nvim_probe);
+        let mut vim_probe = Command::new("vim");
+        vim_probe.arg("--version");
+        let vim_available = crate::utils::probe_succeeds(vim_probe);
 
         let available = nvim_available || vim_available;
         debug!(
@@ -145,28 +139,26 @@ impl Multiplexer for VimMultiplexer {
     fn version(&self) -> Option<String> {
         // Run vim --version to get version
         // First line is like "VIM - Vi IMproved 9.0"
-        std::process::Command::new("vim")
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|output| {
-                if output.status.success() {
-                    let version_str = String::from_utf8_lossy(&output.stdout);
-                    // Extract version from first line like "VIM - Vi IMproved 9.0"
-                    version_str.lines().next().and_then(|line| {
-                        line.split_whitespace().find_map(|token| {
-                            let trimmed = token.trim_start_matches(['v', 'V']);
-                            trimmed
-                                .chars()
-                                .next()
-                                .is_some_and(|c| c.is_numeric())
-                                .then(|| trimmed.to_string())
-                        })
+        let mut probe = std::process::Command::new("vim");
+        probe.arg("--version");
+        crate::utils::probe_output(probe).and_then(|output| {
+            if output.status.success() {
+                let version_str = String::from_utf8_lossy(&output.stdout);
+                // Extract version from first line like "VIM - Vi IMproved 9.0"
+                version_str.lines().next().and_then(|line| {
+                    line.split_whitespace().find_map(|token| {
+                        let trimmed = token.trim_start_matches(['v', 'V']);
+                        trimmed
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_numeric())
+                            .then(|| trimmed.to_string())
                     })
-                } else {
-                    None
-                }
-            })
+                })
+            } else {
+                None
+            }
+        })
     }
 
     #[instrument(skip(opts))]
@@ -302,6 +294,7 @@ mod tests {
 
     /// Verifies that version() returns a valid version string when Vim is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_returns_value() {
         // Test that version() returns Some value when vim is available
         // This is a simple sanity check that the function works

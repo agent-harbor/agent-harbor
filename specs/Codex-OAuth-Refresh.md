@@ -17,7 +17,7 @@ within hours; the refresh token rotates on every use. This document specifies:
 3. A **device-code re-login fallback**, used only when the refresh token is rejected. The
    operator reads a code and approves it in a browser. Nothing is typed by AH.
 4. **Sealing** of operator-provided second-factor material (TOTP seed; passkey import deferred)
-   into the vault tier `SecretTier::TwoFactor`. AH does not enrol factors at OpenAI.
+   into the vault as sealed objects. AH does not enrol factors at OpenAI. (`SecretTier::TwoFactor` labels the audit events for factor use; it does not add storage protection. See § Tier label.)
 5. A **custody contract and out-of-process plug-in interface** for an unattended re-login
    driver. The driver is out of band (operator or a non-Claude tool). This document specifies
    the interface only.
@@ -120,7 +120,7 @@ performs all human steps. AH never submits a credential.
 
 ### CXR-AREQ7: Factor sealing, operator-provided only
 
-`ah credentials 2fa add-totp` seals an operator-provided TOTP seed as `SecretTier::TwoFactor`.
+`ah credentials 2fa add-totp` seals an operator-provided TOTP seed as a sealed vault object, with decryption audited under the `SecretTier::TwoFactor` label.
 The seed is read from stdin or a prompt, never from argv. Passkey import is specified but
 deferred (§ Factors). Observable: the seed never appears in argv, logs, list output or
 `--json` output.
@@ -155,8 +155,7 @@ codex-account/v1
 The layout is compatible with Codex's own `auth.json` (`tokens` plus `last_refresh`) so the
 same record can materialise into an AH-managed Codex home.
 
-Factors are **separate** records, one per `(account, label)`, stored under
-`SecretTier::TwoFactor` and never inlined in the account record:
+Factors are **separate** records, one per `(account, label)`, stored as sealed vault objects, audited under the `SecretTier::TwoFactor` label, and never inlined in the account record:
 
 ```text
 codex-factor/v1
@@ -166,6 +165,14 @@ codex-factor/v1
   secret    sealed (TOTP seed or passkey private key)
   created   RFC 3339
 ```
+
+### Tier label
+
+`SecretTier` is defined in `crates/ah-authenticator/src/audit.rs`. It labels audit events and
+nothing else: the vault and sync do not read it, and it does not change where a record is stored,
+who can read it, or how it is sealed. The Codex custody record and the factor records are sealed
+like any vault service credential. Stronger protection, if wanted, is a separate decision and a
+separate vault change, not something this label provides.
 
 Rule: no field of either record is ever rendered, logged or transmitted in plaintext. This
 extends the existing never-render-secret invariant (CRED-AREQ1).
@@ -298,7 +305,7 @@ Rules:
   (O5), because a seed on argv leaks through shell history and process listings.
 - Validation is structural: base32 decodes, length is in the accepted range, and the label is
   unique for the account. The validator never prints a code.
-- Sealing uses `SecretTier::TwoFactor`. Each decryption writes an audit row through the
+- Sealing uses the vault's sealing like any service credential. Each decryption writes an audit row, labelled `SecretTier::TwoFactor`, through the
   existing audit path, which carries no secret material.
 - Enrolling the seed at OpenAI is the operator's manual step. AH only captures the result.
 
@@ -439,6 +446,8 @@ decision.
   [Credentials-Management.md § Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy),
   and `RAR-AREQ6` is a different requirement (session-to-account association). Confirm the
   intended cross-reference.
+  _Resolved 2026-10-27 (M3): `MAS-AREQ6` exists on `agents` in `Credentials-Management.md`
+  (`[status:proposed]`); `CRED-SEL` is a design label, not a requirement set. See M3 gap 7._
 - **O7. Landing.** This spec is pushed to `codex-refresh`. Land it on `agents` after approval,
   or keep it on the feature branch until the milestones start?
 
@@ -498,6 +507,60 @@ M0, the O2 disablement for Codex, is a precondition for M2. It needs approval fi
   the record and cannot refresh, because it is not the authorised refresher.
 - Confirm the vault sync carries the `svc_…codex-oauth` object end to end against the live server.
   The hermetic tests cover the ledger entry, not the wire.
+
+### M3 as built (entitlement gate, aligned to the Credentials-Management contract)
+
+M3 implements the entitlement contract in `specs/Credentials-Management.md` (§ Multi-Account
+Selection Policy, § Entitlement gating, rule 0 of § Integration into selection). It does not
+create a parallel selection surface.
+
+- **Fact and classification:** `crates/ah-credentials/src/entitlement.rs`. The states
+  (`entitled`, `entitled_last_known`, `not_entitled`, `not_entitled_last_known`, `unknown`,
+  `not_gated`), the freshness bands (A = 24 h, A + G = 72 h, measured from `as_of`), the reasons
+  vocabulary and the fail-closed rule follow the spec text.
+- **Source of `as_of`:** the id token's `iat` (`IdClaims::issued_at`), used at adoption and on
+  every refresh. The telemetry records it as `plan_observed_at`.
+- **Downgrade and upgrade detection:** `HealthTelemetry::observe_plan_tier` moves a changed plan
+  to `previous_plan_tier` and stamps `plan_changed_at`. The verify path, the usage path and the
+  Codex refresh all write through it. The Codex refresh records the plan through
+  `AccountRegistry::update_telemetry`.
+- **Gate:** `gate_accounts` runs in `select_credential_with_load`, before the repository policy
+  and any scoring, as rule 0 requires. It returns `NoEntitledAccount` when enforcement leaves
+  nothing, so a launch never falls through silently.
+- **Mode:** `credentials.entitlement.mode` = `off`, `advise` or `enforce`. The default is
+  `advise` (OD-22 proposes it; OD-4 keeps Codex there). Under `advise` nothing changes, and the
+  exclusions are logged.
+- **Scope:** Codex only. Other providers report `not_gated`, as the spec allows where no signal
+  or catalog row exists.
+
+#### Gaps flagged, not invented around
+
+1. **Catalog unverified.** All three Codex rows (`free`, `plus`, `pro`) are the spec's fixture
+   with `verified = false`. The spec's research section disputes the `free` row. Confirm before
+   setting `enforce`.
+2. **Operator decisions pending.** OD-16..OD-27 are "proposed — pending operator". The default
+   mode, the `unknown` handling and the interactive relaxations below all depend on them.
+3. **`unknown` is always excluded under `enforce`.** The spec's interactive relaxations are not
+   built: the no-terminal use of a last-known `unknown` account (CM § Entitlement gating), the
+   operator prompt and the `EntitlementOverride` path (OD-20). An interactive launch with only
+   `unknown` accounts therefore fails closed with the reason, and nothing is offered.
+4. **Not built:** `observed_denial` (a provider answer that denies the plan outranks the label),
+   `entitlement_contradiction`, `entitlement_lost` (OD-21), `no_entitled_account` as the kind in
+   the proxy's 409 (OD-24), the detection-bound scheduler for D = 6 h, the `ah credentials status`
+   display of exclusions, and the audit event per exclusion-set change.
+5. **Selection surfaces outside the main path:** `select_permitted_fallback` in `selection.rs`
+   does not run the gate yet. Only `select_credential_with_load` does.
+6. **Record scope:** the spec's fact is keyed `(org_id, account_id, device_id)`, and question 48
+   is open. M3 keeps one fact per registry account, in its telemetry.
+7. **`CRED-SEL`** is not a requirement set in the spec. It is a design label that
+   `Account-Limits-Dashboard.md` uses to link the refresh cadence to the selection decisions of
+   `Credentials-Management.md`. The contract implemented here is `MAS-AREQ6` and the entitlement
+   design section of `Credentials-Management.md`. `MAS-AREQ6` is still `[status:proposed]`.
+8. **Plan label alphabet.** The spec's `^[a-z][a-z0-9_-]{0,31}$` rule is applied. The existing
+   `plausible_plan_name` in `account_limits/facts.rs` allows a leading digit, so such a label is
+   `unreadable` here. That is a conflict to resolve in the account-limits code.
+9. **Refresh cadence.** M3 gives the gate a fact that updates on each refresh. The refresh runs
+   on demand until the M4 scheduler exists, so the six-hour bound is not yet met by the code.
 
 ## Test Strategy
 

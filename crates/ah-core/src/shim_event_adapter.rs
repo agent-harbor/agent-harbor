@@ -160,6 +160,16 @@ impl ShimEventAdapter {
         self.workspace_root = Some(path);
     }
 
+    /// Record the version of the agent whose session is being observed
+    /// (`SessionMetadata::agent_version`).
+    ///
+    /// A fork of the recorded session is stamped with it, so it must be the
+    /// version of the agent that actually ran, never a placeholder
+    /// (`specs/Native-Session-Migration.md` R5).
+    pub fn set_agent_version(&mut self, version: impl Into<String>) {
+        self.timeline.session.agent_version = Some(version.into());
+    }
+
     /// Check if a path is within the workspace.
     ///
     /// Returns true if:
@@ -468,6 +478,7 @@ mod tests {
     /// This verifies the core functionality of converting shim command events
     /// to the ObservedEvent format used by the timeline.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_command_start_end_to_observed_event() {
         let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, test_metadata());
 
@@ -543,6 +554,7 @@ mod tests {
     /// This verifies that file write events from the shim are correctly
     /// converted to FileModification observed events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_write_to_observed_event() {
         let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, test_metadata());
 
@@ -599,6 +611,7 @@ mod tests {
     /// This verifies that the adapter correctly accumulates events over time
     /// and maintains proper ordering.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_shim_adapter_accumulates_events() {
         let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, test_metadata());
 
@@ -677,6 +690,7 @@ mod tests {
     /// This verifies that the adapter correctly filters paths based on
     /// the workspace root setting.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_workspace_path_filtering() {
         let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, test_metadata());
 
@@ -704,6 +718,7 @@ mod tests {
     /// This verifies that the FileWrite message can be correctly encoded
     /// and decoded using SSZ, ensuring protocol compatibility.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_write_message_serialization() {
         use ah_command_trace_proto::{decode_ssz, encode_ssz};
 
@@ -747,6 +762,7 @@ mod tests {
 
     /// Test tool name inference from various executables.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_tool_name() {
         assert_eq!(infer_tool_name(b"/bin/bash"), "Bash");
         assert_eq!(infer_tool_name(b"/usr/bin/sh"), "Bash");
@@ -761,6 +777,7 @@ mod tests {
 
     /// Test command output formatting.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_command_output() {
         // stdout only
         assert_eq!(format_command_output(b"hello\n", b""), "hello\n");
@@ -780,6 +797,7 @@ mod tests {
 
     /// Test error result creation for failed commands.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_command_error_result() {
         let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, test_metadata());
 
@@ -826,6 +844,7 @@ mod tests {
 
     /// Test signal-terminated command.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_command_terminated_by_signal() {
         let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, test_metadata());
 
@@ -861,6 +880,7 @@ mod tests {
 
     /// Test into_timeline consumes the adapter.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_into_timeline() {
         let mut adapter = ShimEventAdapter::new(AgentType::MockAgent, test_metadata());
 
@@ -880,8 +900,21 @@ mod tests {
         assert_eq!(timeline.session.session_id, "test-session");
     }
 
+    /// Test that the recorded agent version reaches the timeline's metadata.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_set_agent_version_is_recorded_in_the_timeline() {
+        let mut adapter = ShimEventAdapter::new(AgentType::Codex, test_metadata());
+        assert_eq!(adapter.get_timeline().session.agent_version, None);
+        adapter.set_agent_version("0.128.0");
+        let timeline = adapter.into_timeline();
+        assert_eq!(timeline.agent_type, AgentType::Codex);
+        assert_eq!(timeline.session.agent_version.as_deref(), Some("0.128.0"));
+    }
+
     /// Test that CommandEnd without matching Start returns None.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_command_end_without_start() {
         let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, test_metadata());
 
@@ -899,6 +932,7 @@ mod tests {
 
     /// Test that CommandChunk for unknown command is handled gracefully.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_command_chunk_unknown_command() {
         let mut adapter = ShimEventAdapter::new(AgentType::ClaudeCode, test_metadata());
 

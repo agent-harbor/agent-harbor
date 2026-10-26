@@ -69,9 +69,13 @@
 //! `AntiHaltingResumeConfirmed` session events.
 
 pub mod live_anti_halting;
+/// The production `auto_background` takeover transport (`ah-command-relay`).
+#[cfg(unix)]
+pub mod relay_takeover;
 
 use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart, FileWrite, Request};
 use ah_command_trace_server::CommandTraceServer;
+use ah_command_trace_server::exec_policy::RemovalPolicy;
 use ah_core::task_manager::SessionEvent;
 use chrono::{DateTime, TimeZone, Utc};
 use std::path::{Path, PathBuf};
@@ -80,10 +84,13 @@ use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, error, info};
 
 pub use live_anti_halting::{
-    AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch, EnvScriptLaunch, LiveAntiHalting,
-    LiveAntiHaltingInput, LiveAntiHaltingSetup, ReportedAgent, agent_shim_incompatibility,
-    env_script_launch, recorded_image_blocker, recorded_image_blocker_in,
+    AgentActivity, AgentActivityReader, AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch,
+    CommandTakeover, EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup,
+    ReportedAgent, agent_shim_incompatibility, env_script_launch, recorded_image_blocker,
+    recorded_image_blocker_in,
 };
+#[cfg(unix)]
+pub use relay_takeover::{RelayTakeover, find_relay_binary};
 
 /// Configuration for the command trace bridge.
 #[derive(Debug, Clone)]
@@ -100,6 +107,13 @@ pub struct CommandTraceBridgeConfig {
     /// Another bridge's endpoint every trace notification this bridge receives
     /// is also relayed to ([`Self::with_upstream`]).
     pub upstream: Option<PathBuf>,
+    /// The session's removal policy, making this bridge the authority the
+    /// shim asks before it execs a destructive-class command
+    /// ([`Self::with_exec_policy`]). `None` leaves the exec-time veto
+    /// unserved, and an `ExecCheck` that reaches an unserved bridge is
+    /// **denied**, because a shim that asked has such a command in hand.
+    /// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+    pub exec_policy: Option<RemovalPolicy>,
 }
 
 impl CommandTraceBridgeConfig {
@@ -110,6 +124,7 @@ impl CommandTraceBridgeConfig {
             socket_path: socket_path.into(),
             anti_halting: None,
             upstream: None,
+            exec_policy: None,
         }
     }
 
@@ -132,6 +147,21 @@ impl CommandTraceBridgeConfig {
     #[must_use]
     pub fn with_anti_halting(mut self, setup: LiveAntiHaltingSetup) -> Self {
         self.anti_halting = Some(setup);
+        self
+    }
+
+    /// Serve this session's exec-time veto from `policy`.
+    ///
+    /// The bridge already receives every `CommandStart` the shim reports;
+    /// this makes it answer the shim's synchronous `ExecCheck` as well, which
+    /// is the only point at which a destructive command can still be stopped
+    /// with the expanded `argv` in view. The policy belongs to the session,
+    /// so it is the launcher that states it — see
+    /// `ah_command_trace_server::exec_policy::RemovalPolicy::for_session`,
+    /// whose documentation explains why the server cannot derive it.
+    #[must_use]
+    pub fn with_exec_policy(mut self, policy: RemovalPolicy) -> Self {
+        self.exec_policy = Some(policy);
         self
     }
 }
@@ -202,6 +232,7 @@ impl CommandTraceBridge {
             .upstream
             .filter(|upstream| *upstream != socket_path)
             .map(UpstreamRelay::start);
+        let exec_policy = config.exec_policy;
 
         // Spawn the server task
         let task_handle = tokio::spawn(async move {
@@ -210,6 +241,7 @@ impl CommandTraceBridge {
                 event_tx,
                 monitor_input,
                 relay,
+                exec_policy,
                 shutdown_rx,
             )
             .await
@@ -291,9 +323,16 @@ impl CommandTraceBridge {
         event_tx: broadcast::Sender<SessionEvent>,
         monitor_input: Option<LiveAntiHaltingInput>,
         relay: Option<UpstreamRelay>,
+        exec_policy: Option<RemovalPolicy>,
         shutdown_rx: oneshot::Receiver<()>,
     ) -> anyhow::Result<()> {
         let mut server = CommandTraceServer::new(&socket_path);
+        // The veto is answered by the server itself, ahead of the handler
+        // below, so a handler that said yes could never win the race for a
+        // destructive command's verdict.
+        if let Some(policy) = exec_policy {
+            server = server.with_exec_policy(policy);
+        }
 
         // Create the event handler that converts protocol requests to SessionEvents
         let event_tx = Arc::new(event_tx);
@@ -340,7 +379,10 @@ impl CommandTraceBridge {
                     | Request::CommandEnd(_)
                     | Request::FileWrite(_)
                     | Request::AllowlistInsert(_)
-                    | Request::AllowlistMatchConsume(_) => None,
+                    | Request::AllowlistMatchConsume(_)
+                    // The exec-time veto is answered by the server ahead of
+                    // this handler, from the session's removal policy.
+                    | Request::ExecCheck(_) => None,
                 }
             }
         };
@@ -415,7 +457,8 @@ impl UpstreamRelay {
             | Request::FileWrite(_) => {}
             Request::Handshake(_)
             | Request::AllowlistInsert(_)
-            | Request::AllowlistMatchConsume(_) => return,
+            | Request::AllowlistMatchConsume(_)
+            | Request::ExecCheck(_) => return,
         }
         if self.frames.try_send(ah_command_trace_proto::encode_ssz(request)).is_err()
             && !self.dropped.swap(true, std::sync::atomic::Ordering::Relaxed)
@@ -466,6 +509,9 @@ pub fn convert_request_to_session_event(request: &Request) -> Option<SessionEven
         // Allowlist ops are server-owned control messages (handled by the
         // CommandTraceServer's allowlist authority), not activity events.
         Request::AllowlistInsert(_) | Request::AllowlistMatchConsume(_) => None,
+        // The exec-time veto is a synchronous control message, not an
+        // activity event. @spec specs/Agent-Safety-Prompts.md
+        Request::ExecCheck(_) => None,
     }
 }
 
@@ -657,6 +703,7 @@ mod tests {
 
     /// Verifies CommandStart conversion preserves all fields.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_start() {
         let start = CommandStart {
             command_id: 12345,
@@ -694,6 +741,7 @@ mod tests {
 
     /// Verifies CommandChunk conversion preserves stdout/stderr flag.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_chunk_stdout() {
         let chunk = CommandChunk {
             command_id: 12345,
@@ -723,6 +771,7 @@ mod tests {
 
     /// Verifies CommandChunk conversion handles stderr correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_chunk_stderr() {
         let chunk = CommandChunk {
             command_id: 12345,
@@ -744,6 +793,7 @@ mod tests {
 
     /// Verifies timestamp conversion from nanoseconds.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_ns_to_datetime() {
         use chrono::Datelike;
 
@@ -758,6 +808,7 @@ mod tests {
 
     /// Verifies CommandStart with no parent PID (ppid=0) maps to None.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_start_no_parent() {
         let start = CommandStart {
             command_id: 1,
@@ -785,6 +836,7 @@ mod tests {
 
     /// Verifies Handshake requests don't produce events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_handshake_not_converted() {
         let handshake = Request::Handshake(ah_command_trace_proto::HandshakeMessage {
             version: b"1.0".to_vec(),
@@ -798,6 +850,7 @@ mod tests {
 
     /// Verifies CommandEnd conversion with exit code.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_end_exit_code() {
         let end = CommandEnd {
             command_id: 12345,
@@ -825,6 +878,7 @@ mod tests {
 
     /// Verifies CommandEnd conversion with signal termination.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_end_signal() {
         let end = CommandEnd {
             command_id: 12345,
@@ -852,6 +906,7 @@ mod tests {
 
     /// Verifies FileWrite conversion with file creation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_file_write_create() {
         let file_write = ah_command_trace_proto::FileWrite {
             command_id: 12345,
@@ -882,6 +937,7 @@ mod tests {
 
     /// Verifies FileWrite conversion with file modification.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_file_write_modify() {
         let file_write = ah_command_trace_proto::FileWrite {
             command_id: 54321,
@@ -912,6 +968,7 @@ mod tests {
 
     /// Verifies FileWrite conversion with unattributed write (command_id=0).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_file_write_unattributed() {
         let file_write = ah_command_trace_proto::FileWrite {
             command_id: 0, // Unattributed write
@@ -942,6 +999,7 @@ mod tests {
 
     /// Verifies FileWrite request is correctly converted to SessionEvent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_request_file_write() {
         let file_write = ah_command_trace_proto::FileWrite {
             command_id: 99,
@@ -964,6 +1022,7 @@ mod tests {
 
     /// Verifies CommandEnd request is correctly converted to SessionEvent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_request_command_end() {
         let end = CommandEnd {
             command_id: 100,
@@ -1281,6 +1340,7 @@ mod tests {
         /// @tag agent-notification-channel
         /// @tag integration
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
         async fn test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed() {
             let mut log =
                 TestLog::new("test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed");
@@ -1377,8 +1437,7 @@ mod tests {
         }
 
         impl MonitorReader {
-            fn spawn(database: &SessionDatabase) -> Self {
-                let ah = ah_test_paths::require_executable("ah");
+            fn spawn(ah: &Path, database: &SessionDatabase) -> Self {
                 let mut child = std::process::Command::new(ah)
                     .args([
                         "agent",
@@ -1459,8 +1518,14 @@ mod tests {
         /// @tag agent-notification-channel
         /// @tag integration
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
         async fn test_live_monitor_conclusion_reaches_the_session_queue() {
             let mut log = TestLog::new("test_live_monitor_conclusion_reaches_the_session_queue");
+            // The workspace `ah` binary (`ah agent monitor`, `ah agent
+            // evidence show`) is located the standard way, and before anything
+            // is started: when it has not been built the test stops here with
+            // the lookup's own instructions rather than part-way through.
+            let ah = ah_test_paths::require_executable("ah");
             let database = SessionDatabase::new("ses_live_queue").await;
             let evidence = tempfile::tempdir().expect("evidence dir");
             let sockets = socket_dir();
@@ -1474,7 +1539,7 @@ mod tests {
             )
             .await
             .expect("start the bridge");
-            let monitor = MonitorReader::spawn(&database);
+            let monitor = MonitorReader::spawn(&ah, &database);
 
             let stuck = ShellCommand::spawn("sleep 600; :");
             send(&socket, &[stuck.start()]).await;
@@ -1514,7 +1579,7 @@ mod tests {
                 levels >= 2,
                 "the ladder escalated through several levels before concluding: {log}"
             );
-            let shown = std::process::Command::new(ah_test_paths::require_executable("ah"))
+            let shown = std::process::Command::new(&ah)
                 .args(&argv[1..])
                 .env("AH_HOME", database.dir.path())
                 .output()
@@ -1576,6 +1641,7 @@ mod tests {
         /// @tag anti-halting
         /// @tag integration
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
         async fn test_live_monitor_tracks_concurrent_commands_independently() {
             let mut log =
                 TestLog::new("test_live_monitor_tracks_concurrent_commands_independently");
@@ -1701,6 +1767,7 @@ mod tests {
         /// trace notification to it: the recorder's socket does not shadow
         /// the executor's.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
         async fn test_bridge_relays_notifications_to_an_upstream_bridge() {
             let log = TestLog::new("test_bridge_relays_notifications_to_an_upstream_bridge");
             let sockets = socket_dir();
@@ -1743,6 +1810,7 @@ mod tests {
         /// @tag anti-halting
         /// @tag integration
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
         async fn test_live_monitor_disabled_by_configuration() {
             let mut log = TestLog::new("test_live_monitor_disabled_by_configuration");
             let database = SessionDatabase::new("ses_disabled").await;

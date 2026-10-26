@@ -15,6 +15,7 @@
 //! - POST   /api/v1/tasks/{id}/login-requests      - Create task-linked login request
 //! - GET    /api/v1/login-requests                 - List login requests
 //! - GET    /api/v1/login-requests/{id}            - Get login request details
+//! - GET    /api/v1/login-requests/{id}/enrollment - Enrollment step status (metadata only)
 //! - POST   /api/v1/login-requests/{id}/transition - Complete/withdraw/expire
 
 use crate::error::{ServerError, ServerResult};
@@ -26,10 +27,11 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::{
     CreateLoginRequest, CreateLoginResponse, EnrollFactor, IssuedTokenCapability,
-    KeepSignedInCapability, LoginAutonomy, LoginCapabilitiesResponse, LoginPurpose,
-    LoginRequest as LoginRequestResponse, LoginRequestFilterQuery, LoginRequestLinks,
-    LoginRequestListResponse, LoginStatus as ContractLoginStatus, LoginSurfaceResponse,
-    LoginSurfaceViewerQuery, TransitionLoginRequest, TransitionLoginResponse,
+    KeepSignedInCapability, LoginAutonomy, LoginCapabilitiesResponse, LoginEnrollmentFactorStatus,
+    LoginEnrollmentStatusResponse, LoginPurpose, LoginRequest as LoginRequestResponse,
+    LoginRequestFilterQuery, LoginRequestLinks, LoginRequestListResponse,
+    LoginStatus as ContractLoginStatus, LoginSurfaceResponse, LoginSurfaceViewerQuery,
+    TransitionLoginRequest, TransitionLoginResponse,
 };
 use axum::{
     Extension, Json,
@@ -167,72 +169,71 @@ async fn create_login_request_inner(
 }
 
 /// The hard-credential enrollment intent captured at raise time, persisted as a
-/// request-scoped sidecar and consumed by the completion driver.
+/// request-scoped sidecar and consumed by the completion drivers
+/// (`ah_credentials::enrollment::complete_login_enrollment`, M17).
 ///
-/// See `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.4–1.5.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
-pub struct EnrollmentIntent {
-    pub request_id: String,
-    pub provider: String,
-    pub profile_path: String,
-    pub owner: String,
-    pub purpose: LoginPurpose,
-    pub autonomy: LoginAutonomy,
-    pub enroll: Vec<EnrollFactor>,
-}
+/// The sidecar schema is owned by `ah-credentials` so the writer here and the
+/// drivers there cannot drift; see
+/// `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.4–1.5.
+pub use ah_credentials::enrollment::EnrollmentIntent;
 
-impl EnrollmentIntent {
-    /// Whether this intent asks for anything beyond a plain session-only login.
-    pub fn is_actionable(&self) -> bool {
-        self.purpose != LoginPurpose::SessionOnly
-            || self.autonomy != LoginAutonomy::HumanAlways
-            || !self.enroll.is_empty()
+/// The `ah-credentials` intent of a create request (the contract enums map
+/// one-to-one onto the enrollment enums and `AutonomyLevel`).
+fn enrollment_intent_of(
+    record: &LoginRequestRecord,
+    request: &CreateLoginRequest,
+) -> EnrollmentIntent {
+    use ah_credentials::enrollment::{EnrollFactor as Factor, EnrollPurpose};
+    use ah_credentials::two_factor::AutonomyLevel;
+    EnrollmentIntent {
+        request_id: record.id.0.to_string(),
+        provider: record.provider.clone(),
+        account: String::new(),
+        profile_path: record.profile_path.clone(),
+        owner: record.owner.clone().unwrap_or_default(),
+        purpose: match request.purpose {
+            LoginPurpose::SessionOnly => EnrollPurpose::SessionOnly,
+            LoginPurpose::PersistentAccount => EnrollPurpose::PersistentAccount,
+            LoginPurpose::MintIssuedToken => EnrollPurpose::MintIssuedToken,
+        },
+        autonomy: match request.autonomy {
+            LoginAutonomy::HumanAlways => AutonomyLevel::HumanAlways,
+            LoginAutonomy::StoredFactors => AutonomyLevel::StoredFactors,
+            LoginAutonomy::PlusEmail => AutonomyLevel::PlusEmail,
+            LoginAutonomy::PlusSms => AutonomyLevel::PlusSms,
+        },
+        enroll: request
+            .enroll
+            .iter()
+            .map(|factor| match factor {
+                EnrollFactor::Passkey => Factor::Passkey,
+                EnrollFactor::Totp => Factor::Totp,
+                EnrollFactor::EmailChannel => Factor::EmailChannel,
+            })
+            .collect(),
     }
-}
-
-/// On-disk path for a request's enrollment-intent sidecar (alongside the surface
-/// registry). Returns `None` for a `request_id` that could escape the directory.
-fn enrollment_intent_path(request_id: &str) -> Option<std::path::PathBuf> {
-    if request_id.is_empty()
-        || request_id
-            .chars()
-            .any(|c| c == '/' || c == '\\' || c == std::path::MAIN_SEPARATOR || c == '\0')
-        || request_id == ".."
-        || request_id == "."
-    {
-        return None;
-    }
-    Some(
-        ah_domain_types::login_surface::registry_dir()
-            .join(format!("login-enrollment-{request_id}.json")),
-    )
 }
 
 /// Persist the enrollment intent for a freshly-created request (best-effort).
 fn persist_enrollment_intent(record: &LoginRequestRecord, request: &CreateLoginRequest) {
-    let intent = EnrollmentIntent {
-        request_id: record.id.0.to_string(),
-        provider: record.provider.clone(),
-        profile_path: record.profile_path.clone(),
-        owner: record.owner.clone().unwrap_or_default(),
-        purpose: request.purpose,
-        autonomy: request.autonomy,
-        enroll: request.enroll.clone(),
-    };
+    let intent = enrollment_intent_of(record, request);
     if !intent.is_actionable() {
         return; // plain session-only login — nothing to enroll
     }
-    let Some(path) = enrollment_intent_path(&intent.request_id) else {
-        return;
-    };
-    let Ok(json) = serde_json::to_string_pretty(&intent) else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let dir = ah_credentials::enrollment::default_intent_dir();
+    // The metadata-only progress record the enrollment-status route serves.
+    if let Err(e) = ah_credentials::enrollment_progress::persist_progress(
+        &dir,
+        &ah_credentials::enrollment_progress::EnrollmentProgress::for_intent(&intent),
+    ) {
+        tracing::warn!(
+            request_id = %intent.request_id,
+            error = %e,
+            "failed to persist enrollment progress (non-fatal)"
+        );
     }
-    match std::fs::write(&path, json) {
-        Ok(()) => tracing::info!(
+    match ah_credentials::enrollment::persist_intent(&dir, &intent) {
+        Ok(_) => tracing::info!(
             request_id = %intent.request_id,
             provider = %intent.provider,
             enroll = ?intent.enroll,
@@ -246,12 +247,10 @@ fn persist_enrollment_intent(record: &LoginRequestRecord, request: &CreateLoginR
     }
 }
 
-/// Load the enrollment intent for a request, if one was persisted. Used by the
-/// completion driver (H3) to decide what hard credentials to enroll.
+/// Load the enrollment intent for a request, if one was persisted.
 pub fn load_enrollment_intent(request_id: &str) -> Option<EnrollmentIntent> {
-    let path = enrollment_intent_path(request_id)?;
-    let data = std::fs::read_to_string(&path).ok()?;
-    serde_json::from_str(&data).ok()
+    let dir = ah_credentials::enrollment::default_intent_dir();
+    ah_credentials::enrollment::load_intent(&dir, request_id).ok().flatten()
 }
 
 /// Build the `ah desktop login-session` argument vector that provisions the
@@ -819,6 +818,94 @@ pub async fn get_login_request(
     Ok(Json(record_to_response(&record)))
 }
 
+/// The enrollment step of a login request: which requested hard credentials
+/// are pending, established or failed, and the command that runs them.
+///
+/// GET /api/v1/login-requests/{id}/enrollment
+///
+/// The ceremonies are deliberately not started from here. They need the
+/// account's Agent Browser Profile, the fleet vault passphrase and a window
+/// the developer sees, which belong to the host the developer is at, not to
+/// this server (which may be remote); see `specs/Hard-Credential-Enrollment-
+/// and-Transfer.md` § 1.5.2. The page shows
+/// `ah credentials enroll --request <id>` and polls this route.
+///
+/// The record is metadata only (factor kinds and states). It is served to the
+/// tenant that raised the request: the request is fetched through the
+/// tenant-scoped store (another tenant gets `404`), and a progress record
+/// naming a different owner is treated as absent.
+pub async fn get_login_enrollment(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(login_id): Path<String>,
+) -> ServerResult<Json<LoginEnrollmentStatusResponse>> {
+    use ah_credentials::enrollment_progress::{
+        EnrollmentFactorKind, EnrollmentProgress, FactorState, load_progress,
+    };
+
+    let id = parse_login_id(&login_id)?;
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
+    store
+        .get(id)
+        .await?
+        .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
+    let canonical_id = id.0.to_string();
+
+    let dir = ah_credentials::enrollment::default_intent_dir();
+    let progress = match load_progress(&dir, &canonical_id) {
+        Ok(Some(progress)) => Some(progress),
+        // A request raised before progress records existed: derive the
+        // all-pending record from its intent.
+        Ok(None) => load_enrollment_intent(&canonical_id)
+            .as_ref()
+            .map(EnrollmentProgress::for_intent),
+        Err(e) => {
+            tracing::warn!(request_id = %canonical_id, error = %e, "unreadable enrollment progress");
+            None
+        }
+    };
+    let owned = progress.filter(|progress| {
+        progress.owner.is_empty() || progress.owner == tenant_ctx.org_id().as_str()
+    });
+    let Some(progress) = owned else {
+        return Ok(Json(LoginEnrollmentStatusResponse {
+            request_id: canonical_id,
+            state: "none".to_string(),
+            provider: String::new(),
+            command: None,
+            factors: Vec::new(),
+        }));
+    };
+
+    let complete = progress.is_complete();
+    let factors = progress
+        .requested
+        .iter()
+        .map(|kind| LoginEnrollmentFactorStatus {
+            factor: match kind {
+                EnrollmentFactorKind::Passkey => "passkey",
+                EnrollmentFactorKind::Totp => "totp",
+                EnrollmentFactorKind::EmailChannel => "email_channel",
+                EnrollmentFactorKind::SetupToken => "setup_token",
+            }
+            .to_string(),
+            status: match progress.state_of(*kind) {
+                FactorState::Pending => "pending",
+                FactorState::Established => "established",
+                FactorState::Failed => "failed",
+            }
+            .to_string(),
+        })
+        .collect();
+    Ok(Json(LoginEnrollmentStatusResponse {
+        command: (!complete).then(|| format!("ah credentials enroll --request {canonical_id}")),
+        request_id: canonical_id,
+        state: if complete { "complete" } else { "pending" }.to_string(),
+        provider: progress.provider,
+        factors,
+    }))
+}
+
 /// Resolve the login surface a **viewer** should present, decided by the
 /// viewer's environment rather than the requester's
 /// (Interactive-Login-Requests M5, normative decision 5).
@@ -1040,6 +1127,7 @@ mod login_capabilities_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_recommends_setup_token_and_email_channel() {
         let caps = login_capabilities_for("claude");
         assert!(caps.issued_token.available);
@@ -1052,6 +1140,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn chatgpt_offers_totp_not_passkey() {
         // Passkey is withheld until per-provider soft-passkey acceptance is
         // confirmed (M15); TOTP is the confirmed unattended factor (Discovery D2).
@@ -1063,6 +1152,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_provider_offers_passkey_until_confirmed() {
         for p in ["chatgpt", "claude", "cursor", "grok", "gemini"] {
             let caps = login_capabilities_for(p);
@@ -1074,6 +1164,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_is_escalation_first_with_a_notice() {
         let caps = login_capabilities_for("gemini");
         assert!(!caps.keep_signed_in.available);
@@ -1082,6 +1173,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn provider_aliases_normalize() {
         assert_eq!(login_capabilities_for("openai").provider, "chatgpt");
         assert_eq!(login_capabilities_for("anthropic").provider, "claude");
@@ -1090,6 +1182,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unknown_provider_is_human_always() {
         let caps = login_capabilities_for("some-new-service");
         assert!(!caps.keep_signed_in.available);
@@ -1107,7 +1200,6 @@ mod login_capabilities_tests {
 /// terminal state is rejected with a `400 Bad Request`.
 pub async fn transition_login_request(
     Extension(tenant_ctx): Extension<TenantContext>,
-    principal: Option<Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>>,
     State(state): State<AppState>,
     Path(login_id): Path<String>,
     Json(request): Json<TransitionLoginRequest>,
@@ -1149,51 +1241,23 @@ pub async fn transition_login_request(
     // unblocks by long-polling this record's status (the M1 gateway wait), so it
     // needs no delivery. `Withdrawn` / `Expired` do not resume: the requester
     // observes them as a clean failure.
+    //
+    // Credential-Automation M17: a completed login whose request recorded a
+    // hard-credential enrollment intent keeps that intent for the enrollment
+    // drivers. They run on the host that holds the account's Agent Browser
+    // Profile and fleet vault — `ah credentials enroll --request <id>` — in
+    // a window the developer sees, not inside this handler: the server holds
+    // neither the vault passphrase nor a display the developer watches
+    // (`specs/Hard-Credential-Enrollment-and-Transfer.md` § 1.5.1). The
+    // response names the command; it never carries a credential.
+    let mut enrollment_pending = false;
     if matches!(record.status, DbLoginStatus::Completed) {
-        if let Some(credentials) = state.credentials.as_ref() {
-            let user_id = principal
-                .and_then(|Extension(p)| p.user_id)
-                .unwrap_or_else(|| "local-operator".to_string());
-            let owner = crate::credentials_provider::CredentialOwner {
-                tenant: tenant_ctx.org_id().as_str().to_string(),
-                user_id,
-            };
-            let (factors, mint_token) = match load_enrollment_intent(&login_id) {
-                Some(intent) => {
-                    let autonomy = match intent.autonomy {
-                        LoginAutonomy::HumanAlways => "human-always",
-                        LoginAutonomy::StoredFactors => "stored-factors",
-                        LoginAutonomy::PlusEmail => "plus-email",
-                        LoginAutonomy::PlusSms => "plus-sms",
-                    };
-                    let mapped = intent
-                        .enroll
-                        .iter()
-                        .map(|f| {
-                            let kind = match f {
-                                EnrollFactor::Passkey => "passkey",
-                                EnrollFactor::Totp => "totp",
-                                EnrollFactor::EmailChannel => "email_channel",
-                            };
-                            (kind.to_string(), autonomy.to_string())
-                        })
-                        .collect();
-                    (
-                        mapped,
-                        matches!(intent.purpose, LoginPurpose::MintIssuedToken),
-                    )
-                }
-                None => (Vec::new(), false),
-            };
-            let _ = credentials
-                .enroll_from_login(
-                    &owner,
-                    &record.provider,
-                    &record.profile_path,
-                    factors,
-                    mint_token,
-                )
-                .await;
+        enrollment_pending = load_enrollment_intent(&record.id.0.to_string()).is_some();
+        if enrollment_pending {
+            tracing::info!(
+                request_id = %login_id,
+                "login completed; hard-credential enrollment awaits `ah credentials enroll`"
+            );
         }
         deliver_login_completion_to_session(&state, &record).await;
     }
@@ -1211,7 +1275,16 @@ pub async fn transition_login_request(
     Ok(Json(TransitionLoginResponse {
         id: record.id.0.to_string(),
         status: db_to_contract_status(&record.status),
-        message: Some(format!("Login request transitioned to {}", record.status)),
+        message: Some(if enrollment_pending {
+            format!(
+                "Login request transitioned to {}; to establish the requested hard credentials, \
+                 run `ah credentials enroll --request {}` where the account's browser profile \
+                 and vault live",
+                record.status, record.id.0
+            )
+        } else {
+            format!("Login request transitioned to {}", record.status)
+        }),
     }))
 }
 
@@ -1225,6 +1298,7 @@ mod auto_provision_tests {
     /// request id and scoped to the request's authenticated `--owner` (the tenant
     /// the `/novnc/` proxy later enforces), driving a real Chromium.
     #[test]
+    #[serial_test::parallel(env)]
     fn login_session_args_are_keyed_by_request_id_owner_and_provider() {
         let args = build_login_session_args(
             "42",
@@ -1370,7 +1444,9 @@ mod surface_teardown_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env, login_surface_registry)]
     async fn idle_reap_terminates_the_whole_login_session_tree() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let registry = tempfile::tempdir().expect("registry dir");
         let _registry = EnvGuard::set("AH_LOGIN_SURFACE_REGISTRY_DIR", registry.path());
         // A 1 ms grace makes the spawn-time heartbeat stale almost at once.
@@ -1427,7 +1503,9 @@ mod surface_teardown_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env, login_surface_registry)]
     async fn exited_login_session_reads_as_not_alive_so_heartbeat_respawns_it() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let registry = tempfile::tempdir().expect("registry dir");
         let _registry = EnvGuard::set("AH_LOGIN_SURFACE_REGISTRY_DIR", registry.path());
         let id = "9100002";

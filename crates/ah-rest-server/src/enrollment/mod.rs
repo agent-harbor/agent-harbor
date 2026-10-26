@@ -23,6 +23,7 @@
 //! key from the hosted JWT secret; local/test deployments use ephemeral
 //! identity. See the per-module docs for each verification contract.
 
+pub mod account_limits;
 pub mod iid;
 pub mod persistent;
 pub mod pickup;
@@ -207,6 +208,7 @@ mod hosted_tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn hosted_replicas_share_token_and_svid_trust_identity() {
         let db = Arc::new(Database::open_in_memory().await.expect("open db"));
         let donor = SvidIssuer::new_self_signed_ca("shared hosted ca");

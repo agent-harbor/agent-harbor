@@ -28,6 +28,7 @@ fn pending(signal: libc::c_int) -> bool {
 /// the deferral's handler, and dropping the deferral leaves it ignored.
 /// `SIGTERM`, not ignored, is still recorded, and wakes a waiter.
 #[test]
+#[serial_test::serial(process_state)]
 fn termination_deferral_leaves_an_ignored_signal_ignored() {
     logged(
         "termination_deferral_leaves_an_ignored_signal_ignored",
@@ -93,6 +94,7 @@ fn termination_deferral_leaves_an_ignored_signal_ignored() {
 /// consume it as a request — so it is never pending, never deferred, and the
 /// mask a child is given back is the inherited one.
 #[test]
+#[serial_test::serial(process_state)]
 fn deferred_signals_leave_an_ignored_signal_unblocked() {
     logged(
         "deferred_signals_leave_an_ignored_signal_unblocked",

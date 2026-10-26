@@ -263,6 +263,16 @@ pub struct InVmLocalServices {
     /// environment (`AH_REST_TOKEN` / `AH_REST_BEARER`).
     pub recording_credentials:
         Option<crate::server::recording_credentials::FleetRecordingCredentials>,
+    /// The hosted workspace verb's state: per-file write locks and this
+    /// executor's AgentHarborFS snapshot service
+    /// ([`crate::server::executor_workspace`]). Shared by every clone, so the
+    /// compare-and-set of a write holds across the connection's streams.
+    pub workspace: Arc<crate::server::executor_workspace::ExecutorWorkspaceState>,
+    /// Runs task operations' pinned programs (`ExecuteOperation`) when this
+    /// executor offers them (`operations.program`); `None` refuses them as
+    /// `not_implemented`, and such an executor never advertises the
+    /// capability.
+    pub operation_runner: Option<Arc<crate::server::operation_runner::OperationRunner>>,
 }
 
 impl std::fmt::Debug for InVmLocalServices {
@@ -382,6 +392,15 @@ impl InVmLocalServices {
         self
     }
 
+    /// Share `state` (the process's hosted-workspace state) with this instance.
+    pub fn with_workspace_state(
+        mut self,
+        state: Arc<crate::server::executor_workspace::ExecutorWorkspaceState>,
+    ) -> Self {
+        self.workspace = state;
+        self
+    }
+
     async fn release_session_workspace_state(&self, session_id: &str, reason: &str) {
         if let Some(session) = self.agentharborfs_sessions.write().await.remove(session_id) {
             debug!(
@@ -425,6 +444,16 @@ impl InVmLocalServices {
 
     pub fn with_vm_id(mut self, vm_id: String) -> Self {
         self.vm_id = Some(vm_id);
+        self
+    }
+
+    /// Run task operations' pinned programs with `runner`
+    /// (`ExecuteOperation`, `CancelOperation`).
+    pub fn with_operation_runner(
+        mut self,
+        runner: Arc<crate::server::operation_runner::OperationRunner>,
+    ) -> Self {
+        self.operation_runner = Some(runner);
         self
     }
 
@@ -906,8 +935,8 @@ async fn write_agent_prompt_file(
 }
 
 /// `DirectDrop` and `SudoDrop` are only constructed by
-/// `agent_privilege_wrapper_for` (Unix-only), which in turn is only reached
-/// from `should_drop_to_agent`'s Unix arm. On Windows the enum is still
+/// `agent_privilege_wrapper_for`, which is only reached from
+/// `session_run_as`'s Unix arm. On Windows the enum is still
 /// referenced through function signatures and pattern matches (which need
 /// the variant names to remain in scope), but no code path ever produces a
 /// value. Suppress "variants never constructed" on Windows rather than
@@ -924,177 +953,286 @@ const INTERNAL_HELPER_LOG_FILE: &str = "NUL";
 #[cfg(not(windows))]
 const INTERNAL_HELPER_LOG_FILE: &str = "/dev/null";
 
-/// SC21 E1+E2: should the recorder drop privileges to `agent` before
-/// spawning the agent process? Returns `Some(...)` when:
-///   1. The `agent` user exists on the system (image bake completed).
-///   2. The current process is NOT already running as `agent` — when
-///      it is, the spawn proceeds directly with no wrapper.
-///   3. The current effective UID is privileged enough to switch
-///      identity itself, or is the `ah-enroll` service user and can
-///      use the image/package sudoers bridge for the internal
-///      `drop-privs-exec` helper. On a dev box where the test binary
-///      runs as the developer's UID, we skip cleanly so unit tests stay
-///      green.
+/// The privilege-drop wrapper a Unix daemon of kind `daemon` switches to
+/// `account` through: `ah server drop-privs-exec` run directly by root, or
+/// through the `sudo` bridge by the `ah-enroll` service account. A user's own
+/// daemon cannot switch at all (`None`).
 ///
-/// The returned `user` is fed to `ah server drop-privs-exec --user`;
-/// `home` is set as `HOME` in the spawned env so the agent process
-/// (codex / claude / …) creates its per-user state under the right
-/// directory.
-#[cfg(unix)]
-fn agent_privilege_wrapper_for(
-    current_uid: nix::unistd::Uid,
-    current_user_name: Option<&str>,
-    agent_uid: nix::unistd::Uid,
-    agent_home: PathBuf,
-    target_user: &str,
-) -> Option<AgentPrivilegeWrapper> {
-    if current_uid == agent_uid {
-        return None;
-    }
-    let user = target_user.to_string();
-    if current_uid.is_root() {
-        return Some(AgentPrivilegeWrapper::DirectDrop {
-            user,
-            home: agent_home,
-        });
-    }
-    if current_user_name == Some("ah-enroll") {
-        return Some(AgentPrivilegeWrapper::SudoDrop {
-            user,
-            home: agent_home,
-        });
-    }
-    None
-}
-
-/// The account the SC21 drop-privs wrapper targets, given the merged
-/// `agent-session-user` value.
+/// `home` is set as `HOME` in the spawned environment so the agent (codex,
+/// claude, …) creates its per-user state under the right directory.
 ///
-/// `None` — the pre-M13 universe — is the hard-coded `agent` account this path
-/// always used, so the Unix behaviour is byte-for-byte what it was.
-///
-/// A configured value naming a principal no session may run as is **ignored**,
-/// with a warning, and the built-in account is used instead. Ignoring rather
-/// than failing is right *here* because this is the ancillary path — the `git`
-/// invocations and credential-file writes that must run as the same account the
-/// agent does. The agent spawn itself refuses outright, in
-/// `session_identity::resolve_for_agent_spawn`; if this path also refused, a
-/// repo-scoped `agent-session-user = "root"` would turn every `git` the daemon
-/// runs into an error instead of a narrowing. Narrowing is the safe direction:
-/// the wrapper drops to the unprivileged built-in account rather than leaving
-/// the command running as the (possibly root) daemon.
-///
-/// Platform-independent on purpose: the Unix arm of `should_drop_to_agent` is
-/// not compiled on a Windows host, and this decision is the security-relevant
-/// half of it. Keeping it here means it is compiled and unit-tested everywhere
-/// — which is also why it is `allow(dead_code)` off Unix rather than
-/// `cfg(unix)`: gating it would put it back out of reach of the compiler on the
-/// hosts M13 is actually developed on.
+/// Platform-independent so it is compiled and tested on every host; only Unix
+/// produces a wrapper from it.
 #[cfg_attr(not(unix), allow(dead_code))]
-fn drop_privs_target_account(configured: Option<&str>) -> &str {
-    const BUILT_IN: &str = "agent";
-    match configured.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) => match ah_core::session_identity::privileged_principal(name) {
-            None => name,
-            Some(principal) => {
-                warn!(
-                    component = "in-vm-local-services",
-                    configured = %name,
-                    "M13: ignoring `agent-session-user` = '{name}' for the privilege-drop \
-                     wrapper: that is {}. Using the built-in '{BUILT_IN}' account instead. \
-                     The agent session itself is refused outright — see \
-                     specs/Configuration.md 'Agent session identity'.",
-                    principal.explanation()
-                );
-                BUILT_IN
-            }
-        },
-        None => BUILT_IN,
+fn agent_privilege_wrapper_for(
+    daemon: session_identity::UnixDaemonAccount,
+    account: &session_identity::UnixAccount,
+) -> Option<AgentPrivilegeWrapper> {
+    let user = account.name.clone();
+    let home = account.home.clone();
+    match daemon {
+        session_identity::UnixDaemonAccount::Superuser => {
+            Some(AgentPrivilegeWrapper::DirectDrop { user, home })
+        }
+        session_identity::UnixDaemonAccount::ServiceAccount => {
+            Some(AgentPrivilegeWrapper::SudoDrop { user, home })
+        }
+        session_identity::UnixDaemonAccount::User => None,
     }
 }
 
-/// M13: `configured` is the merged `agent-session-user` value.
+/// The identity this executor runs a session in `workspace` as
+/// ([`session_run_as`]).
+struct SessionRunAs {
+    /// What the recorder is told about the identity (Windows applies it with
+    /// `ah server run-as-user`; on Unix it is the record of the switch).
+    spawn_identity: ah_core::session_identity::SpawnIdentity,
+    /// Unix: the wrapper that switches to it. `None`: the session runs as
+    /// this process's own user (a user's own daemon, or off Unix).
+    drop_target: Option<AgentPrivilegeWrapper>,
+}
+
+/// Decide the identity this executor runs a session in `workspace` as
+/// (`specs/Executor-Enrollment.md` §2.3.3), for the agent and for everything
+/// that must run with exactly the agent's privilege (its hosted workspace
+/// operations, the `git` inspections and session-file reads in its workspace,
+/// its credential files).
 ///
-/// `None` — the pre-M13 universe — looks up the same hard-coded `agent`
-/// account this function always looked up, so the Unix path is
-/// byte-for-byte what it was. `Some(name)` drops to that account
-/// instead; when it cannot be resolved the caller turns the `None` into
-/// a refusal rather than silently running as the daemon.
+/// `agent-session-user` at the workspace's configuration scope, then:
+///
+/// - Unix ([`session_identity::decide_unix_session_account`]): the built-in
+///   `agent` account, else the lower sources (the requesting user for a local
+///   request, the workspace owner for a remote one) for a daemon running as
+///   root or `ah-enroll`; a user's own daemon runs sessions as that user.
+/// - Windows ([`session_identity::resolve_for_agent_spawn`]): the lower
+///   sources for a service-hosted daemon; any other process runs sessions as
+///   its own user.
+///
+/// Whichever source names it, an account that does not exist, is privileged,
+/// or is equivalent to the daemon (its own account, or one that can read one
+/// of `secrets`) is refused, and so is an identity that cannot be resolved:
+/// nothing runs as the daemon in its place.
+fn session_run_as(
+    workspace: Option<&Path>,
+    origin: &RequestOrigin,
+    secrets: &[session_identity::DaemonSecret],
+) -> Result<SessionRunAs, ah_core::session_identity::SessionIdentityError> {
+    let configured = session_identity::configured_agent_session_user(workspace);
+    #[cfg(unix)]
+    {
+        session_run_as_on_unix(
+            session_identity::unix_daemon_account(),
+            configured.as_deref(),
+            workspace,
+            origin,
+            secrets,
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let spawn_identity = session_identity::resolve_for_agent_spawn(
+            &session_identity::IdentityResolutionInput {
+                configured: configured.as_deref(),
+                origin,
+                workspace,
+            },
+            secrets,
+        )?;
+        Ok(SessionRunAs {
+            spawn_identity,
+            drop_target: None,
+        })
+    }
+}
+
 #[cfg(unix)]
-fn should_drop_to_agent(configured: Option<&str>) -> Option<AgentPrivilegeWrapper> {
-    let target_user = drop_privs_target_account(configured);
-    let user = nix::unistd::User::from_name(target_user).ok().flatten()?;
-    // uid 0 under another name. `root` is refused by name in
-    // `drop_privs_target_account`; this is the same refusal asked of the passwd
-    // database, because on Unix the privilege is in the uid, not the string.
-    // No wrapper at all beats a wrapper that "drops" to the superuser.
-    if user.uid.is_root() {
+fn session_run_as_on_unix(
+    daemon: session_identity::UnixDaemonAccount,
+    configured: Option<&str>,
+    workspace: Option<&Path>,
+    origin: &RequestOrigin,
+    secrets: &[session_identity::DaemonSecret],
+) -> Result<SessionRunAs, ah_core::session_identity::SessionIdentityError> {
+    use ah_core::session_identity::{ResolvedSessionIdentity, SpawnIdentity};
+    let decision = session_identity::decide_unix_session_account(
+        daemon,
+        configured,
+        session_identity::unix_account_named,
+        || {
+            session_identity::resolve_session_identity(
+                &session_identity::IdentityResolutionInput {
+                    configured: None,
+                    origin,
+                    workspace,
+                },
+                session_identity::workspace_owner,
+                session_identity::active_console_session_user,
+            )
+        },
+        |user, source| session_identity::refuse_daemon_equivalent_account(user, source, secrets),
+    )
+    .inspect_err(|err| {
         warn!(
             component = "in-vm-local-services",
-            user = %target_user,
-            "M13: refusing to drop privileges to '{target_user}': it is uid 0. No privilege \
-             wrapper will be used."
+            origin = origin.tag(),
+            workspace = ?workspace,
+            daemon = ?daemon,
+            error = %err,
+            "failing closed: no session identity other than the daemon's own resolves, so \
+             nothing runs in this workspace"
         );
-        return None;
+    })?;
+    match decision {
+        session_identity::UnixSessionAccount::DaemonUser => Ok(SessionRunAs {
+            spawn_identity: SpawnIdentity::InheritCallerToken,
+            drop_target: None,
+        }),
+        session_identity::UnixSessionAccount::Switch {
+            account,
+            source,
+            built_in,
+        } => {
+            if let Some(workspace) = workspace {
+                session_identity::verify_workspace_readable(&account.name, workspace)?;
+            }
+            let drop_target = agent_privilege_wrapper_for(daemon, &account);
+            debug!(
+                component = "in-vm-local-services",
+                user = %account.name,
+                source = %source.tag(),
+                built_in,
+                inferred = source.is_inference(),
+                "session identity resolved"
+            );
+            Ok(SessionRunAs {
+                spawn_identity: SpawnIdentity::RunAs(ResolvedSessionIdentity::new(
+                    account.name,
+                    source,
+                    Some(account.home),
+                )),
+                drop_target,
+            })
+        }
     }
-    let current_uid = nix::unistd::geteuid();
-    let current_user = nix::unistd::User::from_uid(current_uid).ok().flatten();
-    agent_privilege_wrapper_for(
-        current_uid,
-        current_user.as_ref().map(|u| u.name.as_str()),
-        user.uid,
-        user.dir,
-        target_user,
-    )
 }
 
-/// Windows has no `setuid`, so the SC21 drop-privs wrapper does not
-/// exist there and this stays `None`. The Windows identity switch is
-/// M13's `ah server run-as-user`
-/// ([`crate::server::run_as_user`]), applied further down
-/// `execute_agent` from the resolved `SpawnIdentity`.
-#[cfg(not(unix))]
-fn should_drop_to_agent(_configured: Option<&str>) -> Option<AgentPrivilegeWrapper> {
-    None
-}
-
-/// M13: does `name` exist in the passwd database?
-///
-/// Deliberately distinct from "did `should_drop_to_agent` produce a
-/// wrapper": that returns `None` both when the account is unknown *and*
-/// when the daemon is already running as it, and only the first is a
-/// failure. Always `true` off Unix, where the account is validated by
-/// `ah server run-as-user`'s own token lookup instead — which fails
-/// closed with a better message than a passwd probe could give.
-#[cfg(unix)]
-fn unix_account_is_resolvable(name: &str) -> bool {
-    nix::unistd::User::from_name(name).ok().flatten().is_some()
-}
-
-#[cfg(not(unix))]
-fn unix_account_is_resolvable(_name: &str) -> bool {
-    true
-}
-
-/// M13: the SC21 drop-privs target for the *ancillary* Unix helpers
-/// (`git`, session-file reads) that must run as the same account the
-/// agent does.
-///
-/// Consults `agent-session-user` at the workspace's own configuration
-/// scope so a host that redirects the agent to a different account does
-/// not leave its git inspections running as `agent`. With the key unset
-/// — today's universe — this is exactly `should_drop_to_agent(None)`,
-/// i.e. the pre-M13 behaviour, byte for byte.
-fn unix_drop_target_for(cwd: Option<&Path>) -> Option<AgentPrivilegeWrapper> {
-    // `should_drop_to_agent` is unconditionally `None` off Unix, so
-    // reading the configuration there would be a file-system round trip
-    // per `git` invocation for an answer that cannot change.
+/// The drop-privs target for the ancillary Unix helpers (`git`, session-file
+/// reads) that must run as the same account the agent does in `cwd`
+/// ([`session_run_as`]). A refusal is an error: they never run as the daemon
+/// in the session account's place.
+fn unix_drop_target_for(cwd: Option<&Path>) -> Result<Option<AgentPrivilegeWrapper>, String> {
+    // Off Unix there is no drop-privs wrapper, so reading the configuration
+    // there would be a file-system round trip per `git` invocation for an
+    // answer that cannot change.
     if !cfg!(unix) {
         let _ = cwd;
-        return None;
+        return Ok(None);
     }
-    let configured = session_identity::configured_agent_session_user(cwd);
-    should_drop_to_agent(configured.as_deref())
+    session_run_as(cwd, &RequestOrigin::default(), &[])
+        .map(|run_as| run_as.drop_target)
+        .map_err(|err| err.to_string())
+}
+
+/// The `ah` program an internal helper (`ah server workspace-op`, …) runs as.
+pub(crate) fn internal_helper_program() -> PathBuf {
+    locate_ah_binary()
+}
+
+/// The `--log-file` an internal helper is started with: the null device, so
+/// a helper run as the session identity writes no log of its own.
+pub(crate) fn internal_helper_log_file() -> &'static str {
+    INTERNAL_HELPER_LOG_FILE
+}
+
+/// The home of the identity agent sessions run as on this executor, when it is
+/// known before any session is resolved
+/// ([`crate::server::executor_workspace::production_policy`]'s default served
+/// directory), and whether sessions run as an identity other than the
+/// daemon's.
+///
+/// - Unix, when the daemon switches to another account ([`session_run_as`]:
+///   the host's `agent-session-user`, else the built-in `agent`): that
+///   account's own home (`/home/agent`), never the directory holding every
+///   user's home: on a multi-user executor that would let one session's
+///   operations reach another user's home.
+/// - A service daemon whose sessions' identities are resolved per session
+///   (Unix root or `ah-enroll` with neither, a Windows service): no home is
+///   known ahead of them (`None`); such an executor serves the directories its
+///   configuration names (`enrollment.workspace-roots`).
+/// - A user's own daemon: sessions run as its user, so that user's home.
+pub(crate) fn default_session_identity_home() -> (Option<PathBuf>, bool) {
+    #[cfg(unix)]
+    {
+        match session_run_as(None, &RequestOrigin::default(), &[]) {
+            Ok(SessionRunAs {
+                drop_target: Some(target),
+                ..
+            }) => {
+                let home = match target {
+                    AgentPrivilegeWrapper::DirectDrop { home, .. }
+                    | AgentPrivilegeWrapper::SudoDrop { home, .. } => home,
+                };
+                (Some(home), true)
+            }
+            Ok(SessionRunAs {
+                drop_target: None, ..
+            }) => (dirs::home_dir(), false),
+            Err(_) => (None, true),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if ah_core::session_identity::service_account_kind().is_service() {
+            return (None, true);
+        }
+        (dirs::home_dir(), false)
+    }
+}
+
+/// Wrap `child_command` so it runs as the identity this executor runs an
+/// agent session in `workspace` as, decided exactly as `execute_agent`
+/// decides it ([`session_run_as`]).
+///
+/// - Unix: through `ah server drop-privs-exec` (directly, or through the
+///   `sudo` bridge for the `ah-enroll` service user).
+/// - Windows: through `ah server run-as-user` when the identity resolves to a
+///   user other than the daemon's own token (a service-hosted daemon).
+///
+/// `Ok(None)`: the daemon is a user's own and runs its sessions as that user,
+/// so the command runs in-process with exactly the agent's privilege. Every
+/// refusal of [`session_run_as`] is `session_identity_refused`: nothing runs
+/// as the daemon in the session account's place.
+pub(crate) fn as_session_identity(
+    workspace: &Path,
+    origin: &RequestOrigin,
+    secrets: &[session_identity::DaemonSecret],
+    child_command: Vec<String>,
+) -> Result<Option<(String, Vec<String>)>, PullRpcError> {
+    let run_as = session_run_as(Some(workspace), origin, secrets).map_err(|err| {
+        PullRpcError::session_identity_refused(format!(
+            "no workspace operation runs in '{}': {err}",
+            workspace.display()
+        ))
+    })?;
+    if let Some(target) = run_as.drop_target {
+        return Ok(Some(drop_privs_command_for(&target, child_command)));
+    }
+    #[cfg(windows)]
+    if let Some(identity) = run_as.spawn_identity.resolved() {
+        let mut wrapped = crate::server::run_as_user::run_as_user_command_args(
+            &locate_ah_binary(),
+            identity.user(),
+            identity.source().tag(),
+            Some(workspace),
+            Some(workspace),
+        );
+        wrapped.extend(child_command);
+        let program = wrapped.remove(0);
+        return Ok(Some((program, wrapped)));
+    }
+    #[cfg(not(windows))]
+    let _ = run_as.spawn_identity;
+    Ok(None)
 }
 
 fn agent_home_for_credentials(drop_target: Option<&AgentPrivilegeWrapper>) -> PathBuf {
@@ -1361,11 +1499,36 @@ async fn install_remote_extras_bundle(
     Ok(written)
 }
 
-fn scoped_credential_env(env: &[AgentCredentialEnv]) -> Vec<(String, String)> {
+/// The scoped credential variables of an `ExecuteAgent`, for an agent whose
+/// home is `agent_home`. A value starting with
+/// [`crate::agent::remote_llm_proxy::guest::AGENT_HOME_REFERENCE`] names a
+/// file of the request's credential files, whose path the host could not
+/// know; the reference is replaced by `agent_home` (RLP-AREQ5, decision Q65).
+pub(crate) fn scoped_credential_env(
+    env: &[AgentCredentialEnv],
+    agent_home: &Path,
+) -> Vec<(String, String)> {
     env.iter()
         .filter(|entry| !entry.name.trim().is_empty())
-        .map(|entry| (entry.name.clone(), entry.value.clone()))
+        .map(|entry| {
+            (
+                entry.name.clone(),
+                crate::agent::remote_llm_proxy::guest::expand_agent_home_reference(
+                    &entry.value,
+                    agent_home,
+                ),
+            )
+        })
         .collect()
+}
+
+/// Whether the scoped credential variables mark a session served by a guest
+/// relay on the host (RLP-AREQ5, decision Q65): the agent's `HTTPS_PROXY` is
+/// that relay, so this executor must not start a capture proxy of its own.
+pub(crate) fn is_remote_llm_proxy_guest_session(env: &[(String, String)]) -> bool {
+    env.iter().any(|(name, value)| {
+        name == crate::agent::remote_llm_proxy::guest::GUEST_SESSION_ENV && value == "1"
+    })
 }
 
 fn upsert_agent_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
@@ -2608,7 +2771,11 @@ struct NativeSessionUploadGuard {
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
-type NativeSessionSeenSet = Arc<AsyncMutex<HashSet<(PathBuf, u64)>>>;
+/// The native events already uploaded, by `(path, file offset, record part)`.
+/// A record can produce several events, all at its offset
+/// ([`ah_agents::session_watchers::SessionFileEvent::record_part`]), so the
+/// offset alone would let only the first of them through.
+type NativeSessionSeenSet = Arc<AsyncMutex<HashSet<(PathBuf, u64, u32)>>>;
 type NativeSessionApiProjectionState =
     Arc<AsyncMutex<HashMap<PathBuf, ah_agents::NativeSessionApiProjector>>>;
 
@@ -2855,7 +3022,14 @@ async fn run_native_session_event_uploader(worker: NativeSessionUploadWorker) {
                         Err(_) => {}
                     }
                 }
-                drop(watcher);
+                // Stopping ends the watcher's polling task (dropping it would
+                // too, see `signal_watch_task_stop`). What the watcher still
+                // holds is not uploaded from here, because this pass may not
+                // have read the file to its end yet; the final replay below
+                // reads each file to its end, stops its watcher and uploads
+                // everything this pass missed, held records included, in file
+                // order.
+                let _ = watcher.stop().await;
             }));
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
@@ -3937,7 +4111,7 @@ async fn native_session_replay_pinned_paths(
         .lock()
         .await
         .iter()
-        .map(|(path, _)| path.clone())
+        .map(|(path, _, _)| path.clone())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -4009,15 +4183,13 @@ async fn collect_unseen_native_session_events_from_watcher(
             }
         }
 
-        if watcher.is_caught_up() {
-            // Watchers publish events before advancing their progress marker.
-            // Once caught up, a final non-blocking drain therefore captures
-            // every event queued by the completed scan.
-            while let Ok(event) = rx.try_recv() {
-                if mark_native_session_event_seen(path, seen_events.as_ref(), &event).await {
-                    events.push(event);
-                }
-            }
+        // The end of the input, not `is_caught_up`: records Claude Code's
+        // causal gate still holds wait for a wall-clock limit that may outlast
+        // the deadline below. Stopping the watcher releases them, and the
+        // drain after the loop collects them (`stop_and_drain`). A record the
+        // agent never completed (a last line without its newline, an
+        // unfinished OpenCode part) will not complete at the end of a session.
+        if watcher.has_read_to_end() {
             break Ok(());
         }
 
@@ -4046,21 +4218,33 @@ async fn collect_unseen_native_session_events_from_watcher(
             Err(_) => {}
         }
     };
-    let stop_result = watcher
-        .stop()
+    if let Err(error) = drain_result {
+        let _ = watcher.stop().await;
+        return Err(error);
+    }
+    // Watchers publish events before advancing their progress marker, so the
+    // scan's events are queued by now, and stopping releases everything the
+    // watcher holds into the channel before it closes.
+    let released = ah_agents::session_watchers::stop_and_drain(watcher, &mut rx)
         .await
-        .map_err(|err| format!("stop native session replay watcher: {err}"));
-    drain_result?;
-    stop_result?;
+        .map_err(|err| format!("stop native session replay watcher: {err}"))?;
+    for event in released {
+        if mark_native_session_event_seen(path, seen_events.as_ref(), &event).await {
+            events.push(event);
+        }
+    }
     Ok(events)
 }
 
 async fn mark_native_session_event_seen(
     path: &Path,
-    seen_events: &AsyncMutex<HashSet<(PathBuf, u64)>>,
+    seen_events: &AsyncMutex<HashSet<(PathBuf, u64, u32)>>,
     event: &ah_agents::session_watchers::SessionFileEvent,
 ) -> bool {
-    seen_events.lock().await.insert((path.to_path_buf(), event.file_offset))
+    seen_events
+        .lock()
+        .await
+        .insert((path.to_path_buf(), event.file_offset, event.record_part))
 }
 
 async fn upload_native_session_file_event_once(
@@ -4068,7 +4252,7 @@ async fn upload_native_session_file_event_once(
     session_id: &str,
     upload_seq: &AtomicU64,
     path: &Path,
-    seen_events: &AsyncMutex<HashSet<(PathBuf, u64)>>,
+    seen_events: &AsyncMutex<HashSet<(PathBuf, u64, u32)>>,
     projection_state: &AsyncMutex<HashMap<PathBuf, ah_agents::NativeSessionApiProjector>>,
     event: &ah_agents::session_watchers::SessionFileEvent,
 ) -> std::io::Result<Option<u64>> {
@@ -4084,7 +4268,7 @@ async fn upload_native_session_event_line_once(
     uploader: &AhrUploader,
     session_id: &str,
     upload_seq: &AtomicU64,
-    seen_events: &AsyncMutex<HashSet<(PathBuf, u64)>>,
+    seen_events: &AsyncMutex<HashSet<(PathBuf, u64, u32)>>,
     projection_state: &AsyncMutex<HashMap<PathBuf, ah_agents::NativeSessionApiProjector>>,
     line: &str,
 ) -> std::result::Result<bool, String> {
@@ -4208,7 +4392,8 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::LoginRequired(_)
         | RestSessionEvent::SessionWaitingForRateLimitReset(_)
         | RestSessionEvent::SessionRateLimitWaitCompleted(_)
-        | RestSessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::SessionAccountSwitched(_)
+        | RestSessionEvent::PriorityChanged(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
@@ -4222,6 +4407,82 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
 
 #[async_trait]
 impl LocalServices for InVmLocalServices {
+    /// Hosted workspace operations: a hosted task's `.ah/` state and a hosted
+    /// session's workspace, confined below the root the server names
+    /// ([`crate::server::executor_workspace`]).
+    async fn workspace(
+        &self,
+        session_id: &str,
+        root: &str,
+        op: ah_executor_control_proto::WorkspaceOp,
+    ) -> Result<ah_executor_control_proto::WorkspaceResult, PullRpcError> {
+        crate::server::executor_workspace::serve_from(
+            &self.workspace,
+            &self.request_origin,
+            session_id,
+            root,
+            op,
+        )
+        .await
+    }
+
+    /// Fleet-Session-Archive FSA7: resume an archived session here
+    /// ([`crate::server::archived_resume_executor`]). The working directory is
+    /// checked against the roots this executor serves and the session's OS
+    /// account is decided exactly as for an `ExecuteAgent`.
+    async fn resume_agent(
+        &self,
+        request: ah_executor_control_proto::ResumeAgentRequest,
+    ) -> Result<ah_executor_control_proto::ResumeAgentPayload, PullRpcError> {
+        let executor = self.vm_id.clone().unwrap_or_else(|| "(this executor)".to_string());
+        let workspace = Arc::clone(&self.workspace);
+        let check_cwd = move |cwd: &str| workspace.check_agent_cwd(cwd);
+        let origin = self.request_origin.clone();
+        let secrets = self.workspace.daemon_secrets();
+        let runs_as_daemon = move |cwd: &Path| {
+            let run_as = session_run_as(Some(cwd), &origin, &secrets)
+                .map_err(|err| PullRpcError::session_identity_refused(err.to_string()))?;
+            Ok(run_as.drop_target.is_none()
+                && (cfg!(unix)
+                    || matches!(
+                        run_as.spawn_identity,
+                        ah_core::session_identity::SpawnIdentity::InheritCallerToken
+                    )))
+        };
+        let context = crate::server::archived_resume_executor::ExecutorResumeContext {
+            executor: &executor,
+            server_url: self.server_url.as_deref(),
+            credentials: self.recording_credentials.as_ref(),
+            check_cwd: &check_cwd,
+            runs_as_daemon: &runs_as_daemon,
+        };
+        crate::server::archived_resume_executor::resume_agent_here(&context, request).await
+    }
+
+    async fn execute_operation(
+        &self,
+        request: ah_executor_control_proto::OperationExecutionRequest,
+    ) -> Result<ah_executor_control_proto::OperationExitPayload, PullRpcError> {
+        match self.operation_runner.as_ref() {
+            Some(runner) => runner.execute(request).await,
+            None => Err(PullRpcError::not_implemented(
+                "execute_operation: this executor does not run operation programs",
+            )),
+        }
+    }
+
+    async fn cancel_operation(&self, session_id: &str) -> Result<(), PullRpcError> {
+        match self.operation_runner.as_ref() {
+            Some(runner) => {
+                runner.cancel(session_id);
+                Ok(())
+            }
+            None => Err(PullRpcError::not_implemented(
+                "cancel_operation: this executor does not run operation programs",
+            )),
+        }
+    }
+
     async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
         // SC9: resolve the session's working directory. The map is
         // populated by `execute_agent`; sessions that never invoked
@@ -4583,7 +4844,9 @@ impl LocalServices for InVmLocalServices {
         let bytes = read_regular_file_no_follow_for_session(
             &cwd,
             &rel,
-            unix_drop_target_for(Some(&cwd)).as_ref(),
+            unix_drop_target_for(Some(&cwd))
+                .map_err(PullRpcError::session_identity_refused)?
+                .as_ref(),
         )
         .await?;
         let head = run_git_rev_parse(&cwd, "HEAD").await.unwrap_or_else(|_| "git-worktree".into());
@@ -4806,6 +5069,14 @@ impl LocalServices for InVmLocalServices {
             "SC8: execute_agent — spawning agent under PassthroughRecorder"
         );
 
+        // A `cwd` the server names is checked like a hosted workspace root
+        // before anything is prepared or spawned in it: never one of this
+        // daemon's own directories, always inside the roots it serves
+        // (`specs/Executor-Enrollment.md` §6.9). The configured default is the
+        // daemon's own choice.
+        if let Some(cwd) = request.cwd {
+            self.workspace.check_agent_cwd(cwd)?;
+        }
         let raw_cwd = request.cwd.map(PathBuf::from).or_else(|| self.default_cwd.clone());
 
         // SC31: when the host's launch request asked for an AgentHarborFS-
@@ -4944,44 +5215,46 @@ impl LocalServices for InVmLocalServices {
         // running as the developer's uid), pinning HOME prevents
         // codex's `$HOME/.codex/state_5.sqlite` open from inheriting
         // the daemon's bogus value.
-        // M13: decide, before anything is spawned, which OS user this
-        // session runs as. Configuration first (authoritative), then the
-        // requesting user for a local request, then — for a remote
-        // request — the workspace owner, logged as the inference it is.
-        // A failure here is a refusal: no agent is spawned at all.
-        let configured_session_user =
-            session_identity::configured_agent_session_user(cwd_override.as_deref());
-        let spawn_identity =
-            session_identity::resolve_for_agent_spawn(&session_identity::IdentityResolutionInput {
-                configured: configured_session_user.as_deref(),
-                origin: &self.request_origin,
-                workspace: cwd_override.as_deref(),
-            })
-            .map_err(|err| PullRpcError::internal(err.to_string()))?;
-
-        // SC21 E1+E2 is unchanged when `agent-session-user` is unset:
-        // `should_drop_to_agent(None)` looks up the same hard-coded
-        // `agent` account it always did. When the key IS set, the Unix
-        // wrapper drops to the configured user instead of `agent` —
-        // the only Unix-visible behaviour change in M13, and inert
-        // until an operator opts in.
-        //
-        // A configured account that does not exist must fail closed
-        // rather than quietly leaving the agent as the daemon. Note this
-        // asks whether the ACCOUNT resolves, not whether a wrapper was
-        // produced: `should_drop_to_agent` legitimately returns `None`
-        // when the daemon is *already* running as the configured user,
-        // and that is a success, not a missing account.
-        if let Some(user) = configured_session_user.as_deref() {
-            if !unix_account_is_resolvable(user) {
-                return Err(PullRpcError::internal(format!(
-                    "M13: `agent-session-user` is set to '{user}' but no such account exists \
-                     in the passwd database on this host. Failing closed rather than running \
-                     the agent as the daemon's own identity."
-                )));
+        // Decide, before anything is spawned, which OS user this session runs
+        // as (`specs/Executor-Enrollment.md` §2.3.3): configuration first
+        // (authoritative; on Unix the built-in `agent` account when no layer
+        // sets it), then the requesting user for a local request, then, for a
+        // remote request, the workspace owner, logged as the inference it is.
+        // The daemon's own account is never the answer: a failure here is a
+        // refusal, and no agent is spawned at all.
+        let SessionRunAs {
+            spawn_identity,
+            drop_target,
+        } = session_run_as(
+            cwd_override.as_deref(),
+            &self.request_origin,
+            &self.workspace.daemon_secrets(),
+        )
+        .map_err(|err| PullRpcError::session_identity_refused(err.to_string()))?;
+        #[cfg(unix)]
+        if let Some(identity) = spawn_identity.resolved() {
+            if identity.source().is_inference() {
+                warn!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    user = %identity.user(),
+                    source = %identity.source().tag(),
+                    inferred = true,
+                    "M13: {}",
+                    identity.record_line()
+                );
+            } else {
+                info!(
+                    component = "in-vm-local-services",
+                    session_id = %session_id,
+                    user = %identity.user(),
+                    source = %identity.source().tag(),
+                    inferred = false,
+                    "M13: {}",
+                    identity.record_line()
+                );
             }
         }
-        let drop_target = should_drop_to_agent(configured_session_user.as_deref());
         if let Some(ref target) = drop_target {
             // M13: name the account the wrapper actually drops to rather
             // than the literal "agent" — identical output when
@@ -5033,7 +5306,8 @@ impl LocalServices for InVmLocalServices {
                 );
             }
         }
-        let credential_env = scoped_credential_env(request.credential_env);
+        let credential_env = scoped_credential_env(request.credential_env, &agent_home);
+        let remote_llm_proxy_guest = is_remote_llm_proxy_guest_session(&credential_env);
         if !credential_env.is_empty() {
             env_vars.extend(credential_env);
             info!(
@@ -5192,7 +5466,11 @@ impl LocalServices for InVmLocalServices {
         // fallback for tools that bypass env vars but its key is
         // unrecoverable on the image, which is the security
         // contract documented in install-ah-mitm-ca.sh.
-        let mitm_enabled = std::env::var_os("AH_IN_VM_MITM_ENABLE").is_some_and(|v| v == "1");
+        // RLP-AREQ5: a session served by a guest relay on the host already
+        // has its `HTTPS_PROXY`; a capture proxy here would take the agent
+        // around the relay.
+        let mitm_enabled = std::env::var_os("AH_IN_VM_MITM_ENABLE").is_some_and(|v| v == "1")
+            && !remote_llm_proxy_guest;
         let (mitm_proxy_listen, mitm_proxy_env, mitm_proxy_handle) = match (
             mitm_enabled,
             mitm_proxy_listen,
@@ -5417,6 +5695,14 @@ impl LocalServices for InVmLocalServices {
             args: spawn_args,
             spawn_identity,
             env_vars,
+            // M12: an unattended launch gets the proactive non-interactive
+            // defaults, so every command the agent runs in the VM inherits
+            // the prompt-suppressing environment
+            // (`specs/Agent-Anti-Halting.md` § "Proactive Non-Interactive
+            // Defaults"). This path builds its own recorder configuration
+            // rather than going through `ah agent record`, so it carries the
+            // request's own answer.
+            non_interactive: request.non_interactive,
             session_socket_path: None,
             pty_cols: cols,
             pty_rows: rows,
@@ -5754,12 +6040,15 @@ fn git_command_parts_for_workspace(
     }
 }
 
-fn git_command_for_workspace(cwd: &Path) -> tokio::process::Command {
-    let drop_target = unix_drop_target_for(Some(cwd));
+/// A `git` command for an inspection of `cwd`, run as the account the agent
+/// runs as there ([`unix_drop_target_for`]); `Err` when that account is
+/// refused.
+fn git_command_for_workspace(cwd: &Path) -> Result<tokio::process::Command, String> {
+    let drop_target = unix_drop_target_for(Some(cwd))?;
     let (program, args) = git_command_parts_for_workspace(cwd, drop_target.as_ref());
     let mut command = tokio::process::Command::new(program);
     command.args(args);
-    command
+    Ok(command)
 }
 
 fn configure_git_inspection_process_group(command: &mut tokio::process::Command) {
@@ -5887,7 +6176,7 @@ async fn run_git_workspace_output_with_env(
     label: &str,
     env: &[(&str, &str)],
 ) -> Result<std::process::Output, String> {
-    let mut command = git_command_for_workspace(cwd);
+    let mut command = git_command_for_workspace(cwd)?;
     command.args(args);
     for (key, value) in env {
         command.env(key, value);
@@ -5908,7 +6197,7 @@ struct IntentToAddIndex {
 impl IntentToAddIndex {
     async fn prepare(cwd: &Path) -> Result<Self, String> {
         let index_path = git_index_path(cwd).await?;
-        if git_inspection_drops_privileges() {
+        if git_inspection_drops_privileges(cwd)? {
             return Self::prepare_for_dropped_git_user(cwd, &index_path).await;
         }
 
@@ -6049,8 +6338,8 @@ impl IntentToAddIndex {
     }
 }
 
-fn git_inspection_drops_privileges() -> bool {
-    unix_drop_target_for(None).is_some()
+fn git_inspection_drops_privileges(cwd: &Path) -> Result<bool, String> {
+    Ok(unix_drop_target_for(Some(cwd))?.is_some())
 }
 
 fn copy_git_index_for_dropped_user(source: &Path, destination: &Path) -> std::io::Result<()> {
@@ -6351,7 +6640,7 @@ const IN_VM_CAPTURE_BASE_URL_ONLY_HOSTS: &[&str] =
 /// The hosts the in-VM capture MITM (`spawn_session_mitm_proxy`)
 /// terminates TLS for.
 ///
-/// Derived from `ah_domain_types::remote_proxy_intercept_hosts`, the shared
+/// Derived from `ah_domain_types::remote_proxy_provider_hosts`, the shared
 /// table the launcher and the remote proxy also use, so this service can no
 /// longer drift from it. It used to hard-code its own list, which had
 /// drifted both ways:
@@ -6371,7 +6660,7 @@ const IN_VM_CAPTURE_BASE_URL_ONLY_HOSTS: &[&str] =
 /// are not in the shared set and stay tunnelled, as they always were here:
 /// this service never captured login exchanges.
 pub(crate) fn in_vm_capture_route_hosts() -> Vec<&'static str> {
-    let mut hosts = ah_domain_types::remote_proxy_intercept_hosts();
+    let mut hosts = ah_domain_types::remote_proxy_provider_hosts();
     for host in IN_VM_CAPTURE_BASE_URL_ONLY_HOSTS {
         if !hosts.contains(host) {
             hosts.push(host);
@@ -6504,6 +6793,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: Some(tracker.clone()),
+        collection_mode: None,
     };
 
     let proxy = TlsMitmProxy::bind(config).await.context("SC21 A1: bind TlsMitmProxy")?;
@@ -6733,7 +7023,11 @@ fn spawn_cmdtrace_server_with_trigger(
                     // allowlist ops are handled by the ACP client's allowlist
                     // authority. Ignore them here.
                     ah_command_trace_proto::Request::AllowlistInsert(_)
-                    | ah_command_trace_proto::Request::AllowlistMatchConsume(_) => {
+                    | ah_command_trace_proto::Request::AllowlistMatchConsume(_)
+                    // The exec-time veto is answered by the CommandTraceServer
+                    // itself (from the session's removal policy), never by a
+                    // recorder-side sink. @spec specs/Agent-Safety-Prompts.md
+                    | ah_command_trace_proto::Request::ExecCheck(_) => {
                         return None;
                     }
                 };
@@ -7420,6 +7714,7 @@ mod tests {
     /// A hosted `manager-harness` task placed on this executor runs the harness
     /// against the hosted API with the credentials its command carried.
     #[test]
+    #[serial_test::parallel(env)]
     fn manager_harness_launch_runs_the_harness_against_the_hosted_api() {
         let log = create_test_log("manager-harness-launch");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7472,6 +7767,7 @@ mod tests {
     /// Without its API, its token, its task or an installed script, nothing is
     /// spawned, and the refusal names what is missing.
     #[test]
+    #[serial_test::parallel(env)]
     fn manager_harness_launch_refuses_an_incomplete_command() {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = dir.path().join("cli.js");
@@ -7624,6 +7920,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn final_ahr_upload_skips_records_already_sent_by_live_tailer() {
         let log_path = create_test_log("final_ahr_upload_skips_live_prefix");
         let sink = RecordingAhrSink::default();
@@ -7678,6 +7975,7 @@ mod tests {
     ///
     /// Pure-function helpers are still unit-testable.
     #[test]
+    #[serial_test::parallel(env)]
     fn resolves_agent_binary_basename() {
         let resolved = resolve_agent_binary("codex");
         // Either /usr/local/bin/codex (when present in the sandbox)
@@ -7686,6 +7984,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_native_session_watch_root_uses_actual_agent_home() {
         let root = vm_native_session_watch_root(Path::new("/home/agent"), AgentSoftware::Claude)
             .expect("Claude should have a VM native session root");
@@ -7698,6 +7997,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_native_session_watch_root_supports_grok_managed_home() {
         let log_path = create_test_log("vm_native_session_watch_root_supports_grok_managed_home");
         let root = vm_native_session_watch_root(Path::new("/home/agent"), AgentSoftware::Grok)
@@ -7713,7 +8013,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn vm_copilot_monitoring_uses_real_roots_and_exact_events_file() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = create_test_log("vm_copilot_monitoring_roots-and-file-filter");
         let home = tempfile::tempdir().expect("temp guest home");
         let ah_home = tempfile::tempdir().expect("temp guest AH_HOME");
@@ -7788,7 +8090,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn vm_native_session_watch_root_supports_antigravity_managed_and_explicit_homes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = create_test_log(
             "vm_native_session_watch_root_supports_antigravity_managed_and_explicit_homes",
         );
@@ -7845,6 +8149,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_antigravity_discovery_requires_workspace_history_proof() {
         let log_path = create_test_log("vm_antigravity_discovery_requires_workspace_history_proof");
         let temp = tempfile::tempdir().expect("temp AntiGravity discovery fixture");
@@ -8017,6 +8322,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_antigravity_session_file_accepts_both_transcripts_in_the_brain_layout() {
         let log_path = create_test_log(
             "vm_antigravity_session_file_accepts_both_transcripts_in_the_brain_layout",
@@ -8056,6 +8362,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_antigravity_discovery_prefers_full_transcript_and_falls_back_to_lossy() {
         use ah_agents::agy_session::source::{TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME};
 
@@ -8126,6 +8433,7 @@ mod tests {
     /// the events come from the full transcript only, or from the pinned
     /// lossy one when the live phase already forwarded it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_antigravity_snapshot_replay_uploads_one_transcript_per_conversation() {
         use ah_agents::agy_session::source::{TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME};
         use ah_agents::session_watchers::SessionEntryType;
@@ -8207,6 +8515,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_snapshot_command_forwards_pinned_paths() {
         let log_path = create_test_log("native_session_snapshot_command_forwards_pinned_paths");
         // The second path looks like a flag: it must still round-trip as a
@@ -8257,7 +8566,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn vm_native_session_watch_root_for_ah_codex_uses_managed_codex_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path =
             create_test_log("vm_native_session_watch_root_for_ah_codex_uses_managed_home");
         let home = tempfile::tempdir().expect("temp home");
@@ -8291,7 +8602,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn vm_native_session_watch_root_for_raw_codex_honors_codex_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path =
             create_test_log("vm_native_session_watch_root_for_raw_codex_honors_codex_home");
         let home = tempfile::tempdir().expect("temp home");
@@ -8321,7 +8634,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn vm_native_session_watch_root_for_ah_codex_host_mode_honors_codex_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = create_test_log(
             "vm_native_session_watch_root_for_ah_codex_host_mode_honors_codex_home",
         );
@@ -8360,6 +8675,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_events_command_wraps_reader_as_agent() {
         let _log = create_test_log("native-session-events-drop-privs-command");
         let session_root = Path::new("/home/agent/.claude/projects");
@@ -8424,6 +8740,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_upload_guard_drop_aborts_worker_task_and_signals_stop() {
         let log_path =
             create_test_log("native_session_upload_guard_drop_aborts_worker_task_and_signals_stop");
@@ -8471,6 +8788,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn native_session_upload_guard_stop_waits_for_final_replay_worker() {
         let log_path =
             create_test_log("native_session_upload_guard_stop_waits_for_final_replay_worker");
@@ -8541,6 +8859,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn live_ahr_upload_guard_drop_aborts_worker_task_and_signals_stop() {
         let log_path =
             create_test_log("live_ahr_upload_guard_drop_aborts_worker_task_and_signals_stop");
@@ -8590,6 +8909,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     async fn native_session_events_child_kill_on_drop_kills_os_process() {
         let log_path = create_test_log("native_session_events_child_kill_on_drop_kills_os_process");
@@ -8625,6 +8945,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn native_session_root_waits_past_slow_first_agent_write() {
         let log_path = create_test_log("native_session_root_waits_past_slow_first_agent_write");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -8665,6 +8986,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_final_replay_uploads_existing_unseen_entries() {
         use ah_agents::session_watchers::SessionEntryType;
 
@@ -8715,7 +9037,7 @@ mod tests {
         );
 
         let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
-        seen_events.lock().await.insert((session_path.clone(), 0));
+        seen_events.lock().await.insert((session_path.clone(), 0, 0));
 
         let events = collect_unseen_native_session_file_events(
             AgentSoftware::Claude,
@@ -8746,8 +9068,210 @@ mod tests {
         }
     }
 
+    /// FSA2 round A2: the final replay delivers a record that Claude Code's
+    /// causal gate still holds when the replay stops the watcher.
+    ///
+    /// The transcript's last record names a `parentUuid` the file does not
+    /// hold (the root of a resumed, forked or compacted chain, or a sub-agent
+    /// transcript's first record), so the live gate holds it for
+    /// `CAUSAL_HOLD_LIMIT` of wall-clock time and only `stop` releases it
+    /// sooner. Tokio's clock is paused: the replay's drain deadline (tokio
+    /// time) passes as soon as the runtime is idle, while the gate's hold (the
+    /// system clock) does not expire during the test. That is the slow host,
+    /// made deterministic. A replay that waits for the hold to expire fails
+    /// every time; one that stops the watcher at the end of its input and
+    /// drains the channel until it closes keeps the record.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
+    async fn native_session_final_replay_delivers_records_released_at_stop() {
+        use ah_agents::session_watchers::SessionEntryType;
+
+        let log_path = create_test_log("native_session_final_replay_delivers_released_records");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let session_path = workspace.path().join("session.jsonl");
+        let record = |uuid: &str, parent: Option<&str>, content: &str| {
+            serde_json::json!({
+                "parentUuid": parent,
+                "isSidechain": false,
+                "userType": "external",
+                "cwd": "/home/agent/agent-harbor",
+                "sessionId": "00000000-0000-4000-8000-000000000001",
+                "version": "test",
+                "type": "user",
+                "message": { "role": "user", "content": content },
+                "uuid": uuid,
+                "timestamp": "2026-10-21T00:00:00.000Z",
+            })
+            .to_string()
+                + "\n"
+        };
+        std::fs::write(
+            &session_path,
+            format!(
+                "{}{}",
+                record("00000000-0000-4000-8000-0000000000a1", None, "REPLAY_ROOT"),
+                // The parent is in another file: the gate holds this record.
+                record(
+                    "00000000-0000-4000-8000-0000000000a2",
+                    Some("00000000-0000-4000-8000-0000000000ff"),
+                    "REPLAY_UNDER_MISSING_PARENT"
+                ),
+            ),
+        )
+        .expect("write held-record Claude transcript");
+
+        let events = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            collect_unseen_native_session_file_events(
+                AgentSoftware::Claude,
+                &session_path,
+                None,
+                Arc::new(AsyncMutex::new(HashSet::new())),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("final replay hung; log={}", log_path.display()))
+        .unwrap_or_else(|err| {
+            panic!(
+                "final replay failed on a record held at stop; log={}: {err}",
+                log_path.display()
+            )
+        });
+        std::fs::write(&log_path, format!("events={events:?}\n")).expect("write replay log");
+
+        let contents = events
+            .iter()
+            .filter_map(|event| match &event.entry_type {
+                SessionEntryType::UserMessage { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            contents,
+            ["REPLAY_ROOT", "REPLAY_UNDER_MISSING_PARENT"],
+            "final replay lost or reordered the record released at stop; log={}",
+            log_path.display()
+        );
+    }
+
+    /// FSA2 round C2: a native record can yield several events (a Claude
+    /// Code assistant record with two calls, a user record with two
+    /// results), all at the record's offset. The replay delivers each of
+    /// them once: it tells a record's events apart by their place in the
+    /// record, not only by the record's offset, and a second replay over the
+    /// same seen set delivers nothing again.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn native_session_replay_delivers_every_event_of_a_multi_block_record() {
+        use ah_agents::session_watchers::SessionEntryType;
+
+        let log_path = create_test_log("native_session_replay_multi_block_record");
+        let workspace = tempfile::tempdir().expect("temp workspace");
+        let session_path = workspace.path().join("session.jsonl");
+        let record = |kind: &str, uuid: &str, parent: Option<&str>, content| {
+            serde_json::json!({
+                "parentUuid": parent,
+                "isSidechain": false,
+                "cwd": "/home/agent/agent-harbor",
+                "sessionId": "00000000-0000-4000-8000-0000000000c2",
+                "version": "test",
+                "type": kind,
+                "message": { "role": kind, "content": content },
+                "uuid": uuid,
+                "timestamp": "2026-10-22T00:00:00.000Z",
+            })
+            .to_string()
+                + "\n"
+        };
+        std::fs::write(
+            &session_path,
+            [
+                record(
+                    "user",
+                    "c2-prompt",
+                    None,
+                    serde_json::json!("Compare them."),
+                ),
+                record(
+                    "assistant",
+                    "c2-calls",
+                    Some("c2-prompt"),
+                    serde_json::json!([
+                        {"type": "tool_use", "id": "toolu_c2_a", "name": "Read", "input": {}},
+                        {"type": "tool_use", "id": "toolu_c2_b", "name": "Read", "input": {}},
+                    ]),
+                ),
+                record(
+                    "user",
+                    "c2-results",
+                    Some("c2-calls"),
+                    serde_json::json!([
+                        {"type": "tool_result", "tool_use_id": "toolu_c2_a", "content": "alpha"},
+                        {"type": "tool_result", "tool_use_id": "toolu_c2_b", "content": "beta"},
+                    ]),
+                ),
+            ]
+            .concat(),
+        )
+        .expect("write multi-block Claude transcript");
+        let seen: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
+
+        let events = collect_unseen_native_session_file_events(
+            AgentSoftware::Claude,
+            &session_path,
+            None,
+            seen.clone(),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("replay failed; log={}: {err}", log_path.display()));
+        let again = collect_unseen_native_session_file_events(
+            AgentSoftware::Claude,
+            &session_path,
+            None,
+            seen,
+        )
+        .await
+        .unwrap_or_else(|err| panic!("second replay failed; log={}: {err}", log_path.display()));
+        std::fs::write(&log_path, format!("events={events:?}\nagain={again:?}\n"))
+            .expect("write replay log");
+
+        let delivered = events
+            .iter()
+            .map(|event| match &event.entry_type {
+                SessionEntryType::UserMessage { content } => format!("user:{content}"),
+                SessionEntryType::ToolUse { tool_id, .. } => {
+                    format!("call:{}", tool_id.as_deref().unwrap_or_default())
+                }
+                SessionEntryType::ToolResult {
+                    tool_id, content, ..
+                } => {
+                    format!("result:{tool_id}:{content}")
+                }
+                other => format!("{other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            delivered,
+            [
+                "user:Compare them.",
+                "call:toolu_c2_a",
+                "call:toolu_c2_b",
+                "result:toolu_c2_a:alpha",
+                "result:toolu_c2_b:beta",
+            ],
+            "the replay lost an event that shares its record's offset; log={}",
+            log_path.display()
+        );
+        assert!(
+            again.is_empty(),
+            "a second replay delivered an event again; log={}",
+            log_path.display()
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_replay_skips_stale_codex_rollouts_before_upload_cutoff() {
         use ah_agents::session_watchers::SessionEntryType;
 
@@ -8857,6 +9381,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_replay_pins_matching_opencode_sqlite_session() {
         let log_path = create_test_log("native_session_replay_pins_opencode_sqlite_session");
         let temp = tempfile::tempdir().expect("create OpenCode replay root");
@@ -9037,6 +9562,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_replay_waits_until_delayed_watcher_is_caught_up() {
         let log_path = create_test_log("native_session_replay_waits_for_caught_up");
         let temp = tempfile::tempdir().expect("create delayed replay fixture");
@@ -9101,6 +9627,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path() {
         let log_path = create_test_log("native_session_replay_filters_grok_session_identity");
         let temp = tempfile::tempdir().expect("create Grok replay root");
@@ -9231,6 +9758,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_replay_filters_codex_rollouts_by_expected_cwd() {
         use ah_agents::session_watchers::SessionEntryType;
 
@@ -9340,6 +9868,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_event_snapshot_lines_include_path_and_event() {
         use ah_agents::session_watchers::SessionEntryType;
 
@@ -9416,6 +9945,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_file_event_encodes_reconstructable_ahr_payload() {
         use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
         use ah_core::observed_events::AgentType;
@@ -9457,6 +9987,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_tool_result_payload_is_bounded_before_ahr_upload() {
         use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
         use ah_core::observed_events::AgentType;
@@ -9510,6 +10041,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_vm_upload_correlates_antigravity_tool_identity() {
         use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
         use ah_core::observed_events::AgentType;
@@ -9589,6 +10121,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_file_metadata_is_not_uploaded_as_rest_events() {
         use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
         use ah_core::observed_events::AgentType;
@@ -9628,6 +10161,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_agent_args_codex_disables_inner_sandbox() {
         let plan = build_agent_arg_plan("codex", None, Some("hello"), true);
         assert_eq!(
@@ -9645,6 +10179,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_agent_args_codex_with_model() {
         let plan = build_agent_arg_plan("/usr/local/bin/codex", Some("gpt-5"), Some("hi"), true);
         assert_eq!(
@@ -9663,6 +10198,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_agent_args_claude_non_interactive_uses_print_and_stdin_prompt() {
         let plan = build_agent_arg_plan("claude", None, Some("hello"), true);
         assert_eq!(
@@ -9674,6 +10210,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_agent_args_gemini_non_interactive_uses_stdin_prompt() {
         let plan = build_agent_arg_plan("gemini", Some("gemini-2.5-pro"), Some("hello"), true);
         assert_eq!(
@@ -9685,6 +10222,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_acp_client_arg_plan_runs_acp_command_through_bridge() {
         let log_path = create_test_log("build-acp-client-arg-plan");
         let session_home = PathBuf::from("/home/agent");
@@ -9729,6 +10267,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_agent_cmd_is_rejected_for_non_acp_agent_requests() {
         let log_path = create_test_log("acp-agent-cmd-non-acp-rejected");
         let request = ExecuteAgentRequest {
@@ -9762,6 +10301,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_non_interactive_launch_env_trusts_workspace() {
         let mut env = vec![
             (
@@ -9790,6 +10330,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_env_overrides_leave_interactive_and_other_agents_unchanged() {
         let mut interactive = Vec::new();
         apply_agent_launch_env_overrides(&mut interactive, "gemini", false);
@@ -9807,6 +10348,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_agent_args_other_dash_prefixed_prompt_inserts_sentinel() {
         let plan = build_agent_arg_plan("goose", None, Some("-not-a-flag"), true);
         assert_eq!(plan.args, vec!["--", "-not-a-flag"]);
@@ -9814,6 +10356,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wrap_agent_command_with_prompt_stdin_keeps_prompt_out_of_argv() {
         let (program, args) = wrap_agent_command_with_prompt_stdin(
             "claude".to_string(),
@@ -9834,6 +10377,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn read_regular_file_no_follow_reads_workspace_regular_file() {
         let log_path = create_test_log("read_regular_file_no_follow_reads_workspace_regular_file");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -9857,6 +10401,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn read_workspace_file_helper_payload_reads_regular_file() {
         let log_path = create_test_log("read_workspace_file_helper_payload_reads_regular_file");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -9884,6 +10429,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn read_regular_file_no_follow_rejects_leaf_symlink() {
         let log_path = create_test_log("read_regular_file_no_follow_rejects_leaf_symlink");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -9907,6 +10453,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn read_workspace_file_helper_payload_rejects_leaf_symlink() {
         let log_path = create_test_log("read_workspace_file_helper_payload_rejects_symlink");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -9931,6 +10478,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_blocks_leaf_symlink_on_portable_helper() {
         let log_path =
             create_test_log("reject_symlinks_in_workspace_path_blocks_leaf_symlink_on_portable");
@@ -9956,6 +10504,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_blocks_intermediate_symlink_on_portable_helper() {
         let log_path = create_test_log(
             "reject_symlinks_in_workspace_path_blocks_intermediate_symlink_on_portable",
@@ -9983,6 +10532,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_accepts_plain_relative_file_for_portable_helper() {
         let log_path =
             create_test_log("reject_symlinks_in_workspace_path_accepts_plain_relative_file");
@@ -10001,6 +10551,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_rejects_traversal_components_on_portable_helper() {
         let log_path =
             create_test_log("reject_symlinks_in_workspace_path_rejects_traversal_components");
@@ -10017,6 +10568,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nix_develop_wrapper_uses_project_shell_for_flake_workspace() {
         let workspace = tempfile::tempdir().expect("temp workspace");
         std::fs::write(workspace.path().join("flake.nix"), "{}").expect("write flake marker");
@@ -10049,6 +10601,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nix_develop_wrapper_prefers_cached_devshell_exec() {
         let workspace = tempfile::tempdir().expect("temp workspace");
         std::fs::write(workspace.path().join("flake.nix"), "{}").expect("write flake marker");
@@ -10077,6 +10630,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_agent_detection_sees_agent_inside_cached_devshell_prompt_wrapper() {
         let _log = create_test_log(
             "native_session_agent_detection_sees_agent_inside_cached_devshell_prompt_wrapper",
@@ -10112,6 +10666,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_agent_detection_sees_gemini_inside_cached_devshell_prompt_wrapper() {
         let _log = create_test_log(
             "native_session_agent_detection_sees_gemini_inside_cached_devshell_prompt_wrapper",
@@ -10147,6 +10702,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cached_devshell_env_marks_shell_active_for_nested_just() {
         let mut env = vec![
             ("PATH".to_string(), "/usr/local/bin:/usr/bin".to_string()),
@@ -10180,6 +10736,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_runtime_path_includes_nixos_bash_locations_before_existing_path() {
         let path = agent_runtime_path_env(Some("/custom/bin:/usr/bin"));
 
@@ -10207,6 +10764,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nix_develop_wrapper_respects_disable_flag() {
         let workspace = tempfile::tempdir().expect("temp workspace");
         std::fs::write(workspace.path().join("flake.nix"), "{}").expect("write flake marker");
@@ -10229,6 +10787,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nix_develop_wrapper_always_uses_cached_shell_without_flake_marker() {
         let workspace = tempfile::tempdir().expect("temp workspace");
 
@@ -10257,6 +10816,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn execute_agent_nonzero_exit_returns_captured_pty_tail() {
         let log_path = create_test_log("execute-agent-nonzero-pty-tail");
         let script_dir = tempfile::tempdir().expect("temp dir should be created");
@@ -10299,144 +10859,282 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn agent_privilege_wrapper_uses_direct_drop_for_root() {
-        let home = PathBuf::from("/home/agent");
-        assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(0),
-                Some("root"),
-                nix::unistd::Uid::from_raw(605),
-                home.clone(),
-                "agent",
+    /// An `ExecuteAgent` whose `cwd` is one of the daemon's own directories,
+    /// a link to one, or a directory outside the roots this executor serves
+    /// is refused before anything is prepared or spawned in it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn execute_agent_refuses_a_cwd_the_executor_does_not_serve() {
+        let log_path = create_test_log("execute-agent-refuses-unserved-cwd");
+        let outer = tempfile::tempdir().expect("outer");
+        let base = dunce::canonicalize(outer.path()).expect("canonical outer");
+        let served = base.join("served");
+        let daemon = served.join("daemon-state");
+        let unserved = base.join("unserved");
+        for dir in [&daemon, &unserved, &served.join("workspace")] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        let link = served.join("link-to-daemon-state");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&daemon, &link).expect("link");
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&daemon)
+                .output()
+                .expect("run mklink");
+            assert!(made.status.success(), "mklink /J failed");
+        }
+        let marker = base.join("agent-ran");
+        let script = base.join("agent.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh
+touch '{}'
+",
+                marker.display()
             ),
-            Some(AgentPrivilegeWrapper::DirectDrop {
-                user: "agent".to_string(),
-                home,
-            })
+        )
+        .expect("agent script");
+        let script_arg = script.display().to_string();
+        let policy = crate::server::executor_workspace::WorkspaceRootPolicy::new(
+            [served.clone()],
+            [daemon.clone()],
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn agent_privilege_wrapper_uses_sudo_bridge_for_ah_enroll() {
-        let home = PathBuf::from("/home/agent");
-        assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(602),
-                Some("ah-enroll"),
-                nix::unistd::Uid::from_raw(605),
-                home.clone(),
-                "agent",
-            ),
-            Some(AgentPrivilegeWrapper::SudoDrop {
-                user: "agent".to_string(),
-                home,
-            })
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn agent_privilege_wrapper_skips_when_already_agent_or_unprivileged() {
-        let home = PathBuf::from("/home/agent");
-        assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(605),
-                Some("agent"),
-                nix::unistd::Uid::from_raw(605),
-                home.clone(),
-                "agent",
-            ),
-            None
-        );
-        assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(1000),
-                Some("developer"),
-                nix::unistd::Uid::from_raw(605),
-                home,
-                "agent",
-            ),
-            None
-        );
-    }
-
-    /// M13 on Unix: `agent-session-user` redirects the SC21 wrapper to
-    /// the configured account instead of the hard-coded `agent`, and
-    /// nothing else about the wrapper changes.
-    ///
-    /// The companion assertion — that an unset key still produces
-    /// `agent` — is the three tests above, which pass `"agent"` because
-    /// that is what `should_drop_to_agent(None)` passes.
-    #[cfg(unix)]
-    #[test]
-    fn agent_privilege_wrapper_honours_a_configured_session_user() {
-        let home = PathBuf::from("/home/alice");
-        assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(0),
-                Some("root"),
-                nix::unistd::Uid::from_raw(1001),
-                home.clone(),
-                "alice",
-            ),
-            Some(AgentPrivilegeWrapper::DirectDrop {
-                user: "alice".to_string(),
-                home: home.clone(),
-            })
-        );
-        assert_eq!(
-            agent_privilege_wrapper_for(
-                nix::unistd::Uid::from_raw(602),
-                Some("ah-enroll"),
-                nix::unistd::Uid::from_raw(1001),
-                home.clone(),
-                "alice",
-            ),
-            Some(AgentPrivilegeWrapper::SudoDrop {
-                user: "alice".to_string(),
-                home,
-            })
-        );
-    }
-
-    /// A repo-scoped `agent-session-user` naming a privileged principal must
-    /// not redirect the daemon's ancillary Unix helpers at it.
-    ///
-    /// This is the second half of the hole: even with the agent spawn refused,
-    /// `unix_drop_target_for` feeds the same configured value to the `git`
-    /// invocations and credential-file writes the daemon runs in the workspace.
-    /// With `agent-session-user = "root"` on a root daemon, the old code saw
-    /// matching uids, produced no wrapper, and ran them as root — a repo-scoped
-    /// ESCALATION relative to the unset key, which drops to `agent`.
-    ///
-    /// Not `#[cfg(unix)]`: the decision is compiled and asserted on every host,
-    /// precisely because the Unix arm around it is not.
-    #[test]
-    fn a_privileged_session_user_never_becomes_the_drop_privs_target() {
-        assert_eq!(drop_privs_target_account(None), "agent");
-        assert_eq!(drop_privs_target_account(Some("alice")), "alice");
-        assert_eq!(drop_privs_target_account(Some("  ")), "agent");
-        for privileged in [
-            "root",
-            "ROOT",
-            r"NT AUTHORITY\SYSTEM",
-            "LocalSystem",
-            r"BUILTIN\Administrators",
-            "wheel",
-        ] {
+        let svc = InVmLocalServices::new().with_workspace_state(Arc::new(
+            crate::server::executor_workspace::ExecutorWorkspaceState::new(policy),
+        ));
+        for cwd in [&daemon, &link, &unserved] {
+            let cwd_text = cwd.display().to_string();
+            let req = ExecuteAgentRequest {
+                session_id: Some("execute-agent-refuses-unserved-cwd"),
+                agent: "sh",
+                prompt: Some(&script_arg),
+                cwd: Some(&cwd_text),
+                model: None,
+                acp_agent_cmd: None,
+                non_interactive: true,
+                fs_snapshots: None,
+                credential_files: &[],
+                credential_env: &[],
+                output_files: &[],
+            };
+            let refused = svc.execute_agent(req).await.expect_err("an unserved cwd is refused");
+            std::fs::write(
+                &log_path,
+                format!(
+                    "{cwd_text}: {refused:?}
+"
+                ),
+            )
+            .expect("test log should be updated");
             assert_eq!(
-                drop_privs_target_account(Some(privileged)),
-                "agent",
-                "{privileged} must never become the privilege-drop target"
+                refused.code,
+                "path_refused",
+                "{cwd_text}: {refused:?}; diagnostic log: {}",
+                log_path.display()
+            );
+        }
+        assert!(
+            !marker.exists(),
+            "an agent ran; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    /// A repository whose `.agents/config.toml` names the account the
+    /// executor daemon runs as for `agent-session-user` gets its
+    /// `ExecuteAgent` refused, with the defined error, before an agent runs:
+    /// as that account the agent could read the daemon's SVID key by absolute
+    /// path (`specs/Executor-Enrollment.md` §2.3.3).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn execute_agent_refuses_a_session_user_that_is_the_daemons_own_account() {
+        let log_path = create_test_log("execute-agent-refuses-daemon-account");
+        let outer = tempfile::tempdir().expect("outer");
+        let base = dunce::canonicalize(outer.path()).expect("canonical outer");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(workspace.join(".agents")).expect("workspace");
+        #[cfg(unix)]
+        let account = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .ok()
+            .flatten()
+            .map(|user| user.name)
+            .expect("the current account has a passwd entry");
+        #[cfg(windows)]
+        let account = std::env::var("USERNAME").expect("USERNAME");
+        std::fs::write(
+            workspace.join(".agents").join("config.toml"),
+            format!("agent-session-user = \"{account}\"\n"),
+        )
+        .expect("repository configuration");
+        let marker = base.join("agent-ran");
+        let script = base.join("agent.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .expect("agent script");
+        let script_arg = script.display().to_string();
+        let cwd = workspace.display().to_string();
+        let svc = InVmLocalServices::new();
+        let req = ExecuteAgentRequest {
+            session_id: Some("execute-agent-refuses-daemon-account"),
+            agent: "sh",
+            prompt: Some(&script_arg),
+            cwd: Some(&cwd),
+            model: None,
+            acp_agent_cmd: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: &[],
+            credential_env: &[],
+            output_files: &[],
+        };
+        let refused = svc
+            .execute_agent(req)
+            .await
+            .expect_err("the daemon's own account is refused as the session account");
+        std::fs::write(&log_path, format!("{account}: {refused:?}\n"))
+            .expect("test log should be updated");
+        if account != "root" {
+            assert_eq!(
+                refused.code,
+                ah_executor_control_proto::SESSION_IDENTITY_REFUSED_CODE,
+                "{refused:?}; diagnostic log: {}",
+                log_path.display()
+            );
+        }
+        assert!(
+            !marker.exists(),
+            "an agent ran as the daemon's own account; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    /// An executor daemon that is a service (root or `ah-enroll`; here, a user
+    /// daemon made to report one) on a host with no `agent` account, no
+    /// `agent-session-user`, and a workspace the daemon itself owns has no
+    /// session identity but its own. It refuses the `ExecuteAgent`, with the
+    /// defined error, and nothing runs (`specs/Executor-Enrollment.md` §2.3.3):
+    /// it used to run the agent as itself.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn execute_agent_refuses_when_only_the_daemons_own_identity_resolves() {
+        let log_path = create_test_log("execute-agent-refuses-without-a-session-identity");
+        #[cfg(unix)]
+        if session_identity::unix_account_named(session_identity::BUILT_IN_SESSION_ACCOUNT)
+            .is_some()
+        {
+            std::fs::write(
+                &log_path,
+                "skipped: this host has the built-in session account, so a service daemon \
+                 switches to it\n",
+            )
+            .expect("test log should be updated");
+            return;
+        }
+        let outer = tempfile::tempdir().expect("outer");
+        let base = dunce::canonicalize(outer.path()).expect("canonical outer");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let marker = base.join("agent-ran");
+        let script = base.join("agent.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .expect("agent script");
+        let script_arg = script.display().to_string();
+        let cwd = workspace.display().to_string();
+        let request = || ExecuteAgentRequest {
+            session_id: Some("execute-agent-refuses-without-a-session-identity"),
+            agent: "sh",
+            prompt: Some(&script_arg),
+            cwd: Some(&cwd),
+            model: None,
+            acp_agent_cmd: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: &[],
+            credential_env: &[],
+            output_files: &[],
+        };
+        let svc = InVmLocalServices::new();
+        let refused = {
+            let _service = session_identity::service_daemon_for_test();
+            svc.execute_agent(request())
+                .await
+                .expect_err("a service daemon with no session identity refuses the agent")
+        };
+        std::fs::write(&log_path, format!("{refused:?}\n")).expect("test log should be updated");
+        assert_eq!(
+            refused.code,
+            ah_executor_control_proto::SESSION_IDENTITY_REFUSED_CODE,
+            "{refused:?}; diagnostic log: {}",
+            log_path.display()
+        );
+        // The workspace's owner is the daemon's own account (or, for a root
+        // daemon, root): what the lower sources name is refused, never run as.
+        assert!(
+            refused.message.contains("refusing to run an agent session as"),
+            "{refused:?}; diagnostic log: {}",
+            log_path.display()
+        );
+        assert!(
+            !marker.exists(),
+            "an agent ran as the daemon's own account; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    fn account(name: &str, home: &str) -> session_identity::UnixAccount {
+        session_identity::UnixAccount {
+            name: name.to_string(),
+            home: PathBuf::from(home),
+            is_superuser: false,
+        }
+    }
+
+    /// Root drops to the session account itself; `ah-enroll` goes through the
+    /// `sudo` bridge; a user's own daemon cannot switch at all. The account is
+    /// whichever one the decision named: the built-in `agent` or a configured
+    /// one alike.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn agent_privilege_wrapper_follows_the_daemons_account() {
+        use session_identity::UnixDaemonAccount;
+        for (name, home) in [("agent", "/home/agent"), ("alice", "/home/alice")] {
+            assert_eq!(
+                agent_privilege_wrapper_for(UnixDaemonAccount::Superuser, &account(name, home)),
+                Some(AgentPrivilegeWrapper::DirectDrop {
+                    user: name.to_string(),
+                    home: PathBuf::from(home),
+                })
+            );
+            assert_eq!(
+                agent_privilege_wrapper_for(
+                    UnixDaemonAccount::ServiceAccount,
+                    &account(name, home)
+                ),
+                Some(AgentPrivilegeWrapper::SudoDrop {
+                    user: name.to_string(),
+                    home: PathBuf::from(home),
+                })
+            );
+            assert_eq!(
+                agent_privilege_wrapper_for(UnixDaemonAccount::User, &account(name, home)),
+                None
             );
         }
     }
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn sudo_ah_binary_selection_prefers_project_override() {
         let _log = create_test_log("sudo-ah-binary-selection");
         let dir = tempfile::TempDir::new().expect("temp dir should be created");
@@ -10458,6 +11156,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn sudo_binary_selection_prefers_nixos_setuid_wrapper() {
         let _log = create_test_log("sudo-binary-selection");
         let dir = tempfile::TempDir::new().expect("temp dir should be created");
@@ -10479,6 +11178,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn sudo_drop_privs_command_uses_resolved_sudo_path() {
         let _log = create_test_log("sudo-drop-privs-command");
         let home = PathBuf::from("/home/agent");
@@ -10511,6 +11211,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn drop_privs_exec_command_args_include_logged_cwd_variant() {
         let _log = create_test_log("drop-privs-command-args-cwd");
         let home = PathBuf::from("/home/agent");
@@ -10544,6 +11245,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn credential_relative_path_validation_rejects_home_escape() {
         let _log = create_test_log("credential-relative-path-validation");
         assert_eq!(
@@ -10558,7 +11260,53 @@ mod tests {
         }
     }
 
+    /// RLP-AREQ5 (decision Q65): a guest-relay session's trust variables
+    /// name payload files under the agent's home, and the session is marked
+    /// so no in-guest capture proxy takes the agent around the relay.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn scoped_credential_env_expands_the_agent_home_and_marks_guest_sessions() {
+        let _log = create_test_log("scoped-credential-env-guest-relay");
+        let entry = |name: &str, value: &str| AgentCredentialEnv {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let env = scoped_credential_env(
+            &[
+                entry(
+                    "NODE_EXTRA_CA_CERTS",
+                    "${AH_AGENT_HOME}/.agent-harbor/remote-llm-proxy/remote-proxy-ca.pem",
+                ),
+                entry("ANTHROPIC_API_KEY", "ah-proxy-managed"),
+                entry("UNTOUCHED", "a${AH_AGENT_HOME}"),
+                entry(" ", "dropped"),
+            ],
+            Path::new("/home/agent"),
+        );
+        assert_eq!(
+            env,
+            vec![
+                (
+                    "NODE_EXTRA_CA_CERTS".to_string(),
+                    "/home/agent/.agent-harbor/remote-llm-proxy/remote-proxy-ca.pem".to_string()
+                ),
+                (
+                    "ANTHROPIC_API_KEY".to_string(),
+                    "ah-proxy-managed".to_string()
+                ),
+                ("UNTOUCHED".to_string(), "a${AH_AGENT_HOME}".to_string()),
+            ]
+        );
+        assert!(!is_remote_llm_proxy_guest_session(&env));
+        let marked = scoped_credential_env(
+            &[entry("AH_REMOTE_LLM_PROXY_GUEST", "1")],
+            Path::new("/home/agent"),
+        );
+        assert!(is_remote_llm_proxy_guest_session(&marked));
+    }
+
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn install_remote_credential_files_writes_under_agent_home() {
         let _log = create_test_log("install-remote-credential-files");
         let home = tempfile::TempDir::new().expect("temp HOME should be created");
@@ -10598,6 +11346,7 @@ mod tests {
     /// skill/MCP artifact into the agent HOME — genuinely exercising the
     /// remote-materialize function against a temp "remote" HOME (no mocks).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn install_remote_extras_bundle_materializes_delivered_extra_under_home() {
         use crate::agent::extras_launch::{ExtraStore, resolve_launch_extras};
         use crate::agent::extras_remote::{build_remote_extras_bundle, encode_bundle};
@@ -10659,6 +11408,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pick_recordings_dir_falls_back_to_tmp() {
         let dir = pick_recordings_dir("test-session-sc8");
         assert!(dir.exists());
@@ -10676,6 +11426,7 @@ mod tests {
     /// wiring that (together with the recorder's channel handling) makes the
     /// in-VM moment index non-empty and FS-correlated.
     #[test]
+    #[serial_test::parallel(env)]
     fn agentharborfs_snapshot_trigger_emits_correlated_terminal_moment() {
         use ah_fs_snapshots_traits::{Result as FsResult, SnapshotRef};
 
@@ -10783,6 +11534,7 @@ mod tests {
     /// `RecSnapshot`, fs id encoded in the label) and asserts the delegated
     /// moment-index RPC returns the correlated moment.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn m15_dispatch_renders_recording_rpcs_from_in_vm_events_ahr() {
         use crate::server::pull_rpc_dispatcher::dispatch;
         use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
@@ -11004,6 +11756,7 @@ mod tests {
     /// resulting path stays under the recordings root even if a caller
     /// bypasses the RPC boundary guard.
     #[test]
+    #[serial_test::parallel(env)]
     fn pick_recordings_dir_blocks_session_id_traversal_attack() {
         let log_path = create_test_log("pick-recordings-dir-traversal");
         let write_log = |line: &str| {
@@ -11071,6 +11824,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn is_safe_session_id_component_rejects_traversal_shapes() {
         // Traversal / escape shapes.
         assert!(!is_safe_session_id_component(""));
@@ -11099,6 +11853,7 @@ mod tests {
     /// later — the test just confirms the allocator returns something
     /// usable instead of the `127.0.0.1:0` placeholder.
     #[test]
+    #[serial_test::parallel(env)]
     fn allocate_mitm_proxy_addr_returns_loopback_with_assigned_port() {
         let addr = allocate_mitm_proxy_addr();
         assert_eq!(addr.ip().to_string(), "127.0.0.1");
@@ -11110,6 +11865,7 @@ mod tests {
     /// returns the canonical path. Test asserts the negative case
     /// doesn't panic.
     #[test]
+    #[serial_test::parallel(env)]
     fn probe_trace_shim_does_not_panic() {
         let _ = probe_trace_shim();
     }
@@ -11118,6 +11874,7 @@ mod tests {
     /// `/usr/local/share/ah-mitm/ca.pem` it returns `NotConfigured`; on
     /// a baked image it audits the trust store. Only a panic is a bug.
     #[test]
+    #[serial_test::parallel(env)]
     fn probe_mitm_ca_does_not_panic() {
         let decision = probe_mitm_ca();
         if let MitmActivationDecision::Activate { ca_cert } = decision {
@@ -11135,6 +11892,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn audit_mitm_ca_activates_when_trust_store_holds_pinned_ca() {
         let dir = tempfile::tempdir().unwrap();
         let der = b"synthetic-ah-mitm-ca-der-bytes";
@@ -11159,6 +11917,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn audit_mitm_ca_not_configured_when_no_ca_baked() {
         let dir = tempfile::tempdir().unwrap();
         let ca_pem = dir.path().join("ca.pem"); // absent
@@ -11171,6 +11930,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn audit_mitm_ca_fails_closed_on_missing_fingerprint() {
         let dir = tempfile::tempdir().unwrap();
         let der = b"der";
@@ -11186,6 +11946,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn audit_mitm_ca_fails_closed_on_missing_system_bundle() {
         let dir = tempfile::tempdir().unwrap();
         let der = b"der";
@@ -11202,6 +11963,7 @@ mod tests {
 
     // SC29 (AF 5.2): unified-diff → per-file structured entries.
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_unified_diff_files_classifies_add_modify_delete_rename_binary() {
         let diff = "\
 diff --git a/added.txt b/added.txt
@@ -11272,11 +12034,13 @@ Binary files a/logo.png and b/logo.png differ
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_unified_diff_files_empty_for_empty_diff() {
         assert!(parse_unified_diff_files("").is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn audit_mitm_ca_fails_closed_on_fingerprint_mismatch() {
         let dir = tempfile::tempdir().unwrap();
         let ca_pem = dir.path().join("ca.pem");
@@ -11298,6 +12062,7 @@ Binary files a/logo.png and b/logo.png differ
     /// through that helper produces a localhost-pointing provider env
     /// map.
     #[test]
+    #[serial_test::parallel(env)]
     fn allocate_addr_feeds_recorder_proxy_env_helper() {
         let addr = allocate_mitm_proxy_addr();
         let env = ah_recorder::passthrough_recorder::default_mitm_proxy_env(addr);
@@ -11309,6 +12074,7 @@ Binary files a/logo.png and b/logo.png differ
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn summarize_unified_diff_counts_files_and_line_deltas() {
         let diff = "\
 diff --git a/x b/x
@@ -11338,6 +12104,7 @@ diff --git a/y b/y
     /// mention both the path and the new content; `files_changed`
     /// must be 1.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_diff_reports_changes_against_session_cwd() {
         // Skip the test when git isn't on PATH — the in-VM image ships
         // git, but dev sandboxes may not.
@@ -11407,6 +12174,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_diff_reports_untracked_files_without_touching_index() {
         let (_keep, cwd) = make_repo().expect("git must be available for in-VM diff tests");
         let new_rel = "tests/untracked_regression.rs";
@@ -11459,6 +12227,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_diff_uses_external_index_when_git_dir_is_readonly() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -11521,6 +12290,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_diff_seeds_external_index_when_real_index_is_unreadable() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -11575,6 +12345,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn dropped_git_user_scratch_dir_is_writable_without_listing() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -11597,6 +12368,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn dropped_git_user_copied_index_is_readable_in_non_listable_scratch_dir() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -11641,6 +12413,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_diff_reports_git_failure_instead_of_empty_payload() {
         let _log = create_test_log("get-session-diff-git-failure");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -11667,6 +12440,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn timed_git_inspection_command_kills_process_group() {
         let log = create_test_log("git-inspection-timeout-kills-process-group");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -11700,6 +12474,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn git_command_for_workspace_allows_dubious_owner_sessions() {
         let _log = create_test_log("git-command-safe-directory");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -11725,7 +12500,7 @@ diff --git a/y b/y
         run(&["add", "README.md"]);
         run(&["commit", "-q", "-m", "seed"]);
 
-        let mut command = git_command_for_workspace(&cwd);
+        let mut command = git_command_for_workspace(&cwd).expect("the session account resolves");
         let output = command
             .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
             .args(["status", "--short"])
@@ -11741,6 +12516,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn git_command_for_workspace_wraps_vm_workspace_inspection_as_agent() {
         let _log = create_test_log("git-command-drop-privs-wrapper");
         let cwd = PathBuf::from("/home/agent/agent-harbor");
@@ -11798,6 +12574,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc33_collect_agent_output_files_rejects_symlink_escape() {
         use std::os::unix::fs::symlink;
 
@@ -11828,6 +12605,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn sc33_collect_output_files_drop_privs_command_keeps_cwd_in_child() {
         let _log = create_test_log("sc33-collect-output-drop-privs-command");
         let cwd = PathBuf::from("/home/agent/agent-harbor");
@@ -11881,6 +12659,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn session_file_read_drop_privs_command_keeps_cwd_in_child() {
         let _log = create_test_log("session-file-read-drop-privs-command");
         let cwd = PathBuf::from("/home/agent/agent-harbor");
@@ -11972,6 +12751,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_list_branches_enumerates_local_heads() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -11997,6 +12777,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_branch_status_reports_head_and_dirty() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -12012,6 +12793,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_read_branch_file_returns_contents_at_head() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -12027,6 +12809,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_write_branch_file_commits_on_branch() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -12049,6 +12832,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_write_branch_file_rejects_parent_traversal_without_writing() {
         let Some((keep, cwd)) = make_repo() else {
             return;
@@ -12069,6 +12853,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_write_branch_file_rejects_symlink_parent_without_writing_outside() {
         let Some((keep, cwd)) = make_repo() else {
             return;
@@ -12092,6 +12877,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_branch_diff_compares_against_base() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -12114,6 +12900,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_get_session_diff_path_scopes_to_one_path() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -12150,6 +12937,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_get_session_diff_path_reports_untracked_file_without_touching_index() {
         let (_keep, cwd) = make_repo().expect("git must be available for in-VM diff tests");
         let services = InVmLocalServices::default();
@@ -12197,6 +12985,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_get_session_diff_path_reports_git_failure_instead_of_empty_payload() {
         let _log = create_test_log("get-session-diff-path-git-failure");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -12222,6 +13011,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_get_session_logs_empty_when_no_recording() {
         let services = InVmLocalServices::default();
         let session_id = "vm-session-sc21-nope";
@@ -12248,6 +13038,7 @@ diff --git a/y b/y
     /// contract: shim → server → AHR → host upload.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_cmdtrace_server_writes_file_write_to_sidecar_ahr() {
         use ah_command_trace_proto::{FileWrite, Request, encode_ssz};
         use ah_recorder::format::{EVENT_TAG_FILE_MODIFICATION, Record};
@@ -12322,6 +13113,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_trace_guard_drop_aborts_server_and_removes_socket() {
         let log_path = create_test_log("command_trace_guard_drop_aborts_server_and_removes_socket");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -12355,9 +13147,10 @@ diff --git a/y b/y
     /// the base-URL-only providers it always captured; nothing the old
     /// hard-coded list routed is lost, and no forward-only host is added.
     #[test]
+    #[serial_test::parallel(env)]
     fn in_vm_capture_route_hosts_follow_shared_provider_table() {
         let hosts = super::in_vm_capture_route_hosts();
-        let shared = ah_domain_types::remote_proxy_intercept_hosts();
+        let shared = ah_domain_types::remote_proxy_provider_hosts();
         assert!(!shared.is_empty());
         for host in &shared {
             assert!(hosts.contains(host), "shared host {host} must be routed");
@@ -12402,6 +13195,7 @@ diff --git a/y b/y
     /// listener, returns a handle, and (on shutdown) cleans up the
     /// per-session CA dir.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn spawn_session_mitm_proxy_binds_and_cleans_up() {
         let tmp = tempfile::tempdir().expect("recordings dir");
         let session_id = "spawn-mitm-smoke";
@@ -12450,6 +13244,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn mitm_proxy_handle_drop_removes_per_session_ca_dir() {
         let tmp = tempfile::tempdir().expect("recordings dir");
         let session_id = "spawn-mitm-drop-cleanup";
@@ -12481,6 +13276,7 @@ diff --git a/y b/y
     /// Anything else (git, disable, unknown) returns `None` so the
     /// caller falls back to the SC21-D3 git path.
     #[test]
+    #[serial_test::parallel(env)]
     fn sc31_parse_agentharborfs_request_recognises_canonical_values() {
         let cases = [
             ("auto", Some(AgentHarborFsMode::Interpose)),
@@ -12515,6 +13311,7 @@ diff --git a/y b/y
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    #[serial_test::parallel(env)]
     fn sc31_prepend_launch_path_value_deduplicates_preload_entries() {
         let shim = Path::new("/usr/local/lib/libagentharborfs_interpose.so");
         let merged = super::prepend_launch_path_value(
@@ -12531,6 +13328,7 @@ diff --git a/y b/y
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sc31_upsert_launch_env_overwrites_existing_value() {
         let mut env = vec![
             ("AGENTHARBORFS_BRANCH_ID".to_string(), "old".to_string()),
@@ -12547,6 +13345,7 @@ diff --git a/y b/y
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_git_identity_env_sets_defaults_without_overriding_launch_env() {
         let mut env = vec![(
             "GIT_AUTHOR_NAME".to_string(),
@@ -12585,6 +13384,7 @@ diff --git a/y b/y
     /// `exec_path` (so `git_diff` / `read_branch_file` etc. read the
     /// CoW upper layer) instead of falling back to `default_cwd`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc31_resolve_branch_cwd_prefers_agentharborfs_session_exec_path() {
         use ah_fs_snapshots_traits::{PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode};
 
@@ -12627,6 +13427,7 @@ diff --git a/y b/y
     /// AgentHarborFS handle is dropped leaves stale file/diff state in a long-lived
     /// in-VM daemon.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc31_release_session_workspace_state_removes_agentharborfs_and_workdir() {
         let services = InVmLocalServices::default();
         let session_id = "vm-session-cleanup-state";
@@ -12674,6 +13475,7 @@ diff --git a/y b/y
     /// but adds the trigger plumbing.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc31_cmdtrace_file_write_invokes_snapshot_trigger() {
         use ah_command_trace_proto::{FileWrite, Request, encode_ssz};
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -12748,6 +13550,7 @@ diff --git a/y b/y
     /// isn't running, but the no-daemon contract is what `execute_agent`
     /// relies on.
     #[test]
+    #[serial_test::parallel(env)]
     fn sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // Force a clean env: nothing in env should make the provider

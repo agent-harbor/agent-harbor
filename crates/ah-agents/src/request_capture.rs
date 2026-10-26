@@ -1,0 +1,306 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Whether a launch runs under transparent LLM request capture.
+//!
+//! Transparent capture wraps the agent in `llm-api-proxy raw-tls-mitm-launch`,
+//! which observes the agent's provider traffic for the AHR. It is **on by
+//! default** for every monitored launch, and the decision is made in one place,
+//! [`transparent_request_capture_enabled`], for every entry point that needs
+//! it: `ah agent start` (which builds the wrapper), the direct launchers (which
+//! reach it through `ah agent start`), and the Grok adapter (which moves an
+//! API-key launch to a capture-routed origin only when capture runs).
+//!
+//! The rules, in the order they apply
+//! (`specs/LLM-Request-Capture.md` § "When capture runs: the default and the
+//! opt-outs"):
+//!
+//! 1. Monitoring disabled (`--no-monitoring`): no capture.
+//! 2. Already inside a captured session (`AH_REQUEST_CAPTURE_ACTIVE=1`, set by
+//!    the wrapper on its child): no capture, the outer proxy already sees the
+//!    traffic.
+//! 3. The capture wrapper is how the launch reaches its endpoint at all
+//!    (AntiGravity with `--llm-api`): capture.
+//! 4. `AH_REQUEST_CAPTURE` is `0`/`false`/`no`/`off`: no capture.
+//! 5. `AH_REQUEST_CAPTURE` is `1`/`true`/`yes`/`on`/`required`: capture.
+//! 6. Otherwise, the default: capture, unless the launch points the agent at an
+//!    endpoint of its own (`--llm-api`, `--llm-api-proxy-url`, or the agent's
+//!    base-URL variable, see [`provider_endpoint_env_vars`]). Capture routes
+//!    cover production provider hosts only, and the wrapper would move Claude
+//!    off such an endpoint by pointing `ANTHROPIC_BASE_URL` at the MITM.
+//!
+//! Nothing here adds a flag or a variable: `--no-monitoring`,
+//! `AH_REQUEST_CAPTURE` and `AH_REQUEST_CAPTURE_ACTIVE` all predate it.
+
+use ah_domain_types::AgentSoftware;
+
+/// The developer override that disables or requires transparent capture.
+pub const REQUEST_CAPTURE_ENV: &str = "AH_REQUEST_CAPTURE";
+
+/// Set to `1` by the capture wrapper on the agent it launches, so a launch
+/// made from inside a captured session is not wrapped a second time.
+pub const REQUEST_CAPTURE_ACTIVE_ENV: &str = "AH_REQUEST_CAPTURE_ACTIVE";
+
+/// What `AH_REQUEST_CAPTURE` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestCaptureSetting {
+    /// Unset, empty, or a value that is neither an opt-out nor a requirement:
+    /// the default applies.
+    Default,
+    /// `1`, `true`, `yes`, `on` or `required`: capture even a launch that has
+    /// an endpoint of its own. Hermetic tests use it to route a provider host
+    /// to a local backend.
+    Required,
+    /// `0`, `false`, `no` or `off`: no capture, monitoring otherwise on.
+    Disabled,
+}
+
+impl RequestCaptureSetting {
+    /// Classify an `AH_REQUEST_CAPTURE` value. Case and surrounding
+    /// whitespace are ignored.
+    pub fn from_value(value: Option<&str>) -> Self {
+        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            return Self::Default;
+        };
+        match value.to_ascii_lowercase().as_str() {
+            "0" | "false" | "no" | "off" => Self::Disabled,
+            "1" | "true" | "yes" | "on" | "required" => Self::Required,
+            _ => Self::Default,
+        }
+    }
+
+    /// Read `AH_REQUEST_CAPTURE` through `env`.
+    pub fn from_env(env: impl Fn(&str) -> Option<String>) -> Self {
+        Self::from_value(env(REQUEST_CAPTURE_ENV).as_deref())
+    }
+}
+
+/// Whether `env` shows that this launch already runs inside a capture
+/// wrapper ([`REQUEST_CAPTURE_ACTIVE_ENV`] is `1`).
+pub fn request_capture_nested(env: impl Fn(&str) -> Option<String>) -> bool {
+    env(REQUEST_CAPTURE_ACTIVE_ENV).is_some_and(|value| value.trim() == "1")
+}
+
+/// The facts about one launch that the capture decision depends on, apart
+/// from the environment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CaptureLaunch {
+    /// Monitoring is on (no `--no-monitoring`).
+    pub monitoring_enabled: bool,
+    /// The capture wrapper is the launch's only route to its endpoint
+    /// (AntiGravity with `--llm-api`, which has no base-URL override). Such a
+    /// launch is wrapped whatever `AH_REQUEST_CAPTURE` says.
+    pub capture_is_the_route: bool,
+    /// The launch points the agent at an endpoint of its own: `--llm-api`,
+    /// `--llm-api-proxy-url`, or the agent's base-URL variable
+    /// ([`provider_endpoint_overridden_in_env`]).
+    pub endpoint_overridden: bool,
+}
+
+/// The one predicate deciding whether a launch is wrapped with transparent
+/// request capture. `env` looks up an environment variable: the process
+/// environment for `ah agent start`, the launch configuration first for an
+/// adapter. See the module documentation for the rules.
+pub fn transparent_request_capture_enabled(
+    launch: CaptureLaunch,
+    env: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if !launch.monitoring_enabled || request_capture_nested(&env) {
+        return false;
+    }
+    if launch.capture_is_the_route {
+        return true;
+    }
+    match RequestCaptureSetting::from_env(&env) {
+        RequestCaptureSetting::Disabled => false,
+        RequestCaptureSetting::Required => true,
+        RequestCaptureSetting::Default => !launch.endpoint_overridden,
+    }
+}
+
+/// [`transparent_request_capture_enabled`] against the process environment.
+pub fn transparent_request_capture_enabled_in_process_env(launch: CaptureLaunch) -> bool {
+    transparent_request_capture_enabled(launch, process_env)
+}
+
+/// The variables through which `agent` is pointed at a provider endpoint
+/// other than its production one. Each is one the agent's adapter sets for a
+/// custom API server, so a value in the launch environment means the operator
+/// chose the endpoint.
+pub fn provider_endpoint_env_vars(agent: AgentSoftware) -> &'static [&'static str] {
+    match agent {
+        AgentSoftware::Claude => &["ANTHROPIC_BASE_URL"],
+        AgentSoftware::Codex | AgentSoftware::CloudCodex => {
+            &["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_API_BASE"]
+        }
+        AgentSoftware::Opencode | AgentSoftware::Qwen => &["OPENAI_BASE_URL"],
+        AgentSoftware::Gemini => &["GOOGLE_GEMINI_BASE_URL"],
+        AgentSoftware::Grok => &[
+            "GROK_CLI_CHAT_PROXY_BASE_URL",
+            "GROK_API_BASE_URL",
+            "GROK_MODELS_BASE_URL",
+        ],
+        AgentSoftware::CursorCli => &["CURSOR_API_ENDPOINT"],
+        AgentSoftware::Copilot => &["COPILOT_PROVIDER_BASE_URL"],
+        AgentSoftware::AntiGravity => &["AGY_API_BASE_URL"],
+        AgentSoftware::Amp => &["AMP_URL"],
+        AgentSoftware::Goose => &["OPENAI_HOST"],
+        AgentSoftware::Cursor
+        | AgentSoftware::Antigravity
+        | AgentSoftware::Acp
+        | AgentSoftware::CloudCopilot
+        | AgentSoftware::CloudCursor
+        | AgentSoftware::CloudJules => &[],
+    }
+}
+
+/// Whether `env` sets one of `agent`'s base-URL variables to a non-empty
+/// value ([`provider_endpoint_env_vars`]).
+pub fn provider_endpoint_overridden_in_env(
+    agent: AgentSoftware,
+    env: impl Fn(&str) -> Option<String>,
+) -> bool {
+    provider_endpoint_env_vars(agent)
+        .iter()
+        .any(|key| env(key).is_some_and(|value| !value.trim().is_empty()))
+}
+
+/// A process environment lookup in the shape the functions above take.
+pub fn process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> =
+            pairs.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect();
+        move |key| map.get(key).cloned()
+    }
+
+    const MONITORED: CaptureLaunch = CaptureLaunch {
+        monitoring_enabled: true,
+        capture_is_the_route: false,
+        endpoint_overridden: false,
+    };
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn setting_classifies_every_documented_spelling() {
+        for value in ["0", "false", "FALSE", " no ", "Off"] {
+            assert_eq!(
+                RequestCaptureSetting::from_value(Some(value)),
+                RequestCaptureSetting::Disabled,
+                "{value:?}"
+            );
+        }
+        for value in ["1", "true", "Yes", "on", "required", " REQUIRED "] {
+            assert_eq!(
+                RequestCaptureSetting::from_value(Some(value)),
+                RequestCaptureSetting::Required,
+                "{value:?}"
+            );
+        }
+        for value in [None, Some(""), Some("  "), Some("maybe"), Some("2")] {
+            assert_eq!(
+                RequestCaptureSetting::from_value(value),
+                RequestCaptureSetting::Default,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn capture_is_on_by_default_and_each_rule_applies_in_order() {
+        assert!(transparent_request_capture_enabled(MONITORED, env_of(&[])));
+
+        let disabled_monitoring = CaptureLaunch {
+            monitoring_enabled: false,
+            capture_is_the_route: true,
+            ..MONITORED
+        };
+        assert!(!transparent_request_capture_enabled(
+            disabled_monitoring,
+            env_of(&[(REQUEST_CAPTURE_ENV, "required")])
+        ));
+
+        let nested = env_of(&[
+            (REQUEST_CAPTURE_ACTIVE_ENV, "1"),
+            (REQUEST_CAPTURE_ENV, "1"),
+        ]);
+        assert!(!transparent_request_capture_enabled(
+            CaptureLaunch {
+                capture_is_the_route: true,
+                ..MONITORED
+            },
+            nested
+        ));
+
+        let route = CaptureLaunch {
+            capture_is_the_route: true,
+            endpoint_overridden: true,
+            ..MONITORED
+        };
+        assert!(transparent_request_capture_enabled(
+            route,
+            env_of(&[(REQUEST_CAPTURE_ENV, "0")])
+        ));
+
+        assert!(!transparent_request_capture_enabled(
+            MONITORED,
+            env_of(&[(REQUEST_CAPTURE_ENV, "off")])
+        ));
+
+        let own_endpoint = CaptureLaunch {
+            endpoint_overridden: true,
+            ..MONITORED
+        };
+        assert!(!transparent_request_capture_enabled(
+            own_endpoint,
+            env_of(&[])
+        ));
+        assert!(transparent_request_capture_enabled(
+            own_endpoint,
+            env_of(&[(REQUEST_CAPTURE_ENV, "required")])
+        ));
+        // A stale marker value other than `1` is not a nesting marker.
+        assert!(transparent_request_capture_enabled(
+            MONITORED,
+            env_of(&[(REQUEST_CAPTURE_ACTIVE_ENV, "0")])
+        ));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn provider_endpoint_override_reads_only_the_agents_own_variables() {
+        let anthropic = env_of(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")]);
+        assert!(provider_endpoint_overridden_in_env(
+            AgentSoftware::Claude,
+            &anthropic
+        ));
+        assert!(!provider_endpoint_overridden_in_env(
+            AgentSoftware::Codex,
+            &anthropic
+        ));
+        assert!(!provider_endpoint_overridden_in_env(
+            AgentSoftware::Claude,
+            env_of(&[("ANTHROPIC_BASE_URL", "  ")])
+        ));
+        assert!(provider_endpoint_overridden_in_env(
+            AgentSoftware::Grok,
+            env_of(&[("GROK_API_BASE_URL", "http://127.0.0.1:9/v1")])
+        ));
+        assert!(!provider_endpoint_overridden_in_env(
+            AgentSoftware::Goose,
+            env_of(&[("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")])
+        ));
+        assert!(provider_endpoint_overridden_in_env(
+            AgentSoftware::Goose,
+            env_of(&[("OPENAI_HOST", "http://127.0.0.1:9")])
+        ));
+    }
+}

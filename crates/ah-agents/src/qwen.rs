@@ -181,19 +181,12 @@ impl AgentExecutor for QwenAgent {
     }
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {e}"
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -338,6 +331,14 @@ impl AgentExecutor for QwenAgent {
         crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         debug!("Qwen command prepared successfully");
+        // Agent Notification Channel M6: the turn-boundary hooks TUI injection
+        // relies on, when `ah agent start` armed it for this session.
+        config
+            .apply_turn_hooks(
+                crate::notification_capability::TurnHookFormat::Qwen,
+                &mut cmd,
+            )
+            .await?;
         Ok(cmd)
     }
 
@@ -470,19 +471,23 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qwen_parse_version() {
         let version = QwenAgent::parse_version("0.10.5").unwrap();
         assert_eq!(version.version, "0.10.5");
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_qwen_prepare_launch_openai_noninteractive_flags() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -523,6 +528,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_api_key_preserves_operator_key_on_qwen_argv_and_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -555,6 +561,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_qwen_prepare_launch_openai_interactive_prompt_flags() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();

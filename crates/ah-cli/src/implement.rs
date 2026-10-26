@@ -209,7 +209,8 @@ pub struct ImplementArgs {
 
     /// Categories Agent Harbor may answer automatically (via the Manager)
     /// instead of asking a human. Comma-separated set of
-    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`),
+    /// plus `safety-prompts`, which `all` does not cover and so must be named.
     /// Precedence-participating (`Option<Vec<_>>`, no clap default). Because
     /// `ah implement` runs the orchestrated loop driver (execution engine
     /// `agent-harbor`), the engine-derived default is `all`.
@@ -333,6 +334,8 @@ impl ImplementArgs {
             json,
             branch: None,
             final_message: None,
+            // This command takes no `--priority`; its session starts at normal.
+            priority: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(repo_root, config, ah_lib))
             .await
@@ -1022,6 +1025,43 @@ pub struct AgenticSupervisorLaunch<'a> {
     pub auto_answer: Option<&'a [ah_domain_types::AutoAnswerCategory]>,
 }
 
+/// The browser-profiles base directory to pin into a supervisor's environment.
+///
+/// Agent launchers run the supervising agent under an ISOLATED `HOME`
+/// (`~/.agent-harbor/agents/<agent>/`), and the browser-profile store resolves
+/// its default base directory from `HOME`. Every inner `ah spec refine
+/// --browser-profile <name>` / `ah ask` the supervisor runs therefore looked
+/// for the operator's profiles under the agent home, found none, and reported
+/// the requested browser reviewer as "unavailable" — the campaign could not
+/// dispatch the roster it was launched with. Resolving the directory HERE (in
+/// the launcher, under the real `HOME`) and exporting it as
+/// `AGENT_BROWSER_PROFILES_DIR` keeps the two in agreement.
+///
+/// An explicit `AGENT_BROWSER_PROFILES_DIR` already in the launcher's
+/// environment wins (it is inherited by the child untouched), so an operator
+/// override is never clobbered. Returns `None` only when no base directory can
+/// be resolved at all, in which case nothing is exported and the child keeps
+/// its own resolution.
+pub(crate) fn browser_profiles_dir_env() -> Option<PathBuf> {
+    browser_profiles_dir_to_export(
+        std::env::var_os(agent_browser_profiles::ENV_BASE_DIR).is_some(),
+        agent_browser_profiles::resolve_base_dir,
+    )
+}
+
+/// [`browser_profiles_dir_env`] with its two environment reads passed in, so
+/// the decision is testable without mutating the process environment (which
+/// races every concurrently running test that reads `HOME`, git among them).
+fn browser_profiles_dir_to_export<E>(
+    already_pinned: bool,
+    resolve: impl FnOnce() -> Result<PathBuf, E>,
+) -> Option<PathBuf> {
+    if already_pinned {
+        return None;
+    }
+    resolve().ok()
+}
+
 /// Launch the agentic supervisor and, if configured, supervise it with an
 /// external relaunch watchdog.
 ///
@@ -1031,7 +1071,11 @@ pub struct AgenticSupervisorLaunch<'a> {
 /// - exports the shared campaign REST server (`AH_REMOTE_SERVER` /
 ///   `AH_REST_BASE_URL`) plus the campaign agent (`AH_AGENT` / `AH_FORCE_AGENT`),
 /// - pins `AH_BIN` to the current executable for AH-owned recursion and prepends
-///   its directory to `PATH` for bare `ah` commands authored by the agent, and
+///   its directory to `PATH` for bare `ah` commands authored by the agent,
+/// - pins the browser-profiles base directory (`AGENT_BROWSER_PROFILES_DIR`) to
+///   the one THIS process resolves, so the `--browser-profile` roster the
+///   operator named stays resolvable from inside the agent's isolated `HOME`
+///   (see [`browser_profiles_dir_env`]), and
 /// - if `max_relaunches > 0`, relaunches the supervisor after an unclean exit
 ///   until either the external `is_campaign_complete` probe reports done or the
 ///   relaunch budget is exhausted. Because each round checkpoints to the durable
@@ -1101,6 +1145,9 @@ pub fn launch_agentic_supervisor(cfg: &AgenticSupervisorLaunch<'_>) -> anyhow::R
         }
         if let Some(ref joined) = launch_path {
             cmd.env("PATH", joined);
+        }
+        if let Some(profiles_dir) = browser_profiles_dir_env() {
+            cmd.env(agent_browser_profiles::ENV_BASE_DIR, profiles_dir);
         }
 
         let status = cmd.status().map_err(|e| {
@@ -2074,6 +2121,7 @@ mod tests {
 "#;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn select_all_pending() {
         let milestones = parse_milestones(SAMPLE_ORG);
         let selected = select_milestones(&milestones, None).unwrap();
@@ -2085,6 +2133,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn select_single() {
         let milestones = parse_milestones(SAMPLE_ORG);
         let selected = select_milestones(&milestones, Some("M2")).unwrap();
@@ -2093,6 +2142,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn select_range() {
         let milestones = parse_milestones(SAMPLE_ORG);
         let selected = select_milestones(&milestones, Some("M1-M3")).unwrap();
@@ -2103,6 +2153,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn select_range_uses_extracted_order_for_suffix_ids() {
         let content = r#"#+TITLE: Test Milestones
 
@@ -2152,18 +2203,21 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn select_missing_milestone_errors() {
         let milestones = parse_milestones(SAMPLE_ORG);
         assert!(select_milestones(&milestones, Some("M99")).is_err());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn select_invalid_range_errors() {
         let milestones = parse_milestones(SAMPLE_ORG);
         assert!(select_milestones(&milestones, Some("M3-M1")).is_err());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_prompt_contains_deliverables() {
         let milestones = parse_milestones(SAMPLE_ORG);
         let ms = milestones.iter().find(|m| m.id == "M1").unwrap();
@@ -2175,6 +2229,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_milestone_number_valid() {
         assert_eq!(parse_milestone_number("M3").unwrap(), 3);
         assert_eq!(parse_milestone_number("M0").unwrap(), 0);
@@ -2182,12 +2237,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_milestone_number_invalid() {
         assert!(parse_milestone_number("Mfoo").is_err());
         assert!(parse_milestone_number("").is_err());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn update_status_changes_target_milestone_only() {
         let updated = update_status_in_content(SAMPLE_ORG, "M1", "in_progress");
         // M1 should be updated
@@ -2206,6 +2263,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn update_status_planned_to_completed() {
         let updated = update_status_in_content(SAMPLE_ORG, "M3", "completed");
         assert!(
@@ -2214,6 +2272,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn update_status_preserves_rest_of_content() {
         let updated = update_status_in_content(SAMPLE_ORG, "M2", "failed");
         // Deliverables from other milestones should still be there
@@ -2227,6 +2286,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_invoke_loop_driver_builds_correct_command() {
         let driver_dir = Path::new("/opt/loop-driver");
         let milestones_path = Path::new("/repo/plan.milestones.org");
@@ -2325,6 +2385,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_no_sandbox_and_working_copy_flags_threaded_to_driver() {
         let driver_dir = Path::new("/opt/loop-driver");
         let milestones_path = Path::new("/repo/plan.milestones.org");
@@ -2378,6 +2439,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_timeout_threaded_to_driver() {
         // An explicitly requested per-session deadline reaches the driver.
         let args = build_loop_driver_args(
@@ -2404,6 +2466,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_timeout_is_omitted_from_driver_by_default() {
         let args = build_loop_driver_args(
             Path::new("/opt/loop-driver"),
@@ -2432,6 +2495,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn timeout_cli_accepts_only_the_supported_timer_range() {
         use clap::Parser;
 
@@ -2467,6 +2531,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_max_retries_threaded_as_max_iterations() {
         let driver_dir = Path::new("/opt/loop-driver");
         let milestones_path = Path::new("/repo/plan.milestones.org");
@@ -2546,6 +2611,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_driver_required_options_present_and_no_unsupported_milestones_flag() {
         // Regression: the loop driver's `run` command *requires* --strategy and
         // --prompt and has NO --milestones option. `ah implement` must emit the
@@ -2595,6 +2661,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_driver_task_prompt_is_spec_faithful_pointer() {
         // The prompt must be a pointer to the milestone file (per
         // Implementation-Agent.md) and must NOT leak campaign/monitoring context
@@ -2625,6 +2692,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_working_copy_mode_maps_to_driver_strings() {
         use ah_fs_snapshots::WorkingCopyMode;
         assert_eq!(
@@ -2647,6 +2715,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_loop_driver_args_accepts_grok_agent() {
         let driver_dir = Path::new("/opt/loop-driver");
         let milestones_path = Path::new("/repo/plan.milestones.org");
@@ -2690,6 +2759,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_driver_path_finds_packages() {
         // This test only works in the development repo where the driver is built.
         let repo_path = PathBuf::from("packages/loop-driver");
@@ -2723,6 +2793,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_driver_path_env_override() {
         // A valid AH_LOOP_DRIVER_DIR override short-circuits the ancestor search:
         // build a fake driver dir with a dist/cli.js and pass it as the override.
@@ -2740,6 +2811,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_driver_path_env_override_missing_cli_errors() {
         // An override that lacks dist/cli.js is a hard error (not a silent fall
         // through to the ancestor walk) so a misconfiguration is surfaced loudly.
@@ -2752,6 +2824,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_driver_path_walks_ancestors() {
         // Simulate a nested checkout: <root>/packages/loop-driver/dist/cli.js with
         // the starting directory a DEEP subdirectory (the analogue of running from
@@ -2780,6 +2853,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_transparent_mode_workspace_path() {
         // setup_transparent_workspace produces paths under .ah/workspace-driver/task-<timestamp>
         // We test the path structure without actually copying files (which requires
@@ -2809,6 +2883,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_copy_dir_recursive_skips_node_modules() {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("source");
@@ -2838,6 +2913,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_dry_run_output_contains_milestones() {
         let milestones = parse_milestones(SAMPLE_ORG);
         let ms1 = milestones.iter().find(|m| m.id == "M1").unwrap();
@@ -2866,6 +2942,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mode_dispatch_opaque_vs_transparent() {
         // The mode dispatch is a simple string match. Verify the expected values
         // are accepted and unknown values would trigger the error path.
@@ -2892,6 +2969,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_available_port_returns_valid_port() {
         let port = find_available_port().expect("should find an available port");
         // OS-assigned ephemeral ports are always >= 1024
@@ -2909,6 +2987,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_available_port_returns_unique_ports() {
         // Two consecutive calls should (almost certainly) return different ports.
         let p1 = find_available_port().unwrap();
@@ -2993,6 +3072,7 @@ mod tests {
 "#;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_implement_dry_run_end_to_end() {
         let tmp = tempfile::tempdir().unwrap();
         let file_path = tmp.path().join("plan.milestones.org");
@@ -3047,6 +3127,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_implement_status_update_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
         let file_path = tmp.path().join("plan.milestones.org");
@@ -3126,6 +3207,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_implement_dry_run_with_selector() {
         // Test that dry-run with a specific selector only shows those milestones
         let milestones = parse_milestones(INTEGRATION_ORG);
@@ -3149,6 +3231,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_remote_server_skips_auto_start() {
         // When --remote-server is set, ensure_server should return the provided
         // URL without spawning a process.
@@ -3184,6 +3267,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_api_url_in_loop_driver_args() {
         let driver_dir = Path::new("/opt/loop-driver");
         let milestones_path = Path::new("/repo/plan.milestones.org");
@@ -3225,6 +3309,7 @@ mod tests {
     /// (specs/Configuration.md: "Native choices must not be displaced by a
     /// policy `--model` argument").
     #[test]
+    #[serial_test::parallel(env)]
     fn test_loop_driver_forwards_only_an_explicit_model() {
         let args_for = |model| {
             build_loop_driver_args(
@@ -3258,6 +3343,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_normalize_driver_api_url_appends_api_v1() {
         // Bare origins get /api/v1 appended (this is the defect that made task
         // creation 404 against <origin>/tasks).
@@ -3286,6 +3372,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_fenced_prompt_reads_prompt_block() {
         let md = "# Title\n\nintro\n\n## Prompt\n\n```\nHello ${workspace}\nUse ${milestone_file_path}\n```\n\n## Variables\n";
         let body = extract_fenced_prompt(md).expect("must find fenced prompt");
@@ -3296,6 +3383,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_substitute_driver_vars() {
         let out = substitute_driver_vars(
             "file=${milestone_file_path} ws=${workspace} agent=${agent} policy=${agent_policy}",
@@ -3311,6 +3399,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_render_agentic_driver_prompt_from_repo_workflow() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let workflow = repo_root.join("ah-lib/workflows/subagent-milestone-execution.md");
@@ -3344,6 +3433,7 @@ mod tests {
     // resolves from the embedded ah-lib when absent from the repo, and a
     // filesystem copy under the repo root wins for local iteration.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_workflow_content_falls_back_to_embedded() {
         let rel = "ah-lib/workflows/subagent-milestone-execution.md";
 
@@ -3372,6 +3462,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_guidance_appended_only_for_single_milestone_prompt() {
         let p = build_driver_task_prompt_with_guidance(
             Path::new("/repo/plan.milestones.org"),
@@ -3397,6 +3488,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agentic_launch_leaves_the_default_model_to_the_session() {
         // Without an explicit override no `--model` is passed: `ah agent start`
         // resolves native configuration, then the shared policy (which keeps
@@ -3432,6 +3524,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_loop_mode_and_strategy_as_str() {
         assert_eq!(LoopMode::Rigid.as_str(), "rigid");
         assert_eq!(LoopMode::Smart.as_str(), "smart");
@@ -3447,6 +3540,7 @@ mod tests {
     /// the agentic driver prompt pointed at the milestone file; smart/program
     /// report not-yet-implemented.
     #[test]
+    #[serial_test::parallel(env)]
     fn agentic_loop_flags_and_dispatch() {
         use clap::Parser;
 
@@ -3541,6 +3635,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_backlog_strategy_emits_custom_strategy_and_milestone_flags() {
         let driver_dir = Path::new("/opt/loop-driver");
         let milestones_path = Path::new("/repo/plan.milestones.org");
@@ -3603,6 +3698,7 @@ mod tests {
     /// answer. A hardcoded table would force the two to agree, and this test
     /// would be unable to tell the difference.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_large_milestone_takes_the_heavy_tier_and_a_small_one_the_cheap_tier() {
         let operator = config_with_tiers(
             "[milestones.complexity-tiers]
@@ -3643,6 +3739,7 @@ small = \"budget\"
     /// call their expensive tier, which is a spend increase arriving with an
     /// upgrade rather than with a decision.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unmapped_complexity_emits_no_tier_rather_than_a_default_one() {
         let operator = config_with_tiers(
             "[milestones.complexity-tiers]
@@ -3690,6 +3787,7 @@ large = \"heavy\"
     /// which agent or model backs it — the loop driver forwards the name and
     /// the server resolves it against the `agents[]` the USER wrote.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_resolved_tier_and_the_milestone_requirements_reach_the_loop_driver() {
         let driver_dir = Path::new("/opt/loop-driver");
         let milestones_path = Path::new("/repo/plan.milestones.org");
@@ -3738,6 +3836,7 @@ large = \"heavy\"
     /// `:requires:` is parsed off the milestone, in the same separators
     /// `:depends_on:` accepts.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_milestone_declares_the_platform_its_work_needs() {
         let file = r#"* Milestones
 ** M1: build the installer
@@ -3771,6 +3870,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_auto_strategy_selects_backlog_for_large_complexity() {
         let driver_dir = Path::new("/opt/loop-driver");
         let milestones_path = Path::new("/repo/plan.milestones.org");
@@ -3801,6 +3901,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_auto_strategy_selects_single_for_non_large_complexity() {
         let driver_dir = Path::new("/opt/loop-driver");
         let milestones_path = Path::new("/repo/plan.milestones.org");
@@ -3844,6 +3945,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_single_strategy_behavior_unchanged() {
         // Regression: MilestoneStrategy::Single must produce exactly the same
         // args as the pre-M3 baseline (no --milestone-strategy flag, PLANNING
@@ -3884,6 +3986,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_smart_loop_mode_emits_smart_strategy() {
         // --loop smart must emit --strategy SMART regardless of milestone-strategy.
         let driver_dir = Path::new("/opt/loop-driver");
@@ -3944,6 +4047,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_program_loop_mode_emits_program_strategy() {
         // --loop program must emit --strategy PROGRAM.
         let driver_dir = Path::new("/opt/loop-driver");
@@ -3977,6 +4081,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_implement_status_update_preserves_deliverables() {
         let tmp = tempfile::tempdir().unwrap();
         let file_path = tmp.path().join("plan.milestones.org");
@@ -4056,6 +4161,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn looks_like_milestone_file_recognizes_paths_not_selectors() {
         let repo = Path::new("/nonexistent-repo-root");
         // Selectors: never files.
@@ -4081,6 +4187,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn normalize_shifts_bare_file_positional_to_file() {
         // `ah implement <file>` — the campaign launch / whole-plan form.
         let mut a = args_with_positionals(
@@ -4098,6 +4205,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn normalize_maps_file_milestone_pair() {
         // `ah implement <file> M3` — file + selector, no brief.
         let mut a = args_with_positionals(
@@ -4115,6 +4223,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn normalize_maps_file_milestone_guidance_triplet() {
         // `ah implement <file> M3 "brief"` — the agentic inner-spawn form, with
         // all three positionals bound by clap (milestones=file, guidance=M3,
@@ -4139,6 +4248,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn normalize_leaves_selector_only_form_untouched() {
         // `ah implement M3 -f <file>` — legacy form: explicit `-f`, selector
         // positional. Must NOT be rewritten.
@@ -4149,6 +4259,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn normalize_respects_explicit_file_flag() {
         // Explicit `-f` present (file != default) AND a selector positional:
         // even though the selector is a bare id, we must not clobber `-f`.
@@ -4159,6 +4270,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn normalize_no_positionals_is_noop() {
         // `ah implement` (auto-discover) — nothing to shift.
         let mut a = args_with_positionals(None, None, DEFAULT_MILESTONE_FILE);
@@ -4174,6 +4286,7 @@ large = \"heavy\"
     #[test]
     #[serial_test::serial(env)]
     fn inherited_campaign_server_url_prefers_ah_remote_server() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Ensure a clean slate.
         std::env::remove_var(CAMPAIGN_SERVER_ENV);
         std::env::remove_var(CAMPAIGN_SERVER_ENV_ALT);
@@ -4194,6 +4307,7 @@ large = \"heavy\"
     #[test]
     #[serial_test::serial(env)]
     fn inherited_campaign_server_url_falls_back_to_rest_base_url() {
+        let _env = crate::test_env::EnvSnapshot::take();
         std::env::remove_var(CAMPAIGN_SERVER_ENV);
         std::env::set_var(CAMPAIGN_SERVER_ENV_ALT, "http://127.0.0.1:5678");
         assert_eq!(
@@ -4206,6 +4320,7 @@ large = \"heavy\"
     #[test]
     #[serial_test::serial(env)]
     fn inherited_campaign_server_url_ignores_blank_values() {
+        let _env = crate::test_env::EnvSnapshot::take();
         std::env::set_var(CAMPAIGN_SERVER_ENV, "   ");
         std::env::remove_var(CAMPAIGN_SERVER_ENV_ALT);
         assert_eq!(
@@ -4219,6 +4334,7 @@ large = \"heavy\"
     #[test]
     #[serial_test::serial(env)]
     fn ensure_server_reuses_inherited_campaign_server_without_spawning() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // With AH_REMOTE_SERVER set and no --remote-server flag, ensure_server
         // must reuse the inherited URL and NOT spawn a child (child is None).
         std::env::remove_var(CAMPAIGN_SERVER_ENV_ALT);
@@ -4236,6 +4352,7 @@ large = \"heavy\"
     #[test]
     #[serial_test::serial(env)]
     fn ensure_server_prefers_explicit_remote_over_inherited_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // An explicit --remote-server wins over the inherited env var.
         std::env::set_var(CAMPAIGN_SERVER_ENV, "http://127.0.0.1:8891");
         let mut args = args_with_positionals(None, None, DEFAULT_MILESTONE_FILE);
@@ -4289,6 +4406,7 @@ large = \"heavy\"
     /// hand-off to the engine at all, so the loop body — the part an operator
     /// most wants to change — was the part they could not.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_loop_mode_routes_to_the_workflow_engine() {
         let milestones = parse_milestones(ROUTING_ORG);
         for mode in [
@@ -4320,6 +4438,7 @@ large = \"heavy\"
     /// mode: routing either would silently run a DIFFERENT campaign under the
     /// same flags.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_native_driver_keeps_only_the_backlog_strategy_and_transparent_mode() {
         let milestones = parse_milestones(ROUTING_ORG);
 
@@ -4372,6 +4491,7 @@ large = \"heavy\"
     /// the same typo would produce two different diagnostics depending on
     /// whether some milestone in the plan happened to be annotated `large`.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_selector_does_not_decide_the_driver() {
         let milestones = parse_milestones(ROUTING_ORG);
         let mut args = args_with_positionals(Some("M99"), None, DEFAULT_MILESTONE_FILE);
@@ -4386,6 +4506,7 @@ large = \"heavy\"
     /// `crates/ah-cli/tests/workflow_engine.rs` pins the other half of that
     /// agreement by running the router over this exact set.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_engine_hand_off_forwards_the_operator_knobs() {
         let mut args = args_with_positionals(Some("M1-M2"), Some("focus on the gate"), "p.org");
         args.loop_mode = LoopMode::Smart;
@@ -4426,6 +4547,7 @@ large = \"heavy\"
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unstated_timeout_is_not_invented_for_the_engine() {
         let args = args_with_positionals(None, None, "p.org");
         assert!(
@@ -4445,6 +4567,7 @@ large = \"heavy\"
     /// each inner command's own config-file `[manager] auto-answer` — the
     /// asymmetry `AgenticSupervisorLaunch::auto_answer` records, kept here.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unstated_consent_boundary_is_not_invented_for_the_engine() {
         use ah_domain_types::AutoAnswerCategory;
 
@@ -4482,6 +4605,7 @@ large = \"heavy\"
     /// acceptance has to reach it; and an operator who said nothing must not have
     /// acceptance invented for them.
     #[test]
+    #[serial_test::parallel(env)]
     fn accepting_an_unverified_loop_program_travels_only_when_stated() {
         let mut silent = args_with_positionals(None, None, "p.org");
         silent.loop_mode = LoopMode::Program;
@@ -4510,6 +4634,7 @@ large = \"heavy\"
     /// `ExecArgs::without_daemon` exists to prevent. Asserted on the constructed
     /// invocation rather than by timing it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_dry_run_is_handed_to_the_engine_without_a_daemon() {
         let mut args = args_with_positionals(None, None, "p.org");
         args.dry_run = true;
@@ -4520,5 +4645,27 @@ large = \"heavy\"
             !crate::exec_cmd::ExecArgs::for_workflow("implement", Vec::new()).no_daemon,
             "a real run still needs the daemon: every phase is an SDK call"
         );
+    }
+    /// Regression: the supervisor runs under an isolated agent `HOME`, so the
+    /// browser-profile base directory it would resolve on its own is NOT the
+    /// operator's. The launcher must resolve the directory itself (under the
+    /// real `HOME`) and hand it down — unless the operator already pinned one.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn browser_profiles_dir_env_follows_the_launcher_home_unless_pinned() {
+        let launcher_dir = PathBuf::from("/home/operator/.local/share/agent-browser-profiles");
+        // Unpinned: the launcher exports the directory IT resolves, so the
+        // child does not derive one from its isolated HOME.
+        assert_eq!(
+            browser_profiles_dir_to_export(false, || Ok::<_, ()>(launcher_dir.clone())),
+            Some(launcher_dir.clone())
+        );
+        // Pinned by the operator: never clobbered (the child inherits it as is).
+        assert_eq!(
+            browser_profiles_dir_to_export(true, || Ok::<_, ()>(launcher_dir.clone())),
+            None
+        );
+        // Nothing resolvable: export nothing and let the child resolve its own.
+        assert_eq!(browser_profiles_dir_to_export(false, || Err(())), None);
     }
 }

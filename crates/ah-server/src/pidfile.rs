@@ -12,6 +12,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use ah_domain_types::BuildIdentity;
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +30,17 @@ pub struct DaemonPidFile {
     pub acp_sock: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_manager_sock: Option<PathBuf>,
+    /// The build channel and checkout id of the daemon that wrote the file
+    /// ([Local-State-Channels.md § Runtime endpoints and the handshake](../../../specs/Local-State-Channels.md#runtime-endpoints-and-the-handshake)),
+    /// stored flat as `"channel"` and `"checkout_id"`. A daemon writes its own
+    /// identity, [`BuildIdentity::current`]. `None` when the file has no
+    /// recognizable `channel` (a daemon that predates DBISO-M1).
+    ///
+    /// DBISO-M1 records and logs the identity only; refusing a daemon of
+    /// another channel or checkout is DBISO-M2's, once the channels have
+    /// endpoints of their own.
+    #[serde(flatten)]
+    pub build: Option<BuildIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -262,8 +274,10 @@ pub(crate) fn is_lock_contention(error: &std::io::Error) -> bool {
     false
 }
 
-/// Whether `pid` has exited and only awaits reaping by its parent
-/// (`/proc/<pid>/stat` state `Z`). Linux-only; elsewhere `false`.
+/// Whether `pid` has exited and only awaits reaping by its parent: state `Z`
+/// in `/proc/<pid>/stat` on Linux, and on macOS a pid that `kill(pid, 0)` finds
+/// while `proc_pidinfo` refuses with `ESRCH`. `false` on other platforms, which
+/// have neither reader.
 ///
 /// [`is_pid_alive`] answers `true` for such a process, because `kill(pid, 0)`
 /// succeeds until the parent reaps it. Code that waits for a daemon it asked to
@@ -283,7 +297,26 @@ pub fn is_zombie(pid: u32) -> bool {
             })
             .unwrap_or(false)
     }
-    #[cfg(not(target_os = "linux"))]
+    // XNU has no `/proc`. `proc_pidinfo` answers `ESRCH` for a zombie exactly
+    // as it does for a pid that does not exist, and `ah-proc-inspect` already
+    // tells the two apart with `kill(pid, 0)`: `ProcessExited` means "the pid
+    // exists and the kernel will not describe it", which IS a zombie (see
+    // `macos::libproc::map_errno`). Any other answer -- a live process, a
+    // permission refusal, a pid that is gone -- is not one.
+    //
+    // This matters beyond the tests. `is_pid_alive` is `kill(pid, 0)`, which
+    // SUCCEEDS for a zombie, so without this `ensure_daemon_stopped` could
+    // never confirm that a SIGTERM'd daemon had stopped on macOS whenever its
+    // parent had not yet reaped it: the client refused to replace a daemon
+    // that had already exited.
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            ah_proc_inspect::macos::libproc::short_info(pid),
+            Err(ah_proc_inspect::InspectError::ProcessExited(_))
+        )
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = pid;
         false
@@ -379,6 +412,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         assert!(path.exists());
@@ -402,6 +436,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -427,6 +462,7 @@ mod tests {
             }),
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -446,6 +482,7 @@ mod tests {
             fleet: None,
             acp_sock: Some(PathBuf::from("/tmp/acp.sock")),
             task_manager_sock: None,
+            build: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -465,6 +502,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
+            build: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -528,6 +566,76 @@ mod tests {
         let parsed = read_pid_file(&path).unwrap();
         assert!(parsed.acp_sock.is_none());
         assert!(parsed.rest.is_some());
+    }
+
+    /// DBISO-M1: the daemon's build identity is stored flat, as `channel`
+    /// and `checkout_id` beside the other fields, and round-trips.
+    #[test]
+    fn build_identity_is_stored_flat_and_round_trips() {
+        use ah_domain_types::BuildChannel;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.pid");
+        for build in [
+            BuildIdentity {
+                channel: BuildChannel::Dev,
+                checkout_id: Some("0123456789ab".to_string()),
+            },
+            BuildIdentity {
+                channel: BuildChannel::Release,
+                checkout_id: None,
+            },
+            BuildIdentity::current(),
+        ] {
+            let contents = DaemonPidFile {
+                pid: 1,
+                version: "0.0.0-test".to_string(),
+                started_at: "2026-10-25T00:00:00Z".to_string(),
+                control_sock: PathBuf::from("/tmp/test.sock"),
+                rest: None,
+                fleet: None,
+                acp_sock: None,
+                task_manager_sock: None,
+                build: Some(build.clone()),
+            };
+            write_pid_file_atomic(&path, &contents).unwrap();
+            let raw: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(raw["channel"], build.channel.as_str());
+            assert_eq!(
+                raw.get("checkout_id").and_then(|v| v.as_str()),
+                build.checkout_id.as_deref()
+            );
+            assert_eq!(read_pid_file(&path).unwrap(), contents);
+        }
+    }
+
+    /// A PID file written before DBISO-M1 has no `channel`; it still parses,
+    /// with no build identity, so such a daemon stays discoverable. A file
+    /// naming a channel this build does not know is not mistaken for one.
+    #[test]
+    fn pid_file_without_a_known_channel_parses_without_build_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.pid");
+        let legacy = r#"{
+            "pid": 1,
+            "version": "0.0.0-test",
+            "started_at": "2026-05-01T00:00:00Z",
+            "control_sock": "/tmp/test.sock"
+        }"#;
+        std::fs::write(&path, legacy).unwrap();
+        assert_eq!(read_pid_file(&path).unwrap().build, None);
+
+        let unknown = r#"{
+            "pid": 1,
+            "version": "0.0.0-test",
+            "started_at": "2026-05-01T00:00:00Z",
+            "control_sock": "/tmp/test.sock",
+            "channel": "integration"
+        }"#;
+        std::fs::write(&path, unknown).unwrap();
+        let parsed = read_pid_file(&path).unwrap();
+        assert_eq!(parsed.build, None);
+        assert_eq!(parsed.pid, 1);
     }
 
     #[test]

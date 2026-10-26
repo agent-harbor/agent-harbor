@@ -386,6 +386,48 @@ fails closed, with a diagnostic naming the user and the path. The full
 rules, the `agent-session-user` key and its scoping are in
 [Configuration.md §Agent session identity](Configuration.md#agent-session-identity).
 
+On Unix, the built-in `agent` account, which the executor images and the NixOS
+module provision, is what configuration names when no layer sets
+`agent-session-user`. A daemon running as root or `ah-enroll` on a host without
+it goes on to the lower sources (the workspace owner, for the remote requests
+an executor receives), and when they name nothing it may run as, the session
+fails closed with `session_identity_refused` and a diagnostic naming the
+daemon's account, the missing `agent` account and both remedies: it never runs
+the agent, or the session's hosted workspace operations, as itself. The daemon
+knows it is the service by how it runs, not by a name alone: uid 0 under any
+name, the `ah-enroll` account, or the account its unit declares in
+`AH_ENROLLMENT_SERVICE_USER` (the NixOS module sets it to its `user`, so a
+`user =` override stays a service;
+`session_identity::classify_unix_daemon_account`). A user's own daemon (§2.4),
+any other account, is not a service account: it runs its sessions as its
+user, who asked for them and owns what it serves, and refuses a configured
+account, which it cannot switch to.
+
+`agent-session-user` is settable from a repository's own
+`.agents/config.toml`, so no value of it may make the daemon's account, or one
+equivalent to it, the session identity: an agent running as the daemon (or as
+an account that can read its secrets) can read the SVID private key by absolute
+path from any workspace, whatever §6.9's root policy refuses. A session
+account is therefore refused, whichever source named it, before an agent or a
+hosted workspace operation runs, when it is the daemon's own account (by uid
+on Unix, by SID on Windows), the superuser or a machine service account or
+group (the deny-list), or an account that can read an enrollment's identity
+key or bootstrap handoff or the enrollment registry, or connect to the control
+socket (asked of the operating system: mode bits on Unix, an impersonated open
+on Windows; `session_identity::refuse_daemon_equivalent_account`). The refusal
+is `session_identity_refused`, terminal at the gateway.
+
+**This isolation is not complete.** Privilege the account can gain is not
+consulted, and the executor images grant the `agent` session account
+passwordless `sudo` on purpose (development VMs and recipes need it): an agent
+there can read the identity key as root, whatever this check finds. The owner
+decided on 2026-10-21 to keep that grant and to move the executor's identity
+key out of root's reach instead (a TPM- or KMS-backed key, or a key held on a
+separate VM or host), in an infrastructure batch after Batch E2. Until then an
+executor whose session account can become root must be treated as one whose
+agents can act with its identity
+(`issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`).
+
 ### 2.4 Automatic enrollment — the default path for a user's own machine
 
 §2.3 describes how an **operator** enrolls a host they administer. That is the
@@ -1305,6 +1347,85 @@ Force termination (`ah session cancel`, REST `DELETE /sessions/{id}`). Includes 
 
 Implements `ah session run <SESSION_ID> …`. Request contains command argv, environment delta, working directory, stdio routing, and execution policy (foreground, background, restart-on-exit). Response returns `pid`, `process_id` (stable handle), and a `log_token` for streaming output via the existing event transport.
 
+#### ExecuteOperation / CancelOperation (server → executor)
+
+Runs a durable task operation's pinned program — a `script` operation's
+inline script or a `workflow` operation's registered command — on the
+executor ([Graph-Workflows.md, Operation executions on an organization's executor](Graph-Workflows.md#operation-executions-on-an-organizations-executor)).
+The request (`PullRpcRequest::ExecuteOperation` in
+`crates/ah-executor-control-proto`) carries the host-assigned `session_id`;
+the task id, operation id, key and attempt; the program (`script`: path,
+interpreter, bytes and `sha256:` digest; `workflow`: command name, pinned
+digest and request arguments); the JSON input; the working directory (the
+task workspace on this executor); `timeout_seconds`; and the sandbox (type and
+flags) the task's sessions run under. It never carries a credential. The
+executor re-verifies the pin before anything runs — script bytes against
+their digest, its own registration's program against the pinned digest
+(`asset_mismatch` otherwise; an unregistered command is `not_started`) — and
+runs the program contained, with an environment built from nothing, as the
+server's own executor does. The response is `OperationExited` with the
+outcome and the output tails. Like `ExecuteAgent` the request is
+non-idempotent and recorded in the executor's command journal before the program starts, so a redelivery after
+a crash is answered `OutcomeUnknown` and never runs it twice; the gateway
+keeps its delivery claim alive while the call is in flight and dispatches it
+without blocking other commands.
+
+`CancelOperation { session_id }` stops that session's program (its outcome is
+then `cancelled`) and is remembered, so an `ExecuteOperation` for a cancelled
+session that arrives later runs nothing. It is idempotent and answered `Ack`.
+
+Only an executor that advertises `operations.program` (§6.8) is sent either
+request; an executor built before them does not advertise it and is never
+placed an execution.
+
+#### ResumeAgent (server → executor)
+
+Runs an agent's own resume of a session on the executor, under
+`ah agent record`, as the continuation the server placed there
+([Fleet-Session-Archive.md §5](Fleet-Session-Archive.md#5-resume), "Executor
+targeting"). The request (`PullRpcRequest::ResumeAgent(ResumeAgentRequest)` in
+`crates/ah-executor-control-proto`) carries the continuation's host-assigned
+`session_id`, the `agent` (`claude-code` or `codex`), the turn it takes
+(`prompt`; the run is one non-interactive turn), an optional `cwd`, and what is
+resumed, `source`: `archived` (FSA7) names the hub session whose `events.ahr`
+the executor downloads with its recording-upload credential for the
+continuation, which the hub admits for that one download only; `native`
+(FSA7b, `native_session_id`) names a session already in the agent's own store
+on the executor, resumed in place, and the request then names no `cwd`. It
+never carries a credential. For an archived source the executor checks the
+`cwd` (the request's, else the recording's) like an `ExecuteAgent` `cwd` and
+decides the session's account the same way (§2.3.3), writes the native session
+through the agent's `AgentSessionWriter`, runs the resume, and uploads the
+continuation's recording. For a native source it finds the session's
+transcript in the store its daemon's environment names, checks the working
+directory the transcript records the same way, takes its own lease on the
+session, refuses a session a live process owns, and runs the agent's own
+resume there, following the transcript from its current length
+([Fleet-Session-Archive.md §5](Fleet-Session-Archive.md#5-resume), "Native
+session in place"). The response is `AgentResumed` (`ah agent record`'s exit code, the
+native session id, the frames uploaded, the command's JSON result and the
+output's tail, which are log data), or an error whose code is
+`resume_agent_unavailable` (the agent is not on the executor's `PATH`),
+`resume_source_refused` (the hub would not let the executor read the source),
+`resume_source_unusable` (no conversation, no working directory, one that does
+not exist there), `resume_unsupported` (the executor's sessions run as another
+account, which this request does not yet support), `resume_source_not_found`
+(a native session the store does not hold, naming its id),
+`resume_source_in_use` (a native session a live process owns, naming the
+evidence), `path_refused` or `session_identity_refused`; the gateway treats
+each as terminal. Like
+`ExecuteAgent` it is a launch: non-idempotent, recorded in the executor's
+command journal before anything runs, its durable command identity the
+placement's, so a redelivery answers the first run's result (or
+`OutcomeUnknown`) and never runs the agent twice; the gateway dispatches it
+without blocking other commands. Only an executor that advertises
+`sessions.resume` (§6.8), `Available`, with the source's kind in its
+`sources`, is sent one: the hub requires it when it places the
+continuation, so an executor built before the request (which does not
+advertise it and could not decode it), or one whose operator's manifest
+withdraws it, is refused there with a `409` that names the executor and the
+unmet capability, and nothing is placed.
+
 #### AttachSessionTerminal
 
 Implements `ah session attach <SESSION_ID>` (and the WebUI terminal panel) for a
@@ -1654,31 +1775,43 @@ asks for `cow-overlay` is told which of `snapshot.zfs`, `snapshot.btrfs` and
 advertises, and — separately, because the remedy differs — which are present
 and `unavailable` with the reason the operator gave.
 
-| Group       | Name                   | Attributes                                                                                                                                  | Notes                                                                            |
-| ----------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `browser`   | `automation`           | `engines: [chromium\|firefox\|webkit]`, `headed: bool`, `cdp_screencast: bool`, `vnc: bool`                                                 | Backed by `ah browser`.                                                          |
-| `desktop`   | `automation`           | `os: linux-wayland\|linux-x11\|macos\|windows`, `accessibility_backend: at-spi\|ui_automation\|nsaccessibility`, `appium_version: <semver>` | Backed by `ah desktop`.                                                          |
-| `desktop`   | `rustdesk`             | `version: <semver>`                                                                                                                         | RustDesk available for remote interactive viewport.                              |
-| `desktop`   | `vnc`                  | —                                                                                                                                           | Generic VNC server reachable.                                                    |
-| `vm`        | `kvm`                  | `kernel_min: <semver>`, `nested_virt: bool`                                                                                                 | Linux VM via KVM/Lima/Colima.                                                    |
-| `vm`        | `apple_virtualization` | `arch: arm64\|x86_64`                                                                                                                       | macOS Virtualization.framework.                                                  |
-| `vm`        | `hyperv`               | —                                                                                                                                           | Windows.                                                                         |
-| `vm`        | `wsl2`                 | `distro: <name>`                                                                                                                            | Windows Subsystem for Linux 2.                                                   |
-| `container` | `docker`               | `version: <semver>`                                                                                                                         | —                                                                                |
-| `container` | `podman`               | `version: <semver>`                                                                                                                         | —                                                                                |
-| `container` | `gvisor`               | —                                                                                                                                           | runtime sandbox available.                                                       |
-| `gpu`       | `cuda`                 | `version: <semver>`, `devices: [{vendor, model, vram_bytes}]`                                                                               | Mirrors `ResourceCapacity.gpu` but as a capability gate.                         |
-| `gpu`       | `rocm`                 | `version: <semver>`                                                                                                                         | AMD.                                                                             |
-| `gpu`       | `metal`                | `version: <semver>`                                                                                                                         | macOS Metal.                                                                     |
-| `messaging` | `imessage`             | `apple_id_account: <opaque-id>`                                                                                                             | macOS executor with Messages.app + accessibility permission granted to AH agent. |
-| `messaging` | `signal_desktop`       | `version: <semver>`                                                                                                                         | Signal Desktop installed and logged in.                                          |
-| `messaging` | `kakaotalk_desktop`    | `version: <semver>`                                                                                                                         | —                                                                                |
-| `messaging` | `wechat_desktop`       | `version: <semver>`                                                                                                                         | —                                                                                |
-| `network`   | `egress_public`        | `tier: low\|medium\|high`                                                                                                                   | Some executors are LAN-only and cannot reach the public internet.                |
-| `network`   | `port_forward`         | —                                                                                                                                           | Can publish a port reachable by clients via the access-point.                    |
-| `crypto`    | `tpm2`                 | —                                                                                                                                           | TPM2 sealing available.                                                          |
-| `crypto`    | `secure_enclave`       | `vendor: apple\|amd-sev\|intel-tdx`                                                                                                         | —                                                                                |
-| `os`        | `*`                    | `family, version, kernel`                                                                                                                   | Always emitted (one per executor).                                               |
+**`vault.device` is a non-canonical convention in use today.** An executor
+whose host is a device of the user's credential vault
+([Self-Hosted-Fleet.md §3.6](Self-Hosted-Fleet.md#36-credentials-on-every-executor))
+advertises `vault.device` (version `1.0.0`, `SystemWide`, `Available`) with the
+attribute `deviceId`, the host's vault device id. The enrollment daemon adds it
+to the Hello's features after the probes and the manifest merge, from the
+host's `vault/this-device.json`; only the id is read, never a key. A launching
+device reads it (`GET /api/v1/executors/{id}/features`) to seal a credential for
+that executor. A host that is not a vault device advertises nothing.
+
+| Group        | Name                   | Attributes                                                                                                                                                        | Notes                                                                                                                                                                |
+| ------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser`    | `automation`           | `engines: [chromium\|firefox\|webkit]`, `headed: bool`, `cdp_screencast: bool`, `vnc: bool`                                                                       | Backed by `ah browser`.                                                                                                                                              |
+| `desktop`    | `automation`           | `os: linux-wayland\|linux-x11\|macos\|windows`, `accessibility_backend: at-spi\|ui_automation\|nsaccessibility`, `appium_version: <semver>`                       | Backed by `ah desktop`.                                                                                                                                              |
+| `desktop`    | `rustdesk`             | `version: <semver>`                                                                                                                                               | RustDesk available for remote interactive viewport.                                                                                                                  |
+| `desktop`    | `vnc`                  | —                                                                                                                                                                 | Generic VNC server reachable.                                                                                                                                        |
+| `vm`         | `kvm`                  | `kernel_min: <semver>`, `nested_virt: bool`                                                                                                                       | Linux VM via KVM/Lima/Colima.                                                                                                                                        |
+| `vm`         | `apple_virtualization` | `arch: arm64\|x86_64`                                                                                                                                             | macOS Virtualization.framework.                                                                                                                                      |
+| `vm`         | `hyperv`               | —                                                                                                                                                                 | Windows.                                                                                                                                                             |
+| `vm`         | `wsl2`                 | `distro: <name>`                                                                                                                                                  | Windows Subsystem for Linux 2.                                                                                                                                       |
+| `container`  | `docker`               | `version: <semver>`                                                                                                                                               | —                                                                                                                                                                    |
+| `container`  | `podman`               | `version: <semver>`                                                                                                                                               | —                                                                                                                                                                    |
+| `container`  | `gvisor`               | —                                                                                                                                                                 | runtime sandbox available.                                                                                                                                           |
+| `gpu`        | `cuda`                 | `version: <semver>`, `devices: [{vendor, model, vram_bytes}]`                                                                                                     | Mirrors `ResourceCapacity.gpu` but as a capability gate.                                                                                                             |
+| `gpu`        | `rocm`                 | `version: <semver>`                                                                                                                                               | AMD.                                                                                                                                                                 |
+| `gpu`        | `metal`                | `version: <semver>`                                                                                                                                               | macOS Metal.                                                                                                                                                         |
+| `messaging`  | `imessage`             | `apple_id_account: <opaque-id>`                                                                                                                                   | macOS executor with Messages.app + accessibility permission granted to AH agent.                                                                                     |
+| `messaging`  | `signal_desktop`       | `version: <semver>`                                                                                                                                               | Signal Desktop installed and logged in.                                                                                                                              |
+| `messaging`  | `kakaotalk_desktop`    | `version: <semver>`                                                                                                                                               | —                                                                                                                                                                    |
+| `messaging`  | `wechat_desktop`       | `version: <semver>`                                                                                                                                               | —                                                                                                                                                                    |
+| `network`    | `egress_public`        | `tier: low\|medium\|high`                                                                                                                                         | Some executors are LAN-only and cannot reach the public internet.                                                                                                    |
+| `network`    | `port_forward`         | —                                                                                                                                                                 | Can publish a port reachable by clients via the access-point.                                                                                                        |
+| `crypto`     | `tpm2`                 | —                                                                                                                                                                 | TPM2 sealing available.                                                                                                                                              |
+| `crypto`     | `secure_enclave`       | `vendor: apple\|amd-sev\|intel-tdx`                                                                                                                               | —                                                                                                                                                                    |
+| `operations` | `program`              | `workflowCommands: {<name>: {digest, interpreter?, idempotent, timeoutSeconds?, inputSchema?, outputSchema?, description?}}`, `workflowPins: ["<name>@<digest>"]` | Runs task operations' pinned programs (`ExecuteOperation`, §6.3); the commands are the executor's own registrations.                                                 |
+| `sessions`   | `resume`               | `sources: ["archived", "native"]`                                                                                                                                 | Answers `ResumeAgent` (§6.3) for those source kinds (`native` since FSA7b); the enrollment daemon adds it before the manifest merge, so an override can withdraw it. |
+| `os`         | `*`                    | `family, version, kernel`                                                                                                                                         | Always emitted (one per executor).                                                                                                                                   |
 
 Feature names are stable; attributes may extend by appending new
 optional keys. A new required attribute requires a major-version bump
@@ -1747,7 +1880,12 @@ access point persists as that organization's full inventory, exactly like a
 heartbeat does not repeat it, and a response nobody requested is ignored.
 The enrollment daemon's `Hello` carries its features: the default probe set
 merged with the executor-side manifest below (Self-Hosted-Fleet M4,
-[Self-Hosted-Fleet.md §3.4](Self-Hosted-Fleet.md#34-placement-on-a-singleuser-server)).
+[Self-Hosted-Fleet.md §3.4](Self-Hosted-Fleet.md#34-placement-on-a-singleuser-server)),
+plus the `operations.program` feature of its operation runner, which replaces
+any manifest entry of that name because it lists the enrollment's own
+registered workflow commands, and `sessions.resume` (it answers `ResumeAgent`),
+which joins the probed features before the merge, so a manifest override can
+withdraw it.
 Only the first `Hello` waits for the probes; each later one sends the previous
 result and re-probes in the background, so a reconnect is never delayed and a
 change is advertised from the reconnect after that. It does not send the heartbeat
@@ -2009,6 +2147,220 @@ fleet.
    tags them.
 
 ---
+
+### 6.9 Hosted workspace operations
+
+In a hosted deployment a session's workspace, and a task's `.ah/` state, are
+files on the organization's executor; the server never reads or writes its
+own disk for a tenant
+([Hosted-Tenant-Isolation.md §The server's own filesystem](Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+Every REST route that touches a hosted workspace sends one pull-RPC verb to
+the executor that holds it, through the durable command queue:
+
+```text
+PullRpcRequest::Workspace { session_id, root, op: WorkspaceOp }
+  -> PullRpcResponse::Workspace(WorkspaceResult) | Error(PullRpcError)
+```
+
+(`crates/ah-executor-control-proto/src/workspace.rs`; served by
+`crates/ah-cli/src/server/executor_workspace.rs` from `InVmLocalServices`.)
+
+**Addressing.** `session_id` is the placement the server routed the request
+by (`hosted_executor_assignments`, read in the organization's signed
+transaction); `root` is the workspace's absolute path on the executor, from
+the server's durable record of the task (`tasks.workspace_path`) or session
+(its workspace mount path), never from the REST request. A task's state is
+addressed through its earliest placed session, on the executor that session
+runs on.
+
+That durable record is still what a member of the organization chose when
+creating the task or session, so the server cannot vouch for it. It checks it
+lexically only (`hosted_workspace::validate_executor_workspace_path`: absolute
+as `/…` or `C:\…`/`C:/…`, whatever the server's own platform; no `..`
+component; no control character), because it does not know which directories
+an executor serves (executors do not advertise them). The executor is the
+boundary, by the two rules below, applied to this verb and to the `cwd` of
+`ExecuteAgent` alike.
+
+**Workspace roots (on the executor).** An executor serves a root only when it
+is inside one of the directories it serves session workspaces from (or is
+one), and never when it is, is inside, or contains one of the daemon's own
+directories (`executor_workspace::WorkspaceRootPolicy`). Both are checked as
+the root is spelled and, when it exists, in its canonical spelling, by
+component and case-insensitively on Windows, so neither a link nor another
+spelling of the same directory gets past them. A refusal is `path_refused`
+(`400` at the REST route, "the executor refused the workspace path"). An
+`ExecuteAgent` whose `cwd` fails the same check is refused before anything is
+prepared or spawned in it.
+
+- _Served directories_: the host's `enrollment.workspace-roots`
+  ([Configuration.md](Configuration.md), an array of absolute paths; an empty
+  one serves nothing but the default agent workspace), overridden by
+  `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list), which the NixOS module's
+  `services.agent-harbor.enrollment-daemon.workspaceRoots` sets for the unit
+  (and binds each directory into it). Unset, the default is narrow: the home of
+  the session identity itself (Unix: the `drop-privs-exec` target's home,
+  `/home/agent`; a user's own daemon (§2.4), whose sessions run as that user:
+  the user's home), never the directory that holds every user's home — on a
+  multi-user executor that would let one session's operations reach another
+  user's home. A service daemon that resolves each session's identity per
+  session (a Windows service; a Unix one with neither `agent-session-user` nor
+  the `agent` account, §2.3.3) serves nothing by default but its default agent
+  workspace: its operator names the directories. The daemon's default agent
+  workspace (`pick_in_vm_default_cwd`) is always served.
+- _The daemon's own directories_: the enrollment state directory (where the
+  host's configuration puts it and where the default does), the directory of
+  the control socket, each enrollment's identity directory (certificate and
+  SVID private key) and bootstrap handoff, the durable database's directory
+  (with the daemon's snapshot store beside it), the recordings directories,
+  the configuration files, every snapshot store an operation uses, and the
+  daemon's own home unless it is a user's own daemon (whose sessions run as
+  that user, in that home).
+
+An executor that declares no policy (no hosted workspace service) refuses
+every root.
+
+**Identity (on the executor).** A workspace operation never runs with more
+privilege than the session's own agent: it runs as the identity the executor
+runs that session's agent as, decided exactly as `ExecuteAgent` decides it
+(§2.3.3; `in_vm_local_services::as_session_identity`):
+
+| Daemon                                         | Where the operation runs                                                                                                         |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Unix, root or `ah-enroll`                      | the hidden `ah server workspace-op` helper, through `ah server drop-privs-exec` (directly, or the `sudo` bridge for `ah-enroll`) |
+| Windows service                                | the same helper, through `ah server run-as-user`                                                                                 |
+| A user's own daemon (§2.4), nothing configured | in the daemon: its sessions run as its user, so this is the agent's privilege                                                    |
+
+The helper reads one request on standard input (the operation, the root and
+the daemon's policy) and answers on standard output; it re-checks the root,
+canonically, as the session identity, and keeps its snapshots in that
+identity's own store. The daemon still serializes what must be atomic: the
+per-file write lock behind a compare-and-set, the milestone file, and every
+snapshot operation. A service daemon's own account is never the session
+identity, so an identity that cannot be resolved, an account that does not
+exist, and an account equivalent to the daemon (§2.3.3) are refusals,
+`session_identity_refused`: nothing runs as the daemon in the session
+identity's place.
+
+<!-- cspell:words fsmonitor textconv -->
+
+**Git (on the executor).** The inspections run `git` in a tenant-controlled
+repository, whose configuration can name programs for git to run. They run it
+hardened (`ah_rest_server::git_invocation::GitInvocation::hardened_for`), the
+same way on every platform (only the null device differs, `/dev/null` or
+`NUL`), on top of the identity rule:
+
+- no system or global configuration (`GIT_CONFIG_NOSYSTEM=1`,
+  `GIT_CONFIG_GLOBAL=<null device>`), and none of the inherited variables
+  that redirect git (`GIT_DIR`, `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS`,
+  `GIT_EXTERNAL_DIFF`, `GIT_SSH_COMMAND`, …);
+- `-c` overrides, which outrank every configuration file:
+  `core.fsmonitor=false`, `core.hooksPath=<null device>`, an empty
+  `core.sshCommand`, `core.askPass`, `credential.helper` and `diff.external`,
+  `protocol.allow=never`, and an empty `clean`, `smudge`, `process`,
+  `textconv` and `command` for every filter and diff driver the repository's
+  configuration (with its includes) defines;
+- `--no-ext-diff --no-textconv` on every `diff`;
+- no opportunistic index write (`GIT_OPTIONAL_LOCKS=0`), and the task diff's
+  `git add -N` stages into a private copy of the index, never the
+  repository's;
+- the repository's git directory, its common directory and its work tree
+  (which a `.git` file, a linked worktree or the repository's own
+  `core.worktree` can put anywhere) must not be one of the daemon's own
+  directories, and a linked worktree a sub-session would run in is a root
+  like any other;
+- git **2.36 or later** (`rev-parse --path-format=absolute`, 2.31, for the
+  check above; `worktree list -z`, 2.36, for a linked worktree): an executor
+  warns at startup when its git is older, and refuses every inspection with an
+  older git rather than skipping the check;
+- git's own ownership check (`safe.directory`) stays in force.
+
+**Operations** (`WorkspaceOp`):
+
+| Op                                                     | Scope                                   | Result                                                                                   | Behind the journal |
+| ------------------------------------------------------ | --------------------------------------- | ---------------------------------------------------------------------------------------- | ------------------ |
+| `stat { scope, path }`                                 | `task_state`, `workspace`               | the entry (`kind`, `size`, mtime), no follow                                             | no                 |
+| `read { scope, path, max_bytes }`                      | `task_state`, `workspace`               | a regular file (≤ 4 MiB), its BLAKE3                                                     | no                 |
+| `write { path, bytes_b64, append, expect, max_bytes }` | `task_state` only                       | the new entry and its BLAKE3                                                             | yes                |
+| `list { scope, path, max_depth, max_entries }`         | `task_state`, `workspace` (`""` = root) | entries; links reported, never descended                                                 | no                 |
+| `inspect { inspection }`                               | `workspace`                             | a REST contract body (`task_diff`, `task_milestones`, `resolve_path`, `linked_worktree`) | no                 |
+| `append_milestone_entry { milestone_id, entry }`       | the milestone file                      | `{"file"}`                                                                               | yes                |
+| `snapshot_create { name }`                             | the workspace                           | the `SnapshotMetadata`                                                                   | yes                |
+| `snapshot_manifest { snapshot_id, query_json }`        | one of the session's snapshots          | the manifest                                                                             | no                 |
+| `snapshot_blob { snapshot_id, algorithm, hash }`       | one of the session's snapshots          | the blob, only if the snapshot contains it                                               | no                 |
+| `snapshot_materialize { snapshot_id, purpose }`        | `seek` or `fork { child_session_id }`   | `{"mountPath", "snapshot", "branch"?}`                                                   | yes                |
+| `list_hashed { scope, path, max_depth, max_entries }`  | as `list`                               | as `list`, each regular file with its BLAKE3 (none over 4 MiB)                           | no                 |
+| `remove { path, expect }`                              | `task_state` only                       | `missing`; a regular file only, never a link or through one                              | yes                |
+| `session_conversation {}`                              | the executor's recording of the session | `{"turns", "events", "truncated"}`: the user turns it recorded (newest 1 MiB)            | no                 |
+| `snapshot_diff { snapshot_id, against }`               | two of the session's snapshots          | the `SnapshotDiffResponse`                                                               | no                 |
+| `snapshot_delete { snapshot_id }`                      | one of the session's snapshots          | the `DeleteSnapshotResponse`                                                             | yes                |
+| `fork_discard { child_session_id }`                    | the fork a `fork` materialized          | `{"discarded"}`: its AgentHarborFS branch, then its directory; already gone is no error  | yes                |
+
+A `write`'s or a `remove`'s `expect` (`absent`, or `blake3 { hash }`) is
+checked and applied under the executor's per-file lock: the compare-and-set
+behind `If-Match`. A write, a removal, a milestone append, a snapshot, a
+materialization, a snapshot deletion and a fork discard are not idempotent
+(`PullRpcRequest::is_idempotent`), so the server enqueues them as
+non-idempotent commands and the executor runs them behind its command journal
+(§6.5; [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)):
+a redelivered append does not append twice.
+
+`list_hashed`, `remove` and the reads and writes are what the server moves a
+hosted task's state between two executors with
+([Hosted-Tenant-Isolation.md §Task state on more than one executor](Hosted-Tenant-Isolation.md#task-state-on-more-than-one-executor)).
+`session_conversation` is answered by the daemon itself, never the helper: the
+recording is the daemon's own (below its protected recordings directory),
+located by the session id alone, as a safe path component, never by a path
+the request names; a session this executor recorded nothing for has no turns.
+A hosted branch's child is launched with them
+([Hosted-Tenant-Isolation.md §Branches](Hosted-Tenant-Isolation.md#branches)).
+
+**Confinement (below the root).** Every `path` is relative to `root`:
+`/`-separated, non-empty, no `.` or `..` component, no absolute or drive
+prefix, no `:` (a drive or a stream name), no backslash or control character
+(`validate_relative_path`; the server checks the same rule before it sends
+anything). `root` must be absolute, free of `..`, and an existing directory;
+it is never created. The path is resolved through a capability handle on the
+root (`cap_std::fs::Dir`), so neither `..` nor a symbolic link inside the
+workspace can lead outside it; a read or a write refuses a link at its last
+component; a write is accepted only below `.ah/`; a listing never descends
+through a link. A refused path is `path_refused`; a missing one `not_found`;
+an expectation that does not hold `precondition_failed`; an oversized body or
+file `too_large`. A snapshot operation names the session it acts for, and a
+snapshot taken for another session is answered as missing.
+
+**Snapshots** are taken in the executor's own AgentHarborFS snapshot service
+(the same service a local server runs), stored, for an operation the daemon
+runs itself, beside the executor's durable database
+(`executor-workspace-snapshots/`), and for one the helper runs, below the
+session identity's local data directory. A seek view is materialized at
+`<parent of root>/.ah-session-seek/<session>/<snapshot>`; a fork at
+`<parent of root>/.ah-session-branches/<child>`, with an AgentHarborFS branch
+registered for it. The parent of the root must itself be inside the served
+directories and not inside a protected one. Whoever can write beside the
+workspace (its agent, when the parent is its own) can put a link there, so
+every directory on the way is opened as a real directory through a capability
+handle (a link or a junction in its place is refused), a fork's directory must
+not exist yet (`precondition_failed`), a seek view in its place is removed as
+what it is (a link as the link), and the content is copied through handles
+with every entry created new: nothing is ever written through a pre-existing
+link. The server keeps only the registry entry. A `fork_discard` opens the
+same directories the same way, deletes the fork's AgentHarborFS branch, and
+removes the fork's directory as what it is (a link in its place as the link;
+`remove_dir_all` removes a link inside the fork as the link); a `snapshot_diff`
+or `snapshot_delete` names only the session's own snapshots, as the manifest
+does.
+
+**Availability.** The server checks the executor's gateway lease for the
+organization before it enqueues anything: an executor that is not connected
+is answered `503 {"code": "executor_unavailable"}` at once, and one that does
+not answer within the command timeout the same. A long-running `ExecuteAgent`
+on the same gateway does not hold a workspace operation up: the gateway
+delivers it on a task of its own
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
+"Long-running commands do not block the queue"). An executor built before
+this verb answers `not_implemented`, which the server reports as
+`executor_unavailable` ("update it").
 
 ## 7) Security model
 

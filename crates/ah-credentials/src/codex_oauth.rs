@@ -246,6 +246,9 @@ pub struct IdClaims {
     pub email: Option<String>,
     /// The token's own `exp`.
     pub expires_at: Option<DateTime<Utc>>,
+    /// The token's `iat`: when the plan claim was true. This is the entitlement `as_of`
+    /// (`specs/Credentials-Management.md` § Entitlement gating), not the read time.
+    pub issued_at: Option<DateTime<Utc>>,
 }
 
 /// Reads the claims of a JWT. The signature is not verified (see module docs).
@@ -265,11 +268,16 @@ pub fn parse_id_claims(jwt: &str) -> Result<IdClaims, CodexOAuthError> {
         .get("exp")
         .and_then(Value::as_i64)
         .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0));
+    let issued_at = payload
+        .get("iat")
+        .and_then(Value::as_i64)
+        .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0));
     Ok(IdClaims {
         account_id,
         plan,
         email,
         expires_at,
+        issued_at,
     })
 }
 
@@ -400,7 +408,7 @@ pub fn record_from_auth_json(
         account: account.to_string(),
         account_id,
         plan: claims.plan,
-        entitlement_checked_at: Some(now),
+        entitlement_checked_at: Some(claims.issued_at.unwrap_or(now)),
         generation: 0,
         last_refresh,
         access_expires_at,

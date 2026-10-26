@@ -475,8 +475,9 @@ pub(crate) mod tests {
     use super::super::remote_view_registry::tests::RegistryDirGuard;
 
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn the_claim_is_exclusive_and_names_its_holder() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
 
         let first = acquire("claim-a").expect("the first claim");
@@ -498,8 +499,9 @@ pub(crate) mod tests {
     /// hold on the machine — the claim's analogue of "a stop signals only its
     /// own PIDs".
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn releasing_a_session_that_does_not_hold_the_claim_is_a_no_op() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
         acquire("claim-owner").expect("the claim").keep();
 
@@ -513,8 +515,9 @@ pub(crate) mod tests {
     /// entry and no process: the next start must take the machine over rather
     /// than be refused forever.
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn a_claim_from_a_killed_starter_is_reclaimed() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
         plant_claim("claim-killed", std::process::id(), A_DEAD_STARTER);
 
@@ -528,8 +531,9 @@ pub(crate) mod tests {
     /// has not registered a surface yet — the in-flight window a racing second
     /// caller lands in — the claim holds.
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn an_in_flight_claim_from_a_running_starter_holds() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
         let own_start = ah_automation_sessions::read_process_info(std::process::id())
             .expect("own process info")
@@ -547,8 +551,9 @@ pub(crate) mod tests {
     /// session whose host is live, and starting a second RustDesk host would
     /// close it.
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn an_unreadable_claim_is_refused_rather_than_stolen() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let guard = RegistryDirGuard::new();
         std::fs::write(guard.path().join(CLAIM_FILE_NAME), "{ not json").unwrap();
 

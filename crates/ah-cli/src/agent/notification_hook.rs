@@ -345,6 +345,7 @@ async fn drain(
                 | DrainResponse::Claimed { .. }
                 | DrainResponse::Released { .. }
                 | DrainResponse::MonitorRecorded { .. }
+                | DrainResponse::MonitorEvents { .. }
                 | DrainResponse::Acknowledged),
             ) => {
                 // A single-shot drain is never answered with a phase of the
@@ -469,6 +470,7 @@ mod tests {
     /// No session, no database, or an event the hook does not answer: the
     /// agent gets its no-op output and nothing is drained.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn every_unanswerable_invocation_is_a_noop() {
         let environment = HookEnvironment {
             session_id: None,
@@ -528,6 +530,7 @@ mod tests {
     /// database always come from the same source: a bound database never
     /// redirects a session named by `AH_SESSION_ID`.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_session_and_database_resolve_as_a_pair() {
         let bound = [
             (BOUND_SESSION_ENV, "ses_bound"),
@@ -587,6 +590,7 @@ mod tests {
     /// sanitization redacts) only when the bound session is what named the
     /// session, and is never paired with a session from another source.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_bound_tenant_travels_only_with_its_bound_session() {
         let org = |args: &AgentNotificationHookArgs, variables: &[(&str, &str)]| {
             HookEnvironment::resolve(
@@ -647,6 +651,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn the_endpoint_resolves_only_with_its_own_session() {
         let endpoint = |args: &AgentNotificationHookArgs, variables: &[(&str, &str)]| {
             HookEnvironment::resolve(
@@ -706,6 +711,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_unreachable_endpoint_falls_back_and_never_breaks_the_tool_call() {
         let scratch = tempfile::tempdir().expect("tempdir");
         let environment = HookEnvironment {

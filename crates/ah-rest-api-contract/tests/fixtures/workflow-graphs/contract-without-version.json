@@ -1,0 +1,24 @@
+{
+  "description": "The negotiated contract does not read schema version 1.",
+  "context": {
+    "schemaVersions": []
+  },
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "extension",
+      "id": "x",
+      "extension": "acme.x",
+      "version": "1"
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "unsupported_schema_version",
+        "field": "schemaVersion"
+      }
+    ]
+  }
+}

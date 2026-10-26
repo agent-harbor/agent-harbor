@@ -44,11 +44,13 @@
 //! ```
 
 mod artifacts;
+mod behaviour;
 mod bundle;
 mod ladder;
 mod redaction;
 
 pub use artifacts::ArtifactStore;
+pub use behaviour::{BehaviourConclusion, BehaviourEvent, BehaviourPattern};
 pub use bundle::{
     DiagnosticLevel, HangEvidenceBundle, LevelRecord, OutputSample, ProgressEvidence,
     StackEvidence, ThreadStackSummary,

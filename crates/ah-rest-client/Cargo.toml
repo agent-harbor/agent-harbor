@@ -26,6 +26,9 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
   "rustls-tls-native-roots",
   "blocking",
+  # Federated-Remote-Daemon M1: the daemon's upstream connection pool
+  # multiplexes its requests and event stream over one HTTP/2 connection.
+  "http2",
 ] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

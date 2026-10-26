@@ -667,13 +667,17 @@ mod tests {
                 log_path.display()
             )
         });
-        let worktree_dir = mount.parent().map(Path::to_path_buf).unwrap_or_else(|| {
-            panic!(
-                "snapshot mount {} has no parent; full log: {}",
-                mount.display(),
-                log_path.display()
-            )
-        });
+        // The snapshot's own shadow repository: the readonly worktrees
+        // registered there are this test's alone (see
+        // `assert_no_test_readonly_mounts`).
+        let shadow_repo =
+            snapshot.meta.get("shadow_repo").map(PathBuf::from).unwrap_or_else(|| {
+                panic!(
+                    "snapshot {} names no shadow repository; full log: {}",
+                    snapshot.id,
+                    log_path.display()
+                )
+            });
         let candidate = mount.join(relative_path);
         let contents = fs::read(&candidate);
         let cleanup = provider.release_readonly_mount(snapshot, &mount);
@@ -707,36 +711,57 @@ mod tests {
                 log_path.display()
             ),
         };
-        (contents, worktree_dir)
+        (contents, shadow_repo)
     }
 
-    fn assert_no_test_readonly_mounts(worktree_dir: &Path, log_path: &Path) {
-        let prefix = format!("ah_{}_", std::process::id());
-        let entries = match fs::read_dir(worktree_dir) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-            Err(err) => panic!(
-                "read Git worktree directory {}: {err}; full log: {}",
-                worktree_dir.display(),
-                log_path.display()
-            ),
-        };
-        let mut leaked = Vec::new();
-        for entry in entries {
-            let entry = entry.unwrap_or_else(|err| {
+    /// Require that no readonly worktree of the test's snapshots is left on
+    /// disk.
+    ///
+    /// Readonly worktrees live in the user-wide `git-worktrees` cache, which
+    /// every test of this process (a plain `cargo test` runs them all in one)
+    /// and every other process on the machine shares, and their names carry
+    /// only the process id. A sibling test's in-flight diff mount is not this
+    /// test's leak, so the worktrees are found where Git registers them: in the
+    /// shadow repository of this test's own workspace.
+    fn assert_no_test_readonly_mounts(shadow_repo: &Path, log_path: &Path) {
+        let output = Command::new("git")
+            .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+            .args(["worktree", "list", "--porcelain"])
+            .current_dir(shadow_repo)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap_or_else(|err| {
                 panic!(
-                    "read Git worktree entry in {}: {err}; full log: {}",
-                    worktree_dir.display(),
+                    "list the worktrees of {}: {err}; full log: {}",
+                    shadow_repo.display(),
                     log_path.display()
                 )
             });
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(&prefix) && name.ends_with("_readonly") {
-                leaked.push(entry.path());
-            }
-        }
-        append_test_log(log_path, &format!("leaked_readonly_mounts={leaked:?}"));
+        assert!(
+            output.status.success(),
+            "list the worktrees of {}: {}; full log: {}",
+            shadow_repo.display(),
+            String::from_utf8_lossy(&output.stderr),
+            log_path.display()
+        );
+        let listing = String::from_utf8_lossy(&output.stdout);
+        let leaked: Vec<PathBuf> = listing
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(PathBuf::from)
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().ends_with("_readonly"))
+                    && path.exists()
+            })
+            .collect();
+        append_test_log(
+            log_path,
+            &format!(
+                "shadow_worktrees={listing}
+leaked_readonly_mounts={leaked:?}"
+            ),
+        );
         assert!(
             leaked.is_empty(),
             "automatic diff inspection leaked read-only Git worktrees: {leaked:?}; full log: {}",
@@ -777,6 +802,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_waits_for_registered_snapshot_and_rejects_late_work() {
         let session_id = format!(
             "snapshot-lifecycle-{}",
@@ -856,6 +882,7 @@ mod tests {
     /// capability detection and uses `GitProvider` directly) — so the test
     /// works regardless of whether AgentHarborFS is also available on the host.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn automatic_snapshot_diff_captures_new_untracked_file() {
         let session_id = format!(
             "auto-snapshot-untracked-{}",
@@ -905,7 +932,7 @@ mod tests {
                 log_path.display()
             )
         });
-        let (first_contents, worktree_dir) =
+        let (first_contents, shadow_repo) =
             snapshot_contents(&repo.path, &first_snapshot, Path::new("foo.txt"), &log_path);
         assert_eq!(
             first_contents.as_deref(),
@@ -947,13 +974,14 @@ mod tests {
             log_path.display()
         );
         assert!(!diff.truncated, "full log: {}", log_path.display());
-        assert_no_test_readonly_mounts(&worktree_dir, &log_path);
+        assert_no_test_readonly_mounts(&shadow_repo, &log_path);
         cleanup_test_session(&session.id, &repo.path, &log_path).await;
     }
 
     /// Ordinary source-state requests stay tracked-only, while automatic
     /// snapshots override that policy and retain ignored mutable state.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn automatic_snapshot_diff_captures_ignored_file_without_changing_default_scope() {
         let session_id = format!(
             "auto-snapshot-ignored-{}",
@@ -1057,7 +1085,7 @@ mod tests {
                 log_path.display()
             )
         });
-        let (first_contents, worktree_dir) =
+        let (first_contents, shadow_repo) =
             snapshot_contents(&repo.path, &first_snapshot, ignored_path, &log_path);
         assert_eq!(
             first_contents.as_deref(),
@@ -1098,7 +1126,7 @@ mod tests {
             log_path.display()
         );
         assert!(!diff.truncated, "full log: {}", log_path.display());
-        assert_no_test_readonly_mounts(&worktree_dir, &log_path);
+        assert_no_test_readonly_mounts(&shadow_repo, &log_path);
         cleanup_test_session(&session.id, &repo.path, &log_path).await;
     }
 }

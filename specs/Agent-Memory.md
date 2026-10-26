@@ -38,6 +38,8 @@ Agent Memory is the persistence layer for experiential knowledge accumulated by 
 
 All files live under the workspace root. The `episodes/` subdirectory holds per-task or per-session narrative records. The top-level files hold long-lived factual knowledge.
 
+In a hosted deployment the workspace is on the organization's executor. A session of the task placed on another executor than the task's works on a copy of the task's `.ah/` (memory included) that the server copies in when it starts and merges back when it ends: separate edits to a memory file are merged line by line, and two different changes to the same lines keep the task's version in place with the session's beside it (`<name>.sync-conflict-<session>.md`), so no edit is lost ([Hosted-Tenant-Isolation.md §Task state on more than one executor](Hosted-Tenant-Isolation.md#task-state-on-more-than-one-executor)).
+
 ## Memory File Format
 
 Each file is plain markdown with optional YAML frontmatter for metadata:

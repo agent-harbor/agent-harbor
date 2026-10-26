@@ -56,7 +56,7 @@ use crate::namespaces::NamespaceConfig;
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
 /// Termination signals sent to a launcher reach the command it waits for.
-mod forward_signals;
+use ah_proc_contain::forward_signals;
 mod fs_policy;
 /// Hosts-only name resolution for offline sandboxes: a synthesized
 /// `/etc/hosts` is the only name source the guest has.
@@ -80,6 +80,7 @@ pub mod workload_observation;
 /// delaying the reported outcome.
 const SETUP_LOG_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
+pub use forward_signals::termination_signal_received_while_forwarding;
 pub use pinned::PinnedDirectory;
 pub use supervised::{SandboxOutput, SandboxedChild};
 
@@ -175,6 +176,14 @@ struct LaunchOptions {
     /// [`SLIRP_HOST_ADDR`]; empty (the default) keeps the host's loopback
     /// out of reach (see [`ProcessManager::with_host_loopback_ports`]).
     host_loopback_ports: Vec<u16>,
+    /// Destinations the workload may reach at these TCP ports only (see
+    /// [`ProcessManager::with_egress_port_restrictions`]); empty (the
+    /// default) narrows nothing.
+    egress_port_restrictions: Vec<std::net::SocketAddr>,
+    /// The directory of the Agent Harbor daemon this launch belongs to (see
+    /// [`ProcessManager::with_agent_harbor_daemon_dir`]); `None` resolves it
+    /// from this process's environment.
+    agent_harbor_daemon_dir: Option<std::path::PathBuf>,
     /// Opt-in process attribution marker for trusted pre-retirement reporting.
     observation_marker: Option<(String, String)>,
 }
@@ -189,6 +198,10 @@ struct PreparedLaunch {
     /// Compiled cBPF instructions of the syscall filter to install.
     #[serde(with = "sock_filter_serde")]
     syscall_filter: Option<Vec<nix::libc::sock_filter>>,
+    /// Agent Harbor's configuration and step-up factor files, which the
+    /// workload must not change (see [`ProcessManager::protect_agent_harbor_config`]).
+    /// Empty for a launch without the full sandbox mount tree.
+    protected_config: ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
 }
 
 /// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
@@ -624,6 +637,33 @@ fn build_host_loopback_nft_ruleset(ports: &[u16]) -> String {
     format!(
         "table inet ah_host_loopback {{\n  chain output {{\n    type filter hook output priority -10; policy accept;\n    ip daddr {SLIRP_HOST_ADDR} tcp dport {{ {ports} }} accept\n    ip daddr {SLIRP_HOST_ADDR} drop\n  }}\n}}\n"
     )
+}
+
+/// The nftables ruleset that narrows each address of `allowed` to the TCP
+/// ports listed with it: any other packet to that address (another port,
+/// UDP, ICMP) is dropped. Like [`build_host_loopback_nft_ruleset`], an
+/// `output` base chain of its own: it admits nothing by itself (its policy is
+/// `accept`, so the egress allowlist's chain still decides whether the
+/// address is reachable at all), it only removes the other ports of an
+/// address that chain admits whole.
+fn build_egress_port_restriction_nft_ruleset(allowed: &[std::net::SocketAddr]) -> String {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut ports: BTreeMap<std::net::IpAddr, BTreeSet<u16>> = BTreeMap::new();
+    for address in allowed {
+        ports.entry(address.ip()).or_default().insert(address.port());
+    }
+    let mut rules = String::from(
+        "table inet ah_egress_ports {\n  chain output {\n    type filter hook output priority -10; policy accept;\n",
+    );
+    for (ip, ports) in ports {
+        let family = if ip.is_ipv4() { "ip" } else { "ip6" };
+        let ports = ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ");
+        rules.push_str(&format!(
+            "    {family} daddr {ip} tcp dport {{ {ports} }} accept\n    {family} daddr {ip} drop\n"
+        ));
+    }
+    rules.push_str("  }\n}\n");
+    rules
 }
 
 /// Build the nftables ruleset that enforces a per-host egress allowlist inside
@@ -1271,6 +1311,35 @@ impl ProcessManager {
         self
     }
 
+    /// Let the workload reach each of these addresses at the TCP ports listed
+    /// with it, and at no other port. The egress allowlist admits an address
+    /// whole ([`ProcessConfig::egress_allowlist_ips`]); this narrows an
+    /// address it admits to one service, so admitting, say, a remote LLM
+    /// proxy does not open every other service of the machine it runs on.
+    /// It admits nothing by itself. Only meaningful with
+    /// [`ProcessConfig::allow_internet`]; installing the narrowing firewall
+    /// fails the launch closed.
+    pub fn with_egress_port_restrictions(mut self, allowed: Vec<std::net::SocketAddr>) -> Self {
+        self.launch_options.egress_port_restrictions = allowed;
+        self
+    }
+
+    /// Name the directory of the Agent Harbor daemon this launch belongs to:
+    /// the one holding its database and its step-up factor file, whose
+    /// sensitive entries the sandbox hides and whose factor file it protects
+    /// (see [`Self::protect_agent_harbor_config`]).
+    ///
+    /// Without it the directory is resolved from this process's environment
+    /// as the daemon resolves it (`AH_DAEMON_DB_PATH`, `AH_HOME`, the data
+    /// directory). A launcher whose environment no longer says which daemon it
+    /// talks to must name it: `ah agent start` removes `AH_HOME` and
+    /// `AH_DAEMON_DB_PATH` from its own environment before it launches, and a
+    /// sandbox job's launcher runs with the REST caller's environment.
+    pub fn with_agent_harbor_daemon_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.launch_options.agent_harbor_daemon_dir = dir;
+        self
+    }
+
     /// Install the deny-risky seccomp filter (kernel keyring, `bpf`,
     /// `io_uring`, `ptrace`, the mount and namespace APIs, module loading,
     /// ...) on the workload immediately before it execs: the filter the
@@ -1462,7 +1531,7 @@ impl ProcessManager {
         };
         let launched = self.launch(&ChildStdio::default())?;
         if let Some(forwarding) = &forwarding {
-            forwarding.target(launched.child);
+            forwarding.target(launched.child.as_raw());
         }
         started(launched.child.as_raw() as u32);
         let status = self.reap(launched);
@@ -1549,6 +1618,25 @@ impl ProcessManager {
             prepared.syscall_filter = Some(Self::compile_syscall_filter()?);
         }
 
+        // A read-only bind is asked for to replace what the workload sees at a
+        // path (a recording stub over `/usr/bin/rm`, see
+        // specs/Agent-Safety-Prompts.md § Testing, layer 4). Without a mount
+        // namespace there is nowhere to attach it, and the workload would
+        // reach the real file instead: refuse the launch rather than run it
+        // with the protection silently absent.
+        if self
+            .filesystem_config
+            .as_ref()
+            .is_some_and(|fs| !fs.readonly_bind_mounts.is_empty())
+            && !self.namespace_config.as_ref().is_some_and(|c| c.mount_ns)
+        {
+            return Err(Error::Config(
+                "read-only bind mounts need a mount namespace to attach to; without one the \
+                 workload would see the original files"
+                    .to_string(),
+            ));
+        }
+
         // A pinned bind replaces how one configured bind of a directory onto
         // itself is made; anything else is a caller error, refused rather
         // than ignored (which would mount the path unverified).
@@ -1566,6 +1654,23 @@ impl ProcessManager {
                     bind.target.display()
                 )));
             }
+        }
+
+        // SDS7 review: the user's Agent Harbor configuration and the step-up
+        // factor file of the launch's daemon are sealed in every posture of
+        // the full sandbox tree. A path-preserving branch view is not a
+        // sandbox (see [`MountNamespaceScope`]) and seals nothing.
+        if self.namespace_config.as_ref().is_some_and(|c| c.mount_ns)
+            && self.mount_namespace_scope == MountNamespaceScope::Sandbox
+        {
+            let daemon_dir = self.launch_options.agent_harbor_daemon_dir.as_deref();
+            if let Some(dir) = daemon_dir.filter(|dir| !dir.is_absolute()) {
+                return Err(Error::Config(format!(
+                    "the Agent Harbor daemon directory must be absolute, got {}",
+                    dir.display()
+                )));
+            }
+            prepared.protected_config = fs_policy::host_protected_config(daemon_dir);
         }
 
         Ok(prepared)
@@ -1620,6 +1725,15 @@ impl ProcessManager {
         }
 
         let prepared = self.prepare_launch()?;
+        // Create the protected paths that do not exist yet, as the caller,
+        // before forking: the sandbox can only protect an existing path, and
+        // a missing configuration directory or factor file is precisely what
+        // the workload would create. Fail closed.
+        prepared.protected_config.ensure_exist().map_err(|e| {
+            Error::Execution(format!(
+                "cannot protect Agent Harbor's configuration from the sandbox: {e}"
+            ))
+        })?;
 
         // Fail closed BEFORE forking: a requested network namespace needs `ip`
         // to bring up loopback, and requested internet access needs
@@ -2423,7 +2537,7 @@ impl ProcessManager {
 
         // Hide Agent Harbor's own state: databases, key files, recordings and
         // the vault (`Sensitive-Data-Sources.md` § "Session availability").
-        self.hide_agent_harbor_state(child_env, &mounted_overlays)?;
+        self.hide_agent_harbor_state(child_env, &prepared.protected_config, &mounted_overlays)?;
 
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
         // by mounting empty tmpfs filesystems over them. When `allow_containers` is
@@ -2686,6 +2800,11 @@ impl ProcessManager {
         // be writable.
         self.hide_planned_paths(&plan, &mounted_overlays)?;
         self.apply_sealing(&plan, &mounted_overlays)?;
+        // The one exception: Agent Harbor's configuration is sealed after
+        // everything else, so that no writable area re-opened above (a
+        // workspace at `$HOME`, a `--mount-rw ~/.config`) re-opens it. What
+        // it mounts is read-only, or a bind that copies the sealed flags.
+        self.protect_agent_harbor_config(&prepared.protected_config)?;
 
         Ok(())
     }
@@ -2841,13 +2960,45 @@ impl ProcessManager {
     fn hide_agent_harbor_state(
         &self,
         child_env: &ChildEnv,
+        protected: &ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
         mounted_overlays: &[std::path::PathBuf],
     ) -> Result<()> {
         use ah_domain_types::agent_harbor_state::{
-            StatePlatform, agent_harbor_sensitive_paths_on_host,
+            StatePlatform, agent_harbor_sensitive_paths_on_host, entries_of_state_root,
         };
         let lookup = |key: &str| child_env.get(key).map(std::ffi::OsStr::to_os_string);
-        let paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        let mut paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        // The state of the daemon this launch belongs to, as the launcher
+        // resolved it (`ProcessManager::with_agent_harbor_daemon_dir`): the
+        // workload's environment may not name that daemon, because
+        // `ah agent start` removes `AH_HOME` and `AH_DAEMON_DB_PATH` before
+        // it launches.
+        if let Some(daemon_dir) =
+            protected.daemon_step_up_factors.as_deref().and_then(std::path::Path::parent)
+        {
+            for entry in entries_of_state_root(daemon_dir) {
+                if !paths.contains(&entry) {
+                    paths.push(entry);
+                }
+            }
+        }
+        // SDS7: the directory data sources this session is not granted are
+        // hidden the same way and with the same failure rule
+        // (`sandbox_fs::FilesystemConfig::hidden_paths`).
+        if let Some(fs) = self.filesystem_config.as_ref() {
+            for hidden in &fs.hidden_paths {
+                let hidden = std::path::PathBuf::from(hidden);
+                if !hidden.is_absolute() {
+                    return Err(Error::Execution(format!(
+                        "refusing to hide the relative path {}",
+                        hidden.display()
+                    )));
+                }
+                if !paths.contains(&hidden) {
+                    paths.push(hidden);
+                }
+            }
+        }
         let mut carry = self.sandbox_mount_targets();
         carry.extend(mounted_overlays.iter().cloned());
         let mut hidden = 0usize;
@@ -3376,7 +3527,59 @@ impl ProcessManager {
             }
         }
 
+        self.setup_readonly_bind_mounts(fs_config)?;
+
         debug!("Filesystem bind mount setup complete");
+        Ok(())
+    }
+
+    /// Attach the configured read-only bind mounts
+    /// ([`sandbox_fs::FilesystemConfig::readonly_bind_mounts`]).
+    ///
+    /// Unlike the read-write binds above, every failure here aborts the
+    /// launch: a caller asks for a read-only bind to replace what the
+    /// workload sees at a path (a recording stub over `/usr/bin/rm`), and a
+    /// silently missing one would leave the real file in its place. The
+    /// target must already exist and be canonical, so nothing is created on
+    /// the host filesystem (this runs before the tree is sealed) and no
+    /// symbolic link redirects the mount onto another file.
+    fn setup_readonly_bind_mounts(&self, fs_config: &sandbox_fs::FilesystemConfig) -> Result<()> {
+        use std::path::Path;
+
+        for (source, target) in &fs_config.readonly_bind_mounts {
+            let source_path = Path::new(source);
+            let target_path = Path::new(target);
+            let fail = |why: String| {
+                Error::Execution(format!("read-only bind {source} -> {target}: {why}"))
+            };
+            if !sandbox_fs::policy::is_normalized_absolute(target_path)
+                || target_path == Path::new("/")
+            {
+                return Err(fail(
+                    "the target must be an absolute, normalized path other than /".to_string(),
+                ));
+            }
+            let source_meta = std::fs::metadata(source_path)
+                .map_err(|e| fail(format!("source not accessible: {e}")))?;
+            let target_meta = std::fs::metadata(target_path)
+                .map_err(|e| fail(format!("target not accessible: {e}")))?;
+            if source_meta.is_dir() != target_meta.is_dir() {
+                return Err(fail(
+                    "source and target must both be directories or both be files".to_string(),
+                ));
+            }
+            let canonical = std::fs::canonicalize(target_path)
+                .map_err(|e| fail(format!("cannot resolve the target: {e}")))?;
+            if canonical != target_path {
+                return Err(fail(format!(
+                    "the target is not canonical (it resolves to {})",
+                    canonical.display()
+                )));
+            }
+            sandbox_fs::mount_api::bind_readonly(source_path, target_path)
+                .map_err(|e| fail(e.to_string()))?;
+            info!("Created read-only bind mount: {} -> {}", source, target);
+        }
         Ok(())
     }
 
@@ -3557,6 +3760,20 @@ impl ProcessManager {
         }
         info!(?ports, "Narrowing the host loopback to its allowed ports");
         self.load_nft_ruleset(&build_host_loopback_nft_ruleset(ports))
+    }
+
+    /// Narrow each address of [`ProcessManager::with_egress_port_restrictions`]
+    /// to its ports. Nothing to do when none are named.
+    fn setup_egress_port_restriction_firewall(&self) -> Result<()> {
+        let allowed = &self.launch_options.egress_port_restrictions;
+        if allowed.is_empty() {
+            return Ok(());
+        }
+        info!(
+            ?allowed,
+            "Narrowing admitted egress addresses to their allowed ports"
+        );
+        self.load_nft_ruleset(&build_egress_port_restriction_nft_ruleset(allowed))
     }
 
     /// Load an nftables ruleset via `nft -f -`, mapping a non-zero exit to a
@@ -4086,6 +4303,8 @@ mod tests {
             session_state_dir: None,
             static_mode: false,
             ipc_endpoint_dirs: Vec::new(),
+            readonly_bind_mounts: Vec::new(),
+            hidden_paths: Vec::new(),
         };
         let refused = |manager: ProcessManager| matches!(manager.prepare_launch(), Err(Error::Config(m)) if m.contains("pinned bind"));
         assert!(refused(with_ns().with_pinned_bind(&pinned)));
@@ -4103,6 +4322,36 @@ mod tests {
             with_ns()
                 .with_filesystem_config(fs(vec![(path_str.clone(), path_str)]))
                 .with_pinned_bind(&pinned)
+                .prepare_launch()
+                .is_ok()
+        );
+    }
+
+    /// A read-only bind is a guarantee about what the workload sees at a path
+    /// (specs/Agent-Safety-Prompts.md § Testing, layer 4). Without a mount
+    /// namespace it cannot be attached at all, so the launch is refused before
+    /// forking instead of running with the original file still in place.
+    #[test]
+    fn readonly_binds_need_a_mount_namespace() {
+        let fs = sandbox_fs::FilesystemConfig {
+            readonly_bind_mounts: vec![("/stub".to_string(), "/usr/bin/rm".to_string())],
+            ..sandbox_fs::FilesystemConfig::default()
+        };
+        let without_ns = ProcessManager::new().with_filesystem_config(fs.clone());
+        assert!(
+            matches!(without_ns.prepare_launch(), Err(Error::Config(m)) if m.contains("read-only bind mounts need a mount namespace")),
+            "a read-only bind without a mount namespace was accepted"
+        );
+        // The same configuration with a mount namespace passes validation
+        // (the bind itself is attached and checked later, in the child).
+        assert!(
+            ProcessManager::new()
+                .with_namespace_config(NamespaceConfig {
+                    user_ns: true,
+                    mount_ns: true,
+                    ..NamespaceConfig::default()
+                })
+                .with_filesystem_config(fs)
                 .prepare_launch()
                 .is_ok()
         );
@@ -4486,5 +4735,27 @@ mod network_preflight_tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("ip"), "not executable").unwrap();
         assert!(preflight_network_helpers(true, false, Some(dir.path().as_os_str())).is_err());
+    }
+}
+
+/// Decision Q93 of `specs/Remote-LLM-Proxy.md`: an address admitted for one
+/// service is narrowed to that service's ports, per address, in a chain of
+/// its own that admits nothing else.
+#[cfg(test)]
+mod egress_port_restriction_tests {
+    use super::build_egress_port_restriction_nft_ruleset;
+
+    #[test]
+    fn each_address_is_narrowed_to_its_own_ports() {
+        let ruleset = build_egress_port_restriction_nft_ruleset(&[
+            "192.0.2.10:18443".parse().expect("addr"),
+            "[2001:db8::10]:443".parse().expect("addr"),
+            "192.0.2.10:18444".parse().expect("addr"),
+            "198.51.100.7:443".parse().expect("addr"),
+        ]);
+        assert_eq!(
+            ruleset,
+            "table inet ah_egress_ports {\n  chain output {\n    type filter hook output priority -10; policy accept;\n    ip daddr 192.0.2.10 tcp dport { 18443, 18444 } accept\n    ip daddr 192.0.2.10 drop\n    ip daddr 198.51.100.7 tcp dport { 443 } accept\n    ip daddr 198.51.100.7 drop\n    ip6 daddr 2001:db8::10 tcp dport { 443 } accept\n    ip6 daddr 2001:db8::10 drop\n  }\n}\n"
+        );
     }
 }

@@ -123,6 +123,50 @@ Goose stores credentials and configuration in the following precise locations:
 - API keys are stored in the main config file (`~/.config/goose/config.yaml`) for different AI providers (OpenAI, Anthropic, etc.)
 - Provider-specific authentication tokens and credentials are managed within the config file structure
 
+**What Goose 1.50.1 actually reads** (source at tag `v1.50.1`): the provider and model from
+`GOOSE_PROVIDER` / `GOOSE_MODEL` (environment first, then `config.yaml`); each provider's key
+from its environment variable first, then Goose's secret store, which is one JSON object in
+the OS keyring (service `goose`, user `secrets`) or `secrets.yaml` when `GOOSE_DISABLE_KEYRING`
+is set; the key variables are `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`,
+`XAI_API_KEY`, `OPENROUTER_API_KEY` (the `GOOSE_*_API_KEY` spellings are not read), and each
+provider's host from `<PROVIDER>_HOST`. The OAuth providers keep their tokens in
+`~/.config/goose/<provider>/tokens.json` (`chatgpt_codex`, `xai_oauth`, `gemini_oauth`) or, for
+`github_copilot`, a GitHub token in the secret store and the exchanged Copilot token in
+`githubcopilot/info.json`.
+
+**Remote LLM proxy.** A Goose account is one API-key provider's key stored with its provider
+(`ah credentials add goose` / `import goose`); the proxy presents it on that provider's host
+only, and the device's Goose runs that provider with the placeholder key, the keyring off and
+the proxy's CA in `GOOSE_CA_CERT_PATH`
+([Remote-LLM-Proxy-Goose-Qwen-Copilot.md](../Remote-LLM-Proxy-Goose-Qwen-Copilot.md), decision
+Q53). Its `chatgpt_codex` and `xai_oauth` logins are held on the proxy host as Codex and grok
+logins, and the device's Goose runs on a placeholder `tokens.json` (decision Q57); its
+`gemini_oauth` and `github_copilot` providers are not served yet.
+
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.config/goose/chatgpt_codex/tokens.json` (the `chatgpt_codex` provider's ChatGPT login, `crates/goose/src/providers/chatgpt_codex.rs`); first-run state `config.yaml` `GOOSE_PROVIDER: chatgpt_codex`, as `goose configure` writes it. **Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`. **Sessions:** `goose run --no-session -t` and `goose session` (its usage-data question declined).
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/goose.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions        | native-file, 503   | native-file, 401       | native-file, next turn |
+| --------------- | ------------------ | ---------------------- | ---------------------- |
+| 1.46.0 – 1.52.0 | B on the 1st retry | no retry (turn failed) | B                      |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- Goose loads `tokens.json` for every request (`TokenCache::load` in `get_valid_token`), so the retry of a `503` and the next turn carry the new account.
+- A `401` fails the turn.
+- Its API-key providers keep their keys in the OS keyring or `secrets.yaml`, cached in memory (`secrets_cache`); they were not measured.
+
+**Selected strategy:** Every measured version: **M1** (rewrite `tokens.json`, answer `503`).
+
+**Needs a real test account:** The ChatGPT sign-in of `goose configure`.
+
 ### Agent Harbor Output Options Mapping
 
 Goose has limited output format support - primarily text-based.

@@ -295,7 +295,31 @@ For a local launch, native discovery is fail-closed and requires all of:
    A shared SQLite store is the sole path-level exception: the same database
    object may become eligible only for a newly created, non-baseline session row
    under the rules below. Files first observed after launch are subject to the
-   same cwd, timestamp, session-ID, and lease checks. Discovery evaluates a
+   same cwd, timestamp, session-ID, and lease checks. The one exception is
+   a transcript the launcher names as the session the child resumes
+   (`ah agent record --follow-native-session <path>`): one it installed
+   itself (`ah session resume --agent`, `ah session resume-ahr`), or an
+   existing native session it resumes in place after finding that no live
+   process owns it (`ah session resume --native`; Fleet-Session-Archive.md
+   §5). It is followed from its length when the
+   launch was prepared, so only what the child appends is forwarded and the
+   history it was installed with is not. Naming it reaches that one file and
+   no other: it must be a regular file with one link (never a symlink or a hard
+   link) that the baseline
+   scan of the launch's own native roots found, a main transcript (not a
+   sub-agent's) of Claude Code or Codex whose watcher can start at a byte
+   offset, declaring a session ID and the launch's canonical workspace, and
+   empty or ending at a record boundary (`\n`), so the offset is the first
+   byte of the next record; otherwise the launch with native ingestion is
+   refused. It pins the session for the watcher's lifetime, as a discovered
+   one does, so a sub-agent transcript it spawns joins it by lineage and a
+   second root session fails closed. Each forwarded event is revalidated:
+   the same filesystem object with one link, never shorter than the start
+   offset, the
+   same declared session and workspace (the launch time boundary does not
+   apply: the session predates the launch by construction), and an event
+   whose offset is before the start fails the source closed. Every other
+   baseline file stays ineligible. Discovery evaluates a
    poll's candidates as a set: more than one launch-valid session ID is
    ambiguous and emits nothing. One discovered session ID is pinned for the
    lifetime of the watcher; if another launch-valid ID appears later, all
@@ -521,14 +545,49 @@ For such formats the **session watcher** restores the causal order before it
 forwards anything: it holds a record whose parent it has not yet seen and
 releases it, with its descendants, as soon as the parent arrives. The hold is
 **bounded** (`ParentChainGate::CAUSAL_HOLD_LIMIT`, equal to the fusion
-correlation timeout and below the watcher drain budget), so a record whose
-parent lives in another file — a resumed or forked session, or a compaction
-root — is released in byte order rather than held forever, with a warning
-naming the missing parent. A watcher that is still holding records is **not
-caught up**, so a drain must not stop it. Released events are re-stamped so
-their detection timestamps never run backwards. Conformance: a transcript whose
-child batch physically precedes its parent batch, delivered in a single write,
-MUST be forwarded parent-batch-first.
+correlation timeout), so a record whose parent lives in another file — a
+resumed or forked session, a compaction root, or a sub-agent transcript's
+first record — is released in byte order rather than held forever, with a
+warning naming the missing parent. A watcher that is still holding records is
+**not caught up**. Released events are re-stamped so their detection
+timestamps never run backwards. Conformance: a transcript whose child batch
+physically precedes its parent batch, delivered in a single write, MUST be
+forwarded parent-batch-first.
+
+The gate's unit is the **record**, not the event. One record can produce
+several events — a Claude Code record holding thinking, text and several
+`tool_use` blocks, or several `tool_result` blocks — and the gate holds
+them together and releases them together, in the record's own order,
+before any record that hangs from it. Released one at a time, a child
+record would overtake its parent's later blocks. The events of one record
+share its file offset and carry their place in it (`record_part`); a
+consumer that de-duplicates events across reads keys them by both.
+Conformance: a held record of several events, released by its late
+parent, MUST be forwarded whole and in block order, between its parent
+and its children.
+
+**Ending a watch: stop, then drain until the channel closes.** The bounded
+hold is for a session that is still running. When a consumer ends a watch —
+the recorder after the recorded process exits, the in-VM recording's final
+replay — it does not wait for the hold to expire. It waits until the watcher
+has read its source to the end (`has_read_to_end`, which ignores held
+records and is computed from the watcher's latest read, never from an earlier
+one), and then stops the watcher. The recorder also stops it when its drain
+deadline passes; the final replay instead fails that file's replay, as one
+that never reached the end of its source. Stopping releases every record the
+causal gate still holds into the event channel, in file order. A record the
+agent never completed (a last line without its newline, an OpenCode part still
+streaming) is not waited for and not forwarded. The consumer keeps reading
+the channel until the watcher closes it, and forwards those records like any
+other (`session_watchers::stop_and_drain`). Every watcher closes its channel when
+stopped, so the drain always ends. A watcher dropped without being stopped
+ends its task too, so no caller leaks a task that polls its source, but
+nothing it held is delivered. A consumer that stopped reading at `stop`
+would lose the held records whenever its deadline came before the hold's
+clock, which is a race a loaded host loses. Conformance: a transcript whose
+last record names a parent the file does not hold, written just before the
+session ends, MUST reach the recording after its predecessor in the file,
+however the hold's clock compares with the drain deadline.
 
 #### Outbound Secret Shielding Events
 
@@ -957,7 +1016,11 @@ or `off` (shielding disabled, or monitoring disabled so the proxy is not in
 path). See [Outbound-Secret-Shielding](Outbound-Secret-Shielding.md).
 
 This capability model is used by UI code and tests to distinguish expected
-degradation from regressions. For example, snapshot indicators being absent
+degradation from regressions. A recording can carry more than one capability
+event: the recorder supersedes the one it wrote at start when the session's
+evidence differs, for example when request capture was requested but no capture
+proxy ever attached. The last one is authoritative
+([LLM-Request-Capture.md § Monitoring Capability Model](LLM-Request-Capture.md#monitoring-capability-model)). For example, snapshot indicators being absent
 under `--no-monitoring` is valid only if the session metadata says that
 snapshot indicators were unavailable for that mode.
 

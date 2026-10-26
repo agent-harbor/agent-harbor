@@ -6,65 +6,60 @@ The `ah` command provides access to all Agent Harbor functionality.
 ah [OPTIONS] [COMMAND]
 ```
 
-Running `ah` without arguments launches the TUI dashboard.
+Running `ah` without arguments launches the interactive TUI dashboard (and automatically runs the onboarding wizard on first use).
 
 ## Commands
 
-### Core
+### Direct Launchers, Sessions & Tasks
 
-| Command                                                  | Description              |
-| -------------------------------------------------------- | ------------------------ |
-| [agent start](/cli/commands/agent-start)                 | Start an agent session   |
-| [agent record](/cli/commands/agent-record)               | Record a session         |
-| [agent replay](/cli/commands/agent-replay)               | Replay a recording       |
-| [agent models](/cli/commands/agent-models)               | List available models    |
-| [agent branch-points](/cli/commands/agent-branch-points) | Extract branch points    |
-| [tui](/cli/commands/tui)                                 | Launch TUI dashboard     |
-| [task create](/cli/commands/task-create)                 | Create a new task        |
-| [task get](/cli/commands/task-get)                       | Get current task         |
-| [config](/cli/commands/config)                           | Configuration management |
-| [health](/cli/commands/health)                           | System health checks     |
-| [credentials](/cli/commands/credentials)                 | Credential management    |
+| Command                                                  | Description                                                                                |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| [ah claude / codex / grok / agy](/cli/commands/claude)   | Launch any coding agent in minimal-impact mode with sandboxing and anti-halting            |
+| [session](/cli/commands/session)                         | List, attach, prompt, rewind, fork mid-turn, or convert (`migrate`) sessions across agents |
+| [branch](/cli/commands/branch)                           | Create, diff, and manage sub-second copy-on-write workspace branches and snapshots         |
+| [tui](/cli/commands/tui)                                 | Launch the interactive TUI dashboard                                                       |
+| [task create](/cli/commands/task-create)                 | Create and dispatch an isolated task                                                       |
+| [task get](/cli/commands/task-get)                       | Inspect the current task                                                                   |
+| [agent start](/cli/commands/agent-start)                 | Start an agent session with explicit harness options                                       |
+| [agent record](/cli/commands/agent-record)               | Record a session to `.ahr`                                                                 |
+| [agent replay](/cli/commands/agent-replay)               | Replay a recorded `.ahr` session                                                           |
+| [agent models](/cli/commands/agent-models)               | List available models across configured agents                                             |
+| [agent branch-points](/cli/commands/agent-branch-points) | Extract snapshot branch points from a recording                                            |
 
-### Research & Web
+### Online Web LLMs (`ah ask`) vs. Phase Workflows (`ah research` → `ah spec` → `ah plan` → `ah implement`)
 
-| Command    | Description                                                         |
-| ---------- | ------------------------------------------------------------------- |
-| `ask`      | Ask AI a question (quick answer from chat services or local agents) |
-| `research` | Deep research using AI (produces research documents)                |
+Agent Harbor provides both direct CLI access to web-only frontier models (`ah ask`) and a structured, multi-stage product engineering workflow built on top of them:
 
-### Agent Operations
+| Command                                       | Purpose                                                                                                                                                                                                                                                                              |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [ask](/cli/commands/spec-and-implement)       | **Direct Online Web LLM Consultation**: Query authenticated browser sessions for **ChatGPT** (**Pro** and **Deep Research**) and **Gemini** (**Deep Think** and **Deep Research**) via `--deep-research`, `--deep-think`, `--all`, and `--attach-bundle` directly from the terminal. |
+| [research](/cli/commands/spec-and-implement)  | **Phase 1 — Feature Map Synthesis**: Fan out across multiple deep-research services and facets (`market`, `technical`, `competitive`, `user`) to synthesize and refine an exhaustive **feature map** (`Feature-Index.org`).                                                          |
+| [spec](/cli/commands/spec-and-implement)      | **Phase 2 — Specification Refinement**: Author and refine architecture and engineering specifications using Pro / Deep-Think models until specification soundness converges.                                                                                                         |
+| [plan](/cli/commands/spec-and-implement)      | **Phase 3 — Milestone Planning**: Decompose specifications into a dependency-ordered multi-milestone execution plan and refine it to coherence.                                                                                                                                      |
+| [implement](/cli/commands/spec-and-implement) | **Phase 4 — Parallel Multi-Host Execution**: Execute the multi-milestone campaign with parallel coding agents working across isolated copy-on-write workspaces on one or multiple computers.                                                                                         |
+| [review](/cli/commands/review)                | **Adversarial Cross-Vendor Code Review**: Fan out parallel code, security, and spec-compliance reviews across multiple vendors/models (`claude`, `codex`, `grok`, etc.) in CoW snapshots.                                                                                            |
 
-| Command                   | Description                                 |
-| ------------------------- | ------------------------------------------- |
-| `agent access-point`      | Run a local ACP access point daemon         |
-| `agent enroll`            | Enroll this host as a fleet follower        |
-| `agent followers`         | Fleet follower operations (run, list, sync) |
-| `agent status`            | Display session/fleet status                |
-| `agent ask-expert`        | Submit research brief to cloud AI service   |
-| `agent follow-cloud-task` | Follow and monitor a cloud coding task      |
-| `agent audit`             | Query sandbox filesystem access audit logs  |
-| `agent fs`                | AgentHarborFS filesystem operations         |
-| `agent workspace`         | Workspace management                        |
-| `agent sandbox`           | Run a command inside a sandbox              |
+### Fleet, Auth, Automation & System
 
-### System
-
-| Command                                                      | Description                                 |
-| ------------------------------------------------------------ | ------------------------------------------- |
-| `acp`                                                        | Connect to an ACP access point              |
-| [desktop login-session](/cli/commands/desktop-login-session) | Interactive Linux browser login acquisition |
-| `repo`                                                       | Repository management                       |
-| `starting-points`                                            | Starting-point management                   |
-| `browser-profiles`                                           | Browser profile management                  |
-| `webui`                                                      | Start the Agent Harbor WebUI server         |
-| `onboard`                                                    | Launch the interactive onboarding wizard    |
-| `completions`                                                | Generate shell completions                  |
-| `gc`                                                         | Garbage collection                          |
-| `vm`                                                         | VM management                               |
-| `executor`                                                   | Executor management                         |
-
-For browser-backed services on Linux, `ah desktop login-session` is the documented entrypoint for the managed interactive login flow. It can be run directly, or reached automatically when `ah ask --allow-login`, `ah research --allow-login`, or `ah agent ask-expert` needs the user to reauthenticate a managed profile. The same path can also be enabled persistently with `ask.allow-login = true` or `research.allow-login = true` in config. It selects between the local desktop and WebUI remote-view surfaces automatically, but REST-backed or non-interactive invocations stay on the remote-view path even if a display is present. Gemini uses a real Chromium window for its Google-backed OAuth path. On macOS M8, the broader managed login-acquisition flow now includes browser survey plus best-effort session import, but the interactive `desktop login-session` surface is still not available there. That M8 behavior applies to the managed flow, not to the older `browser-profiles discover` / `browser-profiles import-cookies` helpers, which still use their legacy Chromium/Firefox-only path.
+| Command                                                      | Description                                                                                                                                  |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| [login / logout](/cli/commands/enroll-and-servers)           | Authenticate with `agent-harbor.com` (or `--server <url>`), sync encrypted credentials, and automatically enlist this machine as an executor |
+| [executors](/cli/commands/enroll-and-servers)                | List, inspect, drain, or mint headless tokens for fleet executors                                                                            |
+| [server / servers](/cli/commands/enroll-and-servers)         | Start a self-hosted Agent Harbor hub (`ah server start`) or manage hub profiles                                                              |
+| [credentials](/cli/commands/credentials)                     | Manage multi-account encrypted credentials and automatic rotation pools                                                                      |
+| [desktop](/features/desktop-and-browser-automation)          | Automate native desktop GUIs via accessibility trees, OCR, and JS/TS scripts                                                                 |
+| [browser](/features/desktop-and-browser-automation)          | Automate profile-bound Electron/Playwright browsers                                                                                          |
+| [desktop login-session](/cli/commands/desktop-login-session) | Interactive browser login acquisition (local desktop or WebUI remote takeover)                                                               |
+| [voice](/features/voice-and-shortcuts)                       | Real-time voice sessions and local ASR/TTS synthesis (`ah voice`, `ah voice say`)                                                            |
+| [chat-history](/features/online-chat-archive)                | Backfill, search, export, and import the encrypted online chat and session archive                                                           |
+| [config](/cli/commands/config)                               | View and edit layered configuration                                                                                                          |
+| [health](/cli/commands/health)                               | Run system, sandbox, CoW filesystem, and credential health checks                                                                            |
+| `onboard`                                                    | Launch the interactive onboarding wizard (runs automatically on first use)                                                                   |
+| `webui`                                                      | Start or open the local Agent Harbor WebUI                                                                                                   |
+| `extensions`                                                 | List, search, and install `--with` capability and UI extensions                                                                              |
+| `vm`                                                         | Manage local and cloud virtual machine executors                                                                                             |
+| `gc`                                                         | Garbage-collect unreferenced snapshots and recordings                                                                                        |
+| `completions`                                                | Generate shell completions (`bash`, `zsh`, `fish`, `powershell`)                                                                             |
 
 ## Global Flags
 

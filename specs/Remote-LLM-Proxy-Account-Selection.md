@@ -1,0 +1,393 @@
+# Remote LLM Proxy: Account Selection, Affinity and Repository Policy
+
+> Part of the [Remote LLM Proxy](Remote-LLM-Proxy.md) specification: which
+> proxy-host account a capture session gets, how it keeps it, how it rolls
+> over on a limit, and how a session's repository LLM policy holds on the
+> proxy host.
+
+_Serves:_ [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered)
+(account selection and rollover through the proxy, gap G1),
+[RLP-AREQ6](Remote-LLM-Proxy.md#rlp-areq6-sessions-under-a-repository-llm-policy-are-served-in-remote-mode)
+(gap G12), and on the proxy host's accounts `RAR-AREQ1`-`RAR-AREQ4`,
+`RAR-AREQ6` and `RAR-AREQ8`
+([Credentials-Management.md § Authoritative Requirements](Credentials-Management.md#authoritative-requirements-rar-areq1rar-areq8)).
+
+_Implementation status:_ ✓ proxy-side selection, durable session affinity,
+the portable policy and its enforcement, runtime switching and wait-out in
+`serve-remote`, and the device side of `ah agent start` (decisions Q33-Q38).
+🚧 Device-side recording is limited to launches that open their own capture
+session (a recorded launch joins the recorder's session and records no
+account on the device; the proxy's own affinity record still holds).
+
+The selection policy itself is the one local launches use
+([Credentials-Management.md § Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy)):
+this file says what the proxy host feeds it and what it does with the answer.
+
+## The capture-session request
+
+`POST /.well-known/agent-harbor/capture-sessions`
+([LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote))
+takes, besides `ah_session_id` and `agent`:
+
+| Field                | Meaning                                                                                                                                          |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `account`            | `--account`: an account of the proxy host's registry. Optional                                                                                   |
+| `associated_account` | The session's persisted `associated_account` on the device (a fork child's inherited one, a resumed or migrated session's). Optional, a hint     |
+| `llm_policy`         | The session's effective repository LLM policy in portable form ([§ The portable policy](#the-portable-policy)). Optional: absent means no policy |
+
+The `201` answer names the bound `account` (always set now) and its
+`selection_reason`: `named`, `session_affinity`, `associated_account`,
+`only_account`, `policy` or `load_fallback`. The body limit is 64 KiB.
+
+🚧 Proposed, with the reserve and admission stages of step 4 below: the request gains the optional
+`model` (a model id), `launch_class` (`interactive`, the default, or a scheduled or automated
+class), `deferral_age_ms` and `burn_hint` (`burn_p90`, `total_p90`, `model_version`), and the
+answer may add `selection_warning` and `selection_model`. The request type rejects unknown fields
+today, so a device sends them only to a proxy host that advertises them. A non-interactive
+opening that nothing admits is answered `409 remote_proxy_admission_deferred` with
+`retry_after_ms` and `cause`. The whole design is in
+[Credentials-Management.md § Placement](Credentials-Management.md#mas-placement).
+
+🚧 Proposed, with the entitlement gate of `MAS-AREQ6`: the request may also carry `entitlement_aware`
+(a boolean), and the host advertises the capability `entitlement` next to the fields above. The answer
+may add `selection_excluded` (a list of `{account, reason}`, reasons from the fixed vocabulary of
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)); an
+opening that no entitled account can serve is answered `409 remote_proxy_entitlement_unsatisfied`
+only to an `entitlement_aware` device. An older device is never stranded by an unreadable label (an interactive opening with only unknown candidates binds the best last-known one with a `selection_warning`) and receives `remote_proxy_no_account` with
+the explanation only when nothing but known-not-entitled accounts remain. A host that does not advertise the capability does not gate.
+
+## Which account a session gets
+
+Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
+
+> ☐ **Proposed** (2026-10-26, Q86 of
+> [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#selection-and-limits-per-account-q86)):
+> when an account has credentials on several devices, the limit book also
+> reads the merged limits of the other devices (the custodian's sync writes
+> them for the proxy), live load counts the sessions every device reports for
+> the account, and switching and wait-out never treat another credential of
+> the same account as an alternate. Affinity stays to the account.
+
+In order; the first that applies wins:
+
+1. **A named account** (`account`). It must exist in the proxy host's
+   registry for the agent (`remote_proxy_account_not_found`) and be
+   permitted by the policy (`disjoint-repository-llm-policy`). It is
+   resolved as before (inactive, encrypted, rotating and unsupported
+   credentials keep their codes) and is **never switched** at runtime: the
+   caller chose it, as `resolve_account` treats `--account` locally.
+2. **The proxy's own affinity record** for `(agent, ah_session_id)`
+   ([§ Affinity](#affinity)), when that account is still an active,
+   permitted, servable account of the agent.
+3. **The device's `associated_account` hint**, under the same conditions.
+4. **Scored selection** over the proxy host's accounts of the agent:
+   - candidates are the `active`, unencrypted accounts, filtered by the
+     policy (`filter_candidates_by_repo_policy`) and without the accounts
+     the limit book holds as limited ([§ Telemetry](#telemetry-and-health));
+   - each candidate's `concurrent_sessions` is its **live load**: the open
+     capture sessions of every device bound to it and used within the last
+     30 minutes, the session being opened excluded. Unnamed openings are
+     serialized from their selection to their issue, so concurrent openings
+     count each other and the cap holds under concurrency;
+   - `select_assignments` ranks them (`SelectionStrategy::Auto`): the hard
+     per-account cap `[credentials.selection] max-concurrent-per-account`
+     of the proxy host's configuration (default 2, as locally), the
+     registry's health back-off (`next_verify_after`, `expires_at`,
+     `consecutive_failures`), and the usage windows of the limit book;
+   - preference tiers rank first: the policy's `preferred-accounts`, then the
+     proxy host's `[credentials] default-accounts` entry for the agent (a
+     preference, never a pin), then the rest;
+   - the reason is `only_account` when one candidate is left, else `policy`.
+   - 🚧 Proposed: the proxy host also applies the model-access map and reserve plan of
+     [Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning)
+     (`MAS-AREQ1`) here, through the same planner library; it changes new bindings only, and the
+     opening request may carry a `model` hint for it. Step 5 ignores holds.
+   - 🚧 Proposed: before every stage below, an entitlement gate (`MAS-AREQ6`) removes the candidates whose
+     current plan does not grant the agent or the requested `model`, or whose entitlement is unknown
+     for a need that requires a known one, reading the proxy host's own custody store and limit book
+     (never a device's claim). Named, affinity and hint bindings (steps 1 to 3) are explained, not
+     gated. An interactive opening is never stranded: the device runs the confirm-or-name escalation
+     of [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement),
+     and a named account then binds at step 1 with a `selection_warning`.
+   - 🚧 Proposed: before the score, a 5-hour admission stage keeps the candidates that fit their
+     account's remaining 5-hour capacity (`MAS-AREQ2`,
+     [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission)).
+     The opening request may also carry `launch_class`, `deferral_age_ms` and `burn_hint`; an
+     interactive opening is never refused (an override carries a `selection_warning`), and an
+     opening of another class that nothing admits is answered `409 remote_proxy_admission_deferred`
+     with `retry_after_ms`. The request type rejects unknown fields today, so a device sends the
+     added fields (`model`, `launch_class`, `deferral_age_ms`, `burn_hint`) only to a proxy host
+     that advertises them, and only a device that sends a non-interactive `launch_class` can
+     receive the `409`; a repeated opening of one AH session id is answered by step 2 and adds no
+     load. Named, affinity and hint bindings (steps 1 to 3) skip admission but count as
+     load, and step 5 keeps its reason.
+5. **Load fallback.** When every permitted candidate is at the cap, backed
+   off or limited, the least-loaded permitted active account is bound
+   (ties: preference tier, then name), reason `load_fallback`. Load never
+   refuses a session, as locally (`PolicyFallbackMostRecentlyUsed`).
+
+🚧 Proposed, pending operator: banked reset credits (Codex) add no step to this order. A reset-backed
+depleted account is supply for the planner and a candidate only after a claim completed
+([Credentials-Management.md § Banked reset credits](Credentials-Management.md#mas-reset-credits)). A claim
+is never traffic of a capture session (the capture allow-list refuses the reset-credit endpoints,
+[LLM-Request-Capture.md](LLM-Request-Capture.md)); it is a call of the account's **claim owner** (the
+planner owner), so a proxy host that holds the credential of an account whose claim owner is elsewhere
+only proposes a claim and never calls the consume endpoint (`MAS-INV24`, gap G1 double-claim race). The
+host's usage reads are passive: they never send the reserve header (`MAS-INV22`).
+
+An account chosen by steps 2-5 whose credential cannot be presented
+(a rotating login this host does not hold, an unsupported payload) is set
+aside and the choice repeats; when none can be, the last refusal is
+answered. An agent with no active account at all is `remote_proxy_no_account`
+(the only code `llm-proxy.unserved-agents = "direct"` falls back on, Q31).
+
+## Affinity
+
+Serves: RAR-AREQ6.
+
+A capture session is bound to one account for its lifetime; a runtime switch
+re-binds it. The binding is durable on the proxy host:
+
+- `capture-sessions/<id>/session.json` records the bound `account`, its
+  `account_source` and the session's `llm_policy`, rewritten atomically on a
+  switch, so a restarted proxy reloads the session on the same account under
+  the same policy.
+- `session-affinity/<sha256("<agent>:<ah_session_id>")>.json` (`0600`)
+  records the session's current account per AH session id, across capture
+  sessions and devices. A relay that opens a new capture session after its
+  old one expired, a crash-restored session and a `switch-os` continuation
+  carry the same AH session id, so they land on the same account (step 2).
+- A fork child has a new session id. Its device row inherits the parent's
+  `associated_account` (RAR4), which the device sends as the hint (step 3).
+- `capture-sessions/<id>/events.jsonl` (`0600`) logs `account_selected`,
+  `account_switched`, `waiting_for_limit_reset` and `limit_wait_completed`
+  with the accounts, the reason and the reset time: switches are reported
+  against the capture session id.
+
+The device records the answered account as the session row's
+`associated_account` when the row has none (lineage reason `initial`). The
+row does not follow later proxy-side switches; the proxy's affinity record
+does, and outranks the hint for the same session id.
+
+The account's prompt-cache boundary (RAR1) is the account itself: the proxy
+never presents two accounts within one request, and a switch happens only on
+the conditions below.
+
+## The portable policy
+
+Serves: RAR-AREQ1, RAR-AREQ2, RAR-AREQ3, RLP-AREQ6.
+
+The device's effective policy is evaluated against its own accounts
+(`EffectiveRepoLlmPolicy`), which may not exist in remote mode. The capture
+session therefore carries the policy **before** that evaluation
+(`ah_credentials::remote_policy::PortableRepoLlmPolicy`):
+
+```json
+{
+  "repositories": [
+    {
+      "id": "<governed repository id>",
+      "allowed_providers": ["anthropic", "openai"],
+      "account_sets": [["company-a-work", "company-a-backup"]]
+    }
+  ],
+  "preferred_accounts": ["company-a-work"]
+}
+```
+
+- One entry per governed repository, $\text{GovernedRepos}(S)$ (remaining
+  plus history-exposed, RAR-AREQ3), with its intersected
+  `allowed-providers` (absent: unrestricted) and one account-token set per
+  constraint that applies to it (its intersected `[repo.llm-policy]
+allowed-accounts`, each matched trusted routing rule's
+  `allowed-accounts`). An account is permitted by the repository when its
+  provider is allowed and it matches a token of every set, exactly as the
+  local resolver decides (`resolve_effective_repo_llm_policy`).
+- The session's persisted allow-lists (RAR4) are one more entry,
+  `"persisted-session-policy"`, so a continuation never widens.
+- `preferred_accounts` are the matched rules' `preferred-accounts` tokens.
+- The device fails as before on what does not depend on accounts: an empty
+  provider intersection, `default-unmatched-policy = "deny"` with an
+  unmatched repository, an invalid routing rule. "No configured account is
+  permitted" is the proxy host's to decide.
+
+The proxy evaluates it against its own registry
+(`PortableRepoLlmPolicy::evaluate`, the local resolver's final phase) and
+gets an `EffectiveRepoLlmPolicy` over its own accounts, which every step
+above uses. Tokens are the user's own labels from trusted configuration
+(user, workspace, organisation routing rules), resolved on the device: a
+repository still never carries a personal account label (RAR-AREQ2), and
+labels match within the proxy host's registry, which is the same user's
+(or team's) credential namespace.
+
+**Refusal.** When no account of the proxy host for the agent satisfies the
+policy, the capture session is refused `403` with
+`disjoint-repository-llm-policy` (the code of a local launch's
+`DisjointRepositoryLlmPolicy`), naming the governed repositories and the
+candidate accounts. It is not `remote_proxy_no_account`, so
+`unserved-agents = "direct"` never turns it into a direct launch.
+
+**Trust.** The proxy honours the device's policy as a narrowing only. The
+device is authenticated by its device token, and that token already lets it
+name any proxy-host account with `account`; a missing, stale or tampered
+policy can therefore only fail to narrow, never widen what the token
+permits. The proxy never adds accounts to a policy, and the policy is
+re-evaluated against the registry on every selection, so an account added
+later is admitted only if the policy's tokens name it.
+
+## Runtime switching and wait-out
+
+Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ8.
+
+On an upstream `429`, `401` or `403` to a request the proxy forwarded, before
+anything is passed to the agent, the proxy reads the answer's body (at most
+64 KiB; a larger one is passed on untouched) and classifies the fault
+(`classify_upstream_fault`, with the limit book's held window as the cached
+reset). It then decides with `decide_rate_limit_action`:
+
+- the threshold $N$ is the proxy host's
+  `[credentials.switching] wait-out-session-limit-up-to` (default 15m);
+  the hold limit is `client_hold_limit(agent)`;
+- a permitted alternate is the scored selection of
+  [§ Which account a session gets](#which-account-a-session-gets) step 4,
+  under the session's policy, without the current account and the limited
+  ones; a named session has none;
+- **wait out, hold:** the request is held for $\Delta t$ and replayed on the
+  same account (`waiting_for_limit_reset`, then `limit_wait_completed`);
+  at most the hold limit in total per request;
+- **wait out, park:** the proxy cannot park the device's session `Dormant`
+  (it has no access to the device's daemon), so it passes the provider's
+  `429` on, with its `Retry-After`; the device's agent sees the limit;
+- **switch:** the capture session and its affinity record are re-bound to
+  the alternate (`account_switched`), and the request is replayed at once
+  with the alternate's credential; every connection of the session uses it
+  from its next request;
+- a fault to a request sent on the account the session has since left (another
+  connection switched it) is replayed at once on the session's current
+  account, when that one is not limited, instead of switching again;
+- anything else (`FailClosed`, an overload, a request error) is passed on.
+
+At most four replays per request. A `401` to a login the proxy refreshes
+(held, Google) keeps Q21: the login is refreshed and the `401` passed on.
+Only the account-bound headers change on a replay; the body is the one the
+agent sent. Requests already streaming a response are never replayed.
+
+## Telemetry and health
+
+Serves: RLP-AREQ1.
+
+- The **limit book** (in memory, per proxy process) keeps, per account, the
+  latest windows parsed from the limit headers of every response the proxy
+  serves (the AL2 header table, `ah_account_limits::parse_limit_headers`).
+  It is the selection's `LimitSnapshotSource` (`five_hour_risk`,
+  `weekly_pressure`, `new_window_bonus`) and the switcher's cached reset.
+- A time-bounded limit marks the account **limited** until its reset; a
+  limit without reset and a credential failure mark it backed off for five
+  minutes. Selection treats both as a hard exclusion (step 4).
+- The registry's health telemetry (`next_verify_after`, `expires_at`,
+  `consecutive_failures`) applies through `score_account` unchanged.
+- The book is not persisted: a restarted proxy starts empty. Reporting it to
+  the server is the remote proxy's ingest, AL17 of
+  [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md).
+
+## Auxiliary calls
+
+Serves: RAR-AREQ4.
+
+An auxiliary LLM call on repository content (an `ah review` reviewer, an
+ask-expert agent) in remote mode runs through `ah agent start`, so it opens
+its own capture session with its own portable policy and is held to it by
+everything above. Compaction and title generation run inside the agent on
+its session's capture session.
+
+## Implementation
+
+- Portable policy and evaluation: [crates/ah-credentials/src/remote_policy.rs](../crates/ah-credentials/src/remote_policy.rs);
+  the shared final phase in `ah_credentials::config::effective_policy_from_resolutions`.
+- Proxy-side selection, limit book and settings: [crates/llm-api-proxy/src/remote/selection.rs](../crates/llm-api-proxy/src/remote/selection.rs);
+  the registry glue in `RegistryCredentialSource::select`
+  ([injection.rs](../crates/llm-api-proxy/src/remote/injection.rs)).
+- Durable binding, affinity records, live load, events:
+  [crates/llm-api-proxy/src/remote/capture.rs](../crates/llm-api-proxy/src/remote/capture.rs).
+- Replay on a fault: `UpstreamRequestHooks::replay_decision` in
+  [crates/llm-api-proxy/src/mitm.rs](../crates/llm-api-proxy/src/mitm.rs),
+  decided by `ConnectionInjection` (injection.rs).
+- Device: `agent::repo_llm_policy::resolve_launch_remote_policy` and
+  `agent::remote_llm_proxy::open_capture_session` in `ah-cli`.
+
+## Key Integration Tests
+
+[crates/llm-api-proxy/tests/remote_account_selection.rs](../crates/llm-api-proxy/tests/remote_account_selection.rs),
+against the real `serve-remote` binary and simulated providers:
+
+- `twelve_sessions_spread_over_three_accounts_within_the_cap`: 12 sessions,
+  3 accounts, cap 4: four each; a 13th takes the load fallback.
+- `concurrent_openings_stay_within_the_cap`: the same 12 sessions opened at
+  once still spread four each.
+- `a_session_keeps_its_account_across_requests_restart_and_continuations`:
+  across requests, a proxy restart, a new capture session of the same AH
+  session (crash restore, `switch-os`) and a fork's hint.
+- `a_named_account_wins_but_not_outside_the_policy`.
+- `a_governed_session_gets_only_permitted_accounts`, with a policy that
+  admits some proxy accounts, and the policy error when it admits none.
+- `a_limit_is_waited_out_or_switched_inside_the_policy`: a near reset held
+  and replayed on the same account, a far reset switched to the permitted
+  alternate and never to the forbidden one, and the session's later requests
+  and its affinity record on the alternate, and a named session never
+  switched.
+- `a_session_without_policy_uses_scored_selection`.
+
+End to end, `e2e_remote_proxy_serves_a_governed_session_within_its_policy`
+(`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`): `ah agent start` in a
+repository whose policy admits only the proxy host's team account is served
+by it (not by the host's default), on a device with no permitted account of
+its own; a policy admitting none fails the launch with the policy error and
+no provider request.
+
+Unit tests: `portable_policy_evaluates_like_the_local_resolver`
+(`ah_credentials::config`; the portable form is the same whatever accounts
+the device has, and its evaluation equals the local resolver's),
+`remote_policy.rs`, `remote/selection.rs` (choice order, tiers, fallback,
+limit book, settings), `remote/capture.rs`
+(`bindings_are_durable_and_counted_as_live_load`), and on the device
+`test_remote_launch_policy_is_sent_whatever_accounts_the_device_has` and
+`capture_session_requests_carry_the_policy_and_the_affinity_hint`.
+
+## Decisions
+
+The index of every decision is in
+[Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+
+- **Q33. Proxy-side selection replaces the configured default.** _Resolved
+  (2026-10-23):_ an unnamed capture session gets its account from the
+  scored selection over the proxy host's accounts with fleet-wide live load
+  (every device's sessions), the per-account cap of
+  `[credentials.selection]`, the registry's health back-off and the limit
+  book; `default-accounts` becomes a preference tier. Load never refuses
+  (load fallback). Rationale: one default per agent concentrates every
+  device on one account, and no rollover is possible without a choice.
+- **Q34. Affinity key and precedence.** _Resolved:_ named account, then the
+  proxy's affinity record for `(agent, ah_session_id)`, then the device's
+  `associated_account` hint, then selection. Rationale: the AH session id is
+  what crash restore and `switch-os` preserve (RAR4), and the proxy's record
+  follows its own switches while the device row does not; a fork has a new
+  id, which only the hint carries.
+- **Q35. The policy travels in portable form.** _Resolved:_ per governed
+  repository its providers and account-token sets, plus preferred tokens,
+  evaluated by the proxy host against its own accounts with the local
+  resolver's final phase. Rationale: the device's evaluated policy names the
+  device's accounts, which are not the proxy host's; repositories still
+  carry no personal labels (RAR-AREQ2).
+- **Q36. The device's policy narrows and is trusted as such.** _Resolved:_
+  the token-authenticated device could already name any account, so the
+  policy can only narrow what the token permits; the proxy refuses only on
+  an empty intersection, with `disjoint-repository-llm-policy`, which never
+  falls back to a direct launch.
+- **Q37. Runtime switching and wait-out replay on the proxy.** _Resolved:_
+  the local decision rule (`decide_rate_limit_action`) with the proxy host's
+  threshold; a hold replays on the same account, a switch re-binds the
+  capture session durably and replays; a park passes the `429` on because
+  the proxy cannot reach the device's daemon; named sessions never switch.
+- **Q38. Telemetry in memory until AL17.** _Resolved:_ the limit headers the
+  proxy sees feed an in-memory limit book and a limit back-off used by
+  selection and the switcher; nothing is persisted or reported yet.

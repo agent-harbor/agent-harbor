@@ -34,12 +34,48 @@ pub(crate) fn resolve_preferred_binary(
     binary_name: &str,
     override_env_var: &str,
 ) -> ResolvedBinary {
+    resolve_preferred_binary_in(binary_name, &BinaryLookup::of_process(override_env_var))
+}
+
+/// What [`resolve_preferred_binary`] consults: the override variable's value,
+/// the real user home and `PATH`. Production reads them from the process
+/// ([`Self::of_process`]); tests hand them in, because the process
+/// environment is shared by every test of the crate, and a `PATH` narrowed to
+/// a test's stubs would break every other test's spawn of a bare `sh` meanwhile.
+#[derive(Clone, Debug)]
+struct BinaryLookup {
+    override_value: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    path: Option<std::ffi::OsString>,
+}
+
+impl BinaryLookup {
+    fn of_process(override_env_var: &str) -> Self {
+        Self {
+            override_value: std::env::var_os(override_env_var),
+            home: ah_core::resolve_real_user_home(),
+            path: std::env::var_os("PATH"),
+        }
+    }
+
+    /// Every executable named `binary_name` on [`Self::path`], in order.
+    fn which_all(&self, binary_name: &str) -> Vec<PathBuf> {
+        let Ok(cwd) = std::env::current_dir() else {
+            return Vec::new();
+        };
+        which::which_in_all(binary_name, self.path.as_ref(), cwd)
+            .map(Iterator::collect)
+            .unwrap_or_default()
+    }
+}
+
+fn resolve_preferred_binary_in(binary_name: &str, lookup: &BinaryLookup) -> ResolvedBinary {
     // 1. Explicit environment variable override takes highest priority.
-    if let Some(value) = std::env::var_os(override_env_var) {
+    if let Some(value) = &lookup.override_value {
         let value = value.to_string_lossy();
         let trimmed = value.trim();
         if !trimmed.is_empty() {
-            let expanded = expand_tilde(trimmed);
+            let expanded = expand_tilde(trimmed, lookup.home.as_deref());
             return ResolvedBinary {
                 path: expanded.to_string_lossy().to_string(),
                 source: ResolvedBinarySource::EnvOverride,
@@ -50,8 +86,8 @@ pub(crate) fn resolve_preferred_binary(
     // 2. Check user-preferred directories FIRST (e.g., ~/.local/bin, ~/.cargo/bin).
     //    This ensures locally-installed binaries are preferred over Nix devshell
     //    versions even when the Nix binary is on PATH.
-    if let Some(home) = ah_core::resolve_real_user_home() {
-        for candidate_dir in preferred_user_bin_dirs(&home) {
+    if let Some(home) = &lookup.home {
+        for candidate_dir in preferred_user_bin_dirs(home) {
             let candidate = candidate_dir.join(binary_name);
             if is_executable_candidate(&candidate) {
                 return ResolvedBinary {
@@ -77,7 +113,7 @@ pub(crate) fn resolve_preferred_binary(
     // 3. For Codex specifically, do version-aware PATH resolution to pick the
     //    highest version available (preferring non-Nix binaries when available).
     if binary_name.eq_ignore_ascii_case("codex") {
-        if let Some(path) = resolve_latest_codex_on_path(binary_name) {
+        if let Some(path) = resolve_latest_codex_on_path(binary_name, lookup) {
             return ResolvedBinary {
                 path,
                 source: ResolvedBinarySource::Path,
@@ -86,8 +122,11 @@ pub(crate) fn resolve_preferred_binary(
     }
 
     // 4. Fall back to standard PATH lookup.
-    let binary_path =
-        which::which(binary_name).ok().and_then(|p| p.to_str().map(|s| s.to_string()));
+    let binary_path = lookup
+        .which_all(binary_name)
+        .into_iter()
+        .next()
+        .and_then(|p| p.to_str().map(|s| s.to_string()));
     if let Some(path) = binary_path {
         return ResolvedBinary {
             path,
@@ -325,11 +364,11 @@ fn is_node_interpreter(path: &Path) -> bool {
         .is_some_and(|stem| stem.eq_ignore_ascii_case("node"))
 }
 
-fn resolve_latest_codex_on_path(binary_name: &str) -> Option<String> {
+fn resolve_latest_codex_on_path(binary_name: &str, lookup: &BinaryLookup) -> Option<String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
 
-    for candidate in which::which_all(binary_name).ok()? {
+    for candidate in lookup.which_all(binary_name) {
         if seen.insert(candidate.clone()) {
             candidates.push(candidate);
         }
@@ -422,8 +461,46 @@ where
     best.map(|(_, index)| index)
 }
 
+/// How long a candidate's `--version` may take while choosing among several
+/// installed binaries. The version only ranks candidates, so a slow one is not
+/// waited on for long: a native build answers in milliseconds and an npm shim
+/// in a second or two on a cold cache.
+const RESOLUTION_VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 fn read_semver_triplet(binary_path: &Path) -> Option<(u64, u64, u64)> {
-    let output = std::process::Command::new(binary_path).arg("--version").output().ok()?;
+    read_semver_triplet_within(binary_path, RESOLUTION_VERSION_PROBE_TIMEOUT)
+}
+
+/// The `X.Y.Z` a candidate's `--version` reports, or `None` when its version is
+/// unknown.
+///
+/// The probe is bounded by `timeout` and killed, with its process group, when
+/// it does not answer ([`ah_proc_contain::bounded_output::output_within`]):
+/// an unbounded probe of a binary whose `--version` never returns (observed
+/// with a Homebrew `codex`) hung every launch that resolved it. A candidate
+/// whose probe fails or times out is ranked as "version unknown" — resolution
+/// does not stop on it — and a warning names the binary and the reason, so
+/// the hung install is visible rather than silently skipped.
+fn read_semver_triplet_within(
+    binary_path: &Path,
+    timeout: std::time::Duration,
+) -> Option<(u64, u64, u64)> {
+    let mut command = std::process::Command::new(binary_path);
+    command.arg("--version");
+    let output = match ah_proc_contain::bounded_output::output_within(command, timeout) {
+        Ok(output) => output,
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-agents",
+                operation = "binary_resolution_version_probe",
+                binary = %binary_path.display(),
+                timeout_secs = timeout.as_secs_f64(),
+                "`{} --version` gave no answer ({error}); ranking the candidate as version unknown",
+                binary_path.display()
+            );
+            return None;
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -456,15 +533,15 @@ fn preferred_user_bin_dirs(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
-fn expand_tilde(value: &str) -> PathBuf {
+fn expand_tilde(value: &str, home: Option<&Path>) -> PathBuf {
     if value == "~" {
-        if let Some(home) = ah_core::resolve_real_user_home() {
-            return home;
+        if let Some(home) = home {
+            return home.to_path_buf();
         }
     }
 
     if let Some(stripped) = value.strip_prefix("~/") {
-        if let Some(home) = ah_core::resolve_real_user_home() {
+        if let Some(home) = home {
             return home.join(stripped);
         }
     }
@@ -496,11 +573,59 @@ fn is_executable_candidate(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::EnvVarGuard;
-    use serial_test::serial;
     use std::io::Write;
     use std::time::SystemTime;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    fn write_probe_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        ah_test_process_tree::write_executable(&path, body).expect("write script");
+        path
+    }
+
+    /// A binary that answers `--version` is read normally.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn version_probe_reads_a_responsive_binary() {
+        let dir = TempDir::new().expect("tempdir");
+        let bin = write_probe_script(dir.path(), "mytool", "#!/bin/sh\necho 'mytool 4.5.6'\n");
+        assert_eq!(read_semver_triplet(&bin), Some((4, 5, 6)));
+    }
+
+    /// Regression: a binary that hangs on `--version` must not hang the probe.
+    /// It is killed at the timeout and treated as "version unknown", and the
+    /// probe returns promptly rather than waiting forever. Uses `exec` so the
+    /// killed child is the `sleep` itself, leaving no orphan.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn version_probe_times_out_on_a_hanging_binary_instead_of_blocking() {
+        let dir = TempDir::new().expect("tempdir");
+        let bin = write_probe_script(dir.path(), "hang", "#!/bin/sh\nexec sleep 30\n");
+        let start = std::time::Instant::now();
+        let result = read_semver_triplet_within(&bin, std::time::Duration::from_millis(200));
+        let elapsed = start.elapsed();
+        assert_eq!(
+            result, None,
+            "a hanging probe must be treated as version-unknown"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "the probe must return soon after its timeout, took {elapsed:?}"
+        );
+    }
+
+    /// A binary that cannot be spawned is simply "version unknown", not a panic.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn version_probe_reports_unknown_for_a_missing_binary() {
+        assert_eq!(
+            read_semver_triplet(Path::new("/nonexistent/ah-no-such-binary")),
+            None
+        );
+    }
 
     fn create_test_log(test_name: &str) -> (std::fs::File, PathBuf) {
         let mut dir = std::env::temp_dir();
@@ -528,21 +653,14 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create parent dir");
         }
-        std::fs::write(path, "#!/bin/sh\nexit 0\n").expect("write stub");
-        let mut perms = std::fs::metadata(path).expect("stat").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).expect("chmod");
+        ah_test_process_tree::write_executable(path, "#!/bin/sh\nexit 0\n").expect("write stub");
     }
 
     #[cfg(unix)]
     fn write_codex_executable(path: &Path, version: &str) {
-        use std::os::unix::fs::PermissionsExt;
-
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create parent dir");
         }
@@ -551,23 +669,22 @@ mod tests {
             "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"codex-cli {}\"\n  exit 0\nfi\nexit 0\n",
             version
         );
-        std::fs::write(path, script).expect("write codex stub");
-        let mut perms = std::fs::metadata(path).expect("stat").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).expect("chmod");
+        ah_test_process_tree::write_executable(path, script).expect("write codex stub");
     }
 
     #[test]
-    #[serial]
+    #[serial_test::parallel(env)]
     fn uses_env_override_and_expands_tilde() {
         let (mut log, log_path) = create_test_log("uses_env_override_and_expands_tilde");
 
         let home = TempDir::new().expect("temp home");
-        let _home_guard = EnvVarGuard::set_home(home.path());
+        let lookup = BinaryLookup {
+            override_value: Some("~/bin/codex-custom".into()),
+            home: Some(home.path().to_path_buf()),
+            path: None,
+        };
 
-        let _override_guard = EnvVarGuard::set("AH_CODEX_BINARY", "~/bin/codex-custom");
-
-        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
         writeln!(log, "Resolved: {:?}", resolved).ok();
 
         let expected = home.path().join("bin").join("codex-custom");
@@ -587,14 +704,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
+    #[serial_test::parallel(env)]
     fn codex_prefers_highest_version_on_path() {
         let (mut log, log_path) = create_test_log("codex_prefers_highest_version_on_path");
 
         let home = TempDir::new().expect("temp home");
-        let _home_guard = EnvVarGuard::set_home(home.path());
-        let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
-        let _nix_guard = EnvVarGuard::remove("IN_NIX_SHELL");
 
         let old_dir = TempDir::new().expect("old path dir");
         let old_codex = old_dir.path().join("codex");
@@ -607,9 +721,13 @@ mod tests {
         // Intentionally put the older Codex first in PATH to verify version-based
         // selection rather than first-hit ordering.
         let joined = std::env::join_paths([old_dir.path(), new_dir.path()]).expect("join PATH");
-        let _path_guard = EnvVarGuard::set("PATH", joined);
+        let lookup = BinaryLookup {
+            override_value: None,
+            home: Some(home.path().to_path_buf()),
+            path: Some(joined),
+        };
 
-        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
         writeln!(log, "Resolved: {:?}", resolved).ok();
 
         assert_eq!(
@@ -628,15 +746,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
+    #[serial_test::parallel(env)]
     fn codex_prefers_user_local_bin_over_nix_store() {
         let (mut log, log_path) = create_test_log("codex_prefers_user_local_bin_over_nix_store");
 
         let home = TempDir::new().expect("temp home");
-        let _home_guard = EnvVarGuard::set_home(home.path());
-        let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
-        // Even inside a nix shell, local installs should be preferred.
-        let _nix_guard = EnvVarGuard::set("IN_NIX_SHELL", "1");
 
         // Put a codex in the user-preferred directory (~/.local/bin)
         let local_bin = home.path().join(".local").join("bin");
@@ -650,9 +764,13 @@ mod tests {
 
         // Only nix Codex is on PATH; local install is in user-preferred dir.
         let joined = std::env::join_paths([&nix_bin]).expect("join PATH");
-        let _path_guard = EnvVarGuard::set("PATH", joined);
+        let lookup = BinaryLookup {
+            override_value: None,
+            home: Some(home.path().to_path_buf()),
+            path: Some(joined),
+        };
 
-        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
         writeln!(log, "Resolved: {:?}", resolved).ok();
 
         assert_eq!(
@@ -671,15 +789,12 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
+    #[serial_test::parallel(env)]
     fn codex_falls_back_to_nix_store_when_no_local_install() {
         let (mut log, log_path) =
             create_test_log("codex_falls_back_to_nix_store_when_no_local_install");
 
         let home = TempDir::new().expect("temp home");
-        let _home_guard = EnvVarGuard::set_home(home.path());
-        let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
-        let _nix_guard = EnvVarGuard::set("IN_NIX_SHELL", "1");
 
         // Only provide a nix-store Codex (no local install).
         let nix_root = TempDir::new().expect("nix path root");
@@ -688,9 +803,13 @@ mod tests {
         write_codex_executable(&nix_codex, "0.64.0");
 
         let joined = std::env::join_paths([&nix_bin]).expect("join PATH");
-        let _path_guard = EnvVarGuard::set("PATH", joined);
+        let lookup = BinaryLookup {
+            override_value: None,
+            home: Some(home.path().to_path_buf()),
+            path: Some(joined),
+        };
 
-        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
         writeln!(log, "Resolved: {:?}", resolved).ok();
 
         assert_eq!(
@@ -709,22 +828,24 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial]
+    #[serial_test::parallel(env)]
     fn falls_back_to_path_when_no_user_candidate() {
         let (mut log, log_path) = create_test_log("falls_back_to_path_when_no_user_candidate");
 
         let home = TempDir::new().expect("temp home");
-        let _home_guard = EnvVarGuard::set_home(home.path());
-        let _override_guard = EnvVarGuard::remove("AH_CODEX_BINARY");
 
         let path_dir = TempDir::new().expect("temp path dir");
         let path_codex = path_dir.path().join("codex");
         write_executable(&path_codex);
 
         let joined = std::env::join_paths([path_dir.path()]).expect("join PATH");
-        let _path_guard = EnvVarGuard::set("PATH", joined);
+        let lookup = BinaryLookup {
+            override_value: None,
+            home: Some(home.path().to_path_buf()),
+            path: Some(joined),
+        };
 
-        let resolved = resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
         writeln!(log, "Resolved: {:?}", resolved).ok();
 
         assert_eq!(
@@ -782,6 +903,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// must be node-wrapped rather than spawned directly — nothing can exec a
     /// bare `.js`.
     #[test]
+    #[serial_test::parallel(env)]
     fn node_wraps_a_javascript_entry_point() {
         let dir = TempDir::new().expect("tempdir");
         let js_entry =
@@ -803,6 +925,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// CVE-2024-24576 mitigation), which is exactly how the per-version qwen /
     /// gemini / copilot agreement cells failed.
     #[test]
+    #[serial_test::parallel(env)]
     fn node_wraps_npm_launcher_shims() {
         let dir = TempDir::new().expect("tempdir");
         let js_entry =
@@ -833,6 +956,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// and Rust rejects any argument containing CR/LF. The shim names its
     /// interpreter and JS entry outright, so it must resolve to `node <entry>`.
     #[test]
+    #[serial_test::parallel(env)]
     fn node_wraps_a_toolchain_batch_launcher_naming_its_interpreter() {
         let dir = TempDir::new().expect("tempdir");
         let node = dir.path().join("node").join("node.exe");
@@ -874,6 +998,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// interpreter is not a shim we understand, so it must be left alone rather
     /// than silently rewritten into a `node` launch.
     #[test]
+    #[serial_test::parallel(env)]
     fn batch_launcher_without_an_interpreter_is_not_node_wrapped() {
         let dir = TempDir::new().expect("tempdir");
         let js_entry = dir.path().join("tool.js");
@@ -895,6 +1020,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// Native agent binaries (codex, goose, opencode, grok, cursor) must be
     /// spawned untouched — the node-wrap is strictly an npm-layout affordance.
     #[test]
+    #[serial_test::parallel(env)]
     fn native_binaries_are_not_node_wrapped() {
         let dir = TempDir::new().expect("tempdir");
         let native = dir.path().join(if cfg!(windows) { "codex.exe" } else { "codex" });
@@ -914,6 +1040,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// against the launching process's own PATH would pin the wrong build.
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn resolves_a_cmd_only_agent_by_name_against_the_child_path() {
         let dir = TempDir::new().expect("tempdir");
         let node = dir.path().join("node.exe");
@@ -953,6 +1080,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// caller spawns exactly what it was handed. This is what keeps the recorder
     /// change inert for every native agent, and on Unix generally.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_native_executable_command_is_left_untouched() {
         let dir = TempDir::new().expect("tempdir");
         let native = dir.path().join(if cfg!(windows) { "codex.exe" } else { "codex" });
@@ -975,6 +1103,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// A shim shape we cannot parse (or whose target is missing) must degrade to
     /// "spawn the path as-is", never to a hard failure or a bogus node target.
     #[test]
+    #[serial_test::parallel(env)]
     fn unparseable_shim_falls_through_to_the_raw_path() {
         let dir = TempDir::new().expect("tempdir");
         let bin_dir = dir.path().join("node_modules").join(".bin");
@@ -988,5 +1117,139 @@ exec node  "$basedir/../{package}/{entry}" "$@"
         std::fs::write(&dangling, "\"%dp0%\\..\\gone\\missing.js\" %*\r\n")
             .expect("write dangling shim");
         assert!(node_wrap_target(&dangling).is_none());
+    }
+
+    /// A `--version` stand-in that never answers: it starts a payload (as an
+    /// npm shim would), records the payload's PID in `pid_file` and waits on
+    /// it. Any other invocation exits at once.
+    #[cfg(unix)]
+    fn write_hung_version_executable(path: &Path, pid_file: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  sleep 600 &\n  echo $! > '{}'\n  wait\nfi\nexit 0\n",
+            pid_file.display()
+        );
+        ah_test_process_tree::write_executable(path, script).expect("write hung stub");
+        // Run it once, so the first-exec cost of a new file (macOS scans it
+        // before it runs, which can outlast a short probe limit) is not
+        // charged to the probe under test.
+        let status = std::process::Command::new(path)
+            .arg("warm-up")
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("run the stand-in once");
+        assert!(
+            status.success(),
+            "the stand-in's warm-up run failed: {status}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(pid_file: &Path) -> i32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                return pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stand-in never started its payload"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_process_gone(pid: i32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // SAFETY: signal 0 only checks for the process's existence.
+        while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // SAFETY: as above.
+        assert!(
+            unsafe { libc::kill(pid, 0) } != 0,
+            "the hung probe's payload {pid} outlived the probe"
+        );
+    }
+
+    /// A candidate whose `--version` never answers (a Homebrew `codex` was
+    /// observed doing so) must not hang resolution: its probe is killed with
+    /// its payload, its version is unknown, and the candidate whose version is
+    /// known is chosen.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn codex_resolution_is_bounded_when_a_candidates_version_probe_hangs() {
+        let home = TempDir::new().expect("temp home");
+        let hung_dir = TempDir::new().expect("hung path dir");
+        let pid_file = hung_dir.path().join("payload.pid");
+        let hung_codex = hung_dir.path().join("bin").join("codex");
+        write_hung_version_executable(&hung_codex, &pid_file);
+        let good_dir = TempDir::new().expect("good path dir");
+        let good_codex = good_dir.path().join("codex");
+        write_codex_executable(&good_codex, "0.98.0");
+
+        let joined = std::env::join_paths([hung_codex.parent().expect("bin dir"), good_dir.path()])
+            .expect("join PATH");
+        let lookup = BinaryLookup {
+            override_value: None,
+            home: Some(home.path().to_path_buf()),
+            path: Some(joined),
+        };
+
+        let started = std::time::Instant::now();
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < RESOLUTION_VERSION_PROBE_TIMEOUT + std::time::Duration::from_secs(10),
+            "resolution took {elapsed:?} with a hung candidate"
+        );
+        assert_eq!(resolved.path, good_codex.to_string_lossy());
+        assert_eq!(resolved.source, ResolvedBinarySource::Path);
+        assert_process_gone(wait_for_pid_file(&pid_file));
+    }
+
+    /// The probe itself returns "version unknown" at its limit and kills the
+    /// stand-in's payload.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_hung_version_probe_is_unknown_at_its_limit() {
+        // The 500 ms limit can kill the stand-in's shell on a loaded host
+        // before it has started its payload, and the pid file is then never
+        // written. Such an attempt says nothing about the payload, so another
+        // stand-in is tried; every attempt makes the probe's own assertions.
+        const ATTEMPTS: usize = 5;
+        for _ in 0..ATTEMPTS {
+            let dir = TempDir::new().expect("tempdir");
+            let pid_file = dir.path().join("payload.pid");
+            let hung = dir.path().join("codex");
+            write_hung_version_executable(&hung, &pid_file);
+
+            let started = std::time::Instant::now();
+            let version = read_semver_triplet_within(&hung, std::time::Duration::from_millis(500));
+            let elapsed = started.elapsed();
+
+            assert_eq!(version, None);
+            assert!(
+                elapsed < std::time::Duration::from_secs(10),
+                "the probe took {elapsed:?}"
+            );
+            let recorded = std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok());
+            if let Some(pid) = recorded {
+                assert_process_gone(pid);
+                return;
+            }
+        }
+        panic!("in {ATTEMPTS} attempts the probe never let the stand-in start its payload");
     }
 }

@@ -43,6 +43,11 @@ const GENEROUS_BACKSTOP: Duration = Duration::from_secs(60);
 /// regression to timeout-driven detection cannot pass.
 const PROMPT: Duration = Duration::from_secs(15);
 
+/// Past the first two steps of `DaemonSessionClient`'s own backoff ladder
+/// (100 and 200 ms), and well inside the cost of a failed discovery (over
+/// 1.5 s).
+const PAST_THE_LADDERS_FIRST_STEPS: Duration = Duration::from_millis(400);
+
 /// Argv for a child that exits immediately without signalling readiness.
 fn immediately_exiting_child() -> Vec<OsString> {
     if cfg!(windows) {
@@ -175,5 +180,108 @@ async fn recorder_does_not_repeat_discovery_for_every_queued_event() {
     assert!(
         rest < Duration::from_secs(2),
         "sends inside the backoff window must return immediately, took {rest:?}"
+    );
+}
+
+/// A recorder whose launcher already failed to start the daemon does not run
+/// the same failing discovery again before its first event — the foreground
+/// launch used to wait for an unstartable daemon twice (once to register its
+/// session row, once more in its recorder) — for as long as that failure cost,
+/// not merely for the client's own first backoff step: a send made 400 ms
+/// later (past the 100 and 200 ms steps, inside the failure's 1.5 s or more)
+/// is still cheap. Once the window has passed it retries, so a daemon that
+/// comes up later is used (that the events queued meanwhile then reach it is
+/// `deferred_recorder_delivers_queued_events_to_a_daemon_that_comes_up_later`
+/// in `ah-cli/tests/daemon_reconnect.rs`).
+///
+/// Control: a client that was not told pays for discovery on its first send,
+/// so the cheap sends are the deferral at work.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#lifecycle
+#[tokio::test]
+async fn recorder_told_of_a_failed_discovery_does_not_repeat_it() {
+    use ah_rest_api_contract::types::SessionStatus;
+    use ah_server::recorder::DaemonSessionClient;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let open = || {
+        DaemonSessionClient::open(
+            "session-under-test".to_string(),
+            dir.path().join("server.pid"),
+            dir.path().join("control.sock"),
+            immediately_exiting_child(),
+            std::env::vars_os().collect(),
+        )
+    };
+    let status_event =
+        |at: u64| ah_rest_api_contract::types::SessionEvent::status(SessionStatus::Running, at);
+
+    // The launcher's attempt, which fails and says how long it took.
+    let mut opts = EnsureDaemonOptions::new(
+        dir.path().join("server.pid"),
+        dir.path().join("control.sock"),
+    );
+    opts.spawn_args = immediately_exiting_child();
+    opts.overall_timeout = GENEROUS_BACKSTOP;
+    let launcher_started = Instant::now();
+    assert!(
+        ensure_daemon_running(opts).await.is_err(),
+        "the launcher's discovery fails: the daemon exits before it is ready"
+    );
+    let launcher_cost = launcher_started.elapsed();
+    // The respawn ladder alone sleeps 100 + 200 + 400 + 800 ms, so a failed
+    // discovery costs at least 1.5 s; the sends below wait less than a third
+    // of that, so they fall inside a window sized to the failure.
+    assert!(
+        launcher_cost > Duration::from_secs(1),
+        "the failed discovery is expected to cost over a second, took {launcher_cost:?}"
+    );
+
+    // Told: every send and the close return without a discovery — including a
+    // send made after the client's own backoff ladder would have let it retry
+    // (its first steps are 100 and 200 ms) but still inside the failed
+    // discovery's cost, which is what the window is sized to.
+    let mut told = open();
+    told.defer_discovery_after_failure(launcher_cost);
+    assert!(told.send(status_event(1)).await.is_err());
+    tokio::time::sleep(PAST_THE_LADDERS_FIRST_STEPS).await;
+    let told_started = Instant::now();
+    assert!(
+        told.send(status_event(2)).await.is_err(),
+        "the daemon is still unreachable"
+    );
+    let _ = told.close().await;
+    let told_cost = told_started.elapsed();
+    assert!(
+        told_cost < Duration::from_millis(250),
+        "a recorder told of the failure must not repeat the discovery inside the failure's \
+         cost ({launcher_cost:?}), even {PAST_THE_LADDERS_FIRST_STEPS:?} later: its send and \
+         close took {told_cost:?}"
+    );
+
+    // Not told (control): the first send runs the discovery.
+    let mut untold = open();
+    let untold_started = Instant::now();
+    let _ = untold.send(status_event(1)).await;
+    let untold_cost = untold_started.elapsed();
+    assert!(
+        untold_cost > Duration::from_millis(50),
+        "a recorder that was not told runs discovery on its first send, but it took only \
+         {untold_cost:?}"
+    );
+
+    // The deferral is a window, not a verdict: once it has passed, a send
+    // attempts discovery again.
+    let mut later = open();
+    later.defer_discovery_after_failure(Duration::from_millis(1));
+    assert!(later.send(status_event(1)).await.is_err());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let retry_started = Instant::now();
+    let _ = later.send(status_event(2)).await;
+    let retry_cost = retry_started.elapsed();
+    assert!(
+        retry_cost > Duration::from_millis(50),
+        "after the window a send must attempt discovery again, but it took only {retry_cost:?}"
     );
 }

@@ -73,6 +73,7 @@ fn device_token<'a>(
         user_id: Some("user-1"),
         created_at: now,
         expires_at: Some(now + 60_000),
+        scopes: "",
     }
 }
 
@@ -107,6 +108,7 @@ async fn exercise(log: &mut TestLog, db: &Database) {
             user_id: None,
             created_at: now,
             expires_at: None,
+            scopes: "",
         })
         .await
         .expect("insert service token");
@@ -237,6 +239,7 @@ async fn exercise(log: &mut TestLog, db: &Database) {
                 user_id: None,
                 created_at: now,
                 expires_at: None,
+                scopes: "",
             })
             .await
             .is_err(),
@@ -254,6 +257,7 @@ async fn exercise(log: &mut TestLog, db: &Database) {
         name_constraints: r#"{"permitted_dns":["api.anthropic.com"]}"#.into(),
         service_token_id: id_s.clone(),
         updated_at: now,
+        custody: None,
     };
     store.upsert_registration(&registration).await.expect("push");
     assert_eq!(
@@ -263,6 +267,9 @@ async fn exercise(log: &mut TestLog, db: &Database) {
     registration.ca_sha256 = digest("ca-2");
     registration.rotated_at = "2026-10-17T11:00:00Z".into();
     registration.updated_at = now + 1;
+    // The custody fields arrive with a later push and round-trip verbatim.
+    registration.custody =
+        Some(r#"{"vault_device":"0a1b","vault_fingerprint":"ff","held_accounts":[]}"#.into());
     store.upsert_registration(&registration).await.expect("push again");
     assert_eq!(
         store.registration(&org).await.expect("read").as_ref(),

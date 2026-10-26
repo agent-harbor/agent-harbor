@@ -204,27 +204,39 @@ mod tests {
     use super::*;
     use crate::notification_capability::notification_capability;
     use ah_core::AgentType;
+    use ah_test_paths::platform_absolute as absolute;
+
+    /// The daemon database the binding names: a path that needs quoting,
+    /// absolute on the platform the tests run on.
+    fn database() -> String {
+        absolute("/var/lib/ah home/daemon.sqlite")
+    }
 
     fn binding() -> HookBinding {
-        HookBinding::new("ses-a b", "/var/lib/ah home/daemon.sqlite")
+        HookBinding::new("ses-a b", database())
             .and_then(|binding| binding.with_tenant("org-a"))
             .expect("bindable")
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_command_names_the_session_and_database_and_runs_as_the_sessions_own_reader() {
         let command = monitor_command(Path::new("/opt/ah/bin/ah"), &binding());
         assert_eq!(
             command,
-            "AH_SESSION_ID='ses-a b' /opt/ah/bin/ah agent monitor '--session=ses-a b' \
-             '--database=/var/lib/ah home/daemon.sqlite'"
+            format!(
+                "AH_SESSION_ID='ses-a b' /opt/ah/bin/ah agent monitor '--session=ses-a b' \
+                 '--database={}'",
+                database()
+            )
         );
         let words = shell_words::split(&command).expect("the command is valid shell");
         assert_eq!(words[0], "AH_SESSION_ID=ses-a b");
-        assert_eq!(words[5], "--database=/var/lib/ah home/daemon.sqlite");
+        assert_eq!(words[5], format!("--database={}", database()));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_verified_stream_tool_yields_a_bootstrap() {
         let ah = Path::new("/opt/ah/bin/ah");
         let verified = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));
@@ -256,8 +268,7 @@ mod tests {
             monitor_bootstrap_spec(&no_tool, ah, &binding(), None, None),
             None
         );
-        let no_org =
-            HookBinding::new("ses-a b", "/var/lib/ah home/daemon.sqlite").expect("binding");
+        let no_org = HookBinding::new("ses-a b", database()).expect("binding");
         assert_eq!(
             monitor_bootstrap_spec(&verified, ah, &no_org, None, None),
             None,
@@ -266,6 +277,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_launch_allows_exactly_the_bound_command_under_the_shell_tool() {
         let ah = Path::new("/opt/ah (beta)/bin/ah");
         let verified = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));
@@ -278,8 +290,11 @@ mod tests {
         let rule = launch.permission_allow_rule().expect("Claude Code checks Monitor under Bash");
         assert_eq!(
             rule,
-            "Bash(AH_SESSION_ID='ses-a b' '/opt/ah \\(beta\\)/bin/ah' agent monitor \
-             '--session=ses-a b' '--database=/var/lib/ah home/daemon.sqlite')"
+            format!(
+                "Bash(AH_SESSION_ID='ses-a b' '/opt/ah \\(beta\\)/bin/ah' agent monitor \
+                 '--session=ses-a b' '--database={}')",
+                database()
+            )
         );
         assert!(
             !rule.contains(":*") && !rule.contains('*'),

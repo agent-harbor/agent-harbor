@@ -24,7 +24,11 @@ regex = "1"
 schemars = { version = "0.8", features = ["chrono"] }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_bytes = "0.11"
-serde_json = { workspace = true }
+# `float_roundtrip`: parse every decimal to the nearest double, as JavaScript
+# and Python do. Without it serde_json's fast path lands on a neighbouring
+# double for some inputs (`8.1499e-21`), and a workflow definition's canonical
+# bytes and digest would differ between the server and the SDKs.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 sha2 = { workspace = true }
 
 # Aliases for SSZ crates (matching recorder pattern)
@@ -37,6 +41,10 @@ uuid = { version = "1.0", features = ["v4", "serde"] }
 validator = { version = "0.18", features = ["derive"] }
 
 [dev-dependencies]
+ci-skip-tracker = { workspace = true }
 jsonschema = "0.29"
+# Checks that the version requirements a workflow graph accepts are exactly the
+# ones `semver::VersionReq` prints (`workflow_graph::is_canonical_version_req`).
+semver = "1"
 ssz = { package = "ethereum_ssz", version = "0.8" }
 tokio = { workspace = true }

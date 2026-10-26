@@ -1,0 +1,106 @@
+#+TITLE: macOS serves no environment for any process but the caller, so the =AH_SESSION_ID= sweep matches nothing there
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: darwin library-unit shard, measured locally on m3 (macOS 26.5.1 / Darwin 25.5.0); the test has never passed on any macOS
+  :area: crates/ah-proc-inspect/src/macos/libproc/procargs.rs (=process_env_var=); crates/ah-background-proc/src/lease.rs (=owner_is_live_session_process=, =reap_by_session_tag=)
+  :spec: specs/Agent-Anti-Halting.md § "Cleanup Safety Guarantees" item 3
+  :END:
+
+* Measured
+
+  Through the crate's own =process_env_var=, on Darwin 25.5.0:
+
+  | subject                               | =PATH=                  | a marker the process was spawned with |
+  |---------------------------------------+-------------------------+---------------------------------------|
+  | this process (=std::process::id()=)   | =Ok(Some(11373 bytes))= | n/a                                   |
+  | a spawned =/bin/sleep=, same uid      | =Ok(None)=              | =Ok(None)=                            |
+
+  =HOME= for this process read back as =Ok(Some("/Users/zahary"))=, and an absent key as
+  =Ok(None)=, so *the =KERN_PROCARGS2= layout arithmetic is correct* -- this is not a parse
+  bug. The child's =PATH= is the decisive number: it certainly inherited one, and the read
+  *succeeded* and reported no such variable.
+
+  So macOS serves another process's =argv= to any same-uid reader but withholds its
+  ENVIRONMENT from every reader but the process itself, and it does so by serving a buffer
+  with no environment rather than by refusing. =Ok(None)= is therefore ambiguous for any
+  =pid= that is not the caller: "not tagged" and "cannot be read" are the same answer.
+
+* Why no test caught it
+
+  =a_live_process_s_own_variable_is_read_from_the_kernel= is the only coverage of this read.
+  Its doc comment says it reads "this test binary's *own* environment"; the body spawned
+  =/bin/sleep= and asserted the child's marker came back. *It could never pass on any
+  macOS* -- the implementation contradicted the comment above it.
+
+  Two hypotheses were tried and killed before the measurement above, both worth recording
+  because each was plausible:
+
+  - *A fork/exec race* -- =spawn= returns before =exec= completes, so the read would see the
+    parent's environment. Killed: a ten-second bounded poll still answered =Ok(None)=.
+  - *Apple platform-binary hardening*, the same drift that turned pointer authentication on
+    for =/bin/sh= in 26.5.1. Not supported: the restriction applies to a plain copy too, and
+    hardening would surface as a refusal, not as a successful empty read.
+
+* What it costs, per call site
+
+  Both callers are in =ah-background-proc/src/lease.rs=.
+
+  1. =reap_by_session_tag= maps =Ok(None) | Err(_) => false= and =continue=. On macOS every
+     reparented process reads as untagged, so *the crash-recovery sweep reaps nothing on
+     macOS*. It fails SAFE -- it never signals a process it has not positively identified --
+     but the feature is inert, and item 3 of the spec's "Cleanup Safety Guarantees" is not
+     delivered there. The code comment beside it ("another user's process answers with an
+     error here and is skipped") is right about a foreign process and wrong about every
+     process, which is what masked this.
+
+  2. =owner_is_live_session_process= is always =false= on macOS, which makes
+     =lease_verdict= answer =ReapBootIndependent=: *a live owner's lease is deleted*. Its
+     reachability is narrow and that matters -- =boot_match(None, None) = ThisBoot=, and
+     =current_boot_id()= is =None= on macOS by design (macOS start times are absolute, so
+     =(pid, start_time)= is trustworthy without a boot id). So the normal macOS path uses
+     the start-time liveness probe and never reaches this check. It is reached only for a
+     lease that carries a boot id on a host that has none -- a lease *copied from a Linux
+     host*, which is exactly the case =ReapBootIndependent='s own documentation contemplates.
+
+     There, that documentation's safety argument does not hold: it says "the =AH_SESSION_ID=
+     environment sweep reads the environment of a process that is alive right now and
+     matches the session exactly", and on macOS that sweep matches nothing. The lease is
+     removed, the owner may be alive, and the tag sweep that was supposed to cover what the
+     identity-pinned seeds would have reached covers nothing.
+
+  I first read this as "every lease on macOS", which was wrong, and the =(None, None)=
+  arm of =boot_match= is what makes it wrong. Worth stating because the two sites look
+  alike and only one is narrow.
+
+* Fixed here
+
+  Only the test and the documentation, because the rest is a policy question for
+  =ah-background-proc= and for the spec:
+
+  - =a_live_process_s_own_variable_is_read_from_the_kernel= now reads THIS process and
+    compares the kernel's copy of =PATH= against =std::env::var("PATH")=, which is a
+    stronger assertion than the old one (the true value, not merely a non-empty read) and
+    is the thing its doc comment always claimed to test.
+  - =process_env_var= now documents, at the function, that =Ok(None)= means "no such
+    variable" only when =pid= is the caller, and names both affected call sites.
+
+* Not fixed, and the options
+
+  Whether the sweep should keep failing closed on macOS is not mine to decide:
+
+  - *Leave it inert and say so* in =specs/Agent-Anti-Halting.md=, so item 3 is documented as
+    Linux-only rather than read as a cross-platform guarantee.
+  - *Make the ambiguity explicit* in =process_env_var='s type (a third answer, e.g.
+    =Unreadable=, distinct from =None=) so =reap_by_session_tag= can tell "not tagged" from
+    "cannot tell" and =owner_is_live_session_process= can refuse to reap on "cannot tell"
+    instead of treating it as "not this session". This is the one that would stop a live
+    owner's copied lease being deleted.
+  - *Tag by something readable across processes* -- the sweep's question is "is this orphan
+    of session X", and macOS will serve =argv= to a same-uid reader even when it withholds
+    the environment.
+
+  The second is the smallest change that removes the dangerous case; the third is the only
+  one that actually delivers item 3 on macOS.

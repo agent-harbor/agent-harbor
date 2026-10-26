@@ -217,5 +217,30 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.nixos-modules.follows = "nixos-modules";
     };
+
+    # GuiAssert — the desktop substrate (capture, OCR, accessibility tree,
+    # input, off-screen sessions) behind its frozen `guiassert-desktop/1` JSON
+    # contract. specs/Computer-Use/GuiAssert-Substrate.md makes it the desktop
+    # counterpart of gosti above: the thin Rust binding
+    # (`crates/ah-desktop-guiassert`) runs the `guiassert` CLI per verb or
+    # forwards the same argv to `guiassert serve`, and never links GuiAssert.
+    # Its packages are `guiassert` (every backend for the host OS) and
+    # `guiassert-fixture` (the same CLI on GuiAssert's deterministic fixture
+    # backend), which the hermetic `just test-guiassert-binding` gate runs
+    # against. `guiassert` is wired onto the `ah` runtime PATH (nix/packages.nix
+    # `guiassertHardDeps`) and both are in the dev shell. GuiAssert stays OPT-IN
+    # (`ah desktop --substrate guiassert` / `AH_DESKTOP_SUBSTRATE=guiassert`).
+    #
+    # Locked to GuiAssert `agents` at or after 85b2dc3 (contract
+    # guiassert-desktop/1.0 frozen, with the fixture's failure injection, the
+    # vision verbs and the `type --stdin` / `--value-stdin` secret inputs the
+    # binding relies on); GA4's X11 scroll test needs the `linux-xtest` input
+    # backend, so the lock is at dfff95f or later; the consumer leg's form row
+    # (element-action focus on GTK 4, the keyboard focus kept between verbs on
+    # linux-sway) needs 09ce0ce or later.
+    guiassert = {
+      url = "github:metacraft-labs/GuiAssert/agents";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 }

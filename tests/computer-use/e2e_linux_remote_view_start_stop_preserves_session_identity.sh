@@ -12,6 +12,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+# Out of the GuiAssert desktop substrate's scope (see
+# run_linux_computer_use_suite.sh): remote view is Agent Harbor's own surface, not delegated. This test exercises the
+# native substrate, so it selects it; GuiAssert is the Linux default.
+export AH_DESKTOP_SUBSTRATE=native
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 echo "=== e2e_linux_remote_view_start_stop_preserves_session_identity ==="

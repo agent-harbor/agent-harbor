@@ -404,7 +404,12 @@ impl ExecContext {
 /// (`"a goal with spaces"`, with `\"` for an embedded quote).
 ///
 /// A backslash is only an escape *inside* double quotes, so Windows paths
-/// written bare on the line survive intact.
+/// written bare on the line survive intact. Inside double quotes `\n` is a
+/// newline: a directive is one stdout line, so an argument that carries one —
+/// multi-line `--guidance`, say — must travel escaped, and before it did the
+/// directive ended at the first line break, dropping every later argument.
+/// `quoteArg` doubles every backslash it emits, so its output never contains a
+/// `\n` that meant a literal backslash.
 fn split_command_line(line: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
@@ -438,6 +443,10 @@ fn split_command_line(line: &str) -> Vec<String> {
                             // keeps the backslash so paths stay literal.
                             Some('"') | Some('\\') => {
                                 current.push(chars.next().expect("peeked"));
+                            }
+                            Some('n') => {
+                                chars.next();
+                                current.push('\n');
                             }
                             _ => current.push('\\'),
                         },
@@ -856,6 +865,7 @@ fn workflow_task_request(
             ah_rest_api_contract::builtin_channel::CLI,
         )),
         sub_session_launch,
+        priority: None,
     }
 }
 
@@ -1197,6 +1207,7 @@ mod tests {
     /// wrong way here would change how a campaign is supervised without anyone
     /// editing this file, so the shape is pinned by a test.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_launch_request_decodes_the_camel_case_wire_shape() {
         let spec: SupervisorLaunch = serde_json::from_str(
             r#"{
@@ -1246,6 +1257,7 @@ mod tests {
     /// would relaunch a supervisor that had already finished — silently, and
     /// only in production, because the ledger gate is the *other* mode's stop.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_launch_request_without_a_probe_defaults_to_crash_resume_only() {
         let spec: SupervisorLaunch = serde_json::from_str(
             r#"{
@@ -1271,6 +1283,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn quoted_text_survives_as_one_argument() {
         let parts =
             split_command_line(r#"ah-lib/dist/loops/rigid/spec-new.js --quick "Build a task app""#);
@@ -1285,12 +1298,30 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn escaped_quote_is_unescaped_inside_the_argument() {
         let parts = split_command_line(r#"s.js "a \"quoted\" goal""#);
         assert_eq!(parts, vec!["s.js", r#"a "quoted" goal"#]);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
+    fn an_escaped_newline_inside_quotes_is_a_newline() {
+        let parts = split_command_line(r#"s.js "--guidance=## Parameters\n\n- one" --domain=spec"#);
+        assert_eq!(
+            parts,
+            vec!["s.js", "--guidance=## Parameters\n\n- one", "--domain=spec"]
+        );
+        let parts = split_command_line(r#"s.js "C:\\new\\dir""#);
+        assert_eq!(
+            parts,
+            vec!["s.js", r"C:\new\dir"],
+            "a doubled backslash stays a backslash"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn backslashes_outside_quotes_stay_literal() {
         let parts = split_command_line(r"C:\tools\node\script.js --file=C:\plans\p.org");
         assert_eq!(
@@ -1300,12 +1331,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn single_quotes_are_literal() {
         let parts = split_command_line("s.js 'a b' c");
         assert_eq!(parts, vec!["s.js", "a b", "c"]);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn empty_line_yields_no_tokens() {
         assert!(split_command_line("   ").is_empty());
     }
@@ -1316,6 +1349,7 @@ mod tests {
     // so the empty agent list is load-bearing: adding one here would silently
     // start an agent session on every `ah spec new`.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_workflow_task_names_no_agent_to_launch() {
         let request = super::workflow_task_request(
             std::path::Path::new("/repo"),
@@ -1347,6 +1381,7 @@ mod tests {
     // neither outcome may be left non-terminal, because a non-terminal task
     // keeps its 30-day SDK token alive (see `WorkflowTaskGuard`).
     #[test]
+    #[serial_test::parallel(env)]
     fn a_finished_run_maps_onto_a_terminal_status_either_way() {
         use ah_rest_api_contract::TaskStatus;
 
@@ -1373,6 +1408,7 @@ mod tests {
     // one. A 400 here would fail every workflow run with a message about
     // workspace paths rather than anything the operator did.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_relative_repo_root_becomes_an_absolute_workspace() {
         let request =
             super::workflow_task_request(std::path::Path::new("sub/dir"), "plan", &[], None, None);
@@ -1429,6 +1465,7 @@ mod tests {
     /// `Authorization: ApiKey <jwt>` and the server refused. An inherited
     /// variable that `resolve_auth` ranks higher does not shadow it.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_explicit_credential_reaches_the_child_under_its_own_scheme() {
         use ah_rest_client::AuthMethod;
 
@@ -1475,6 +1512,7 @@ mod tests {
     /// own through `AH_REST_BASE_URL`, and a recording-upload token is never a
     /// workflow credential.
     #[test]
+    #[serial_test::parallel(env)]
     fn no_credential_is_handed_down_without_an_explicit_one() {
         use ah_rest_client::AuthMethod;
 

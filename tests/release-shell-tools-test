@@ -34,7 +34,14 @@ fail() {
 # One extractor per package format verify-package-deps.sh handles, each the
 # first choice it tries (.deb: dpkg-deb; .rpm: bsdtar, or rpm2cpio + cpio;
 # .pkg.tar.zst: zstd), plus the .rpm fallback pair.
-required=(dpkg-deb bsdtar rpm2cpio cpio zstd)
+#
+# And perl: the glibc CLI build (`just build-cli-linux-x64`, run in this shell
+# by the Linux packages and Electron Linux jobs) compiles a vendored OpenSSL
+# for SQLCipher (`openssl-src`, through ah-local-db's libsqlite3-sys
+# `bundled-sqlcipher-vendored-openssl`), and its Configure is a perl script.
+# The 0.6.15 release (run 39549186464) failed both jobs on bare-metal runners
+# with "Command 'perl' not found. Is perl installed?".
+required=(dpkg-deb bsdtar rpm2cpio cpio zstd perl)
 
 if ! nix print-dev-env --accept-flake-config --json "${root}#release" \
   >"${log_file}.env.json" 2>>"$log_file"; then

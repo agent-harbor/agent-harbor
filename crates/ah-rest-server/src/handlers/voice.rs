@@ -2831,6 +2831,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn deterministic_segments_split_on_silence() {
         let samples = [0.0, 0.04, 0.08, 0.0, 0.0, -0.03, 0.0];
         let segments = deterministic_segments(&samples, 1_000).expect("segments");
@@ -2842,6 +2843,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn always_on_vad_closes_after_silence() {
         let mut session = VoiceAlwaysOnSession {
             stream_id: "stream".to_string(),
@@ -2879,6 +2881,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn transcribe_rejects_non_wav_bytes() {
         let err = transcribe_audio_bytes(b"not wav").await.expect_err("invalid wav should fail");
         assert!(matches!(err, ServerError::BadRequest(_)));

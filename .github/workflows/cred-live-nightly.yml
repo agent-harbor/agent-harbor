@@ -3,21 +3,61 @@
 #
 # Credential-Automation M15 — gated full-stack LIVE verification (Tier 2).
 #
-# Runs the two gated live tests
-#   * e2e_live_unattended_relogin_all_providers
-#   * e2e_live_session_migration_non_device_bound
-# against dedicated per-provider live accounts. These are NOT run on every PR:
-# they are gated behind a `run-cred-live` label (per-PR opt-in), a nightly cron,
-# and release-tag pushes (pre-release verification) — mirroring the
-# schedule/opt-in convention of sc15-e2e-incus.yml.
+# Two jobs, split by the secret tier each needs
+# (crates/ah-cred-test-server/test-accounts.toml `soft_secret_refs` /
+# `hard_secret_refs`; specs/Credential-Automation.md §Testing Strategy):
 #
-# The tests self-skip cleanly (and are reported as skipped, not failed) unless
-# BOTH conditions hold on the runner:
-#   1. AH_LIVE_CRED_TESTS=1, and
-#   2. the age-encrypted per-provider secrets from the sibling `infra` repo are
-#      decrypted (on a trusted self-hosted runner only) into the directory the
-#      `ah_cred_test_server::live_secret` resolver probes (AH_CRED_LIVE_DIR).
-# No live secret ever lands in this repo or in CI logs.
+#   soft  (Tier 2a) decrypts ONLY the cached soft credentials and runs
+#           * e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask
+#             (crates/ah-cli/tests/e2e_live_soft_credentials_m15.rs)
+#           * e2e_live_session_migration_non_device_bound
+#             (crates/browser-credentials-migration/tests/e2e_live_fullstack_m15.rs)
+#         with AH_LIVE_SOFT_CRED_TESTS=1. No hard credential is ever decrypted
+#         onto this job's runner: the decrypt step is handed the soft names
+#         only, and a fail-closed guard shreds the directory and fails the job
+#         if any hard-ref file (or any unlisted file) appears in it.
+#   hard  (Tier 2b) decrypts the full roster (hard refs included) on the
+#         locked-down `cred-live` runner and runs
+#           * e2e_live_unattended_relogin_all_providers
+#             (crates/ah-cli/tests/e2e_live_hard_recovery_m15.rs)
+#         with AH_LIVE_CRED_TESTS=1. It recovers each account through the
+#         production path (`ah credentials login --provider …`, and for Claude
+#         the email-channel login plus the consent mint), so it also needs the
+#         per-account runner variables AH_CRED_LIVE_<ID>_BASE_URL and _EMAIL
+#         (plus _CLIENT_ID / _REDIRECT_URI / _SERVER_URL / _CONSENT_URL where
+#         the provider needs them) and a display for the visible browser
+#         window. A present secret with a missing variable is a HARD failure,
+#         never a skip. Gemini is operator-required and is reported, not
+#         counted as a recovery. The hermetic counterpart
+#         (e2e_hermetic_hard_recovery_*, same file) runs first as a no-secrets
+#         precondition.
+#
+# These are NOT run on every PR: they are gated behind a `run-cred-live` label
+# (per-PR opt-in), a nightly cron, and release-tag pushes (pre-release
+# verification) — mirroring the schedule/opt-in convention of
+# sc15-e2e-incus.yml. The hermetic counterpart of Tier 2a
+# (e2e_hermetic_cached_soft_credentials_propagate_without_login_ceremony) runs
+# on every PR in ci.yml's workspace nextest job; the soft job re-runs it first as
+# a no-secrets precondition.
+#
+# The live tests self-skip cleanly (and are reported as skipped, not failed)
+# unless their gate env is set AND their tier's age-encrypted secrets from the
+# sibling `infra` repo are decrypted (on a trusted self-hosted runner only) into
+# the directory the `ah_cred_test_server::live_secret` resolver probes
+# (AH_CRED_LIVE_DIR). No live secret ever lands in this repo or in CI logs, and
+# the decrypted directory is shredded whatever the outcome.
+#
+# Decrypt-helper contract (`ah-cred-live-decrypt`, to be provided by the trusted
+# runner's infra profile): `ah-cred-live-decrypt <dir> [<secret_ref>...]`
+# decrypts machines/ci/secrets/cred-live/<secret_ref>.age into <dir>; with no
+# names it decrypts the whole roster. The soft job ALWAYS passes names, and its
+# guard step enforces the contract even against a helper that ignores them.
+#
+# NOT YET PROVISIONED: as of 2026-10-22 the infra repo has no such helper, no
+# cred-live roster and no `cred-live` runner, so both jobs self-skip (and say
+# so with a warning annotation). Tracked in
+# issues/2026-10-22-the-cred-live-workflow-depends-on-an-unprovisioned-infra-decrypt-helper.org
+# and the Credential-Automation M15 follow-up deliverable.
 
 name: Credential Live Verification (M15)
 
@@ -42,17 +82,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Runner-mode switch (metacraft-dev-guidelines ci-workflow-standards.md,
-  # "The CI_RUNNER_MODE runner-mode switch").
-  choose-runner:
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
-    with:
-      preferred: ubuntu-latest
-      fallback: '["self-hosted","linux","x64"]'
-
   detect:
-    needs: choose-runner
-    runs-on: ${{ fromJson(needs.choose-runner.outputs.runs_on) }}
+    # Runner-mode switch, inline form (metacraft-dev-guidelines
+    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):
+    # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
+    # any other value resolves to the self-hosted labels (fail-safe). No
+    # preflight job, so a saturated fleet does not queue a job twice.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
     timeout-minutes: 5
     outputs:
       should_run: ${{ steps.gate.outputs.should_run }}
@@ -72,12 +108,135 @@ jobs:
             echo "should_run=false" >> "$GITHUB_OUTPUT"
           fi
 
-  live:
+  soft:
+    name: Tier 2a — cached soft credentials (no hard refs mounted)
     needs: detect
     if: needs.detect.outputs.should_run == 'true'
-    # Trusted self-hosted runner pre-baked with the agenix identity that can
-    # decrypt the cred-live secrets. On GitHub-hosted runners the decrypt step
-    # is a no-op and both tests self-skip.
+    # A trusted self-hosted runner whose agenix identity can decrypt the
+    # cred-live roster. This job asks it for the soft names only.
+    runs-on: [self-hosted, linux, cred-live]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # The same propagation pipeline over invented credentials: if it fails,
+      # nothing is decrypted.
+      - name: Hermetic Tier-2a precondition (no secrets)
+        run: |
+          dev-exec just test-rust-package-focused ah-cli \
+            --test e2e_live_soft_credentials_m15 \
+            -E 'test(e2e_hermetic_cached_soft_credentials_propagate_without_login_ceremony)'
+
+      - name: Resolve the soft secret_ref names
+        id: refs
+        run: |
+          set -euo pipefail
+          # Names only — this never reads a secret.
+          SOFT="$(dev-exec cargo run -q -p ah-cred-test-server -- --print-secret-refs soft | tr '\n' ' ')"
+          HARD="$(dev-exec cargo run -q -p ah-cred-test-server -- --print-secret-refs hard | tr '\n' ' ')"
+          if [ -z "${SOFT// /}" ]; then
+            echo "the registry declares no soft secret refs" >&2
+            exit 1
+          fi
+          echo "soft=${SOFT}" >> "$GITHUB_OUTPUT"
+          echo "hard=${HARD}" >> "$GITHUB_OUTPUT"
+
+      # Decrypt ONLY the soft references into a per-run tmpfs directory. If the
+      # agenix identity or the helper is absent, the directory stays empty and
+      # the live tests self-skip (NOT fail).
+      - name: Decrypt soft cred-live secrets only (trusted runner only)
+        env:
+          SOFT_REFS: ${{ steps.refs.outputs.soft }}
+        run: |
+          set -euo pipefail
+          CRED_DIR="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cred-live-soft.XXXXXX")"
+          chmod 700 "${CRED_DIR}"
+          echo "AH_CRED_LIVE_DIR=${CRED_DIR}" >> "$GITHUB_ENV"
+          if command -v ah-cred-live-decrypt >/dev/null 2>&1; then
+            # shellcheck disable=SC2086 # one argument per secret_ref name
+            ah-cred-live-decrypt "${CRED_DIR}" ${SOFT_REFS} || {
+              echo "decrypt failed; tests will self-skip"; true;
+            }
+            # Soft tier ONLY: never AH_LIVE_CRED_TESTS here.
+            echo "AH_LIVE_SOFT_CRED_TESTS=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning::no ah-cred-live-decrypt helper on this runner; the Tier-2a live tests will self-skip (see the issue named in this workflow's header)"
+          fi
+
+      # Fail closed: a hard credential (or anything not on the soft list) in
+      # the directory means the helper ignored the name list. Shred it all and
+      # fail the job rather than run with hard credentials mounted.
+      - name: Guard — no hard credential on this runner
+        env:
+          SOFT_REFS: ${{ steps.refs.outputs.soft }}
+          HARD_REFS: ${{ steps.refs.outputs.hard }}
+        run: |
+          set -euo pipefail
+          [ -d "${AH_CRED_LIVE_DIR}" ] || exit 0
+          violation=""
+          for name in ${HARD_REFS}; do
+            if [ -e "${AH_CRED_LIVE_DIR}/${name}" ]; then
+              violation="hard ref ${name}"
+            fi
+          done
+          while IFS= read -r -d '' file; do
+            base="$(basename "${file}")"
+            # Only plain files are expected: a symlink or directory could
+            # point at (or hide) material outside the soft list.
+            if [ -L "${file}" ] || [ ! -f "${file}" ]; then
+              violation="non-regular entry ${base}"
+              continue
+            fi
+            case " ${SOFT_REFS} " in
+              *" ${base} "*) ;;
+              *) violation="unlisted file ${base}" ;;
+            esac
+          done < <(find "${AH_CRED_LIVE_DIR}" -mindepth 1 -print0)
+          if [ -n "${violation}" ]; then
+            echo "::error::Tier-2a runner received a non-soft secret (${violation}); shredding" >&2
+            find "${AH_CRED_LIVE_DIR}" -type f -exec shred -u {} + 2>/dev/null || true
+            rm -rf "${AH_CRED_LIVE_DIR}"
+            exit 1
+          fi
+
+      - name: Run Tier-2a cross-host soft-credential propagation (live)
+        run: |
+          # `ah ask --service` drives a real browser, so the run gets a virtual
+          # display. `--no-capture` surfaces the literal SKIP lines.
+          dev-exec ./scripts/xvfb-run-test.sh just test-rust-package-focused ah-cli \
+            --test e2e_live_soft_credentials_m15 \
+            -E 'test(e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask)' \
+            --no-capture
+
+      - name: Run soft-tier session migration (live)
+        run: |
+          dev-exec just test-rust-package-focused browser-credentials-migration \
+            -E 'test(e2e_live_session_migration_non_device_bound)' \
+            --no-capture
+
+      - name: Collect skipped-test report (always)
+        if: always()
+        run: |
+          ./scripts/collect-skipped-tests.sh --format=text 2>/dev/null || true
+
+      # Scrub the decrypted secrets regardless of outcome.
+      - name: Scrub secrets (always)
+        if: always()
+        run: |
+          if [ -n "${AH_CRED_LIVE_DIR:-}" ] && [ -d "${AH_CRED_LIVE_DIR}" ]; then
+            find "${AH_CRED_LIVE_DIR}" -type f -exec shred -u {} + 2>/dev/null || true
+            rm -rf "${AH_CRED_LIVE_DIR}" || true
+          fi
+
+  hard:
+    name: Tier 2b — hard-credential unattended recovery
+    needs: detect
+    if: needs.detect.outputs.should_run == 'true'
+    # Trusted, single-tenant, locked-down self-hosted runner pre-baked with the
+    # agenix identity that can decrypt the cred-live secrets. On GitHub-hosted
+    # runners the decrypt step is a no-op and the test self-skips.
     runs-on: [self-hosted, linux, cred-live]
     timeout-minutes: 45
     steps:
@@ -85,16 +244,25 @@ jobs:
         with:
           submodules: recursive
 
+      # The same recovery pipeline over invented accounts and the vendor
+      # fixtures: if it fails, nothing is decrypted.
+      - name: Hermetic Tier-2b precondition (no secrets)
+        run: |
+          dev-exec just test-rust-package-focused ah-cli \
+            --test e2e_live_hard_recovery_m15 \
+            -E 'test(e2e_hermetic_hard_recovery)'
+
       # Decrypt the per-provider live secrets from the sibling `infra` repo into
-      # a per-run tmpfs directory. This step is the ONLY place secrets touch the
-      # runner; it exists only on the trusted `cred-live` runner. If the agenix
+      # a per-run tmpfs directory. This step is the ONLY place hard secrets touch
+      # a runner; it exists only on the trusted `cred-live` runner. If the agenix
       # identity or the infra checkout is absent, the directory stays empty and
-      # the tests self-skip (NOT fail).
+      # the test self-skips (NOT fails).
       - name: Decrypt cred-live secrets (trusted runner only)
         id: secrets
         run: |
           set -euo pipefail
-          CRED_DIR="$(mktemp -d)"
+          CRED_DIR="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/cred-live.XXXXXX")"
+          chmod 700 "${CRED_DIR}"
           echo "AH_CRED_LIVE_DIR=${CRED_DIR}" >> "$GITHUB_ENV"
           if command -v ah-cred-live-decrypt >/dev/null 2>&1; then
             # The infra-provided helper decrypts machines/ci/secrets/cred-live/*.age
@@ -104,15 +272,16 @@ jobs:
             }
             echo "AH_LIVE_CRED_TESTS=1" >> "$GITHUB_ENV"
           else
-            echo "no cred-live decrypt helper on this runner; tests will self-skip"
+            echo "::warning::no ah-cred-live-decrypt helper on this runner; the Tier-2b live test will self-skip (see the issue named in this workflow's header)"
           fi
 
-      - name: Run gated live credential tests
+      - name: Run gated hard-credential recovery test
         run: |
-          # The two tests read AH_LIVE_CRED_TESTS + AH_CRED_LIVE_DIR and self-skip
-          # when secrets are absent. `--no-capture` surfaces the literal SKIP lines.
-          dev-exec just test-rust-package-focused browser-credentials-migration \
-            -E 'test(e2e_live_unattended_relogin_all_providers) + test(e2e_live_session_migration_non_device_bound)' \
+          # Reads AH_LIVE_CRED_TESTS + AH_CRED_LIVE_DIR and self-skips when the
+          # hard secrets are absent. `--no-capture` surfaces the literal SKIP lines.
+          dev-exec just test-rust-package-focused ah-cli \
+            --test e2e_live_hard_recovery_m15 \
+            -E 'test(e2e_live_unattended_relogin_all_providers)' \
             --no-capture
 
       - name: Collect skipped-test report (always)

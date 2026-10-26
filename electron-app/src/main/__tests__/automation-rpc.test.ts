@@ -42,6 +42,8 @@ const JsonRpcErrorCode = {
   AuthenticationFailed: -32003,
   ResearchTimeout: -32004,
   StreamingError: -32005,
+  BrowserUnavailable: -32006,
+  AccountIdUnavailable: -32007,
 } as const;
 
 type JsonRpcErrorCodeValue = (typeof JsonRpcErrorCode)[keyof typeof JsonRpcErrorCode];
@@ -184,6 +186,10 @@ interface AutomationRpcTestState {
   executeJavaScriptCalls: string[];
   textProbeResults: boolean[];
   launchPersistentContextCalls: unknown[][];
+  // When set, the Playwright mock launches this fake browser (forwarding-setup tests).
+  setupLaunch?: (...args: unknown[]) => Promise<unknown>;
+  // The work areas the Electron `screen` mock reports (forwarding-setup tests).
+  displays?: Array<{ x: number; y: number; width: number; height: number }>;
   consoleMessages: string[];
 }
 
@@ -209,6 +215,13 @@ interface AutomationRpcModule {
     },
   ) => number | null;
   resolveManagedAutomationUserDataDir: (profilePath: string) => string;
+  signInAdvice: (provider: string, profileName: string, platform?: NodeJS.Platform) => string;
+  BackfillNotAuthenticatedError: new (
+    provider: string,
+    listing: 'empty' | 'failed' | 'not-listed',
+    loginStatus: string,
+  ) => Error;
+  AccountIdUnavailableError: new (provider: string, check: string, detail: string) => Error;
 }
 
 function createAutomationRpcTestState(): AutomationRpcTestState {
@@ -280,6 +293,14 @@ const state = () => {
 export const app = {
   getPath: name => '/tmp/automation-rpc-test-user-data',
   quit: () => undefined,
+};
+
+const workAreas = () =>
+  state().displays ?? [{ x: 0, y: 0, width: 1920, height: 1080 }];
+
+export const screen = {
+  getAllDisplays: () => workAreas().map(workArea => ({ workArea })),
+  getPrimaryDisplay: () => ({ workArea: workAreas()[0] }),
 };
 
 export const session = {
@@ -464,6 +485,10 @@ export const chromium = {
   }),
   launchPersistentContext: async (...args) => {
     globalThis.__automationRpcTestState.launchPersistentContextCalls.push(args);
+    const setupLaunch = globalThis.__automationRpcTestState.setupLaunch;
+    if (setupLaunch) {
+      return setupLaunch(...args);
+    }
     throw new Error('standalone Chromium must not be launched');
   },
 };
@@ -2764,6 +2789,285 @@ test.describe('modern browser automation path', () => {
         expect(response.error).toMatchObject({
           code: JsonRpcErrorCode.InvalidParams,
           message: 'options.timeout must be an integer between 1 and 3600',
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  // HBR8 (specs/Chat-History-Sync-State.md §5.7): `backfillThreads` is gone;
+  // its pacing parameters are the sync requests', checked the same way.
+  test('sync requests reject invalid pacing parameters, and backfillThreads is no method', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('invalid-backfill-pacing-profile');
+      const spacingError = 'requestSpacingMs must be an integer from 0 to 600000';
+      const cases: Array<[Record<string, unknown>, string]> = [
+        [{ requestSpacingMs: 600_001 }, spacingError],
+        [{ requestSpacingMs: -1 }, spacingError],
+        [{ requestSpacingMs: 1.5 }, spacingError],
+        [{ requestSpacingMs: '2000' }, spacingError],
+        [{ throttledEarlier: 'yes' }, 'throttledEarlier must be a boolean'],
+      ];
+
+      try {
+        for (const [i, [extra, message]] of cases.entries()) {
+          const id = 9301 + i;
+          const messages = await invokeRpc(
+            server,
+            i % 2 === 0 ? 'listConversationEnvelopes' : 'fetchConversations',
+            { provider: 'chatgpt', profilePath, items: [{ id: 'conv-1' }], ...extra },
+            id,
+          );
+          expect(rpcResponse(messages, id).error).toMatchObject({
+            code: JsonRpcErrorCode.InvalidParams,
+            message,
+          });
+        }
+        const messages = await invokeRpc(
+          server,
+          'backfillThreads',
+          { provider: 'chatgpt', profilePath },
+          9399,
+        );
+        expect(rpcResponse(messages, 9399).error).toMatchObject({
+          code: JsonRpcErrorCode.MethodNotFound,
+        });
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  test('sync listing and fetch requests reject invalid parameters before starting a browser', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('invalid-sync-params-profile');
+      const itemsError =
+        'each item needs a non-empty id, and accountContext / otherContexts must be non-empty strings';
+      const cases: Array<[string, Record<string, unknown>, string]> = [
+        [
+          'listConversationEnvelopes',
+          { requestSpacingMs: 600_001 },
+          'requestSpacingMs must be an integer from 0 to 600000',
+        ],
+        ['listConversationEnvelopes', { archived: 'yes' }, 'archived must be a boolean'],
+        [
+          'listConversationEnvelopes',
+          { context: '' },
+          'context must be a non-empty string of at most 4096 characters',
+        ],
+        [
+          'listConversationEnvelopes',
+          { pageCursor: 'not-an-offset' },
+          'pageCursor must be a cursor returned by a previous listConversationEnvelopes',
+        ],
+        ['fetchConversations', {}, 'items must be an array of 1 to 1000 conversations'],
+        ['fetchConversations', { items: [] }, 'items must be an array of 1 to 1000 conversations'],
+        ['fetchConversations', { items: [{ id: '' }] }, itemsError],
+        ['fetchConversations', { items: [{ id: 'conv-1', otherContexts: [1] }] }, itemsError],
+        [
+          'fetchConversations',
+          { items: [{ id: 'conv-1' }], throttledEarlier: 'yes' },
+          'throttledEarlier must be a boolean',
+        ],
+      ];
+
+      try {
+        for (const [i, [method, extra, message]] of cases.entries()) {
+          const id = 9401 + i;
+          const messages = await invokeRpc(
+            server,
+            method,
+            { provider: 'chatgpt', profilePath, ...extra },
+            id,
+          );
+          expect(rpcResponse(messages, id).error).toMatchObject({
+            code: JsonRpcErrorCode.InvalidParams,
+            message,
+          });
+        }
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
+  // HBR7 (issues/2026-10-22-backfill-sign-in-advice-omits-the-profile-and-signs-in-the-default-profile.org):
+  // the advice of a signed-out sweep names the swept profile, since
+  // `ah desktop login-session` signs in the `default` profile otherwise. The
+  // browser, Playwright and the provider's login check are stood in for (the
+  // module mocks above, `attachPlaywrightToBrowserInstance` and
+  // `createAdapter`): the advice is built from the request alone, and a real
+  // signed-out page is covered by the Playwright adapter tests.
+  test('names the swept profile in the sign-in advice of a signed-out backfill', async () => {
+    await withAutomationRpcModule(
+      async (
+        {
+          AutomationRpcServer,
+          JsonRpcErrorCode,
+          signInAdvice,
+          BackfillNotAuthenticatedError,
+          AccountIdUnavailableError,
+        },
+        _state,
+      ) => {
+        const server = new AutomationRpcServer();
+        const profilePath = testProfilePath('profile-15');
+        (
+          server as { attachPlaywrightToBrowserInstance: () => Promise<unknown> }
+        ).attachPlaywrightToBrowserInstance = async () => ({
+          addInitScript: async () => undefined,
+          reload: async () => undefined,
+          waitForLoadState: async () => undefined,
+          evaluate: async () => undefined,
+          url: () => 'https://chatgpt.com',
+          mainFrame: () => ({ url: () => 'https://chatgpt.com/' }),
+        });
+        (
+          server as { createAdapter: () => { verifyLogin: () => Promise<{ status: string }> } }
+        ).createAdapter = () => ({
+          verifyLogin: async () => ({ status: 'not_authenticated' }),
+        });
+        const realSetTimeout = globalThis.setTimeout;
+        globalThis.setTimeout = ((handler: TimerHandler, timeout?: number, ...args: unknown[]) =>
+          realSetTimeout(handler, timeout === 1500 ? 0 : timeout, ...args)) as typeof setTimeout;
+        const advice = signInAdvice('chatgpt', 'profile-15');
+        try {
+          const messages = await invokeRpc(
+            server,
+            'listConversationEnvelopes',
+            { provider: 'chatgpt', profilePath },
+            9501,
+          );
+          const error = rpcResponse(messages, 9501).error as { code: number; message: string };
+          expect(error.code).toBe(JsonRpcErrorCode.AuthenticationFailed);
+          expect(error.message).toContain(advice);
+          expect(error.message).toContain('--profile profile-15');
+        } finally {
+          globalThis.setTimeout = realSetTimeout;
+          await shutdownServer(server);
+        }
+
+        // A listing that ends signed out answers the same advice.
+        const answered = (
+          server as {
+            backfillRpcError: (e: unknown, p: string, f: unknown, path: string) => unknown;
+          }
+        ).backfillRpcError(
+          new BackfillNotAuthenticatedError('claude', 'empty', 'not_authenticated'),
+          'claude',
+          { url: () => 'https://claude.ai/' },
+          testProfilePath('claude-minted'),
+        ) as { code: number; message: string };
+        expect(answered.code).toBe(JsonRpcErrorCode.AuthenticationFailed);
+        expect(answered.message).toContain(signInAdvice('claude', 'claude-minted'));
+
+        // HBR8: a session without a valid account id answers -32007, naming
+        // the failed check (specs/Encrypted-Chat-History-Database.md §6.5
+        // "Reasons"); the sign-in advice does not apply.
+        const noId = (
+          server as {
+            backfillRpcError: (e: unknown, p: string, f: unknown, path: string) => unknown;
+          }
+        ).backfillRpcError(
+          new AccountIdUnavailableError('grok', 'grok-user-id-cookie-mismatch', 'invented'),
+          'grok',
+          { url: () => 'https://grok.com/' },
+          testProfilePath('grok-profile'),
+        ) as { code: number; message: string; data: unknown };
+        expect(noId.code).toBe(JsonRpcErrorCode.AccountIdUnavailable);
+        expect(noId.data).toEqual({ check: 'grok-user-id-cookie-mismatch', provider: 'grok' });
+        expect(noId.message).not.toContain('Run ');
+
+        // Linux names `login-session`; elsewhere it cannot run, so the advice
+        // is the interactive import. Both name the profile, quoted when needed.
+        expect(signInAdvice('chatgpt', 'profile-15', 'linux')).toBe(
+          "Run 'ah desktop login-session --service chatgpt --profile profile-15' to sign in.",
+        );
+        expect(signInAdvice('claude', 'avery@example.test', 'darwin')).toBe(
+          "Run 'ah browser-profiles import-cookies --profile avery@example.test' to import a signed-in session from a browser.",
+        );
+        expect(signInAdvice('grok', 'odd name', 'linux')).toContain('--profile "odd name"');
+      },
+    );
+  });
+
+  // HBR7 (specs/Encrypted-Chat-History-Database.md §6.5 "Reasons"): a browser
+  // that cannot be launched, attached to, or cannot load the provider's page
+  // answers -32006 with the stage and the timeout, so the CLI reports
+  // `browser-unreachable` from the code. Each stage's failure is injected at
+  // the method that performs it (the Electron window and Playwright are
+  // mocks here, and a real browser cannot be made to fail on demand).
+  test('answers -32006 BrowserUnavailable for a browser that cannot start', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
+      const stages: Array<[string, (server: Record<string, unknown>) => void]> = [
+        [
+          'launch',
+          server => {
+            (
+              server as { openBrowserAutomationInstance: () => Promise<never> }
+            ).openBrowserAutomationInstance = async () => {
+              throw new Error('invented: the window could not be created');
+            };
+          },
+        ],
+        [
+          'page-load',
+          server => {
+            (server as { loadBrowserWindowUrl: () => Promise<never> }).loadBrowserWindowUrl =
+              async () => {
+                throw new Error('sessionOpen navigation timed out');
+              };
+          },
+        ],
+        [
+          'attach',
+          server => {
+            (
+              server as { attachPlaywrightToBrowserInstance: () => Promise<never> }
+            ).attachPlaywrightToBrowserInstance = async () => {
+              throw new Error('invented: no CDP target');
+            };
+          },
+        ],
+      ];
+      for (const [i, [stage, inject]] of stages.entries()) {
+        const server = new AutomationRpcServer();
+        inject(server);
+        const id = 9601 + i;
+        try {
+          const messages = await invokeRpc(
+            server,
+            i % 2 === 0 ? 'listConversationEnvelopes' : 'fetchConversations',
+            {
+              provider: 'claude',
+              profilePath: testProfilePath(`unavailable-${stage}`),
+              timeout: 45,
+              ...(i % 2 === 0 ? {} : { items: [{ id: 'conv-1' }] }),
+            },
+            id,
+          );
+          expect(rpcResponse(messages, id).error).toMatchObject({
+            code: JsonRpcErrorCode.BrowserUnavailable,
+            data: { stage, timeoutMs: 45_000, provider: 'claude' },
+          });
+        } finally {
+          await shutdownServer(server);
+        }
+      }
+      // A request error is not a browser failure.
+      const server = new AutomationRpcServer();
+      try {
+        const messages = await invokeRpc(
+          server,
+          'listConversationEnvelopes',
+          { provider: 'claude', profilePath: 'relative/path' },
+          9690,
+        );
+        expect(rpcResponse(messages, 9690).error).toMatchObject({
+          code: JsonRpcErrorCode.InvalidParams,
         });
       } finally {
         await shutdownServer(server);
@@ -5450,6 +5754,857 @@ test.describe('automation server parent-link loss', () => {
       await (server as { shutdown(): Promise<void> }).shutdown();
       await new Promise(resolve => setTimeout(resolve, 100));
       expect(exits).toEqual([75]);
+    });
+  });
+});
+
+// ============================================================================
+// CM5 part A2: the forwarding-setup window (setup-browser.ts)
+// ============================================================================
+
+/**
+ * A recording stand-in for the real Chromium a setup session launches. The
+ * real browser needs a display and a Chromium binary; these tests check what
+ * the host asks of it (headed launch, no cookie or storage reads, the stealth
+ * script without the visibility override). The real launch path runs in
+ * `crates/ah-cli/tests/forwarding_setup_browser_m23.rs`.
+ */
+interface FakeSetupBrowser {
+  calls: string[];
+  initScripts: string[];
+  gotoUrls: string[];
+  cdpCalls: Array<{ method: string; params?: unknown }>;
+  windowState: string;
+  visibilityState: string;
+  bounds: { left: number; top: number; width: number; height: number };
+  product: string;
+  userAgent: string;
+  /** How many elements a locator matches (the query truncation check). */
+  matchCount: number;
+  /** Tier 2: the AX nodes `Accessibility.getFullAXTree` reports. */
+  axNodes: unknown[];
+  /** Tier 2: the text the host's read-text function returns. */
+  nodeText: string;
+  /** Tier 2: what `findText`'s page script returns. */
+  found: unknown[];
+  /** Tier 2: the `refAct` calls of the host's node function, as `action:value:node`. */
+  refActions: string[];
+  /** Tier 2: the trusted input the host sent (`mouse:x,y`, `key:Enter`). */
+  inputs: string[];
+  /** Tier 2: what the hit-target guard reports after a trusted input. */
+  guardState: { hit: boolean; blocked: boolean } | null;
+  /** Tier 2: the checked state the host reads back after a check click. */
+  checkedAfter: boolean;
+  /** Tier 2: the isolated worlds the host created. */
+  worlds: number;
+  closePage: () => void;
+  context: Record<string, unknown>;
+}
+
+function createFakeSetupBrowser(): FakeSetupBrowser {
+  const fake: FakeSetupBrowser = {
+    calls: [],
+    initScripts: [],
+    gotoUrls: [],
+    cdpCalls: [],
+    windowState: 'normal',
+    visibilityState: 'visible',
+    bounds: { left: 100, top: 60, width: 1280, height: 900 },
+    product: 'Chrome/141.0.7390.54',
+    userAgent:
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36',
+    matchCount: 1,
+    axNodes: [],
+    nodeText: '',
+    found: [],
+    refActions: [],
+    inputs: [],
+    guardState: { hit: true, blocked: false },
+    checkedAfter: true,
+    worlds: 0,
+    closePage: () => undefined,
+    context: {},
+  };
+  const forbidden = (name: string) => async () => {
+    fake.calls.push(name);
+    throw new Error(`${name} must never be called for a setup window`);
+  };
+  const pageListeners: Record<string, Array<() => void>> = {};
+  const contextListeners: Record<string, Array<(arg?: unknown) => void>> = {};
+  let currentUrl = 'about:blank';
+  let pageClosed = false;
+  const page = {
+    url: () => currentUrl,
+    isClosed: () => pageClosed,
+    on: (event: string, listener: () => void) => {
+      (pageListeners[event] ??= []).push(listener);
+    },
+    goto: async (url: string) => {
+      fake.gotoUrls.push(url);
+      currentUrl = url;
+    },
+    bringToFront: async () => {
+      fake.calls.push('bringToFront');
+    },
+    evaluate: async (fn: () => unknown) => {
+      fake.calls.push(
+        `evaluate:${String(fn).includes('visibilityState') ? 'visibility' : 'other'}`,
+      );
+      return {
+        visibilityState: fake.visibilityState,
+        availLeft: 0,
+        availTop: 0,
+        availWidth: 1920,
+        availHeight: 1080,
+      };
+    },
+    locator: (selector: string) => ({
+      allTextContents: async () => ['Settings'],
+      count: async () => {
+        fake.calls.push(`locator:${selector}`);
+        return 1;
+      },
+    }),
+    mouse: {
+      click: async (x: number, y: number) => {
+        fake.inputs.push(`mouse:${x},${y}`);
+      },
+    },
+    keyboard: {
+      press: async (key: string) => {
+        fake.inputs.push(`key:${key}`);
+      },
+    },
+    getByRole: () => ({
+      count: async () => fake.matchCount,
+      click: async () => undefined,
+      press: async (key: string) => {
+        fake.calls.push(`press:${key}`);
+      },
+      evaluateAll: async () => [],
+    }),
+    getByLabel: () => ({ count: async () => 1 }),
+    waitForLoadState: async () => undefined,
+    opener: async () => null,
+    content: forbidden('page.content'),
+    screenshot: forbidden('page.screenshot'),
+    close: async () => undefined,
+  };
+  fake.closePage = () => {
+    pageClosed = true;
+    for (const listener of pageListeners.close ?? []) listener();
+  };
+  fake.context = {
+    pages: () => [page],
+    newPage: async () => page,
+    addInitScript: async (script: unknown) => {
+      fake.initScripts.push(String(script));
+    },
+    on: (event: string, listener: (arg?: unknown) => void) => {
+      (contextListeners[event] ??= []).push(listener);
+    },
+    newCDPSession: async () => ({
+      send: async (method: string, params?: unknown) => {
+        fake.cdpCalls.push({ method, params });
+        if (method === 'Browser.getWindowForTarget') {
+          return {
+            windowId: 7,
+            bounds: { windowState: fake.windowState, ...fake.bounds },
+          };
+        }
+        if (method === 'Browser.getVersion') {
+          return { product: fake.product, userAgent: fake.userAgent };
+        }
+        if (method === 'Accessibility.getFullAXTree') {
+          return { nodes: fake.axNodes };
+        }
+        if (method === 'Page.getFrameTree') {
+          return { frameTree: { frame: { id: 'main-frame' } } };
+        }
+        if (method === 'Page.createIsolatedWorld') {
+          fake.worlds += 1;
+          return { executionContextId: 900 + fake.worlds };
+        }
+        if (method === 'DOM.resolveNode') {
+          const { backendNodeId, executionContextId } = params as {
+            backendNodeId: number;
+            executionContextId?: number;
+          };
+          return { object: { objectId: `node-${backendNodeId}@${executionContextId ?? 'page'}` } };
+        }
+        if (method === 'Runtime.evaluate') {
+          const { expression } = params as { expression: string };
+          if (expression.includes('createTreeWalker')) {
+            return { result: { value: fake.found } };
+          }
+          if (expression.includes('g.remove()')) {
+            return { result: { value: fake.guardState } };
+          }
+          return { result: { value: null } };
+        }
+        if (method === 'Runtime.callFunctionOn') {
+          const {
+            functionDeclaration: fn,
+            objectId,
+            arguments: args,
+          } = params as {
+            functionDeclaration: string;
+            objectId: string;
+            arguments: Array<{ value: unknown }>;
+          };
+          const node = objectId.replace(/@.*$/, '');
+          if (fn.includes('maxOptions')) {
+            return {
+              result: {
+                value: {
+                  inputType: node === 'node-6' ? 'email' : null,
+                  autocomplete: node === 'node-6' ? 'off' : null,
+                  value: '',
+                  options: [],
+                },
+              },
+            };
+          }
+          if (fn.includes('stopImmediatePropagation')) {
+            const [action, value] = args.map(arg => arg.value);
+            fake.refActions.push(`${String(action)}:${String(value)}:${node}`);
+            if (action === 'fill' || action === 'select')
+              return { result: { value: { done: true } } };
+            if (action === 'press') return { result: { value: { key: true } } };
+            return { result: { value: { click: { x: 40, y: 30 } } } };
+          }
+          if (fn.includes('aria-checked') && !fn.includes('stopImmediatePropagation')) {
+            return { result: { value: fake.checkedAfter } };
+          }
+          return { result: { value: fake.nodeText } };
+        }
+        if (method === 'Browser.setWindowBounds') {
+          const bounds = (params as { bounds: Record<string, number> }).bounds;
+          if (typeof bounds.left === 'number') {
+            fake.bounds = {
+              left: bounds.left,
+              top: bounds.top,
+              width: bounds.width,
+              height: bounds.height,
+            };
+          }
+        }
+        return {};
+      },
+      detach: async () => undefined,
+    }),
+    close: async () => {
+      fake.calls.push('context.close');
+    },
+    cookies: forbidden('context.cookies'),
+    addCookies: forbidden('context.addCookies'),
+    storageState: forbidden('context.storageState'),
+    clearCookies: forbidden('context.clearCookies'),
+    tracing: { start: forbidden('tracing.start') },
+  };
+  return fake;
+}
+
+test.describe('forwarding-setup window', () => {
+  test('test_setup_browser_open_is_headed_and_exposes_no_storage', async () => {
+    await withAutomationRpcModule(async (module, state) => {
+      const dir = await mkdtemp(join(tmpdir(), 'setup-browser-test-'));
+      try {
+        const executablePath = join(dir, 'chromium');
+        await writeFile(executablePath, '#!/bin/sh\n');
+        const userDataDir = join(dir, 'profile');
+        await mkdir(userDataDir);
+        const fake = createFakeSetupBrowser();
+        state.setupLaunch = async () => fake.context;
+        const server = new module.AutomationRpcServer();
+        const open = {
+          executablePath,
+          userDataDir,
+          settingsOrigins: ['https://mail.google.com'],
+          dialogOrigins: ['https://mail-settings.google.com'],
+          startUrl: 'https://mail.google.com/mail/u/0/#settings/fwdandpop',
+        };
+
+        // Hidden, offscreen or argument-carrying requests are refused before
+        // any browser starts.
+        let id = 1;
+        for (const extra of [
+          { headless: true },
+          { offscreen: true },
+          { args: ['--remote-debugging-port=9222'] },
+          { headed: false },
+          { cookies: [] },
+        ]) {
+          const response = rpcResponse(
+            await invokeRpc(server, 'setupBrowserOpen', { ...open, ...extra }, id),
+            id,
+          );
+          expect((response.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+          id += 1;
+        }
+        // A start URL off the settings origins and plain-http origins too.
+        for (const bad of [
+          { ...open, startUrl: 'https://accounts.example.com/' },
+          { ...open, settingsOrigins: ['http://mail.google.com'] },
+        ]) {
+          const response = rpcResponse(await invokeRpc(server, 'setupBrowserOpen', bad, id), id);
+          expect((response.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+          id += 1;
+        }
+        expect(state.launchPersistentContextCalls).toEqual([]);
+
+        // A valid open launches headed, over the pipe, without priming cookies.
+        const opened = rpcResponse(await invokeRpc(server, 'setupBrowserOpen', open, id), id);
+        id += 1;
+        const result = opened.result as {
+          sessionId: string;
+          evidence: Record<string, unknown>;
+        };
+        expect(result.evidence).toEqual({
+          headed: true,
+          windowState: 'normal',
+          width: 1280,
+          height: 900,
+          visibilityState: 'visible',
+          restoreAttempted: false,
+          bounds: { left: 100, top: 60, width: 1280, height: 900 },
+          workAreas: [{ left: 0, top: 0, width: 1920, height: 1080 }],
+          pageScreen: { left: 0, top: 0, width: 1920, height: 1080 },
+          placement:
+            process.platform === 'linux' && process.env.WAYLAND_DISPLAY ? 'compositor' : 'global',
+          moved: false,
+          onScreen: true,
+          product: 'Chrome/141.0.7390.54',
+          userAgent: fake.userAgent,
+        });
+        expect(state.launchPersistentContextCalls).toHaveLength(1);
+        const [launchedDir, launchOptions] = state.launchPersistentContextCalls[0] as [
+          string,
+          Record<string, unknown>,
+        ];
+        expect(launchedDir).toBe(userDataDir);
+        expect(launchOptions.headless).toBe(false);
+        expect(launchOptions.executablePath).toBe(executablePath);
+        const args = launchOptions.args as string[];
+        expect(args.some(arg => arg.startsWith('--remote-debugging-port'))).toBe(false);
+        expect(launchOptions.ignoreDefaultArgs).toEqual(['--enable-automation']);
+        expect(fake.gotoUrls).toEqual([open.startUrl]);
+        // The stealth script is installed without the Page Visibility override.
+        expect(fake.initScripts).toHaveLength(1);
+        expect(fake.initScripts[0]).toContain('webdriver');
+        expect(fake.initScripts[0]).not.toContain('visibilityState');
+        expect(fake.cdpCalls.map(call => call.method)).toEqual([
+          'Browser.getWindowForTarget',
+          'Browser.getVersion',
+        ]);
+
+        // The action set is closed: no cookie, storage, screenshot, network
+        // or script request is answered.
+        const sessionId = result.sessionId;
+        for (const action of [
+          'cookies',
+          'storageState',
+          'screenshot',
+          'content',
+          'evaluate',
+          'eval',
+          'har',
+          'network',
+          'localStorage',
+        ]) {
+          const response = rpcResponse(
+            await invokeRpc(server, 'setupBrowserAct', { sessionId, action }, id),
+            id,
+          );
+          expect((response.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+          id += 1;
+        }
+        // Scripts cannot be smuggled in through extra fields either.
+        const smuggled = rpcResponse(
+          await invokeRpc(
+            server,
+            'setupBrowserAct',
+            { sessionId, action: 'snapshot', script: 'document.cookie' },
+            id,
+          ),
+          id,
+        );
+        expect((smuggled.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+        id += 1;
+        // sessionEvalScript refuses a setup session id.
+        const evalResponse = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            { instance_id: sessionId, script: 'return document.cookie' },
+            id,
+          ),
+          id,
+        );
+        expect(evalResponse.error).toBeTruthy();
+        id += 1;
+        // goto off the settings origins is refused before the browser sees it.
+        for (const url of [
+          'https://accounts.google.com/',
+          'https://mail-settings.google.com/x',
+          'http://mail.google.com/',
+        ]) {
+          const response = rpcResponse(
+            await invokeRpc(server, 'setupBrowserAct', { sessionId, action: 'goto', url }, id),
+            id,
+          );
+          const error = response.error as { code: number; data?: { browserError?: string } };
+          expect(error.data?.browserError).toBe('refused');
+          id += 1;
+        }
+        expect(fake.gotoUrls).toEqual([open.startUrl]);
+        // A snapshot is the URL and the headings, nothing more.
+        const snapshot = rpcResponse(
+          await invokeRpc(server, 'setupBrowserAct', { sessionId, action: 'snapshot' }, id),
+          id,
+        );
+        expect(snapshot.result).toEqual({ url: open.startUrl, headings: ['Settings'] });
+        id += 1;
+        expect(
+          fake.calls.filter(call => call.includes('cookies') || call.includes('storage')),
+        ).toEqual([]);
+        expect(fake.calls).not.toContain('page.content');
+        expect(fake.calls).not.toContain('page.screenshot');
+        expect(fake.calls).not.toContain('context.addCookies');
+
+        // The operator closes the window: the host says so, and the session
+        // answers window-closed from then on.
+        const notices = await captureStdout(async () => {
+          fake.closePage();
+        });
+        expect(notices).toContainEqual({
+          jsonrpc: '2.0',
+          method: 'setupBrowserClosed',
+          params: { sessionId, reason: 'window-closed' },
+        });
+        const afterClose = rpcResponse(
+          await invokeRpc(server, 'setupBrowserAct', { sessionId, action: 'snapshot' }, id),
+          id,
+        );
+        expect((afterClose.error as { data?: { browserError?: string } }).data?.browserError).toBe(
+          'window-closed',
+        );
+        id += 1;
+        expect(fake.calls).toContain('context.close');
+
+        // A minimized window is restored once; evidence that still fails is
+        // reported as such (the CLI refuses it).
+        const minimized = createFakeSetupBrowser();
+        minimized.windowState = 'minimized';
+        state.setupLaunch = async () => minimized.context;
+        const reopened = rpcResponse(await invokeRpc(server, 'setupBrowserOpen', open, id), id);
+        id += 1;
+        const evidence = (reopened.result as { evidence: Record<string, unknown> }).evidence;
+        expect(evidence.restoreAttempted).toBe(true);
+        expect(evidence.windowState).toBe('minimized');
+        expect(minimized.cdpCalls.map(call => call.method)).toEqual([
+          'Browser.getWindowForTarget',
+          'Browser.getVersion',
+          'Browser.setWindowBounds',
+          'Browser.getWindowForTarget',
+          'Browser.getVersion',
+        ]);
+        expect(minimized.cdpCalls[2].params).toEqual({
+          windowId: 7,
+          bounds: { windowState: 'normal' },
+        });
+        const reopenedId = (reopened.result as { sessionId: string }).sessionId;
+        const closed = rpcResponse(
+          await invokeRpc(server, 'setupBrowserClose', { sessionId: reopenedId }, id),
+          id,
+        );
+        expect(closed.result).toEqual({});
+        id += 1;
+        const gone = rpcResponse(
+          await invokeRpc(
+            server,
+            'setupBrowserAct',
+            { sessionId: reopenedId, action: 'snapshot' },
+            id,
+          ),
+          id,
+        );
+        expect((gone.error as { code: number }).code).toBe(JsonRpcErrorCode.SessionNotFound);
+        await shutdownServer(server);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  /**
+   * CM5 Tier 2 (part T2A): the setup agent's read actions. The outline comes
+   * from CDP `Accessibility.getFullAXTree`, filtered to the outline roles,
+   * with references bound to the page that was read; `readText`, `refAct`
+   * and `findText` take only their own closed parameters; a reference is
+   * refused once a click navigated (and was never assigned); `refAct` acts
+   * on the referenced node itself, resolved in an isolated world the host
+   * creates (never through a selector or any page-visible mark), and a click
+   * whose trusted event the hit-target guard saw land elsewhere is refused.
+   * Every node function and the text search run in an isolated world.
+   */
+  test('test_setup_browser_tier2_outline_and_reference_actions', async () => {
+    await withAutomationRpcModule(async (module, state) => {
+      const dir = await mkdtemp(join(tmpdir(), 'setup-browser-tier2-test-'));
+      try {
+        const executablePath = join(dir, 'chromium');
+        await writeFile(executablePath, '#!/bin/sh\n');
+        const userDataDir = join(dir, 'profile');
+        await mkdir(userDataDir);
+        const fake = createFakeSetupBrowser();
+        fake.axNodes = [
+          { role: { value: 'RootWebArea' }, name: { value: 'Mail rules' }, backendDOMNodeId: 1 },
+          { role: { value: 'heading' }, name: { value: 'Your rules' }, backendDOMNodeId: 2 },
+          { role: { value: 'StaticText' }, name: { value: 'static text' }, backendDOMNodeId: 3 },
+          {
+            role: { value: 'row' },
+            name: { value: 'Agent Harbor login mail' },
+            backendDOMNodeId: 4,
+          },
+          {
+            role: { value: 'button' },
+            name: { value: 'Ghost' },
+            ignored: true,
+            backendDOMNodeId: 5,
+          },
+          {
+            role: { value: 'textbox' },
+            name: { value: 'Destination address' },
+            backendDOMNodeId: 6,
+          },
+          {
+            role: { value: 'checkbox' },
+            name: { value: 'Keep a copy' },
+            properties: [{ name: 'checked', value: { value: 'true' } }],
+            backendDOMNodeId: 7,
+          },
+          { role: { value: 'button' }, name: { value: 'No node' } },
+        ];
+        fake.nodeText = 'Agent Harbor login mail · When the sender is @mail.anthropic.com';
+        fake.found = [{ role: 'row', text: 'a row', truncated: false }];
+        state.setupLaunch = async () => fake.context;
+        const server = new module.AutomationRpcServer();
+        let id = 1;
+        const call = async (method: string, params: Record<string, unknown>) => {
+          const response = rpcResponse(await invokeRpc(server, method, params, id), id);
+          id += 1;
+          return response;
+        };
+        const opened = await call('setupBrowserOpen', {
+          executablePath,
+          userDataDir,
+          settingsOrigins: ['http://127.0.0.1:4567'],
+          dialogOrigins: [],
+          startUrl: 'http://127.0.0.1:4567/lark/settings/rules',
+        });
+        const sessionId = (opened.result as { sessionId: string }).sessionId;
+        const act = (params: Record<string, unknown>) =>
+          call('setupBrowserAct', { sessionId, ...params });
+        const kind = (response: Record<string, unknown>) =>
+          (response.error as { data?: { browserError?: string } } | undefined)?.data?.browserError;
+        const code = (response: Record<string, unknown>) =>
+          (response.error as { code?: number } | undefined)?.code;
+
+        const outline = (await act({ action: 'outline' })).result as {
+          url: string;
+          headings: string[];
+          elements: Array<Record<string, unknown>>;
+          truncated: boolean;
+        };
+        expect(fake.cdpCalls.map(c => c.method)).toContain('Accessibility.getFullAXTree');
+        expect(outline.headings).toEqual(['Your rules']);
+        expect(outline.elements.map(e => [e.reference, e.role, e.name])).toEqual([
+          ['e1', 'heading', 'Your rules'],
+          ['e2', 'row', 'Agent Harbor login mail'],
+          ['e3', 'textbox', 'Destination address'],
+          ['e4', 'checkbox', 'Keep a copy'],
+        ]);
+        expect(outline.elements[2].inputType).toBe('email');
+        expect(outline.elements[2].autocomplete).toBe('off');
+        expect(outline.elements[0].inputType).toBeUndefined();
+        expect(outline.elements[3].checked).toBe(true);
+        expect(outline.truncated).toBe(false);
+
+        const text = await act({ action: 'readText', ref: 'e2' });
+        expect(text.result).toEqual({ text: fake.nodeText, truncated: false });
+        expect(kind(await act({ action: 'readText', ref: 'e9' }))).toBe('stale-reference');
+
+        // The closed parameter grammar.
+        for (const bad of [
+          { action: 'readText', ref: '#rule' },
+          { action: 'readText' },
+          { action: 'refAct', ref: 'e3', refAction: 'evaluate' },
+          { action: 'refAct', ref: 'e3', refAction: 'fill' },
+          { action: 'refAct', ref: 'e3', refAction: 'click', value: 'x' },
+          { action: 'refAct', refAction: 'click' },
+          { action: 'outline', ref: 'e1' },
+          { action: 'findText' },
+          { action: 'findText', needle: 'x', ref: 'e1' },
+          { action: 'outline', locator: { role: 'row' } },
+          { action: 'refAct', ref: 'e3', refAction: 'click', locator: { role: 'button' } },
+        ]) {
+          expect(code(await act(bad))).toBe(JsonRpcErrorCode.InvalidParams);
+        }
+
+        const filled = await act({
+          action: 'refAct',
+          ref: 'e3',
+          refAction: 'fill',
+          value: 'owner.login-fixture@ah.example.test',
+        });
+        expect(filled.error).toBeUndefined();
+        // The fill ran on node 6 (e3) itself, with no trusted input and no
+        // selector: nothing page-visible names the node.
+        expect(fake.refActions).toEqual(['fill:owner.login-fixture@ah.example.test:node-6']);
+        expect(fake.inputs).toEqual([]);
+        expect(fake.calls.some(c => c.startsWith('locator:['))).toBe(false);
+        // Every node function resolved its node in an isolated world the host
+        // created, never in the page's own world.
+        const resolves = fake.cdpCalls.filter(c => c.method === 'DOM.resolveNode');
+        expect(resolves.length).toBeGreaterThan(0);
+        for (const resolve of resolves) {
+          expect(
+            (resolve.params as { executionContextId?: number }).executionContextId,
+          ).toBeGreaterThan(900);
+        }
+        expect(fake.cdpCalls.filter(c => c.method === 'Page.createIsolatedWorld')).toHaveLength(
+          fake.worlds,
+        );
+        // A fill does not navigate: the references stay valid.
+        expect((await act({ action: 'readText', ref: 'e2' })).error).toBeUndefined();
+        const found = await act({ action: 'findText', needle: 'owner.login-fixture' });
+        expect(found.result).toEqual({ found: fake.found });
+        const search = fake.cdpCalls.filter(
+          c =>
+            c.method === 'Runtime.evaluate' &&
+            (c.params as { expression: string }).expression.includes('createTreeWalker'),
+        );
+        expect(search).toHaveLength(1);
+        expect((search[0].params as { contextId?: number }).contextId).toBeGreaterThan(900);
+
+        // A click the guard saw land on another element is refused, and the
+        // references stay as they were (nothing navigated).
+        fake.guardState = { hit: false, blocked: true };
+        expect(kind(await act({ action: 'refAct', ref: 'e4', refAction: 'click' }))).toBe(
+          'wrong-element',
+        );
+        expect(fake.inputs).toEqual(['mouse:40,30']);
+        // A check whose click left the box in the other state is refused.
+        fake.guardState = { hit: true, blocked: false };
+        fake.checkedAfter = false;
+        expect(kind(await act({ action: 'refAct', ref: 'e4', refAction: 'check' }))).toBe(
+          'wrong-element',
+        );
+        fake.checkedAfter = true;
+        expect(
+          (await act({ action: 'refAct', ref: 'e4', refAction: 'check' })).error,
+        ).toBeUndefined();
+        expect((await act({ action: 'readText', ref: 'e2' })).error).toBeUndefined();
+
+        // A click may navigate: every reference is void afterwards.
+        expect(
+          (await act({ action: 'refAct', ref: 'e4', refAction: 'click' })).error,
+        ).toBeUndefined();
+        expect(fake.inputs).toEqual(['mouse:40,30', 'mouse:40,30', 'mouse:40,30', 'mouse:40,30']);
+        expect(fake.refActions.slice(1)).toEqual([
+          'click:null:node-7',
+          'check:null:node-7',
+          'check:null:node-7',
+          'click:null:node-7',
+        ]);
+        expect(kind(await act({ action: 'readText', ref: 'e2' }))).toBe('stale-reference');
+        expect(kind(await act({ action: 'refAct', ref: 'e3', refAction: 'check' }))).toBe(
+          'stale-reference',
+        );
+        // Enter is one trusted key press on the focused node, guarded alike.
+        await act({ action: 'outline' });
+        expect(
+          (await act({ action: 'refAct', ref: 'e3', refAction: 'press' })).error,
+        ).toBeUndefined();
+        expect(fake.inputs.at(-1)).toBe('key:Enter');
+        expect(fake.refActions.at(-1)).toBe('press:null:node-6');
+        await call('setupBrowserClose', { sessionId });
+        await shutdownServer(server);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  test('test_setup_browser_refuses_offscreen_window', async () => {
+    await withAutomationRpcModule(async (module, state) => {
+      const dir = await mkdtemp(join(tmpdir(), 'setup-browser-offscreen-test-'));
+      const savedFlags = process.env.CHROMIUM_FLAGS;
+      const savedWayland = process.env.WAYLAND_DISPLAY;
+      // The on-screen check applies to a globally placed window (X11 here).
+      delete process.env.WAYLAND_DISPLAY;
+      try {
+        const executablePath = join(dir, 'chromium');
+        await writeFile(executablePath, '#!/bin/sh\n');
+        const userDataDir = join(dir, 'profile');
+        await mkdir(userDataDir);
+        const server = new module.AutomationRpcServer();
+        const production = {
+          executablePath,
+          userDataDir,
+          settingsOrigins: ['https://mail.google.com'],
+          dialogOrigins: [],
+          startUrl: 'https://mail.google.com/mail/u/0/#settings/fwdandpop',
+        };
+        const hermetic = {
+          ...production,
+          settingsOrigins: ['http://127.0.0.1:4567'],
+          startUrl: 'http://127.0.0.1:4567/owa/mail/options/mail/rules',
+        };
+        let id = 1;
+        const call = async (method: string, params: Record<string, unknown>) => {
+          const response = rpcResponse(await invokeRpc(server, method, params, id), id);
+          id += 1;
+          return response;
+        };
+
+        // A window placed off every screen is moved back once: state normal,
+        // then bounds centred on the primary work area.
+        state.displays = [{ x: 0, y: 0, width: 1920, height: 1080 }];
+        const offscreen = createFakeSetupBrowser();
+        offscreen.bounds = { left: -5000, top: -5000, width: 1280, height: 900 };
+        state.setupLaunch = async () => offscreen.context;
+        const opened = await call('setupBrowserOpen', production);
+        const evidence = (opened.result as { evidence: Record<string, unknown> }).evidence;
+        expect(evidence.restoreAttempted).toBe(true);
+        expect(evidence.moved).toBe(true);
+        expect(evidence.onScreen).toBe(true);
+        expect(evidence.bounds).toEqual({ left: 320, top: 90, width: 1280, height: 900 });
+        expect(offscreen.cdpCalls.map(c => c.method)).toEqual([
+          'Browser.getWindowForTarget',
+          'Browser.getVersion',
+          'Browser.setWindowBounds',
+          'Browser.setWindowBounds',
+          'Browser.getWindowForTarget',
+          'Browser.getVersion',
+        ]);
+        expect(offscreen.cdpCalls[2].params).toEqual({
+          windowId: 7,
+          bounds: { windowState: 'normal' },
+        });
+        expect(offscreen.cdpCalls[3].params).toEqual({
+          windowId: 7,
+          bounds: { left: 320, top: 90, width: 1280, height: 900 },
+        });
+        const productionId = (opened.result as { sessionId: string }).sessionId;
+
+        // placeWindow is a hermetic-only seam: a production session refuses it.
+        const before = offscreen.cdpCalls.length;
+        const refused = await call('setupBrowserAct', {
+          sessionId: productionId,
+          action: 'placeWindow',
+          bounds: { left: -4000, top: 0, width: 800, height: 600 },
+        });
+        expect((refused.error as { data?: { browserError?: string } }).data?.browserError).toBe(
+          'refused',
+        );
+        expect(offscreen.cdpCalls).toHaveLength(before);
+        await call('setupBrowserClose', { sessionId: productionId });
+
+        // A loopback session accepts it, and it only moves the window.
+        const seam = createFakeSetupBrowser();
+        state.setupLaunch = async () => seam.context;
+        const hermeticOpen = await call('setupBrowserOpen', hermetic);
+        const hermeticId = (hermeticOpen.result as { sessionId: string }).sessionId;
+        const placed = await call('setupBrowserAct', {
+          sessionId: hermeticId,
+          action: 'placeWindow',
+          bounds: { left: -4000, top: 0, width: 800, height: 600 },
+        });
+        expect(placed.result).toEqual({});
+        expect(seam.bounds).toEqual({ left: -4000, top: 0, width: 800, height: 600 });
+        // Bounds outside the grammar are refused before the browser sees them.
+        const malformed = await call('setupBrowserAct', {
+          sessionId: hermeticId,
+          action: 'placeWindow',
+          bounds: { left: 'x', top: 0, width: 800, height: 600 },
+        });
+        expect((malformed.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+        // A query whose matches exceed the cap says it was truncated.
+        seam.matchCount = 201;
+        const truncated = await call('setupBrowserAct', {
+          sessionId: hermeticId,
+          action: 'query',
+          locator: { role: 'row' },
+        });
+        expect(truncated.result).toEqual({ elements: [], truncated: true });
+        seam.matchCount = 1;
+        // press sends Enter (Outlook's pickers add a value with it) and
+        // nothing else; a key on any other action is refused.
+        const pressed = await call('setupBrowserAct', {
+          sessionId: hermeticId,
+          action: 'press',
+          locator: { role: 'textbox', name: 'Condition value' },
+          key: 'Enter',
+        });
+        expect(pressed.error).toBeUndefined();
+        expect(seam.calls).toContain('press:Enter');
+        for (const params of [
+          { action: 'press', locator: { role: 'textbox' }, key: 'Tab' },
+          { action: 'press', locator: { role: 'textbox' }, key: 'Control+V' },
+          { action: 'press', locator: { role: 'textbox' } },
+          { action: 'click', locator: { role: 'button' }, key: 'Enter' },
+        ]) {
+          const refusedKey = await call('setupBrowserAct', { sessionId: hermeticId, ...params });
+          expect((refusedKey.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+        }
+        expect(seam.calls.filter(c => c.startsWith('press:'))).toEqual(['press:Enter']);
+        await call('setupBrowserClose', { sessionId: hermeticId });
+
+        // A headless browser (its own version string) is never repaired.
+        const headless = createFakeSetupBrowser();
+        headless.product = 'HeadlessChrome/141.0.7390.54';
+        state.setupLaunch = async () => headless.context;
+        const headlessOpen = await call('setupBrowserOpen', production);
+        const headlessEvidence = (headlessOpen.result as { evidence: Record<string, unknown> })
+          .evidence;
+        expect(headlessEvidence.headed).toBe(false);
+        expect(headlessEvidence.restoreAttempted).toBe(false);
+        expect(headless.cdpCalls.some(c => c.method === 'Browser.setWindowBounds')).toBe(false);
+        await call('setupBrowserClose', {
+          sessionId: (headlessOpen.result as { sessionId: string }).sessionId,
+        });
+
+        // Before launch: --headless in any inherited variable is refused,
+        // naming the variable and not echoing its value; so is a debugging
+        // port, and a headless-only executable.
+        const launchesBefore = state.launchPersistentContextCalls.length;
+        process.env.CHROMIUM_FLAGS = '--disable-gpu --HEADLESS=new-fixture';
+        const flagged = await call('setupBrowserOpen', production);
+        const flaggedError = flagged.error as { message: string; data?: { browserError?: string } };
+        expect(flaggedError.data?.browserError).toBe('window-not-visible');
+        expect(flaggedError.message).toContain('CHROMIUM_FLAGS');
+        expect(flaggedError.message).not.toContain('new-fixture');
+        process.env.CHROMIUM_FLAGS = '--remote-debugging-port=9222';
+        const port = await call('setupBrowserOpen', production);
+        expect((port.error as { data?: { browserError?: string } }).data?.browserError).toBe(
+          'refused',
+        );
+        delete process.env.CHROMIUM_FLAGS;
+        const shellPath = join(dir, 'chrome-headless-shell');
+        await writeFile(shellPath, '#!/bin/sh\n');
+        const shell = await call('setupBrowserOpen', { ...production, executablePath: shellPath });
+        expect((shell.error as { data?: { browserError?: string } }).data?.browserError).toBe(
+          'window-not-visible',
+        );
+        expect(state.launchPersistentContextCalls.length).toBe(launchesBefore);
+        await shutdownServer(server);
+      } finally {
+        if (savedFlags === undefined) delete process.env.CHROMIUM_FLAGS;
+        else process.env.CHROMIUM_FLAGS = savedFlags;
+        if (savedWayland !== undefined) process.env.WAYLAND_DISPLAY = savedWayland;
+        await rm(dir, { recursive: true, force: true });
+      }
     });
   });
 });

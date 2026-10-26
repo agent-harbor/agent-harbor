@@ -1,0 +1,132 @@
+# Quickstart
+
+Get productive with Agent Harbor in under five minutes by choosing one of the three adoption paths below, then explore branching, session time travel, and multi-agent reviews.
+
+## Path 1: Install, Log In & Launch Across Your Fleet
+
+Use this path to connect your workstation to the Agent Harbor control plane and dispatch tasks from the Web UI, Desktop App, TUI (`ah` / `ah tui`), or mobile/chat channels.
+
+### 1. Install the `ah` CLI
+
+Run the official installer for your shell:
+
+```bash
+# macOS / Linux / WSL (POSIX shell)
+curl -fsSL https://install.agent-harbor.com | sh
+
+# Windows (PowerShell)
+irm https://install.agent-harbor.com/windows | iex
+```
+
+Verify the binary and inspect local host capabilities:
+
+```bash
+ah --version
+ah health
+```
+
+### 2. First-Run Onboarding & `ah login`
+
+On first use, launching `ah` (or opening the Agent Harbor Desktop App) automatically runs the interactive onboarding wizard (`ah onboard`), which has logging in (`ah login`) as one of its first steps. You can also run `ah login` directly at any time:
+
+```bash
+ah login
+ah
+```
+
+Logging in performs three actions automatically:
+
+1. **Authenticates your session** via browser OAuth2 / Passkey or device-code flow with `https://agent-harbor.com` (or `--server <url>` for a self-hosted hub).
+2. **Pulls down your existing account data and synced encrypted credentials**, so the remaining onboarding steps automatically skip importing agent credentials that are already stored in your account.
+3. **Enlists your machine as an executor in your account** over mTLS QUIC, allowing you to launch and monitor tasks on this machine from anywhere — the [Web UI](https://agent-harbor.com), the **Desktop App**, the **TUI (`ah`)**, editor plugins (**CodeTracer**, **Neovim/Vim**, **VS Code**, **Emacs**, **JetBrains**), or your phone.
+
+### 3. Launch Tasks Locally or Across Your Fleet
+
+Launch an isolated task from the TUI (`ah`), the Web UI, or the CLI:
+
+```bash
+# Launch a task in an isolated copy-on-write workspace
+ah task --agent claude --prompt "Create a new file 'hello.py' that prints 'Hello, Agent Harbor!'"
+
+# Or list your enlisted machines and target a specific OS or host
+ah executors list
+ah claude --requires os=linux "Run the integration suite and fix failing tests"
+```
+
+---
+
+## Path 2: Change Nothing — Prepend `ah` (`ah <agent>` Minimal-Impact Mode)
+
+If you already run AI coding agents in a terminal, keep your exact command line and native flags — simply prepend `ah`:
+
+```bash
+ah claude --resume
+ah codex --model o3 --full-auto "Fix the race condition in worker_pool.rs"
+ah agy "Write unit tests for the parser module"
+ah grok "Benchmark the serializer"
+ah copilot "Update the release workflow"
+ah amp "Refactor the database connection pool"
+ah cursor "Update the billing settings component"
+ah opencode "Implement the healthcheck endpoint"
+ah qwen "Add localization keys for French and German"
+```
+
+### What Happens Automatically in Minimal-Impact Mode
+
+- **Native Agent UI (`--agent-ui-style native`)**: The agent renders its own interactive terminal interface without alteration.
+- **Local OS Sandbox (`--sandbox-type local`)**: Enabled by default. Host credential directories (`~/.ssh`, `~/.aws`, `~/.gnupg`) are hidden, outbound secrets are shielded, and concurrent sessions are isolated from port conflicts and cross-session process termination.
+- **In-Place Working Copy (`--working-copy in-place`)**: The agent edits your current working tree directly unless you request an isolated branch (`--branch <name>`) or snapshot (`--from-snapshot <id>`).
+- **Live Anti-Halting Supervision & Active Proxy**: Automatically intercepts interactive prompts/pagers, diagnoses stuck child processes and test suites, detects repetition loops, and corrects mistyped commands and lint issues in flight.
+- **Session Recording & Remote Control (`events.ahr`)**: Captures a complete `.ahr` recording and, when logged in via `ah login`, streams live state to your account so you can view, answer, or control the session remotely from the Web UI, Desktop App, or your phone.
+- **Automatic Sandbox Pass-Through**: If you pass a native sandbox/permission bypass flag on the command line (such as `--dangerously-skip-permissions` or `--yolo`), Agent Harbor honors that request and runs without a sandbox (`--no-sandbox`) while forwarding the flag to the underlying agent.
+
+See [Direct Agent Launchers & Minimal-Impact Mode](/features/minimal-impact-mode) for full details.
+
+---
+
+## Path 3: Self-Host the Agent Harbor Hub
+
+Deploy your own control plane on AWS (AMI), GCP, Azure, Hetzner Cloud, DigitalOcean, OCI, Kubernetes, Docker Compose, NixOS / ReproOS, or any Linux host:
+
+```bash
+# Start a self-hosted Agent Harbor server
+ah server start --host 0.0.0.0 --port 8080
+
+# Connect any workstation or executor to your self-hosted server
+ah login --server https://harbor.yourcompany.com
+```
+
+See [Multi-Host Fleet, Cloud Executors & Self-Hosting](/features/fleet-and-cloud) for prepared cloud images, headless server provisioning, and NixOS modules.
+
+---
+
+## Essential Next Commands
+
+Once you have run your first agent session, try these core workflows:
+
+```bash
+# Query online web LLMs (ChatGPT Pro, Deep Research, Claude Web, Gemini, Grok)
+ah ask --deep-think "Review our authentication flow for edge cases"
+
+# Plan and implement an entire feature from a single prompt
+ah research "Add WebAuthn passkey authentication"
+ah spec new && ah spec refine --until-converged
+ah plan new && ah plan refine --until-converged
+ah implement
+
+# Run parallel adversarial cross-vendor code reviews
+ah review changes
+
+# Fork a session mid-turn or convert it to another coding agent
+ah session branch <session-id> --at-turn 3 --name alt-approach --prompt "Use a lock-free ring buffer"
+ah session migrate <session-id> --to claude-code --verify
+```
+
+## Where to Go Next
+
+- [Installation](/getting-started/installation) — Package managers (APT, DNF, Homebrew, Scoop, Nix), first-run onboarding, and health diagnostics.
+- [Your First Task](/getting-started/first-task) — Walkthrough of interactive, non-interactive, sandboxed, and recorded runs.
+- [Direct Agent Launchers & Minimal-Impact Mode](/features/minimal-impact-mode) — Deep dive into `ah <agent>`, GUI launchers, empty starts, and `--detach`.
+- [Active Proxy & Continuous Execution](/features/active-proxy) — In-flight command correction, auto-linting, anti-halting, and LLM traffic inspection.
+- [Copy-on-Write Branches & Time Travel](/features/time-travel) — `ah branch`, `ah snapshot`, and mid-turn `ah session branch`.
+- [C-Suite Manager Agent, Roles & Extensions](/features/manager-agent) — Cross-department workflows, `--role`, `--with`, chat channels, and voice.

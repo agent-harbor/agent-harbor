@@ -71,9 +71,9 @@ pub fn hook_command(observer_log: &Path) -> String {
 
 /// What every observer hook command starts with, before its log path: the
 /// live Anti-Halting Monitor recognises Agent Harbor's own hook by it and
-/// never takes it for a command the agent runs.
-pub const OBSERVER_HOOK_PREFIX: &str =
-    "{ printf '%s\\t' \"$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)\"; cat; echo; } >> ";
+/// never takes it for a command the agent runs. Defined beside the rest of
+/// the command selection the monitor and the command-trace shim share.
+pub use ah_command_trace_proto::command_selection::OBSERVER_HOOK_PREFIX;
 
 pub(crate) fn command_hook_group(command: &str) -> Value {
     json!([{ "hooks": [{ "type": "command", "command": command }] }])
@@ -320,6 +320,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hook_command_quotes_the_log_path() {
         let command = hook_command(Path::new("/tmp/a b/it's.log"));
         assert_eq!(
@@ -332,6 +333,7 @@ mod tests {
     /// `sh` with a hook payload on stdin.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn hook_command_writes_a_stamped_line_the_observer_parses() {
         use std::io::Write as _;
         let dir = tempfile::tempdir().unwrap();
@@ -366,6 +368,7 @@ mod tests {
     /// recipe that produced a trust hash Codex 0.154.0 accepted). The
     /// end-to-end tests prove the live agent runs hooks trusted this way.
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_trust_hash_matches_an_independent_computation() {
         assert_eq!(
             codex_hook_trust_hash("pre_compact", "cat >> /tmp/x; echo >> /tmp/x"),
@@ -374,6 +377,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_overrides_carry_prompt_hooks_and_trust() {
         let launch = CompactionLaunch::new("/tmp/obs.log").with_instructions("keep \"refs\"");
         let overrides = codex_config_overrides(&launch);
@@ -401,6 +405,7 @@ mod tests {
     /// replace the first), and each handler gets the trust key of its own
     /// group and event.
     #[test]
+    #[serial_test::parallel(env)]
     fn compaction_and_extra_hooks_share_one_override() {
         let launch = CompactionLaunch::new("/tmp/obs.log");
         let extra = [
@@ -438,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn merging_appends_hooks_and_keeps_other_settings() {
         let mut base = json!({
             "model": "x",
@@ -461,6 +467,7 @@ mod tests {
     /// again; it must not be installed twice, or the agent runs it twice per
     /// event.
     #[test]
+    #[serial_test::parallel(env)]
     fn merging_the_same_hook_twice_installs_it_once() {
         let mut base =
             json!({"hooks": {"AfterTool": [{"hooks": [{"type": "command", "command": "mine"}]}]}});

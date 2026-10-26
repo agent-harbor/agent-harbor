@@ -23,15 +23,24 @@ ah-client-api = { workspace = true }
 # Canonical `ah-command-trace-shim` artifact naming, shared with the CLI
 # launcher and llm-api-proxy so shim discovery cannot drift per platform.
 ah-command-trace-proto = { workspace = true }
+# Milestone S3: the recorder builds its session's removal policy and attaches
+# it to the command-trace bridge the shim asks before a destructive exec
+# (`src/session_safety.rs`).
+ah-command-trace-server = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-egress-broker = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-llm-cost = { workspace = true }
+# Agent Notification Channel M6 (TUI injection): the recorder claims its
+# session's queued events (`ah-notification-routing`) in the daemon database
+# its environment names (`ah-local-db`).
+ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 ah-mux = { workspace = true }
 ah-mux-ah = { workspace = true }
 ah-mux-core = { workspace = true }
+ah-notification-routing = { workspace = true }
 # Experimental Plugin Framework: composite a plugin's ANSI terminal frame into a
 # host-allocated Rect (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-plugin-protocol = { workspace = true }
@@ -66,6 +75,9 @@ nucleo-matcher = "0.3"
 once_cell = "1.0"
 ratatui = "0.29"
 ratatui-image = { version = "8", features = ["crossterm"] }
+# The one authority on which tool caches a sandbox grants a session, so the
+# removal policy's writable set cannot drift from the sandbox's own table.
+sandbox-fs = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 shell-words = "1.1"
@@ -105,6 +117,10 @@ ah-server = { workspace = true, features = ["test-support"] }
 ah-test-scenarios = { workspace = true }
 axum = "0.7"
 ci-skip-tracker = { workspace = true }
+# Every test process gets an `AH_HOME` of its own before `main`
+# (`tests/support/user_config_home.rs`), so no test saves to the real user
+# configuration.
+ctor = { workspace = true }
 expectrl = "0.3"
 insta = { version = "1.40", features = ["json"] }
 nix = { workspace = true, features = ["fs", "ioctl", "term", "process"] }
@@ -112,6 +128,15 @@ portable-pty = "0.8"
 proptest = "1.6"
 regex = "1.0"
 reqwest = { workspace = true }
+# `session_safety`'s cwd test moves the process into a directory of its own;
+# nextest already isolates it, and this keeps a plain `cargo test` honest.
+serial_test = { workspace = true }
+# Agent Notification Channel M6: the TUI injector's tests record a session in a
+# real daemon database.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "sqlite",
+] }
 sysinfo = { workspace = true }
 tokio-test = "0.4"
 tui-testing = { workspace = true }

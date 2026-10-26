@@ -1,0 +1,123 @@
+{
+  "description": "The definition's own resource policy narrows iterations, concurrency and depth.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "policies": {
+      "resources": {
+        "maxIterations": 3,
+        "maxConcurrency": 2,
+        "maxDepth": 2
+      }
+    },
+    "body": {
+      "kind": "sequence",
+      "id": "main",
+      "steps": [
+        {
+          "kind": "repeatUntil",
+          "id": "r",
+          "maxIterations": 5,
+          "until": {
+            "op": "ref",
+            "path": "input.done"
+          },
+          "body": {
+            "kind": "extension",
+            "id": "rb",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        },
+        {
+          "kind": "parallel",
+          "id": "p",
+          "join": {
+            "mode": "any"
+          },
+          "branches": [
+            {
+              "kind": "extension",
+              "id": "b1",
+              "extension": "acme.x",
+              "version": "1"
+            },
+            {
+              "kind": "extension",
+              "id": "b2",
+              "extension": "acme.x",
+              "version": "1"
+            },
+            {
+              "kind": "extension",
+              "id": "b3",
+              "extension": "acme.x",
+              "version": "1"
+            }
+          ]
+        },
+        {
+          "kind": "forEach",
+          "id": "f",
+          "items": {
+            "op": "ref",
+            "path": "input.items"
+          },
+          "as": "it",
+          "itemKey": "id",
+          "maxConcurrency": 3,
+          "body": {
+            "kind": "extension",
+            "id": "fb",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "limit_exceeded",
+        "field": "body.steps[0].body",
+        "node": "rb"
+      },
+      {
+        "code": "limit_exceeded",
+        "field": "body.steps[0].maxIterations",
+        "node": "r"
+      },
+      {
+        "code": "limit_exceeded",
+        "field": "body.steps[1].branches",
+        "node": "p"
+      },
+      {
+        "code": "limit_exceeded",
+        "field": "body.steps[1].branches[0]",
+        "node": "b1"
+      },
+      {
+        "code": "limit_exceeded",
+        "field": "body.steps[1].branches[1]",
+        "node": "b2"
+      },
+      {
+        "code": "limit_exceeded",
+        "field": "body.steps[1].branches[2]",
+        "node": "b3"
+      },
+      {
+        "code": "limit_exceeded",
+        "field": "body.steps[2].body",
+        "node": "fb"
+      },
+      {
+        "code": "limit_exceeded",
+        "field": "body.steps[2].maxConcurrency",
+        "node": "f"
+      }
+    ]
+  }
+}

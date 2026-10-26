@@ -169,7 +169,14 @@ ah login [--server <NAME|URL>] [--device-name <NAME>]
      secret interactively; it simply waits for the wrap from a device that can
      actually produce it.
 4. **Sync** the user's and teams' encrypted credential objects to the local
-   registry, then verify they decrypt under the unlocked key.
+   registry (`vault_bridge::materialize_into_registry`) and managed browser
+   profiles (`vault_bridge::materialize_browser_profiles_from_vault`), then
+   verify they decrypt under the unlocked key. When triggered from the
+   first-use onboarding wizard ([User-Onboarding.md](User-Onboarding.md)),
+   this immediate post-login sync runs at the start of onboarding (Step 1 in
+   TUI, Step 2 in GUI) so subsequent onboarding steps automatically skip
+   importing coding-agent credentials and browser sessions that were already
+   imported and synced from the user's vault.
 
 `--unlock auto` selects the strongest unlock backend available on the host
 (passkey > OS keystore > TPM > password), which is the recommended default; an
@@ -397,7 +404,7 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   > true. The spec was right; the code did not implement it; and the milestone
   > ledger said it did.
   >
-  > **Fixed by [TPWI M9](../platform/specs/Third-Party-Web-Integration.milestones.org)**
+  > **Fixed by [TPWI M9](../platform/specs/Third-Party-Web-Integration.part1-M0-M10.milestones.org)**
   > (`crates/ah-vault/src/unlock/{rp_id,client_root,device_secret,prf,operator_private}.rs`
   > and `platform/…/third_party/transport_b/prf_extension.rs`). The
   > `local_device_secret` half of the combiner is _provided by_ **TPWI M23**
@@ -527,6 +534,12 @@ timestamp)` with their Ed25519 key** and re-wrap the new DEK to the Team Key.
 
 `ah credentials share <account> --team <team> --refresher <member>` sets the
 authorized refresher; omitting `--refresher` defaults it to the sharer.
+A rotating (single-holder) login is never shared: `share` refuses it with
+`single_holder_login_not_distributed`, because the authorized refresher restricts who signs
+a new version, not who refreshes the login, and the agent each member runs refreshes it
+itself, so two members invalidate each other (decision Q61 of
+[Remote-LLM-Proxy.md](Remote-LLM-Proxy.md#decisions)). A team shares a long-lived token or
+an API key.
 
 ## Sync Protocol
 

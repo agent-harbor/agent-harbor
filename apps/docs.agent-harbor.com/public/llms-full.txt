@@ -1,0 +1,316 @@
+# Agent Harbor (`ah`) — Complete LLM & Agent Reference (`llms-full.txt`)
+
+> Agent Harbor (`ah`) is the operating system and control plane for managing hundreds of concurrent AI agents on tasks across development, marketing, finance, and legal—a one-stop solution for building fully agentic companies. Talking to Agent Harbor is like talking to a C-suite of executives: you brief the Manager Agent (or department executive roles), which decomposes objectives, dispatches specialist agents (`claude`, `codex`, `gemini`, `grok`, `copilot`, `amp`, `cursor`, `opencode`, `qwen`, `goose`, `agy`) across a multi-host fleet of local workstations and cloud VMs, enforces kernel/VM sandboxing and Outbound Secret Shielding, records every terminal byte and tool call into `.ahr` archives paired with Copy-on-Write filesystem branches (`ah branch`), and runs adversarial multi-agent reviews (`ah review`).
+
+---
+
+## 1. Architectural Big Picture
+
+Agent Harbor separates **where you issue intent**, **where coordination state lives**, and **where agents execute**:
+
+```text
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ 1. PERSONAL DEVICES AS CONTROL SURFACES                                     │
+│    • Web UI (agent-harbor.com or self-hosted)   • Native Desktop App        │
+│    • Terminal TUI (`ah tui` / `ah <agent>`)     • Mobile PWA                │
+│    • Slack / Discord / Microsoft Teams / Email  • Real-Time Voice (`ah voice`)│
+└──────────────────────────────────────┬──────────────────────────────────────┘
+                                       │ HTTPS / WebSockets / REST / ACP
+                                       ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ 2. CENTRAL HUB (`agent-harbor.com` or Self-Hosted `ah server start`)        │
+│    • Manager Agent ("C-Suite" orchestrator across Dev, Marketing, Finance,  │
+│      and Legal)                                                             │
+│    • Durable Task & Lease Queue, Session Index & `.ahr` Recording Store     │
+│    • Zero-Knowledge Encrypted Credential Vault Sync (`ah vault`)            │
+│    • SPIFFE/SVID mTLS CA & Fleet Rendezvous                                 │
+└──────────────────────────────────────┬──────────────────────────────────────┘
+                                       │ Mutually Authenticated QUIC (mTLS)
+                                       ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ 3. ENLISTED EXECUTORS (Workstations, Bare-Metal Servers & Cloud VMs)        │
+│    • Enrolled via `ah login` (automatic per-user fleet) or `ah enroll`      │
+│    • Auto-scaled Cloud VMs: AWS EC2, GCP, Azure, Hetzner, DigitalOcean,     │
+│      OCI, OpenStack, Kubernetes Pods, KubeVirt, Nomad                       │
+│    • Execution Security: Custom Cross-Platform Sandbox (Linux namespaces &   │
+│      Linux, Seatbelt on macOS, Job Objects on Windows), Devcontainers,      │
+│      or microVMs (QEMU/KVM, Tart, Gosti)                                    │
+│    • Outbound Secret Shielding MITM Proxy & Dynamic Egress Broker           │
+│    • Copy-on-Write Filesystem Branches (`ah branch`: APFS, Btrfs, ZFS,      │
+│      ReFS, AgentHarborFS) + Anti-Halting Supervisor                         │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Why Talking to Agent Harbor Is Like Talking to a C-Suite of Executives
+
+Most agent tools force a human to act as a low-level multiplexer—babysitting 5 to 10 terminal tabs, manually creating git worktrees, answering permission prompts, and copy-pasting diffs between models.
+
+In Agent Harbor, you interact with the **Manager Agent** (and department-scoped executive roles: **VP of Engineering**, **Chief Marketing Officer**, **Chief Financial Officer**, **General Counsel**):
+- **Development**: Decomposes product goals into formal specs (`ah spec`), dispatches parallel implementation agents on isolated Copy-on-Write branches (`ah implement`), runs cross-vendor adversarial reviews (`ah review` where Claude, Codex, Gemini, and Grok critique each other's diffs), and merges verified branches.
+- **Marketing**: Coordinates competitive intelligence research, landing-page copy and SEO campaigns, documentation synchronization, social/launch collateral, and browser-automated verification (`--browser`, `--puppeteer`).
+- **Finance**: Runs billing reconciliation, unit-economics and cloud/token spend audits, invoice verification, and financial model stress-testing inside network-restricted sandboxes with Outbound Secret Shielding protecting financial credentials.
+- **Legal**: Audits licensing compliance (SPDX/dependency trees), reviews contracts, Terms of Service, DPA/privacy policies, and regulatory checklists with zero data retention (`third-party-no-store` trust class).
+
+---
+
+## 2. Three Ways to Get Started
+
+### Way 1: Install, Log In, and Launch Tasks Across Your Fleet
+
+Install the single `ah` binary on macOS, Linux, or Windows:
+
+```bash
+# macOS and Linux
+curl -fsSL https://install.agent-harbor.com | sh
+
+# Windows (PowerShell)
+irm https://install.agent-harbor.com/windows | iex
+```
+
+Authenticate to `agent-harbor.com` (or your self-hosted hub):
+
+```bash
+ah login
+```
+
+`ah login` authenticates your account (via browser PKCE or headless RFC 8628 device code), unlocks your encrypted credential vault, and automatically enlists your machine as an executor in your personal fleet (`ah enroll status`). You can immediately launch and supervise tasks across all of your machines from:
+- **Web UI**: `https://agent-harbor.com`
+- **Desktop App**: Native macOS, Linux, and Windows application
+- **Terminal TUI**: `ah tui`
+
+### Way 2: Change Nothing About Your Workflow — Just Prepend `ah` (`ah <agent>` Minimal-Impact Mode)
+
+If you already run `claude`, `codex`, `gemini`, `grok`, `copilot`, `amp`, `cursor`, `opencode`, `qwen`, `goose`, or `agy` in your terminal, **change nothing about your workflow**—just prepend `ah`:
+
+```bash
+# Interactive session in your current directory
+ah claude
+
+# Prompted session
+ah claude "Fix the race condition in the payment webhook"
+ah codex "Add property-based tests for the parser"
+ah agy "Audit the API routes for missing rate limits"
+```
+
+When you run `ah <agent>`, Agent Harbor starts in **Minimal-Impact Mode** with six automatic defaults:
+1. **Native TUI (`--agent-ui-style native`)**: You interact with the third-party agent's exact native terminal interface. Press `Ctrl+B` (or the configured overlay key) at any time to toggle the Agent Harbor session viewer overlay.
+2. **Default Local Sandbox (`--sandbox-type local`)**: The agent runs inside Agent Harbor's custom cross-platform sandbox (tailored for agentic development across Linux, macOS, and Windows) with Outbound Secret Shielding active when configured.
+3. **In-Place Working Copy (`--working-copy in-place`)**: The agent operates directly in your current working directory without moving your files or creating an isolated clone unless you request `--branch <name>`, `--working-copy isolated`, or `--from-snapshot <id>`.
+4. **Enabled Anti-Halting Supervision**: Agent Harbor's live Anti-Halting Monitor watches the agent's PTY and command trace to detect stalled turns, infinite tool loops, and hung background commands.
+5. **Enabled Remote Control & Session Persistence (When Logged In)**: If a remote server is configured (`startup.remote_server`, `network.service_base_url`, `AH_REMOTE_SERVER`, `AH_REST_BASE_URL`, or `[servers.<name>]`) and you are logged in (`ah login`), the auto-spawned local daemon automatically streams your `.ahr` session recording to the remote server and exposes the live session for remote viewing, prompting, and takeover from your phone or browser.
+6. **Automatic Native Sandbox Bypass Mirroring (`--dangerously-skip-permissions`, `--yolo`, etc.)**: Agent Harbor uses its own OS/VM sandbox and still passes permission-bypass flags to the inner third-party agent so the inner agent does not stall on redundant confirmation prompts inside the sandbox. However, **if you explicitly pass a native sandbox/permission-bypass flag on the `ah <agent>` command line** (either directly before `--` or after `--`), Agent Harbor recognises that you want an unsandboxed run and **automatically disables the Agent Harbor sandbox (`--no-sandbox`) as well**, while still forwarding the flag to the third-party agent:
+
+```bash
+# Both of these automatically disable Agent Harbor's sandbox (--no-sandbox)
+# AND pass --dangerously-skip-permissions to Claude Code:
+ah claude --dangerously-skip-permissions "Run the full integration suite"
+ah claude "Run the full integration suite" -- --dangerously-skip-permissions
+
+# Equivalent recognized native bypass flags across agents:
+# Claude Code:  --dangerously-skip-permissions
+# OpenAI Codex: --dangerously-bypass-approvals-and-sandbox, --yolo
+# Gemini / Qwen:--yolo
+# Copilot CLI:  --allow-all, --allow-all-tools, --allow-all-paths, --yolo
+# Amp:          --dangerously-allow-all
+# Grok:         --always-approve
+# Cursor / agy: --yolo, --dangerously-skip-permissions
+```
+
+### Way 3: Self-Host the Agent Harbor Server via Prepared Cloud Images
+
+Organizations and privacy-sensitive teams can self-host the entire Agent Harbor control plane:
+
+- **Prepared Cloud Images**: Boot a pre-configured Agent Harbor Hub image on **AWS (AMI)**, **Google Cloud (GCP)**, **Microsoft Azure**, **Hetzner Cloud**, **DigitalOcean**, or **Oracle Cloud (OCI)** with PostgreSQL/SQLite, mTLS QUIC fleet rendezvous, and `.ahr` storage pre-wired.
+- **Docker / Kubernetes / NixOS / Single Binary**:
+  ```bash
+  # Start a self-hosted hub directly from the ah binary:
+  ah server start --host 0.0.0.0 --port 8080
+
+  # Register and log in from any workstation or executor:
+  ah servers add corp https://harbor.example.com --api-key-file ./hub.key
+  ah login --server corp
+  ```
+
+---
+
+## 3. Operating Guide for AI Agents (`IN_AGENT_SHELL=1`)
+
+If you are an AI agent (such as Claude Code, Codex, Gemini, Grok, Cursor, or OpenHands) running inside a shell or VM and want to use `ah` to spawn sub-agents, isolate risky experiments, or run multi-agent reviews, follow these exact patterns.
+
+### Decision Tree for AI Agent Callers
+
+| Goal | Command to Run | Why |
+| :--- | :--- | :--- |
+| Run a child agent asynchronously without blocking your tool call | `ah claude --detach "Implement X"` | Spawns a detached background session, prints the `session_id` (and JSON coordinates with `--json`), and returns `0` immediately. |
+| Run a quick single-turn task and wait for stdout | `ah codex --non-interactive "Fix lint errors in src/lib.rs"` | Runs one non-interactive turn in headless recorder mode and exits with the child's exit code. |
+| Isolate an experiment or parallel sub-agent in its own CoW filesystem | `ah branch create --name exp-1 --json` then `ah claude --branch exp-1 --detach "Try approach A"` | Creates a sub-second Copy-on-Write clone (preserving `target/` and `node_modules/` without copying bytes) and runs the child agent inside that branch. |
+| Start a persistent multi-turn child agent session and converse with it | `sid=$(ah claude --branch exp-1 --non-interactive)` then `ah session prompt "$sid" "Step 1..."` | `--non-interactive` with **no prompt** is an **Empty Start**: in an agent shell (`IN_AGENT_SHELL=1`), it automatically detaches, starts an ACP listener, prints the `session_id`, and waits for `ah session prompt`. |
+| Check on a running or completed child session | `ah session show <session-id> --json` or `ah session logs <session-id>` | Inspects live status, exit code, final message, or terminal output without attaching an interactive TUI. |
+| Run a cross-vendor adversarial code review on your changes | `ah review --base main` | Spawns configured reviewer agents (e.g. Claude, Codex, Gemini, Grok) in parallel to audit the diff and synthesize a structured verdict. |
+| Fork your own live session to explore two alternatives in parallel | `ah agent command fork --message "Explore alternative B"` (in-session) or `ah session branch <session-id>` (external) | Uses the live session fork endpoint (`ah agent command fork`) or REST session branching (`ah session branch` / `ah session branch-from-session`) to clone the current session state and workspace into a parallel child session. |
+
+### Complete Copy-Paste Recipes for AI Agents
+
+#### Recipe 1: Parallel Hypothesis Testing with Copy-on-Write Branches
+
+```bash
+# 1. Create two isolated Copy-on-Write branches from the current working directory
+b1=$(ah branch create --name btree-index --json | jq -r '.branch_id // .name')
+b2=$(ah branch create --name hash-index --json | jq -r '.branch_id // .name')
+
+# 2. Launch two detached agents in parallel (returns immediately with session coordinates)
+s1=$(ah --json claude --branch "$b1" --detach "Implement a B-tree index in src/index.rs and benchmark it" | jq -r .session_id)
+s2=$(ah --json codex  --branch "$b2" --detach "Implement a SwissTable hash index in src/index.rs and benchmark it" | jq -r .session_id)
+
+# 3. Poll or inspect session status and logs
+ah session show "$s1" --json
+ah session show "$s2" --json
+ah session logs "$s1"
+
+# 4. Compare diffs across both branches and merge the winner
+ah branch diff "$b1"
+ah branch diff "$b2"
+ah branch merge "$b1"
+```
+
+#### Recipe 2: Multi-Turn Interactive Supervision via Empty Start
+
+```bash
+# Start an empty ACP-backed session on a branch (prints session ID and detaches)
+sid=$(IN_AGENT_SHELL=1 ah claude --branch "$b1" --role reviewer --non-interactive)
+
+# Send Turn 1
+ah session prompt "$sid" "Audit src/auth.rs for timing side-channels and list findings."
+
+# Read the response / logs
+ah session logs "$sid"
+
+# Send Turn 2 to the same live session context
+ah session prompt "$sid" "Now write a regression test for finding #1."
+```
+
+#### Recipe 3: Protecting Secrets During Untrusted Runs
+
+```bash
+ah claude \
+  --secret-shield strict \
+  --shield-from ".env" \
+  --shield-from "**/*.pem" \
+  --non-interactive \
+  "Diagnose why the staging webhook payload signature check fails"
+```
+
+---
+
+## 4. Complete CLI Command Reference (`ah`)
+
+### 4.1 Direct Agent Launchers (`ah <agent>`)
+
+| Command | Underlying Agent | Supports `--acp` | Supports `--cloud` |
+| :--- | :--- | :---: | :---: |
+| `ah claude [PROMPT]` | Anthropic Claude Code (`claude`) | Yes | No |
+| `ah codex [PROMPT]` | OpenAI Codex CLI (`codex`) | Yes | Yes (Cloud Codex) |
+| `ah agy [PROMPT]` | Google Gemini CLI (`gemini`) | No | Yes (Google Jules) |
+| `ah grok [PROMPT]` | xAI Grok Build (`grok`) | Yes | No |
+| `ah copilot [PROMPT]` | GitHub Copilot CLI (`copilot`) | No | Yes (Cloud Copilot) |
+| `ah amp [PROMPT]` | Sourcegraph Amp (`amp`) | No | No |
+| `ah cursor [PROMPT]` | Cursor CLI (`cursor-agent`; aliases: `ah cursor-agent`) | No | Yes (Cloud Cursor) |
+| `ah opencode [PROMPT]` | OpenCode (`opencode`) | Yes | No |
+| `ah qwen [PROMPT]` | Alibaba Qwen Code (`qwen`) | No | No |
+| `ah goose [PROMPT]` | Block Goose (`goose`) | Yes | No |
+| `ah agy [PROMPT]` | Google AntiGravity CLI (`agy`) | No | No |
+| `ah cursor-gui [PROMPT]` | Cursor Desktop IDE (GUI automation on branch workspace) | No | No |
+| `ah antigravity [PROMPT]` | Antigravity Desktop Manager (GUI automation) | No | No |
+
+#### Key Flags Shared by All `ah <agent>` Launchers (`CommonAgentFlags`)
+
+- **Execution & Prompting**:
+  - `[PROMPT]` or `--prompt <TEXT>` or `--prompt-file <PATH>`: Task instruction.
+  - `--non-interactive`: Single-turn headless mode (or Empty Start when no prompt is given).
+  - `--detach` / `--no-detach`: Run in a detached background process and print session coordinates immediately.
+  - `--model <MODEL>`: Override model (e.g. `claude-opus-4-6`, `gpt-5.4`, `gemini-2.5-pro`).
+  - `--role <NAME>`: Apply a role system prompt from `ah-lib/roles/<name>/` or `.agents/config.toml` (e.g. `planning`, `implementation`, `reviewer`).
+  - `--acp`: Run the Agent Client Protocol flavour.
+  - `--cloud`: Dispatch to the vendor's cloud agent variant.
+  - `-- <EXTRA_ARGS...>`: Pass remaining arguments verbatim to the underlying agent CLI.
+- **Workspace & Branching**:
+  - `--working-copy <in-place|isolated|worktree|auto>`: Defaults to `in-place` on direct launchers (`ah <agent>`). Automatically upgrades to `isolated` when `--from-snapshot` or `--starting-point` is given.
+  - `--branch <BRANCH_ID_OR_NAME>`: Run inside an existing `ah branch` workspace.
+  - `--cwd <PATH>`: Working directory override.
+  - `--from-snapshot <SNAPSHOT_ID>`: Materialize workspace from a snapshot before starting.
+- **Sandboxing & Security**:
+  - `--no-sandbox`: Disable Agent Harbor's sandbox (also auto-enabled when a native bypass flag like `--dangerously-skip-permissions` or `--yolo` is passed).
+  - `--sandbox-type <local|devcontainer|vm>`: Sandbox isolation tier (default: `local`).
+  - `--allow-network <true|false>`: Permit unrestricted outbound network inside the sandbox.
+  - `--allow-dynamic-domains`: Arm the dynamic egress broker (`ah agent request-domain`).
+  - `--allowed-sudo-commands <CMD,...>` / `--allow-dynamic-sudo`: Scoped privilege elevation inside the sandbox.
+  - `--secret-shield <off|on|strict>`: Outbound Secret Shielding MITM mode.
+  - `--shield-secret <VALUE|@FILE>` / `--shield-from <GLOB>`: Register literal secrets or file globs (e.g. `.env`, `**/*.pem`) to redact from outbound LLM requests.
+- **Fleet Routing & Accounts**:
+  - `--executor <EXECUTOR_ID>`: Target a specific enlisted remote executor.
+  - `--requires <CAPABILITY>`: Route to an executor matching OS/GPU/RAM capabilities.
+  - `--account <NAME>` / `--accounts-strategy <default|round-robin|highest-limit|auto>`: Select credential account or automatic multi-account rotation/quota strategy.
+  - `--wait-out-session-limit-up-to <DURATION>`: Automatically pause and resume when a provider 5-hour rate-limit window resets.
+- **MCP, Extensions, Desktop & Web**:
+  - `--with <EXT>[:KEY=VAL]` / `--without <EXT>`: Enable/disable composable Extensions for this launch.
+  - `--role-with <ROLE>:<EXT>[:KEY=VAL]` / `--role-without <ROLE>:<EXT>`: Per-role Extension overrides.
+  - `--github`, `--linear`, `--jira`, `--slack`, `--discord`, `--teams`, `--puppeteer`, `--context7`: Built-in MCP server convenience flags.
+  - `--desktop [NAME]`: Attach an isolated virtual desktop GUI session.
+  - `--browser [PROFILE]`: Attach a managed browser automation profile.
+  - `--web`: Enable web search tool access.
+  - `--no-record` / `--no-viewer` / `--no-monitoring`: Control AHR recording, TUI viewer overlay, and live anti-halting monitoring.
+
+### 4.2 Workspace Branches & Snapshots (`ah branch`, `ah snapshot`)
+
+- `ah branch create [--name <NAME>] [--from <SNAPSHOT_OR_REF>] [--json]`: Create a Copy-on-Write workspace branch.
+- `ah branch list [--json]`: List active branches, their backing substrate (APFS, Btrfs, ZFS, ReFS, AgentHarborFS, or git worktree), and disk usage.
+- `ah branch enter <BRANCH>` / `ah branch exec <BRANCH> -- <CMD...>`: Enter a shell or execute a command inside the branch.
+- `ah branch diff <BRANCH>`: Show changes in the branch relative to its base snapshot.
+- `ah branch merge <BRANCH>`: Merge verified changes back into the parent checkout.
+- `ah branch delete <BRANCH>`: Reclaim the branch and its CoW snapshot storage.
+
+### 4.3 Session Management (`ah session`)
+
+- `ah session list [--json]`: List local and remote sessions.
+- `ah session show <ID> [--json]`: Inspect detailed session metadata, state, token usage, and final report.
+- `ah session logs <ID> [--follow]`: Stream or print captured output from a session.
+- `ah session prompt <ID> "<MESSAGE>"`: Deliver a follow-up prompt to a live interactive or empty-start ACP session.
+- `ah session attach <ID>` / `ah session view <ID>`: Attach interactively or open a read-only viewer to a live local or remote session.
+- `ah session branch <SESSION_ID>` / `ah session branch-from-session <SESSION_ID>`: Fork a session from a persisted snapshot or moment into a new session timeline (`ah session branches <SESSION_ID>` lists forks; inside a live session, use `ah agent command fork --message "<TEXT>"`).
+- `ah session stop <ID>`: Gracefully stop or terminate a running session.
+
+### 4.4 Multi-Agent Orchestration (`ah review`, `ah spec`, `ah implement`, `ah ask`)
+
+- `ah review [--base <REF>] [--role <ROLE>]`: Run adversarial multi-agent code review across configured reviewer models and synthesize a unified report.
+- `ah spec "<GOAL>"`: Run a multi-agent specification authoring and adversarial spec-review loop.
+- `ah implement <SPEC_OR_MILESTONE>`: Execute an autonomous implementation + verification + review loop against a specification or milestone file.
+- `ah ask "<QUESTION>"`: Fan out a question to one or more models/agents and synthesize the response.
+
+### 4.5 Fleet, Server, Login & Vault (`ah login`, `ah enroll`, `ah servers`, `ah server`, `ah vault`)
+
+- `ah login [--server <NAME|URL>] [--device-code] [--api-key-file <PATH>]`: Sign in to `agent-harbor.com` or a self-hosted hub, store renewing credentials in `session.json`, and trigger automatic fleet enrollment.
+- `ah logout [--server <NAME|URL>]`: Revoke session and disconnect automatic fleet enrollment.
+- `ah enroll status` / `ah enroll token` / `ah enroll run`: Manage and inspect SPIFFE/SVID mTLS executor enrollments.
+- `ah servers list` / `ah servers add <NAME> <URL>` / `ah servers remove <NAME>`: Manage the `[servers.<name>]` catalog in user config.
+- `ah server start` / `ah server status` / `ah server stop` / `ah server autostart enable|disable` / `ah server remote-tasks enable|disable`: Control the local unified daemon or self-hosted hub.
+- `ah vault init` / `ah vault unlock` / `ah vault lock` / `ah vault status` / `ah vault sync`: Manage the zero-knowledge encrypted credential vault.
+
+---
+
+## 5. Production Evidence: Dogfooding Across 6 Products (90 Repositories)
+
+Agent Harbor's creator (@zahary) uses Agent Harbor to build and maintain **Agent Harbor itself** plus five other deep-tech systems portfolios (**CodeTracer**, **Reprobuild & ReproOS**, **IsoNim**, **Vivafolio**, and **GRIP**).
+
+Verified git and test telemetry across all 90 repositories (as of October 21, 2026):
+
+| Product Portfolio | Scope | Repos | Code LOC | Spec / Doc LOC | Automated Tests | Last 7 Days (Commits / LOC) | Last 30 Days (Commits / LOC) |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Agent Harbor** | Multi-agent OS, Rust control plane, sandbox/MITM, web/desktop/TUI | 2 | 4,351,298 | 600,465 | 30,920 | 748 (`+576,954 / -59,182`) | 2,318 (`+1,612,375 / -230,529`) |
+| **CodeTracer** | Omniscient time-travel debugger & 30+ language trace recorders | 53 | 1,303,361+ | 95,000+ | 11,785 | 452 (`+28,653 / -4,695`) | 4,937 (`+1,136,470 / -188,273`) |
+| **Reprobuild & ReproOS** | Deterministic cross-platform build system & declarative OS layer | 12 | 1,515,386 | 48,000+ | 13,459 | 1,069 (`+104,021 / -12,813`) | 3,197 (`+536,616 / -80,013`) |
+| **IsoNim** | Cross-platform Nim systems runtime, GPUI & TUI toolkit | 16 | 373,257+ | 32,000+ | 2,173 | 34 (`+10,638 / -4,236`) | 1,034 (`+266,472 / -37,228`) |
+| **Vivafolio** | Live programmable document & data environment | 3 | 37,026 | 47,396 | — | — | 47 (`+19,515 / -9,280`) |
+| **GRIP** | Systems programming language, stdlib & compiler architecture | 4 | 568,061 | 3,727,360 | — | 233 (`+51,878 / -10,713`) | 2,326 (`+546,662 / -54,726`) |
+| **Total (6 Portfolios)** | **Full 1-Person + Agent Harbor Fleet Output** | **90** | **8,148,389+** | **4,550,221+** | **58,337+** | **2,536 (`+772,144 / -91,639`)** | **13,859 (`+4,118,110 / -600,049`)** |
+
+- **Live Telemetry Badge**: `https://agent-harbor.com/badges/users/zahary/telemetry.svg?window=7d`

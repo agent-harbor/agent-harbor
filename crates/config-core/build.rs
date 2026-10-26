@@ -255,6 +255,7 @@ mod schema {
         pub workspace_template: Option<String>,
         pub capabilities: Option<Vec<String>>,
         pub credential_refs: Option<Vec<String>>,
+        pub data_sources: Option<Vec<String>>,
         pub tools: Option<ProfileTools>,
         pub network: Option<ProfileNetwork>,
         pub allow_lower_tier_sandbox: Option<bool>,
@@ -385,6 +386,27 @@ mod schema {
         pub adapter_requests_per_minute: Option<u64>,
         /// A dedicated catch-all mailbox the server polls over IMAP (self-hosted).
         pub imap: Option<InboundEmailImap>,
+        /// Deployment-defined login sender profiles, added to the built-in
+        /// `claude`, `openai`, `cursor`, `google-forwarding-confirmation`,
+        /// `yahoo-forwarding-confirmation` and `proton-forwarding-confirmation`
+        /// (which cannot be redefined);
+        /// default none.
+        pub login_sender_profiles: Option<Vec<InboundEmailLoginSenderProfile>>,
+        /// How many login mailboxes one user may set up (1 to 1000); default 50.
+        pub max_login_mailboxes_per_user: Option<u64>,
+    }
+
+    /// A deployment-defined login sender profile for schema generation
+    /// (mirrors `ah_config_types::inbound_email::LoginSenderProfileConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct InboundEmailLoginSenderProfile {
+        /// Profile name a pending login names (lowercase, `[a-z0-9]` joined by `-`).
+        pub name: String,
+        /// Authenticated (DKIM signing) sender domains the profile accepts.
+        pub sender_domains: Vec<String>,
+        /// A substring the login mail's subject must contain.
+        pub subject_contains: Option<String>,
     }
 
     /// The header naming the original envelope recipient of a message in the
@@ -443,6 +465,294 @@ mod schema {
         pub key_storage: Option<HistoryKeyStorage>,
     }
 
+    /// What a human UI needs to read a source's content
+    /// (mirrors `ah_config_types::data_sources::HumanAccess`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HumanAccess {
+        Open,
+        StepUp,
+        Locked,
+    }
+
+    /// A step-up method (mirrors `ah_config_types::data_sources::StepUpMethod`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum StepUpMethod {
+        OsUserPresence,
+        Passkey,
+        HistoryPassphrase,
+    }
+
+    /// A byte count (mirrors `ah_config_types::data_sources::ByteCount`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(untagged)]
+    pub enum ByteCount {
+        Bytes(u64),
+        Text(String),
+    }
+
+    /// Minimal read budget for schema generation
+    /// (mirrors `ah_config_types::data_sources::ReadBudgetConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ReadBudget {
+        /// Session transcripts fetched per hour.
+        pub sessions_per_hour: Option<u64>,
+        /// Search and list results carrying content snippets per hour.
+        pub snippets_per_hour: Option<u64>,
+        /// Content bytes served per hour (`"2MiB"` or a bare integer).
+        pub bytes_per_hour: Option<ByteCount>,
+        /// Result rows an agent session reads from a `postgres` endpoint per
+        /// hour. Endpoints only.
+        pub rows_per_hour: Option<u64>,
+    }
+
+    /// An endpoint's protocol
+    /// (mirrors `ah_config_types::data_sources::EndpointProtocol`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum EndpointProtocol {
+        Postgres,
+        Mysql,
+        Redis,
+        Http,
+        Grpc,
+        Tls,
+    }
+
+    /// TLS on an endpoint's upstream connection
+    /// (mirrors `ah_config_types::data_sources::UpstreamTlsMode`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum UpstreamTlsMode {
+        Verify,
+        Disable,
+    }
+
+    /// Whether a session may be granted a data source
+    /// (mirrors `ah_config_types::data_sources::AgentAccess`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum AgentAccess {
+        Never,
+        Granted,
+    }
+
+    /// Minimal data-source section for schema generation
+    /// (mirrors `ah_config_types::data_sources::DataSourceAccessConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct DataSourceAccess {
+        /// `never` (default) or `granted`: whether a session may be granted the
+        /// source.
+        pub agent_access: Option<AgentAccess>,
+        /// The LLM providers the source's content may reach (`anthropic`,
+        /// `custom:<id>`, …). Absent: unrestricted.
+        pub allowed_providers: Option<Vec<String>>,
+        /// The LLM accounts the source's content may reach (`personal`,
+        /// `claude:personal`, `custom:<id>`). Absent: unrestricted.
+        pub allowed_accounts: Option<Vec<String>>,
+        /// `open` (default), `step-up` or `locked`. Not for directories.
+        pub human_access: Option<HumanAccess>,
+        /// Mask secrets in content responses (default `true`). Not for
+        /// directories.
+        pub masking: Option<bool>,
+        /// The per-principal read budget. Not for directories.
+        pub read_budget: Option<ReadBudget>,
+        /// A directory source's path (`~` is the home directory). Directories
+        /// only, and only from the user's own layers.
+        pub path: Option<String>,
+        /// Whether a granted directory may be exposed read-write (default
+        /// `false`). Directories only.
+        pub writable: Option<bool>,
+        /// An endpoint's protocol (`postgres`, `http`, `grpc`, `tls`).
+        /// Endpoints only, and only from the user's own layers.
+        pub protocol: Option<EndpointProtocol>,
+        /// Where an endpoint's broker connects, never a credential.
+        /// Endpoints only, and only from the user's own layers.
+        pub upstream: Option<String>,
+        /// The credential the broker presents upstream, as a reference
+        /// (`vault:<name>`), never a value. Endpoints only.
+        pub credential: Option<String>,
+        /// TLS on the broker's upstream connection. Endpoints only.
+        pub upstream_tls: Option<UpstreamTlsMode>,
+        /// An extra trust anchor (absolute path to a PEM file) for the
+        /// upstream's certificate. Endpoints only.
+        pub upstream_ca: Option<String>,
+        /// For `http` and `grpc` endpoints: the header that carries the
+        /// credential (default `authorization`).
+        pub auth_header: Option<String>,
+        /// Refuse every operation that may write (default `true`).
+        /// Inspectable endpoints only (not `tls`).
+        pub read_only: Option<bool>,
+        /// Glob allowlist of the operations admitted without approval.
+        /// Inspectable endpoints only.
+        pub allowed_operations: Option<Vec<String>>,
+        /// Let a human approve an operation outside the allowlist (default
+        /// `false`). Inspectable endpoints only.
+        pub allow_dynamic: Option<bool>,
+    }
+
+    /// The protocol a custom LLM provider speaks
+    /// (mirrors `ah_config_types::custom_llm_providers::CustomLlmProviderApi`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum CustomLlmProviderApi {
+        OpenaiCompatible,
+        AnthropicCompatible,
+    }
+
+    /// Minimal custom LLM provider section for schema generation
+    /// (mirrors `ah_config_types::custom_llm_providers::CustomLlmProviderConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct CustomLlmProvider {
+        /// The LLM API's base URL (`http://` or `https://`, no credentials, query
+        /// or fragment).
+        #[schemars(regex(pattern = r"^https?://[^/?#@\s]+(/[^?#\s]*)?$"))]
+        pub base_url: String,
+        /// The protocol it speaks.
+        pub api: CustomLlmProviderApi,
+    }
+
+    /// The adapter that reads a history account (mirrors
+    /// `ah_config_types::data_sources::history_accounts::HistoryPlatform`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HistoryPlatform {
+        Slack,
+        SlackExport,
+        DiscordExport,
+        TelegramExport,
+        WhatsappExport,
+        Gmail,
+        Outlook,
+        Imap,
+        Github,
+        Gitlab,
+        AppleMessages,
+    }
+
+    /// IMAP transport security (mirrors
+    /// `ah_config_types::data_sources::history_accounts::ImapSecurity`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum ImapSecurity {
+        Tls,
+        None,
+    }
+
+    /// Minimal history account for schema generation (mirrors
+    /// `ah_config_types::data_sources::history_accounts::HistoryAccountConfig`).
+    /// Defined only by layers that may widen (SDS9).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct HistoryAccount {
+        /// The adapter that reads the account.
+        pub platform: Option<HistoryPlatform>,
+        /// `vault:<name>`: the vault service credential the adapter signs in
+        /// with; never a value.
+        #[schemars(regex(pattern = r"^vault:[A-Za-z0-9][A-Za-z0-9._-]*$"))]
+        pub credential: Option<String>,
+        /// The provider's account id the credential must sign in as (an export
+        /// or a local store: the account's name, required).
+        pub account: Option<String>,
+        /// The API base URL (https://, or http:// to a loopback host).
+        pub api_base: Option<String>,
+        /// The IMAP server's host name.
+        pub host: Option<String>,
+        /// The IMAP server's port (default 993).
+        pub port: Option<u16>,
+        /// IMAP transport security (tls, the default, or none on loopback).
+        pub security: Option<ImapSecurity>,
+        /// The IMAP login name.
+        pub username: Option<String>,
+        /// The IMAP mailboxes to read (default ["INBOX"]).
+        pub mailboxes: Option<Vec<String>>,
+        /// The GitHub repositories (owner/name) or GitLab projects (group/name)
+        /// to read.
+        pub repositories: Option<Vec<String>>,
+        /// The export directory or file, or the local store.
+        pub path: Option<String>,
+        /// The author names that are the user in an export.
+        pub self_names: Option<Vec<String>>,
+        /// Pages one sync fetches at most (default 20).
+        pub max_pages: Option<u32>,
+    }
+
+    /// Minimal step-up section for schema generation
+    /// (mirrors `ah_config_types::data_sources::StepUpConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct StepUp {
+        /// The methods a user may step up with (default: all three).
+        pub methods: Option<Vec<StepUpMethod>>,
+        /// How long a step-up grant lasts (default `15m`, between `1m` and `12h`).
+        pub lifetime: Option<String>,
+    }
+
+    /// Minimal remote LLM proxy section for schema generation
+    /// (mirrors `ah_config_types::llm_proxy::LlmProxyConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct LlmProxy {
+        /// The remote LLM proxy's https:// origin (`llm-api-proxy serve-remote`).
+        /// Setting it turns remote mode on for agent launches.
+        #[schemars(regex(pattern = r"^https://[^/?#@\s]+/?$"))]
+        pub url: Option<String>,
+        /// The Agent Harbor server that issues this device's proxy token and
+        /// vouches for the proxy's CA fingerprint: a [servers.<name>] catalog name
+        /// or a server URL. Default: the server `ah login` resolves.
+        #[schemars(length(min = 1))]
+        pub server: Option<String>,
+        /// Optional pin of the proxy CA certificate's fingerprint (hex SHA-256 of
+        /// its DER encoding); it must agree with the fingerprint the server reports.
+        #[schemars(regex(pattern = r"^[0-9A-Fa-f]{64}$"))]
+        pub ca_sha256: Option<String>,
+        /// Allow requesting a device or service proxy token from a server whose
+        /// URL is plain http:// to a non-loopback host (default false).
+        pub allow_plain_http: Option<bool>,
+        /// Agents (names as --agent takes them) that launch directly with the
+        /// device's own login even when remote mode is on (default none).
+        pub direct_agents: Option<Vec<String>>,
+        /// What a remote-mode launch does when the proxy has no account for the
+        /// agent (remote_proxy_no_account): fail (default) or direct.
+        pub unserved_agents: Option<LlmProxyUnservedAgents>,
+    }
+
+    /// `llm-proxy.unserved-agents` values (mirrors
+    /// `ah_config_types::llm_proxy::UnservedAgents`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum LlmProxyUnservedAgents {
+        /// The launch fails.
+        Fail,
+        /// The launch falls back to a direct launch, announced on stderr.
+        Direct,
+    }
+
+    /// Minimal breakage reports section for schema generation (mirrors
+    /// `ah_config_types::breakage_reports::BreakageReportsConfig`). Every key is
+    /// security-critical: a repository scope may turn reporting off, never on,
+    /// and its endpoint is ignored.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct BreakageReports {
+        /// Send breakage reports to the Agent Harbor maintainers (default false).
+        /// Set by `ah breakage-reports enable`, which also records consent; true
+        /// without a consent receipt sends nothing.
+        pub enabled: Option<bool>,
+        /// Build, aggregate and log reports, but never send them (default false).
+        pub dry_run: Option<bool>,
+        /// The ingest endpoint (the report route). Honoured only from trusted
+        /// scopes.
+        pub endpoint: Option<String>,
+        /// Subsystems allowed to report (default: every registered one); an
+        /// untrusted scope may only remove entries.
+        pub subsystems: Option<Vec<String>>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
@@ -466,6 +776,18 @@ mod schema {
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
+        #[serde(rename = "data-sources")]
+        pub data_sources: Option<std::collections::BTreeMap<String, DataSourceAccess>>,
+        #[serde(rename = "history-accounts")]
+        pub history_accounts: Option<std::collections::BTreeMap<String, HistoryAccount>>,
+        #[serde(rename = "llm-providers")]
+        pub llm_providers: Option<std::collections::BTreeMap<String, CustomLlmProvider>>,
+        #[serde(rename = "step-up")]
+        pub step_up: Option<StepUp>,
+        #[serde(rename = "llm-proxy")]
+        pub llm_proxy: Option<LlmProxy>,
+        #[serde(rename = "breakage-reports")]
+        pub breakage_reports: Option<BreakageReports>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }

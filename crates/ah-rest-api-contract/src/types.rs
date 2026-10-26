@@ -2708,6 +2708,17 @@ pub struct CreateTaskRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub execution_profile: Option<crate::execution_profiles::LaunchExecutionProfile>,
+
+    /// The priority of the sessions this task creates
+    /// (`specs/Inbox-Prioritization.md`, Session Priority).
+    ///
+    /// `None` means the caller did not choose one: a session started by
+    /// another session (`parentSessionId`) then inherits its parent's level,
+    /// and any other session starts at `normal`. The CLI always sends the level
+    /// it resolved from `--priority`, `AH_PRIORITY` and `[inbox]
+    /// default-priority`. An unknown level is rejected when the body is parsed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<ah_domain_types::SessionPriority>,
 }
 
 impl CreateTaskRequest {
@@ -3082,6 +3093,11 @@ pub struct Session {
     /// Bounded metadata reconstructed from the durable session events.
     #[serde(flatten, default)]
     pub activity: SessionActivity,
+    /// The session's user-set priority (`specs/Inbox-Prioritization.md`,
+    /// Session Priority). Always serialized; a payload from an older server
+    /// that omits it reads as `normal`.
+    #[serde(default)]
+    pub priority: ah_domain_types::SessionPriority,
     pub links: SessionLinks,
 }
 
@@ -3130,6 +3146,133 @@ pub struct SessionActivity {
         skip_serializing_if = "Option::is_none"
     )]
     pub context_reconstruction_warning: Option<String>,
+    /// The session's prompt-cache warmth estimate
+    /// (`specs/Inbox-Prioritization.md` § "Cache Warmth"), present once the
+    /// server has observed anything to estimate it from. Clients count down
+    /// from its `deadline` locally; the server publishes a `cache_warmth` SSE
+    /// event when its state or deadline changes.
+    #[serde(
+        default,
+        rename = "cacheWarmth",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_warmth: Option<SessionCacheWarmth>,
+}
+
+/// The state of a session's prompt-cache warmth estimate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheWarmthState {
+    /// The deadline is ahead by more than the reach margin.
+    Warm,
+    /// The deadline is ahead by less than the reach margin.
+    Expiring,
+    /// The deadline has passed, or an event invalidated the cached prefix.
+    Cold,
+    /// The surface does not bill by token: timing changes nothing paid.
+    Neutral,
+    /// The surface or the anchor cannot be determined.
+    Unknown,
+}
+
+/// How far a warmth estimate's deadline can be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheWarmthConfidence {
+    Exact,
+    Estimated,
+    /// Fitted from observed lifetimes: clients show "likely warm" without a
+    /// countdown.
+    Learned,
+}
+
+/// Where a warmth estimate's deadline came from, in the spec's order of
+/// precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheWarmthSource {
+    /// The agent reported its cache (Claude Code's status line).
+    Agent,
+    /// The provider reported the expiry (Gemini `expireTime`).
+    Provider,
+    /// The captured LLM requests.
+    Capture,
+    /// A lifetime fitted from observed (idle gap, hit) pairs.
+    Learned,
+    /// Only the session's activity events (no capture).
+    Activity,
+}
+
+/// A session's prompt-cache warmth estimate as clients see it
+/// (`specs/Inbox-Prioritization.md` § "What is estimated").
+///
+/// The estimate's stake (what expiry adds to the next turn) is an internal
+/// ranking weight and is deliberately not part of this shape: the UI never
+/// shows money or anything a price could be derived from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCacheWarmth {
+    pub state: CacheWarmthState,
+    /// When the cached prefix is expected to expire (or was invalidated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<DateTime<Utc>>,
+    pub confidence: CacheWarmthConfidence,
+    /// The surface catalog row (`crates/ah-llm-cost/data/cache-surfaces.toml`);
+    /// absent when no row describes the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    /// The cache lifetime the deadline was computed with, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// The start of the last session-tied request (or, from activity alone,
+    /// the last activity event).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<DateTime<Utc>>,
+    /// The anchor request's whole prompt, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_tokens: Option<u64>,
+    /// Absent when there is nothing to estimate from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<CacheWarmthSource>,
+}
+
+/// The payload of a session-events SSE frame of event type `cache_warmth`:
+/// the session's warmth estimate changed state or deadline, including the
+/// timed transitions to `expiring` and `cold`
+/// (`specs/Inbox-Prioritization.md` § "Where it lives").
+///
+/// A separate SSE event type rather than a [`SessionEvent`] variant: the
+/// estimate is derived server state, not a timeline event, so it is never
+/// persisted or replayed, and clients that only decode `session` frames
+/// skip it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCacheWarmthEvent {
+    pub session_id: String,
+    pub cache_warmth: SessionCacheWarmth,
+}
+
+/// The SSE event type of a [`SessionCacheWarmthEvent`] frame.
+pub const CACHE_WARMTH_SSE_EVENT: &str = "cache_warmth";
+
+/// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may
+/// change. Today that is only the priority.
+///
+/// Unknown fields are refused rather than ignored, so a client that believes
+/// it changed something the server does not support is told so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateSessionRequest {
+    /// The new priority. Recorded as a `priority_changed` timeline event and
+    /// broadcast over SSE when it differs from the current level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<ah_domain_types::SessionPriority>,
 }
 
 /// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the
@@ -4693,6 +4836,34 @@ pub struct SessionResumedEvent {
     pub timestamp: u64,
 }
 
+/// Session event: the session's user-set priority changed
+/// (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle).
+///
+/// Persisted on the timeline and broadcast over SSE so every open view
+/// (dashboard, inbox, TUI) re-sorts without polling. Emitted only for an
+/// actual change: setting a session to the level it already has records
+/// nothing.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionPriorityChangedEvent {
+    /// The level before the change.
+    pub from: ah_domain_types::SessionPriority,
+    /// The level after the change.
+    pub to: ah_domain_types::SessionPriority,
+    /// Who changed it: the authenticated user id, or the surface (`user`)
+    /// when the request carried no user identity. UTF-8 encoded for SSZ
+    /// compatibility.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub by: Vec<u8>,
+    /// Unix timestamp in milliseconds.
+    pub timestamp: u64,
+}
+
 /// Session-lifecycle event: a **roster transition** for a session participant
 /// (Multi-Participant-Sessions M0). Emitted when a participant joins (first
 /// delivery or drive-grant open), is refreshed active, goes idle, or leaves.
@@ -5397,6 +5568,10 @@ pub enum SessionEvent {
     /// Session-lifecycle: the session was re-bound to another account
     /// (`RAR4` resume/migration fallbacks, `RAR5` runtime switching).
     SessionAccountSwitched(SessionAccountSwitchedEvent),
+    /// The session's user-set priority changed. Appended last so the SSZ
+    /// union indices of every earlier variant are unchanged. See
+    /// `specs/Inbox-Prioritization.md`.
+    PriorityChanged(SessionPriorityChangedEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -5508,7 +5683,23 @@ impl SessionEvent {
             SessionEvent::SessionWaitingForRateLimitReset(event) => event.timestamp,
             SessionEvent::SessionRateLimitWaitCompleted(event) => event.timestamp,
             SessionEvent::SessionAccountSwitched(event) => event.timestamp,
+            SessionEvent::PriorityChanged(event) => event.timestamp,
         }
+    }
+
+    /// Create a priority-changed event (`specs/Inbox-Prioritization.md`).
+    pub fn priority_changed(
+        from: ah_domain_types::SessionPriority,
+        to: ah_domain_types::SessionPriority,
+        by: &str,
+        timestamp: u64,
+    ) -> Self {
+        Self::PriorityChanged(SessionPriorityChangedEvent {
+            from,
+            to,
+            by: by.as_bytes().to_vec(),
+            timestamp,
+        })
     }
 
     /// Create a link-spans (click-to-open source map) event.
@@ -10753,6 +10944,46 @@ pub struct LoginSurfaceResponse {
     pub handle: Option<String>,
 }
 
+/// One hard credential's state in a login request's enrollment.
+///
+/// Metadata only: the kind and where it stands. Never a seed, code, key,
+/// token, credential id or mailbox address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginEnrollmentFactorStatus {
+    /// `passkey` | `totp` | `email_channel` | `setup_token`.
+    pub factor: String,
+    /// `pending` | `established` | `failed`.
+    pub status: String,
+}
+
+/// The enrollment step of a login request.
+///
+/// GET /api/v1/login-requests/{id}/enrollment response. `state` is `none` when
+/// the request recorded no enrollment, `pending` while a requested credential
+/// is not established, and `complete` once all are. The ceremonies run on the
+/// host that holds the account's Agent Browser Profile and vault, in a window
+/// the developer sees, never inside the server: the response names the command
+/// to run there ([`Self::command`]) and the page polls this route for progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct LoginEnrollmentStatusResponse {
+    /// The login request id.
+    pub request_id: String,
+    /// `none` | `pending` | `complete`.
+    pub state: String,
+    /// The provider the account is for (empty when `state` is `none`).
+    pub provider: String,
+    /// The command to run on the host holding the profile and vault, or
+    /// absent when nothing is pending.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// One entry per requested credential, in the order they run.
+    pub factors: Vec<LoginEnrollmentFactorStatus>,
+}
+
 // =============================================================================
 // Fleet Availability API Types (M12.3)
 // =============================================================================
@@ -11455,6 +11686,26 @@ impl SubSessionLaunchEnvelope {
     /// before launching anything with it.
     pub fn validate(&self) -> Result<(), String> {
         crate::validation::validate_sub_session_launch_envelope(self)
+    }
+
+    /// Whether a launch under this envelope runs the agent's binary on the
+    /// host that launches it.
+    ///
+    /// Not when its sandbox is a container or a VM: `ah agent start` resolves
+    /// `--sandbox-type devcontainer` / `vm` to an executor that runs the agent
+    /// inside the image (its `ExecutionTarget`, which only these two values
+    /// select). Not when it launches the agent's cloud variant (`--cloud`),
+    /// which runs remotely. The host-local sandbox (`local`, the default) and
+    /// an unsandboxed launch run the host's binary.
+    #[must_use]
+    pub fn runs_agent_on_launching_host(&self) -> bool {
+        let sandboxed_elsewhere = self.sandbox
+            && self
+                .sandbox_type
+                .as_deref()
+                .is_some_and(|kind| matches!(kind, "devcontainer" | "vm"));
+        let cloud = self.launcher_flags.iter().any(|flag| flag == "--cloud");
+        !sandboxed_elsewhere && !cloud
     }
 
     /// The launcher flags a sub-session in `slot` is launched with.
@@ -12249,7 +12500,21 @@ pub struct SessionRecordingQuery {
     pub start_time: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_time: Option<f64>,
+    /// `ahr` answers with the session's `events.ahr` exactly as the server
+    /// stores it ([`SESSION_RECORDING_AHR_CONTENT_TYPE`]), the input an AHR
+    /// import resumes from (Fleet-Session-Archive.md §5). Absent: the JSON
+    /// playback document. `startTime` and `endTime` do not apply to `ahr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
+
+/// The `format` value of [`SessionRecordingQuery`] that downloads the raw
+/// recording.
+pub const SESSION_RECORDING_FORMAT_AHR: &str = "ahr";
+
+/// The content type of a raw `events.ahr` download: the AHR file format of
+/// `ah-recorder` (Brotli-compressed blocks of length-prefixed records).
+pub const SESSION_RECORDING_AHR_CONTENT_TYPE: &str = "application/vnd.ah.ahr";
 
 /// One event in the session recording download response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -14711,6 +14976,42 @@ mod tests {
         // stands.
         let off = SubSessionLaunchEnvelope::default();
         assert!(off.launcher_args(None).expect("no slot").is_empty());
+    }
+
+    /// A container or VM sandbox, or the agent's cloud variant, runs the agent
+    /// somewhere other than the launching host; the host-local sandbox and no
+    /// sandbox run it there.
+    #[test]
+    fn a_launch_envelope_says_whether_its_agent_runs_on_the_launching_host() {
+        let envelope = |value: serde_json::Value| -> SubSessionLaunchEnvelope {
+            let envelope: SubSessionLaunchEnvelope =
+                serde_json::from_value(value).expect("an envelope");
+            envelope.validate().expect("a valid envelope");
+            envelope
+        };
+        for here in [
+            serde_json::json!({}),
+            serde_json::json!({ "sandbox": true }),
+            serde_json::json!({ "sandbox": true, "sandboxType": "local" }),
+            // The type is ignored while the sandbox is off.
+            serde_json::json!({ "sandbox": false, "sandboxType": "vm" }),
+            serde_json::json!({ "launcherFlags": ["--no-auto-update"] }),
+        ] {
+            assert!(
+                envelope(here.clone()).runs_agent_on_launching_host(),
+                "{here}"
+            );
+        }
+        for elsewhere in [
+            serde_json::json!({ "sandbox": true, "sandboxType": "vm" }),
+            serde_json::json!({ "sandbox": true, "sandboxType": "devcontainer" }),
+            serde_json::json!({ "launcherFlags": ["--cloud"] }),
+        ] {
+            assert!(
+                !envelope(elsewhere.clone()).runs_agent_on_launching_host(),
+                "{elsewhere}"
+            );
+        }
     }
 
     /// Nothing an envelope carries can be read as a flag of its own, and only

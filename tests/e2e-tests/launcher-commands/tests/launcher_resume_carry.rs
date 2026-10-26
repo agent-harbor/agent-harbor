@@ -791,6 +791,8 @@ async fn a_seeded_session_file_outside_the_workspace_is_refused() -> Result<()> 
     let secret_name = "rollout-2026-10-18T07-05-09-0199f0a0-1111-7222-8333-444455556666.jsonl";
     let secret = outside.join(secret_name);
     std::fs::write(&secret, "{\"type\":\"session_meta\"}\n")?;
+    // Only the Unix arm below adds a symlinked candidate.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut candidates = vec![secret.clone()];
     #[cfg(unix)]
     {

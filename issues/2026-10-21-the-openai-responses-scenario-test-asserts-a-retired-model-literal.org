@@ -1,0 +1,45 @@
+#+TITLE: The OpenAI Responses scenario test asserts a model literal the scenario player no longer returns
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor @ 770a64e97a (agents), Linux x86_64 (NixOS)
+  :area: crates/llm-api-proxy/tests/scenario_tests.rs (test_openai_responses_api_format), crates/llm-api-proxy/src/scenario/mod.rs
+  :END:
+
+* Observed
+
+  #+begin_src text
+  FAIL llm-api-proxy::scenario_tests test_openai_responses_api_format
+  panicked at crates/llm-api-proxy/tests/scenario_tests.rs:1760:5:
+  assertion `left == right` failed
+    left: String("gpt-6-astra")
+   right: "gpt-4o-mini"
+  #+end_src
+
+  The scenario player answers an OpenAI Responses request with
+  =ah_domain_types::model_defaults::OPENAI= (=gpt-6-astra= today,
+  =crates/llm-api-proxy/src/scenario/mod.rs=), and the test still compares the
+  answer's =model= with the literal ="gpt-4o-mini"=. 7422fb59cf ("assert the
+  central model defaults, not stale literals", 2026-10-18) moved the other
+  scenario assertions to the central default and left this one. The test fails
+  on every run, on a clean =agents= checkout as on a branch.
+
+* Expected
+
+  Not specified beyond the commit above. Proposed: the assertion names
+  =ah_domain_types::model_defaults::OPENAI=, like the assertions 7422fb59cf
+  converted, so a change of the default model does not break it again.
+
+* Evidence
+
+  #+begin_src sh
+  # inside the dev shell, on origin/agents 770a64e97a
+  cargo nextest run -p llm-api-proxy --profile single --test scenario_tests \
+    -E 'test(=test_openai_responses_api_format)'
+  #+end_src
+
+  Found while reviewing Credential-Automation M23 part T2B, whose
+  =llm-api-proxy= run hit it; the same test fails on the baseline without that
+  change.

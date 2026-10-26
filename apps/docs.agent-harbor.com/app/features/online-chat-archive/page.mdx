@@ -1,0 +1,55 @@
+---
+title: Encrypted Online Chat Archive & Search
+description: Continuously archive, encrypt, and search all your online web LLM conversations across multiple accounts alongside your local coding sessions.
+---
+
+import { Callout } from 'nextra/components';
+
+# Encrypted Online Chat Archive & Search
+
+Valuable architectural research and problem-solving often end up scattered across multiple web LLM accounts (**ChatGPT**, **Claude Web**, **Gemini**, **Grok**) and dozens of local coding sessions. Agent Harbor continuously backs up your online web chats across all of your accounts into a **Unified Encrypted Session & Chat History Database** so your conversations remain yours to search forever.
+
+---
+
+## Unified Encrypted History Index
+
+Agent Harbor indexes both **coding sessions** (`.ahr` recordings, supervised tasks, and imported native sessions) and **chat sessions** (online web LLM threads backfilled from your browser profiles, `ah ask` consultations, and interactive WebUI/TUI/Desktop chats) into a single encrypted store:
+
+- **Client-Side AEAD + Page-Level Encryption**: Conversation payloads are compressed with `zstd` and sealed with authenticated encryption (AEAD) under an HKDF key hierarchy rooted in your OS Keychain (`macOS Keychain`, `Linux Secret Service`, `Windows DPAPI`) alongside SQLCipher database encryption.
+- **Privacy-Preserving Full-Text & Blind-Index Search**: Search across every prompt, assistant response, and tool summary with BM25 ranking without exposing plaintext outside your encrypted store. Automatic secret filtering prevents API keys (`sk-...`, cloud tokens) from entering search tokens.
+- **Multi-Account Backfill**: Connect multiple accounts per provider (for example, personal and work ChatGPT or Claude accounts) and continuously archive every thread in the background.
+
+---
+
+## Crash-Safe Maildir Sync Architecture
+
+To guarantee reliable, resumable downloads across thousands of historical web conversations without locks or duplicate work, Agent Harbor uses a **Maildir-structured pipeline** (`new/`, `tmp/`, `cur/`) per service and account:
+
+```text
+chat-exports/
+└── {service}/               # chatgpt, claude, gemini, grok
+    ├── new/                 # Discovered conversation stubs queued for download
+    ├── tmp/                 # Conversations actively being downloaded (atomic claim)
+    └── cur/                 # Completed conversation archives indexed into the encrypted DB
+```
+
+1. **Discovery**: Enumerates conversations from your authenticated browser profiles and writes metadata stubs to `new/` for any thread not already archived in `cur/`.
+2. **Paced, Atomic Download**: Workers atomically claim threads via `rename()` from `new/` to `tmp/`, fetch the full message tree at human-friendly pacing, and atomically commit completed threads to `cur/` and the encrypted database.
+3. **Automatic Crash Recovery**: If a network drop or interruption occurs, incomplete items in `tmp/` are returned to `new/` and resumed automatically on the next sweep.
+
+---
+
+## Searching & Moving Your Archive Across Devices
+
+Search your unified history from the WebUI History Sidebar, the TUI, or the CLI using structured filters (`service:claude`, `kind:chat`, `kind:coding`, `account:work`, date ranges, and full-text queries):
+
+```bash
+# Run an incremental backfill across your authenticated web LLM accounts
+ah chat-history backfill
+
+# Export an encrypted, vault-sealed history bundle (.ahh1) to move between machines
+ah chat-history export -o my-history.ahh1
+
+# Import a sealed history bundle on another workstation
+ah chat-history import my-history.ahh1
+```

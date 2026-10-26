@@ -1,7 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Regression tests for local session conversion CLI placeholders.
+//! Regression tests for the error guidance of the local session conversion
+//! commands.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -93,20 +94,23 @@ fn session_import_missing_native_file_fails_with_file_error() {
     );
 }
 
+/// `resume-ahr` is implemented (Fleet-Session-Archive FSA7); a recording that
+/// does not exist fails naming it, before anything is installed.
 #[test]
-fn session_resume_ahr_placeholder_fails_instead_of_succeeding() {
+fn session_resume_ahr_missing_recording_fails_naming_it() {
     assert_fails_with_guidance(
-        "resume-placeholder",
+        "resume-ahr-missing",
         &[
             "session",
             "resume-ahr",
             "--agent",
             "codex",
+            "--no-launch",
             "/tmp/nonexistent-session.ahr",
         ],
         &[
-            "local AHR resume is not implemented yet",
-            "session-file inspect-ahr",
+            "failed to open AHR recording",
+            "/tmp/nonexistent-session.ahr",
         ],
     );
 }

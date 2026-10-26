@@ -1,6 +1,6 @@
 # Agent Harbor Packaging
 
-<!-- cspell:words accesspointd espeak followerd GGML ggml HKLM Intune Kokoro lessac libclang onnxruntime phonemize postupgrade preremove preun preupgrade -->
+<!-- cspell:words accesspointd espeak followerd GGML ggml HKLM Intune Kokoro lessac libclang libonnxruntime onnxruntime phonemize postupgrade preremove preun preupgrade soname -->
 
 ## Overview
 
@@ -788,6 +788,344 @@ The DMG uses a drag-to-Applications layout (not `.pkg` installer). Rationale:
 
 2. **`scripts/build-dmg.sh`** (for the SwiftUI dev bundle): Uses `hdiutil` directly. This
    is only used for the SwiftUI development app, not for end-user distribution.
+
+### Nix-Built macOS App
+
+> **Status:** Implemented for `aarch64-darwin` as the flake output
+> `agent-harbor-macos-app` ([`nix/macos-app.nix`](../nix/macos-app.nix)).
+> Not yet built on a Mac in CI; see [Verification](#verification-of-the-nix-built-app).
+
+**Problem.** A fleet host that pins this repository's flake by revision gets
+`ah` from that revision, but `Agent Harbor.app` exists only as an
+electron-builder DMG built from a checkout. Moving the pin therefore updated
+the CLI and never the app. The flake must produce the app from the same pinned
+sources:
+
+```bash
+nix build github:agent-harbor/agent-harbor/<rev>#agent-harbor-macos-app
+# -> result/Applications/Agent Harbor.app
+```
+
+**Decision: a pure Nix derivation, not a fetched DMG.** The fallback this
+section was required to consider — CI publishing a signed DMG per `agents`
+commit with a stable URL, and a flake output that fetches it by hash — was
+rejected because every input of the app can be built or pinned inside the Nix
+sandbox:
+
+| Bundle part                             | How the derivation produces it                                                                                                                                                                                                                                                                                                                                                                   |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Electron runtime                        | The upstream `electron-v<version>-darwin-arm64.zip` for the **exact** `electron` version in `electron-app/package.json`, fetched by `fetchurl` with the SHA-256 that Electron publishes in the release's `SHASUMS256.txt`. Evaluation fails if `package.json` names a version with no recorded hash.                                                                                             |
+| Main, preload and renderer bundles      | `yarn build:dev` in `electron-app/`, the same command `scripts/build-macos-electron-app.sh` runs, offline from the fixed-output yarn cache that already backs the WebUI build ([`nix/webui-csr.nix`](../nix/webui-csr.nix)). The cache is pinned for all four flake systems, so no new fixed-output hash exists.                                                                                 |
+| `Contents/Resources/app/node_modules`   | `yarn workspaces focus --production agent-harbor-gui`: the production dependency closure (Playwright and what it needs), the pruning electron-builder performs.                                                                                                                                                                                                                                  |
+| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim. [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference. |
+| `sandbox-tools/`, `ah-lib/`, `daemons/` | The existing `sandbox-tools-portable` derivation, `ah-lib/`, and the LaunchDaemon plist, at the paths `electron-builder.yml` uses.                                                                                                                                                                                                                                                               |
+| Branding and Info.plist                 | [`scripts/assemble-macos-app.py`](../scripts/assemble-macos-app.py) does electron-builder's rebranding: renames the executable and the four helper apps, and writes the bundle id, name, version, icon, category, copyright, `agent-harbor://` URL scheme and `extendInfo` keys. It also records the source revision as `AgentHarborSourceRevision`.                                             |
+| Same-build CLI record                   | `Contents/Resources/cli/same-build-cli`: the exact executable path and cdhash of the standalone `ah` package of the same revision, written by `assemble-macos-app.py --same-build-cli` ([below](#same-build-cli)).                                                                                                                                                                               |
+| Signature                               | `rcodesign sign` (ad hoc) over the finished bundle, inside out.                                                                                                                                                                                                                                                                                                                                  |
+
+The alternatives were rejected for these reasons:
+
+- **nixpkgs' `electron`.** The pinned nixpkgs ships Electron 35 to 41, while the
+  app pins and is tested against 33. Building the app against a different
+  Chromium/Node major than the DMG means the Nix-installed app and the
+  released app would behave differently. Fetching the upstream archive is
+  exactly what nixpkgs' own `electron-bin` does on Darwin, at the version the
+  app requires.
+- **electron-builder inside the sandbox.** It downloads Electron and its
+  helper binaries at build time, and it signs through Apple's `codesign` and
+  Keychain. Neither works in a sandboxed build.
+- **A fetched, CI-built DMG.** It needs a release pipeline that runs per
+  commit, a stable artifact host, and a hash committed after the artifact
+  exists, which is a revision behind the flake that references it. It remains
+  the right tool for _notarized_ distribution (below), not for pinning.
+
+**ONNX Runtime and `@rpath`.** `ah` links ONNX Runtime dynamically through the
+`ort` crate (`ORT_PREFER_DYNAMIC_LINK=1`, `ORT_LIB_LOCATION` set to the Nix
+`onnxruntime` lib dir). On macOS the dependency is recorded as
+`@rpath/libonnxruntime.<ver>.dylib`, the library's install name, and the crate
+emits no `LC_RPATH`. A darwin `ah` linked that way loads only when the dynamic
+loader is pointed at the library through `DYLD_*` variables, which SIP strips
+from processes started through protected binaries. It also stopped the app
+build: the dylib-closure step resolves `@rpath` the way dyld does, through the
+binary's own `LC_RPATH` entries, and found none.
+
+The fix is made where the binary is linked. On darwin, `ah-binary` and
+`ah-binary-unwrapped` (and therefore the app's CLI payload) are built with
+`CARGO_TARGET_<TRIPLE>_RUSTFLAGS` set to
+`-C link-arg=-Wl,-rpath,<onnxruntime>/lib` (`onnxruntimeDarwinRpathEnv` in
+[`nix/packages.nix`](../nix/packages.nix)). Cargo appends that variable to the
+`[target.<triple>].rustflags` nixpkgs' cargo setup hook writes, where
+`RUSTFLAGS` would replace them. The darwin `ah` package therefore loads with
+no environment variable, as the dev shell's binaries already did
+([`nix/devshell.nix`](../nix/devshell.nix) bakes the same rpath into them).
+The attribute is empty on Linux, where the ELF dependency is a plain soname
+found through `RUNPATH`, so the Linux derivations are unchanged. The other
+packages that link ONNX Runtime are Linux-only.
+
+In the bundle, `bundle-macos-dylib-closure.sh` resolves each `@rpath/<name>`
+through the binary's `LC_RPATH` entries (`@loader_path` and `@executable_path`
+expanded), copies the library into `cli/lib/`, and rewrites the reference to
+`@loader_path/lib/<name>`. It deletes every `/nix/store` rpath and gives each
+file that loaded through `@rpath` the bundle's own rpath (`@loader_path/lib`
+from `cli/`, `@loader_path` inside `cli/lib/`). An `@rpath` dependency that no
+`LC_RPATH` entry resolves is a hard error that lists the entries searched. The
+script does not look for the library elsewhere, because such a binary would
+not load outside the bundle either.
+
+`electron-builder.yml` stays the source of truth for the bundle identity. Nix
+cannot parse YAML, so `nix/macos-app.nix` restates each value it uses and
+evaluation fails when the YAML no longer contains that value verbatim.
+
+**What the Nix-built app does not contain**, compared with the DMG:
+
+- **The FSKit extension.** `AgentHarborFSKitExtension.appex` is a Swift 6
+  package (`swift-tools-version: 6.0`, C++ interoperability) that links the
+  FSKit framework of the macOS 15.4+ SDK. The pinned nixpkgs provides Swift
+  5.10.1, which cannot compile against that SDK's Swift interfaces; this is
+  why `adapters/macos/xcode/AgentHarborFSKitExtension/build.sh` deliberately
+  pins the system Xcode toolchain, which the Nix sandbox does not have. The
+  extension is also useless without signing: its
+  `com.apple.developer.fskit.fsmodule` entitlement and the host's
+  `com.apple.developer.system-extension.install` are restricted entitlements
+  that need a Developer ID signature and provisioning profiles, which are
+  secrets. The derivation therefore accepts a separately built and signed
+  extension, `agent-harbor-macos-app.override { fskitExtension = <path to
+AgentHarborFSKitExtension.appex>; }`, places it at `Contents/Extensions/`,
+  and keeps its signature out of the ad-hoc pass. Activating it still requires
+  the host re-signed as described below. Without the extension, snapshot
+  provider selection falls back to the next provider
+  ([CLI-FS-Snapshot-Provider-Selection.md](CLI-FS-Snapshot-Provider-Selection.md)).
+- **The Tier-1 background process** (`Contents/Library/LoginItems/Agent
+Harbor Background Process.app`). `ah-background` uses Slint's Skia
+  renderer, whose build script downloads prebuilt Skia binaries, and no Nix
+  derivation builds it yet. The app already treats a missing binary as "not
+  installed" (`electron-app/src/main/background-process.ts`).
+- **The bundled AI agents** (`codex`, `codex-acp`, `claude-code-acp`). A
+  Nix-managed host installs them from the same flake (`ah-agents`), and the
+  Nix builds of these agents reference the store, so copying them into a
+  relocatable bundle would not make them portable.
+- **The provisioning profiles** and anything else that depends on signing
+  secrets.
+
+**Signing.** The output is ad-hoc signed by
+[`rcodesign`](https://gregoryszorc.com/docs/apple-codesign/main/), which runs
+in the sandbox without a Keychain. Every nested framework, helper app and loose
+Mach-O file (`cli/`, `sandbox-tools/`) is signed before the main executable and
+the resource seal. The main app and the helpers carry only the unrestricted
+entitlements of `entitlements.mac.inherit.plist` (JIT and unsigned executable
+memory). The restricted entitlements of `entitlements.mac.plist` are omitted,
+because AMFI refuses to launch an ad-hoc-signed binary that claims them. The
+hardened runtime is not enabled. An ad-hoc signature is enough on Apple Silicon
+for a bundle that arrives without the quarantine attribute, which is the case
+for a bundle copied out of the Nix store. Gatekeeper rejects it if it is
+downloaded through a browser.
+
+Developer ID signing and notarization cannot happen in the sandbox, because
+they need the signing key, provisioning profiles and network access to Apple's
+notary service. They are a post-build step over the Nix output, in the same
+order as [Signing Order](#signing-order):
+
+1. Copy the bundle out of the store (`ditto`) and make it writable.
+2. Sign the FSKit extension (if supplied) with its own entitlements and
+   embedded provisioning profile.
+3. Embed the host provisioning profile at `Contents/embedded.provisionprofile`
+   and sign the bundle with the Developer ID identity,
+   `rcodesign sign --for-notarization` (hardened runtime and secure timestamp)
+   and the full `entitlements.mac.plist`, with `entitlements.mac.inherit.plist`
+   scoped to the four helper apps.
+4. Submit and staple: `rcodesign notary-submit --staple`.
+
+These are the steps the release workflow performs on the electron-builder
+output. Running them on the Nix output gives a notarized app that is
+byte-for-byte traceable to a flake revision.
+
+**Installation.** The app is installed by copying it to `/Applications`. A
+symlink is not enough, because system extension activation and Launch
+Services expect a real bundle there ([Design Constraints](#design-constraints)):
+
+```bash
+nix build github:agent-harbor/agent-harbor/<rev>#agent-harbor-macos-app --out-link /tmp/agent-harbor-app
+sudo rm -rf "/Applications/Agent Harbor.app"
+sudo ditto "/tmp/agent-harbor-app/Applications/Agent Harbor.app" "/Applications/Agent Harbor.app"
+```
+
+No code in the copied payload loads anything from `/nix/store`, so
+garbage-collecting the app's store path afterwards is safe. The one store
+path the bundle names is data: the same-build CLI record (below), which keeps
+the standalone `ah` of that revision in the app's closure and simply matches
+nothing if that `ah` is not installed. On nix-darwin, the same copy runs from the
+activation script whenever the pinned revision changes. `Info.plist` carries
+`AgentHarborSourceRevision`, so it differs between revisions:
+
+```nix
+system.activationScripts.postActivation.text = ''
+  app="${inputs.agent-harbor.packages.aarch64-darwin.agent-harbor-macos-app}/Applications/Agent Harbor.app"
+  dest="/Applications/Agent Harbor.app"
+  if ! cmp -s "$app/Contents/Info.plist" "$dest/Contents/Info.plist"; then
+    if pgrep -f "$dest/Contents/" >/dev/null; then
+      echo "warning: processes are running from $dest; not replacing it." >&2
+      echo "warning: stop them and run the activation again." >&2
+    else
+      rm -rf "$dest"
+      ditto "$app" "$dest"
+    fi
+  fi
+'';
+```
+
+The `pgrep` guard defers the copy while any process runs from the bundle:
+the app, its helpers, the bundled daemon and session runners started by
+`Contents/Resources/cli/ah`, and the sandbox LaunchDaemon if the app installed
+it. The bundle stays at the old revision, the `Info.plist` comparison still
+differs, and the next activation copies the bundle once those processes have
+stopped. The sandbox LaunchDaemon never stops by itself (its plist sets
+`RunAtLoad` and `KeepAlive`), so on a Mac that has it the operator boots it out
+before that activation and bootstraps it again after the copy.
+
+In the [hot-upgrade model](Daemon-Hot-Upgrades.md#macos) the bundle is a
+package source only, and daemons and runners execute from the activated
+payload under `~/Library/Application Support/Agent Harbor/`. That macOS
+activation step is not implemented yet: the app starts `ah` directly from
+`Contents/Resources/cli/` (`electron-app/src/main/ah-webui-subprocess.ts`), so
+an `ah` process started from the bundle may still need files at its path.
+Quitting the app does not stop these processes. The app runs `ah webui`, which
+starts the per-user daemon (`ah server start --no-access-point-loop`, which owns
+`acp.sock`) as a detached process and then exits. By design
+([Auto-Daemonization.md](Auto-Daemonization.md)), that daemon is shared with
+every `ah` client and exits by itself only after its idle timeout (24 h by
+default; the `daemon.idleTimeoutSecs` key that spec names is not read yet, so
+the spawned daemon always takes the `--idle-timeout` default). The app's quit
+handler (`stopAhWebui`) signals only the `ah webui` child it spawned, and that
+child has already exited, so quitting stops nothing. Until activation lands, a
+replacement must stop and wait for every process that runs from the bundle,
+in this order: stop or finish its sessions, quit the app, send SIGTERM to the
+daemon (`kill` the `pid=` that `ah server status` prints; the daemon
+has no stop subcommand), unload the sandbox LaunchDaemon if it is installed
+(`launchctl bootout system/com.agentharbor.daemon`), and wait until
+`pgrep -f "/Applications/Agent Harbor.app/Contents/"` finds nothing. The steps
+are in [Installing and Upgrading](../docs/Installing-And-Upgrading.md#macos-app-from-the-nix-flake).
+The `rm -rf` above (and in the snippet) is the interim manual path,
+not the staged, deferred-cleanup install that
+[Daemon-Hot-Upgrades.md § macOS](Daemon-Hot-Upgrades.md#macos) requires of a
+production installer. The CLI that nix-darwin's `services.agent-harbor`
+installs is unaffected, because it comes from the `ah` flake package, not from
+the app.
+
+#### Same-build CLI
+
+**Problem.** On a host with both the flake app and the flake's standalone
+`ah` (`packages.aarch64-darwin.ah`) of one revision, the daemon is usually the
+app's `Contents/Resources/cli/ah`. Both are ad-hoc signed, so the daemon has
+no team to compare and accepted only its own executable: every
+daemon-backed command of the standalone CLI failed with "this unsigned build
+accepts only its own executable, not `<store>/bin/.ah-wrapped`".
+
+**Decision: the app records the identity of the CLI built with it.** The app
+derivation takes the standalone `ah` derivation as an input and passes its
+real executable, `${ah}/bin/.ah-wrapped` (the file the `bin/ah` wrapper
+`exec`s), to `assemble-macos-app.py --same-build-cli`. The script computes
+that file's cdhash at build time (the hash of the code directory with the
+strongest hash type, truncated to 20 bytes, which is what macOS reports as
+`kSecCodeInfoUnique`) and writes, mode `0444`:
+
+```text
+format=1
+executable=/nix/store/<hash>-agent-harbor-cli-<version>/bin/.ah-wrapped
+cdhash=<40 hex digits>
+```
+
+The bundled daemon admits a peer whose resolved executable path is exactly
+that path and whose running code has exactly that cdhash. The rule, the
+record's safety checks and the threat model are in
+[Sensitive-Data-Sources.md § Daemon authentication as implemented
+(SDS5)](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5).
+
+The alternatives were rejected for these reasons:
+
+- **Trusting the Nix store as a location** (any peer under `/nix/store`, or
+  any `agent-harbor-cli` store path). Every local user can build arbitrary
+  derivations into the store, so the location proves nothing about the code.
+- **Path only, without the cdhash.** An input-addressed store path is fixed
+  before its contents exist; the cdhash ties the trust to the bytes that were
+  built, and is what the kernel validates the running pages against.
+- **A hash of the whole file.** It would be computed from the file on disk at
+  connection time, not from the code that is running; the cdhash comes from
+  the kernel-validated process.
+- **Signing both with a shared key.** A signing identity cannot be used in a
+  sandboxed Nix build, and a key baked into the build would be public.
+- **Declaring the app's CLI the only supported CLI on macOS**, with the
+  standalone `ah` handing daemon-backed commands to
+  `/Applications/Agent Harbor.app`. The pinned CLI would then run whatever
+  revision the app happens to be, and it would fail on a host without the
+  app.
+
+The trust is one-directional. A standalone `ah` cannot record the app (the
+app is built from it), so if the daemon is the standalone `ah`, for example a
+nix-darwin `services.agent-harbor` daemon, it still accepts only itself, and
+the app's bundled CLI is refused credentials by it. A team-signed daemon
+(after Developer ID re-signing) ignores the record and requires its team.
+
+**One version.** The app and the CLI derivations carry the same version,
+the Cargo workspace version (`agentHarborVersion` in
+[`nix/packages.nix`](../nix/packages.nix)), which `ah --version` reports.
+The release bump moves it together with `electron-app/package.json`, from
+which electron-builder stamps the DMG; `nix/macos-app.nix` fails evaluation
+if the two differ.
+
+**Installing the pair.** Build both from the same revision, put the CLI on
+`PATH` through the profile (or nix-darwin's `environment.systemPackages`),
+and copy the app as above:
+
+```bash
+rev=<revision>
+nix profile install "github:agent-harbor/agent-harbor/$rev#ah"
+nix build "github:agent-harbor/agent-harbor/$rev#agent-harbor-macos-app" --out-link /tmp/agent-harbor-app
+sudo rm -rf "/Applications/Agent Harbor.app"
+sudo ditto "/tmp/agent-harbor-app/Applications/Agent Harbor.app" "/Applications/Agent Harbor.app"
+cat "/Applications/Agent Harbor.app/Contents/Resources/cli/same-build-cli"
+```
+
+The record's `executable=` line must be the target of the `exec` line in
+`$(command -v ah)` (the wrapper). Moving the pin means updating both;
+until then the daemon from the new app refuses the old CLI, and the other
+way round.
+
+#### Verification of the Nix-Built App
+
+On Linux, the flake checks `macos-app-scripts` and `macos-app-darwin-eval`
+cover two things. The assembly and dylib-closure scripts are unit-tested
+against a synthetic Electron.app and stub Mach-O tools
+([`scripts/test_assemble_macos_app.py`](../scripts/test_assemble_macos_app.py)).
+The `aarch64-darwin` derivation is also checked to evaluate, which catches a
+missing Electron hash or drift from `electron-builder.yml`. The eval check
+also asserts that the app passes `--same-build-cli` the `.ah-wrapped` path of
+`packages.aarch64-darwin.ah` of the same evaluation and depends on that
+derivation, and that the app and the CLI derivations carry one version. The
+script tests compute the cdhash of synthetic signed Mach-O files and cross-check
+the parser against `rcodesign` on a file `rcodesign` signed. The same check
+asserts, at evaluation time and without import-from-derivation, that the
+darwin `ah` and the app's CLI derivation pass an rpath to their
+`ORT_LIB_LOCATION` to the linker. The script tests cover both an
+`@rpath/libonnxruntime.<ver>.dylib` dependency resolved through `LC_RPATH` and
+one that no `LC_RPATH` resolves. A Mac build must still confirm the remaining
+parts:
+
+- `nix build .#agent-harbor-macos-app` succeeds, which includes building the
+  `ah`, `llm-api-proxy` and `ah-fs-snapshots-daemon` binaries and the dylib
+  closure guard;
+- `codesign --verify --deep --strict` accepts the bundle;
+- `otool -L` on every Mach-O file under `Contents/Resources/cli/` shows no
+  `/nix/store` path;
+- `otool -l result/bin/.ah-wrapped` on the darwin `ah` package lists an
+  `LC_RPATH` to the Nix `onnxruntime` lib dir, and that `ah` runs with no
+  `DYLD_*` variable set;
+- the copied app launches from `/Applications` and starts `ah webui` from
+  `Contents/Resources/cli/ah`;
+- the `cdhash=` in `Contents/Resources/cli/same-build-cli` equals the
+  `CDHash=` that `codesign -dvvv` prints for the standalone `ah`'s
+  `bin/.ah-wrapped`, and, with the bundled daemon running, the standalone
+  `ah credentials status` succeeds while a copy of `.ah-wrapped` elsewhere is
+  refused.
 
 ### CLI Symlink
 
@@ -2121,6 +2459,9 @@ Publishing is handled by `.github/workflows/nix-ci.yml`:
 | `electron-app/build-resources/entitlements.mac.inherit.plist` | Electron helper entitlements (JIT + unsigned-memory only)                    |
 | `electron-app/src/main/ah-webui-subprocess.ts`                | Runtime `ah` binary resolution                                               |
 | `nix/packages.nix`                                            | Package derivations, composition, portable/musl builds, sandbox-tools        |
+| `nix/macos-app.nix`                                           | Nix-built `Agent Harbor.app` (`agent-harbor-macos-app`)                      |
+| `scripts/assemble-macos-app.py`                               | Turns Electron.app into `Agent Harbor.app` without electron-builder          |
+| `scripts/bundle-macos-dylib-closure.sh`                       | Makes the bundled CLI relocatable (copies and rewrites its dylib closure)    |
 | `packaging/nfpm/`                                             | Lightweight Linux package configs (agent-harbor, -cli, -fs)                  |
 | `packaging/homebrew/agent-harbor.rb`                          | Homebrew formula                                                             |
 | `packaging/dmg/`                                              | DMG background image and branding                                            |

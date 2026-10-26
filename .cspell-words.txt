@@ -43,3 +43,7 @@ winsdksetup
 WWDR
 ahps
 ahpx
+APISID
+HSID
+PSIDTS
+SAPISID

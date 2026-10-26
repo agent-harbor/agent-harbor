@@ -75,9 +75,11 @@ const AH: &str = env!("CARGO_BIN_EXE_ah");
 /// A migrated daemon database holding session records and their queues.
 ///
 /// It lives under `CARGO_TARGET_TMPDIR` rather than `/tmp` so the static
-/// sandbox sees it — read-only, like a real daemon database under `$HOME` —
-/// instead of hiding it behind its private `/tmp`: the regression is the
-/// *write* being denied, not the file being invisible.
+/// sandbox sees its directory, like a real `$AH_HOME` under `$HOME`, instead of
+/// hiding it behind its private `/tmp`. The database file itself is hidden by
+/// every sandbox (`Sensitive-Data-Sources.md` § "The sandbox removes every
+/// other path"), which is why every reader inside reaches it through an
+/// endpoint.
 struct Ledger {
     /// The scratch directory `database` lives in; dropping it deletes the
     /// directory, so it outlives every test.
@@ -365,7 +367,7 @@ fn fake_codex(bin: &Path) -> PathBuf {
         .find(|candidate| candidate.is_file())
         .expect("python3 on PATH (the dev shell provides it)");
     let path = bin.join("codex");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &path,
         format!(
             r#"#!{python}
@@ -391,9 +393,6 @@ open(out + ".status", "w").write(str(run.returncode))
         ),
     )
     .expect("write the stand-in Codex");
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .expect("make the stand-in executable");
     path
 }
 
@@ -1423,6 +1422,149 @@ async fn test_a_monitor_endpoint_records_only_its_own_sessions_monitor() {
     assert_eq!(rows(ORG, neighbour).await, [0, 0]);
 }
 
+/// The session's own monitor inside a sandbox cannot open the daemon database
+/// (every sandbox hides it), so it **reads** its queue through its monitor
+/// endpoint too. Over the real socket: a read answers the bound session's
+/// events after the position it names — never a neighbour's or another
+/// organization's — in the queue's own event shape, consumes and records
+/// nothing, reports `ended` once the session ended, and hands out at most
+/// `MAX_EVENTS_PER_MONITOR_READ` events with the rest as `remaining`; a read
+/// without its position or with a forged key is refused, and neither the
+/// hook's nor the note's endpoint admits a read.
+///
+/// Fails if the read can be steered to another session or organization, if it
+/// moves a reader or presence row, if `ended` is reported while the session is
+/// live, or if one answer is unbounded.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag security
+/// @tag integration
+#[tokio::test]
+async fn test_a_monitor_endpoint_reads_only_its_own_sessions_queue() {
+    use ah_cli::notification_drain::{DrainOp, DrainRequest, exchange};
+    use ah_domain_types::proxy_note::PROXY_INJECT_READER;
+    use ah_notification_routing::MONITOR_DELIVERED_READER;
+    use ah_notification_routing::drain_endpoint::MAX_EVENTS_PER_MONITOR_READ;
+    let mut log = FailureLog::new("notification_drain_endpoint", "monitor-read");
+    let ledger = Ledger::new().await;
+    let session = "ses-monitor-read";
+    let neighbour = "ses-monitor-read-neighbour";
+    ledger.record_session(session, ORG).await;
+    ledger.record_session(neighbour, ORG).await;
+    let first = ledger.append(ORG, session, "one").await;
+    let second = ledger.append(ORG, session, "two").await;
+    ledger.append(ORG, neighbour, "theirs").await;
+    ledger.append(OTHER_ORG, session, "other tenant").await;
+    let queue = AgentEventQueue::new(ledger.store.pool().clone(), AdmissionAllowlist::new());
+    let rows = || {
+        let queue = &queue;
+        async move {
+            let mut rows = Vec::new();
+            for reader in ["monitor", MONITOR_DELIVERED_READER, PROXY_INJECT_READER] {
+                rows.push(queue.reader_position(ORG, session, reader).await.expect("row"));
+            }
+            rows
+        }
+    };
+    let endpoint = ledger.bind_for(session, ORG, DrainReader::Monitor);
+    let socket = endpoint.socket_path().to_path_buf();
+    let read = |after: u64| {
+        let socket = socket.clone();
+        async move {
+            match exchange(&socket, &DrainRequest::monitor(DrainOp::Read, Some(after)))
+                .await
+                .expect("an answer")
+            {
+                DrainResponse::MonitorEvents {
+                    session_id,
+                    ended,
+                    events,
+                    remaining,
+                } => (
+                    session_id,
+                    ended,
+                    events.iter().map(|event| event.id).collect::<Vec<_>>(),
+                    events.iter().map(|event| event.summary.clone()).collect::<Vec<_>>(),
+                    remaining,
+                ),
+                other => panic!("a read must answer with events: {other:?}"),
+            }
+        }
+    };
+
+    let (scoped, ended, ids, summaries, remaining) = read(0).await;
+    log.note(&format!(
+        "read(0) -> {scoped} {ended} {ids:?} {summaries:?} {remaining}"
+    ));
+    assert_eq!(scoped, session);
+    assert!(!ended, "the session is live");
+    assert_eq!(ids, vec![first, second], "only the bound session's events");
+    assert_eq!(summaries, vec!["one", "two"]);
+    assert_eq!(remaining, 0);
+    let (_, _, ids, _, _) = read(first).await;
+    assert_eq!(
+        ids,
+        vec![second],
+        "a read starts after the position it names"
+    );
+    assert_eq!(
+        rows().await,
+        [0, 0, 0],
+        "a read consumes and records nothing"
+    );
+
+    for forged in [
+        r#"{"protocol":1,"op":"read"}"#.to_string(),
+        r#"{"protocol":1,"op":"read","through":0,"from":0}"#.to_string(),
+        format!(r#"{{"protocol":1,"op":"read","through":0,"session_id":"{neighbour}"}}"#),
+        format!(r#"{{"protocol":1,"op":"read","through":0,"org_id":"{OTHER_ORG}"}}"#),
+        r#"{"protocol":1,"op":"read","through":0,"database":"/elsewhere.sqlite"}"#.to_string(),
+    ] {
+        let answer = raw_exchange(&socket, &forged).await;
+        log.note(&format!("[monitor-read] {forged} -> {}", answer.trim()));
+        assert!(
+            answer.contains(r#""result":"refused""#),
+            "the monitor endpoint must refuse {forged}: {answer}"
+        );
+    }
+    for reader in [DrainReader::Hook, DrainReader::ProxyInject] {
+        let other = ledger.bind_for(session, ORG, reader);
+        let answer = exchange(
+            other.socket_path(),
+            &DrainRequest::monitor(DrainOp::Read, Some(0)),
+        )
+        .await
+        .expect("an answer");
+        assert!(
+            matches!(answer, DrainResponse::Refused { .. }),
+            "{reader:?}'s endpoint must refuse a read: {answer:?}"
+        );
+    }
+
+    // Bounded: a long queue is read in batches.
+    let mut appended = Vec::new();
+    for index in 0..MAX_EVENTS_PER_MONITOR_READ + 3 {
+        appended.push(ledger.append(ORG, session, &format!("burst {index}")).await);
+    }
+    let (_, _, ids, _, remaining) = read(second).await;
+    assert_eq!(ids, appended[..MAX_EVENTS_PER_MONITOR_READ].to_vec());
+    assert_eq!(remaining, 3);
+    let (_, _, ids, _, remaining) = read(*ids.last().expect("a batch")).await;
+    assert_eq!(ids, appended[MAX_EVENTS_PER_MONITOR_READ..].to_vec());
+    assert_eq!(remaining, 0);
+
+    sqlx::query("UPDATE sessions SET status = 'completed' WHERE id = ? AND org_id = ?")
+        .bind(session)
+        .bind(ORG)
+        .execute(ledger.store.pool())
+        .await
+        .expect("end the session");
+    let (_, ended, ids, _, _) = read(*appended.last().expect("appended")).await;
+    assert!(ended, "a read after the session ended says so");
+    assert!(ids.is_empty());
+}
+
 /// M5: a note the audit ledger cannot record leaves its batch queued, on both
 /// claim routes — the database and the drain endpoint — because the proxy
 /// gives the claim back. The ledger opens, so the injector is built, but every
@@ -1787,8 +1929,9 @@ async fn test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_
 
 /// Spawn the session's own `ah agent monitor` inside `ah sandbox --mode
 /// static --no-escape --session-id <session>`, the way an agent of that
-/// session starts it itself — no bootstrap, no flags beyond the database the
-/// sandbox sees read-only. Its stdout goes to `monitor.out` in the workspace,
+/// session starts it itself — no bootstrap, no flags beyond the database it
+/// names (which the sandbox hides from it: `Sensitive-Data-Sources.md` § "The
+/// sandbox removes every other path"). Its stdout goes to `monitor.out` in the workspace,
 /// the one place the static sandbox lets it write. Returns the child and the
 /// workspace.
 #[cfg(target_os = "linux")]
@@ -1797,6 +1940,18 @@ fn spawn_monitor_in_static_sandbox(
     label: &str,
     session: &str,
 ) -> (std::process::Child, PathBuf) {
+    spawn_monitor_in_static_sandbox_with(ledger, label, session, "")
+}
+
+/// [`spawn_monitor_in_static_sandbox`], with `monitor_args` (shell words)
+/// added to the monitor's command line.
+#[cfg(target_os = "linux")]
+fn spawn_monitor_in_static_sandbox_with(
+    ledger: &Ledger,
+    label: &str,
+    session: &str,
+    monitor_args: &str,
+) -> (std::process::Child, PathBuf) {
     let root = ledger.dir(label);
     let workspace = root.join("ws");
     let home = root.join("home");
@@ -1804,7 +1959,7 @@ fn spawn_monitor_in_static_sandbox(
         std::fs::create_dir_all(dir).expect("create a scratch directory");
     }
     let script = format!(
-        "exec '{AH}' agent monitor --database '{}' > monitor.out",
+        "exec '{AH}' agent monitor --database '{}' {monitor_args} > monitor.out",
         ledger.database.display()
     );
     let mut command = Command::new(AH);
@@ -1865,19 +2020,21 @@ fn monitor_wrote(workspace: &Path) -> Vec<u64> {
 
 /// **The sandboxed self-started monitor, end to end.** The session's own `ah
 /// agent monitor`, started by the agent itself (no bootstrap) inside a real
-/// `ah sandbox --mode static --no-escape --session-id <S>`, sees the daemon
-/// database read-only, so it cannot write its presence or delivery rows
-/// there. Beside it, the session's Active Proxy note runs on the database route
-/// (as the managed proxy does, outside the sandbox). The monitor records
-/// through the monitor endpoint `ah sandbox` hosts and hands down
+/// `ah sandbox --mode static --no-escape --session-id <S>`, cannot open the
+/// daemon database at all (every sandbox hides it), so it can neither read its
+/// queue there nor write its presence or delivery rows. Beside it, the
+/// session's Active Proxy note runs on the database route (as the managed
+/// proxy does, outside the sandbox). The monitor reads and records through the
+/// monitor endpoint `ah sandbox` hosts and hands down
 /// (`AH_NOTIFICATION_MONITOR_SOCKET`), so the note sees it: while the monitor
 /// streams events 1 and 2 the note delivers nothing, the monitor's delivery
 /// row says 2, and after the monitor exits with the session the note delivers
 /// only event 3. No event reaches the agent twice.
 ///
 /// Fails before the monitor endpoint existed — and with `ah sandbox` not
-/// hosting it, or the monitor not using it: the monitor's records are denied,
-/// the note sees no monitor and delivers event 1 beside it.
+/// hosting it, or the monitor not using it: the monitor can read nothing
+/// (`disk I/O error` on the hidden database) and its records are denied, the
+/// note sees no monitor and delivers event 1 beside it.
 ///
 /// @tag notifications
 /// @tag agent-notification-channel
@@ -2022,4 +2179,219 @@ async fn test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_
     );
     let both: Vec<u64> = noted.iter().filter(|id| monitor.contains(id)).copied().collect();
     assert!(both.is_empty(), "delivered twice: {both:?}");
+}
+
+/// **A sandboxed monitor following another session is refused, and says
+/// why.** An agent of session S, inside `ah sandbox --mode static --no-escape
+/// --session-id S`, runs `ah agent monitor --session C` for a session C it
+/// launched. The sandbox hides the daemon database, and the monitor endpoint
+/// `ah sandbox` hosts is scoped to S, so no route reads C's queue in there
+/// (`specs/Agent-Notification-Channel.md` § "The command"). The monitor exits
+/// non-zero with a refusal that names the hidden database and where C's
+/// progress does arrive (S's own queue), writes no event, and never reads C's
+/// queue through S's endpoint.
+///
+/// Fails without the refusal: the monitor dies on SQLite's `disk I/O error`
+/// opening the `/dev/null` bound over the database, which names neither the
+/// sandbox nor the route.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag sandbox
+/// @tag e2e
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_sandboxed_monitor_following_another_session_is_refused_with_its_reason() {
+    use std::time::{Duration, Instant};
+    const DEADLINE: Duration = Duration::from_secs(120);
+
+    let mut log = FailureLog::new(
+        "notification_drain_endpoint",
+        "sandboxed_cross_session_monitor",
+    );
+    let ledger = Ledger::new().await;
+    let own = "ses-static-supervisor";
+    let child_session = "ses-static-child";
+    ledger.record_session(own, ORG).await;
+    ledger.record_session(child_session, ORG).await;
+    ledger.append(ORG, child_session, "child progress").await;
+
+    let (mut child, workspace) = spawn_monitor_in_static_sandbox_with(
+        &ledger,
+        "cross-session",
+        own,
+        &format!("--session '{child_session}'"),
+    );
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll the sandbox") {
+            break Some(status);
+        }
+        if started.elapsed() > DEADLINE {
+            let _ = child.kill();
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let output = child.wait_with_output().expect("collect the sandbox");
+    log.output("sandbox", &output);
+    let ah_log = std::fs::read_to_string(workspace.join("ah.log")).unwrap_or_default();
+    log.note(&format!("ah.log:\n{ah_log}"));
+    let said = format!("{}\n{ah_log}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        status.is_some_and(|status| !status.success()),
+        "the monitor refuses rather than streaming: exit {status:?}"
+    );
+    assert!(
+        said.contains(&format!(
+            "cannot follow session `{child_session}` from inside this sandbox"
+        )),
+        "the refusal names the session and the sandbox"
+    );
+    assert!(
+        said.contains("hides the daemon database"),
+        "the refusal names what the sandbox removed"
+    );
+    assert!(
+        said.contains("this agent's own queue"),
+        "the refusal says where a launched session's progress arrives"
+    );
+    assert!(
+        !said.contains("disk I/O error"),
+        "the monitor does not fail on the hidden file itself"
+    );
+    assert!(monitor_wrote(&workspace).is_empty(), "no event is written");
+}
+
+/// M6: a recorder inside a sandbox claims TUI injection's batches through a
+/// `tui-inject` drain endpoint. Over the real socket, the production client
+/// (`ah_notification_routing::InjectionClaimer` on its endpoint route) peeks
+/// a batch that skips what the Active Proxy note delivered, claims it under
+/// `tui-inject` — not the note's reader, not the hook's — and a release puts
+/// it back. The endpoint refuses a single-shot drain and forged keys, the
+/// note's endpoint never moves TUI injection's position, and the session's
+/// own monitor, recording through its endpoint, learns how far TUI injection
+/// typed (so it never streams those events again).
+///
+/// Fails if `DrainReader::TuiInject` is given the note's reader name (the
+/// claim moves `proxy-inject`: "the claim moves TUI injection's position"),
+/// or if the monitor endpoint reads only the note's position ("the monitor
+/// learns how far TUI injection typed").
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag security
+/// @tag integration
+#[tokio::test]
+async fn test_a_tui_inject_endpoint_claims_for_its_own_reader() {
+    use ah_cli::notification_drain::{DrainOp, DrainRequest, exchange};
+    use ah_domain_types::notification_readers::TUI_INJECT_FLOORS;
+    use ah_domain_types::notification_readers::{HOOK_READER, PROXY_INJECT_READER};
+    use ah_domain_types::tui_inject::{MAX_EVENTS_PER_INJECTION, TUI_INJECT_READER};
+    use ah_notification_routing::{
+        InjectionClaim, InjectionClaimer, InjectionReader, InjectionRoute,
+    };
+    let mut log = FailureLog::new("notification_drain_endpoint", "tui-inject-endpoint");
+    let ledger = Ledger::new().await;
+    let session = "ses-tui-endpoint";
+    ledger.record_session(session, ORG).await;
+    let mut ids = Vec::new();
+    for summary in ["one", "two", "three", "four"] {
+        ids.push(ledger.append(ORG, session, summary).await);
+    }
+    let queue = AgentEventQueue::new(ledger.store.pool().clone(), AdmissionAllowlist::new());
+    // An earlier, proxied launch's note delivered event 1.
+    assert!(
+        queue
+            .advance_reader_cursor(ORG, session, PROXY_INJECT_READER, 0, ids[0])
+            .await
+            .expect("note position")
+    );
+    let endpoint = ledger.bind_for(session, ORG, DrainReader::TuiInject);
+    let socket = endpoint.socket_path().to_path_buf();
+    let refused = |response: &DrainResponse| matches!(response, DrainResponse::Refused { .. });
+    let single = request_drain(&socket).await.expect("an answer");
+    assert!(
+        refused(&single),
+        "TUI injection's endpoint never drains in one shot"
+    );
+    for forged in [
+        r#"{"protocol":1,"op":"peek","session_id":"ses-other"}"#,
+        r#"{"protocol":1,"op":"peek","reader":"proxy-inject"}"#,
+        r#"{"protocol":1,"op":"heartbeat","through":1}"#,
+    ] {
+        let answer: DrainResponse =
+            serde_json::from_str(raw_exchange(&socket, forged).await.trim()).expect("one response");
+        log.note(&format!("{forged} -> {answer:?}"));
+        assert!(refused(&answer), "{forged} must be refused: {answer:?}");
+    }
+
+    let claimer = InjectionClaimer::new(
+        InjectionReader {
+            reader: TUI_INJECT_READER,
+            floors: &TUI_INJECT_FLOORS,
+            batch: MAX_EVENTS_PER_INJECTION,
+        },
+        InjectionRoute::Endpoint(socket.clone()),
+    );
+    let batch = claimer.peek().await.expect("peek").expect("a batch");
+    log.note(&format!("peek -> {batch:?}"));
+    assert_eq!(
+        batch.notices.iter().map(|notice| notice.id).collect::<Vec<_>>(),
+        ids[1..].to_vec(),
+        "what the note delivered is skipped"
+    );
+    assert_eq!(claimer.claim(&batch).await, InjectionClaim::Claimed);
+    let position = |reader: &'static str| {
+        let queue = queue.clone();
+        async move { queue.reader_position(ORG, session, reader).await.expect("position") }
+    };
+    assert_eq!(
+        position(TUI_INJECT_READER).await,
+        ids[3],
+        "the claim moves TUI injection's position"
+    );
+    assert_eq!(
+        position(PROXY_INJECT_READER).await,
+        ids[0],
+        "the note's is untouched"
+    );
+    assert_eq!(position(HOOK_READER).await, 0, "the hook's is untouched");
+
+    // The session's own monitor, recording through its endpoint, learns how
+    // far TUI injection typed.
+    let monitor = ledger.bind_for(session, ORG, DrainReader::Monitor);
+    let recorded = exchange(
+        monitor.socket_path(),
+        &DrainRequest::monitor(DrainOp::RecordDelivery, Some(ids[3])),
+    )
+    .await
+    .expect("an answer");
+    assert_eq!(
+        recorded,
+        DrainResponse::MonitorRecorded {
+            note_position: ids[3]
+        },
+        "the monitor learns how far TUI injection typed"
+    );
+    let _ = exchange(
+        monitor.socket_path(),
+        &DrainRequest::monitor(DrainOp::Withdraw, None),
+    )
+    .await;
+
+    assert!(claimer.release(&batch).await, "the claim is given back");
+    assert_eq!(position(TUI_INJECT_READER).await, 0);
+    assert!(!claimer.release(&batch).await, "a claim is given back once");
+
+    // The note's endpoint speaks the same phases but never for TUI injection.
+    let note = ledger.bind_for(session, ORG, DrainReader::ProxyInject);
+    let peek = exchange(
+        note.socket_path(),
+        &DrainRequest::phase(DrainOp::Peek, None, None),
+    )
+    .await
+    .expect("an answer");
+    assert!(matches!(peek, DrainResponse::Peeked { .. }), "{peek:?}");
+    assert_eq!(position(TUI_INJECT_READER).await, 0);
 }

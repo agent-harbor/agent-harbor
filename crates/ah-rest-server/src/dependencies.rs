@@ -83,8 +83,10 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// request role only reads it and gets nothing on its id sequence.
 /// `login_requests` is never deleted, and its inserts draw from the owned
 /// `login_requests_id_seq`. `fs_snapshots` (the REST timeline's snapshot
-/// metadata) is only read and inserted, and its inserts need only USAGE on
-/// `fs_snapshots_id_seq`. Only the local daemon writes `cloud_image_intents`
+/// metadata and the registry of executor-held snapshots) is read, inserted and
+/// deleted (an executor-held snapshot's entry, once its executor deleted it),
+/// never updated, and its inserts need only USAGE on `fs_snapshots_id_seq`.
+/// Only the local daemon writes `cloud_image_intents`
 /// and `image_gc_reconciliation_runs`; hosted serving only reads them for the
 /// starting-point image-GC status. No hosted path writes `org_executor_policies`, so
 /// the request role only reads it (a tenant request must not lift its own
@@ -101,8 +103,13 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// are the execution contracts admission persists before dispatch. Binding
 /// budgets are set, topped up and removed by their routes (all four
 /// privileges); conversation dispatches advance through their states and are
-/// never deleted (no DELETE). Neither has a sequence.
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 14] = [
+/// never deleted (no DELETE). Neither has a sequence. The login-mailbox owner
+/// rows are set up, rotated, updated with their pending login's profile and
+/// revoked by the `/api/v1/login-mailboxes` routes (all four privileges, no
+/// sequence). Imported sessions are registered, read and given new
+/// native-file values by the import route and read by the recording routes
+/// (no DELETE: only their session's deletion cascades to them; no sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 16] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
@@ -112,8 +119,14 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 14] = [
     ("execution_profile_binding_revisions", "INSERT,SELECT", ""),
     ("execution_profile_bindings", "INSERT,SELECT", ""),
     ("execution_profile_revisions", "INSERT,SELECT", ""),
-    ("fs_snapshots", "INSERT,SELECT", "USAGE"),
+    ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
     ("image_gc_reconciliation_runs", "SELECT", ""),
+    ("imported_sessions", "INSERT,SELECT,UPDATE", ""),
+    (
+        "inbound_login_mailbox_owners",
+        "DELETE,INSERT,SELECT,UPDATE",
+        "",
+    ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
@@ -130,11 +143,15 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 14] = [
 /// keeps only its gated SELECT. The workspace event feed's checkpoints (EP17)
 /// are here too: no hosted subscriber runs yet. So are the remote LLM proxy's
 /// tokens, device revocations and registrations: their routes are mounted on
-/// the open server only (`handlers::llm_proxy`). The feed log itself has hosted
+/// the open server only (`handlers::llm_proxy`). So are the account limits
+/// dashboard's tables (`20261021000100_account_limits`), which only the local
+/// daemon and the open server use. So are the learned prompt-cache lifetime
+/// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
+/// tracker persists only off the real-hosted plane. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 11] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 18] = [
     "agents",
     "runtimes",
     "operations",
@@ -146,6 +163,13 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 11] = [
     "llm_proxy_tokens",
     "llm_proxy_revoked_devices",
     "llm_proxy_registrations",
+    "account_limit_windows",
+    "account_limit_observations",
+    "account_credential_facts",
+    "account_limit_collector_state",
+    "account_limit_sync_cursors",
+    "account_limit_sync_devices",
+    "cache_gap_samples",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -3772,6 +3796,9 @@ struct BuildOptions {
     /// Test-support seam into the executor's launches.
     #[cfg(feature = "test-support")]
     launch_probe: Option<Arc<dyn crate::launch_fence::LaunchProbe>>,
+    /// Test-support seam into the session store's inserts.
+    #[cfg(feature = "test-support")]
+    insert_probe: Option<Arc<dyn crate::models::SessionInsertProbe>>,
 }
 
 impl BuildOptions {
@@ -3780,6 +3807,8 @@ impl BuildOptions {
             start_executor: true,
             #[cfg(feature = "test-support")]
             launch_probe: None,
+            #[cfg(feature = "test-support")]
+            insert_probe: None,
         }
     }
 
@@ -3818,6 +3847,20 @@ impl DefaultServerDependencies {
     ) -> BuildFuture {
         let mut options = BuildOptions::serving();
         options.launch_probe = Some(probe);
+        Self::build_boxed(config, options)
+    }
+
+    /// [`Self::new_read_only`], with a [`crate::models::SessionInsertProbe`]
+    /// installed on the session store (tests of a session insert that fails
+    /// between its row and its commit only).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn new_read_only_with_insert_probe(
+        config: ServerConfig,
+        probe: Arc<dyn crate::models::SessionInsertProbe>,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::read_only();
+        options.insert_probe = Some(probe);
         Self::build_boxed(config, options)
     }
 
@@ -4140,6 +4183,11 @@ impl DefaultServerDependencies {
         let session_store = session_store.with_server_workspace_inspection(
             crate::hosted_placement::local_execution_allowed(&config),
         );
+        #[cfg(feature = "test-support")]
+        let session_store = match options.insert_probe.clone() {
+            Some(probe) => session_store.with_insert_probe(probe),
+            None => session_store,
+        };
         // Agent Notification Channel M7, class 3: a finalized feedback answer
         // or Manager correction becomes a pointer on the recipient's
         // notification queue. The queue lives in the notification store's
@@ -4262,10 +4310,40 @@ impl DefaultServerDependencies {
         } else {
             Arc::clone(&channel_store)
         };
+        // The deployment's SDK signing key when one is configured (a hosted
+        // deployment cannot boot without it), so every replica verifies the
+        // tokens every other replica mints, across restarts too. Created before
+        // the executor, which mints session capability tokens with it (SDS5).
+        let sdk_tokens = Arc::new(crate::sdk_auth::SdkTokenIssuer::for_deployment(
+            config.platform.sdk_token_key.as_ref(),
+        ));
         // One set of side-effect counters for the instance: the request
         // handlers (task creation, subscriptions) and the executor (clones,
         // process starts, credential release) both count into it.
         let side_effects: Arc<crate::side_effects::SideEffectCounters> = Arc::default();
+        // SDS10: the brokers of granted endpoint sources, and the Approval Bus
+        // registries their dynamic operations park on (answered through the
+        // human-UI routes of `DataAccess`).
+        let endpoint_approvals = crate::endpoint_brokers::EndpointApprovalBridge::new();
+        let endpoint_credentials = config.endpoint_credentials.clone().or_else(|| {
+            let registry = config.credential_registry.as_ref()?;
+            let dir = registry.storage_dir().ok()?;
+            Some(
+                Arc::new(crate::endpoint_brokers::VaultEndpointCredentials::from_environment(dir))
+                    as crate::endpoint_brokers::SharedEndpointCredentials,
+            )
+        });
+        let endpoint_brokers = Arc::new(
+            crate::endpoint_brokers::EndpointBrokers::new(
+                Arc::clone(&sdk_tokens),
+                Arc::clone(&background_session_store) as Arc<dyn SessionStore>,
+                Arc::clone(&background_db),
+                config.data_access_policy.clone(),
+                endpoint_credentials.clone(),
+                endpoint_approvals.clone(),
+            )
+            .with_approval_timeout(config.endpoint_approval_timeout),
+        );
         let (task_controller, executor_abort_handle): (
             Option<Arc<dyn TaskController>>,
             Option<tokio::task::AbortHandle>,
@@ -4295,6 +4373,17 @@ impl DefaultServerDependencies {
             // `background_db` is the worker login, which holds no grant on
             // `execution_contracts`, `workspaces` or `team_members`.
             .with_admission_database(Arc::clone(&db))
+            // SDS5: every locally launched session gets its capability token.
+            // SDS7: its token lists the contract's `data-sources` grant, limited
+            // to the sources the configuration offers to agents.
+            .with_session_capabilities(
+                crate::data_auth::SessionCapabilities::new(
+                    Arc::clone(&sdk_tokens),
+                    config.session_listener_addr,
+                )
+                .with_data_access_policy(config.data_access_policy.clone())
+                .with_endpoint_brokers(Arc::clone(&endpoint_brokers)),
+            )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
             #[cfg(feature = "test-support")]
@@ -4460,23 +4549,128 @@ impl DefaultServerDependencies {
             crate::grantee_resolver::DefaultGranteeResolver::new(db.clone()),
         );
 
-        // The deployment's SDK signing key when one is configured (a hosted
-        // deployment cannot boot without it), so every replica verifies the
-        // tokens every other replica mints, across restarts too.
-        let sdk_tokens = Arc::new(crate::sdk_auth::SdkTokenIssuer::for_deployment(
-            config.platform.sdk_token_key.as_ref(),
-        ));
         let chat_history_keys =
             crate::state::production_chat_history_keys(config.chat_history_key_storage);
+        // SDS6: data-endpoint reads are budgeted, masked and audited; bursts
+        // and step-up lockouts reach the deployment owner's inbox when the
+        // notification store is wired, the daemon log otherwise.
+        let data_access_alerts: Arc<dyn crate::data_access::DataAccessAlerts> =
+            match (&notification_routes, &notification_resolver) {
+                (Some(store), Some(resolver)) => {
+                    let org_id =
+                        ah_local_db::TenantContext::default().org_id().as_str().to_string();
+                    let router =
+                    ah_notification_routing::BasicNotificationRouter::with_resolver_and_awaiters(
+                        store.clone(),
+                        notification_sinks.clone(),
+                        resolver.clone(),
+                        notification_awaiters.clone(),
+                        org_id.clone(),
+                    );
+                    Arc::new(crate::data_access::NotificationAlerts::new(
+                        Arc::new(router),
+                        org_id,
+                    ))
+                }
+                _ => Arc::new(crate::data_access::LogAlerts),
+            };
+        let step_up_factors = match &config.step_up_factors_path {
+            Some(path) => crate::data_access::step_up::StepUpFactorStore::open(path.clone()),
+            None => crate::data_access::step_up::StepUpFactorStore::in_memory(),
+        };
+        if step_up_factors.is_corrupt() {
+            tracing::error!(
+                "the step-up factor file is unreadable or malformed; step-up by passphrase or \
+                 passkey is unavailable until it is fixed or removed"
+            );
+        }
+        endpoint_brokers.set_alerts(Arc::clone(&data_access_alerts));
+        let data_access = Arc::new(
+            crate::data_access::DataAccess::new(
+                config.data_access_policy.clone(),
+                step_up_factors,
+                ah_user_presence::SystemUserPresence::shared(),
+                data_access_alerts,
+            )
+            .with_endpoint_approvals(endpoint_approvals)
+            // SDS9: the history adapters resolve their accounts' credentials
+            // from the same vault as the endpoint brokers.
+            .with_history_sync(crate::history_sync::HistorySync::new(
+                endpoint_credentials,
+                ah_history_adapters::AdapterOptions {
+                    apple_messages_helper: config.history_store_reader.clone(),
+                    ..ah_history_adapters::AdapterOptions::default()
+                },
+            )),
+        );
+        // Every session's prompt-cache warmth estimate (Inbox Prioritization
+        // M2): fed by the session store's events, the learned-lifetime
+        // samples and the account plan states of this database. Neither is
+        // read or written on the real-hosted plane, whose request login holds
+        // no authority over those tables (`REAL_HOSTED_UNSERVED_TENANT_TABLES`).
+        let cache_warmth = {
+            let mut builder = crate::cache_warmth::CacheWarmthTracker::builder()
+                .agent_env(
+                    config
+                        .execution
+                        .agent_env_overrides
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                )
+                .recordings_dir(config.recordings_dir.clone());
+            if !real_hosted {
+                builder = builder
+                    .gap_samples(Arc::new(crate::cache_warmth::DatabaseGapSamples::new(
+                        Arc::clone(&db),
+                    )))
+                    .plan_states(
+                        Arc::new(crate::cache_warmth::DatabasePlanStates::new(Arc::clone(
+                            &db,
+                        ))),
+                        Some(Arc::clone(db.account_limit_changes())),
+                    );
+            }
+            if let Some(registry) = config.credential_registry.clone() {
+                builder = builder.auth_modes(Arc::new(
+                    crate::cache_warmth::RegistryAuthModes::new(registry),
+                ));
+            }
+            builder.build()
+        };
+        cache_warmth.watch_store(&session_store_trait);
+        // Milestone AL19b: the passive agent-output collector records the
+        // agents' limit messages from session output, on a device daemon
+        // only (it has a device id to record them under) and never on the
+        // hosted plane, whose logins cannot reach the account-limit tables.
+        if let Some(device_id) = crate::account_limits::agent_output::observer_device_id(
+            config.account_limits_device_id.as_deref(),
+            real_hosted,
+        ) {
+            use crate::account_limits::agent_output::{
+                AgentLimitMessageObserver, LocalMessageClock, ObserverDeps,
+            };
+            use crate::account_limits::breakage::{BreakageOutbox, DaemonOutbox};
+            let breakage = config
+                .breakage_reports
+                .clone()
+                .map(|service| Arc::new(DaemonOutbox(service)) as Arc<dyn BreakageOutbox>);
+            AgentLimitMessageObserver::new(ObserverDeps {
+                database: Arc::clone(&db),
+                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                device_id,
+                clock: Arc::new(LocalMessageClock),
+                breakage,
+            })
+            .watch_store(&session_store_trait);
+        }
+        let credentials = crate::registry_credentials_provider::provider_for(&config, &db);
         let state = AppState {
             db,
             background_db,
             config,
             chat_history_keys,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
-            credentials: Some(Arc::new(
-                crate::credentials_provider::InMemoryCredentialsProvider::new(),
-            )),
+            credentials,
             session_store: session_store_trait,
             background_session_store: background_session_store_trait,
             agentharborfs_snapshots,
@@ -4504,13 +4698,17 @@ impl DefaultServerDependencies {
             ahr_event_writers,
             tray_metrics: None,
             multi_server_tray: None,
+            servers_catalog_observer: None,
             task_context_files: Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
             sdk_tokens,
+            ui_auth: Default::default(),
+            data_access,
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects,
+            cache_warmth,
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -5337,19 +5535,19 @@ async fn backfill_recordings_index_from_events_ahr(
     Ok(backfilled)
 }
 
+/// Test seam: while `<recordings_dir>/.ah-test-backfill-gate` exists the
+/// backfill waits before it scans anything, so a test can hold it for as long
+/// as it needs to observe what construction did without it, whatever the load.
 #[cfg(test)]
 async fn maybe_delay_recordings_index_backfill_for_tests(recordings_dir: &Path) {
-    let delay_path = recordings_dir.join(".ah-test-backfill-delay-ms");
-    let Ok(delay_ms) = std::fs::read_to_string(delay_path) else {
-        return;
-    };
-    let Ok(delay_ms) = delay_ms.trim().parse::<u64>() else {
-        return;
-    };
-    if delay_ms > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+    let gate = recordings_dir.join(RECORDINGS_INDEX_BACKFILL_TEST_GATE);
+    while gate.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
+
+#[cfg(test)]
+const RECORDINGS_INDEX_BACKFILL_TEST_GATE: &str = ".ah-test-backfill-gate";
 
 #[cfg(not(test))]
 async fn maybe_delay_recordings_index_backfill_for_tests(_recordings_dir: &Path) {}
@@ -5521,6 +5719,7 @@ mod tests {
     /// only when it is a file: a SQLite path in any of its spellings, never an
     /// in-memory or PostgreSQL database.
     #[test]
+    #[serial_test::parallel(env)]
     fn sqlite_database_file_names_only_a_file() {
         for (path, file) in [
             ("/srv/ah/daemon.sqlite", Some("/srv/ah/daemon.sqlite")),
@@ -5585,6 +5784,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn real_hosted_background_children_receive_only_worker_database_url() {
         let request_url = "postgresql://request:request-secret@db/app";
         let worker_url = "postgresql://worker:worker-secret@db/app";
@@ -5672,6 +5872,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn read_only_dependencies_do_not_start_executor_or_task_controller() -> anyhow::Result<()>
     {
         let config = ServerConfig {
@@ -5694,6 +5895,7 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn read_only_file_backed_dependencies_do_not_start_executor_or_layer4_commands()
     -> anyhow::Result<()> {
         let temp_dir = tempfile::tempdir()?;
@@ -5725,6 +5927,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_task_executor_omits_launch_layer4_service_for_in_memory_database()
     -> anyhow::Result<()> {
         let config = ServerConfig {
@@ -5752,6 +5955,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_task_executor_omits_launch_layer4_service_for_sqlite_memory_url()
     -> anyhow::Result<()> {
         let config = ServerConfig {
@@ -5779,6 +5983,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_task_executor_wires_launch_layer4_service_for_file_backed_database()
     -> anyhow::Result<()> {
         let temp_dir = tempfile::tempdir()?;
@@ -5811,6 +6016,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_task_executor_wires_rest_source_only_delta_applier() -> anyhow::Result<()> {
         let config = ServerConfig {
             database_path: ":memory:".to_string(),
@@ -5829,6 +6035,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_launcher_config_disabled_does_not_probe_qemu() -> anyhow::Result<()> {
         let mut log =
             TestLog::create("local_vm_image_launcher_config_disabled_does_not_probe_qemu");
@@ -5899,6 +6106,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_launcher_config_enabled_launches_and_cleans_mock_qemu()
     -> anyhow::Result<()> {
         let mut log =
@@ -5968,6 +6176,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_task_executor_wires_provider_native_image_launcher() -> anyhow::Result<()> {
         let mut log = TestLog::create("default_task_executor_wires_provider_native_image_launcher");
         let config = ServerConfig {
@@ -6152,6 +6361,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dependency_build_backfills_recordings_index_from_events_ahr() -> anyhow::Result<()> {
         let mut log = TestLog::create("dependency-backfill-terminal-recording-remains-appendable");
         let tmp = tempfile::tempdir()?;
@@ -6241,6 +6451,7 @@ mod tests {
             State(state.clone()),
             AxumPath(session_id.to_string()),
             None,
+            axum::http::HeaderMap::new(),
             Json(RecordingFinalizeRequest { final_event_seq: 4 }),
         )
         .await
@@ -6280,6 +6491,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recordings_index_backfill_rejects_symlinked_candidates() -> anyhow::Result<()> {
         use std::os::unix::fs::symlink;
 
@@ -6342,6 +6554,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn production_dependency_build_spawns_recordings_index_backfill() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let recordings_dir = tmp.path().join("recordings");
@@ -6355,10 +6568,13 @@ mod tests {
             serde_json::to_vec(&SessionEvent::status(SessionStatus::Completed, 1))?,
         )))?;
         writer.finalize()?;
-        // Keep the injected backfill delay comfortably above the construction
-        // timeout. This preserves the "does not wait for backfill" signal while
-        // allowing full-workspace SQLite/migration contention during setup.
-        std::fs::write(recordings_dir.join(".ah-test-backfill-delay-ms"), "15000")?;
+        // Hold the backfill until construction has returned. Construction
+        // that waited for it would never return, so the bound below only has
+        // to exceed how long construction takes under a loaded full suite
+        // (migrations of a fresh database) -- not race a fixed backfill delay,
+        // which it lost on a loaded Linux host.
+        let gate = recordings_dir.join(RECORDINGS_INDEX_BACKFILL_TEST_GATE);
+        std::fs::write(&gate, b"")?;
 
         let config = ServerConfig {
             database_path: tmp.path().join("daemon.sqlite").to_string_lossy().to_string(),
@@ -6367,13 +6583,18 @@ mod tests {
         };
 
         let deps = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(120),
             DefaultServerDependencies::new(config),
         )
         .await
         .expect("production dependency construction must not wait for recordings_index backfill")?;
         let (state, abort_handles) = deps.into_state_with_abort_handles();
         let store = RecordingsIndexStore::new(state.db.pool());
+        assert!(
+            store.get(session_id).await?.is_none_or(|row| row.acknowledged_seq == 0),
+            "construction returned before the held backfill indexed anything"
+        );
+        std::fs::remove_file(&gate)?;
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
         let row = loop {

@@ -20,15 +20,13 @@ use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-#[cfg(unix)]
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
-#[cfg(unix)]
-static IPC_SOCKET_BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
+/// The largest request the IPC server reads.
+pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
 /// IPC request messages (SSZ union enum)
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -42,6 +40,11 @@ pub enum Request {
     SnapshotWithToolUseId(SnapshotWithToolUseIdPayload),
     /// Explicit native hook boundary: true = turn ended, false = prompt resumed.
     Activity(bool),
+    /// The TUI-injection decision of the launch this recorder wraps (Agent
+    /// Notification Channel M6): one serialized
+    /// `ah_domain_types::tui_inject::TuiInjectDecision`. The recorder accepts
+    /// one per recording.
+    TuiInjection(Vec<u8>),
 }
 
 /// Payload for snapshot notifications that include a tool_use_id for
@@ -148,6 +151,12 @@ pub enum IpcCommand {
         awaiting_input: bool,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
+    /// The launch's TUI-injection decision, still serialized; the recorder
+    /// validates it.
+    TuiInjection {
+        decision: Vec<u8>,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
     /// Shutdown the IPC server
     Shutdown,
 }
@@ -196,9 +205,9 @@ impl IpcServer {
         }
 
         let mut listener = bind_ipc_socket(&config.socket_path)?;
-        // Belt-and-suspenders chmod on top of the restrictive umask used by
-        // `bind_ipc_socket` — even if the umask machinery is bypassed (e.g.
-        // poisoned lock, future refactor), the socket file must end up
+        // Belt-and-suspenders chmod on top of the owner-only bind in
+        // `bind_ipc_socket` — even if a future refactor binds it some other
+        // way, the socket file must end up
         // owner-readable/writable only so unauthenticated local users cannot
         // inject REC_SNAPSHOT records into the active recording.
         restrict_ipc_socket_permissions(&config.socket_path)?;
@@ -255,43 +264,11 @@ impl IpcServer {
     }
 }
 
-#[cfg(unix)]
-struct IpcSocketUmaskGuard {
-    previous: libc::mode_t,
-}
-
-#[cfg(unix)]
-impl IpcSocketUmaskGuard {
-    fn set(mask: libc::mode_t) -> Self {
-        // SAFETY: `umask` is process-global, so callers must serialize use and
-        // restore the returned value immediately after the synchronous bind.
-        let previous = unsafe { libc::umask(mask) };
-        Self { previous }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for IpcSocketUmaskGuard {
-    fn drop(&mut self) {
-        // SAFETY: Restores the process umask captured by `IpcSocketUmaskGuard::set`.
-        unsafe {
-            libc::umask(self.previous);
-        }
-    }
-}
-
-#[cfg(unix)]
+/// Bind the recorder IPC socket owner-only (`0600`) from the moment it is
+/// reachable, without narrowing the process-wide umask (which would also
+/// narrow every directory another thread creates meanwhile).
 fn bind_ipc_socket(path: &std::path::Path) -> io::Result<IpcListener> {
-    let _lock = IPC_SOCKET_BIND_UMASK_LOCK
-        .lock()
-        .map_err(|_| io::Error::other("ipc socket umask lock poisoned"))?;
-    let _umask = IpcSocketUmaskGuard::set(0o177);
-    IpcListener::bind(path)
-}
-
-#[cfg(not(unix))]
-fn bind_ipc_socket(path: &std::path::Path) -> io::Result<IpcListener> {
-    IpcListener::bind(path)
+    IpcListener::bind_owner_only(path)
 }
 
 #[cfg(unix)]
@@ -329,6 +306,15 @@ async fn handle_connection(
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let request_len = u32::from_le_bytes(len_buf) as usize;
+    // Every request is small (a snapshot label, a hook boundary, a decision of
+    // at most a few KiB). The peer may be the recorded agent, so a length it
+    // announces is not trusted with an allocation of that size.
+    if request_len > MAX_REQUEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("IPC request of {request_len} bytes exceeds {MAX_REQUEST_BYTES}"),
+        ));
+    }
 
     // Read raw SSZ request bytes
     let mut request_bytes = vec![0u8; request_len];
@@ -358,6 +344,10 @@ async fn handle_connection(
         },
         Request::Activity(awaiting_input) => IpcCommand::Activity {
             awaiting_input,
+            response_tx,
+        },
+        Request::TuiInjection(decision) => IpcCommand::TuiInjection {
+            decision,
             response_tx,
         },
     };
@@ -401,6 +391,12 @@ impl IpcClient {
     /// Send a native turn-boundary hook without creating a filesystem snapshot.
     pub async fn notify_activity(&self, awaiting_input: bool) -> io::Result<Response> {
         self.send_request(Request::Activity(awaiting_input)).await
+    }
+
+    /// Hand the recorder the launch's TUI-injection decision (a serialized
+    /// `ah_domain_types::tui_inject::TuiInjectDecision`).
+    pub async fn notify_tui_injection(&self, decision: Vec<u8>) -> io::Result<Response> {
+        self.send_request(Request::TuiInjection(decision)).await
     }
 
     async fn send_request(&self, request: Request) -> io::Result<Response> {
@@ -527,14 +523,25 @@ mod tests {
     /// configured with a permissive umask or its caller created the
     /// parent directory with default permissions.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn ipc_socket_is_owner_only_even_with_permissive_umask() {
-        use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn ipc_socket_is_owner_only_even_with_permissive_umask() {
+        // Under a permissive umask any missing hardening yields a
+        // world-accessible socket.
+        crate::permissive_umask_test::run_under_permissive_umask(
+            "ipc::tests::ipc_socket_is_owner_only_even_with_permissive_umask",
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build tokio runtime")
+                    .block_on(ipc_socket_is_owner_only_under_the_current_umask());
+            },
+        );
+    }
 
-        let _lock = IPC_SOCKET_BIND_UMASK_LOCK.lock().expect("ipc umask lock for test");
-        // Save and apply a permissive process umask so any missing post-bind
-        // hardening would yield a world-accessible socket.
-        let previous_umask = unsafe { libc::umask(0) };
+    #[cfg(unix)]
+    async fn ipc_socket_is_owner_only_under_the_current_umask() {
+        use std::os::unix::fs::PermissionsExt;
 
         let tmp_dir = tempfile::tempdir().expect("create tempdir");
         let socket_dir = tmp_dir.path().join("recorder-ipc");
@@ -542,11 +549,6 @@ mod tests {
         std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o777))
             .expect("force permissive parent dir");
         let socket_path = socket_dir.join("recorder.sock");
-
-        // Drop the test-held umask lock before calling `IpcServer::start` so
-        // the production code path can take it without deadlocking. The umask
-        // we set above is still active for the bind.
-        drop(_lock);
 
         let current_byte_offset = Arc::new(AtomicU64::new(0));
         let config = IpcServerConfig {
@@ -589,8 +591,5 @@ mod tests {
         );
 
         server.shutdown().await;
-        unsafe {
-            libc::umask(previous_umask);
-        }
     }
 }

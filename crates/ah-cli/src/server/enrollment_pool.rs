@@ -44,6 +44,7 @@ use tracing::{info, warn};
 use crate::enroll::bootstrap_token::{
     BootstrapTokenIdentity, compatible_org_id, decode_bootstrap_token_identity,
 };
+use ah_connectivity::control_messages::ControlMessage;
 use ah_enroll_config::{EnrollmentEntry, EnrollmentRegistry, EnrollmentState};
 
 /// Per-enrollment runtime telemetry surfaced via `ah enroll status`
@@ -478,6 +479,10 @@ pub struct PoolConfig {
     /// the *repeat* that is throttled, which is what keeps a persistently
     /// revoked device from hammering the mint endpoint.
     pub remint_backoff: BackoffPolicy,
+    /// Account Limits AL17: report this host's limit observations to each
+    /// enrollment's server while it is connected ([`AccountLimitsReporting`]).
+    /// `None` (the default) reports nothing.
+    pub account_limits: Option<AccountLimitsReporting>,
 }
 
 impl PoolConfig {
@@ -488,6 +493,7 @@ impl PoolConfig {
             heartbeat: HeartbeatPolicy::production(),
             remint: None,
             remint_backoff: BackoffPolicy::production(),
+            account_limits: None,
         }
     }
 
@@ -504,6 +510,13 @@ impl PoolConfig {
     /// Install the §2.4.1 revocation recovery for every enrollment in this pool.
     pub fn with_revocation_recovery(mut self, remint: Arc<dyn RevocationRecovery>) -> Self {
         self.remint = Some(remint);
+        self
+    }
+
+    /// Report the limit observations `reporting` names over every
+    /// enrollment's connection (Account Limits AL17).
+    pub fn with_account_limits_reporting(mut self, reporting: AccountLimitsReporting) -> Self {
+        self.account_limits = Some(reporting);
         self
     }
 
@@ -1125,6 +1138,7 @@ async fn run_enrollment_task(
                         live: &live,
                         agent_results: &agent_results,
                         features: &features,
+                        account_limits: config.account_limits.as_ref(),
                     },
                     config.heartbeat,
                 )
@@ -1523,6 +1537,32 @@ async fn build_executor_epoch_fence()
     }
 }
 
+/// The executor process's hosted-workspace state
+/// ([`crate::server::executor_workspace`]): the workspace roots it serves
+/// ([`crate::server::executor_workspace::production_policy`]); its in-process
+/// snapshots are stored beside the executor's durable database.
+pub(crate) fn executor_workspace_state()
+-> std::sync::Arc<crate::server::executor_workspace::ExecutorWorkspaceState> {
+    static STATE: std::sync::OnceLock<
+        std::sync::Arc<crate::server::executor_workspace::ExecutorWorkspaceState>,
+    > = std::sync::OnceLock::new();
+    std::sync::Arc::clone(STATE.get_or_init(|| {
+        let db_path = ah_server::recorder::default_daemon_db_path();
+        let root = db_path
+            .parent()
+            .map(|parent| parent.join("executor-workspace-snapshots"))
+            .unwrap_or_else(crate::server::executor_workspace::default_snapshot_root);
+        let policy = crate::server::executor_workspace::production_policy(
+            pick_in_vm_default_cwd().as_deref(),
+        );
+        crate::server::executor_workspace::warn_unless_git_supports_hardened_inspections();
+        std::sync::Arc::new(
+            crate::server::executor_workspace::ExecutorWorkspaceState::new(policy)
+                .with_snapshot_root(root),
+        )
+    }))
+}
+
 /// Borrowed view of [`TaskChannels`] for the duration of one connection.
 struct DriveHandles<'a> {
     status: &'a Arc<RwLock<EnrollmentRuntimeStatus>>,
@@ -1531,6 +1571,8 @@ struct DriveHandles<'a> {
     live: &'a Arc<RwLock<Option<LiveConnection>>>,
     agent_results: &'a Arc<crate::server::agent_result_retention::AgentResultRetention>,
     features: &'a Arc<FeatureAdvertiser>,
+    /// Account Limits AL17: the reporting this pool was configured with.
+    account_limits: Option<&'a AccountLimitsReporting>,
 }
 
 async fn drive_connection(
@@ -1547,6 +1589,7 @@ async fn drive_connection(
         live,
         agent_results,
         features,
+        account_limits,
     } = handles;
     // SC3 / LR4: derive the Hello payload from the bootstrap.json if
     // present (vm_id, org_id, project_id are pinned there by the
@@ -1556,7 +1599,17 @@ async fn drive_connection(
     let hello_ident = derive_hello_identity(entry).await;
     // Self-Hosted-Fleet M4: the executor-feature inventory this Hello carries.
     // Only the first connection waits for the probes; see `FeatureAdvertiser`.
-    let features = features.for_hello(name).await;
+    let mut features = features.for_hello(name).await;
+    // This executor runs task operations' pinned programs for the
+    // enrollment's organization, and says so in its `Hello`
+    // (`operations.program`, Executor-Enrollment §6.8): only an executor that
+    // advertises it is ever placed an operation's execution. The runner's own
+    // descriptor (with the enrollment's registered workflow commands) is the
+    // authority, so it replaces any same-named manifest entry.
+    let operation_runner = Arc::new(operation_runner_for(name, entry));
+    let operation_feature = operation_runner.feature();
+    features.retain(|feature| feature.name != operation_feature.name);
+    features.push(operation_feature);
 
     match send_hello_and_await_ack(name, conn, &hello_ident, features).await {
         Ok(HelloOutcome::Accepted) => {}
@@ -1635,6 +1688,55 @@ async fn drive_connection(
     // mirror at `/var/lib/ah/agent-harbor` when the SC21 image bake
     // hasn't run yet, so existing dev images keep working.
     let default_cwd = pick_in_vm_default_cwd();
+    // This enrollment's identity material is the daemon's own: no hosted
+    // workspace root may reach it.
+    let workspace_state = executor_workspace_state();
+    // The identity directory (certificate and key) as a whole; the bootstrap
+    // handoff and the SPIFFE socket as files, plus the service state directory
+    // when the handoff sits in it (`identity_dir_for_bootstrap_source`).
+    for identity_file in [
+        entry.identity_cert.as_deref(),
+        entry.identity_key.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        workspace_state.protect(identity_file.to_path_buf());
+        if let Some(dir) = identity_file.parent().filter(|dir| dir.parent().is_some()) {
+            workspace_state.protect(dir.to_path_buf());
+        }
+    }
+    for file in [
+        entry.identity_spiffe_socket.as_deref(),
+        entry.bootstrap_source.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        workspace_state.protect(file.to_path_buf());
+    }
+    // No configured session account may be able to read the key or the
+    // bootstrap handoff (`session_identity::refuse_daemon_equivalent_account`).
+    for secret in [
+        entry.identity_key.as_deref(),
+        entry.bootstrap_source.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        workspace_state.register_secret(
+            secret.to_path_buf(),
+            crate::server::session_identity::DaemonSecretAccess::Read,
+        );
+    }
+    if let Some(state_dir) = entry
+        .bootstrap_source
+        .as_deref()
+        .and_then(std::path::Path::parent)
+        .filter(|dir| dir.file_name().and_then(|name| name.to_str()) == Some("enrollment-daemon"))
+    {
+        workspace_state.protect(state_dir.to_path_buf());
+    }
     let mut in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
         .with_server_url(entry.remote_server.clone())
         .with_vm_id(hello_ident.executor_id.clone())
@@ -1644,7 +1746,12 @@ async fn drive_connection(
         // outlives this connection asks over the next one.
         .with_recording_credentials(
             crate::server::recording_credentials::FleetRecordingCredentials::new((*live).clone()),
-        );
+        )
+        // One hosted-workspace state per executor process, shared by every
+        // connection: its write locks and its snapshot store outlive a
+        // reconnect, and two connections never open the store twice.
+        .with_workspace_state(workspace_state)
+        .with_operation_runner(operation_runner);
     if let Some(cwd) = default_cwd {
         in_vm_services = in_vm_services.with_default_cwd(cwd);
     }
@@ -1696,6 +1803,12 @@ async fn drive_connection(
             }
         }
     });
+
+    // Account Limits AL17: report this host's limit observations while this
+    // connection is up; the worker stops with it (the handle is dropped on
+    // every return path) and the next connection resumes from the cursor.
+    let _account_limits_reporter =
+        account_limits.map(|reporting| reporting.spawn(name, conn, &hello_ident.executor_id));
 
     let mut ticker = tokio::time::interval(heartbeat.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1970,7 +2083,16 @@ async fn advertised_features(
             FeatureManifest::default()
         }
     };
-    let merged = merge_with_manifest(probed.features, &manifest);
+    // This executor answers `ResumeAgent` (Fleet-Session-Archive.md §5,
+    // "Executor targeting"), and says so (`sessions.resume`, §6.8), so the hub
+    // never places a continuation on an executor built before it. It joins the
+    // discovered set before the manifest merge, so an operator's manifest
+    // override can force-disable it like any probed feature.
+    let mut probed_features = probed.features;
+    let resume_feature = crate::server::archived_resume_executor::session_resume_feature();
+    probed_features.retain(|feature| feature.name != resume_feature.name);
+    probed_features.push(resume_feature);
+    let merged = merge_with_manifest(probed_features, &manifest);
     if !merged.unmatched_overrides.is_empty() {
         warn!(
             component = "ah-enrollment-pool",
@@ -1985,7 +2107,48 @@ async fn advertised_features(
         features = ?merged.features.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
         "advertising executor features at Hello"
     );
-    merged.features
+    let mut features = merged.features;
+    // An executor that is a device of the user's vault says which one, so a
+    // launching device can seal a credential for it (Self-Hosted-Fleet M7,
+    // "Launcher projection"). Only the device id is advertised.
+    if let Some(vault_device) =
+        crate::credentials::projection::vault_device_feature(&Default::default())
+    {
+        features.retain(|f| f.name != vault_device.name);
+        features.push(vault_device);
+    }
+    features
+}
+
+/// The runner of task operations' programs for `entry`'s organization, with
+/// the workflow commands its `operations-config` registers. A registry that
+/// cannot be read is logged and replaced by an empty one: the executor still
+/// runs `script` operations, and never advertises a workflow command it could
+/// not verify.
+fn operation_runner_for(
+    name: &str,
+    entry: &EnrollmentEntry,
+) -> crate::server::operation_runner::OperationRunner {
+    let registry = match entry.operations_config.as_deref() {
+        None => ah_rest_server::operation_registry::OperationsConfig::default(),
+        Some(path) => {
+            match ah_rest_server::operation_registry::OperationsConfig::load_executor_registry(path)
+            {
+                Ok(registry) => registry,
+                Err(error) => {
+                    warn!(
+                        component = "ah-enrollment-pool",
+                        enrollment = %name,
+                        %error,
+                        "the enrollment's operations-config cannot be read; advertising no \
+                         workflow commands"
+                    );
+                    ah_rest_server::operation_registry::OperationsConfig::default()
+                }
+            }
+        }
+    };
+    crate::server::operation_runner::OperationRunner::for_this_process(Arc::new(registry))
 }
 
 async fn send_hello_and_await_ack(
@@ -1994,7 +2157,7 @@ async fn send_hello_and_await_ack(
     ident: &HelloIdentity,
     features: Vec<ah_domain_types::executor_features::FeatureDescriptor>,
 ) -> Result<HelloOutcome> {
-    use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
+    use ah_connectivity::control_messages::{AuthzContext, Hello};
     use anyhow::Context;
 
     let mut authz = AuthzContext::new(ident.org_id.clone());
@@ -2069,6 +2232,355 @@ async fn send_hello_and_await_ack(
             "expected HelloAck reply, got {:?}",
             std::mem::discriminant(&other)
         ),
+    }
+}
+
+// =============================================================================
+// Account Limits AL17: executor → server limit reporting
+// =============================================================================
+
+/// How long one report may take before the round counts as failed (the
+/// connection is up but the gateway does not answer).
+const ACCOUNT_LIMITS_REPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest answer to a report the executor reads.
+const ACCOUNT_LIMITS_REPORT_ANSWER_MAX_BYTES: usize = 64 * 1024;
+
+/// Account Limits AL17 (`specs/Account-Limits-Dashboard.md` § Multi-device
+/// synchronization, "Executor → server"): what an enrollment needs to report
+/// the limit observations of the sessions it runs to its server.
+///
+/// The sessions' proxies record into this host's database
+/// (`--account-limits-database`, sink (a)) under this host's device id. While
+/// an enrollment is connected, a worker
+/// ([`ah_rest_server::account_limits::sync::SyncWorker`], push only) sends
+/// that device's observations numbered after the last acknowledgement, in
+/// batches of at most 500, as [`ControlMessage::ReportAccountLimitObservations`]
+/// on streams of the enrollment's SVID-authenticated connection. The server
+/// stores them under the SVID's executor (`executor:<id>`), acknowledges each batch after
+/// its commit with its estimate of this executor's clock skew, and the
+/// worker moves the cursor (`account_limit_sync_cursors`, server id
+/// `executor:<enrollment>`) only then: a report lost with its connection is
+/// sent again on the next one, and the server stores a replayed observation
+/// once. An executor that lost its database is told where the server's
+/// numbering stands (`local_seq_conflict`) and renumbers above it.
+///
+/// [`ControlMessage::ReportAccountLimitObservations`]: ah_connectivity::control_messages::ControlMessage::ReportAccountLimitObservations
+#[derive(Clone)]
+pub struct AccountLimitsReporting {
+    /// The database the sessions' proxies record into.
+    pub database: Arc<ah_local_db::Database>,
+    /// The organization of that database's rows (a device database's
+    /// default).
+    pub org_id: String,
+    /// This host's device id: the device of the rows to report.
+    pub device_id: String,
+}
+
+impl AccountLimitsReporting {
+    /// Report the observations `device_id` recorded in `database`.
+    pub fn new(database: Arc<ah_local_db::Database>, device_id: impl Into<String>) -> Self {
+        Self {
+            database,
+            org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+            device_id: device_id.into(),
+        }
+    }
+
+    /// The reporting of this host: the executor's durable database (the
+    /// daemon database, where its epoch fence lives and its sessions'
+    /// proxies record) and this host's device id. `None` (logged) when
+    /// either cannot be resolved: the executor then serves on and reports
+    /// nothing.
+    pub async fn for_this_host() -> Option<Self> {
+        let device_id = match crate::daemon::account_limits_import::daemon_device_id() {
+            Ok(device_id) => device_id,
+            Err(error) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    error = %format!("{error:#}"),
+                    "account limits: no device id; this executor reports no limit observations"
+                );
+                return None;
+            }
+        };
+        let path = ah_server::recorder::default_daemon_db_path();
+        if let Some(parent) = path.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    error = %error,
+                    "account limits: no database directory; this executor reports no limit \
+                     observations"
+                );
+                return None;
+            }
+        }
+        match ah_local_db::Database::open_sqlite_path(&path, &Default::default()).await {
+            Ok(database) => Some(Self::new(Arc::new(database), device_id)),
+            Err(error) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    error = %error,
+                    "account limits: the database does not open; this executor reports no limit \
+                     observations"
+                );
+                None
+            }
+        }
+    }
+
+    /// The cursor name of enrollment `name`.
+    fn server_id(name: &str) -> String {
+        format!("executor:{name}")
+    }
+
+    /// Start the push-only worker for one connection of enrollment `name`.
+    /// Dropping the handle stops it.
+    fn spawn(
+        &self,
+        name: &str,
+        conn: &quinn::Connection,
+        executor_id: &str,
+    ) -> ah_rest_server::account_limits::sync::SyncWorkerHandle {
+        use ah_rest_server::account_limits::sync::{
+            SyncStatusHandle, SyncTarget, SyncWorker, SyncWorkerDeps, TargetResolution,
+            spawn_sync_worker,
+        };
+        let target = SyncTarget {
+            server_id: Self::server_id(name),
+            transport: Arc::new(QuicObservationsTransport {
+                conn: conn.clone(),
+                executor_id: executor_id.to_string(),
+                not_served: std::sync::atomic::AtomicBool::new(false),
+            }),
+        };
+        spawn_sync_worker(SyncWorker::new(SyncWorkerDeps {
+            database: self.database.clone(),
+            org_id: self.org_id.clone(),
+            device_id: self.device_id.clone(),
+            targets: Arc::new(move || TargetResolution::Target(target.clone())),
+            clock: Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            // Nobody reads an executor's state: it shows no dashboard.
+            status: SyncStatusHandle::default(),
+        }))
+    }
+}
+
+/// The executor's reports, over one enrollment connection.
+struct QuicObservationsTransport {
+    conn: quinn::Connection,
+    executor_id: String,
+    /// Set once this connection's gateway showed that it stores no reports
+    /// ([`ReportAnswer::NotServed`]). Every later round then waits for the
+    /// connection to end instead of asking again; the next connection asks
+    /// afresh (it may reach an upgraded gateway).
+    not_served: std::sync::atomic::AtomicBool,
+}
+
+/// How a gateway answered one report stream.
+#[derive(Debug, PartialEq)]
+enum ReportAnswer {
+    /// An answer to the report (boxed: a control message is large).
+    Answer(Box<ControlMessage>),
+    /// The gateway takes no reports on this connection. Either it closed the
+    /// stream without an answer (a gateway older than AL17 cannot decode the
+    /// message and only finishes the stream), or it answered `unavailable`
+    /// (no database, or a database login that may not store account limits,
+    /// such as the hosted `ah_executor_gateway`). Asked again on the same
+    /// connection it answers the same every round, and both sides would log
+    /// it each time.
+    NotServed,
+}
+
+/// Read the bytes a gateway answered a report with.
+fn decode_report_answer(answer: &[u8]) -> Result<ReportAnswer> {
+    use ah_executor_control_proto::account_limits::UNAVAILABLE_CODE;
+    use anyhow::Context as _;
+    if answer.is_empty() {
+        return Ok(ReportAnswer::NotServed);
+    }
+    let message =
+        serde_json::from_slice::<ControlMessage>(answer).context("decode the report's answer")?;
+    Ok(match message {
+        ControlMessage::AccountLimitObservationsRefused(refused)
+            if refused.code == UNAVAILABLE_CODE =>
+        {
+            ReportAnswer::NotServed
+        }
+        other => ReportAnswer::Answer(Box::new(other)),
+    })
+}
+
+#[async_trait]
+impl ah_rest_server::account_limits::sync::SyncTransport for QuicObservationsTransport {
+    async fn post_batch(
+        &self,
+        _device_id: &str,
+        batch: &ah_rest_api_contract::AccountLimitObservationsBatch,
+    ) -> std::result::Result<
+        ah_rest_api_contract::AccountLimitObservationsAck,
+        ah_rest_server::account_limits::sync::SyncError,
+    > {
+        use ah_executor_control_proto::account_limits::{
+            BAD_REQUEST_CODE, EXECUTOR_MISMATCH_CODE, LOCAL_SEQ_CONFLICT_CODE, UNAVAILABLE_CODE,
+        };
+        use ah_rest_server::account_limits::sync::SyncError;
+        use std::sync::atomic::Ordering;
+        if self.not_served.load(Ordering::Relaxed) {
+            self.conn.closed().await;
+            return Err(SyncError::Unreachable);
+        }
+        let report = ah_executor_control_proto::ReportAccountLimitObservations {
+            executor_id: self.executor_id.clone(),
+            batch: serde_json::to_value(batch)
+                .map_err(|error| SyncError::Local(format!("encode the batch: {error}")))?,
+        };
+        let answer = tokio::time::timeout(
+            ACCOUNT_LIMITS_REPORT_TIMEOUT,
+            report_account_limit_observations(&self.conn, &report),
+        )
+        .await
+        .map_err(|_| SyncError::Unreachable)?
+        .map_err(|error| {
+            tracing::debug!(
+                component = "ah-enrollment-pool",
+                error = %format!("{error:#}"),
+                "account limits: the report did not reach the server"
+            );
+            SyncError::Unreachable
+        })?;
+        let answer = match answer {
+            ReportAnswer::Answer(answer) => *answer,
+            ReportAnswer::NotServed => {
+                if !self.not_served.swap(true, Ordering::Relaxed) {
+                    info!(
+                        component = "ah-enrollment-pool",
+                        executor_id = %self.executor_id,
+                        "account limits: this gateway stores no limit observations (an older \
+                         version, or no account-limits store); not reporting on this connection"
+                    );
+                }
+                // The round waits here until the connection ends, and the
+                // worker stops with it; nothing is asked again meanwhile.
+                self.conn.closed().await;
+                return Err(SyncError::Unreachable);
+            }
+        };
+        match answer {
+            ControlMessage::AccountLimitObservationsReported(reported) => {
+                Ok(ah_rest_api_contract::AccountLimitObservationsAck {
+                    acked_through_seq: reported.acked_through_seq,
+                    clock_skew_ms: reported.clock_skew_ms,
+                })
+            }
+            ControlMessage::AccountLimitObservationsRefused(refused) => {
+                match (refused.code.as_str(), refused.resume_after_seq) {
+                    (LOCAL_SEQ_CONFLICT_CODE, Some(resume_after_seq)) => {
+                        Err(SyncError::SequenceTaken { resume_after_seq })
+                    }
+                    (code, _) => Err(SyncError::Refused {
+                        // The REST status of the same answer, for the log.
+                        status: match code {
+                            BAD_REQUEST_CODE => 400,
+                            EXECUTOR_MISMATCH_CODE => 403,
+                            UNAVAILABLE_CODE => 503,
+                            _ => 500,
+                        },
+                        device_identity: code == EXECUTOR_MISMATCH_CODE,
+                    }),
+                }
+            }
+            other => Err(SyncError::Local(format!(
+                "unexpected answer {:?}",
+                std::mem::discriminant(&other)
+            ))),
+        }
+    }
+
+    async fn pull(
+        &self,
+        _changed_since: Option<i64>,
+    ) -> std::result::Result<
+        ah_rest_api_contract::AccountLimitsSyncWindows,
+        ah_rest_server::account_limits::sync::SyncError,
+    > {
+        // Never called: `pulls` is false.
+        Err(ah_rest_server::account_limits::sync::SyncError::NotConfigured)
+    }
+
+    fn pulls(&self) -> bool {
+        false
+    }
+}
+
+/// Send `report` on a fresh stream of `conn` and read the gateway's answer.
+async fn report_account_limit_observations(
+    conn: &quinn::Connection,
+    report: &ah_executor_control_proto::ReportAccountLimitObservations,
+) -> Result<ReportAnswer> {
+    use anyhow::Context as _;
+    let (mut send, mut recv) = conn.open_bi().await.context("open a report stream")?;
+    let encoded = serde_json::to_vec(&ControlMessage::ReportAccountLimitObservations(
+        report.clone(),
+    ))
+    .context("encode the report")?;
+    send.write_all(&encoded).await.context("send the report")?;
+    send.finish().context("finish the report")?;
+    let answer = recv
+        .read_to_end(ACCOUNT_LIMITS_REPORT_ANSWER_MAX_BYTES)
+        .await
+        .context("read the report's answer")?;
+    decode_report_answer(&answer)
+}
+
+#[cfg(test)]
+mod report_answer_tests {
+    use super::*;
+    use ah_executor_control_proto::account_limits::{
+        AccountLimitObservationsRefused, AccountLimitObservationsReported, INTERNAL_CODE,
+        UNAVAILABLE_CODE,
+    };
+
+    fn encoded(message: ControlMessage) -> Vec<u8> {
+        serde_json::to_vec(&message).expect("encode")
+    }
+
+    /// A gateway that cannot take reports (an older one closes the stream
+    /// unanswered; one without an account-limits store answers
+    /// `unavailable`) is told apart from every other answer, so the executor
+    /// stops asking it on that connection. An `internal` failure may pass and
+    /// is retried; an acknowledgement is an answer.
+    #[test]
+    fn a_gateway_that_takes_no_reports_is_told_apart() {
+        assert_eq!(
+            decode_report_answer(b"").expect("empty"),
+            ReportAnswer::NotServed
+        );
+        assert_eq!(
+            decode_report_answer(&encoded(ControlMessage::AccountLimitObservationsRefused(
+                AccountLimitObservationsRefused::new(UNAVAILABLE_CODE)
+            )))
+            .expect("unavailable"),
+            ReportAnswer::NotServed
+        );
+        let internal = ControlMessage::AccountLimitObservationsRefused(
+            AccountLimitObservationsRefused::new(INTERNAL_CODE),
+        );
+        assert_eq!(
+            decode_report_answer(&encoded(internal.clone())).expect("internal"),
+            ReportAnswer::Answer(Box::new(internal))
+        );
+        let reported =
+            ControlMessage::AccountLimitObservationsReported(AccountLimitObservationsReported {
+                acked_through_seq: 4,
+                clock_skew_ms: 0,
+            });
+        assert_eq!(
+            decode_report_answer(&encoded(reported.clone())).expect("reported"),
+            ReportAnswer::Answer(Box::new(reported))
+        );
+        assert!(decode_report_answer(b"{not json").is_err());
     }
 }
 
@@ -3009,6 +3521,7 @@ pub mod production_connector {
         }
 
         #[test]
+        #[serial_test::parallel(env)]
         fn bootstrap_redeemed_identity_dir_uses_enrollment_state_tree() {
             let dir =
                 identity_dir_for_bootstrap_source(Path::new("/var/lib/ah/bootstrap.json"), "vm-1")
@@ -3031,6 +3544,7 @@ pub mod production_connector {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn redeemed_bootstrap_atomically_persists_inside_service_state_directory() {
             let tmp = tempfile::tempdir().expect("tempdir");
             let state_dir = tmp.path().join("var-lib-ah").join("enrollment-daemon");
@@ -3119,6 +3633,7 @@ pub mod production_connector {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn consumed_bootstrap_migrates_legacy_dual_tenant_spelling() {
             let tmp = tempfile::tempdir().expect("tempdir");
             let path = tmp.path().join("bootstrap.json");
@@ -3153,6 +3668,7 @@ pub mod production_connector {
         }
 
         #[test]
+        #[serial_test::parallel(env)]
         fn enrollment_response_identity_rejects_unrelated_tenant_qualified_ids() {
             let mut log =
                 TestLog::new("enrollment_response_identity_rejects_unrelated_tenant_qualified_ids");
@@ -3245,6 +3761,7 @@ pub mod production_connector {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn staged_vm_id_mismatch_does_not_consume_token() {
             use std::sync::{
                 Arc,
@@ -3324,6 +3841,7 @@ pub mod production_connector {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn redemption_uses_token_identity_not_local_enrollment_profile() {
             use std::sync::{Arc, Mutex};
 
@@ -3415,6 +3933,7 @@ pub mod production_connector {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn hostile_enrollment_response_keeps_token_and_publishes_no_svid() {
             let mut log =
                 TestLog::new("hostile_enrollment_response_keeps_token_and_publishes_no_svid");
@@ -3517,18 +4036,65 @@ pub mod production_connector {
         /// — the setting under which a create-loose-then-tighten sequence is
         /// most visibly wrong.
         ///
-        /// `umask` is process-global. `cargo nextest` runs every test in its
-        /// own process, and `#[serial]` keeps the override safe under a
-        /// thread-per-test `cargo test` run too.
+        /// `umask` is process-global, and a plain `cargo test` runs every
+        /// test of the crate in one process (`#[serial]` only orders the
+        /// tests that carry it): an override there would change the modes of
+        /// whatever every other test creates meanwhile. So the override is
+        /// only ever made in a child copy of the test binary that runs the
+        /// one test; see [`UmaskGuard::permissive_in_child`].
         #[cfg(unix)]
-        struct UmaskGuard(libc::mode_t);
+        struct UmaskGuard {
+            previous: libc::mode_t,
+            done_marker: PathBuf,
+        }
+
+        #[cfg(unix)]
+        const PERMISSIVE_UMASK_CHILD_ENV: &str = "AH_CLI_ENROLLMENT_PERMISSIVE_UMASK_TEST";
+        #[cfg(unix)]
+        const PERMISSIVE_UMASK_DONE_ENV: &str = "AH_CLI_ENROLLMENT_PERMISSIVE_UMASK_TEST_DONE";
 
         #[cfg(unix)]
         impl UmaskGuard {
-            fn permissive() -> Self {
-                // SAFETY: `umask` only swaps a per-process value, cannot
-                // fail, and has no memory safety implications.
-                Self(unsafe { libc::umask(0o000) })
+            /// In the child running `test` alone (`test` is its path within
+            /// the crate), set the umask `0o000` and return the guard; the
+            /// test body then runs under it. In the parent, run that child,
+            /// require that the body completed, and return `None`: the
+            /// caller returns at once.
+            fn permissive_in_child(test: &str) -> Option<Self> {
+                let test_path =
+                    format!("server::enrollment_pool::production_connector::tests::{test}");
+                if std::env::var(PERMISSIVE_UMASK_CHILD_ENV).as_deref() == Ok(test_path.as_str()) {
+                    let done_marker = PathBuf::from(
+                        std::env::var_os(PERMISSIVE_UMASK_DONE_ENV)
+                            .expect("the parent names the done marker"),
+                    );
+                    // SAFETY: `umask` only swaps a per-process value, cannot
+                    // fail, and has no memory safety implications. This
+                    // process runs this one test only.
+                    let previous = unsafe { libc::umask(0o000) };
+                    return Some(Self {
+                        previous,
+                        done_marker,
+                    });
+                }
+                let marker_dir = tempfile::tempdir().expect("marker dir");
+                let done = marker_dir.path().join("done");
+                let output =
+                    std::process::Command::new(std::env::current_exe().expect("current_exe"))
+                        .args(["--exact", &test_path, "--nocapture", "--test-threads=1"])
+                        .env(PERMISSIVE_UMASK_CHILD_ENV, &test_path)
+                        .env(PERMISSIVE_UMASK_DONE_ENV, &done)
+                        .output()
+                        .expect("spawn the permissive-umask child");
+                assert!(
+                    output.status.success() && done.exists(),
+                    "the permissive-umask child for {test_path} failed (status {:?}, ran to completion: {}):\nstdout:\n{}\nstderr:\n{}",
+                    output.status,
+                    done.exists(),
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+                None
             }
         }
 
@@ -3536,7 +4102,10 @@ pub mod production_connector {
         impl Drop for UmaskGuard {
             fn drop(&mut self) {
                 // SAFETY: as above; restores whatever the harness had set.
-                unsafe { libc::umask(self.0) };
+                unsafe { libc::umask(self.previous) };
+                if !std::thread::panicking() {
+                    std::fs::write(&self.done_marker, b"done").expect("write the done marker");
+                }
             }
         }
 
@@ -3665,10 +4234,14 @@ pub mod production_connector {
         /// tightens it, and the `chmod` never runs when the sequence aborts.
         #[cfg(unix)]
         #[tokio::test]
-        #[serial_test::serial]
+        #[serial_test::serial(env)]
         async fn interrupted_redemption_never_exposes_the_private_key_to_other_users() {
             let mut log = TestLog::new("interrupted_redemption_never_exposes_the_private_key");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "interrupted_redemption_never_exposes_the_private_key_to_other_users",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
             tokio::fs::create_dir_all(&fixture.identity_dir)
                 .await
@@ -3710,10 +4283,14 @@ pub mod production_connector {
         /// `0600` through the link), and redemption reports success.
         #[cfg(unix)]
         #[tokio::test]
-        #[serial_test::serial]
+        #[serial_test::serial(env)]
         async fn redemption_refuses_a_pre_planted_symlink_at_the_key_temp_path() {
             let mut log = TestLog::new("redemption_refuses_a_pre_planted_symlink");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "redemption_refuses_a_pre_planted_symlink_at_the_key_temp_path",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
             tokio::fs::create_dir_all(&fixture.identity_dir)
                 .await
@@ -3774,10 +4351,14 @@ pub mod production_connector {
         /// unlink rather than used bare.
         #[cfg(unix)]
         #[tokio::test]
-        #[serial_test::serial]
+        #[serial_test::serial(env)]
         async fn redemption_recovers_from_temp_files_left_by_a_crashed_run() {
             let mut log = TestLog::new("redemption_recovers_from_crashed_run_temp_files");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "redemption_recovers_from_temp_files_left_by_a_crashed_run",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
             tokio::fs::create_dir_all(&fixture.identity_dir)
                 .await
@@ -3829,10 +4410,14 @@ pub mod production_connector {
         /// holds the private key.
         #[cfg(unix)]
         #[tokio::test]
-        #[serial_test::serial]
+        #[serial_test::serial(env)]
         async fn redeemed_identity_modes_do_not_depend_on_the_process_umask() {
             let mut log = TestLog::new("redeemed_identity_modes_ignore_umask");
-            let _umask = UmaskGuard::permissive();
+            let Some(_umask) = UmaskGuard::permissive_in_child(
+                "redeemed_identity_modes_do_not_depend_on_the_process_umask",
+            ) else {
+                return;
+            };
             let fixture = RedemptionFixture::new().await;
 
             fixture.redeem().await.expect("redemption should succeed");

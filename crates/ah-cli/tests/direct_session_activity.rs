@@ -10,6 +10,16 @@ use ah_server::recorder::RecordingAggregator;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// The Claude credential the stop-hook cells give their launch. `ah claude
+/// --non-interactive` refuses a launch with no Claude authentication at all
+/// (`ClaudeAgent`'s preflight); the stand-in agent is a Python script and never
+/// sends it anywhere. Supplied, and every other Claude credential variable
+/// removed, so the host's environment cannot decide the result: these cells
+/// failed on every host without an ambient Claude login once the launch stopped
+/// projecting the developer's own (`1dc2eca7f1`), as `session_forks_itself`
+/// did (`b0b0bbf11`).
+const FAKE_ANTHROPIC_API_KEY: &str = "sk-ant-not-a-real-key";
+
 fn log_output(log: &Path, label: &str, output: &std::process::Output) {
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
@@ -81,6 +91,7 @@ async fn services(home: &Path) -> (Services, String, PathBuf, PathBuf, PathBuf) 
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(task.clone()),
+            build: None,
         },
     )
     .unwrap();
@@ -243,7 +254,6 @@ async fn passthrough_claude_stop_hook_projects_awaiting_input_into_session_show(
 }
 
 async fn claude_stop_hook_projects_awaiting_input(passthrough: bool) {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("ah-home");
     let (_services, url, task, pid, control) = services(&home).await;
@@ -279,8 +289,7 @@ while not pathlib.Path({exit:?}).exists(): time.sleep(.05)
         release = release.to_string_lossy(),
         exit = exit.to_string_lossy()
     );
-    std::fs::write(&fake, script).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ah_test_process_tree::write_executable(&fake, script).unwrap();
     let id = "claude-hook-activity";
     let out = home.join("recordings").join(id).join("recording.ahr");
     std::fs::create_dir_all(out.parent().unwrap()).unwrap();
@@ -317,8 +326,13 @@ while not pathlib.Path({exit:?}).exists(): time.sleep(.05)
         ])
         .env("AH_HOME", &home)
         .env("AH_CLAUDE_BINARY", fake)
+        .env("ANTHROPIC_API_KEY", FAKE_ANTHROPIC_API_KEY)
         .env("AH_DAEMON_PID_FILE", pid)
         .env("AH_DAEMON_CONTROL_SOCK", control)
+        .env_remove("ANTHROPIC_AUTH_TOKEN")
+        .env_remove("ANTHROPIC_API_KEY_FILE")
+        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+        .env_remove("AH_CLAUDE_CREDENTIALS_JSON_FILE")
         .current_dir(&work)
         .stdout(std::fs::File::create(&log).unwrap())
         .stderr(std::fs::OpenOptions::new().append(true).open(&log).unwrap())
@@ -330,8 +344,9 @@ while not pathlib.Path({exit:?}).exists(): time.sleep(.05)
             loop {
                 assert!(
                     child.try_wait().unwrap().is_none(),
-                    "fake agent exited: {}",
-                    log.display()
+                    "fake agent exited: {}\n{}",
+                    log.display(),
+                    std::fs::read_to_string(&log).unwrap_or_default()
                 );
                 if std::fs::read_to_string(&stage).ok().as_deref() == Some(marker) {
                     break;
@@ -388,7 +403,6 @@ mod private_daemon;
 /// report and its notification queue even though the bridge remains alive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acp_model_error_finishes_session_and_publishes_report_and_monitor_event() {
-    use std::os::unix::fs::PermissionsExt;
     let log = std::env::temp_dir().join(format!("acp-direct-failure-{}.log", uuid::Uuid::new_v4()));
     std::fs::write(&log, "Empty-start ACP failure integration\n").unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -427,8 +441,7 @@ for line in sys.stdin:
     );
     for name in ["claude", "claude-code-acp", "claude-agent-acp"] {
         let executable = bin.join(name);
-        std::fs::write(&executable, &script).unwrap();
-        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ah_test_process_tree::write_executable(&executable, &script).unwrap();
     }
     let path = std::env::join_paths(
         std::iter::once(bin.clone())

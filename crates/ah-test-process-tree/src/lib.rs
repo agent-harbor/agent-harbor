@@ -75,11 +75,21 @@
 //! # }
 //! ```
 //!
+//! # Stand-in executables
+//!
+//! A test that writes a stand-in program and runs it (or has the code under
+//! test run it) writes it with [`write_executable`], which closes the race
+//! that makes a freshly written file fail to execute with `ETXTBSY` while
+//! other test threads spawn processes (see [`executable`]).
+//!
 //! Unix only: on other targets the crate is empty.
 
 #![cfg(unix)]
 
+pub mod executable;
 mod scan;
+
+pub use executable::{retry_while_text_file_busy, write_executable, write_executable_with_mode};
 
 use std::collections::BTreeMap;
 use std::io;

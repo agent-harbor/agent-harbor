@@ -100,9 +100,23 @@ fn inproc_spawner(
             drop(probe);
 
             let mut listener = ah_ipc::IpcListener::bind(&opts.control_sock_path)?;
+            // Keep every accepted connection open until the client hangs up,
+            // as a real daemon does. Dropping it at once raced the client's
+            // listener check: `connect_trusted` reads the listener's
+            // credentials after `connect`, and on macOS the peer pid
+            // (`LOCAL_PEEREPID`) is gone with ENOTCONN once the listener has
+            // closed its end, so the check failed closed with "the connection
+            // carries no kernel peer credentials". Linux keeps `SO_PEERCRED`
+            // after the close, which is why only macOS failed.
             tokio::spawn(async move {
-                while let Ok(stream) = listener.accept().await {
-                    drop(stream);
+                while let Ok(mut stream) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut sink = [0u8; 256];
+                        while matches!(
+                            tokio::io::AsyncReadExt::read(&mut stream, &mut sink).await,
+                            Ok(n) if n > 0
+                        ) {}
+                    });
                 }
             });
 
@@ -123,6 +137,7 @@ fn inproc_spawner(
                     fleet: None,
                     acp_sock: None,
                     task_manager_sock: None,
+                    build: None,
                 },
             )?;
             Ok(())
@@ -230,6 +245,7 @@ async fn stale_pid_file_triggers_respawn() {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         },
     )
     .expect("plant stale PID file");

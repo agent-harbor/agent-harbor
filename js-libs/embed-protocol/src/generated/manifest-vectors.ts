@@ -12,6 +12,54 @@
 // so a test that reaches the same outcome for every input below is a
 // genuine differential rather than a function compared with itself.
 
+/** One schema-registry version's grammar, as the Rust side derives it. */
+export interface ManifestRegistryVersionGrammar {
+  readonly version: number;
+  readonly tool_members: readonly string[];
+  readonly hashes_timeout_ms: boolean;
+  readonly min_tool_timeout_ms: number | null;
+  readonly max_tool_timeout_ms: number | null;
+  readonly max_result_bytes: number;
+  readonly max_result_bytes_counts_attachment_bytes: boolean;
+}
+
+/** Every implemented schema-registry version, ascending. */
+export const MANIFEST_REGISTRY_VERSIONS: readonly ManifestRegistryVersionGrammar[] = [
+  {
+    version: 1,
+    tool_members: [
+      'egress_class',
+      'idempotent',
+      'max_result_bytes',
+      'name',
+      'read_write_class',
+      'schema',
+    ],
+    hashes_timeout_ms: false,
+    min_tool_timeout_ms: null,
+    max_tool_timeout_ms: null,
+    max_result_bytes: 1048576,
+    max_result_bytes_counts_attachment_bytes: false,
+  },
+  {
+    version: 2,
+    tool_members: [
+      'egress_class',
+      'idempotent',
+      'max_result_bytes',
+      'name',
+      'read_write_class',
+      'schema',
+      'timeout_ms',
+    ],
+    hashes_timeout_ms: true,
+    min_tool_timeout_ms: 1,
+    max_tool_timeout_ms: 120000,
+    max_result_bytes: 1048576,
+    max_result_bytes_counts_attachment_bytes: true,
+  },
+];
+
 /** What a vector's input parses to. */
 export type ManifestVectorOutcome =
   | { readonly outcome: 'accepted'; readonly canonical: string; readonly hash: string }
@@ -71,13 +119,24 @@ export const MANIFEST_VECTORS: readonly (ManifestVector & ManifestVectorOutcome)
   {
     id: 'accepted_greek_single_script_name',
     description:
-      'a single-script Greek tool name: the repertoire admits it and the mixed-script rule does not fire',
+      'a single-script Greek tool name: the character screen admits it and UTS-39 section 5.2 Single Script is satisfied, so the restriction level does not fire',
     input:
       '{"schema_registry_version":1,"tools":[{"name":"\u03b1\u03b2\u03b3","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true}]}',
     outcome: 'accepted',
     canonical:
       '{"schema_registry_version":1,"tools":[{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"\u03b1\u03b2\u03b3","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}}]}',
     hash: 'c4889cdefa62b79705d4bba2a3af3dc1240980c179fd5dbeaa8602463835adf0',
+  },
+  {
+    id: 'accepted_every_screened_script',
+    description:
+      "ONE manifest carrying a tool name in each of the eleven scripts the screen admits, of which M14 refused eight outright. One vector rather than eleven because its canonical bytes carry every name verbatim AND pin the tool ORDER across scripts: the canonical document sorts tools by name in UTF-8 byte order, which is code-point order, and JavaScript's default string comparison is UTF-16 code-unit order. The two coincide here only because the identifier domain admits nothing in U+E000..=U+FFFF -- a fact about a derived table, so the TypeScript side sorts by code point explicitly and asserts the premise rather than inheriting it",
+    input:
+      '{"schema_registry_version":1,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true},{"name":"\u03b4\u03b9\u03b1\u03b2\u03ac\u03b6\u03c9","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true},{"name":"\u0447\u0442\u0435\u043d\u0438\u0435","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true},{"name":"\u8aad\u66f8","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true},{"name":"tool_\u8aad\u3080","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true},{"name":"\u30d5\u30a1\u30a4\u30eb","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true},{"name":"\uc77d\uae30","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true},{"name":"\u0642\u0631\u0627\u0621\u0629","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true},{"name":"\u05e7\u05e8\u05d9\u05d0\u05d4","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true},{"name":"\u092a\u0922\u0928\u093e","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true},{"name":"\u0e2d\u0e48\u0e32\u0e19","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true}]}',
+    outcome: 'accepted',
+    canonical:
+      '{"schema_registry_version":1,"tools":[{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"read_doc","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}},{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"tool_\u8aad\u3080","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}},{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"\u03b4\u03b9\u03b1\u03b2\u03ac\u03b6\u03c9","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}},{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"\u0447\u0442\u0435\u043d\u0438\u0435","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}},{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"\u05e7\u05e8\u05d9\u05d0\u05d4","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}},{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"\u0642\u0631\u0627\u0621\u0629","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}},{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"\u092a\u0922\u0928\u093e","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}},{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"\u0e2d\u0e48\u0e32\u0e19","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}},{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"\u30d5\u30a1\u30a4\u30eb","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}},{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"\u8aad\u66f8","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}},{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"\uc77d\uae30","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"}}]}',
+    hash: '69e477708ee5c6c8797461397c61215adb15297c3c42d9ee3a5a04c3757309ee',
   },
   {
     id: 'rejected_duplicate_key',
@@ -173,7 +232,7 @@ export const MANIFEST_VECTORS: readonly (ManifestVector & ManifestVectorOutcome)
   {
     id: 'rejected_decomposed_name',
     description:
-      'a decomposed accented letter: the repertoire has no combining mark, so the spelling NFC would compose is refused rather than composed',
+      'a decomposed accented letter. M14 refused it because its closed repertoire held no combining mark; M27 admits combining marks (Devanagari and Thai need them) and refuses this as NOT NFC, naming the first byte at which the input and its NFC form part. Refused rather than normalized, so only one spelling ever reaches the hash',
     input:
       '{"schema_registry_version":1,"tools":[{"name":"re\u0301ad","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true}]}',
     outcome: 'rejected',
@@ -253,6 +312,15 @@ export const MANIFEST_VECTORS: readonly (ManifestVector & ManifestVectorOutcome)
     class: 'unsupported_schema_registry_version',
   },
   {
+    id: 'rejected_registry_version_zero',
+    description:
+      "schema-registry version ZERO, which is BELOW every implemented version. The committed set already carries a version ABOVE the implemented range (`rejected_unsupported_registry_version`, derived from `max(IMPLEMENTED) + 1`), and for the Rust parser one of the two is redundant: the check is `IMPLEMENTED_SCHEMA_REGISTRY_VERSIONS.contains(&version)`, which refuses both by the same arm. It is NOT redundant for the TypeScript transcription, and that is why this vector exists. M28 unit 1's census row T10 degraded the TypeScript match into a FLOOR -- `declared > max(IMPLEMENTED)` -- and the row SURVIVED, because with no version-0 document in the set nothing could tell a match from a floor. A floor admits version 0; a match refuses it. So the pair of vectors is what makes `contains` observable, and the asymmetry it closes is the one M22 residual 2 is about: the Rust side was already immune and the weaker side was untested",
+    input:
+      '{"schema_registry_version":0,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true}]}',
+    outcome: 'rejected',
+    class: 'unsupported_schema_registry_version',
+  },
+  {
     id: 'rejected_trailing_bytes',
     description: 'bytes after the top-level value',
     input:
@@ -296,7 +364,7 @@ export const MANIFEST_VECTORS: readonly (ManifestVector & ManifestVectorOutcome)
   {
     id: 'accepted_property_name_needing_escapes',
     description:
-      'a schema property named `a"b\\c`: both characters are inside the repertoire and both need escaping in the canonical form, so this pins that object KEYS go through the same escaper as string values. A writer that emitted keys raw would produce canonical bytes that are not valid JSON at all',
+      'a schema property named `a"b\\c`: both characters are admitted and both need escaping in the canonical form, so this pins that object KEYS go through the same escaper as string values. A writer that emitted keys raw would produce canonical bytes that are not valid JSON at all',
     input:
       '{"schema_registry_version":1,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"a\\"b\\\\c":{"type":"string"}},"required":["a\\"b\\\\c"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true}]}',
     outcome: 'accepted',
@@ -310,6 +378,133 @@ export const MANIFEST_VECTORS: readonly (ManifestVector & ManifestVectorOutcome)
       'a declared result limit above the platform ceiling: a declared limit is what the user consents to',
     input:
       '{"schema_registry_version":1,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":1048577,"idempotent":true}]}',
+    outcome: 'rejected',
+    class: 'semantics',
+  },
+  {
+    id: 'accepted_v2_one_tool',
+    description:
+      "the version-2 positive control: the same one tool as `accepted_one_tool` plus the required `timeout_ms`. Its canonical bytes must DIFFER from the version-1 vector's, which is what makes a registry bump a re-consent rather than a relabelling",
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true,"timeout_ms":45000}]}',
+    outcome: 'accepted',
+    canonical:
+      '{"schema_registry_version":2,"tools":[{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"read_doc","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"timeout_ms":45000}]}',
+    hash: 'fc2c61e3b85028d56c4304d8900e066219cde481bb509c38f5bee9148ba6769c',
+  },
+  {
+    id: 'accepted_v2_timeout_at_the_inclusive_ceiling',
+    description:
+      '`timeout_ms` at exactly `MAX_TOOL_TIMEOUT_MS`: the bound is INCLUSIVE, so this is the fixture that proves the ceiling is reachable rather than one past the last admitted value',
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true,"timeout_ms":120000}]}',
+    outcome: 'accepted',
+    canonical:
+      '{"schema_registry_version":2,"tools":[{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"read_doc","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"timeout_ms":120000}]}',
+    hash: 'aa9f1e296c00e93cfcbddbc1989e17d94c8a4e85b1c673b9c19a16d9e6943990',
+  },
+  {
+    id: 'accepted_v2_timeout_at_the_inclusive_floor',
+    description:
+      '`timeout_ms` at exactly `MIN_TOOL_TIMEOUT_MS`: the other end of the same inclusive range, so a transcription that wrote the floor as an EXCLUSIVE bound fails here and not only on the refusals',
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true,"timeout_ms":1}]}',
+    outcome: 'accepted',
+    canonical:
+      '{"schema_registry_version":2,"tools":[{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"read_doc","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"timeout_ms":1}]}',
+    hash: '3e241f870bd2f6319f182affc490e61345c41133554d9e8856d5794ca7d7a846',
+  },
+  {
+    id: 'accepted_v2_two_tools_distinct_timeouts',
+    description:
+      'two tools with DIFFERENT timeouts, sent out of canonical order. Three claims in one set of bytes: `timeout_ms` is inside `tool_manifest_hash` per tool rather than once per manifest, it sorts LAST among the seven members, and the tool sort still runs \u2014 a transcription that hashed one shared timeout, or emitted the member in declaration order, produces different bytes for this input and for no other',
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"write_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true,"timeout_ms":60000},{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true,"timeout_ms":45000}]}',
+    outcome: 'accepted',
+    canonical:
+      '{"schema_registry_version":2,"tools":[{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"read_doc","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"timeout_ms":45000},{"egress_class":"provider-only","idempotent":true,"max_result_bytes":65536,"name":"write_doc","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"timeout_ms":60000}]}',
+    hash: 'a874b4652d346773a8ffe091c69bc6edaa3126c0284711ab4ca56f4ef08dd16e',
+  },
+  {
+    id: 'accepted_v2_result_limit_at_the_ceiling',
+    description:
+      "`max_result_bytes` at exactly `MAX_RESULT_BYTES` under version 2. The PARSER's bound on this member is version-independent and that is the point: version 2 changes the member's MEANING (the payload plus every attachment's declared bytes) and not its ceiling, so a transcription that tightened the ceiling along with the meaning refuses a document this side admits",
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":1048576,"idempotent":true,"timeout_ms":45000}]}',
+    outcome: 'accepted',
+    canonical:
+      '{"schema_registry_version":2,"tools":[{"egress_class":"provider-only","idempotent":true,"max_result_bytes":1048576,"name":"read_doc","read_write_class":"read","schema":{"additionalProperties":false,"properties":{"id":{"type":"string"}},"required":["id"],"type":"object"},"timeout_ms":45000}]}',
+    hash: 'd3144195e0f9fe75200673a5810e922be6c61e3524162c060b5535299081e2c6',
+  },
+  {
+    id: 'rejected_v2_timeout_one_past_the_ceiling',
+    description:
+      '`MAX_TOOL_TIMEOUT_MS + 1`, derived rather than typed, so a widened ceiling cannot leave this vector testing an admitted value',
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true,"timeout_ms":120001}]}',
+    outcome: 'rejected',
+    class: 'semantics',
+  },
+  {
+    id: 'rejected_v2_timeout_zero',
+    description:
+      'a zero timeout: the floor is `MIN_TOOL_TIMEOUT_MS`, not zero, because a call whose budget has already elapsed is not a timeout a user can consent to',
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true,"timeout_ms":0}]}',
+    outcome: 'rejected',
+    class: 'semantics',
+  },
+  {
+    id: 'rejected_v2_timeout_negative',
+    description:
+      'a negative timeout. A separate vector from the zero: a transcription using an unsigned type refuses this one at the SCANNER and the zero at the range check, so one input cannot stand in for both',
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true,"timeout_ms":-1}]}',
+    outcome: 'rejected',
+    class: 'semantics',
+  },
+  {
+    id: 'rejected_v2_timeout_absent',
+    description:
+      'version 2 with no `timeout_ms`. The refusal class is the FINDING: the member-set check refuses it as a missing member before the semantic layer runs, so `ToolManifestDefect::TimeoutNotDeclared` is unreachable through the grammar and is reachable only through `ToolManifest::parse_at_registry_version` with a hand-assembled commitment. Recorded here rather than left to be rediscovered',
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true}]}',
+    outcome: 'rejected',
+    class: 'missing_member',
+  },
+  {
+    id: 'rejected_v1_timeout_declared',
+    description:
+      "version 1 DECLARING `timeout_ms`: refused rather than ignored, and this is the direction nobody plans for. An ignored member would hash to a value this version's own parser cannot reproduce, so the manifest's freeze would not round-trip. Same note as the vector above: the member set refuses first, so the class is `unknown_member` and not `ToolManifestDefect::TimeoutNotInThisRegistryVersion`",
+    input:
+      '{"schema_registry_version":1,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true,"timeout_ms":45000}]}',
+    outcome: 'rejected',
+    class: 'unknown_member',
+  },
+  {
+    id: 'rejected_v2_timeout_not_an_integer',
+    description:
+      'a fractional timeout. JavaScript has no integer type and Rust has no `JSON.stringify`, so a grammar containing doubles cannot have one canonical form in both \u2014 the number is refused at the scanner, before any version rule',
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true,"timeout_ms":45000.5}]}',
+    outcome: 'rejected',
+    class: 'non_integer_number',
+  },
+  {
+    id: 'rejected_v2_timeout_wrong_type',
+    description:
+      'a timeout declared as a STRING. The member is present, so the member-set check passes and this reaches the typed read \u2014 a different arm from the absent case above',
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":65536,"idempotent":true,"timeout_ms":"45000"}]}',
+    outcome: 'rejected',
+    class: 'wrong_type',
+  },
+  {
+    id: 'rejected_v2_result_limit_too_large',
+    description:
+      '`MAX_RESULT_BYTES + 1` under version 2, beside the accepted vector at exactly the ceiling: the pair is one variable apart, which is what makes the ceiling exact on both sides rather than merely present',
+    input:
+      '{"schema_registry_version":2,"tools":[{"name":"read_doc","schema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false},"read_write_class":"read","egress_class":"provider-only","max_result_bytes":1048577,"idempotent":true,"timeout_ms":45000}]}',
     outcome: 'rejected',
     class: 'semantics',
   },

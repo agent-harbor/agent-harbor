@@ -100,6 +100,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn each_effect_moves_its_own_counter() {
         let counters = SideEffectCounters::default();
         assert!(counters.snapshot().is_zero());

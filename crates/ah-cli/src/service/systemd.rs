@@ -319,11 +319,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unit_name_appends_the_service_suffix() {
         assert_eq!(unit_name(&spec()), "ah-enrollment-daemon.service");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rendered_unit_has_the_required_sections_and_execstart() {
         let unit = render_unit(&spec());
         assert!(unit.contains("[Unit]"), "{unit}");
@@ -340,6 +342,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn systemd_quoting_escapes_backslashes_everywhere_not_only_before_quotes() {
         // The Windows quoter would leave a lone backslash unescaped;
         // systemd would then eat it as an escape introducer.
@@ -355,6 +358,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rendered_unit_does_not_fight_lr1_idle_shutdown() {
         let unit = render_unit(&spec());
         assert!(
@@ -366,6 +370,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn active_state_mapping_is_pinned() {
         assert_eq!(map_active_state("active"), ServiceState::Running);
         assert_eq!(map_active_state("activating"), ServiceState::StartPending);
@@ -385,6 +390,7 @@ mod tests {
     /// `ah enroll daemon status` print `stopped` for a unit that was
     /// never installed.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_unit_is_not_installed_even_though_systemd_calls_it_inactive() {
         assert_eq!(
             map_show_output("not-found", "inactive", false),
@@ -397,6 +403,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn load_state_wins_over_active_state() {
         // A masked unit is not a stopped one; say so rather than
         // reporting a state an operator would act on.
@@ -423,12 +430,14 @@ mod tests {
     /// write the unit file?" rather than reporting a bare
     /// `not-installed` for a unit that is sitting right there on disk.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_empty_show_falls_back_to_whether_our_unit_file_exists() {
         assert_eq!(map_show_output("", "", false), ServiceState::NotInstalled);
         assert_eq!(map_show_output("", "", true), ServiceState::Stopped);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn scope_is_user_for_non_root() {
         let scope = systemctl_scope();
         if running_as_root() {
@@ -448,7 +457,9 @@ mod tests {
     /// so it had exactly that failure mode; `resolve_real_user_home()` goes to
     /// the passwd database instead.
     #[test]
+    #[serial_test::serial(env)]
     fn unit_dir_ignores_an_ambient_home_override() {
+        let _env = crate::test_env::EnvSnapshot::take();
         if running_as_root() {
             // The root branch returns a fixed system path and never consults a
             // home at all; nothing to assert.
@@ -470,7 +481,9 @@ mod tests {
     /// The explicit test hook still redirects it, so a test that genuinely wants
     /// to relocate the unit can — deliberately, not by inheriting `$HOME`.
     #[test]
+    #[serial_test::serial(env)]
     fn unit_dir_honors_the_explicit_test_home_override() {
+        let _env = crate::test_env::EnvSnapshot::take();
         if running_as_root() {
             return;
         }

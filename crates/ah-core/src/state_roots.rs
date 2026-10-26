@@ -191,8 +191,9 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    // nextest runs every test in its own process, so the `set_var` calls below
-    // cannot race a sibling test; the guard keeps a plain `cargo test` sane.
+    // A plain `cargo test` runs every test in one process: the tests below
+    // that set variables are `#[serial_test::serial(env)]`, and the guard
+    // restores what they changed.
 
     /// Restores the variables a test changes, whatever it asserts.
     struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
@@ -234,6 +235,7 @@ mod tests {
     /// `~/.local/share/agent-harbor` was not a root.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::serial(env)]
     fn every_default_ah_store_lies_under_a_state_root() {
         let home = tempfile::TempDir::new().expect("home");
         let mut pairs: Vec<(&'static str, Option<&Path>)> = vec![
@@ -296,6 +298,7 @@ mod tests {
     /// Relocated stores follow their variables.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::serial(env)]
     fn relocated_ah_stores_lie_under_a_state_root() {
         let base = tempfile::TempDir::new().expect("base");
         let b = base.path();
@@ -335,6 +338,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn an_explicit_ah_home_is_a_root() {
         let ah_home = tempfile::TempDir::new().expect("ah home");
         let _env = EnvGuard::set(&[("AH_HOME", Some(ah_home.path()))]);

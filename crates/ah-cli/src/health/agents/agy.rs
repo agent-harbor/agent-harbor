@@ -5,7 +5,7 @@
 
 use crate::health::types::AgentHealthStatus;
 use ah_agents::AgentExecutor;
-use std::path::PathBuf;
+use ah_agents::antigravity::{AgyCredentialLocation, AgyCredentialsNotFound, AntiGravityAgent};
 use tracing::debug;
 
 /// Get AntiGravity CLI health status.
@@ -21,7 +21,13 @@ pub async fn check_agy_health() -> Option<AgentHealthStatus> {
         }
     };
 
-    let (authenticated, auth_method, auth_source) = detect_agy_auth(&agy_agent).await;
+    // agy authenticates via a stored OAuth login only; it has no API-key env
+    // surface (the binary contains no AGY_API_KEY). The login is located the
+    // way `ah credentials import agy` resolves it (keyring, then the CLI token
+    // file, then the login-stack token file) without reading the keyring
+    // secret, which on macOS could raise a Keychain access dialog.
+    let located = AntiGravityAgent::locate_system_credentials().await;
+    let (authenticated, auth_method, auth_source) = agy_auth_report(&located);
 
     let mut status = AgentHealthStatus::new("AntiGravity CLI")
         .with_availability(available, version)
@@ -31,10 +37,14 @@ pub async fn check_agy_health() -> Option<AgentHealthStatus> {
         status = status.with_error(error);
     }
 
-    if !authenticated && available {
-        status = status.with_note(
-            "Run `agy` once and sign in to populate ~/.gemini/antigravity-cli/antigravity-oauth-token",
-        );
+    if let Err(not_found) = &located {
+        debug!(error = %not_found, "No AntiGravity login found");
+        if available {
+            status = status.with_note(format!(
+                "Run `agy` once and sign in; agy keeps its login in the OS keyring and falls \
+                 back to a token file. {not_found}"
+            ));
+        }
     }
 
     if !agy_package_available_in_devshell() {
@@ -46,46 +56,18 @@ pub async fn check_agy_health() -> Option<AgentHealthStatus> {
     Some(status)
 }
 
-async fn detect_agy_auth(
-    agy_agent: &ah_agents::antigravity::AntiGravityAgent,
+/// The `(authenticated, auth_method, auth_source)` triple for a located login.
+fn agy_auth_report(
+    located: &Result<AgyCredentialLocation, AgyCredentialsNotFound>,
 ) -> (bool, Option<String>, Option<String>) {
-    // agy authenticates via a stored OAuth token only; it has no API-key env
-    // surface (the binary contains no AGY_API_KEY).
-    match agy_agent.get_user_api_key().await {
-        Ok(Some(_)) => (
+    match located {
+        Ok(location) => (
             true,
-            Some("AntiGravity OAuth token".to_string()),
-            agy_auth_path().map(|path| path.display().to_string()),
+            Some("AntiGravity OAuth login".to_string()),
+            Some(location.to_string()),
         ),
-        Ok(None) => (
-            false,
-            None,
-            agy_auth_path().map(|path| path.display().to_string()),
-        ),
-        Err(err) => {
-            debug!(error = %err, "AntiGravity CLI auth probe failed");
-            (
-                false,
-                None,
-                agy_auth_path().map(|path| path.display().to_string()),
-            )
-        }
+        Err(_) => (false, None, None),
     }
-}
-
-fn non_empty_env(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|value| !value.trim().is_empty())
-}
-
-/// Resolve agy's OAuth token, honouring the `GEMINI_DIR` relocation knob.
-///
-/// agy stores nothing under `~/.antigravity`; see
-/// `docs/research/AntiGravity-Session-File-Format.md`.
-fn agy_auth_path() -> Option<PathBuf> {
-    non_empty_env("GEMINI_DIR")
-        .map(PathBuf::from)
-        .or_else(|| ah_core::resolve_real_user_home().map(|home| home.join(".gemini")))
-        .map(|gemini_dir| gemini_dir.join("antigravity-cli").join("antigravity-oauth-token"))
 }
 
 fn agy_package_available_in_devshell() -> bool {
@@ -138,14 +120,42 @@ mod tests {
         }
     }
 
+    /// Health reports the same locations the importer resolves:
+    /// `GEMINI_DIR` relocates the CLI token file only.
     #[test]
-    fn agy_auth_path_prefers_gemini_dir() {
-        let home = tempfile::tempdir().expect("tempdir");
-        let _guard = EnvGuard::set("GEMINI_DIR", home.path());
+    #[serial_test::serial(env)]
+    fn agy_auth_locations_honour_gemini_dir() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let gemini_dir = tempfile::tempdir().expect("tempdir");
+        let _guard = EnvGuard::set("GEMINI_DIR", gemini_dir.path());
 
+        let locations = ah_agents::antigravity::AgyCredentialLocations::from_process_env();
         assert_eq!(
-            agy_auth_path(),
-            Some(home.path().join("antigravity-cli").join("antigravity-oauth-token"))
+            locations.cli_token_file,
+            Some(gemini_dir.path().join("antigravity-cli").join("antigravity-oauth-token"))
         );
+        assert!(
+            locations
+                .jetski_token_file
+                .as_ref()
+                .is_none_or(|path| !path.starts_with(gemini_dir.path())),
+            "the login stack ignores GEMINI_DIR: {locations:?}"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn agy_auth_report_names_the_location() {
+        let found = Ok(AgyCredentialLocation::Keyring);
+        let (authenticated, method, source) = agy_auth_report(&found);
+        assert!(authenticated);
+        assert_eq!(method.as_deref(), Some("AntiGravity OAuth login"));
+        assert_eq!(
+            source.as_deref(),
+            Some("OS keyring (service \"gemini\", account \"antigravity\")")
+        );
+
+        let missing = Err(AgyCredentialsNotFound { checked: vec![] });
+        assert_eq!(agy_auth_report(&missing), (false, None, None));
     }
 }

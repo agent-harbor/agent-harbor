@@ -56,6 +56,19 @@ use agentharborfs_proto::messages::{
 const FORWARDING_UNAVAILABLE: u32 = 1;
 
 const ENV_DAEMON_TIMEOUT_MS: &str = "AGENTHARBORFS_INTERPOSE_DAEMON_TIMEOUT_MS";
+/// The session's branch directory on the daemon's branch view (store-backed
+/// sessions); see `branch_view_path`.
+const ENV_INTERPOSE_BRANCH_VIEW: &str = "AGENTHARBORFS_INTERPOSE_BRANCH_VIEW";
+
+/// Whether a path operation the daemon applied is applied to the host
+/// filesystem too. A session with a path-mirrored upper keeps that upper in
+/// step this way; a store-backed session does not: the core holds the
+/// branch, and the branch view the sandbox binds over the workspace serves
+/// it, so the operation is applied once, by the core
+/// (`AgentHarborFS-Persistence.md` § The interpose transport).
+fn mirror_to_host() -> bool {
+    std::env::var_os(ENV_INTERPOSE_BRANCH_VIEW).is_none()
+}
 const DEFAULT_DAEMON_WRITE_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_DAEMON_RESPONSE_TIMEOUT_MS: u64 = 10_000;
 
@@ -1829,6 +1842,10 @@ fn initialize() {
         return;
     }
 
+    // Capture the starting umask now, while the process is normally still
+    // single-threaded, so mode computations never need to change it later.
+    interpose::prime_umask_cache_at_load();
+
     log_message(DEFAULT_BANNER);
 
     let exe = match std::env::current_exe() {
@@ -3469,7 +3486,62 @@ mod interpose {
     }
 
     /// Send fd_open request and receive file descriptor via SCM_RIGHTS
+    /// Where the session's branch view serves `path`, a workspace path:
+    /// `AGENTHARBORFS_INTERPOSE_BRANCH_VIEW` is the branch's directory on
+    /// the view the daemon mounts for a store-backed session
+    /// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md` § The interpose
+    /// transport, item 2). `None` without a branch view or outside the
+    /// workspace.
+    fn branch_view_path(path: &Path) -> Option<PathBuf> {
+        let view = PathBuf::from(std::env::var_os(ENV_INTERPOSE_BRANCH_VIEW)?);
+        let workspace_root =
+            PathBuf::from(std::env::var_os("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT")?);
+        let rel = normalize_lexical_path(path)
+            .strip_prefix(normalize_lexical_path(&workspace_root))
+            .ok()?
+            .to_path_buf();
+        Some(view.join(rel))
+    }
+
+    /// Open `path` for the process, through the daemon. When the daemon
+    /// declines to forward the open (a directory of a store-backed session,
+    /// which has no content of its own), the object is opened on the
+    /// mounted branch view instead, for this open only
+    /// (`AgentHarborFS.md` § Overlay Mode, "falls back to the mounted
+    /// volume"); that still reaches AgentHarborFS.
     fn send_fd_open_request(path: &CStr, flags: c_int, mode: mode_t) -> Result<RawFd, String> {
+        use std::os::unix::ffi::OsStrExt;
+        match send_fd_open_request_to_daemon(path, flags, mode) {
+            Err(err) if err.contains("ForwardingUnavailable") => {
+                let absolute = absolutize_path_for_daemon(path);
+                let Some(view_path) = branch_view_path(Path::new(&absolute)) else {
+                    return Err(err);
+                };
+                let view_cpath = CString::new(view_path.as_os_str().as_bytes())
+                    .map_err(|e| format!("invalid branch view path: {e}"))?;
+                let fd =
+                    stackable_hooks::call_real!(open, view_cpath.as_ptr(), flags, mode as c_int);
+                if fd < 0 {
+                    return Err(format!(
+                        "open on the branch view failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                log_message(&format!(
+                    "fd_open declined; opened {} on the branch view as fd {}",
+                    absolute, fd
+                ));
+                Ok(fd)
+            }
+            other => other,
+        }
+    }
+
+    fn send_fd_open_request_to_daemon(
+        path: &CStr,
+        flags: c_int,
+        mode: mode_t,
+    ) -> Result<RawFd, String> {
         if let Some(errno) = invalid_path_argument_errno(path) {
             return Err(format!(
                 "invalid empty path argument: {}",
@@ -3630,6 +3702,232 @@ mod interpose {
             assert_eq!(parse(Some("99")), 10_000);
             assert_eq!(parse(Some("2500")), 2_500);
             assert_eq!(parse(Some("999999")), 300_000);
+        }
+
+        /// Env var marking the re-executed copy of this test binary that runs
+        /// a umask test body under a known umask (see `run_under_umask`).
+        const UMASK_CHILD_ENV: &str = "AGENTHARBORFS_SHIM_UMASK_TEST_CHILD";
+        const CHILD_UMASK: u32 = 0o027;
+
+        /// Run `test_name` again in a fresh copy of this test binary whose
+        /// umask is `CHILD_UMASK`, alone, and require it to pass. Returns
+        /// `true` in that child, where the caller runs the real body. The
+        /// umask is set by `sh` before exec so this (multi-threaded) harness
+        /// never changes its own.
+        fn run_under_umask(test_name: &str) -> bool {
+            if std::env::var_os(UMASK_CHILD_ENV).is_some() {
+                return true;
+            }
+            let exe = std::env::current_exe().expect("test binary path");
+            let full_name = format!(
+                "{}::{test_name}",
+                module_path!().split_once("::").map(|(_, rest)| rest).unwrap_or(module_path!())
+            );
+            // The child inherits this process's environment, which other tests
+            // here change temporarily (`TMPDIR` among it) under `ENV_GUARD`.
+            let _env =
+                super::super::ENV_GUARD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let output = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("umask {CHILD_UMASK:03o} && exec \"$0\" \"$@\""))
+                .arg(exe)
+                .args([
+                    full_name.as_str(),
+                    "--exact",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(UMASK_CHILD_ENV, "1")
+                .output()
+                .expect("re-run the test binary under a known umask");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{full_name} failed under umask {CHILD_UMASK:03o}: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            false
+        }
+
+        /// Create `path` with mode 0666 and return the mode it was given,
+        /// bypassing this crate's own `open` hooks on Linux.
+        fn create_probe_file(path: &CStr) -> u32 {
+            #[cfg(target_os = "linux")]
+            // SAFETY: raw syscalls on a NUL-terminated path and a local stat.
+            let mode = unsafe {
+                let fd = libc::syscall(
+                    libc::SYS_openat,
+                    libc::AT_FDCWD,
+                    path.as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC,
+                    0o666,
+                ) as c_int;
+                assert!(
+                    fd >= 0,
+                    "create probe file: {}",
+                    std::io::Error::last_os_error()
+                );
+                let mut st: libc::stat = std::mem::zeroed();
+                assert_eq!(libc::syscall(libc::SYS_fstat, fd, &mut st), 0);
+                libc::syscall(libc::SYS_close, fd);
+                assert_eq!(
+                    libc::syscall(libc::SYS_unlinkat, libc::AT_FDCWD, path.as_ptr(), 0),
+                    0
+                );
+                st.st_mode
+            };
+            #[cfg(target_os = "macos")]
+            // SAFETY: libc calls on a NUL-terminated path and a local stat.
+            let mode = unsafe {
+                let fd = libc::open(
+                    path.as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC,
+                    0o666 as c_int,
+                );
+                assert!(
+                    fd >= 0,
+                    "create probe file: {}",
+                    std::io::Error::last_os_error()
+                );
+                let mut st: libc::stat = std::mem::zeroed();
+                assert_eq!(libc::fstat(fd, &mut st), 0);
+                libc::close(fd);
+                assert_eq!(libc::unlink(path.as_ptr()), 0);
+                st.st_mode
+            };
+            mode as u32 & 0o777
+        }
+
+        fn octal_list(modes: &[u32]) -> String {
+            let shown: Vec<String> =
+                modes.iter().take(8).map(|mode| format!("{mode:03o}")).collect();
+            shown.join(", ")
+        }
+
+        #[test]
+        fn status_umask_line_is_parsed() {
+            let status = b"Name:\tcat\nUmask:\t0027\nState:\tR (running)\n";
+            assert_eq!(parse_status_umask(status), Some(0o027));
+            assert_eq!(parse_status_umask(b"Umask:\t0000\n"), Some(0));
+            assert_eq!(parse_status_umask(b"Umask:\t0777"), Some(0o777));
+            // Kernels before 4.7 have no Umask line.
+            assert_eq!(parse_status_umask(b"Name:\tcat\nState:\tR\n"), None);
+            assert_eq!(parse_status_umask(b"Umask:\tzz\n"), None);
+            assert_eq!(parse_status_umask(b"Umask:\t1777\n"), None);
+        }
+
+        /// Security regression: reading the umask used to set it to 0 for a
+        /// moment, so a file another thread created in that window was
+        /// world-writable. Hammer `get_umask` from one thread while this one
+        /// creates files, and require every file to get exactly the mode the
+        /// real umask allows.
+        #[test]
+        fn reading_the_umask_never_widens_files_created_concurrently() {
+            if !run_under_umask("reading_the_umask_never_widens_files_created_concurrently") {
+                return;
+            }
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = CString::new(dir.path().join("probe").to_string_lossy().as_bytes())
+                .expect("probe path");
+            let expected = 0o666 & !CHILD_UMASK;
+            let stop = Arc::new(AtomicBool::new(false));
+            let reads = Arc::new(AtomicUsize::new(0));
+            let reader = {
+                let stop = Arc::clone(&stop);
+                let reads = Arc::clone(&reads);
+                std::thread::spawn(move || {
+                    let mut wrong = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let mask = get_umask() as u32;
+                        if mask != CHILD_UMASK && wrong.len() < 8 {
+                            wrong.push(mask);
+                        }
+                        reads.fetch_add(1, Ordering::Relaxed);
+                    }
+                    wrong
+                })
+            };
+            // Wait for the reader to be running before creating files.
+            let start = std::time::Instant::now();
+            while reads.load(Ordering::Relaxed) == 0 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "reader thread never ran"
+                );
+                std::thread::yield_now();
+            }
+
+            let mut widened = Vec::new();
+            let mut created = 0usize;
+            let start = std::time::Instant::now();
+            while created < 20_000 && start.elapsed() < Duration::from_secs(3) {
+                let mode = create_probe_file(&path);
+                if mode != expected {
+                    widened.push(mode);
+                }
+                created += 1;
+            }
+            stop.store(true, Ordering::Relaxed);
+            let wrong_reads = reader.join().expect("reader thread");
+
+            assert!(
+                widened.is_empty(),
+                "{} of {created} files created while another thread read the umask got a \
+                 mode other than {expected:03o}: {}",
+                widened.len(),
+                octal_list(&widened)
+            );
+            assert!(
+                wrong_reads.is_empty(),
+                "get_umask returned {}, expected {CHILD_UMASK:03o}",
+                octal_list(&wrong_reads)
+            );
+        }
+
+        /// `umask()` calls made through the interposed symbol are reflected
+        /// by `get_umask` (on macOS that tracking is the only source).
+        #[test]
+        fn interposed_umask_calls_are_reflected_by_get_umask() {
+            if !run_under_umask("interposed_umask_calls_are_reflected_by_get_umask") {
+                return;
+            }
+            assert_eq!(get_umask() as u32, CHILD_UMASK);
+            // SAFETY: the exported dispatcher for the `umask` hook chain.
+            let previous = unsafe { __stackable_dispatch_umask(0o077) };
+            assert_eq!(previous as u32, CHILD_UMASK);
+            assert_eq!(get_umask() as u32, 0o077);
+            assert_eq!(
+                probe_umask_in_child(),
+                Some(0o077),
+                "the kernel umask changed too"
+            );
+            // SAFETY: as above.
+            let previous = unsafe { __stackable_dispatch_umask(CHILD_UMASK as mode_t) };
+            assert_eq!(previous as u32, 0o077);
+            assert_eq!(get_umask() as u32, CHILD_UMASK);
+        }
+
+        /// The forked probe used when the process is already multi-threaded
+        /// reports the inherited umask and leaves this process's alone.
+        #[test]
+        fn forked_probe_reads_the_umask_without_changing_it() {
+            if !run_under_umask("forked_probe_reads_the_umask_without_changing_it") {
+                return;
+            }
+            let threads: Vec<_> = (0..2)
+                .map(|_| std::thread::spawn(|| std::thread::sleep(Duration::from_millis(200))))
+                .collect();
+            assert!(!process_is_single_threaded());
+            for _ in 0..50 {
+                assert_eq!(probe_umask_in_child(), Some(CHILD_UMASK));
+            }
+            assert_eq!(get_umask() as u32, CHILD_UMASK);
+            for thread in threads {
+                thread.join().expect("idle thread");
+            }
         }
 
         #[test]
@@ -4354,6 +4652,13 @@ mod interpose {
             with_dirfd_mapping(|mapping| mapping.cwd.clone()).join(requested)
         };
 
+        // A store-backed session executes through its branch view, where
+        // the core serves the file; no copy is staged
+        // (`AgentHarborFS-Persistence.md` § The interpose transport, item 3).
+        if let Some(view_path) = branch_view_path(&absolute) {
+            use std::os::unix::ffi::OsStrExt;
+            return CString::new(view_path.as_os_str().as_bytes()).ok();
+        }
         let workspace_root =
             PathBuf::from(std::env::var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT").ok()?);
         let backstore_root =
@@ -4361,6 +4666,15 @@ mod interpose {
         let rel = absolute.strip_prefix(&workspace_root).ok()?;
         let candidate = backstore_root.join(rel);
         CString::new(candidate.to_string_lossy().as_bytes()).ok()
+    }
+
+    /// The path `execve` runs: the branch view's file as it is, or, for a
+    /// session with a path-mirrored upper, a staged copy of it.
+    fn exec_target(candidate: CString) -> CString {
+        if std::env::var_os(ENV_INTERPOSE_BRANCH_VIEW).is_some() {
+            return candidate;
+        }
+        stage_backstore_exec(&candidate).unwrap_or(candidate)
     }
 
     fn stage_backstore_exec(candidate: &CStr) -> Option<CString> {
@@ -4440,7 +4754,7 @@ mod interpose {
                     c_path.to_string_lossy(),
                     candidate.to_string_lossy()
                 ));
-                let exec_path = stage_backstore_exec(&candidate).unwrap_or(candidate);
+                let exec_path = exec_target(candidate);
                 let rc = stackable_hooks::call_next!(exec_path.as_ptr(), argv, envp);
                 if unsafe { get_errno() } != libc::ENOENT {
                     return rc;
@@ -4465,7 +4779,7 @@ mod interpose {
                     c_path.to_string_lossy(),
                     candidate.to_string_lossy()
                 ));
-                let exec_path = stage_backstore_exec(&candidate).unwrap_or(candidate);
+                let exec_path = exec_target(candidate);
                 let rc = stackable_hooks::call_next!(exec_path.as_ptr(), argv);
                 if unsafe { get_errno() } != libc::ENOENT {
                     return rc;
@@ -4489,7 +4803,7 @@ mod interpose {
                     c_path.to_string_lossy(),
                     candidate.to_string_lossy()
                 ));
-                let exec_path = stage_backstore_exec(&candidate).unwrap_or(candidate);
+                let exec_path = exec_target(candidate);
                 let rc = stackable_hooks::call_next!(pid, exec_path.as_ptr(), file_actions, attrp, argv, envp);
                 if rc != libc::ENOENT {
                     return rc;
@@ -8637,11 +8951,343 @@ mod interpose {
         })?
     }
 
-    /// Read the current process umask (and restore it immediately).
+    // ---------------------------------------------------------------------
+    // Process umask, read without ever changing it.
+    //
+    // `umask(2)` is the only portable way to read the umask and it always
+    // *sets* one too; the classic "umask(0); umask(old)" read leaves the
+    // process umask at 0 for a moment, and any file or directory another
+    // thread creates in that window gets world-writable permissions. The
+    // shim runs inside arbitrary multi-threaded agent processes, so it must
+    // never do that while other threads can exist. Instead:
+    //
+    // * Linux: the kernel exposes the umask read-only as the `Umask:` line of
+    //   `/proc/self/status` (Linux >= 4.7). It is authoritative and read with
+    //   raw syscalls, so it reaches neither the shim's own hooks nor libc
+    //   state.
+    // * macOS (and Linux without that line): there is no read-only API, so
+    //   the shim tracks the umask itself. The interposed `umask()` records
+    //   every value the process sets, and the starting value is captured once
+    //   by `prime_umask_cache`: with the classic swap only while the process
+    //   is provably single-threaded (the constructor, checked through the
+    //   kernel's thread count on macOS), and otherwise in a forked child,
+    //   which inherits the umask and can change its own copy without
+    //   affecting this process.
+    //
+    // Hooks only track `umask()` calls that go through the dynamic symbol;
+    // a raw `SYS_umask` syscall is invisible on macOS. That would make the
+    // shim compute a different create mode than the caller asked for, never
+    // widen it for another thread, which is the race this replaces.
+    // ---------------------------------------------------------------------
+
+    /// Tracked umask; `UMASK_UNKNOWN` until primed or first set.
+    static TRACKED_UMASK: std::sync::atomic::AtomicU32 =
+        std::sync::atomic::AtomicU32::new(UMASK_UNKNOWN);
+    /// Incremented by every tracked `umask()` call, so a probe that raced
+    /// one is discarded in favour of the value the call recorded.
+    static UMASK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    const UMASK_UNKNOWN: u32 = u32::MAX;
+
+    /// Serialises "set the umask, record it" so the record always matches
+    /// the kernel's value. A raw pthread mutex (not `std::sync::Mutex`) so the
+    /// fork handlers below can hold it across `fork()`; otherwise a fork
+    /// taken while another thread is inside `umask()` would leave the
+    /// child's copy locked forever.
+    struct UmaskLock(std::cell::UnsafeCell<libc::pthread_mutex_t>);
+    // SAFETY: the mutex is only used through the pthread API, which is
+    // thread-safe by contract.
+    unsafe impl Sync for UmaskLock {}
+    static UMASK_LOCK: UmaskLock =
+        UmaskLock(std::cell::UnsafeCell::new(libc::PTHREAD_MUTEX_INITIALIZER));
+    static UMASK_FORK_HANDLERS: std::sync::Once = std::sync::Once::new();
+
+    extern "C" fn umask_lock_acquire() {
+        // SAFETY: a statically initialised mutex that is never destroyed.
+        unsafe { libc::pthread_mutex_lock(UMASK_LOCK.0.get()) };
+    }
+
+    extern "C" fn umask_lock_release() {
+        // SAFETY: as above; every release pairs with an acquire on this
+        // thread (in the child, with the parent's `prepare` acquire).
+        unsafe { libc::pthread_mutex_unlock(UMASK_LOCK.0.get()) };
+    }
+
+    fn with_umask_lock<R>(f: impl FnOnce() -> R) -> R {
+        UMASK_FORK_HANDLERS.call_once(|| {
+            // SAFETY: registers plain `extern "C"` functions; failure only
+            // means the fork-time protection is missing (ENOMEM).
+            unsafe {
+                libc::pthread_atfork(
+                    Some(umask_lock_acquire),
+                    Some(umask_lock_release),
+                    Some(umask_lock_release),
+                )
+            };
+        });
+        // Block signals while the lock is held: `umask` is async-signal-safe,
+        // so a handler may call it (or `fork`, whose prepare handler takes
+        // this lock) and would otherwise deadlock on a lock its own thread
+        // holds.
+        struct Release(libc::sigset_t);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                umask_lock_release();
+                // SAFETY: restores the mask saved before the lock was taken.
+                unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.0, std::ptr::null_mut()) };
+            }
+        }
+        // SAFETY: plain signal-mask manipulation on local sigsets.
+        let saved = unsafe {
+            let mut all: libc::sigset_t = std::mem::zeroed();
+            let mut saved: libc::sigset_t = std::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &all, &mut saved);
+            saved
+        };
+        umask_lock_acquire();
+        let _release = Release(saved);
+        f()
+    }
+
+    stackable_hooks::hook! {
+        unsafe fn umask(mask: mode_t) -> mode_t => my_umask {
+            with_umask_lock(|| {
+                let previous = stackable_hooks::call_next!(mask);
+                TRACKED_UMASK.store(mask as u32 & 0o777, std::sync::atomic::Ordering::SeqCst);
+                UMASK_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                previous
+            })
+        }
+    }
+
+    /// Parse the `Umask:` line of a `/proc/<pid>/status` document.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn parse_status_umask(status: &[u8]) -> Option<u32> {
+        status.split(|byte| *byte == b'\n').find_map(|line| {
+            let value = line.strip_prefix(b"Umask:")?;
+            let value = std::str::from_utf8(value).ok()?.trim();
+            u32::from_str_radix(value, 8).ok().filter(|mask| *mask <= 0o777)
+        })
+    }
+
+    /// The kernel's own record of the umask, or `None` when `/proc` is not
+    /// mounted or predates the `Umask:` line (Linux < 4.7).
+    #[cfg(target_os = "linux")]
+    fn read_proc_status_umask() -> Option<u32> {
+        // SAFETY: raw syscalls on a fd this function owns, into a local
+        // buffer whose length is passed alongside it.
+        unsafe {
+            let fd = libc::syscall(
+                libc::SYS_openat,
+                libc::AT_FDCWD,
+                c"/proc/self/status".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            ) as c_int;
+            if fd < 0 {
+                return None;
+            }
+            let mut buf = [0u8; 8192];
+            let mut len = 0usize;
+            while len < buf.len() {
+                let n = libc::syscall(libc::SYS_read, fd, buf[len..].as_mut_ptr(), buf.len() - len);
+                if n <= 0 {
+                    break;
+                }
+                len += n as usize;
+            }
+            libc::syscall(libc::SYS_close, fd);
+            parse_status_umask(&buf[..len])
+        }
+    }
+
+    /// Whether this process currently has exactly one thread, as the kernel
+    /// counts them. `false` when it cannot tell.
+    fn process_is_single_threaded() -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+            let size = std::mem::size_of::<libc::proc_taskinfo>() as c_int;
+            // SAFETY: `info` is a writable `proc_taskinfo` of `size` bytes.
+            let written = unsafe {
+                libc::proc_pidinfo(
+                    libc::getpid(),
+                    libc::PROC_PIDTASKINFO,
+                    0,
+                    (&mut info as *mut libc::proc_taskinfo).cast(),
+                    size,
+                )
+            };
+            written == size && info.pti_threadnum == 1
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    /// Read the umask by swapping it. Only sound while no other thread
+    /// exists, which the caller must have established.
+    fn read_umask_by_swap_single_threaded() -> u32 {
+        let previous = stackable_hooks::call_real!(umask, 0);
+        stackable_hooks::call_real!(umask, previous);
+        previous as u32 & 0o777
+    }
+
+    /// Read the umask in a forked child: the child inherits it, swaps its
+    /// own copy and reports it over a pipe; this process's umask is never
+    /// touched. The child runs only async-signal-safe system calls.
+    fn probe_umask_in_child() -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        // SAFETY: raw syscalls only. The child (a plain `SIGCHLD` clone,
+        // i.e. fork without running atfork handlers) makes three syscalls
+        // and exits; nothing in it touches libc or Rust runtime state.
+        unsafe {
+            let mut fds = [0 as c_int; 2];
+            if libc::syscall(libc::SYS_pipe2, fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+                return None;
+            }
+            let [read_fd, write_fd] = fds;
+            let pid = libc::syscall(libc::SYS_clone, libc::SIGCHLD as libc::c_long, 0, 0, 0, 0);
+            if pid == 0 {
+                let mask = libc::syscall(libc::SYS_umask, 0) as u16;
+                let bytes = mask.to_ne_bytes();
+                libc::syscall(libc::SYS_write, write_fd, bytes.as_ptr(), bytes.len());
+                libc::syscall(libc::SYS_exit_group, 0);
+                unreachable!("exit_group returned");
+            }
+            libc::syscall(libc::SYS_close, write_fd);
+            let mut bytes = [0u8; 2];
+            let mut len = 0usize;
+            if pid > 0 {
+                while len < bytes.len() {
+                    let n = libc::syscall(
+                        libc::SYS_read,
+                        read_fd,
+                        bytes[len..].as_mut_ptr(),
+                        bytes.len() - len,
+                    );
+                    if n > 0 {
+                        len += n as usize;
+                    } else if n < 0 && *libc::__errno_location() == libc::EINTR {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                while libc::syscall(libc::SYS_wait4, pid, std::ptr::null_mut::<c_int>(), 0, 0) < 0
+                    && *libc::__errno_location() == libc::EINTR
+                {}
+            }
+            libc::syscall(libc::SYS_close, read_fd);
+            (pid > 0 && len == bytes.len()).then(|| u16::from_ne_bytes(bytes) as u32 & 0o777)
+        }
+
+        #[cfg(target_os = "macos")]
+        // SAFETY: libc calls from inside the shim image are not interposed
+        // (dyld never applies an image's `__interpose` tuples to itself).
+        // The child runs only `umask`, `write` and `_exit`, all
+        // async-signal-safe, as required after `fork` in a threaded process.
+        unsafe {
+            let mut fds = [0 as c_int; 2];
+            if libc::pipe(fds.as_mut_ptr()) != 0 {
+                return None;
+            }
+            let [read_fd, write_fd] = fds;
+            let pid = libc::fork();
+            if pid == 0 {
+                libc::close(read_fd);
+                let mask = libc::umask(0) as u16;
+                let bytes = mask.to_ne_bytes();
+                libc::write(write_fd, bytes.as_ptr().cast(), bytes.len());
+                libc::_exit(0);
+            }
+            libc::close(write_fd);
+            let mut bytes = [0u8; 2];
+            let mut len = 0usize;
+            if pid > 0 {
+                while len < bytes.len() {
+                    let n =
+                        libc::read(read_fd, bytes[len..].as_mut_ptr().cast(), bytes.len() - len);
+                    if n > 0 {
+                        len += n as usize;
+                    } else if n < 0 && *libc::__error() == libc::EINTR {
+                        continue;
+                    } else {
+                        break;
+                    }
+                }
+                while libc::waitpid(pid, std::ptr::null_mut(), 0) < 0
+                    && *libc::__error() == libc::EINTR
+                {}
+            }
+            libc::close(read_fd);
+            (pid > 0 && len == bytes.len()).then(|| u16::from_ne_bytes(bytes) as u32 & 0o777)
+        }
+    }
+
+    /// Capture the starting umask into the tracked value if nothing has set
+    /// it yet. Called from the library constructor, where the process is
+    /// normally still single-threaded and the cheap swap is sound, and
+    /// lazily by `get_umask` otherwise.
+    pub(super) fn prime_umask_cache() -> Option<u32> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let known = TRACKED_UMASK.load(SeqCst);
+        if known != UMASK_UNKNOWN {
+            return Some(known);
+        }
+        if process_is_single_threaded() {
+            return Some(with_umask_lock(|| {
+                // Re-checked under the lock: a thread cannot appear without
+                // this one creating it, so the count cannot have grown.
+                let known = TRACKED_UMASK.load(SeqCst);
+                if known != UMASK_UNKNOWN {
+                    return known;
+                }
+                let mask = read_umask_by_swap_single_threaded();
+                TRACKED_UMASK.store(mask, SeqCst);
+                mask
+            }));
+        }
+        // The probe forks, so it must not hold the lock (the fork handlers
+        // take it). A tracked `umask()` call that completes meanwhile bumps
+        // the generation and has already recorded the authoritative value.
+        let generation = UMASK_GENERATION.load(SeqCst);
+        let probed = probe_umask_in_child()?;
+        Some(with_umask_lock(|| {
+            if UMASK_GENERATION.load(SeqCst) == generation {
+                TRACKED_UMASK.store(probed, SeqCst);
+                probed
+            } else {
+                TRACKED_UMASK.load(SeqCst)
+            }
+        }))
+    }
+
+    /// `prime_umask_cache` for the library constructor; a no-op where the
+    /// kernel reports the umask itself. Only the single-threaded swap runs
+    /// here: when the library is loaded into an already multi-threaded
+    /// process (e.g. via `dlopen`, with the loader lock held), forking from
+    /// the constructor is avoided and the probe is left to the first
+    /// `get_umask` call instead.
+    pub(super) fn prime_umask_cache_at_load() {
+        #[cfg(target_os = "linux")]
+        if read_proc_status_umask().is_some() {
+            return;
+        }
+        if process_is_single_threaded() {
+            let _ = prime_umask_cache();
+        }
+    }
+
+    /// Read the current process umask without ever changing it (see the
+    /// section comment above). Falls back to the conservative `0o077` only
+    /// if every method fails, which narrows rather than widens new objects.
     fn get_umask() -> mode_t {
-        let old = unsafe { libc::umask(0) };
-        unsafe { libc::umask(old) };
-        old
+        #[cfg(target_os = "linux")]
+        if let Some(mask) = read_proc_status_umask() {
+            return mask as mode_t;
+        }
+        prime_umask_cache().unwrap_or(0o077) as mode_t
     }
 
     /// Send mkdir request
@@ -8754,7 +9400,9 @@ mod interpose {
                 Ok(()) => {
                     // Also rename on real filesystem to keep it in sync.
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(old_path, new_path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(old_path, new_path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("rename succeeded");
                     0 // Success
@@ -8802,7 +9450,9 @@ mod interpose {
             match send_renameat_request(old_dirfd, c_old_path, new_dirfd, c_new_path) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("renameat succeeded");
                     0 // Success
@@ -8856,7 +9506,9 @@ mod interpose {
             match send_renameatx_np_request(old_dirfd, c_old_path, new_dirfd, c_new_path, flags as c_int) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("renameatx_np succeeded");
                     0 // Success
@@ -8902,7 +9554,9 @@ mod interpose {
                     // workspace, and git surfaces "repeatedly vanishing
                     // file" + "unable to rename temporary".
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(old_path, new_path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(old_path, new_path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("link succeeded");
                     0 // Success
@@ -8937,7 +9591,9 @@ mod interpose {
             match send_linkat_request(old_dirfd, c_old_path, new_dirfd, c_new_path, flags) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("linkat succeeded");
                     0 // Success
@@ -8972,7 +9628,9 @@ mod interpose {
             match send_symlink_request(c_target, c_linkpath) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(target, linkpath);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(target, linkpath);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("symlink succeeded");
                     0 // Success
@@ -9007,7 +9665,9 @@ mod interpose {
             match send_symlinkat_request(c_target, new_dirfd, c_linkpath) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(target, new_dirfd, linkpath);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(target, new_dirfd, linkpath);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("symlinkat succeeded");
                     0 // Success
@@ -9059,7 +9719,9 @@ mod interpose {
                     // Also remove from workspace lower_dir to keep the
                     // kernel's view aligned with the daemon's VFS.
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("unlink succeeded");
                     0 // Success
@@ -9110,7 +9772,9 @@ mod interpose {
                     // for the full rationale (lockfile leftovers).
                     let saved_errno = unsafe { get_errno() };
                     let resolved_path = resolve_at_path(dirfd, c_path);
-                    if let Ok(resolved_cpath) =
+                    if !mirror_to_host() {
+                        // The core applied it; nothing to mirror.
+                    } else if let Ok(resolved_cpath) =
                         CString::new(resolved_path.as_os_str().as_encoded_bytes())
                     {
                         if (flags & libc::AT_REMOVEDIR) != 0 {
@@ -9163,8 +9827,10 @@ mod interpose {
             match send_remove_request(c_path) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_real!(unlink, path);
-                    stackable_hooks::call_real!(rmdir, path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_real!(unlink, path);
+                        stackable_hooks::call_real!(rmdir, path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("remove succeeded");
                     0 // Success
@@ -9207,7 +9873,9 @@ mod interpose {
                     // chdir and other kernel-level operations can see it.
                     // Ignore errors — the VFS is the source of truth.
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(path, mode);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(path, mode);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("mkdir succeeded");
                     0 // Success
@@ -9250,7 +9918,9 @@ mod interpose {
                 Ok(()) => {
                     // Also remove from real filesystem to stay in sync.
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("rmdir succeeded");
                     0 // Success
@@ -9297,7 +9967,9 @@ mod interpose {
                 Ok(()) => {
                     // Also create on real filesystem for chdir compatibility.
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(dirfd, path, mode);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(dirfd, path, mode);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("mkdirat succeeded");
                     0 // Success

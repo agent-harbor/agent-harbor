@@ -52,6 +52,25 @@ OPTIONS:
     --disk-gib <N>       Virtual disk GiB (full suite: measured default/min/max 320)
     --backend <NAME>     Backend to use: 'mock' | 'tart' | 'libvirt'
     --vm-package <NAME>  Nix flake VM package for --backend libvirt
+    --guest-closure <STORE_PATH>
+                         Copy this Nix store path's closure into the guest before
+                         the tests (repeatable); listed to the tests, colon-separated,
+                         in AH_TEST_IN_VM_GUEST_CLOSURES
+    --collect-artifact <GUEST_PATH>
+                         Copy this guest file or directory back after the tests
+                         (repeatable; relative to the guest workspace unless absolute)
+    --artifacts-dir <PATH>
+                         Host directory for collected artifacts (default: artifacts/
+                         next to --junit); each run gets a <vm-name>/ subdirectory
+    --stage-timeout-mins <N>
+                         Per-stage timeout in minutes (default: 30). A cold-cache
+                         guest build of a large test target plus a long test can
+                         exceed the default, and the harness then reports
+                         `ssh command timed out`; raise it for such a run rather
+                         than reading the timeout as a test failure
+    --safety-nonce <HEX> Per-run nonce for the guest safety marker (default: random);
+                         written root-owned to /run/ah-test-in-vm/safety-nonce and
+                         exported as AH_TEST_IN_VM_SAFETY_NONCE
     --allow-mock-smoke   Permit --backend mock as a harness smoke test only
     --dry-run            Validate the plan + print it; do not invoke backend
     --help               Print this help
@@ -115,6 +134,15 @@ fn main() -> ExitCode {
         parsed.ram_mib.unwrap_or(config.caps.ram_mib),
         parsed.disk_gib.unwrap_or(config.caps.disk_gib),
     );
+    if let Some(nonce) = parsed.safety_nonce {
+        config.safety_nonce = nonce;
+    }
+    if let Some(minutes) = parsed.stage_timeout_mins {
+        config.default_timeout = std::time::Duration::from_secs(u64::from(minutes) * 60);
+    }
+    config.guest_closures = parsed.guest_closures;
+    config.guest_artifacts = parsed.guest_artifacts;
+    config.host_artifacts_dir = parsed.artifacts_dir;
     // Force the legacy-named MutagenOnly isolated-copy mode at the binary
     // surface. The CLI has no flag to opt into writable host shares. The library
     // exposes the variant so explicit programmatic use (e.g. an
@@ -145,6 +173,22 @@ fn main() -> ExitCode {
             plan.config().caps.ram_mib,
             plan.config().caps.disk_gib,
         );
+        println!(
+            "  stage-timeout: {}s",
+            plan.config().default_timeout.as_secs()
+        );
+        // Only a prefix: enough to correlate with the guest log.
+        println!("  safety-nonce: {}...", &plan.config().safety_nonce[..8]);
+        for closure in &plan.config().guest_closures {
+            println!("  guest-closure: {}", closure.display());
+        }
+        for artifact in &plan.config().guest_artifacts {
+            println!(
+                "  collect-artifact: {} -> {}",
+                plan.config().guest_artifact_path(artifact).display(),
+                plan.config().artifacts_dir().join(plan.vm_name()).display()
+            );
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -294,6 +338,13 @@ struct ParsedArgs {
     disk_gib: Option<u32>,
     backend: Option<String>,
     vm_package: Option<String>,
+    safety_nonce: Option<String>,
+    /// Per-stage timeout in minutes, overriding
+    /// [`TestIsolationConfig::default_timeout`]'s 30.
+    stage_timeout_mins: Option<u32>,
+    guest_closures: Vec<PathBuf>,
+    guest_artifacts: Vec<PathBuf>,
+    artifacts_dir: Option<PathBuf>,
     allow_mock_smoke: bool,
     dry_run: bool,
 }
@@ -306,6 +357,11 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut disk_gib: Option<u32> = None;
     let mut backend: Option<String> = None;
     let mut vm_package: Option<String> = None;
+    let mut safety_nonce: Option<String> = None;
+    let mut stage_timeout_mins: Option<u32> = None;
+    let mut guest_closures = Vec::new();
+    let mut guest_artifacts = Vec::new();
+    let mut artifacts_dir: Option<PathBuf> = None;
     let mut allow_mock_smoke = false;
     let mut dry_run = false;
     let mut crate_selector: Option<String> = None;
@@ -368,6 +424,40 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
                 i += 1;
                 vm_package = Some(args.get(i).ok_or("--vm-package needs a value")?.clone());
             }
+            "--safety-nonce" => {
+                i += 1;
+                safety_nonce = Some(args.get(i).ok_or("--safety-nonce needs a value")?.clone());
+            }
+            "--stage-timeout-mins" => {
+                i += 1;
+                let minutes: u32 = args
+                    .get(i)
+                    .ok_or("--stage-timeout-mins needs a value")?
+                    .parse()
+                    .map_err(|e| format!("--stage-timeout-mins not an integer: {e}"))?;
+                if minutes == 0 {
+                    return Err("--stage-timeout-mins must be at least 1".to_string());
+                }
+                stage_timeout_mins = Some(minutes);
+            }
+            "--guest-closure" => {
+                i += 1;
+                guest_closures.push(PathBuf::from(
+                    args.get(i).ok_or("--guest-closure needs a value")?,
+                ));
+            }
+            "--collect-artifact" => {
+                i += 1;
+                guest_artifacts.push(PathBuf::from(
+                    args.get(i).ok_or("--collect-artifact needs a value")?,
+                ));
+            }
+            "--artifacts-dir" => {
+                i += 1;
+                artifacts_dir = Some(PathBuf::from(
+                    args.get(i).ok_or("--artifacts-dir needs a value")?,
+                ));
+            }
             "--allow-mock-smoke" => {
                 allow_mock_smoke = true;
             }
@@ -408,6 +498,11 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
         disk_gib,
         backend,
         vm_package,
+        safety_nonce,
+        stage_timeout_mins,
+        guest_closures,
+        guest_artifacts,
+        artifacts_dir,
         allow_mock_smoke,
         dry_run,
     })

@@ -16,18 +16,24 @@
 //!
 //! - **Anthropic** unified limits (Claude subscriptions):
 //!   `anthropic-ratelimit-unified-<window>-status` / `-<window>-reset` (Unix
-//!   seconds) for every window (`5h`, `7d`, model-specific weekly windows). Only
-//!   windows whose status is `rejected` count; when several are rejected the
-//!   account is usable again only after the **latest** reset. The aggregate
-//!   `anthropic-ratelimit-unified-status` / `-reset` pair is the fallback when
-//!   no per-window header is rejected. API-key tier limits report
+//!   seconds) for every window (`5h`, `7d`, `7d_oi`, `overage`, model-specific
+//!   windows). A window counts when its status is `rejected`, or, for the four
+//!   windows Claude Code reads, when it states no status and its
+//!   `-utilization` is at 1 or above; when several count, the account is
+//!   usable again only after the **latest** reset. The aggregate
+//!   `anthropic-ratelimit-unified-status` / `-reset` pair stands in for the
+//!   window its `-representative-claim` names when that window has no
+//!   headers of its own. API-key tier limits report
 //!   `anthropic-ratelimit-{requests,tokens,input-tokens,output-tokens}-reset`
 //!   (RFC 3339) with a `-remaining` counter; an exhausted counter's reset counts.
 //!   <https://docs.anthropic.com/en/api/rate-limits#response-headers>
 //! - **OpenAI / Codex** (ChatGPT backend): `x-codex-primary-used-percent` /
 //!   `x-codex-primary-reset-after-seconds` (the 5-hour window) and the
-//!   `x-codex-secondary-*` pair (the weekly window); a window at or above 100 %
-//!   is exhausted. The structured 429 body
+//!   `x-codex-secondary-*` pair (the weekly window), with `-window-minutes`
+//!   and `-reset-at` when present, and the same pairs of every other
+//!   `x-<limit_id>-*` family (model-specific limits, like the Anthropic
+//!   model-specific windows); a window at or above 100 % is exhausted. The
+//!   structured 429 body
 //!   (`{"error": {"type": "usage_limit_reached", "resets_at": …,
 //!   "resets_in_seconds": …}}`) and the API's `x-ratelimit-reset-{requests,tokens}`
 //!   durations (`6m0s`) are the other sources.
@@ -37,6 +43,13 @@
 //! - **Cached telemetry**: [`RateLimitInfo::reset_at`] recorded for the account
 //!   (`HealthTelemetry::rate_limits`), when the response carries nothing.
 //!
+//! The window headers are read through the one header table,
+//! [`ah_account_limits::headers::parse_limit_headers`], which the proxy's
+//! passive limit recorder runs on every response
+//! (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
+//! proxy"). A window is exhausted exactly when that table reads it as
+//! `limited` with a reset time, so the switcher and the recorder agree.
+//!
 //! The classification also separates the faults that must **not** be waited
 //! out on the account's limit: a capacity **overload** (HTTP 529, 503, or an
 //! overload-shaped 429) is a short server-side backoff on the same account, and
@@ -45,6 +58,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use ah_account_limits::headers::{HeaderWindow, parse_limit_headers, parse_reset_time_ms};
+use ah_account_limits::{LimitProvider, WindowKind, WindowStatus};
 use chrono::{DateTime, Utc};
 
 use crate::types::RateLimitInfo;
@@ -69,14 +84,6 @@ impl LimitWindow {
             Self::FiveHour => "5h",
             Self::SevenDay => "7d",
             Self::Other(label) => label,
-        }
-    }
-
-    fn from_anthropic_label(label: &str) -> Self {
-        match label {
-            "5h" => Self::FiveHour,
-            "7d" => Self::SevenDay,
-            other => Self::Other(other.to_string()),
         }
     }
 }
@@ -292,121 +299,58 @@ impl<'a> LowercaseHeaders<'a> {
     fn get(&self, name: &str) -> Option<&'a str> {
         self.by_name.get(name).copied().filter(|value| !value.is_empty())
     }
-
-    fn names(&self) -> impl Iterator<Item = &str> {
-        self.by_name.keys().map(String::as_str)
-    }
 }
 
-const ANTHROPIC_UNIFIED_PREFIX: &str = "anthropic-ratelimit-unified-";
-
 /// The latest reset among every window the headers report exhausted.
+///
+/// The windows come from the one header table,
+/// [`ah_account_limits::headers::parse_limit_headers`], which the proxy's
+/// passive limit recorder also runs: a window is exhausted exactly when that
+/// table reads it as `limited` with a reset time ([`exhausted_windows`]).
 fn window_header_reset(headers: &LowercaseHeaders<'_>, now_ms: u64) -> Option<LimitReset> {
-    let mut exhausted = Vec::new();
+    let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
+    let windows = parse_limit_headers(LimitProvider::Unknown, headers.by_name.iter(), now_ms);
+    LimitReset::from_windows(exhausted_windows(&windows), ResetSource::WindowHeaders)
+}
 
-    // Anthropic unified per-window limits: `<prefix><window>-status: rejected`
-    // with `<prefix><window>-reset: <unix seconds>`.
-    let mut windows: Vec<&str> = headers
-        .names()
-        .filter_map(|name| name.strip_prefix(ANTHROPIC_UNIFIED_PREFIX)?.strip_suffix("-status"))
-        .collect();
-    windows.sort_unstable();
-    for window in windows {
-        let status = headers.get(&format!("{ANTHROPIC_UNIFIED_PREFIX}{window}-status"));
-        if !status.is_some_and(|status| status.eq_ignore_ascii_case("rejected")) {
-            continue;
-        }
-        if let Some(reset_at_ms) = headers
-            .get(&format!("{ANTHROPIC_UNIFIED_PREFIX}{window}-reset"))
-            .and_then(parse_epoch_or_rfc3339_ms)
-        {
-            exhausted.push(ExhaustedWindow {
-                window: LimitWindow::from_anthropic_label(window),
-                reset_at_ms,
-            });
-        }
-    }
-    // The aggregate unified status, when no per-window header named the
-    // rejected window.
-    if exhausted.is_empty()
-        && headers
-            .get("anthropic-ratelimit-unified-status")
-            .is_some_and(|status| status.eq_ignore_ascii_case("rejected"))
-    {
-        if let Some(reset_at_ms) = headers
-            .get("anthropic-ratelimit-unified-reset")
-            .and_then(parse_epoch_or_rfc3339_ms)
-        {
-            let window = match headers.get("anthropic-ratelimit-unified-representative-claim") {
-                Some("five_hour") => LimitWindow::FiveHour,
-                Some("seven_day") => LimitWindow::SevenDay,
-                Some(other) => LimitWindow::Other(other.to_string()),
-                None => LimitWindow::Other("unified".to_string()),
+/// The exhausted windows among parsed limit-header windows: those whose
+/// status is `limited` and that carry a reset time (an exhausted window
+/// without one has no $t_{\text{reset}}$ to wait for).
+///
+/// The account-wide `rolling_5h` and `weekly` windows are
+/// [`LimitWindow::FiveHour`] and [`LimitWindow::SevenDay`]; every other
+/// window is labelled by its provider name (`7d_oi`, `requests`, …).
+///
+/// An `overage` window counts only when no plan window is exhausted: extra
+/// usage is an alternative to the plan, so with a plan window spent the
+/// account is usable again when that window resets, not when a rejected
+/// overage resets at the start of next month
+/// (`ah_account_limits::is_plan_limit`; AL-INVALID-FIX).
+fn exhausted_windows(windows: &[HeaderWindow]) -> Vec<ExhaustedWindow> {
+    let spent = |window: &&HeaderWindow| {
+        window.status == WindowStatus::Limited && window.reset_at_ms.is_some()
+    };
+    let plan_spent = windows
+        .iter()
+        .filter(spent)
+        .any(|window| window.window_kind != WindowKind::Overage);
+    windows
+        .iter()
+        .filter(|window| window.status == WindowStatus::Limited)
+        .filter(|window| !(plan_spent && window.window_kind == WindowKind::Overage))
+        .filter_map(|window| {
+            let reset_at_ms = u64::try_from(window.reset_at_ms?).ok()?;
+            let limit_window = match (window.window_kind, window.scope.as_str()) {
+                (WindowKind::Rolling5h, "") => LimitWindow::FiveHour,
+                (WindowKind::Weekly, "") => LimitWindow::SevenDay,
+                _ => LimitWindow::Other(window.header_window.clone()),
             };
-            exhausted.push(ExhaustedWindow {
-                window,
+            Some(ExhaustedWindow {
+                window: limit_window,
                 reset_at_ms,
-            });
-        }
-    }
-
-    // Codex (ChatGPT backend): primary = 5-hour, secondary = weekly.
-    for (prefix, window) in [
-        ("x-codex-primary", LimitWindow::FiveHour),
-        ("x-codex-secondary", LimitWindow::SevenDay),
-    ] {
-        let used = headers
-            .get(&format!("{prefix}-used-percent"))
-            .and_then(|value| value.parse::<f64>().ok());
-        if !used.is_some_and(|used| used >= 100.0) {
-            continue;
-        }
-        let reset_at_ms = headers
-            .get(&format!("{prefix}-reset-at"))
-            .and_then(parse_epoch_or_rfc3339_ms)
-            .or_else(|| {
-                headers
-                    .get(&format!("{prefix}-reset-after-seconds"))
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .filter(|secs| secs.is_finite() && *secs >= 0.0)
-                    .map(|secs| now_ms.saturating_add((secs * 1000.0) as u64))
-            });
-        if let Some(reset_at_ms) = reset_at_ms {
-            exhausted.push(ExhaustedWindow {
-                window,
-                reset_at_ms,
-            });
-        }
-    }
-
-    // API-key tier counters: Anthropic RFC 3339 resets, OpenAI duration resets,
-    // each counted only when its `-remaining` counter is exhausted.
-    for counter in ["requests", "tokens", "input-tokens", "output-tokens"] {
-        let remaining = |name: String| headers.get(&name).and_then(|v| v.parse::<u64>().ok());
-        if remaining(format!("anthropic-ratelimit-{counter}-remaining")) == Some(0) {
-            if let Some(reset_at_ms) = headers
-                .get(&format!("anthropic-ratelimit-{counter}-reset"))
-                .and_then(parse_epoch_or_rfc3339_ms)
-            {
-                exhausted.push(ExhaustedWindow {
-                    window: LimitWindow::Other(counter.to_string()),
-                    reset_at_ms,
-                });
-            }
-        }
-        if remaining(format!("x-ratelimit-remaining-{counter}")) == Some(0) {
-            if let Some(wait) =
-                headers.get(&format!("x-ratelimit-reset-{counter}")).and_then(parse_go_duration)
-            {
-                exhausted.push(ExhaustedWindow {
-                    window: LimitWindow::Other(counter.to_string()),
-                    reset_at_ms: now_ms.saturating_add(duration_ms(wait)),
-                });
-            }
-        }
-    }
-
-    LimitReset::from_windows(exhausted, ResetSource::WindowHeaders)
+            })
+        })
+        .collect()
 }
 
 /// `resets_at` (Unix seconds) / `resets_in_seconds` / `retry_after` in a JSON
@@ -457,22 +401,9 @@ fn retry_after(headers: &LowercaseHeaders<'_>, now_ms: u64) -> Option<Duration> 
 }
 
 /// Unix seconds (integer or fractional), Unix milliseconds (13+ digits) or an
-/// RFC 3339 timestamp, as Unix milliseconds.
+/// RFC 3339 timestamp, as Unix milliseconds (the header table's parser).
 fn parse_epoch_or_rfc3339_ms(value: &str) -> Option<u64> {
-    if let Ok(number) = value.parse::<f64>() {
-        if !number.is_finite() || number < 0.0 {
-            return None;
-        }
-        // Epoch seconds stay below 1e12 until the year 33658; anything larger
-        // is already milliseconds.
-        return Some(if number >= 1e12 {
-            number as u64
-        } else {
-            (number * 1000.0) as u64
-        });
-    }
-    let at = DateTime::parse_from_rfc3339(value).ok()?;
-    u64::try_from(at.timestamp_millis()).ok()
+    u64::try_from(parse_reset_time_ms(value)?).ok()
 }
 
 fn json_epoch_ms(value: &serde_json::Value) -> Option<u64> {
@@ -481,39 +412,6 @@ fn json_epoch_ms(value: &serde_json::Value) -> Option<u64> {
         serde_json::Value::String(text) => parse_epoch_or_rfc3339_ms(text),
         _ => None,
     }
-}
-
-/// An OpenAI `x-ratelimit-reset-*` value: a Go-style duration (`1s`, `6m0s`,
-/// `1h2m3.5s`, `250ms`).
-fn parse_go_duration(value: &str) -> Option<Duration> {
-    let mut total = 0f64;
-    let mut number = String::new();
-    let mut chars = value.chars().peekable();
-    let mut any = false;
-    while let Some(ch) = chars.next() {
-        if ch.is_ascii_digit() || ch == '.' {
-            number.push(ch);
-            continue;
-        }
-        let amount: f64 = number.parse().ok()?;
-        number.clear();
-        let unit_secs = match ch {
-            'h' => 3600.0,
-            'm' if chars.peek() == Some(&'s') => {
-                chars.next();
-                0.001
-            }
-            'm' => 60.0,
-            's' => 1.0,
-            _ => return None,
-        };
-        total += amount * unit_secs;
-        any = true;
-    }
-    if !number.is_empty() {
-        return None;
-    }
-    (any && total.is_finite() && total >= 0.0).then(|| Duration::from_secs_f64(total))
 }
 
 fn duration_ms(duration: Duration) -> u64 {
@@ -756,16 +654,310 @@ mod tests {
         );
     }
 
+    /// Header fixtures covering every family of the header table, including
+    /// the shapes the tests above classify, as `(name, headers)`.
+    fn header_fixtures() -> Vec<(&'static str, HashMap<String, String>)> {
+        let rfc3339 = |offset_ms: u64| {
+            DateTime::<Utc>::from_timestamp_millis((NOW_MS + offset_ms) as i64)
+                .expect("timestamp")
+                .to_rfc3339()
+        };
+        vec![
+            (
+                "unified 5h rejected, 7d allowed",
+                headers(&[
+                    ("Anthropic-Ratelimit-Unified-5h-Status", "rejected"),
+                    ("anthropic-ratelimit-unified-5h-utilization", "1.0"),
+                    ("anthropic-ratelimit-unified-5h-reset", &secs(480)),
+                    ("anthropic-ratelimit-unified-7d-status", "allowed"),
+                    ("anthropic-ratelimit-unified-7d-utilization", "0.4"),
+                    ("anthropic-ratelimit-unified-7d-reset", &secs(3 * 86_400)),
+                ]),
+            ),
+            (
+                "unified 5h and 7d rejected",
+                headers(&[
+                    ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                    ("anthropic-ratelimit-unified-5h-reset", &secs(480)),
+                    ("anthropic-ratelimit-unified-7d-status", "rejected"),
+                    ("anthropic-ratelimit-unified-7d-reset", &secs(600)),
+                ]),
+            ),
+            (
+                "unified 7d_oi and overage rejected, 5h warning",
+                headers(&[
+                    ("anthropic-ratelimit-unified-5h-status", "allowed_warning"),
+                    ("anthropic-ratelimit-unified-5h-utilization", "0.9"),
+                    ("anthropic-ratelimit-unified-5h-reset", &secs(100)),
+                    ("anthropic-ratelimit-unified-7d_oi-status", "rejected"),
+                    ("anthropic-ratelimit-unified-7d_oi-utilization", "1.01"),
+                    ("anthropic-ratelimit-unified-7d_oi-reset", &secs(5_000)),
+                    ("anthropic-ratelimit-unified-overage-status", "rejected"),
+                    ("anthropic-ratelimit-unified-overage-reset", &secs(9_000)),
+                ]),
+            ),
+            (
+                // With no plan window spent, a rejected overage is the only
+                // reset the response names.
+                "unified overage rejected alone",
+                headers(&[
+                    ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                    ("anthropic-ratelimit-unified-5h-utilization", "0.2"),
+                    ("anthropic-ratelimit-unified-overage-status", "rejected"),
+                    ("anthropic-ratelimit-unified-overage-reset", &secs(9_000)),
+                ]),
+            ),
+            (
+                "unified aggregate with a claim",
+                headers(&[
+                    ("anthropic-ratelimit-unified-status", "rejected"),
+                    ("anthropic-ratelimit-unified-reset", &secs(700)),
+                    (
+                        "anthropic-ratelimit-unified-representative-claim",
+                        "five_hour",
+                    ),
+                ]),
+            ),
+            (
+                "unified aggregate without a claim",
+                headers(&[
+                    ("anthropic-ratelimit-unified-status", "rejected"),
+                    ("anthropic-ratelimit-unified-reset", &secs(700)),
+                ]),
+            ),
+            (
+                "unified rejected without a reset",
+                headers(&[("anthropic-ratelimit-unified-5h-status", "rejected")]),
+            ),
+            (
+                "unified out-of-range utilization",
+                headers(&[
+                    ("anthropic-ratelimit-unified-5h-utilization", "72"),
+                    ("anthropic-ratelimit-unified-5h-reset", &secs(480)),
+                ]),
+            ),
+            (
+                "codex primary exhausted",
+                headers(&[
+                    ("x-codex-primary-used-percent", "100.0"),
+                    ("x-codex-primary-reset-after-seconds", "480"),
+                    ("x-codex-secondary-used-percent", "42"),
+                    ("x-codex-secondary-reset-after-seconds", "200000"),
+                ]),
+            ),
+            (
+                "codex secondary exhausted with lengths and absolute resets",
+                headers(&[
+                    ("x-codex-primary-used-percent", "12"),
+                    ("x-codex-primary-window-minutes", "300"),
+                    ("x-codex-primary-reset-at", &secs(60)),
+                    ("x-codex-secondary-used-percent", "100"),
+                    ("x-codex-secondary-window-minutes", "10080"),
+                    ("x-codex-secondary-reset-at", &secs(600)),
+                    ("x-codex-credits-has-credits", "false"),
+                    ("x-codex-credits-unlimited", "false"),
+                ]),
+            ),
+            (
+                "codex non-default limit id exhausted",
+                headers(&[
+                    ("x-codex-other-primary-used-percent", "100"),
+                    ("x-codex-other-primary-window-minutes", "60"),
+                    ("x-codex-other-primary-reset-at", &secs(900)),
+                    ("x-codex-other-limit-name", "Invented Mini"),
+                ]),
+            ),
+            (
+                "openai api requests exhausted",
+                headers(&[
+                    ("x-ratelimit-remaining-requests", "0"),
+                    ("x-ratelimit-reset-requests", "6m0s"),
+                    ("x-ratelimit-remaining-tokens", "1000"),
+                    ("x-ratelimit-reset-tokens", "1h"),
+                ]),
+            ),
+            (
+                "anthropic api tokens exhausted",
+                headers(&[
+                    ("anthropic-ratelimit-tokens-remaining", "0"),
+                    ("anthropic-ratelimit-tokens-reset", &rfc3339(90_000)),
+                    ("anthropic-ratelimit-requests-limit", "50"),
+                    ("anthropic-ratelimit-requests-remaining", "49"),
+                    ("anthropic-ratelimit-requests-reset", &rfc3339(1_000)),
+                ]),
+            ),
+            (
+                // Claude Code 2.1.300 also receives the lower-priority
+                // allowance headers; a spent allowance refuses no request, so
+                // its reset must not lengthen the wait for the 5-hour window.
+                "unified slow budget spent beside a rejected 5h",
+                headers(&[
+                    ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                    ("anthropic-ratelimit-unified-5h-reset", &secs(480)),
+                    ("anthropic-ratelimit-unified-slow-budget-utilization", "1"),
+                    (
+                        "anthropic-ratelimit-unified-slow-budget-reset",
+                        &secs(86_400),
+                    ),
+                    (
+                        "anthropic-ratelimit-unified-slow-status",
+                        "budget_exhausted",
+                    ),
+                ]),
+            ),
+            (
+                // An explicit rejection survives a utilization in an unknown
+                // scale (pre-AL2 behaviour of the classifier).
+                "unified rejected with an out-of-range utilization",
+                headers(&[
+                    ("anthropic-ratelimit-unified-5h-status", "rejected"),
+                    ("anthropic-ratelimit-unified-5h-utilization", "100"),
+                    ("anthropic-ratelimit-unified-5h-reset", &secs(480)),
+                ]),
+            ),
+            (
+                "no limit headers",
+                headers(&[("content-type", "text/plain")]),
+            ),
+        ]
+    }
+
+    /// The exhausted windows each [`header_fixtures`] fixture must report,
+    /// as `(label, reset_at_ms)`, written out by hand so the shared-table
+    /// test below also pins what the table reads, not only that the
+    /// classifier and the recorder read it alike.
+    fn expected_exhausted(fixture: &str) -> Vec<(String, u64)> {
+        let at = |label: &str, offset_secs: u64| (label.to_string(), NOW_MS + offset_secs * 1000);
+        let mut expected = match fixture {
+            "unified 5h rejected, 7d allowed" => vec![at("5h", 480)],
+            "unified 5h and 7d rejected" => vec![at("5h", 480), at("7d", 600)],
+            // The plan window decides; the later overage reset is not waited
+            // for (AL-INVALID-FIX).
+            "unified 7d_oi and overage rejected, 5h warning" => vec![at("7d_oi", 5_000)],
+            "unified overage rejected alone" => vec![at("overage", 9_000)],
+            "unified aggregate with a claim" => vec![at("5h", 700)],
+            "unified aggregate without a claim" => vec![at("unified", 700)],
+            "codex primary exhausted" => vec![at("5h", 480)],
+            "codex secondary exhausted with lengths and absolute resets" => vec![at("7d", 600)],
+            "codex non-default limit id exhausted" => vec![at("codex_other:primary", 900)],
+            "openai api requests exhausted" => vec![at("requests", 360)],
+            "anthropic api tokens exhausted" => vec![at("tokens", 90)],
+            "unified slow budget spent beside a rejected 5h" => vec![at("5h", 480)],
+            "unified rejected with an out-of-range utilization" => vec![at("5h", 480)],
+            "unified rejected without a reset" | "unified out-of-range utilization" => Vec::new(),
+            "no limit headers" => Vec::new(),
+            other => panic!("no expectation for fixture {other:?}"),
+        };
+        expected.sort();
+        expected
+    }
+
+    fn sorted(mut windows: Vec<ExhaustedWindow>) -> Vec<(String, u64)> {
+        let mut pairs: Vec<(String, u64)> = windows
+            .drain(..)
+            .map(|window| (window.window.label().to_string(), window.reset_at_ms))
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    /// AL-INVALID-FIX (issue 2026-10-21, a rejected overage read as an
+    /// exhausted limit): a 429 whose 5-hour window is spent and whose extra
+    /// usage is rejected until the start of next month waits for the 5-hour
+    /// reset, not for the month; with no plan window spent, the overage
+    /// reset is the one the response names.
     #[test]
-    fn go_durations_parse() {
-        assert_eq!(parse_go_duration("1s"), Some(Duration::from_secs(1)));
-        assert_eq!(parse_go_duration("6m0s"), Some(Duration::from_secs(360)));
-        assert_eq!(parse_go_duration("250ms"), Some(Duration::from_millis(250)));
-        assert_eq!(
-            parse_go_duration("1h2m3.5s"),
-            Some(Duration::from_secs_f64(3723.5))
-        );
-        assert_eq!(parse_go_duration("12"), None);
-        assert_eq!(parse_go_duration("1x"), None);
+    fn a_rejected_overage_beside_a_spent_plan_window_is_not_waited_for() {
+        let spent_plan = headers(&[
+            ("anthropic-ratelimit-unified-5h-status", "rejected"),
+            ("anthropic-ratelimit-unified-5h-reset", &secs(480)),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+            (
+                "anthropic-ratelimit-unified-overage-reset",
+                &secs(20 * 86_400),
+            ),
+        ]);
+        let reset = reset_of(classify_upstream_fault(429, &spent_plan, "", NOW_MS, None));
+        assert_eq!(reset.reset_at_ms, NOW_MS + 480 * 1000);
+        assert_eq!(reset.limiting_window(), Some(&LimitWindow::FiveHour));
+
+        let overage_only = headers(&[
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+            ("anthropic-ratelimit-unified-overage-reset", &secs(9_000)),
+        ]);
+        let reset = reset_of(classify_upstream_fault(
+            429,
+            &overage_only,
+            "",
+            NOW_MS,
+            None,
+        ));
+        assert_eq!(reset.reset_at_ms, NOW_MS + 9_000 * 1000);
+    }
+
+    /// AL2: the fault classifier and the passive limit recorder read one
+    /// header table. For every fixture, the windows `classify_upstream_fault`
+    /// reports exhausted on a 429 are exactly the `parse_limit_headers`
+    /// windows whose status is `limited` (those with a reset time: an
+    /// [`ExhaustedWindow`] is a reset to wait for, so a limited window without
+    /// one is in neither list, which the "rejected without a reset" fixture
+    /// checks).
+    #[test]
+    fn test_fault_classifier_and_recorder_share_header_table() {
+        let mut fixtures_with_exhausted_windows = 0;
+        for (name, fixture) in header_fixtures() {
+            let parsed = parse_limit_headers(LimitProvider::Unknown, &fixture, NOW_MS as i64);
+            // An overage beside a spent plan window is not waited for, on
+            // either side (`ah_account_limits::latest_held_window` skips it on
+            // the read side; AL-INVALID-FIX).
+            let plan_spent = parsed.iter().any(|window| {
+                window.status == WindowStatus::Limited
+                    && window.reset_at_ms.is_some()
+                    && window.window_kind != WindowKind::Overage
+            });
+            let recorded_limited: Vec<(String, u64)> = sorted(
+                parsed
+                    .iter()
+                    .filter(|window| window.status == WindowStatus::Limited)
+                    .filter(|window| !(plan_spent && window.window_kind == WindowKind::Overage))
+                    .filter_map(|window| {
+                        Some(ExhaustedWindow {
+                            window: match (window.window_kind, window.scope.as_str()) {
+                                (WindowKind::Rolling5h, "") => LimitWindow::FiveHour,
+                                (WindowKind::Weekly, "") => LimitWindow::SevenDay,
+                                _ => LimitWindow::Other(window.header_window.clone()),
+                            },
+                            reset_at_ms: u64::try_from(window.reset_at_ms?).ok()?,
+                        })
+                    })
+                    .collect(),
+            );
+            let classified = match classify_upstream_fault(429, &fixture, "", NOW_MS, None) {
+                UpstreamFault::TimeBoundedLimit(reset) => {
+                    assert_eq!(reset.source, ResetSource::WindowHeaders, "{name}");
+                    sorted(reset.exhausted)
+                }
+                _ => Vec::new(),
+            };
+            assert_eq!(classified, recorded_limited, "fixture {name:?}");
+            assert_eq!(classified, expected_exhausted(name), "fixture {name:?}");
+            if !classified.is_empty() {
+                fixtures_with_exhausted_windows += 1;
+            }
+        }
+        // Vacuity guard: most fixtures do report exhausted windows, so the
+        // equality is not satisfied by two empty lists.
+        assert_eq!(fixtures_with_exhausted_windows, 13);
+
+        // The two named windows keep their switcher labels.
+        let five_hour = reset_of(classify_upstream_fault(
+            429,
+            &header_fixtures()[4].1,
+            "",
+            NOW_MS,
+            None,
+        ));
+        assert_eq!(five_hour.limiting_window(), Some(&LimitWindow::FiveHour));
     }
 }

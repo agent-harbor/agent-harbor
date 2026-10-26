@@ -75,7 +75,10 @@ DESCRIPTION
   from an installed browser in the same step.
 
 ARGUMENTS
-  NAME                         Profile name (lowercase slug matching [a-z0-9][a-z0-9-_]{0,62})
+  NAME                         Profile name: matches ^[a-z0-9][a-z0-9-_@.]{0,62}$ with no
+                               "..", so an email address (alice@example.com) is a valid
+                               name. Every command that takes a profile name accepts the
+                               same grammar (Agent-Browser-Profiles.md § Profile Naming).
 
 OPTIONS
   --import-from <BROWSER:PROFILE>   Import cookies from an installed browser
@@ -141,6 +144,12 @@ DESCRIPTION
   survey/import pipeline added for Linux M6 and macOS M8. In particular, it skips
   Safari entirely and does not implement the fail-closed Full Disk Access handling
   from the managed macOS workflow.
+
+  Every import records its source as `sourceBrowserProfile` (browser, source
+  profile name and directory, browser family, this device's host name, import
+  time) in the target profile's metadata.json, so `ah chat-history backfill`
+  can tell a stale copy from a signed-out account and print the command that
+  refreshes it (Encrypted-Chat-History-Database.md §6.5).
 
 OPTIONS
   --profile <NAME>             Target agent profile (default: "default")

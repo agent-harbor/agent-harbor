@@ -640,4 +640,21 @@ pub enum SessionEvent {
         event: crate::session_account::SessionAccountEvent,
         ts: DateTime<Utc>,
     },
+    /// The session's user-set priority changed
+    /// (`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle).
+    ///
+    /// Recorded on the timeline and broadcast so every open view re-sorts.
+    /// Bridged 1:1 from the contract
+    /// `ah_rest_api_contract::SessionEvent::PriorityChanged`.
+    PriorityChanged {
+        /// The level before the change.
+        from: crate::SessionPriority,
+        /// The level after the change.
+        to: crate::SessionPriority,
+        /// Who changed it: the authenticated user id when the change came
+        /// through an authenticated request, otherwise the surface that made it
+        /// (for example `user` for an unauthenticated local request).
+        by: String,
+        ts: DateTime<Utc>,
+    },
 }

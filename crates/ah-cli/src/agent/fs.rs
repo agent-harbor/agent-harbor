@@ -1164,6 +1164,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn suppresses_known_provider_unavailable_errors() {
         let mut log = TestLog::new("suppresses_known_provider_unavailable_errors");
         let err = ah_fs_snapshots::Error::provider(
@@ -1178,6 +1179,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn does_not_suppress_unexpected_provider_failures() {
         let mut log = TestLog::new("does_not_suppress_unexpected_provider_failures");
         let err = anyhow::Error::from(ah_fs_snapshots::Error::provider(
@@ -1189,6 +1191,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn does_not_suppress_non_provider_errors() {
         let mut log = TestLog::new("does_not_suppress_non_provider_errors");
         let err = anyhow::Error::from(ah_fs_snapshots::Error::snapshot_creation(

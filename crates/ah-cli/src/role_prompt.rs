@@ -482,6 +482,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_role_registry_resolves_through_three_configuration_layers() {
         // A built-in role, with no `[prompts]` section anywhere: `auto`, and the
         // built-in asset for both tiers.
@@ -583,6 +584,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_delivery_channel_follows_the_adapters_capability() {
         // Claude carries both, so `auto` prefers appending — the spec's order.
         assert!(AgentSoftware::Claude.supports_append_system_prompt());
@@ -645,6 +647,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_every_built_in_role_has_both_tiers_on_disk() {
         let ah_lib = AhLib::default();
         for role in BUILT_IN_ROLES {
@@ -693,6 +696,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_an_include_marker_is_expanded_once_and_refuses_what_it_cannot_resolve() {
         let ah_lib = AhLib::default();
 
@@ -802,6 +806,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_fragment_that_nests_an_include_is_refused() {
         let overlay = tempfile::tempdir().expect("tempdir");
         let fragments = overlay.path().join("roles/fragments");
@@ -869,6 +874,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_every_working_role_prompt_states_the_in_session_capabilities() {
         let ah_lib = AhLib::default();
         for role in BUILT_IN_ROLES {
@@ -960,6 +966,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_every_system_prompt_directs_agents_to_the_notifications_guide() {
         const GUIDE: &str = "ah-lib/skills/agentic-development/Notifications.md";
         let ah_lib = AhLib::default();

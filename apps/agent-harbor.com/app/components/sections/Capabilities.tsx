@@ -85,26 +85,55 @@ function MobileCapabilityReveal({ index, children }: React.PropsWithChildren<{ i
   );
 }
 
-function CapabilityCard({ label, title, description, checks }: (typeof capabilities)[number]) {
+function CapabilityCard({
+  label,
+  title,
+  description,
+  checks,
+  image,
+  imageAlt,
+  badge,
+}: (typeof capabilities)[number]) {
   return (
-    <article className="bg-surface-container-low rounded-xl border-l-4 border-primary px-6 py-7 sm:px-8 sm:py-9 lg:px-7 lg:py-7 xl:px-8 xl:py-9">
-      <div className="text-primary font-label text-xs tracking-[0.24em] uppercase mb-4">
-        {label}
+    <article className="bg-surface-container-low rounded-xl border-l-4 border-primary px-6 py-7 sm:px-8 sm:py-8 lg:px-7 lg:py-7 xl:px-8 xl:py-8 shadow-2xl">
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 xl:gap-8 items-center">
+        <div className="xl:col-span-5">
+          <div className="text-primary font-label text-xs tracking-[0.24em] uppercase mb-3">
+            {label}
+          </div>
+          <h3 className="font-headline text-2xl sm:text-3xl lg:text-2xl xl:text-[2rem] font-bold leading-tight mb-4">
+            {title}
+          </h3>
+          <p className="text-on-surface-variant text-base leading-relaxed mb-6">{description}</p>
+          <ul className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-3">
+            {checks.map(check => (
+              <li key={check} className="flex items-center gap-2.5 text-on-surface">
+                <Icon name="check_circle" className="w-4 h-4 text-primary shrink-0" />
+                <span className="font-body text-sm">{check}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+
+        <div className="xl:col-span-7">
+          <div className="rounded-xl border border-outline-variant/35 bg-[#05080f] overflow-hidden shadow-[0_20px_50px_-15px_rgba(0,0,0,0.85)]">
+            <div className="flex items-center justify-between px-3.5 py-2 bg-[#0c1220] border-b border-outline-variant/20">
+              <div className="flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-[#ff5f56]/75" />
+                <span className="w-2.5 h-2.5 rounded-full bg-[#ffbd2e]/75" />
+                <span className="w-2.5 h-2.5 rounded-full bg-[#27c93f]/75" />
+              </div>
+              <span className="font-mono text-[11px] text-primary/90">{badge}</span>
+            </div>
+            <img
+              src={image}
+              alt={imageAlt}
+              className="w-full h-auto block object-cover"
+              loading="lazy"
+            />
+          </div>
+        </div>
       </div>
-      <h3 className="font-headline text-3xl sm:text-4xl lg:text-3xl xl:text-4xl mb-5 lg:mb-4 xl:mb-5">
-        {title}
-      </h3>
-      <p className="text-on-surface-variant text-base sm:text-lg lg:text-base xl:text-lg mb-8 lg:mb-6 xl:mb-8 leading-relaxed">
-        {description}
-      </p>
-      <ul className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-        {checks.map(check => (
-          <li key={check} className="flex items-center gap-2 text-on-surface">
-            <Icon name="check_circle" className="w-4 h-4 text-primary" />
-            <span className="font-body text-sm">{check}</span>
-          </li>
-        ))}
-      </ul>
     </article>
   );
 }
@@ -148,10 +177,10 @@ function DesktopCapabilities({
     >
       <div className="sticky top-0 flex h-[60vh] items-start pt-[15vh]">
         <div
-          className="max-w-7xl mx-auto px-8 w-full grid grid-cols-1 md:grid-cols-12 gap-10 xl:gap-16"
+          className="max-w-7xl mx-auto px-8 w-full grid grid-cols-1 md:grid-cols-12 gap-10 xl:gap-12"
           data-no-matrix-hover
         >
-          <div className="md:col-span-4">
+          <div className="md:col-span-3">
             <h2 className="font-headline text-2xl xl:text-3xl font-bold mb-6 xl:mb-8">
               Capabilities
             </h2>
@@ -167,11 +196,11 @@ function DesktopCapabilities({
                   }`}
                 >
                   <div
-                    className={`w-1 h-8 transition-colors ${
+                    className={`w-1 h-8 transition-colors shrink-0 ${
                       i === activeIndex ? 'bg-primary' : 'bg-outline-variant/20'
                     }`}
                   />
-                  <span className={`text-lg xl:text-xl ${i === activeIndex ? 'font-bold' : ''}`}>
+                  <span className={`text-base xl:text-lg ${i === activeIndex ? 'font-bold' : ''}`}>
                     {cap.label}
                   </span>
                 </li>
@@ -179,7 +208,7 @@ function DesktopCapabilities({
             </ul>
           </div>
 
-          <div className="md:col-span-8 flex items-start">
+          <div className="md:col-span-9 flex items-start">
             <div key={activeIndex} className="w-full animate-fade-in">
               <CapabilityCard {...active} />
             </div>

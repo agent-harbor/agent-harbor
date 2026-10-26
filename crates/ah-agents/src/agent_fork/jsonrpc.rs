@@ -653,6 +653,7 @@ mod tests {
     /// never saw it, and every shutdown waited out its whole grace and then
     /// killed the agent.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn shutdown_delivers_eof_and_lets_the_agent_exit_on_its_own() {
         // Exits with a distinctive code only once stdin reaches EOF.
         let peer = peer("while IFS= read -r _; do :; done; exit 7");
@@ -677,6 +678,7 @@ mod tests {
 
     /// An agent that ignores EOF is killed once the grace runs out.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn shutdown_kills_an_agent_that_outlives_the_grace() {
         let peer = peer("exec 0</dev/null; exec sleep 30");
         let started = Instant::now();
@@ -694,6 +696,7 @@ mod tests {
     /// a wrapper's payload) is still running. Shutdown must sweep the group
     /// after reaping the agent, as it did when every shutdown ended in a kill.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn shutdown_sweeps_helpers_left_behind_by_an_agent_that_exits_cleanly() {
         // On its first input line, start a long-lived helper in the agent's
         // group and report the helper's PID; exit 0 at EOF.
@@ -746,6 +749,7 @@ exit 0"#,
     /// its own timeout while holding stdin's lock. The write must be bounded
     /// by the request's timeout and leave the peer marked unusable.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn request_write_is_bounded_when_the_agent_stops_reading() {
         let peer = peer(NEVER_READS);
         let pid = peer.pid().await.expect("a running agent");
@@ -793,6 +797,7 @@ exit 0"#,
     /// test) hung shutdown too. Shutdown must give up on the lock after its
     /// grace, kill the group, and thereby fail the blocked write with EPIPE.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn shutdown_is_bounded_while_a_write_is_blocked_on_a_full_pipe() {
         let peer = Arc::new(peer(NEVER_READS));
         let pid = peer.pid().await.expect("a running agent");
@@ -852,6 +857,7 @@ exit 0"#,
     /// forever (it would stop reading the agent's output too). Past its bound
     /// the peer is marked unusable.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn reply_to_an_agent_request_is_bounded_when_the_agent_stops_reading() {
         let mut command = Command::new("bash");
         command.arg("-c").arg(

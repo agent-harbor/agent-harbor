@@ -1,0 +1,488 @@
+# Remote LLM Proxy: Launching Agents in Remote Mode
+
+> Part of the [Remote LLM Proxy](Remote-LLM-Proxy.md) specification: what `ah <agent>` does on a device in remote mode,
+> which agents it applies to, and which launches it refuses.
+
+## Client side
+
+```toml
+[llm-proxy]
+url = "https://proxy.example.internal:18443"
+server = "home"            # the Agent Harbor server that vouches for the proxy
+# ca-sha256 = "…"          # optional pin; otherwise taken from the server
+```
+
+When `[llm-proxy] url` is set (or `--llm-api-proxy-url` is given), `ah <agent>`:
+
+1. obtains a device proxy token and the verified CA certificate;
+2. builds the per-process trust environment exactly as for the local proxy
+   (the augmented bundle plus the agent-specific variables);
+3. points the agent at the proxy (`HTTPS_PROXY` or the agent's base-URL
+   variable) with the token, and gives it a placeholder credential when the
+   agent requires one to start;
+
+   _Implemented as (decision Q6):_ the agent is pointed at a loopback
+   **device relay** (`HTTPS_PROXY`), and only the relay holds the token: it
+   adds `Proxy-Authorization: Basic base64(capture_session_id:token)` on its
+   own connections to the proxy, and tunnels non-provider `CONNECT` targets
+   from the device directly (Q8). The token is never in the agent's
+   environment, argv or files
+   ([LLM-Request-Capture.md § Remote-mode launch](LLM-Request-Capture.md#remote-mode-launch-device-relay)).
+   Every provider credential the operator exported is removed from the
+   agent's environment and the placeholder is set instead (Q12). Under the
+   default Linux namespace sandbox the relay runs inside the sandbox with the
+   agent, as the local capture wrapper does, and the sandbox's egress
+   allowlist admits the proxy as the agent's LLM endpoint, at the address
+   `ah` resolved its host to on this host, which the relay dials (Q93,
+   [§ The default Linux sandbox](#the-default-linux-sandbox-decision-q93)).
+   `--account` names an account of the proxy host's registry; it travels in
+   the capture-session request and is never resolved against the device's
+   registry (Q2).
+
+4. records the proxy's capture session id in the session record, so capture
+   from the remote proxy can be correlated with the local AHR recording.
+
+## Which agents remote mode applies to (decision Q31)
+
+`[llm-proxy] url` turns remote mode on for every agent launch on the device.
+Two keys of the same section scope it per agent. There is no per-agent
+configuration section in Agent Harbor's configuration (agents are configured
+by their own native files), so the scope is a list of agent names in the
+section that turns remote mode on:
+
+```toml
+[llm-proxy]
+url = "https://proxy.example.internal:18443"
+server = "home"
+direct-agents = ["cursor-cli"]   # never through the proxy
+unserved-agents = "direct"        # agents the proxy has no account for
+```
+
+- **`direct-agents`** (agent names as `--agent` takes them, default empty):
+  a listed agent launches as if `llm-proxy.url` were not set: with the
+  device's own login and the local capture proxy, without contacting the
+  remote proxy or its server. The launch prints one line on stderr,
+  `ah: llm-proxy: <agent> is listed in llm-proxy.direct-agents; it launches
+directly with this device's own login, not through <url>`. The device
+  refusals of § Failure behaviour (Q11) do not apply to a listed agent,
+  because it is not routed. An unknown agent name fails the configuration.
+- **`unserved-agents`** (`"fail"`, the default, or `"direct"`): what a launch
+  does when the proxy reports that it serves **no account of the agent**:
+  the capture session is refused with `remote_proxy_no_account` (no
+  `--account` was named and the proxy host has no active account of the
+  agent). With `"direct"` the launch falls back to a direct launch, as for a
+  `direct-agents` entry, and prints
+  `ah: llm-proxy: <url> serves no <agent> account (remote_proxy_no_account);
+llm-proxy.unserved-agents = "direct", so <agent> launches directly with
+this device's own login`. With `"fail"` it fails as before.
+
+  The capture session is requested before the agent is prepared, so the
+  agent is prepared once, for the mode it runs in. A recorded launch makes
+  the same decision before the recorder starts and again in the launch it
+  records (which prints the line).
+
+**What never falls back.** Only `remote_proxy_no_account` for a launch
+without `--account` is "the proxy does not serve this agent". Everything
+else still fails the launch, with or without `unserved-agents = "direct"`:
+an `--account` the proxy does not have (`remote_proxy_account_not_found`;
+the operator chose that account), an account the proxy has but cannot
+present (`..._account_inactive`, `..._account_locked`,
+`..._unsupported_credential`, `..._provider_not_routed`,
+`..._rotating_credential_unsupported`; the proxy host's configuration
+names the account, so the operator meant it to be served), a held or Google
+login that cannot be refreshed, `remote_proxy_ca_rotation_required`, a
+refused, revoked or expired device token, a plain-HTTP refusal, a
+fingerprint mismatch or unconstrained CA, an unreachable proxy or server,
+and the device refusals of § Failure behaviour. Each of these means the
+operator's intent to route the agent is known and something is broken; a
+direct launch would take the agent's traffic around the capture and the
+account the operator chose.
+
+_Rationale._ A silent fallback is what § Failure behaviour forbids: it would
+send traffic, and the device's own credentials, around the controls the
+operator configured. Both keys are explicit, per-device configuration, and
+both print the line on every launch they apply to, so the choice is visible
+where the session runs. `direct-agents` covers an agent the operator knows
+the proxy cannot route; `unserved-agents = "direct"` covers a fleet where
+the set of agents the proxy serves is decided on the proxy host (by which
+agents have an active account there), so devices need no list that must be
+kept in step with it. The fallback keys on the proxy's answer about the
+**agent**, not about an account or the connection, because only that answer
+says the operator did not ask for this agent to be proxied.
+
+## The default Linux sandbox (decision Q93)
+
+`ah <agent>` runs the agent in the Linux namespace sandbox unless
+`--no-sandbox` is given, and in remote mode the relay runs inside it with the
+agent. The sandbox has a network namespace of its own: its loopback is not
+this host's, its uplink is slirp4netns behind a deny-by-default egress
+firewall, and it resolves names only through its filtering resolver and
+slirp's DNS forwarder. The agent's connection to the relay stays on the
+sandbox's own loopback; the relay's connection to the proxy is the one the
+sandbox must admit.
+
+**Rule.** `ah` resolves the proxy's host on this host, with this host's name
+service, before the sandbox starts, and the relay dials the address it
+resolved to (`--remote-proxy-dial`), while its TLS handshake still verifies
+the proxy for the URL's own host against the verified CA:
+
+- a proxy on this host's loopback (`localhost`, a loopback address, or a name
+  resolving to one) is dialled at the sandbox's gateway `10.0.2.2` for its
+  one port, which the sandbox opens as it opens any host-loopback LLM
+  endpoint;
+- a proxy named by an address is dialled at that address;
+- a proxy named by a host name is dialled at the first IPv4 address the
+  name resolved to; one address only, however many the name has.
+
+The egress allowlist admits that address as the agent's LLM endpoint, and,
+for a host name, the name too, which keeps the sandbox on its filtering
+resolver rather than opening its DNS. The allowlist admits an address whole,
+so the sandbox narrows this one to the proxy's port
+(`Sandbox::with_egress_port_restrictions`, an nftables chain that drops every
+other packet to the address): the proxy host's other services stay out of
+reach. Nothing else changes: no other host loopback port, no other
+destination, and no direct route to a provider host is opened. A host name
+that does not resolve on this host fails the launch, as it fails a
+`--no-sandbox` launch.
+
+**Limits.**
+
+- The slirp uplink carries IPv4 only. A proxy at an IPv6 address, or named by
+  a host name that resolves on this host to IPv6 addresses only, has no
+  route from the sandbox: the launch fails saying so and naming
+  `--no-sandbox`, instead of the relay answering `502`.
+- The name is resolved once, when the launch starts. If the proxy host's
+  address changes during the session (a DHCP renewal), the relay keeps
+  dialling the old address and its requests fail until the agent is
+  launched again. A proxy host on a reserved or static address avoids it.
+- A name that also resolves through DNS inside the sandbox (a name of the
+  public DNS rather than a `.local` one) has the addresses it resolves to
+  there admitted by the filtering resolver, as any allowlisted name's are,
+  without the port restriction. The relay never dials them; the name is
+  kept on the allowlist only so the sandbox's DNS stays filtered.
+
+Before Q93 the allowlist admitted the proxy by name and left the relay to
+resolve it inside the sandbox. A name this host resolves by other means than
+DNS through slirp (an mDNS `.local` name, an `/etc/hosts` entry, an answer of
+the host's `nscd`) did not resolve there, or resolved without passing the
+filtering resolver, so the firewall never admitted it: the relay answered
+every agent request `502 Bad Gateway` (agy's `loadCodeAssist: Bad Gateway`,
+Claude Code's `ERR_PROXY_TUNNEL`) on every enrolled device whose
+`[llm-proxy] url` named its proxy host by a `.local` name, while
+`--no-sandbox` worked (the FC8 report).
+
+**Tests.** `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`
+`e2e_remote_proxy_named_by_this_hosts_name_service_works_under_default_linux_sandbox`
+runs the real `ah claude` with its default sandbox, the real relay, proxy and
+server, and the stand-in agent, with the proxy known by a name only `ah`'s
+name service resolves (a private `/etc/hosts`, `nsswitch.conf` and an empty
+`/run/nscd` in a user and mount namespace of `ah`'s own,
+`tests/common/host_names.rs`). The agent's request reaches the provider
+through the relay, the relay dials the address `ah` resolved, and from inside
+the sandbox the agent can open a connection to the proxy's port only, not to
+the simulated provider or the server on this host's loopback. Before Q93 the
+request was answered `502` and the launch failed.
+`e2e_remote_proxy_named_by_this_hosts_name_service_at_a_non_loopback_address_works_under_default_linux_sandbox`
+does the same with the name resolving to a non-loopback address of this
+host, as a fleet device's resolves to the proxy host's LAN address: the
+relay dials that address, and a second service listening on it is out of the
+agent's reach. `crates/sandbox-core/src/tests.rs`
+`test_egress_port_restrictions_narrow_an_admitted_address_to_its_ports`
+proves the narrowing in the sandbox alone, against the control of the
+allowlist without it.
+`crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
+`e2e_real_claude_code_runs_in_the_default_sandbox_on_a_proxy_named_by_this_hosts_name_service`
+and
+`e2e_real_agy_runs_in_the_default_sandbox_on_a_proxy_named_by_this_hosts_name_service`
+run the real Claude Code and agy the same way (`AH_TEST_REQUIRE_REAL_AGENTS=1`
+turns a missing binary into a failure). Unit tests of the route:
+`linux_sandbox_route_admits_only_the_proxy` and
+`linux_sandbox_route_dials_the_address_this_host_resolved`.
+
+**macOS.** 🚧 Refused, not served. The Seatbelt sandbox has no egress
+allowlist: without `--allow-network` its profile denies all network
+(`(deny network*)`), the loopback included, for every agent in every mode,
+and with it allows all. A default sandboxed remote launch on a Mac therefore
+cannot work: the relay, which runs in the sandbox with the agent, can neither
+listen on the loopback for the agent nor reach the proxy. Seatbelt's
+`network-outbound` filter names a remote host only as `localhost` or `*`, so
+it cannot admit the proxy's address alone; admitting `*:PORT` would admit
+that port of every host. `ah` therefore refuses such a launch before the
+relay is prepared, naming `--allow-network` (the sandbox then allows all
+network) and `--no-sandbox`, instead of the agent failing with the relay's
+`502` or a tunnel error (`macos_seatbelt_refusal`, unit test
+`macos_seatbelt_refuses_only_a_sandboxed_launch_without_network`; not yet run on
+a Mac: `ah claude -p hi` on an enrolled Mac must print the refusal). Serving
+it needs the relay outside the Seatbelt sandbox, with the agent admitted to
+the relay's loopback port alone (`(allow network-outbound (remote ip
+"localhost:PORT"))`); that is gap G16 of
+[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps).
+
+## Failure behaviour
+
+An unreachable proxy, a fingerprint mismatch, or a rejected token fails the
+launch with a diagnostic. There is no silent fallback to direct provider
+access. A fallback would send traffic around the user's chosen controls.
+The only direct launches in remote mode are the configured ones of
+§ Which agents remote mode applies to (Q31), each announced on stderr.
+
+Remote mode applies with or without `--no-monitoring`. It refuses, with a
+diagnostic, the launches it cannot route: a devcontainer or VM guest without a
+channel to the host's loopback, or running an agent a guest is not yet
+served for (RLP-AREQ5,
+[§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)), the ACP
+client, browser-automation agents and the Cursor GUI, whose window belongs to
+the running Cursor application (Q47,
+[Remote-LLM-Proxy-Cursor.md § The Cursor GUI](Remote-LLM-Proxy-Cursor.md#the-cursor-gui-decision-q47)),
+and the Antigravity GUI, whose launch attaches to the running Antigravity
+application (Q56,
+[Remote-LLM-Proxy-Goose-Qwen-Copilot.md § The Antigravity GUI](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#the-antigravity-gui-decision-q56)). A Go-based agent on macOS (agy, Q11 as
+amended by RLP-AREQ2) is launched only when the system trust settings trust
+the verified proxy CA, which installation sets up; otherwise the launch fails
+naming `ah health fix-proxy-trust`, and never changes the trust itself (🚧
+implemented, macOS verification pending,
+[Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)).
+A session under a repository LLM policy is served: the capture session
+carries the policy and the proxy host holds its account choice to it; the
+launch fails before the agent starts only when no proxy-host account
+satisfies it (`disjoint-repository-llm-policy`, never a direct launch;
+RLP-AREQ6,
+[Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)).
+
+## 🚧 Devcontainer and VM guests
+
+_Serves: [RLP-AREQ5](Remote-LLM-Proxy.md#rlp-areq5-devcontainer-and-vm-guests-are-served-by-the-relay-on-the-host)._
+🚧 Implemented for a host-network devcontainer and a local QEMU VM
+(decisions Q63-Q66, gap G11 of
+[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps)); both
+are verified in real guests, a container and a QEMU/KVM guest (§ Tests
+below). Guests without a channel to the host's loopback, and some agents in a
+guest, stay refused.
+
+The proxy on the host serves the guest; the relay does not move into it. For
+each guest session, the `ah` process that launches it starts a **guest
+relay** on this host and keeps it serving for as long as it waits for the
+session (`agent::remote_llm_proxy::guest::start_guest_relay`). The relay holds
+the device token and the capture session, exactly as the relay of an agent on
+this host does; the guest receives neither. One guest session, one capture
+session, one relay listener, one guest key.
+
+**How the guest reaches the relay (Q63).** The relay listens on this host's
+loopback, on a port of its own, and the guest dials it over the channel its
+executor already gives it for its callbacks to the host:
+
+| Executor                                                      | Channel to the host's loopback                                                   | The guest's proxy host |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------- | ---------------------- |
+| Devcontainer, `--network host` (the default)                  | the container shares the host's network namespace                                | `127.0.0.1`            |
+| Local QEMU VM (`--vm-orchestrator qemu`, `auto` on Linux)     | user-mode networking forwards the guest's gateway to the host's loopback         | `10.0.2.2`             |
+| Devcontainer with `AH_DEVCONTAINER_NETWORK` other than `host` | none                                                                             | refused                |
+| Tart and the other local VMs, remote and cloud VMs            | none (the fleet's `OpenTunnel` runs from the access point **into** the executor) | refused                |
+
+A refused channel fails the launch before the guest boots, naming the network
+and the channels that work. There is no fallback to direct provider access.
+
+Both channels lead to the loopback of the host the guest runs on, which is the
+host of the daemon that starts it. A launch whose `vm-sessions/launch`
+endpoint is overridden to a daemon on another host (`AH_VM_SESSION_LAUNCH_URL`
+naming anything but a loopback address or `localhost`) is refused the same
+way. The launching `ah` decides the devcontainer's network from its own
+`AH_DEVCONTAINER_NETWORK`, while the container is started by the daemon with
+the daemon's; the launch request does not carry the network. When they
+differ (a daemon started with `AH_DEVCONTAINER_NETWORK=bridge` serving an `ah`
+without it), or when "host network" is not this host's (Docker Desktop on
+macOS, whose host network is its Linux VM's), the guest's `127.0.0.1` is not
+this host's loopback: its connection to the relay is refused and its agent
+fails. That is fail-closed, not served: the guest holds only placeholders, the
+proxy URL and the public CA, so it has nothing to send a provider directly,
+and no other host's relay admits it without that relay's own guest key (Q64).
+The diagnostic is the agent's connection error rather than a refusal before
+boot; carrying the network in the launch request would turn it into one.
+
+**How the relay knows its guest (Q64).** A host-network container shares the
+loopback of every relay on the host, so a listener is not a capability by
+itself. Each guest session therefore gets a **guest access key**: 256 random
+bits generated on the host when the relay starts. The guest receives it as the
+credentials of its proxy URL,
+`HTTPS_PROXY=http://ah-guest:<key>@<proxy host>:<port>`, which HTTP clients
+send as `Proxy-Authorization: Basic` (RFC 7617). The relay answers every
+request without the key `407` (`remote_relay_guest_access_required`) before
+it looks at anything else, compares the key in constant time, and never
+forwards the guest's header: it builds its own `CONNECT` with the device
+credential, as for any agent. The key is useless anywhere but at that one
+listener: the remote proxy and the server never see it, and it does not
+outlive the session.
+
+**What the guest receives (Q65).** In remote mode the launch does not read
+the host's credentials at all: the scoped credential payload that the session
+ships to the guest (`credential_files` and `credential_env` of the
+`vm-sessions/launch` request, delivered over the enrollment channel's
+`ExecuteAgent`, never in the container's or VM's configuration) is the guest
+relay's, and holds only:
+
+- `HTTPS_PROXY` and `https_proxy` as above, and `NO_PROXY` limited to the
+  guest's loopback;
+- the verified CA certificate, and for OpenSSL-style clients a bundle of this
+  host's public roots and the CA, as files under
+  `.agent-harbor/remote-llm-proxy/` of the agent's home, with the agent's
+  trust variables (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`,
+  `CODEX_CA_CERTIFICATE`, `GROK_EXTRA_CA_BUNDLE`, per
+  `TrustEnvFlags::for_agent`) naming them. The host cannot know the guest
+  agent's home, so a value starts with `${AH_AGENT_HOME}`, which the guest's
+  executor daemon replaces by the agent's home (and nothing else);
+- placeholders in the agent's own formats: the remote-mode placeholder in the
+  agent's credential variables, or for a login the proxy holds, its
+  placeholder login file where the agent reads it by default
+  (`.codex/auth.json`, `.grok/auth.json`, `.claude/.credentials.json`) and no
+  credential variable, or OpenCode's `OPENCODE_AUTH_CONTENT`;
+- `AH_REMOTE_LLM_PROXY_GUEST=1`, on which the guest's executor daemon starts
+  no capture proxy of its own (`AH_IN_VM_MITM_ENABLE`), whose `HTTPS_PROXY`
+  would take the agent around the relay.
+
+No device token, no capture session id, no real credential and no credential
+reference enters the guest. The guest's executor daemon builds the agent's
+arguments itself, so a guest serves the agents whose remote-mode launch is
+only variables and a login file: Claude Code, Codex, grok, OpenCode and Amp.
+The others are refused in a guest with a diagnostic naming the agent (Copilot
+needs `--disable-builtin-mcps`, Goose and Qwen Code their provider and
+endpoint arguments, cursor-agent, Gemini CLI and agy a session-scoped
+configuration directory). A login the proxy holds in another form (agy's and
+Gemini CLI's Google logins, Goose's) is refused the same way.
+
+**Teardown.** When the session ends (the launch's wait for it returns, or
+fails), the relay is shut down: its listener closes and every tunnel it
+carries ends. A guest that kept its proxy URL reaches nothing.
+
+**What a compromised guest can and cannot do (Q66).** It _can_ use its own
+session's scope while the session lives: send provider requests through the
+relay, which the proxy serves with the account the host's capture session is
+bound to, under the session's repository LLM policy and capture; and open
+tunnels to non-provider hosts from this host, which its network already
+allows (host network, user-mode networking). It _cannot_ obtain the device
+token, a real provider credential or the CA's private key (none is in the
+guest, and the relay sends the token only to the proxy, over TLS the guest
+does not terminate); use the key after the session (the listener is gone) or
+on another session's relay (each requires its own key); widen its scope
+(the account, policy and session-scoped hosts are fixed by the capture
+session the host opened, and a new capture session needs the token); or
+reach the proxy's listener directly with anything it holds. A process on the
+host that can read the guest agent's environment can use the session the
+same way while it lives, as it could already use a host agent's relay; that
+is no more than the key.
+
+**Tests.** `crates/llm-api-proxy/tests/guest_relay.rs` (hermetic, real
+`serve-remote`): a connection on guest A's relay is served under A's capture
+session only with A's key, and B's key, no key, the device token or the
+device credential are refused there; after A's session ends its endpoint is
+gone and its open tunnel closed, while B keeps serving.
+`crates/ah-cli/tests/remote_llm_proxy_e2e.rs` runs the real `ah agent start`
+in remote mode with `--sandbox-type devcontainer` and with
+`--sandbox-type vm --vm-orchestrator qemu` against the real server and proxy.
+The guest's executor is stood in for by a test endpoint at
+`AH_VM_SESSION_LAUNCH_URL` that installs the launch's payload as the guest's
+executor daemon does and runs the agent in a real guest: a `--network host`
+container (Docker or Podman, an image already present), and a QEMU/KVM guest
+with user-mode networking booted from the host's kernel and an initramfs. In
+each the guest's stand-in agent completes a request through the relay and the
+proxy, and the guest's environment, files and filesystem, the container's or
+VM's configuration, the guest console and the launch request hold neither the
+device token, the capture session id, a real credential nor the CA's key; the
+relay's port is closed once the launch returns. The same test runs the real
+Claude Code (from the Nix store) in the container, whose request reaches the
+provider through the relay with the guest key. A bridged devcontainer and a
+Tart VM are refused before anything is opened. `AH_TEST_REQUIRE_DEVCONTAINER=1`,
+`AH_TEST_REQUIRE_KVM=1` and `AH_TEST_REQUIRE_REAL_AGENTS=1` turn a missing
+container runtime, KVM guest (QEMU, `/dev/kvm`, a static `busybox` on `PATH` or
+in `AH_TEST_VM_BUSYBOX`, the running kernel and its e1000 module) or Claude Code
+into a failure instead of a recorded skip.
+
+## Decisions
+
+Resolved open questions of this part. The index of every decision
+(Q1-Q93) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+
+- **Agents the proxy cannot serve.** With `[llm-proxy] url` set fleet-wide,
+  every agent the proxy has no account for failed its launch, so remote mode
+  could not be enabled for a fleet that also runs such agents.
+
+  _Resolved (Q31, 2026-10-22):_ remote mode is scoped per agent by two keys
+  of `[llm-proxy]` (the configuration has no per-agent section):
+  `direct-agents`, agents that always launch directly, and
+  `unserved-agents = "direct"`, which turns the proxy's
+  `remote_proxy_no_account` answer (no `--account` named, no active account
+  for the agent on the proxy host) into a direct launch. Both print a line
+  on stderr naming the agent and the reason. No other refusal falls back:
+  the refusals that say something is broken (token, CA, reachability,
+  an account the proxy has but cannot present, a named account it lacks,
+  `remote_proxy_ca_rotation_required`) still fail the launch
+  ([§ Which agents remote mode applies to](#which-agents-remote-mode-applies-to-decision-q31)).
+  No flag is added.
+
+- **How a guest reaches the relay.** A devcontainer or VM guest starts its
+  agent itself, away from this host's relay, so remote mode refused it.
+
+  _Resolved (Q63, 2026-10-26):_ a guest relay on this host, one per guest
+  session, run by the `ah` process that waits for the session and shut down
+  (listener and tunnels) when it ends. It listens on the host's loopback and
+  the guest dials it over its executor's existing channel to the host: the
+  shared loopback of a host-network devcontainer, or `10.0.2.2` of a local
+  QEMU guest's user-mode networking. Other channels (a bridged devcontainer,
+  Tart, remote and cloud VMs) are refused before the guest boots
+  ([§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)). Moving the
+  relay into the guest was rejected: it would put the device token there.
+
+- **How the relay authenticates the guest.** A host-network container shares
+  the loopback of every relay on the host, so a per-session listener alone
+  would let one guest use another session's scope.
+
+  _Resolved (Q64, 2026-10-26):_ a per-session guest access key (256 random
+  bits) in the guest's proxy URL, sent as `Proxy-Authorization: Basic
+ah-guest:<key>`, required on every request (`407`
+  `remote_relay_guest_access_required` otherwise) and never forwarded. It is
+  not a reusable secret: only that relay accepts it, the proxy and server
+  never see it, and it dies with the listener. A Unix socket into the guest
+  was rejected: neither QEMU's user-mode networking nor most agents'
+  `HTTPS_PROXY` handling carries one.
+
+- **What the guest receives.** The guest launch shipped the host's scoped
+  credentials, real ones included.
+
+  _Resolved (Q65, 2026-10-26):_ in remote mode the host's credentials are not
+  read; the payload is the guest relay's: the proxy URL with the key, the
+  public CA and a public-root bundle as files under the agent's home with
+  trust variables naming them through `${AH_AGENT_HOME}`, which the guest's
+  executor daemon expands, the agent's placeholders in its own formats, and
+  `AH_REMOTE_LLM_PROXY_GUEST=1`, on which the guest starts no capture proxy of
+  its own. Agents whose remote-mode launch needs adapter-built arguments or a
+  session-scoped configuration directory (Copilot, Goose, Qwen Code,
+  cursor-agent, Gemini CLI, agy) are refused in a guest.
+
+- **What a compromised guest can do.** The guest is less trusted than the
+  host.
+
+  _Resolved (Q66, 2026-10-26):_ it can use its own session's scope through
+  its relay while the session lives, and tunnel to non-provider hosts as its
+  network already allows. It cannot obtain the device token, a real
+  credential or the CA key, use its key after the session or at another
+  session's relay, or widen its scope (account, policy and session-scoped
+  hosts are fixed by the capture session the host opened; a new one needs
+  the token) ([§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)).
+
+- **How the sandboxed relay reaches the proxy.** Under the default Linux
+  namespace sandbox the relay, inside it, resolved the proxy's name itself,
+  and a name this host resolves other than by DNS (a `.local` mDNS name)
+  never reached the egress allowlist: every sandboxed launch on an enrolled
+  device failed with `502 Bad Gateway` from the relay, and `--no-sandbox`
+  worked (the FC8 report).
+
+  _Resolved (Q93, 2026-10-26):_ `ah` resolves the proxy's host on this host
+  before the sandbox starts; the relay dials that address
+  (`--remote-proxy-dial`, the TLS handshake still verifying the URL's host),
+  and the allowlist admits that address, with the name. A proxy on this
+  host's loopback keeps the gateway route for its one port. No other
+  destination, loopback port or provider host is opened, the proxy's address
+  is admitted for its port only, and an unresolvable or IPv6-only name fails
+  the launch
+  ([§ The default Linux sandbox](#the-default-linux-sandbox-decision-q93)).
+  Giving the sandbox this host's name service (its `nscd` socket, mDNS) was
+  rejected: it would let every process in the sandbox resolve any name
+  around the filtering resolver.

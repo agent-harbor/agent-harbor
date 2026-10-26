@@ -329,6 +329,7 @@ mod tests {
     /// mocks: a real store → real resolve → real translate/materialize → real
     /// gzip-tar → real unpack.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_remote_bundle_delivers_and_materializes_extra() {
         let temp = tempfile::TempDir::new().unwrap();
         let mut store = TempStore::new(temp.path().to_path_buf());
@@ -385,6 +386,7 @@ mod tests {
     /// An empty resolved set yields no bundle rather than an empty tar — the
     /// caller skips delivery entirely.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_no_bundle_when_nothing_materializes() {
         let bundle = build_remote_extras_bundle(&[], AgentSoftware::Claude, "test").unwrap();
         assert!(bundle.is_none(), "empty effective set delivers no bundle");
@@ -396,6 +398,7 @@ mod tests {
     /// malformed/malicious bundle can never materialize outside the agent HOME
     /// (fail-closed).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_bundle_path_normalizer_refuses_escape() {
         use std::path::Path;
 

@@ -83,6 +83,46 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(target_os = "linux")]
 use tracing::debug;
 
+/// Set on the children of a session that runs on Agent Harbor's nested
+/// compositor, naming its `WAYLAND_DISPLAY` socket: the marker
+/// [`DisplaySession::require_operator_display_from`] uses to refuse a display
+/// nobody watches.
+#[cfg(target_os = "linux")]
+pub(crate) const NESTED_WAYLAND_DISPLAY_ENV: &str = "AH_NESTED_WAYLAND_DISPLAY";
+
+/// Whether a `WAYLAND_DISPLAY` socket is one of Agent Harbor's own headless
+/// compositors by its name: the weston socket [`DisplaySession::ensure`]
+/// names `ah-<pid>-<n>-wl`, or a socket inside the private
+/// `ah-desktop-<random>` runtime directory of an `ah desktop` session's
+/// headless sway (`LinuxSubstrate`, whose children see the socket's
+/// absolute path). The sway [`DisplaySession::ensure`] starts picks
+/// `wayland-<n>`, which only [`NESTED_WAYLAND_DISPLAY_ENV`] identifies.
+#[cfg(target_os = "linux")]
+fn is_agent_harbor_nested_socket(socket: &str) -> bool {
+    let path = std::path::Path::new(socket);
+    let in_desktop_runtime = path
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|dir| dir.starts_with("ah-desktop-"));
+    if in_desktop_runtime {
+        return true;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or(socket);
+    let Some(rest) = name.strip_prefix("ah-") else {
+        return false;
+    };
+    let rest = rest.strip_suffix("-wl").unwrap_or(rest);
+    let mut parts = rest.split('-');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(pid), Some(n), None)
+            if !pid.is_empty() && !n.is_empty()
+                && pid.bytes().all(|b| b.is_ascii_digit())
+                && n.bytes().all(|b| b.is_ascii_digit())
+    )
+}
+
 /// Counter for generating unique compositor socket names.
 #[cfg(target_os = "linux")]
 static COMPOSITOR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -155,6 +195,12 @@ pub(crate) struct DisplaySession {
     /// The WAYLAND_DISPLAY socket name to set on child processes.
     #[cfg(target_os = "linux")]
     wayland_display: Option<String>,
+    /// Whether `wayland_display` is Agent Harbor's nested compositor (one
+    /// this process started, or inherited through
+    /// [`NESTED_WAYLAND_DISPLAY_ENV`]); children are told so, and
+    /// [`DisplaySession::require_operator_display_from`] refuses it.
+    #[cfg(target_os = "linux")]
+    nested: bool,
 }
 
 impl DisplaySession {
@@ -176,6 +222,69 @@ impl DisplaySession {
         {
             Ok(Self {})
         }
+    }
+
+    /// The display the operator is looking at, for a window they must see
+    /// (the forwarding-setup window; `specs/Email-Login-Link-Forwarding.md`
+    /// § 4, "Launch and transport"). Unlike [`Self::ensure`] this NEVER starts
+    /// the nested compositor: a window on a display nobody watches is a hidden
+    /// window. `Err` carries the reason (`no-visible-display`).
+    ///
+    /// On Linux it needs `WAYLAND_DISPLAY` or `DISPLAY`, and refuses a
+    /// `WAYLAND_DISPLAY` that is Agent Harbor's own nested compositor (named by
+    /// [`NESTED_WAYLAND_DISPLAY_ENV`], a weston socket `ah-<pid>-<n>-wl`, or a
+    /// socket in an `ah desktop` session's `ah-desktop-*` runtime directory;
+    /// see [`Self::ensure`]) when no X display is present either. macOS and
+    /// Windows always have the native display.
+    ///
+    /// `env` looks up an environment variable (`std::env::var` in production;
+    /// injected by tests).
+    // The `return` in the linux cfg block is required: the non-linux block is a
+    // separate arm, so clippy's needless_return is a false positive here.
+    #[allow(clippy::needless_return)]
+    pub(crate) fn require_operator_display_from(
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> std::result::Result<Self, String> {
+        #[cfg(target_os = "linux")]
+        {
+            let wayland = env("WAYLAND_DISPLAY").filter(|v| !v.trim().is_empty());
+            let x11 = env("DISPLAY").filter(|v| !v.trim().is_empty());
+            let marker = env(NESTED_WAYLAND_DISPLAY_ENV).filter(|v| !v.trim().is_empty());
+            let wayland_is_ours = wayland.as_deref().is_some_and(|socket| {
+                is_agent_harbor_nested_socket(socket) || marker.as_deref() == Some(socket)
+            });
+            return match (wayland, x11) {
+                (None, None) => Err(
+                    "neither WAYLAND_DISPLAY nor DISPLAY is set; run setup from \
+                     a desktop session the operator can see"
+                        .to_string(),
+                ),
+                (Some(_), None) if wayland_is_ours => Err(
+                    "WAYLAND_DISPLAY is Agent Harbor's own nested compositor, which nobody \
+                     watches; run setup from the operator's desktop session"
+                        .to_string(),
+                ),
+                (wayland, _) => Ok(Self {
+                    compositor: None,
+                    sway_config: None,
+                    // Prefer X11 when the Wayland socket is our nested one.
+                    wayland_display: wayland.filter(|_| !wayland_is_ours),
+                    nested: false,
+                }),
+            };
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = env;
+            Ok(Self {})
+        }
+    }
+
+    /// A display for a hermetic setup test: the test runner's display (Xvfb
+    /// under the `just test-*` recipes) or, on a host with none, the nested
+    /// compositor [`Self::ensure`] starts. Never for a production target.
+    pub(crate) fn for_hermetic_setup() -> Result<Self> {
+        Self::ensure()
     }
 
     /// Apply display session environment variables to a child [`Command`].
@@ -206,11 +315,15 @@ impl DisplaySession {
         #[cfg(target_os = "linux")]
         {
             if let Some(ref socket) = self.wayland_display {
-                return vec![
+                let mut overrides = vec![
                     ("WAYLAND_DISPLAY", Some(socket.clone())),
                     ("XDG_SESSION_TYPE", Some("wayland".to_string())),
                     ("DISPLAY", None),
                 ];
+                if self.nested {
+                    overrides.push((NESTED_WAYLAND_DISPLAY_ENV, Some(socket.clone())));
+                }
+                return overrides;
             }
         }
         Vec::new()
@@ -222,6 +335,7 @@ impl DisplaySession {
             compositor: None,
             sway_config: None,
             wayland_display: Some(socket.into()),
+            nested: false,
         }
     }
 
@@ -233,6 +347,7 @@ impl DisplaySession {
             compositor: None,
             sway_config: None,
             wayland_display: self.wayland_display.clone(),
+            nested: self.nested,
         }
     }
 
@@ -342,10 +457,15 @@ impl DisplaySession {
             // ($DISPLAY, no WAYLAND_DISPLAY) session leaves this None.
             let wayland_display =
                 std::env::var("WAYLAND_DISPLAY").ok().filter(|value| !value.is_empty());
+            // Running inside a nested session Agent Harbor started: keep the
+            // marker so grandchildren know too.
+            let nested = wayland_display.is_some()
+                && std::env::var(NESTED_WAYLAND_DISPLAY_ENV).ok() == wayland_display;
             return Ok(Self {
                 compositor: None,
                 sway_config: None,
                 wayland_display,
+                nested,
             });
         }
 
@@ -384,6 +504,7 @@ impl DisplaySession {
             compositor: Some(compositor),
             sway_config,
             wayland_display: Some(socket_name.clone()),
+            nested: true,
         };
         Self::wait_for_socket(&socket_path)?;
 
@@ -683,6 +804,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn local_desktop_detector_matrix_linux() {
         for ah_server_local in [false, true] {
             for display_present in [false, true] {
@@ -714,6 +836,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn chromium_flags_keep_user_facing_browser_sandboxed() {
         let session = DisplaySession::for_test_wayland("wayland-test-9");
         let flags = session.chromium_flags();
@@ -726,6 +849,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn electron_automation_flags_pair_no_zygote_with_no_sandbox() {
         let session = DisplaySession::for_test_wayland("wayland-test-10");
         let flags = session.electron_automation_flags_for_environment(true);
@@ -735,6 +859,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn detached_child_env_reuses_socket_without_owning_compositor() {
         let session = DisplaySession::for_test_wayland("wayland-test-11");
         let detached = session.detached_child_env();

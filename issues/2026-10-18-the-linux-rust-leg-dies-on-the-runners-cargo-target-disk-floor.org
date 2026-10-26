@@ -1,0 +1,124 @@
+#+TITLE: The x86_64-linux Rust leg dies when a runner's cargo-target dir is under the 20 GiB floor (NOT missing provisioning)
+
+* Issue
+  :PROPERTIES:
+  :status: open -- a pre-job escalation landed; the periodic half is still unaddressed
+  :recorded: 2026-10-18
+  :corrected: 2026-10-20, 2026-10-26
+  :observed_in: promotion PR #658, run 39015460706 (gpu-server-002)
+  :area: self-hosted runner disk, scripts/check-test-resource-guard.sh
+  :END:
+
+* Correction first
+
+  This note was filed as "gpu-server-002 is not provisioned for the Rust test leg", blaming
+  three missing capabilities. *That was wrong, and the file has been renamed.* The three
+  bullets I quoted --
+
+  #+begin_example
+  - FS snapshots daemon: Not running
+  - Passwordless sudo: Not available (some setup commands need sudo)
+  - Test filesystems: Not fully configured (snapshot tests may skip)
+  #+end_example
+
+  -- are INFORMATIONAL and appear on *both* runners. =gpu-server-001= prints the same three
+  as =⚠️= warnings and runs the whole suite (run 39246155416: 17418 tests, 157/157 for
+  ah-plugin-host). They are not why anything failed.
+
+  The real reason =check-test-environment= exited 2 on =gpu-server-002=:
+
+  #+begin_example
+  disk-preflight: Cargo target directory=/var/lib/github-runner-work/agent-harbor-001/
+      /.cache/ah/cargo-target/e67152787ec683f4 free=13GiB required=20GiB
+  ERROR: refusing to start the test suite — not enough free disk space.
+  required:  20 GiB  (AH_TEST_MIN_FREE_DISK_GB=20)
+  #+end_example
+
+  Thirteen gibibytes against a twenty gibibyte floor. The guard was doing its job, and its
+  own message says why it is worth doing:
+
+  #+begin_quote
+  A suite started here would not fail with this message. It would fail with a truncated rustc
+  object file, an opaque linker error, or a missing log.
+  #+end_quote
+
+  Which is almost certainly the same family as the =ld returned 139= (SIGSEGV) seen in
+  =Sandbox isolation= on run 39134145983: a build dying of resource exhaustion rather than of
+  anything in the code.
+
+* Why it still matters
+
+  The gate's result depends on how much disk the runner that picks up the job happens to have,
+  and the failure reads as a red required check indistinguishable at a glance from a test
+  failure. The same thing has now bitten this promotion on three hosts:
+
+  | host            | symptom                                                     |
+  |-----------------+-------------------------------------------------------------|
+  | gpu-server-002  | guard refused: 13 GiB free against a 20 GiB floor           |
+  | m3 (darwin leg) | "No space left on device"; later the same guard, exit 78    |
+  | ephemeral guest | =ld returned 139= mid-link, the shape the guard warns about |
+
+  On m3 the cargo-target cache refilled to ~200 GiB within hours, twice, so this is a steady
+  state rather than an incident.
+
+* Expected
+
+  Something that keeps the floor met without a human: a scheduled =sweep-cargo-target
+  --free-floor-gb=N= on the runner hosts, or a pre-job step in the workflow. The repository
+  already ships the sweeper; nothing invokes it periodically.
+
+  Failing that, the guard's message is good and should stay -- refusing early is much cheaper
+  than the truncated-object-file failure it prevents.
+
+* What landed, and the second correction (2026-10-26)
+
+  The =Expected= section above asks for "a scheduled =sweep-cargo-target --free-floor-gb=N=
+  on the runner hosts, or a pre-job step in the workflow". *The pre-job step already
+  existed when that was written* -- =.github/workflows/ci.yml=, "Keep the Cargo target root
+  above the suite's disk floor", at =--free-floor-gb=40= -- and it was not enough. That is
+  the new information, and it would have been missed by implementing exactly what this file
+  recommended.
+
+  Measured on the darwin leg of run 39466852231 (=agent-harbor-001=):
+
+  | time     | event                                                      | free   |
+  |----------+------------------------------------------------------------+--------|
+  | 20:27:11 | sweep: "28GiB free < 40GiB floor -- escalating"            | 28 GiB |
+  | 20:27:15 | reclaimed 4 GiB over 239 paths; floor NEVER met             | 32 GiB |
+  | 20:28-44 | Extras, SQLCipher, plugin-host, compilation                 | -13 GiB |
+  | 20:44:57 | library-unit pre-flight: free=19GiB required=20GiB, exit 78 | 19 GiB |
+
+  Two defects, not one:
+
+  1. *The sweep cannot reach the pool the space is in.* =sweep-cargo-target.sh= prunes only
+     =incremental/=, deliberately -- staleness in =deps/= cannot be inferred from mtime. On
+     a CI runner =incremental/= is the small pool, so the sweep reclaimed 4 GiB against a
+     12 GiB shortfall. =deps/= holds the bulk (a measured 239 GB of a 289 GB root) and only
+     =scripts/sweep-cargo-deps.sh= can reach it, through cargo-sweep's fingerprint graph.
+     =sweep-cargo-deps= was wired into *no workflow at all*.
+
+  2. *Missing the floor was silent.* The step ended in =|| true=, so "floor never met" was
+     a log line nothing read. The leg then spent 33 minutes and produced no test verdict,
+     and the gate read as "the darwin tests failed" rather than "the runner is full" --
+     the same shape as the =lint= timeout, where a required gate never got to speak.
+
+  The step now escalates to =just sweep-cargo-deps --apply= when the incremental sweep
+  leaves the root under the floor, reports its postcondition either way, and emits a
+  =::warning::= naming exit 78 when the floor is still unmet. It never fails: between the
+  suite's floor (20) and the step's (40) a suite can still pass, so failing there would turn
+  a recoverable run red. When free space cannot be read at all it reports =unknown= and does
+  NOT escalate -- a sweep must not delete on a measurement it does not have.
+
+  Branch =agents= 799b5e3206, promotion branch 949580f218.
+
+** Still open
+
+   The periodic half. This is a pre-job step, so it only helps a runner that is already
+   picking up a job; the "~200 GiB within hours, twice" steady state recorded above is
+   still unmanaged between jobs. A timer on the runner hosts is a host-provisioning change,
+   outside this repository.
+
+   Also unverified: how much =sweep-cargo-deps --apply= actually reclaims on a CI runner.
+   Its header measures 93.01 GiB at =--days 14= on a 371 GiB root, but that figure is from a
+   developer workstation, and a runner whose checkout path is stable may hold far fewer dead
+   workspace ids. The first run to escalate will print the number.

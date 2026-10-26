@@ -109,6 +109,24 @@ struct ReviewRun {
     run_dir: PathBuf,
 }
 
+/// `ah review` runs the compiled `review` workflow
+/// (`ah-lib/dist/workflows/review.js`), which `just build-loop-driver` builds
+/// and `just test-rust-package ah-cli` builds first. Without it every accepted
+/// cell fails inside `ah` ("No workflow named 'review'"), which reads as
+/// a guard regression. Fail on the missing prerequisite instead, by name —
+/// never skip: a skip here would pass the over-refusal guard untested.
+fn require_compiled_review_workflow() {
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ah-lib/dist/workflows/review.js");
+    assert!(
+        script.is_file(),
+        "{} is missing: the review workflow scripts are not built. Run \
+         `just build-loop-driver`, or run this suite with `just test-rust-package ah-cli`, \
+         which builds them first.",
+        script.display()
+    );
+}
+
 /// Drive `ah review codebase --dry-run` with an explicit `--output-dir` so the
 /// run directory doubles as a side-effect probe: the dispatcher creates it
 /// immediately after `validate_review_configuration`, and creates nothing at
@@ -231,6 +249,7 @@ fn review_refuses_vm_selectors_when_the_sandbox_is_disabled() {
 
 #[test]
 fn review_accepts_vm_selectors_with_a_vm_reviewer_sandbox() {
+    require_compiled_review_workflow();
     let log = create_test_log("vm-selectors-accepted-with-vm-sandbox");
     let _failure_log = FailureLog(log.clone());
     let repo = seed_repo();
@@ -264,6 +283,7 @@ fn review_accepts_vm_selectors_with_a_vm_reviewer_sandbox() {
 /// accepting them.
 #[test]
 fn review_keeps_accepting_starting_point_modes_on_the_local_sandbox() {
+    require_compiled_review_workflow();
     let log = create_test_log("starting-point-modes-accepted-on-local-sandbox");
     let _failure_log = FailureLog(log.clone());
     let repo = seed_repo();

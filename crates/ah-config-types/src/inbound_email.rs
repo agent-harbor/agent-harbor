@@ -32,6 +32,16 @@
 //!   [`DEFAULT_ADAPTER_REQUESTS_PER_MINUTE`]); requests without a usable
 //!   signature header keep the per-client-IP limit.
 //!
+//! Two more keys govern the login mailboxes users set up through
+//! `/api/v1/login-mailboxes` (`Email-Login-Link-Forwarding.md` § "Production
+//! Login-Mailbox Entry Point"):
+//!
+//! * `inbound-email.login-sender-profiles` — deployment-defined sender
+//!   profiles ([`LoginSenderProfileConfig`]) a pending login may name, besides
+//!   the built-in ones;
+//! * `inbound-email.max-login-mailboxes-per-user` — the per-user cap (default
+//!   [`DEFAULT_MAX_LOGIN_MAILBOXES_PER_USER`]).
+//!
 //! Self-hosted deployments may instead (or also) have the server poll a
 //! dedicated catch-all mailbox over IMAP: the `[inbound-email.imap]` table
 //! ([`InboundEmailImapConfig`]). Its password is a runtime secret
@@ -78,6 +88,17 @@ pub const MIN_ADAPTER_REQUESTS_PER_MINUTE: u32 = 1;
 
 /// Largest accepted `inbound-email.adapter-requests-per-minute`.
 pub const MAX_ADAPTER_REQUESTS_PER_MINUTE: u32 = 1_000_000;
+
+/// Default of `inbound-email.max-login-mailboxes-per-user`: how many login
+/// mailboxes one user may set up. It bounds `inbound_login_addresses`, which
+/// has no expiry of its own (`Communication-Channels.md` "Bounded growth").
+pub const DEFAULT_MAX_LOGIN_MAILBOXES_PER_USER: u64 = 50;
+
+/// Smallest accepted `inbound-email.max-login-mailboxes-per-user`.
+pub const MIN_MAX_LOGIN_MAILBOXES_PER_USER: u64 = 1;
+
+/// Largest accepted `inbound-email.max-login-mailboxes-per-user`.
+pub const MAX_MAX_LOGIN_MAILBOXES_PER_USER: u64 = 1000;
 
 /// Default of `inbound-email.imap.poll-interval-seconds`.
 pub const DEFAULT_IMAP_POLL_INTERVAL_SECONDS: u64 = 30;
@@ -236,6 +257,36 @@ impl InboundEmailImapConfig {
     }
 }
 
+/// One `[[inbound-email.login-sender-profiles]]` entry: a deployment-defined
+/// login sender profile (`Email-Login-Link-Forwarding.md` § "Production
+/// Login-Mailbox Entry Point", "Sender profiles"). A pending login on a login
+/// mailbox names a profile, never raw sender domains. The built-in profiles
+/// (`claude`, `openai`, `cursor`, `google-forwarding-confirmation`,
+/// `yahoo-forwarding-confirmation`, `proton-forwarding-confirmation`) cannot
+/// be redefined;
+/// `ah_credentials::login_sender_profiles` validates the entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct LoginSenderProfileConfig {
+    /// The profile name (lowercase, `[a-z0-9]` joined by single `-`).
+    ///
+    /// Key: `inbound-email.login-sender-profiles[].name`
+    pub name: String,
+
+    /// The authenticated (DKIM signing) sender domains the profile accepts,
+    /// matched exactly.
+    ///
+    /// Key: `inbound-email.login-sender-profiles[].sender-domains`
+    pub sender_domains: Vec<String>,
+
+    /// A substring the login mail's subject must contain.
+    ///
+    /// Key: `inbound-email.login-sender-profiles[].subject-contains`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject_contains: Option<String>,
+}
+
 /// The `[inbound-email]` configuration section.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -293,6 +344,23 @@ pub struct InboundEmailConfig {
     /// Key: `inbound-email.imap`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imap: Option<Box<InboundEmailImapConfig>>,
+
+    /// Deployment-defined login sender profiles, added to the built-in ones
+    /// (which cannot be redefined). Empty by default.
+    ///
+    /// Key: `inbound-email.login-sender-profiles`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login_sender_profiles: Option<Vec<LoginSenderProfileConfig>>,
+
+    /// How many login mailboxes one user may set up through
+    /// `/api/v1/login-mailboxes`. Between
+    /// [`MIN_MAX_LOGIN_MAILBOXES_PER_USER`] and
+    /// [`MAX_MAX_LOGIN_MAILBOXES_PER_USER`]; defaults to
+    /// [`DEFAULT_MAX_LOGIN_MAILBOXES_PER_USER`].
+    ///
+    /// Key: `inbound-email.max-login-mailboxes-per-user`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_login_mailboxes_per_user: Option<u64>,
 }
 
 impl InboundEmailConfig {
@@ -306,6 +374,22 @@ impl InboundEmailConfig {
             Err(format!(
                 "inbound-email.adapter-requests-per-minute must be between \
                  {MIN_ADAPTER_REQUESTS_PER_MINUTE} and {MAX_ADAPTER_REQUESTS_PER_MINUTE}, got {value}"
+            ))
+        }
+    }
+
+    /// The effective `max-login-mailboxes-per-user`, validated against its
+    /// bounds.
+    pub fn effective_max_login_mailboxes_per_user(&self) -> Result<u64, String> {
+        let value = self
+            .max_login_mailboxes_per_user
+            .unwrap_or(DEFAULT_MAX_LOGIN_MAILBOXES_PER_USER);
+        if (MIN_MAX_LOGIN_MAILBOXES_PER_USER..=MAX_MAX_LOGIN_MAILBOXES_PER_USER).contains(&value) {
+            Ok(value)
+        } else {
+            Err(format!(
+                "inbound-email.max-login-mailboxes-per-user must be between \
+                 {MIN_MAX_LOGIN_MAILBOXES_PER_USER} and {MAX_MAX_LOGIN_MAILBOXES_PER_USER}, got {value}"
             ))
         }
     }
@@ -442,6 +526,41 @@ mod tests {
             }))
             .is_err(),
             "To: is never a routing header"
+        );
+    }
+
+    #[test]
+    fn inbound_email_login_mailbox_keys() {
+        assert_eq!(
+            InboundEmailConfig::default().effective_max_login_mailboxes_per_user(),
+            Ok(DEFAULT_MAX_LOGIN_MAILBOXES_PER_USER)
+        );
+        let cfg: InboundEmailConfig = serde_json::from_value(serde_json::json!({
+            "max-login-mailboxes-per-user": 3,
+            "login-sender-profiles": [
+                { "name": "acceptance", "sender-domains": ["example.org"],
+                  "subject-contains": "Acceptance" },
+            ],
+        }))
+        .expect("kebab-case keys parse");
+        assert_eq!(cfg.effective_max_login_mailboxes_per_user(), Ok(3));
+        let profiles = cfg.login_sender_profiles.expect("profiles");
+        assert_eq!(profiles[0].name, "acceptance");
+        assert_eq!(profiles[0].sender_domains, ["example.org"]);
+        assert_eq!(profiles[0].subject_contains.as_deref(), Some("Acceptance"));
+        for out_of_range in [0, 1001] {
+            let cfg = InboundEmailConfig {
+                max_login_mailboxes_per_user: Some(out_of_range),
+                ..InboundEmailConfig::default()
+            };
+            assert!(cfg.effective_max_login_mailboxes_per_user().is_err());
+        }
+        assert!(
+            serde_json::from_value::<InboundEmailConfig>(serde_json::json!({
+                "login-sender-profiles": [{ "name": "x", "sender_domains": ["a.example"] }],
+            }))
+            .is_err(),
+            "unknown keys in a profile are refused"
         );
     }
 

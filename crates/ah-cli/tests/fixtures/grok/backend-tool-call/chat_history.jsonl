@@ -1,0 +1,5 @@
+{"type":"system","content":"You are a demo assistant."}
+{"type":"user","content":[{"type":"text","text":"Search the web for the demo project."}]}
+{"type":"backend_tool_call","kind":{"tool_type":"web_search","id":"ws_demo_1","status":"completed","action":{"type":"search","query":"demo project","sources":[{"type":"url","url":"https://example.invalid/demo"},{"type":"url","url":"https://example.invalid/demo/docs"}]}}}
+{"type":"reasoning","id":"rs_demo","summary":[],"encrypted_content":"opaque","status":"completed"}
+{"type":"assistant","content":"The demo project has a website and docs.","model_id":"grok-demo"}

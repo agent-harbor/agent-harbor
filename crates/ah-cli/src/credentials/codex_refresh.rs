@@ -68,6 +68,10 @@ pub async fn account_is_codex(config: &CredentialsConfig, identifier: &str) -> R
 
 /// Custody slots held in the fleet vault. The vault seals every object, so this
 /// backend never handles plaintext at rest.
+///
+/// The record is sealed exactly like any other vault service credential. The
+/// `SecretTier::TwoFactor` label applies to audit events only; it adds no storage
+/// protection and the vault does not read it (`specs/Codex-OAuth-Refresh.md`, § Tier label).
 pub struct VaultSlots {
     vault: Mutex<Vault>,
 }
@@ -261,6 +265,15 @@ pub async fn run_codex_refresh_with(
         write_account_credentials(config, &account, &auth, passphrase, None)
             .await
             .context("write the rotated tokens to the registry copy")?;
+        // The plan read from the fresh id token feeds selection's entitlement gate, so a
+        // downgrade or upgrade is seen on the next launch (MAS-AREQ6).
+        if let (Some(plan), Some(as_of)) = (record.plan.clone(), record.entitlement_checked_at) {
+            registry
+                .update_telemetry(&account.name, |t| t.observe_plan_tier(&plan, as_of))
+                .await
+                .context("record the plan in the account telemetry")?;
+            registry.save().await.context("save the account telemetry")?;
+        }
     }
 
     report(&account.name, &outcome, json)?;

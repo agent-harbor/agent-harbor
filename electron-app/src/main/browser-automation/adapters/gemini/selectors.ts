@@ -120,12 +120,16 @@ export const geminiSelectors = {
 export const geminiAuthSelectors = {
   /**
    * Selectors that indicate the user is logged in.
-   * Presence of any of these indicates authenticated state via Google Account.
+   *
+   * Only the fallback for frames that cannot evaluate scripts: on a real
+   * page `verifyLogin` classifies it in-page with `classifyGeminiLoginPage`
+   * (./login-check.ts), which requires the account control to name the
+   * account and no sign-in control to be present.
    */
   loggedIn: [
     // The account switcher carries an aria-label like
-    // "Google Account: Zahary Karadjov (zahary@gmail.com)". In the current UI
-    // this lives on an <a>, not a <button>, so match any element.
+    // "Google Account: Alex Example (alex.example@example.test)". In the current
+    // UI this lives on an <a>, not a <button>, so match any element.
     '[aria-label*="Google Account"]',
     'img[alt*="Google Account"]',
     // NOTE: [data-ogsr-up] was removed — it exists on Google pages regardless
@@ -141,6 +145,7 @@ export const geminiAuthSelectors = {
     'a[href*="ServiceLogin"]',
     'button:has-text("Sign in")',
     '[data-testid="sign-in-button"]',
+    '[data-test-id="sign-in-button"]',
   ],
 
   /**

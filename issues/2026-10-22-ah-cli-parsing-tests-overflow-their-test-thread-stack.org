@@ -1,0 +1,113 @@
+#+TITLE: ah-cli argument-parsing tests overflow their test thread's stack
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-10-22
+  :resolved: 2026-10-23
+  :observed_in: agent-harbor @ cb08e299f1 (credential-automation, merged from agents), 5a73abc796 and e7eeaa48a8; Linux, debug test profile, inside the dev shell and with plain cargo alike
+  :area: crates/ah-cli (clap command tree built in test threads): tests/cli_tests.rs, tests/agent_branch_cli.rs, tests/agent_enroll_parity_test.rs, tests/agent_followers_parity_test.rs, tests/standalone_binary_parity_test.rs, src completions/voice/task/review/agent_launchers unit tests
+  :END:
+
+* Observed
+
+  Every test that builds and parses the full =ah= clap command tree aborts
+  with =thread '<test>' has overflowed its stack= (SIGABRT), for example 16 of
+  the 17 tests of =ah-cli::cli_tests=. Full =just test-rust-package ah-cli=
+  runs in the dev shell:
+
+  | tree                     | passed | failed | overflows | skipped |
+  |--------------------------+--------+--------+-----------+---------|
+  | 8e18c43295 (2026-10-22)  |   4590 |     54 |         0 |      19 |
+  | cb08e299f1               |   4479 |    183 |       127 |      19 |
+  | e7eeaa48a8 (after M17)   |   4554 |    183 |       128 |      19 |
+
+  The overflowing tests are the parsing, parity, completions and help tests.
+  Of the other failures at e7eeaa48a8, all but one are cb08e299f1's too
+  (=backfill_names_stale_session_to_refresh= is new:
+  issues/2026-10-23-the-chat-history-stale-session-test-pushes-a-google-profile-the-m21-sync-policy-refuses.org).
+
+* Expected
+
+  The parsing tests pass, as they did on the trees before cb08e299f1.
+
+* When it started
+
+  The overflow predates M17, as first recorded here. It reproduces on a clean
+  checkout of cb08e299f1, both with
+  =AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --test cli_tests=
+  (16 of 17 SIGABRT) and with the sanctioned =just test-rust-package ah-cli=
+  (127 overflows). The 4590 passed / 54 failed run that was quoted as the
+  cb08e299f1 baseline had in fact been made on 8e18c43295, the branch head
+  between 10:42 and 12:51 that day; cb08e299f1 is the 13:54 merge of
+  =agents= that brought in further =credentials= options (among them
+  =import --from-browser=, 4db88aaeb1). The dev shell is not a factor: the
+  recipe sets nothing stack-related (no =RUST_MIN_STACK=), and an incremental
+  build needs the same stack as the recipe's =CARGO_INCREMENTAL=0= build.
+  M17 then added the =enroll= subcommand, and one more test
+  (=cli_tests::test_cli_review_multiplexer_help_lists_only_pane_capable_backends=)
+  overflowed.
+
+* Cause
+
+  In an unoptimized build clap's derive emits the builders of every inline
+  field of every variant of a =Subcommand= enum into the one
+  =augment_subcommands= function. Each builder call is a by-value move of an
+  =Arg=, so the function's stack frame grows by several KiB per argument. On
+  the path that builds the tree, =CredentialCommands::augment_subcommands= is
+  the largest frame, above =Commands::augment_subcommands= (499,712 bytes),
+  =Cli::augment_args= (90,112 bytes) and the deepest child
+  (=credentials email-forwarding agent-setup=). Its frame (the
+  =sub $N,%r11= stack-probe size in the prologue) and the stack the whole
+  parse needs (=RUST_MIN_STACK= bisection of one parsing test):
+
+  | tree                               | frame        | stack needed                |
+  |------------------------------------+--------------+-----------------------------|
+  | 8e18c43295                         | 978,944 B    | ~2,047,488 B (=cli_tests=)  |
+  | cb08e299f1                         | 1,036,288 B  | ~2,104,832 B (=cli_tests=)  |
+  | e7eeaa48a8                         | 1,069,056 B  | ~2,142,208 B (lib tests)    |
+  | e7eeaa48a8 + fix                   | 835,584 B    | ~1,905,664 B (lib tests)    |
+  | e7eeaa48a8 + fix, incremental      | 835,584 B    | ~1,905,664 B (lib tests)    |
+
+  A test thread gets 2,097,152 bytes by default
+  (<https://doc.rust-lang.org/std/thread/#stack-size>). The =ah= binary
+  itself parses on the 16 MiB entrypoint thread
+  (=ah_core::async_entrypoint::run_on_entrypoint_stack=), so only tests were
+  affected.
+
+* Resolution
+
+  The two largest inline variants of =CredentialCommands=, =import= (18
+  options) and =refresh= (12), take their options from their own
+  =#[derive(Args)]= structs (=ImportArgs=, =RefreshArgs=) through
+  =#[command(flatten)]=, the pattern =enroll= already uses. clap then builds
+  those options in each struct's own =augment_args= frame, which returns
+  before the next variant is built, and the =augment_subcommands= frame drops
+  to 835,584 bytes. The command line and its help are unchanged. The
+  overflowing tests are the regression tests: they pass again, unchanged.
+
+  After merging =agents= (51ca10de5e plus this change), =just
+  test-rust-package ah-cli= gives 4723 passed, 56 failed, 19 skipped, with no
+  stack overflow, and =cli_tests= needs ~1,902,592 bytes. =agents= meanwhile
+  moved the whole-CLI lib unit tests onto the entrypoint stack
+  (=crate::on_ah_main_stack=, bfd94631cb, for Windows' larger frames); the
+  integration tests (=cli_tests=, the parity tests, =agent_branch_cli=) still
+  parse on the test thread, which is what this change keeps within budget.
+
+  The margin is now about 190 KiB. Every option added inline to a large
+  =Subcommand= enum spends it again; a large new variant should take its
+  options from an =Args= struct from the start.
+
+* To reproduce (before the fix)
+
+  #+begin_src sh
+  # inside the dev shell
+  just test-rust-package-focused ah-cli --test cli_tests
+  #+end_src
+
+* Related
+
+  - issues/2026-10-22-parsing-the-whole-ah-cli-overflows-a-debug-test-threads-2-mib-stack.org
+    (the same limit, crossed earlier on the =account-limits= branch).
+  - issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org
+    (the same 2 MiB budget, for server tasks).

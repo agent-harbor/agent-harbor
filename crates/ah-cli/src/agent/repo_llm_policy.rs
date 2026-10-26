@@ -34,8 +34,10 @@ use std::path::{Path, PathBuf};
 use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
 use ah_config_types::sandbox_profiles::ConfigLayerView;
 use ah_credentials::config::{
-    ConfiguredAccount, EffectiveRepoLlmPolicy, GovernedRepo, RepoPolicyLayer,
+    ConfiguredAccount, DisjointRepoPolicyKind, EffectiveRepoLlmPolicy, GovernedRepo,
+    RepoPolicyLayer,
 };
+use ah_credentials::remote_policy::PortableRepoLlmPolicy;
 use ah_credentials::routing::{
     manager_llm_policy_from_views, repo_policy_layers_from_views, routing_layers_from_views,
 };
@@ -271,7 +273,11 @@ pub async fn launch_policy_inputs(
     let Some(workspace) = ah_core::workspace::detect_workspace(start) else {
         return Ok(None);
     };
-    let root = workspace.root.clone();
+    // In the ordinary spelling, as every path this module compares
+    // ([`canonical`]): `detect_workspace` canonicalizes with
+    // `std::fs::canonicalize`, which spells a Windows root `\\?\C:\…`, and
+    // the root is reported as the session's (`LaunchRepoPolicy::session_root`).
+    let root = canonical(&workspace.root);
     let config_root = config_core::paths::discover_repo_root(start).unwrap_or(start.to_path_buf());
     let config = crate::config::load_config(Some(&config_root.to_string_lossy()), None, None)
         .context("loading the configuration that carries repository LLM policy")?;
@@ -345,6 +351,23 @@ pub async fn launch_policy_inputs(
         // a line of `accounts.toml`.
         Err(_) => Vec::new(),
     };
+    // SDS7: every custom provider the configuration defines
+    // (`[llm-providers.<id>]`) is an account too (`custom:<id>`), so a
+    // policy naming one can be satisfied by the self-hosted model. A
+    // malformed `[llm-providers]` table adds none and is reported.
+    let custom = ah_config_types::custom_llm_providers::CustomLlmProviders::from_layers(
+        base.iter()
+            .map(|layer| (layer.scope.tag.as_str(), layer.scope.tier, &layer.document)),
+    )
+    .unwrap_or_else(|error| {
+        tracing::warn!(error = %error, "ignoring an invalid [llm-providers] configuration");
+        Default::default()
+    });
+    for ignored in custom.ignored() {
+        tracing::warn!(target: "ah_audit", "{ignored}");
+    }
+    let configured_accounts =
+        ah_credentials::routing::with_custom_provider_accounts(configured_accounts, custom.ids());
 
     let inputs = RepoLlmPolicyInputs {
         workspace_repositories,
@@ -441,6 +464,55 @@ pub async fn resolve_launch_repo_policy(
     }
 }
 
+/// Resolve the repository LLM policy of a **remote-mode** launch in `start`
+/// in the portable form its capture session carries to the remote LLM proxy
+/// host (RLP-AREQ6, decision Q35 of
+/// `specs/Remote-LLM-Proxy-Account-Selection.md` § The portable policy).
+///
+/// The governed repositories and their constraints are resolved exactly as
+/// for a local launch ([`resolve_launch_repo_policy`]), but whether an
+/// account satisfies them is the proxy host's to decide over its own
+/// accounts: a device with no permitted account of its own (or none at all)
+/// still sends the policy. What does not depend on accounts still fails
+/// here: providers that do not intersect, an unmatched repository under
+/// `default-unmatched-policy = "deny"`, an invalid routing rule.
+///
+/// `Ok(None)` outside a workspace, or when the governed repositories
+/// restrict nothing.
+pub async fn resolve_launch_remote_policy(
+    start: &Path,
+    credentials_config: &CredentialsConfig,
+) -> anyhow::Result<Option<PortableRepoLlmPolicy>> {
+    let Some((_, inputs)) = launch_policy_inputs(
+        start,
+        credentials_config,
+        Vec::new(),
+        SessionRole::Implementation,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let resolutions = match resolve_session_llm_policy(&inputs, None, None) {
+        Ok(session) => session.policy.repositories,
+        Err(ContractError::DisjointRepositoryLlmPolicy(error))
+            if error.kind == DisjointRepoPolicyKind::NoPermittedAccount =>
+        {
+            error.repositories
+        }
+        Err(error) => {
+            return Err(anyhow::Error::new(error)).with_context(|| {
+                format!(
+                    "the repositories visible from {} have no LLM provider or policy in common",
+                    start.display()
+                )
+            });
+        }
+    };
+    let policy = PortableRepoLlmPolicy::from_resolutions(&resolutions);
+    Ok(policy.restricts().then_some(policy))
+}
+
 /// How `ah manager run` launches its Manager agent (`RAR-AREQ5`).
 #[derive(Debug)]
 pub enum ManagerLaunch {
@@ -532,6 +604,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn t_member_layers_sit_below_the_invocation_scopes() {
         use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
         let view = |tag: &str| ConfigLayerView {
@@ -577,7 +650,9 @@ mod tests {
     /// `<session-root>/.ah-parked/`; `resolve_account` then selects within the
     /// policy.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_launch_policy_governs_visible_members_and_excludes_parked_ones() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use crate::agent::account_resolution::{
             AccountResolutionConfig, ResolvedCredentials, resolve_account,
         };
@@ -669,6 +744,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: Some(resolved.policy().clone()),
             live_session_counts: Default::default(),
+            limit_snapshots: crate::agent::account_resolution::no_limit_snapshots(),
             persisted_affinity: None,
         };
         match resolve_account(&credentials, &resolution).await.expect("resolves") {
@@ -685,6 +761,98 @@ mod tests {
         let elsewhere = tempfile::tempdir().expect("elsewhere");
         assert!(
             resolve_launch_repo_policy(elsewhere.path(), &credentials)
+                .await
+                .expect("no workspace")
+                .is_none()
+        );
+    }
+
+    /// RLP-AREQ6, decision Q35: in remote mode the device sends the governed
+    /// repositories' constraints whatever accounts it has — here none, where
+    /// a local launch fails closed — and the proxy host's evaluation of them
+    /// admits exactly its permitted accounts. What does not depend on
+    /// accounts (providers that do not intersect) still fails on the device.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_remote_launch_policy_is_sent_whatever_accounts_the_device_has() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let log = ah_credentials::test_utils::TestLog::new(
+            "test_remote_launch_policy_is_sent_whatever_accounts_the_device_has",
+        );
+        let ah_home = tempfile::tempdir().expect("ah home");
+        std::env::set_var("AH_HOME", ah_home.path());
+        let workspace = tempfile::tempdir().expect("workspace");
+        let root = dunce::canonicalize(workspace.path()).expect("canonical root");
+        for (id, policy) in [
+            (
+                "repo-company-a",
+                Some(
+                    "[repo.llm-policy]\nallowed-providers = [\"anthropic\"]\n\
+                     allowed-accounts = [\"company-a-claude\"]\n",
+                ),
+            ),
+            ("repo-shared-oss", None),
+        ] {
+            std::fs::create_dir_all(root.join(id).join(".git")).expect("member");
+            if let Some(policy) = policy {
+                write(&root.join(id).join(".agents/config.toml"), policy);
+            }
+        }
+        // The device holds no account at all.
+        let credentials = CredentialsConfig {
+            ah_home_override: Some(ah_home.path().to_path_buf()),
+            ..CredentialsConfig::default()
+        };
+        let start = root.join("repo-company-a");
+        let local = resolve_launch_repo_policy(&start, &credentials)
+            .await
+            .expect_err("a local launch without a permitted account fails closed");
+        log.append(format!("local: {local:#}"));
+
+        let portable = resolve_launch_remote_policy(&start, &credentials)
+            .await
+            .expect("the remote policy resolves")
+            .expect("it restricts");
+        log.append(format!("portable: {portable:?}"));
+        let ids: Vec<&str> = portable.repositories.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["repo-company-a", "repo-shared-oss"]);
+        assert_eq!(
+            portable.repositories[0].account_sets,
+            vec![vec!["company-a-claude".to_string()]]
+        );
+        // The proxy host's accounts decide.
+        let proxy_host = [
+            ConfiguredAccount::new(
+                "claude",
+                "company-a-claude",
+                Some(ah_credentials::config::UpstreamLlmProvider::Anthropic),
+            ),
+            ConfiguredAccount::new(
+                "claude",
+                "personal-claude",
+                Some(ah_credentials::config::UpstreamLlmProvider::Anthropic),
+            ),
+        ];
+        let effective = portable.evaluate(&proxy_host).expect("permitted on the proxy host");
+        assert_eq!(effective.permitted_accounts, vec![proxy_host[0].clone()]);
+
+        // Providers that do not intersect fail on the device.
+        write(
+            &root.join("repo-shared-oss/.agents/config.toml"),
+            "[repo.llm-policy]\nallowed-providers = [\"openai\"]\n",
+        );
+        let error = resolve_launch_remote_policy(&start, &credentials)
+            .await
+            .expect_err("no common provider");
+        assert!(
+            format!("{error:#}").contains("disjoint-repository-llm-policy"),
+            "{error:#}"
+        );
+
+        // Outside any workspace no policy is sent.
+        let elsewhere = tempfile::tempdir().expect("elsewhere");
+        assert!(
+            resolve_launch_remote_policy(elsewhere.path(), &credentials)
                 .await
                 .expect("no workspace")
                 .is_none()
@@ -749,7 +917,9 @@ mod tests {
     /// and `.ah-parked/<repo-id>` use), including a nested member, and the
     /// membership entry's own `llm-policy` restricts its repository.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_launch_policy_keys_members_by_membership_id_and_honours_membership_policy() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = ah_credentials::test_utils::TestLog::new(
             "test_launch_policy_keys_members_by_membership_id_and_honours_membership_policy",
         );
@@ -822,7 +992,9 @@ mod tests {
     /// `[manager_agent.llm-policy]` permits — and launches on the workspace
     /// itself once the workspace is compatible.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_manager_run_triages_a_disjoint_workspace_from_its_manifest_only() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = ah_credentials::test_utils::TestLog::new(
             "test_manager_run_triages_a_disjoint_workspace_from_its_manifest_only",
         );
@@ -926,6 +1098,7 @@ mod tests {
     /// provider, and through a browser profile named after a permitted account
     /// when the governed repositories restrict accounts.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_ask_expert_respects_repository_policy() {
         use crate::cloud_coding::{ChatService, check_ask_expert_repo_policy};
         use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};

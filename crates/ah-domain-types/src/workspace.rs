@@ -30,9 +30,11 @@
 //! - `AGENTHARBORFS_FUSE_MOUNT_POINT`: Override the FUSE mount point directly
 //! - `AH_HOME`: Override the base directory for local state/databases
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -52,7 +54,52 @@ pub fn is_dev_mode() -> bool {
 ///
 /// Returns the absolute path to the git worktree root directory,
 /// or `None` if not in a git repository.
+///
+/// # Why this is memoized
+///
+/// The answer costs a `git rev-parse --show-toplevel` — a process spawn and
+/// roughly 15 ms. In dev mode it is on the path of *every* state path Agent
+/// Harbor resolves ([`ah_state_base_dir`] appends the worktree suffix), which
+/// includes the crash-recovery sweep at the start of every `ah` invocation,
+/// so an uncached call shows up as startup latency in a tool a user runs
+/// hundreds of times a day.
+///
+/// The result is cached per working directory, because that is the only
+/// input `git rev-parse` has: two directories can be in different worktrees,
+/// but one directory's worktree root does not change inside a process's
+/// lifetime in any way Agent Harbor supports (a `git init` under a path a
+/// long-lived process has already resolved would need that process restarted
+/// anyway). The cache is per process and is never persisted.
 pub fn detect_workspace_root() -> Option<PathBuf> {
+    // Without a working directory there is no cache key, so the question is
+    // asked every time — and `git rev-parse` would be answering about a
+    // directory we cannot name either.
+    let Some(cwd) = std::env::current_dir().ok() else {
+        return git_toplevel();
+    };
+    let cache = WORKTREE_ROOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    // A poisoned lock means another thread panicked mid-insert; the map is
+    // still a valid memo, so it is recovered rather than giving up the cache.
+    if let Some(cached) =
+        cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&cwd).cloned()
+    {
+        return cached;
+    }
+    let root = git_toplevel();
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(cwd, root.clone());
+    root
+}
+
+/// The memo [`detect_workspace_root`] keeps, keyed by the working directory
+/// the answer was read for.
+static WORKTREE_ROOTS: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+
+/// Ask git for the current worktree root. The uncached half of
+/// [`detect_workspace_root`].
+fn git_toplevel() -> Option<PathBuf> {
     std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .output()
@@ -385,6 +432,80 @@ pub fn get_default_fuse_runtime_dir() -> PathBuf {
     DaemonPaths::default().fuse_runtime_dir()
 }
 
+/// The per-user directory Agent Harbor keeps its own host state under, as
+/// `specs/State-Persistence.md` resolves it:
+///
+/// 1. `AH_HOME`, when it is set to a non-empty path (an explicit override,
+///    used as-is and never worktree-isolated: the caller said where);
+/// 2. the platform default — `${XDG_STATE_HOME:-~/.local/state}/agent-harbor`
+///    on Linux, `~/Library/Application Support/agent-harbor` on macOS,
+///    `%LOCALAPPDATA%\agent-harbor` on Windows — with the dev-mode worktree
+///    suffix ([`get_worktree_suffix`]) appended, so two worktrees never share
+///    one state directory.
+///
+/// `None` when the platform's home (or `%LOCALAPPDATA%`) is not set: an empty
+/// base would turn every `base.join(…)` into a path relative to the process's
+/// working directory, which is never what a state path means. This is the one
+/// resolver; `ah_local_db::DatabaseConnection::default_base_dir` is its
+/// database-facing wrapper, and [`ah_run_dir`] its runtime-state one.
+#[must_use]
+pub fn ah_state_base_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("AH_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(home));
+    }
+    let base = platform_state_base_dir()?;
+    Some(match get_worktree_suffix() {
+        Some(suffix) => base.join(suffix),
+        None => base,
+    })
+}
+
+/// The platform state base of [`ah_state_base_dir`], before worktree
+/// isolation and without the `AH_HOME` override.
+fn platform_state_base_dir() -> Option<PathBuf> {
+    fn non_empty(key: &str) -> Option<PathBuf> {
+        std::env::var_os(key).filter(|value| !value.is_empty()).map(PathBuf::from)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let state = non_empty("XDG_STATE_HOME")
+            .or_else(|| non_empty("HOME").map(|home| home.join(".local").join("state")))?;
+        Some(state.join("agent-harbor"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Some(
+            non_empty("HOME")?
+                .join("Library")
+                .join("Application Support")
+                .join("agent-harbor"),
+        )
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(non_empty("LOCALAPPDATA")?.join("agent-harbor"))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Some(non_empty("HOME")?.join(".agent-harbor"))
+    }
+}
+
+/// The directory holding Agent Harbor's **runtime** state for this user: the
+/// state that describes processes that are running right now and is
+/// meaningless once they are gone — the crash-recovery process leases
+/// (`run/leases/<session_id>.json`) and the recorders' background-process
+/// control sockets (`run/background/<session_id>.sock`), both specified in
+/// `specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees".
+///
+/// It is `run/` under [`ah_state_base_dir`], so an `AH_HOME` that isolates a
+/// test (or a second installation) isolates these too — without which a test
+/// would reap another test's, or the developer's own, live session.
+#[must_use]
+pub fn ah_run_dir() -> Option<PathBuf> {
+    Some(ah_state_base_dir()?.join("run"))
+}
+
 /// Get the default log directory for the current platform and mode.
 ///
 /// This is a convenience function that uses `DaemonPaths::default().log_dir()`.
@@ -395,6 +516,38 @@ pub fn get_default_log_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `detect_workspace_root` asks git once per working directory and
+    /// serves every later call for that directory from its memo.
+    ///
+    /// In dev mode this is on the path of every state path Agent Harbor
+    /// resolves — including the crash-recovery sweep that runs at the start
+    /// of every `ah` invocation — so an uncached call is ~15 ms of startup
+    /// latency per resolution. The memo is proved by planting an answer
+    /// `git rev-parse` could never give and seeing it come back.
+    #[test]
+    fn test_detect_workspace_root_is_memoized_per_directory() {
+        let cwd = std::env::current_dir().expect("a working directory");
+        let real = detect_workspace_root();
+        let cache = WORKTREE_ROOTS.get().expect("the memo exists after the first call");
+        assert_eq!(
+            cache.lock().expect("memo").get(&cwd).cloned(),
+            Some(real.clone()),
+            "the answer is memoized under the directory it was read for"
+        );
+
+        let planted = PathBuf::from("/planted/by/the/test");
+        cache.lock().expect("memo").insert(cwd.clone(), Some(planted.clone()));
+        assert_eq!(
+            detect_workspace_root(),
+            Some(planted),
+            "a second call for the same directory is served from the memo, not from a new \
+             `git rev-parse`"
+        );
+
+        // Leave the real answer behind: other tests in this process read it.
+        cache.lock().expect("memo").insert(cwd, real);
+    }
 
     #[test]
     fn test_path_hash_deterministic() {

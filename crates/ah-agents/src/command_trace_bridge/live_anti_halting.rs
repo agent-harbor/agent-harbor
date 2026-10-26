@@ -153,10 +153,11 @@
 //!   the conclusion. When no transport is installed, or it cannot complete the
 //!   takeover cleanly, the conclusion is published on the queue as a `monitor`
 //!   delivery instead — the safe degradation, so nothing is dropped and the
-//!   agent's call never hangs. No transport is installed until Agent
-//!   Notification Channel M11 phase 2b builds one (nothing interposes between
-//!   the agent and its command yet), so today the queue degradation is the
-//!   path every in-band conclusion takes; see [`CommandTakeover`]. The
+//!   agent's call never hangs. The recorder installs `ah-command-relay`'s
+//!   transport ([`crate::command_trace_bridge::relay_takeover::RelayTakeover`], Agent Notification
+//!   Channel M11 phase 2b) for a session whose agent's harness it was
+//!   verified against ([`LiveAntiHaltingSetup::takeover_interposition`]); see
+//!   [`CommandTakeover`]. The
 //!   monitor's tick is also the auto-termination watchdog of the trees it has
 //!   taken over (`[anti_halting.interactive_background] timeout`), and session
 //!   end terminates the rest.
@@ -184,10 +185,17 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ah_command_trace_proto::{Request, UNATTRIBUTED_COMMAND_ID};
+// What a command is: the selection shared with the command-trace shim, which
+// applies it at spawn time for the takeover transport.
+pub use ah_command_trace_proto::command_selection::invokes_shell_command;
+use ah_command_trace_proto::command_selection::{
+    agent_internal_shell, env_value, is_package_script, is_shell_image,
+};
 use ah_command_trace_server::anti_halting::{
-    AntiHaltingConfig, AntiHaltingEvent, AntiHaltingMonitor, BroadcastEventEmitter, CommandLaunch,
-    EventEmitter, ForegroundDeliveryCapability, HangAction, LadderEventForwarder, MonitorClock,
-    ProcessTimeouts, RecoveryAction, ResolvedDelivery, StallIncident,
+    AntiHaltingConfig, AntiHaltingEvent, AntiHaltingMonitor, BehaviourEventForwarder,
+    BroadcastEventEmitter, CommandLaunch, EventEmitter, ForegroundDeliveryCapability, HangAction,
+    LadderEventForwarder, MonitorClock, ProcessTimeouts, RecoveryAction, ResolvedDelivery,
+    StallIncident, TestResult,
 };
 use ah_hang_diag::{HangDiagnosticEngine, StallConclusion, StallDelivery};
 use ah_notification_routing::AntiHaltingChannel;
@@ -200,6 +208,17 @@ use tracing::{debug, info, warn};
 /// concurrently; the bound keeps a runaway fan-out from turning into as many
 /// monitors (and diagnoses).
 pub const DEFAULT_MAX_LIVE_COMMANDS: usize = 64;
+
+/// The harnesses whose tool-call contract — what a tool call waits for, and
+/// what the harness does to the command's process group — the takeover
+/// transport (`ah-command-relay`) was verified against, from their sources
+/// (`specs/Agent-Anti-Halting.md` § "What each harness waits for"): Claude
+/// Code's Bash tool (2.1.272), Codex's unified exec (6b991972c5), Gemini CLI's
+/// shell service (0.66.0-nightly), opencode's shell tool (1.19.0) and Goose's
+/// developer shell (1.55.0). A session recording another agent runs its
+/// commands without the relay.
+pub const TAKEOVER_VERIFIED_HARNESSES: &[&str] =
+    &["claude_code", "codex", "gemini_cli", "opencode", "goose"];
 
 /// The most command output queued between the shim's connections and the
 /// monitor task. Output is a progress signal and the output guard's input,
@@ -262,21 +281,6 @@ const COMMAND_SUPERVISOR_ARGUMENT: Option<&str> =
 #[cfg(not(unix))]
 const COMMAND_SUPERVISOR_ARGUMENT: Option<&str> = None;
 
-/// Shells whose command-string invocation is the unit a live monitor watches.
-const SHELLS: &[&str] = &[
-    "sh",
-    "bash",
-    "zsh",
-    "dash",
-    "ksh",
-    "mksh",
-    "ash",
-    "fish",
-    "pwsh",
-    "powershell",
-    "cmd",
-];
-
 /// The seam the live monitor drives to perform an `auto_background` takeover.
 ///
 /// A conclusion resolved to [`StallDelivery::InBand`] means the hung foreground
@@ -289,17 +293,20 @@ const SHELLS: &[&str] = &[
 /// monitor drives it through this trait and then adopts the surviving tree
 /// into its [`BackgroundProcessManager`], so snapshot / send-keys / kill work.
 ///
-/// **No transport is installed yet** — it is Agent Notification Channel M11
-/// phase 2b. Today the agent's foreground command runs on the agent's own
-/// pipes (or output file) and no Agent Harbor process interposes between the
-/// agent and the command, so nothing can yet hand the monitor a detached,
-/// PTY-backed tree; [`LiveCommands::deliver_in_band`] therefore degrades every
-/// in-band conclusion to `monitor` delivery on the queue — the agent's call is
-/// never left hanging and the process is never left half-detached. Phase 2b
-/// implements this trait (see `specs/Agent-Anti-Halting.md` § "Interactive
-/// Process Background Management" → "Implementation" for what each surveyed
-/// harness waits for) and installs it with
-/// [`LiveAntiHaltingSetup::with_takeover`]; the delivery logic does not change.
+/// **The production transport** is `ah-command-relay`'s
+/// ([`crate::command_trace_bridge::relay_takeover::RelayTakeover`], Agent Notification Channel M11
+/// phase 2b): the command-trace shim runs every command the agent starts
+/// under a relay, whose keeper runs the command in a session of its own on
+/// descriptors it relays to the agent's, so that at a takeover it can hand
+/// them to the recorder while the relay returns the block with exit 130
+/// (`specs/Agent-Anti-Halting.md` § "Interactive Process Background
+/// Management" → "Implementation", with what each surveyed harness waits for).
+/// The recorder installs it with [`LiveAntiHaltingSetup::with_takeover`];
+/// without one (no relay binary, an agent whose harness the transport was not
+/// verified against, monitor mode), [`LiveCommands::deliver_in_band`]
+/// degrades every in-band conclusion to `monitor` delivery on the queue — the
+/// agent's call is never left hanging and the process is never left
+/// half-detached.
 ///
 /// # Contract
 ///
@@ -309,10 +316,11 @@ const SHELLS: &[&str] = &[
 ///   `max_concurrent`), so a successful detach is never followed by a refusal
 ///   that would leave the tree unowned.
 /// * `Ok` means the agent's tool call **has completed** with
-///   [`ah_background_proc::SYNTHETIC_EXIT_CODE`] and the rendered block, and
-///   the returned tree is running detached from the agent; the monitor then
-///   owns it (snapshot / send-keys / kill, auto-termination, session-end
-///   teardown).
+///   [`ah_background_proc::SYNTHETIC_EXIT_CODE`] and the rendered block, the
+///   command is running detached from the agent, and
+///   [`TakeoverRequest::reserve`] was called and accepted — so the monitor
+///   already owns the tree (snapshot / send-keys / kill, auto-termination,
+///   session-end teardown).
 /// * `Err` means nothing reached the agent and the command is still the
 ///   agent's foreground command, untouched; the monitor degrades to queue
 ///   delivery. A transport must never return `Err` after it has started
@@ -322,14 +330,10 @@ pub trait CommandTakeover: Send + Sync {
     /// surviving tree to adopt, or an error when the takeover cannot be
     /// completed cleanly (the caller then degrades to queue delivery, never
     /// leaving the agent's call hanging). See the trait's contract.
-    fn take_over(
-        &self,
-        request: TakeoverRequest<'_>,
-    ) -> Result<TakeoverOutcome, TakeoverUnavailable>;
+    fn take_over(&self, request: TakeoverRequest<'_>) -> Result<(), TakeoverUnavailable>;
 }
 
 /// What the monitor asks a [`CommandTakeover`] to detach.
-#[derive(Debug)]
 pub struct TakeoverRequest<'a> {
     /// The command-trace id (the root process's id) of the command.
     pub command_id: &'a str,
@@ -338,17 +342,28 @@ pub struct TakeoverRequest<'a> {
     /// The rendered `[AH-ANTI-HALT]` block the transport returns to the agent
     /// as the command's tool output.
     pub block: &'a ah_background_proc::AntiHaltBlock,
+    /// **Reserve ownership of the surviving tree**, with the terminal the
+    /// transport built for it.
+    ///
+    /// The transport must call this **after** it has the command's I/O but
+    /// **before** anything reaches the agent, and must abandon the takeover
+    /// (leaving the command exactly as it was) when it returns `Err`. That
+    /// ordering is what makes the monitor's "never half-detached" guarantee
+    /// hold: by the time the agent's call is released, the monitor already
+    /// holds the tree's containment handle, so adopting it cannot fail and no
+    /// detached command can end up in no manager.
+    #[cfg(unix)]
+    pub reserve:
+        &'a mut dyn FnMut(u32, Option<ah_background_proc::TerminalSession>) -> Result<(), String>,
 }
 
-/// The surviving tree a [`CommandTakeover`] hands back for the monitor to adopt.
-pub struct TakeoverOutcome {
-    /// The pid the surviving tree is now rooted at (the command's root; it keeps
-    /// running, reparented, detached from the agent).
-    pub root_pid: u32,
-    /// The recorder-owned terminal the tree now runs on, for snapshot /
-    /// send-keys; `None` when the takeover kept no interactive terminal.
-    #[cfg(unix)]
-    pub terminal: Option<ah_background_proc::TerminalSession>,
+impl std::fmt::Debug for TakeoverRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TakeoverRequest")
+            .field("command_id", &self.command_id)
+            .field("pid", &self.pid)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The takeover could not be completed; the monitor degrades to queue delivery.
@@ -374,6 +389,7 @@ pub struct LiveAntiHaltingSetup {
     agent_capability: ForegroundDeliveryCapability,
     clock: Option<Arc<dyn MonitorClock>>,
     takeover: Option<Arc<dyn CommandTakeover>>,
+    takeover_harness: Option<&'static str>,
 }
 
 impl std::fmt::Debug for LiveAntiHaltingSetup {
@@ -392,6 +408,7 @@ impl std::fmt::Debug for LiveAntiHaltingSetup {
             .field("agent_capability", &self.agent_capability)
             .field("clock", &self.clock)
             .field("takeover", &self.takeover.is_some())
+            .field("takeover_harness", &self.takeover_harness)
             .finish()
     }
 }
@@ -414,6 +431,7 @@ impl LiveAntiHaltingSetup {
             ),
             clock: None,
             takeover: None,
+            takeover_harness: None,
         }
     }
 
@@ -424,6 +442,55 @@ impl LiveAntiHaltingSetup {
     pub fn with_takeover(mut self, takeover: Arc<dyn CommandTakeover>) -> Self {
         self.takeover = Some(takeover);
         self
+    }
+
+    /// The recorded agent runs its commands through `harness`, one whose
+    /// tool-call contract the takeover transport was verified against
+    /// ([`TAKEOVER_VERIFIED_HARNESSES`]; `specs/Agent-Anti-Halting.md` § "What
+    /// each harness waits for"). Without one the session's commands are never
+    /// interposed on ([`Self::takeover_interposition`]).
+    #[must_use]
+    pub fn with_takeover_harness(mut self, harness: Option<&'static str>) -> Self {
+        self.takeover_harness = harness;
+        self
+    }
+
+    /// Whether the recorder should interpose the takeover transport on the
+    /// session's commands — the harness it was verified against, or why not:
+    /// a session whose stalls are always delivered on the queue
+    /// (`[anti_halting.process_timeouts] mode = "monitor"`), or never taken
+    /// over (`[anti_halting.interactive_background] enabled = false`), or an
+    /// agent whose harness the transport was not verified against (Copilot
+    /// CLI, Cursor, an unnamed agent, …), runs its commands exactly as without
+    /// Agent Harbor, with no relay between the agent and them. Under
+    /// `mode = "auto"` the delivery is resolved per command at its
+    /// conclusion; a command it resolves to `monitor` for (one the agent
+    /// backgrounded, an agent acting on `ah agent monitor` output) is relayed
+    /// but never taken over.
+    ///
+    /// # Errors
+    ///
+    /// Why the session's commands are not interposed on.
+    pub fn takeover_interposition(&self) -> Result<&'static str, String> {
+        if !cfg!(unix) {
+            return Err("the takeover transport is Unix-only".into());
+        }
+        if self.config.process_timeouts.mode
+            == ah_command_trace_server::anti_halting::ProcessTimeoutMode::Monitor
+        {
+            return Err(
+                "[anti_halting.process_timeouts] mode = \"monitor\": stalls are delivered on the \
+                 queue"
+                    .into(),
+            );
+        }
+        if !self.config.interactive_background.enabled {
+            return Err("[anti_halting.interactive_background] enabled = false".into());
+        }
+        self.takeover_harness.ok_or_else(|| {
+            "the recorded agent's harness is not one the takeover transport was verified against"
+                .into()
+        })
     }
 
     /// Resolve `[anti_halting.process_timeouts] mode = "auto"` for a command
@@ -546,7 +613,53 @@ enum LiveInput {
     /// The agent reported that a command it started keeps running after the
     /// tool call that started it returned.
     BackgroundLaunch(BackgroundLaunch),
+    /// Something the agent itself did, read from its native session file by
+    /// the recorder's session watcher: the session's behavioural detectors'
+    /// input ([`AgentActivity`]).
+    Activity(AgentActivity),
+    /// An `ah agent pty-snapshot|send-keys|kill|list-background` in another
+    /// process asked the session's background manager to do something. The
+    /// answer goes back on the reply channel, which the endpoint's
+    /// connection thread is blocked on.
+    #[cfg(unix)]
+    Control(
+        ah_background_proc::ControlOp,
+        std::sync::mpsc::Sender<ah_background_proc::ControlAnswer>,
+    ),
     Shutdown(Option<oneshot::Sender<()>>),
+}
+
+/// Something the **agent** did, as its own native session file reports it.
+///
+/// The behavioural detectors watch the agent rather than a process, and the
+/// process tree shows almost nothing of what the agent does: a tool call that
+/// reads a file, a model turn that produces only thinking, a human typing a
+/// new instruction — none of them start a process. The one place they are
+/// visible is the agent's native session file, which the recorder already
+/// watches for its own event fusion
+/// ([`crate::session_watchers`]); [`AgentActivityReader`] turns its entries
+/// into these.
+///
+/// Covered for the nine agents that have a recorder session watcher
+/// (`ah_agents::session_watchers::agent_has_recorder_session_watcher`): Claude
+/// Code, Codex, Goose, opencode, Grok, Gemini CLI, Qwen Code, Copilot CLI and
+/// AntiGravity — ACP sessions among them, because the watcher reads the
+/// agent's file whatever transport drives the agent. For any other agent the
+/// detectors still see the **commands** the shim reports (so a command loop is
+/// detected) and nothing else, which is stated in
+/// `specs/Agent-Anti-Halting.md` § "Agent Loop Detector".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentActivity {
+    /// The agent made a tool call. One model round trip, which is what the
+    /// thinking-stall detector counts for `analysis_paralysis` ("API calls
+    /// but no file changes").
+    ToolCall,
+    /// The agent read a file (a successful read-tool call), with the path it
+    /// read.
+    FileRead(String),
+    /// A human sent the agent a new instruction: a fresh start for both
+    /// detectors.
+    UserTurn,
 }
 
 /// The non-blocking side of a [`LiveAntiHalting`] task: what the bridge's
@@ -613,7 +726,8 @@ impl LiveAntiHaltingInput {
             },
             Request::Handshake(_)
             | Request::AllowlistInsert(_)
-            | Request::AllowlistMatchConsume(_) => {
+            | Request::AllowlistMatchConsume(_)
+            | Request::ExecCheck(_) => {
                 return;
             }
         };
@@ -639,12 +753,28 @@ impl LiveAntiHaltingInput {
     pub fn record_background_launch(&self, launch: BackgroundLaunch) {
         let _ = self.sender.send(LiveInput::BackgroundLaunch(launch));
     }
+
+    /// Report something the agent itself did, read from its native session
+    /// file by the recorder's session watcher ([`AgentActivityReader`]): the
+    /// session's loop and thinking-stall detectors' input.
+    pub fn record_agent_activity(&self, activity: AgentActivity) {
+        let _ = self.sender.send(LiveInput::Activity(activity));
+    }
 }
 
 /// The running monitor task for one session's live commands.
 pub struct LiveAntiHalting {
     input: LiveAntiHaltingInput,
     task: Option<tokio::task::JoinHandle<()>>,
+    /// The session's background-process control endpoint
+    /// (`<state base>/run/background/<session_id>.sock`, the state root
+    /// [`ah_domain_types::ah_state_base_dir`] resolves — `~/Library/Application
+    /// Support/agent-harbor` on macOS), which the
+    /// `ah agent pty-snapshot|send-keys|kill|list-background` the
+    /// `[AH-ANTI-HALT]` block advertises connect to. Dropped with the
+    /// monitor, so a session that has ended leaves no socket behind.
+    #[cfg(unix)]
+    _control: Option<ah_background_proc::ControlEndpoint>,
 }
 
 impl LiveAntiHalting {
@@ -670,11 +800,15 @@ impl LiveAntiHalting {
             queued_output: Arc::clone(&queued_output),
             output_dropped: Arc::new(AtomicBool::new(false)),
         };
+        #[cfg(unix)]
+        let control = bind_control_endpoint(&setup.session_id, &input);
         let commands = LiveCommands::new(setup, queued_output);
         let task = tokio::spawn(commands.run(receiver));
         Some(Self {
             input,
             task: Some(task),
+            #[cfg(unix)]
+            _control: control,
         })
     }
 
@@ -692,6 +826,11 @@ impl LiveAntiHalting {
     /// See [`LiveAntiHaltingInput::record_background_launch`].
     pub fn record_background_launch(&self, launch: BackgroundLaunch) {
         self.input.record_background_launch(launch);
+    }
+
+    /// See [`LiveAntiHaltingInput::record_agent_activity`].
+    pub fn record_agent_activity(&self, activity: AgentActivity) {
+        self.input.record_agent_activity(activity);
     }
 
     /// Stop every monitor — retracting each standing conclusion — and wait
@@ -716,6 +855,81 @@ impl Drop for LiveAntiHalting {
         }
     }
 }
+
+/// Bind the session's background-process control endpoint, so the commands
+/// the `[AH-ANTI-HALT]` block names work from any `ah` process of this user.
+///
+/// Best effort: a session with no endpoint still takes commands over and
+/// still terminates them, but the agent cannot drive them, so a failure is
+/// reported at `warn` rather than hidden. A session id that cannot name a
+/// socket (an empty one, one with a path separator) gets none, silently —
+/// such a recording has no stable identity to publish under anyway.
+#[cfg(unix)]
+fn bind_control_endpoint(
+    session_id: &str,
+    input: &LiveAntiHaltingInput,
+) -> Option<ah_background_proc::ControlEndpoint> {
+    let handler = Arc::new(ControlBridge {
+        input: input.clone(),
+    });
+    match ah_background_proc::ControlEndpoint::bind(session_id, handler) {
+        Ok(endpoint) => Some(endpoint),
+        Err(error) => {
+            warn!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id,
+                "the session's background-process control socket could not be bound \
+                 ({error}); a command taken over in this session can still be inspected in \
+                 its logs and is still terminated at session end, but `ah agent \
+                 pty-snapshot|send-keys|kill` will not reach it"
+            );
+            None
+        }
+    }
+}
+
+/// The control endpoint's handler: it hands each operation to the monitor
+/// task, which owns the [`BackgroundProcessManager`], and waits for the
+/// answer.
+///
+/// The endpoint serves each connection on a thread of its own, so blocking
+/// here blocks that one connection and nothing else. The wait is bounded, so
+/// a monitor task wedged in a diagnosis answers "the recorder did not
+/// answer" rather than leaving the agent's command hanging.
+#[cfg(unix)]
+struct ControlBridge {
+    input: LiveAntiHaltingInput,
+}
+
+#[cfg(unix)]
+impl ah_background_proc::BackgroundControl for ControlBridge {
+    fn answer(&self, op: ah_background_proc::ControlOp) -> ah_background_proc::ControlAnswer {
+        let (reply, answer) = std::sync::mpsc::channel();
+        if self.input.sender.send(LiveInput::Control(op, reply)).is_err() {
+            return ah_background_proc::ControlAnswer::Refused {
+                message: "this session's anti-halting monitor has stopped; its background \
+                          processes were terminated with it"
+                    .to_string(),
+            };
+        }
+        match answer.recv_timeout(CONTROL_ANSWER_TIMEOUT) {
+            Ok(answer) => answer,
+            Err(_) => ah_background_proc::ControlAnswer::Refused {
+                message: format!(
+                    "this session's anti-halting monitor did not answer within {}s",
+                    CONTROL_ANSWER_TIMEOUT.as_secs()
+                ),
+            },
+        }
+    }
+}
+
+/// How long the control endpoint waits for the monitor task to answer. Long
+/// enough for a sampling tick that is running a diagnosis, short enough that
+/// a wedged monitor does not hold the agent's command open.
+#[cfg(unix)]
+const CONTROL_ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Hands every concluded stall to the monitor task (which opens its
 /// incident), beside the ladder forwarder.
@@ -963,9 +1177,44 @@ struct LiveCommands {
     /// by `[anti_halting.interactive_background]`.
     background: ah_background_proc::BackgroundProcessManager,
     /// The seam that detaches a hung foreground command from the agent; `None`
-    /// until M11 phase 2b installs a transport (the in-band conclusion then
+    /// when the recorder installed no transport (the in-band conclusion then
     /// degrades to queue delivery). See [`CommandTakeover`].
     takeover: Option<Arc<dyn CommandTakeover>>,
+    /// The **session's** behavioural detectors (M12): one further
+    /// [`AntiHaltingMonitor`], used for nothing but its [`LoopDetector`] and
+    /// [`StallDetector`].
+    ///
+    /// A loop and a thinking stall are properties of the **agent across
+    /// commands**, and the monitors above watch one command each: a monitor
+    /// that sees one command can never see a repeat of it, and one that is
+    /// created when a command starts and dropped when it ends cannot measure
+    /// time spent not running commands at all. So the session keeps one
+    /// monitor of its own, which never starts a process
+    /// ([`AntiHaltingMonitor::record_command_action`] rather than
+    /// `start_command`) and whose conclusions reach the queue through
+    /// [`BehaviourEventForwarder`].
+    ///
+    /// [`LoopDetector`]: ah_loop_detector::LoopDetector
+    /// [`StallDetector`]: ah_stall_detector::StallDetector
+    behaviour: AntiHaltingMonitor,
+    /// The behavioural detectors' class-1 consumer, when the session has a
+    /// notification channel.
+    behaviour_consumer: Option<tokio::task::JoinHandle<()>>,
+    /// Files the session has written so far (the shim's `FileWrite`s and the
+    /// agent's own successful file-edit tool calls): the thinking-stall
+    /// detector's progress counter.
+    session_writes: usize,
+    /// Bytes of command output the session has produced so far: the other
+    /// progress counter, so a command that prints while it works keeps the
+    /// baseline moving.
+    session_output_bytes: u64,
+    /// The last command the agent ran, as its monitor was told it. A new one
+    /// is meaningful progress; running the same one again is not.
+    last_command: Option<String>,
+    /// Monitored commands recognised as **test runs**, by key: the test
+    /// command, remembered until its exit code says whether it passed
+    /// ([`AntiHaltingMonitor::record_test_run`]).
+    test_commands: HashMap<u64, String>,
 }
 
 impl LiveCommands {
@@ -981,6 +1230,7 @@ impl LiveCommands {
             agent_capability,
             clock,
             takeover,
+            takeover_harness: _,
         } = setup;
         let engine = engine.unwrap_or_else(|| {
             Arc::new(HangDiagnosticEngine::for_current_platform(
@@ -991,11 +1241,20 @@ impl LiveCommands {
         let mut emitters: Vec<Arc<dyn EventEmitter>> = vec![Arc::new(ConclusionTap(tap))];
         // M7's class-1 producer, attached to every monitor of the session.
         let mut ladder = None;
+        // M12's: the behavioural detectors' conclusions and their
+        // retractions, on a channel of their own because they are not ladder
+        // events about a command.
+        let mut behaviour_consumer = None;
         let consumer = match channel {
             Some(channel) => {
                 let (forwarder, receiver) = LadderEventForwarder::channel();
                 emitters.push(Arc::new(forwarder.clone()));
                 ladder = Some(forwarder);
+                let (behaviour, behaviour_receiver) = BehaviourEventForwarder::channel();
+                emitters.push(Arc::new(behaviour));
+                behaviour_consumer = Some(tokio::spawn(
+                    channel.clone().run_behaviour(behaviour_receiver),
+                ));
                 Some(tokio::spawn(channel.run(receiver)))
             }
             None => {
@@ -1026,12 +1285,40 @@ impl LiveCommands {
         let background = ah_background_proc::BackgroundProcessManager::new(
             config.interactive_background.to_manager_config(),
         );
+        // The session's crash-recovery lease exists from here on, before
+        // anything is taken over: a recorder killed with `SIGKILL` leaves a
+        // restarted Agent Harbor the session to look for, and every
+        // subsequent takeover adds its tree's identities to it
+        // (`specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees" item 3).
+        #[cfg(unix)]
+        let background = match ah_background_proc::LeaseJournal::open(&session_id) {
+            Some(lease) => background.with_lease(lease),
+            None => {
+                warn!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %session_id,
+                    "no crash-recovery lease for this session; a command it takes over \
+                     would outlive an Agent Harbor killed with SIGKILL"
+                );
+                background
+            }
+        };
         let process_timeouts = config.process_timeouts;
+        // The session's behavioural detectors share the engine (it is never
+        // asked for a diagnosis here) and every emitter, so their conclusions
+        // travel the same way the ladder's do.
+        let mut behaviour = AntiHaltingMonitor::with_engine(config.clone(), Arc::clone(&engine));
+        let shared: Arc<dyn EventEmitter> = Arc::new(BroadcastEventEmitter::new(emitters));
+        behaviour.set_event_emitter(Arc::clone(&shared));
+        if let Some(clock) = &clock {
+            behaviour.set_clock(Arc::clone(clock));
+        }
         Self {
             config,
             session_id,
             engine,
-            emitter: Some(Arc::new(BroadcastEventEmitter::new(emitters))),
+            emitter: Some(shared),
             consumer,
             conclusions,
             session_events,
@@ -1056,6 +1343,12 @@ impl LiveCommands {
             pending_launches: VecDeque::new(),
             background,
             takeover,
+            behaviour,
+            behaviour_consumer,
+            session_writes: 0,
+            session_output_bytes: 0,
+            last_command: None,
+            test_commands: HashMap::new(),
         }
     }
 
@@ -1112,6 +1405,15 @@ impl LiveCommands {
                 bytes_written,
             } => self.file_written(command_id, &path, bytes_written),
             LiveInput::BackgroundLaunch(launch) => self.background_launched(launch),
+            LiveInput::Activity(activity) => self.agent_activity(activity),
+            #[cfg(unix)]
+            LiveInput::Control(op, reply) => {
+                let session_id = self.session_id.clone();
+                let answer = self.background.answer_control(&session_id, op);
+                // The caller may have given up (its deadline, a Ctrl-C);
+                // the work is done either way.
+                let _ = reply.send(answer);
+            }
             LiveInput::Shutdown(_) => {}
         }
         self.take_conclusions();
@@ -1173,7 +1475,12 @@ impl LiveCommands {
             return;
         }
 
-        let command_string = invokes_shell_command(executable, args);
+        // The takeover transport's relay names the command it runs in its own
+        // argument vector, but it is launch plumbing between the agent and
+        // that command: the shell it starts is the command
+        // (`ah_command_trace_proto::command_relay`).
+        let command_string = invokes_shell_command(executable, args)
+            && !ah_command_trace_proto::command_relay::is_command_relay(executable, args);
         let description = describe(executable, args);
 
         // A later report about a monitored process (it exec'ed, or reported
@@ -1369,7 +1676,7 @@ impl LiveCommands {
         if let Some(clock) = &self.clock {
             monitor.set_clock(Arc::clone(clock));
         }
-        if let Err(error) = monitor.start_command(pid, description) {
+        if let Err(error) = monitor.start_command(pid, description.clone()) {
             warn!(
                 component = "ah-agents",
                 operation = "live_anti_halting",
@@ -1387,6 +1694,15 @@ impl LiveCommands {
             "monitoring a command"
         );
         self.root_pids.insert(pid, key);
+        // The session's behavioural detectors see every command the agent
+        // ran, which is what makes a `command_loop` (or an `oscillation`)
+        // visible at all, and a new command is meaningful progress for the
+        // thinking-stall detector's baseline.
+        self.behaviour.record_command_action(&description);
+        if is_test_command(&description) {
+            self.test_commands.insert(key, description.clone());
+        }
+        self.last_command = Some(description.clone());
         self.commands.insert(
             key,
             LiveCommand {
@@ -1396,7 +1712,7 @@ impl LiveCommands {
                 members: Vec::new(),
                 gone_since: None,
                 stdout_probe: Some(Vec::new()),
-                exit_watch: exit_watch::ExitWatch::open(pid),
+                exit_watch: exit_watch::ExitWatch::open(pid, started_at),
                 args: args.to_vec(),
                 launch: CommandLaunch::Foreground,
                 capability: reported_agent.map(ReportedAgent::foreground_delivery),
@@ -1708,6 +2024,9 @@ impl LiveCommands {
             );
             return;
         }
+        // Output is progress: a command that prints while it works keeps the
+        // session's thinking-stall baseline moving.
+        self.session_output_bytes = self.session_output_bytes.saturating_add(data.len() as u64);
         if let Some(command) = self.commands.get_mut(&key) {
             match command.monitor.process_output(data) {
                 Ok(Some(feedback)) => debug!(
@@ -1754,6 +2073,11 @@ impl LiveCommands {
         {
             command.monitor.record_file_write(path);
         }
+        // A file written is the clearest sign the session moved on, for the
+        // thinking-stall detector's baseline as much as for an incident's
+        // recovery.
+        self.session_writes = self.session_writes.saturating_add(1);
+        self.behaviour.record_file_write(path);
         self.confirm(
             &RecoveryAction::FileWritten {
                 path,
@@ -1775,6 +2099,24 @@ impl LiveCommands {
             self.members.remove(member);
         }
         let monitor_code = exit_code.filter(|_| signal.is_none());
+        // A test command's outcome is its exit code: the loop detector's
+        // `test_loop` is "the same test run again with the same result", and
+        // what the substrate observes is the command and how it ended.
+        if let Some(test) = self.test_commands.remove(&key) {
+            let result = match monitor_code {
+                Some(0) => TestResult::Passed,
+                Some(code) => TestResult::Failed {
+                    message: format!("exit code {code}"),
+                },
+                None => TestResult::Failed {
+                    message: match signal {
+                        Some(signal) => format!("killed by signal {signal}"),
+                        None => "ended without an exit code".to_string(),
+                    },
+                },
+            };
+            self.behaviour.record_test_run(test, result);
+        }
         if let Err(error) = command.monitor.stop_command(monitor_code) {
             debug!(
                 component = "ah-agents",
@@ -1958,6 +2300,33 @@ impl LiveCommands {
             }
         }
         self.take_conclusions();
+        // The session's behavioural detectors (M12). Their input is the
+        // cumulative progress of the session; `check_*` publishes a
+        // conclusion the first time a pattern stands and retracts it when it
+        // stops ([`AntiHaltingMonitor::check_loop_detection`]).
+        self.behaviour.update_workspace_progress(
+            self.session_writes,
+            self.session_output_bytes,
+            self.last_command.as_deref(),
+        );
+        if let Some(feedback) = self.behaviour.check_loop_detection() {
+            debug!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                kind = ?feedback.kind,
+                "the agent loop detector reports a repeated pattern"
+            );
+        }
+        if let Some(feedback) = self.behaviour.check_stall_detection() {
+            debug!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                kind = ?feedback.kind,
+                "the thinking-stall detector reports no meaningful progress"
+            );
+        }
         // The auto-termination watchdog of the taken-over (`auto_background`)
         // trees: every tick, a tree left without interaction for
         // `[anti_halting.interactive_background] timeout` is terminated through
@@ -2011,12 +2380,14 @@ impl LiveCommands {
     /// cleanly, the conclusion is instead published on the session's queue as a
     /// `monitor` delivery — the safe degradation the deliverable requires, so
     /// the agent's call is never left hanging and the process is never left
-    /// half-detached. Until Agent Notification Channel M11 phase 2b installs a
-    /// transport (the agent's command runs on its own pipes, with nothing yet
-    /// positioned to detach it), this is the path every in-band conclusion
-    /// takes; see [`CommandTakeover`] and `specs/Agent-Anti-Halting.md`.
+    /// half-detached; see [`CommandTakeover`] and `specs/Agent-Anti-Halting.md`.
     fn deliver_in_band(&mut self, conclusion: &StallConclusion, stalled: u64) {
         if self.try_take_over(conclusion, stalled) {
+            // The command is Agent Harbor's now, which is what lets the
+            // reminders that follow name the commands that drive it.
+            if let Some(command) = self.commands.get_mut(&stalled) {
+                command.monitor.record_taken_over();
+            }
             info!(
                 component = "ah-agents",
                 operation = "live_anti_halting",
@@ -2070,25 +2441,122 @@ impl LiveCommands {
             return false;
         }
         let block = self.anti_halt_block(conclusion, command);
-        let request = TakeoverRequest {
-            command_id: conclusion.subject.command_id.as_str(),
-            pid: conclusion.subject.pid,
-            block: &block,
+        self.detach_and_adopt(
+            conclusion.subject.command_id.as_str(),
+            conclusion.subject.pid,
+            block,
+            &takeover,
+        )
+    }
+
+    /// Drive the transport and take ownership of what it detaches.
+    ///
+    /// Ownership is **reserved before the agent is told anything**: the
+    /// transport calls [`TakeoverRequest::reserve`] once it holds the
+    /// command's I/O and only commits if that succeeds, so by the time its
+    /// `Ok` comes back the containment handle is already in hand and adopting
+    /// the tree cannot fail. A transport that returns `Ok` without reserving
+    /// is in breach of the contract; rather than leave a detached command in
+    /// no manager, the tree is adopted the fallible way and, failing that,
+    /// terminated.
+    #[cfg(unix)]
+    fn detach_and_adopt(
+        &mut self,
+        command_id: &str,
+        pid: u32,
+        block: ah_background_proc::AntiHaltBlock,
+        takeover: &Arc<dyn CommandTakeover>,
+    ) -> bool {
+        let mut reserved: Option<ah_background_proc::PreparedTakeover> = None;
+        let detached = {
+            let background = &self.background;
+            let mut reserve = |root_pid: u32, terminal| {
+                let prepared = background
+                    .prepare_take_over(root_pid, terminal)
+                    .map_err(|error| error.to_string())?;
+                reserved = Some(prepared);
+                Ok(())
+            };
+            let request = TakeoverRequest {
+                command_id,
+                pid,
+                block: &block,
+                reserve: &mut reserve,
+            };
+            takeover.take_over(request)
         };
-        let outcome = match takeover.take_over(request) {
-            Ok(outcome) => outcome,
+        if let Err(error) = detached {
+            warn!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                pid,
+                "the takeover transport could not detach the command: {error}"
+            );
+            // Nothing reached the agent, so nothing is owed an owner; a
+            // reservation taken on the way is released without terminating
+            // the command, which is still the agent's. Released, not
+            // dropped: on Linux the reservation has already moved the tree
+            // into a cgroup of Agent Harbor's making, and dropping the
+            // handle would leave the agent's own command inside a directory
+            // nothing owns, no lease names and nothing will ever remove.
+            if let Some(prepared) = reserved {
+                prepared.release();
+            }
+            return false;
+        }
+        match reserved {
+            Some(prepared) => {
+                // Adopted under the id the block just printed, so every
+                // `ah agent …` command the agent was told to run resolves it.
+                self.background.adopt_prepared_as(prepared, block.command, command_id);
+                true
+            }
+            None => self.adopt_unreserved(pid, command_id, block.command),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn detach_and_adopt(
+        &mut self,
+        _command_id: &str,
+        _pid: u32,
+        _block: ah_background_proc::AntiHaltBlock,
+        _takeover: &Arc<dyn CommandTakeover>,
+    ) -> bool {
+        false
+    }
+
+    /// A transport reported a completed takeover without reserving ownership
+    /// (a contract breach). The command has left the agent, so it must not be
+    /// left unowned: adopt it, and terminate it if even that fails.
+    #[cfg(unix)]
+    fn adopt_unreserved(&mut self, pid: u32, command_id: &str, name: String) -> bool {
+        warn!(
+            component = "ah-agents",
+            operation = "live_anti_halting",
+            session_id = %self.session_id,
+            pid,
+            "the takeover transport released the agent's call without reserving ownership of \
+             the command; adopting it late"
+        );
+        match self.background.take_over_as(pid, name, command_id, None) {
+            Ok(_) => true,
             Err(error) => {
                 warn!(
                     component = "ah-agents",
                     operation = "live_anti_halting",
                     session_id = %self.session_id,
-                    pid = conclusion.subject.pid,
-                    "the takeover transport could not detach the command: {error}"
+                    pid,
+                    "the detached command could not be adopted ({error}); terminating it rather \
+                     than leaving it running with no owner"
                 );
-                return false;
+                // SAFETY: the command leads its own process group (the keeper
+                // put it in a session of its own before detaching it).
+                unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+                false
             }
-        };
-        self.adopt_taken_over(outcome, block.command)
+        }
     }
 
     /// Whether the session's background manager will accept a taken-over tree
@@ -2115,34 +2583,6 @@ impl LiveCommands {
     /// ever detached there.
     #[cfg(not(unix))]
     fn background_accepts_a_takeover(&self, _pid: u32) -> bool {
-        false
-    }
-
-    /// Adopt a detached tree into the background manager. Returns `false` (so
-    /// the caller degrades) if the manager refuses it, which after the
-    /// pre-flight only happens when the tree can no longer be contained (it
-    /// already exited).
-    #[cfg(unix)]
-    fn adopt_taken_over(&mut self, outcome: TakeoverOutcome, name: String) -> bool {
-        match self.background.take_over(outcome.root_pid, name, outcome.terminal) {
-            Ok(_) => true,
-            Err(error) => {
-                warn!(
-                    component = "ah-agents",
-                    operation = "live_anti_halting",
-                    session_id = %self.session_id,
-                    pid = outcome.root_pid,
-                    "the background process manager refused the taken-over tree: {error}"
-                );
-                false
-            }
-        }
-    }
-
-    /// Unreachable in practice: [`Self::background_accepts_a_takeover`] stops
-    /// a takeover before the transport runs on these platforms.
-    #[cfg(not(unix))]
-    fn adopt_taken_over(&mut self, _outcome: TakeoverOutcome, _name: String) -> bool {
         false
     }
 
@@ -2188,6 +2628,29 @@ impl LiveCommands {
             auto_terminate_in: settings.timeout,
             alternatives,
             show_alternatives: settings.show_alternatives,
+        }
+    }
+
+    /// Something the agent itself did, from its native session file.
+    fn agent_activity(&mut self, activity: AgentActivity) {
+        match activity {
+            // A tool call is one model round trip: what the thinking-stall
+            // detector counts for `analysis_paralysis`. It is deliberately
+            // not counted as progress — asking for a tool is not making a
+            // change.
+            AgentActivity::ToolCall => self.behaviour.record_api_call(),
+            // A file read feeds both detectors: the loop detector's
+            // `read_loop` and the thinking-stall detector's `research_loop`.
+            AgentActivity::FileRead(path) => self.behaviour.record_file_read(path),
+            // A new human instruction is a fresh start: whatever the agent
+            // was repeating, it was just told something else, and the clock
+            // for "no meaningful progress" starts again. Both standing
+            // conclusions are retracted by the clearing this emits.
+            AgentActivity::UserTurn => {
+                self.behaviour.clear_loop_history();
+                self.behaviour.reset_stall_baseline();
+                self.last_command = None;
+            }
         }
     }
 
@@ -2280,6 +2743,12 @@ impl LiveCommands {
         }
         self.root_pids.clear();
         self.members.clear();
+        // A session that ends with a loop or a thinking stall standing must
+        // not leave the line on the queue: the agent is gone, so the
+        // condition no longer holds.
+        self.behaviour.clear_loop_history();
+        self.behaviour.reset_stall_baseline();
+        self.test_commands.clear();
         // Session end: Agent Harbor owns every taken-over (`auto_background`)
         // process tree, because the agent harness was told the command exited
         // 130, so terminate and reap them all before the session reaches a
@@ -2309,6 +2778,20 @@ impl LiveCommands {
         // sender closes and the producer ends after acting on what it has.
         self.emitter = None;
         self.ladder = None;
+        self.behaviour =
+            AntiHaltingMonitor::with_engine(self.config.clone(), Arc::clone(&self.engine));
+        if let Some(consumer) = self.behaviour_consumer.take() {
+            if tokio::time::timeout(CHANNEL_DRAIN_TIMEOUT, consumer).await.is_err() {
+                warn!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    "the behavioural notification channel did not drain within {} s; a standing \
+                     loop or thinking-stall notification may not have been retracted",
+                    CHANNEL_DRAIN_TIMEOUT.as_secs()
+                );
+            }
+        }
         if let Some(consumer) = self.consumer.take() {
             if tokio::time::timeout(CHANNEL_DRAIN_TIMEOUT, consumer).await.is_err() {
                 warn!(
@@ -2577,6 +3060,269 @@ fn background_launch_in(
     }
 }
 
+/// Whether `command` — a command string the agent ran, as the monitor was
+/// told it — **runs tests**.
+///
+/// The loop detector's `test_loop` is "the same test run again with the same
+/// result" (`specs/Agent-Anti-Halting.md` § "Agent Loop Detector"), which
+/// needs the substrate to know which commands are test runs. It is decided
+/// from the command's own words, against the runners this repository and the
+/// surveyed agents actually invoke; an unrecognised test runner simply
+/// records a `command_loop` instead, which is the same conclusion reached by
+/// the other threshold.
+///
+/// Two things make the match the command's rather than a substring's:
+///
+///  * a **program position** is the first word, a word after a shell's
+///    command-string flag (`sh -c …`, `bash -lc …`) or a word after a
+///    separator (`&&`, `||`, `;`, `|`), so `echo cargo test` is not a test
+///    run and `bash -c 'cargo test'` is;
+///  * a **subcommand** is matched among the words that follow its program,
+///    which is what makes `cargo --quiet test` and `just -f justfile test`
+///    test runs (an option's value cannot be told from a subcommand without
+///    knowing each tool's option arity) while `cargo build --features
+///    testing` is not one — `testing` is not the word `test`.
+#[must_use]
+fn is_test_command(command: &str) -> bool {
+    /// Programs whose whole purpose is running tests.
+    const TEST_PROGRAMS: &[&str] = &[
+        "pytest",
+        "jest",
+        "vitest",
+        "mocha",
+        "rspec",
+        "nextest",
+        "ctest",
+        "tox",
+        "phpunit",
+        "bats",
+        "ava",
+        "karma",
+        "gotestsum",
+    ];
+    /// `<program> <subcommand>` forms: a program and the subcommand that
+    /// makes it a test run.
+    const TEST_SUBCOMMANDS: &[(&str, &str)] = &[
+        ("cargo", "test"),
+        ("cargo", "nextest"),
+        ("go", "test"),
+        ("npm", "test"),
+        ("yarn", "test"),
+        ("pnpm", "test"),
+        ("bun", "test"),
+        ("dotnet", "test"),
+        ("swift", "test"),
+        ("mvn", "test"),
+        ("gradle", "test"),
+        ("just", "test"),
+        ("make", "test"),
+        ("make", "check"),
+        ("zig", "test"),
+        ("deno", "test"),
+    ];
+    /// What puts the **next** word in a program position.
+    const OPENS_A_COMMAND: &[&str] = &["&&", "||", ";", "|", "("];
+
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let base = |word: &str| {
+        word.trim_matches(['\'', '"', '(', ';'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(word)
+            .trim_end_matches(".exe")
+            .to_string()
+    };
+    for (index, word) in words.iter().enumerate() {
+        let in_program_position = index == 0
+            || words.get(index - 1).is_some_and(|previous| {
+                OPENS_A_COMMAND.contains(previous)
+                    // A shell's command-string flag: `-c`, `-lc`, `-ic`, …
+                    || (previous.starts_with('-') && previous.ends_with('c'))
+            });
+        if !in_program_position {
+            continue;
+        }
+        let name = base(word);
+        if TEST_PROGRAMS.contains(&name.as_str()) {
+            return true;
+        }
+        // The subcommand is matched among this program's own words, up to
+        // the next thing that opens a command.
+        let rest = words[index + 1..]
+            .iter()
+            .take_while(|candidate| !OPENS_A_COMMAND.contains(*candidate))
+            .map(|candidate| base(candidate));
+        let subcommands: Vec<&str> = TEST_SUBCOMMANDS
+            .iter()
+            .filter(|(program, _)| *program == name)
+            .map(|(_, subcommand)| *subcommand)
+            .collect();
+        if !subcommands.is_empty()
+            && rest.into_iter().any(|word| subcommands.contains(&word.as_str()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The most file-reading tool calls awaiting their result at once.
+const MAX_PENDING_FILE_READS: usize = 256;
+
+/// Recognises, in an agent's native session events (the recorder's session
+/// watcher), what the **agent itself** did: its tool calls, the files it
+/// read, and a new instruction from a human ([`AgentActivity`]).
+///
+/// The counterpart of [`AgentFileWrites`] for the signals the behavioural
+/// detectors need and the command-trace shim cannot see. A tool call never
+/// starts a process unless it runs a command, a file read is a library call
+/// inside the agent, and a human typing is not a process event at all.
+///
+/// A read is reported only when its tool call **succeeded** and named a path,
+/// for the same reason a write is: a failed call read nothing.
+#[derive(Debug, Default)]
+pub struct AgentActivityReader {
+    /// Read-tool calls awaiting their result: tool id → path.
+    pending: HashMap<String, String>,
+}
+
+impl AgentActivityReader {
+    /// Observe one session entry, returning everything it says the agent did
+    /// (a read-tool call is both a tool call and, once it succeeds, a read).
+    pub fn observe(
+        &mut self,
+        entry: &crate::session_watchers::SessionEntryType,
+    ) -> Vec<AgentActivity> {
+        use crate::session_watchers::SessionEntryType;
+        match entry {
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id,
+                args,
+            } => {
+                if let (Some(tool_id), Some(path)) =
+                    (tool_id.as_ref(), read_target(tool_name, args))
+                {
+                    if self.pending.len() >= MAX_PENDING_FILE_READS {
+                        self.pending.clear();
+                    }
+                    self.pending.insert(tool_id.clone(), path);
+                }
+                vec![AgentActivity::ToolCall]
+            }
+            SessionEntryType::ToolResult {
+                tool_id, is_error, ..
+            } => self
+                .pending
+                .remove(tool_id)
+                .filter(|_| !is_error)
+                .map(|path| vec![AgentActivity::FileRead(path)])
+                .unwrap_or_default(),
+            SessionEntryType::UserMessage { .. } => vec![AgentActivity::UserTurn],
+            SessionEntryType::AgentMessage { .. }
+            | SessionEntryType::SessionHeader { .. }
+            | SessionEntryType::Unknown { .. } => Vec::new(),
+        }
+    }
+}
+
+/// A tool name with its separators and case removed, so one entry covers
+/// `read_file`, `readFile` and `ReadFile`.
+fn normalized_tool_name(tool_name: &str) -> String {
+    tool_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether `tool_name` names a tool whose **whole job** is reading a file.
+///
+/// The spellings are the ones the nine watched agents actually put in their
+/// session files, each pinned by
+/// `the_read_tool_spellings_are_the_ones_the_watchers_emit`:
+///
+/// | Spelling | Agent | Where it is seen |
+/// | --- | --- | --- |
+/// | `Read` | Claude Code, Codex | `session_watchers/claude_code.rs`, `session_watchers/codex.rs` (Codex maps its own `read` onto it) |
+/// | `read` | opencode | `session_watchers/opencode.rs` |
+/// | `read_file`, `read_many_files` | Gemini CLI, Qwen Code | `session_watchers/gemini.rs`, `session_watchers/qwen.rs` (Qwen shares Gemini's format) |
+/// | `file_read` | the expected-events notifier's normalized vocabulary | `libah-expected-events-notifier` |
+/// | `view`, `view_file`, `cat` | the bare forms older Goose releases and several MCP servers register | `llm-api-proxy/src/scenario/tool_profiles.rs` |
+/// | `read_text_file` | ACP's own file-reading method, which an agent may expose as a tool of that name | `fs/read_text_file`, e.g. `crates/ah-cli/tests/acp_full_relay.rs` |
+/// | `NotebookRead`, `open_notebook`, `read_notebook` | the notebook readers beside Claude Code's `NotebookEdit` | `writes_files` carries the editing half |
+///
+/// An **overloaded** editor tool — one name whose `command` argument says
+/// whether this call reads or writes — is not here; see
+/// [`is_overloaded_editor`].
+fn reads_files(tool_name: &str) -> bool {
+    matches!(
+        normalized_tool_name(tool_name).as_str(),
+        "read"
+            | "readfile"
+            | "fileread"
+            | "readmanyfiles"
+            | "readtextfile"
+            | "view"
+            | "viewfile"
+            | "cat"
+            | "opennotebook"
+            | "readnotebook"
+            | "notebookread"
+    )
+}
+
+/// Whether `tool_name` names an editor tool **overloaded** on a `command`
+/// argument, of whose commands only `view` reads.
+///
+/// Goose 1.23.x registers its developer extension's editor as
+/// `developer__text_editor` and takes `command: view|write|str_replace|insert`
+/// (`llm-api-proxy/src/scenario/tool_profiles.rs`, which documents the
+/// prefixed names Goose actually executes); Anthropic's own text-editor tool
+/// is `str_replace_editor` with the same shape
+/// (`libah-expected-events-notifier`). Treating either as a read whatever
+/// its `command` would count every edit as a read and turn the
+/// read-before-edit shape into a `read_loop`; treating it as never a read
+/// would lose Goose's reads entirely.
+fn is_overloaded_editor(tool_name: &str) -> bool {
+    matches!(
+        normalized_tool_name(tool_name).as_str(),
+        "developertexteditor" | "strreplaceeditor" | "texteditor" | "strreplacebasededittool"
+    )
+}
+
+/// The file this tool call **reads**, if it reads one.
+fn read_target(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    if reads_files(tool_name) {
+        return read_path(args);
+    }
+    if is_overloaded_editor(tool_name)
+        && args.get("command").and_then(serde_json::Value::as_str) == Some("view")
+    {
+        return read_path(args);
+    }
+    None
+}
+
+/// The file a read-tool call targets: its path argument.
+fn read_path(args: &serde_json::Value) -> Option<String> {
+    for key in [
+        "file_path",
+        "path",
+        "filename",
+        "absolute_path",
+        "notebook_path",
+        "target_file",
+    ] {
+        if let Some(path) = args.get(key).and_then(serde_json::Value::as_str) {
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// The most file-writing tool calls awaiting their result at once.
 const MAX_PENDING_FILE_WRITES: usize = 256;
 
@@ -2837,335 +3583,6 @@ pub fn agent_shim_incompatibility(
     })
 }
 
-/// Whether `executable args…` runs a shell on a command string — the form
-/// an agent runs a tool command in (see the module documentation).
-///
-/// The shell may be the program itself or follow a wrapper in the argument
-/// vector (`sandbox-exec -p … -- bash -lc …`). The command-string flag must
-/// be one of the shell's **leading options**, before its first operand: in
-/// `bash -e /nix/store/…/codex -c model=…` (a wrapper script run with Codex's
-/// own `-c` overrides) `bash` runs a script file, and the `-c` is the
-/// script's. See [`runs_command_string`] for each shell's options.
-pub fn invokes_shell_command(executable: &str, args: &[String]) -> bool {
-    let words: Vec<&str> =
-        std::iter::once(executable).chain(args.iter().map(String::as_str)).collect();
-    words.iter().enumerate().any(|(index, word)| {
-        shell_name(word).is_some_and(|shell| runs_command_string(shell, &words[index + 1..]))
-    })
-}
-
-/// The shell `word` names (by its file name, case-insensitively, without a
-/// `.exe` suffix), if it is one.
-fn shell_name(word: &str) -> Option<&'static str> {
-    let file = word.rsplit(['/', '\\']).next()?;
-    let name = file.to_ascii_lowercase();
-    let name = name.strip_suffix(".exe").unwrap_or(&name);
-    SHELLS.iter().copied().find(|shell| *shell == name)
-}
-
-/// Whether a process's image is a shell (by its executable or argv[0]; a
-/// login shell's argv[0] is `-zsh`).
-fn is_shell_image(executable: &str, args: &[String]) -> bool {
-    shell_name(executable).is_some()
-        || args
-            .first()
-            .is_some_and(|arg0| shell_name(arg0.strip_prefix('-').unwrap_or(arg0)).is_some())
-}
-
-/// Whether `shell`, given the arguments that follow it, runs a command
-/// string: the command-string option among its leading options — those
-/// before the first operand (or `--`), skipping the values of the options
-/// that take one.
-///
-/// * `sh`, `bash`, `zsh`, `dash`, `ksh`, `mksh`, `ash`: `-c`, alone or in a
-///   cluster (`-lc`, `-ec`); `-o`/`+o` and bash's `-O`/`+O` take an option
-///   name, bash's `--rcfile`/`--init-file` a file
-///   (<https://pubs.opengroup.org/onlinepubs/9799919799/utilities/sh.html>,
-///   <https://www.gnu.org/software/bash/manual/bash.html#Invoking-Bash>,
-///   <https://zsh.sourceforge.io/Doc/Release/Invocation.html>).
-/// * `fish`: `-c`/`--command`; `-C`/`--init-command`, `-d`/`--debug`,
-///   `-o`/`--debug-output`, `-f`/`--features`, `--profile`,
-///   `--profile-startup` take a value
-///   (<https://fishshell.com/docs/current/cmds/fish.html>).
-/// * `cmd`: `/c` or `/k` among its leading switches
-///   (<https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/cmd>).
-/// * `pwsh` / `powershell`: `-Command` (`-c`) or `-EncodedCommand`
-///   (`-e`, `-ec`); `-File` (`-f`) runs a script; the parameters that take a
-///   value are skipped with it; the first positional argument is a command
-///   for Windows PowerShell and a script file for PowerShell 7
-///   (<https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_pwsh>,
-///   <https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_powershell_exe>).
-fn runs_command_string(shell: &str, rest: &[&str]) -> bool {
-    let mut words = rest.iter().copied();
-    match shell {
-        "cmd" => {
-            for word in words {
-                let Some(switch) = word.strip_prefix('/') else {
-                    return false;
-                };
-                let switch = switch.to_ascii_lowercase();
-                if switch.starts_with('c') || switch.starts_with('k') {
-                    return true;
-                }
-            }
-            false
-        }
-        "pwsh" | "powershell" => {
-            const COMMAND: &[&str] = &["command", "c", "encodedcommand", "e", "ec", "enc"];
-            const FILE: &[&str] = &["file", "f"];
-            const TAKES_VALUE: &[&str] = &[
-                "executionpolicy",
-                "ep",
-                "ex",
-                "workingdirectory",
-                "wd",
-                "inputformat",
-                "inp",
-                "if",
-                "outputformat",
-                "o",
-                "of",
-                "windowstyle",
-                "w",
-                "configurationname",
-                "config",
-                "custompipename",
-                "settingsfile",
-                "settings",
-                "version",
-                "v",
-                "psconsolefile",
-                "encodedarguments",
-                "encodeda",
-                "ea",
-                "configurationfile",
-            ];
-            while let Some(word) = words.next() {
-                let Some(parameter) = word.strip_prefix('-').or_else(|| word.strip_prefix('/'))
-                else {
-                    // A positional argument: a command for Windows PowerShell,
-                    // a script file for PowerShell 7.
-                    return shell == "powershell";
-                };
-                let parameter = parameter.trim_start_matches('-').to_ascii_lowercase();
-                let parameter = parameter.split(':').next().unwrap_or_default();
-                if COMMAND.contains(&parameter) {
-                    return true;
-                }
-                if FILE.contains(&parameter) {
-                    return false;
-                }
-                if TAKES_VALUE.contains(&parameter) {
-                    let _ = words.next();
-                }
-            }
-            false
-        }
-        "fish" => {
-            while let Some(word) = words.next() {
-                if word == "--" || word == "-" {
-                    return false;
-                }
-                if let Some(long) = word.strip_prefix("--") {
-                    let (name, inline_value) = match long.split_once('=') {
-                        Some((name, _)) => (name, true),
-                        None => (long, false),
-                    };
-                    if name == "command" {
-                        return true;
-                    }
-                    if !inline_value
-                        && matches!(
-                            name,
-                            "init-command"
-                                | "debug"
-                                | "debug-output"
-                                | "features"
-                                | "profile"
-                                | "profile-startup"
-                        )
-                    {
-                        let _ = words.next();
-                    }
-                    continue;
-                }
-                let Some(cluster) = word.strip_prefix('-').filter(|cluster| !cluster.is_empty())
-                else {
-                    return false;
-                };
-                for (position, option) in cluster.char_indices() {
-                    if option == 'c' {
-                        return true;
-                    }
-                    if matches!(option, 'C' | 'd' | 'o' | 'f') {
-                        // The value is the rest of the cluster, or the next word.
-                        if position + option.len_utf8() == cluster.len() {
-                            let _ = words.next();
-                        }
-                        break;
-                    }
-                }
-            }
-            false
-        }
-        _ => {
-            while let Some(word) = words.next() {
-                if word == "--" || word == "-" {
-                    return false;
-                }
-                if let Some(long) = word.strip_prefix("--") {
-                    if !long.contains('=') && matches!(long, "rcfile" | "init-file" | "emulate") {
-                        let _ = words.next();
-                    }
-                    continue;
-                }
-                let (dash, cluster) = match (word.strip_prefix('-'), word.strip_prefix('+')) {
-                    (Some(cluster), _) => (true, cluster),
-                    (None, Some(cluster)) => (false, cluster),
-                    (None, None) => return false,
-                };
-                if cluster.is_empty() {
-                    return false;
-                }
-                for option in cluster.chars() {
-                    if option == 'c' && dash {
-                        return true;
-                    }
-                    if matches!(option, 'o' | 'O') {
-                        // `-o name`: the option's name is the next word.
-                        let _ = words.next();
-                        break;
-                    }
-                }
-            }
-            false
-        }
-    }
-}
-
-/// The value of `name` in an environment block (`NAME=value` entries).
-fn env_value<'a>(env: &'a [Vec<u8>], name: &str) -> Option<&'a [u8]> {
-    env.iter()
-        .find_map(|entry| entry.strip_prefix(name.as_bytes())?.strip_prefix(b"="))
-}
-
-/// Why a shell the agent starts is one it runs for itself rather than a
-/// command it waits on, if it is one — told by what the shell's start shows
-/// (its environment, its argument vector), as the agents themselves mark it
-/// (references are to their sources), never by guessing at what the command
-/// does. Such a shell, and everything it runs, is never monitored:
-///
-/// * **Agent Harbor's own hooks** — the notification hook
-///   (`ah agent notification-hook`), the snapshot hook (`ah agent fs
-///   snapshot`) and the compaction observer
-///   ([`crate::agent_compaction::launch::OBSERVER_HOOK_PREFIX`]) that Agent
-///   Harbor installs into Claude Code, Codex and Gemini CLI, which run them
-///   through a shell;
-/// * **the agent's harness, not its command tool** — Claude Code sets
-///   `AI_AGENT=claude-code_<version>_harness` on itself (so on its hooks,
-///   status line, shell-environment snapshot, probes and helper shells, which
-///   inherit it) and overrides it with `…_agent` for the shells of its Bash
-///   tool (`p8n()` and the tool environment in the 2.1.300 bundle);
-/// * **hooks the agents mark** — Gemini CLI runs a hook with
-///   `GEMINI_PROJECT_DIR` and without the `GEMINI_CLI=1` its tool shells get
-///   (`hookRunner.ts`), Qwen Code with `QWEN_PROJECT_DIR` and without
-///   `QWEN_CODE=1`, Grok with `GROK_HOOK_EVENT`;
-/// * **shell-environment snapshots and probes** — the login shell Claude Code
-///   and Codex start to capture the user's shell into a snapshot file (its
-///   script writes `# Snapshot file`; Claude's starts `SNAPSHOT_FILE=`; Codex
-///   validates the file with `set -e; . "…/shell_snapshots/…"`), Grok's and
-///   Cursor's state captures (`__GROK_INIT_STATE_MARKER__`,
-///   `__CURSOR_STATE_MARKER__`), and the environment probes `-c env`,
-///   `-c 'env -0'` and `-c 'echo $PATH'` (Claude Code, Goose);
-fn agent_internal_shell(args: &[Vec<u8>], env: &[Vec<u8>]) -> Option<&'static str> {
-    let strings = args.get(1..).unwrap_or_default();
-    let any_string = |test: &dyn Fn(&[u8]) -> bool| strings.iter().any(|arg| test(arg));
-    let has = |name: &str| env_value(env, name).is_some();
-
-    if any_string(&|arg| is_agent_harbor_hook_command(arg)) {
-        return Some("it is a hook Agent Harbor installed in the agent");
-    }
-    if env_value(env, "AI_AGENT").is_some_and(|value| value.ends_with(b"_harness")) {
-        return Some(
-            "the agent's harness started it (AI_AGENT …_harness: a hook, the status line, the \
-             shell-environment snapshot, a probe), not its command tool",
-        );
-    }
-    if (has("GEMINI_PROJECT_DIR") && !has("GEMINI_CLI"))
-        || (has("QWEN_PROJECT_DIR") && !has("QWEN_CODE"))
-        || has("GROK_HOOK_EVENT")
-    {
-        return Some("it is one of the agent's hooks");
-    }
-    let snapshot = any_string(&|arg| {
-        contains(arg, b"# Snapshot file")
-            || arg.starts_with(b"SNAPSHOT_FILE=")
-            || (arg.starts_with(b"set -e; . ") && contains(arg, b"shell_snapshots/"))
-            || contains(arg, b"__GROK_INIT_STATE_MARKER__")
-            || contains(arg, b"__CURSOR_STATE_MARKER__")
-    });
-    let probe = strings.last().is_some_and(|last| {
-        matches!(
-            last.as_slice(),
-            b"env" | b"env -0" | b"echo $PATH" | b"echo \"$PATH\""
-        )
-    });
-    if snapshot || probe {
-        return Some("it captures the user's shell environment for the agent");
-    }
-    None
-}
-
-/// Whether a shell is a package runner's script: npm and `npx`
-/// (`@npmcli/run-script`) run a package's script or bin as
-/// `sh -c <script>`, exporting `npm_lifecycle_event` and the script as
-/// `npm_lifecycle_script`
-/// (<https://docs.npmjs.com/cli/v11/using-npm/scripts#environment>). Only a
-/// shell whose own command string is that script is the runner's: the
-/// agent's commands inherit the variables when the agent itself was started
-/// by npm, but their command strings are the agent's. Started by an
-/// agent-side process (not inside a command), it is launch plumbing — `npx`
-/// starting a package's program: the agent itself when the user starts it
-/// with `npx @google/gemini-cli`, or a helper such as an
-/// `npx -y @modelcontextprotocol/…` server — never a command the agent waits
-/// on; the program it starts is agent-side like any other.
-fn is_package_script(args: &[Vec<u8>], env: &[Vec<u8>]) -> bool {
-    match (
-        env_value(env, "npm_lifecycle_event"),
-        env_value(env, "npm_lifecycle_script"),
-    ) {
-        (Some(_), Some(script)) => {
-            !script.is_empty() && args.iter().skip(1).any(|arg| arg.starts_with(script))
-        }
-        _ => false,
-    }
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|window| window == needle)
-}
-
-/// Whether the command string `command` runs one of the hooks Agent Harbor
-/// installs into agents: `<ah> agent notification-hook …`
-/// (`NotificationHookLaunch`), `<ah> agent fs snapshot …` (the snapshot
-/// hook), or the compaction observer
-/// ([`crate::agent_compaction::launch::OBSERVER_HOOK_PREFIX`]).
-fn is_agent_harbor_hook_command(command: &[u8]) -> bool {
-    if command.starts_with(crate::agent_compaction::launch::OBSERVER_HOOK_PREFIX.as_bytes()) {
-        return true;
-    }
-    let text = String::from_utf8_lossy(command);
-    let words = shell_words::split(&text)
-        .unwrap_or_else(|_| text.split_whitespace().map(str::to_owned).collect());
-    words.iter().enumerate().any(|(index, word)| {
-        let program = word.rsplit(['/', '\\']).next().unwrap_or_default();
-        let rest = &words[index + 1..];
-        matches!(program, "ah" | "ah.exe")
-            && (rest.starts_with(&["agent".to_owned(), "notification-hook".to_owned()])
-                || rest.starts_with(&["agent".to_owned(), "fs".to_owned(), "snapshot".to_owned()]))
-    })
-}
-
 /// Whether `executable args…` is Agent Harbor's own `ah agent monitor`: the
 /// session's notification stream, which an agent runs as a background
 /// command and which waits for notifications by design.
@@ -3225,7 +3642,15 @@ fn speaks_protocol(head: &[u8], complete: bool) -> Option<bool> {
 /// Holding the handle keeps the exit code readable after the process ends,
 /// even if nothing else holds one. Elsewhere the shim reports every end (the
 /// process's exit hook and its parent's `wait` hook) and nothing is opened.
+///
+/// The handle must name **the** process monitoring started on, never just a
+/// process behind the same number: its exit ends the command. So the opened
+/// process is checked against that identity — its id, and its creation time
+/// when the inspection engine read one — exactly as [`still_running`] checks
+/// a process it inspects, and a watch that names another process is not kept.
 mod exit_watch {
+    use std::time::SystemTime;
+
     #[cfg(windows)]
     pub(super) struct ExitWatch(windows::Win32::Foundation::HANDLE);
 
@@ -3236,15 +3661,65 @@ mod exit_watch {
         /// until a check finds its pid gone.
         const STILL_ACTIVE: u32 = 259;
 
-        pub(super) fn open(pid: u32) -> Option<Self> {
+        /// Open a watch on the process `pid`, which started at `started_at`
+        /// when that is known; `None` when no such process can be opened.
+        ///
+        /// Two ways an open by id reaches another process are refused:
+        ///
+        /// * **Another id.** Windows process ids are multiples of four and
+        ///   `OpenProcess` ignores an id's two low bits, so `pid + 1` opens
+        ///   `pid`'s process (observed on Windows 11; the id is a handle-table
+        ///   index, <https://devblogs.microsoft.com/oldnewthing/20080228-00/?p=23283>).
+        ///   `GetProcessId` reads back the id the handle really names.
+        /// * **A recycled id.** A process object outlives its process while
+        ///   anything holds a handle to it, and its id is reused once nothing
+        ///   does, so the process behind `pid` now may not be the one that
+        ///   started: `GetProcessTimes`' creation time must be `started_at`.
+        pub(super) fn open(pid: u32, started_at: Option<SystemTime>) -> Option<Self> {
             use windows::Win32::Foundation::FALSE;
             use windows::Win32::System::Threading::{
-                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                GetProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
             };
             // SAFETY: a plain query-rights open of a process by id.
-            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) }
+            let watch = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) }
                 .ok()
-                .map(Self)
+                .map(Self)?;
+            // SAFETY: `watch.0` is an open process handle. A failed call
+            // answers 0, which is never `pid` (the idle process is not traced).
+            if unsafe { GetProcessId(watch.0) } != pid {
+                return None;
+            }
+            match started_at {
+                Some(started) if watch.creation_time() != Some(started) => None,
+                _ => Some(watch),
+            }
+        }
+
+        /// When the watched process was created, as `GetProcessTimes` reports
+        /// it (<https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes>).
+        pub(super) fn creation_time(&self) -> Option<SystemTime> {
+            use windows::Win32::Foundation::FILETIME;
+            let (mut created, mut exited, mut kernel, mut user) = (
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+                FILETIME::default(),
+            );
+            // SAFETY: `self.0` is an open process handle with query rights;
+            // the four out-pointers are valid, writable FILETIMEs.
+            unsafe {
+                windows::Win32::System::Threading::GetProcessTimes(
+                    self.0,
+                    &mut created,
+                    &mut exited,
+                    &mut kernel,
+                    &mut user,
+                )
+            }
+            .ok()?;
+            filetime_to_system_time(
+                (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime),
+            )
         }
 
         /// The exit code, once the process has exited.
@@ -3267,12 +3742,26 @@ mod exit_watch {
         }
     }
 
+    /// A Windows `FILETIME` value — 100-nanosecond intervals since
+    /// 1601-01-01 UTC — as a [`SystemTime`]; `None` before the Unix epoch,
+    /// which no process start is
+    /// (<https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-filetime>).
+    #[cfg(any(windows, test))]
+    fn filetime_to_system_time(intervals: u64) -> Option<SystemTime> {
+        /// 1601-01-01 to 1970-01-01, in 100-nanosecond intervals.
+        const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+        let since_epoch = intervals.checked_sub(UNIX_EPOCH_AS_FILETIME)?;
+        SystemTime::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(
+            since_epoch.checked_mul(100)?,
+        ))
+    }
+
     #[cfg(not(windows))]
     pub(super) struct ExitWatch;
 
     #[cfg(not(windows))]
     impl ExitWatch {
-        pub(super) fn open(_pid: u32) -> Option<Self> {
+        pub(super) fn open(_pid: u32, _started_at: Option<SystemTime>) -> Option<Self> {
             None
         }
 
@@ -3280,11 +3769,78 @@ mod exit_watch {
             None
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The conversion lands on the documented epoch offset.
+        #[test]
+        #[serial_test::parallel(env)]
+        fn filetimes_convert_from_their_1601_epoch() {
+            assert_eq!(
+                filetime_to_system_time(116_444_736_000_000_000),
+                Some(SystemTime::UNIX_EPOCH)
+            );
+            assert_eq!(
+                filetime_to_system_time(116_444_736_000_000_000 + 15),
+                Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(1_500))
+            );
+            assert_eq!(filetime_to_system_time(0), None, "before the Unix epoch");
+        }
+
+        /// A watch follows only the process monitoring started on: not one
+        /// an aliased id opens, not one whose creation time is another's —
+        /// and the process it does follow reports its exit code.
+        ///
+        /// Fails without the identity checks in [`ExitWatch::open`]: `pid + 1`
+        /// opens the child (Windows ignores an id's low two bits), and a
+        /// watch whose creation time disagrees is kept, so a command could be
+        /// ended by the exit of a process that is not it.
+        #[cfg(windows)]
+        #[test]
+        #[serial_test::parallel(env)]
+        fn a_watch_follows_only_the_process_monitoring_started_on() {
+            // The child exits with a known code; `child` keeps its handle
+            // open, so its process object (and id) stay reserved for it.
+            let mut child = std::process::Command::new("cmd.exe")
+                .args(["/d", "/c", "exit 7"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn cmd.exe");
+            let pid = child.id();
+            let status = child.wait().expect("wait for the child");
+            assert_eq!(status.code(), Some(7));
+
+            let watch = ExitWatch::open(pid, None).expect("a watch on the child");
+            assert_eq!(watch.exit_code(), Some(7));
+            let created = watch.creation_time().expect("the child's creation time");
+            assert!(
+                ExitWatch::open(pid, Some(created)).is_some(),
+                "the creation time the engine read is the child's"
+            );
+            for alias in [pid + 1, pid + 2, pid + 3] {
+                assert!(
+                    ExitWatch::open(alias, None).is_none(),
+                    "id {alias} must not open the process {pid}"
+                );
+            }
+            assert!(
+                ExitWatch::open(pid, Some(SystemTime::UNIX_EPOCH)).is_none(),
+                "a process created at another time is not the one monitored"
+            );
+            drop(child);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Every test that uses it is `cfg(unix)`.
+    #[cfg(unix)]
     use ah_command_trace_server::anti_halting::InteractiveBackgroundSettings;
     use std::path::Path;
 
@@ -3298,6 +3854,7 @@ mod tests {
     /// command string (a server, a script file, a script given its own `-c`,
     /// an interactive shell) is not.
     #[test]
+    #[serial_test::parallel(env)]
     fn shell_command_invocations_are_the_monitored_unit() {
         for (executable, argv) in [
             ("/bin/zsh", &["/bin/zsh", "-c", "-l", "npm test"][..]),
@@ -3417,6 +3974,7 @@ mod tests {
     /// The first standard-output message of a stdio MCP or language server
     /// shows what it is; a command's ordinary output does not.
     #[test]
+    #[serial_test::parallel(env)]
     fn protocol_peers_show_themselves_in_their_first_message() {
         let first = |text: &str, complete: bool| speaks_protocol(text.as_bytes(), complete);
         assert_eq!(
@@ -3455,6 +4013,7 @@ mod tests {
     /// every launch shape the recorder sees: the agent's own executable, an
     /// `ah` launcher's subcommand or `--agent`, the recording's agent tag.
     #[test]
+    #[serial_test::parallel(env)]
     fn shim_incompatible_agents_are_recognised() {
         let blocked = |command: &str, argv: &[&str], tag: Option<&str>| {
             agent_shim_incompatibility(command, &args(argv), tag).is_some()
@@ -3500,6 +4059,7 @@ mod tests {
 
     /// Agent Harbor's own `ah agent monitor`, however it is spelled.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_notification_monitor_is_recognised() {
         assert!(is_agent_harbor_monitor(
             "/usr/local/bin/ah",
@@ -3573,6 +4133,7 @@ mod tests {
     /// Which reported processes become monitored commands — shells on a
     /// command string that the agent starts — and how processes join them.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_live_command_selection_and_attribution() {
         let mut live = scripted(
             Some(HOST),
@@ -3599,23 +4160,28 @@ mod tests {
             "a shell the host starts is the recorded command"
         );
 
-        start(
-            &mut live,
-            SUPERVISOR,
-            HOST,
-            &[
-                "/usr/bin/ah",
-                ah_proc_contain::command_supervisor::ARGUMENT,
-                "/bin/sh",
-                "-c",
-                "agent",
-            ],
-        );
-        start(&mut live, 5_002, SUPERVISOR, &["/bin/sh", "-c", "agent"]);
-        assert!(
-            monitored(&live).is_empty(),
-            "so is the recorded command behind the supervisor"
-        );
+        // The command supervisor exists only on Unix
+        // (`ah_proc_contain::command_supervisor`).
+        #[cfg(unix)]
+        {
+            start(
+                &mut live,
+                SUPERVISOR,
+                HOST,
+                &[
+                    "/usr/bin/ah",
+                    ah_proc_contain::command_supervisor::ARGUMENT,
+                    "/bin/sh",
+                    "-c",
+                    "agent",
+                ],
+            );
+            start(&mut live, 5_002, SUPERVISOR, &["/bin/sh", "-c", "agent"]);
+            assert!(
+                monitored(&live).is_empty(),
+                "so is the recorded command behind the supervisor"
+            );
+        }
 
         // The recorded agent: the shells it starts ARE its commands.
         start(&mut live, AGENT, HOST, &["/usr/bin/node", "claude.js"]);
@@ -3760,6 +4326,7 @@ mod tests {
     /// wrapper marks the agent — and the agent's own shells are. Without the
     /// markers the agent's commands would be members of the wrapper's tree.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_launch_plumbing_is_never_a_command() {
         let processes = [
             (LAUNCHER, HOST),
@@ -3903,6 +4470,7 @@ mod tests {
     /// Grok. The tool shells next to them, which the agents tag as theirs,
     /// are commands.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_agents_internal_shells_are_never_commands() {
         use crate::notification_capability::{HookFormat, NotificationHookLaunch};
         let processes: Vec<(u32, u32)> = std::iter::once((AGENT, HOST))
@@ -4079,6 +4647,7 @@ mod tests {
     /// package runner's script is plumbing, and the helper it starts runs
     /// commands like any agent-side process.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_agents_runtime_starts_its_commands_whatever_its_shape() {
         let mut live = {
             let backend = ah_hang_diag::engine::mock::MockBackend::new()
@@ -4275,6 +4844,7 @@ mod tests {
     /// a reported end before refusing a new one, so a long session's agent
     /// keeps being recognised.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_full_agent_side_table_forgets_departed_processes() {
         let mut live = scripted(Some(HOST), 8, &[(AGENT, HOST), (9_901, AGENT)]);
         start(&mut live, AGENT, HOST, &["/usr/local/bin/node", "agent.js"]);
@@ -4301,6 +4871,7 @@ mod tests {
     /// agent-side, so the agent's commands are monitored. A helper the agent
     /// itself starts through `npx` is plumbing in the same way.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_an_agent_started_through_npx_runs_monitored_commands() {
         const NPX: u32 = 7_101;
         const SCRIPT: u32 = 7_102;
@@ -4394,6 +4965,7 @@ mod tests {
     /// JSON-RPC message), or that runs Agent Harbor's `ah agent monitor`, is
     /// released; a command's ordinary output keeps it monitored.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_servers_and_the_notification_monitor_are_released() {
         let mut live = scripted(
             Some(HOST),
@@ -4465,6 +5037,7 @@ mod tests {
     /// Without an agent host (a synthetic feed) every command-string shell is
     /// a command.
     #[test]
+    #[serial_test::parallel(env)]
     fn without_a_host_every_command_string_shell_is_a_command() {
         let mut live = scripted(None, 8, &[(9_101, 1), (9_102, 9_101)]);
         start(&mut live, 9_101, 1, &["/usr/local/bin/npx", "server"]);
@@ -4523,6 +5096,7 @@ mod tests {
     /// check and stops being monitored.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_live_command_without_a_reported_end_is_noticed_gone() {
         let mut live = commands(None, 4);
         let command = Shell::spawn();
@@ -4553,7 +5127,278 @@ mod tests {
     /// The agent's own successful file edits are file writes; failed ones,
     /// reads and commands are not, and an edit is reported once, at its
     /// result.
+    /// What [`AgentActivityReader`] makes of an agent's own session events.
+    ///
+    /// The counterpart of
+    /// `agent_file_writes_are_successful_file_writing_tool_calls` for the
+    /// reader M12 added: every tool call is one model round trip, a read is
+    /// reported only once its call **succeeded** and named a path, and a
+    /// human's message is a fresh start for both detectors.
     #[test]
+    #[serial_test::parallel(env)]
+    fn agent_activity_is_tool_calls_successful_reads_and_the_humans_turns() {
+        use crate::session_watchers::SessionEntryType;
+        let use_of =
+            |tool: &str, id: Option<&str>, args: serde_json::Value| SessionEntryType::ToolUse {
+                tool_name: tool.to_string(),
+                tool_id: id.map(ToString::to_string),
+                args,
+            };
+        let result_of = |id: &str, is_error: bool| SessionEntryType::ToolResult {
+            tool_id: id.to_string(),
+            content: String::new(),
+            is_error,
+        };
+        let mut reader = AgentActivityReader::default();
+
+        // A read-tool call is a tool call now and a read when it succeeds.
+        assert_eq!(
+            reader.observe(&use_of(
+                "Read",
+                Some("t1"),
+                serde_json::json!({"file_path": "/r/a.rs"})
+            )),
+            vec![AgentActivity::ToolCall],
+            "a tool use is one model round trip, and not yet a read"
+        );
+        assert_eq!(
+            reader.observe(&result_of("t1", false)),
+            vec![AgentActivity::FileRead("/r/a.rs".to_string())]
+        );
+        assert!(
+            reader.observe(&result_of("t1", false)).is_empty(),
+            "reported once"
+        );
+
+        // A failed read read nothing.
+        reader.observe(&use_of(
+            "read_file",
+            Some("t2"),
+            serde_json::json!({"absolute_path": "/r/b.rs"}),
+        ));
+        assert!(
+            reader.observe(&result_of("t2", true)).is_empty(),
+            "a failed read read nothing"
+        );
+
+        // A call with no tool id cannot be matched to its result, so it is
+        // a tool call and never a read — never a read of the *wrong* file.
+        assert_eq!(
+            reader.observe(&use_of(
+                "Read",
+                None,
+                serde_json::json!({"file_path": "/r/c.rs"})
+            )),
+            vec![AgentActivity::ToolCall]
+        );
+        assert!(
+            reader.observe(&result_of("t-missing", false)).is_empty(),
+            "nothing was remembered for a call with no id"
+        );
+
+        // A write, a shell command and a path-less call are tool calls and
+        // nothing more.
+        for (tool, args) in [
+            ("Edit", serde_json::json!({"file_path": "/r/a.rs"})),
+            ("Bash", serde_json::json!({"command": "ls"})),
+            ("Read", serde_json::json!({})),
+        ] {
+            reader.observe(&use_of(tool, Some("tx"), args));
+            assert!(
+                reader.observe(&result_of("tx", false)).is_empty(),
+                "{tool} is not a read"
+            );
+        }
+
+        // A human's message is a fresh start; the agent's own messages and
+        // the session header are not activity at all.
+        assert_eq!(
+            reader.observe(&SessionEntryType::UserMessage {
+                content: "try something else".to_string()
+            }),
+            vec![AgentActivity::UserTurn]
+        );
+        for quiet in [
+            SessionEntryType::AgentMessage {
+                content: "thinking".to_string(),
+                is_thinking: true,
+            },
+            SessionEntryType::SessionHeader {
+                session_id: "s".to_string(),
+                cwd: "/w".to_string(),
+                metadata: serde_json::Value::Null,
+            },
+            SessionEntryType::Unknown {
+                description: "?".to_string(),
+            },
+        ] {
+            assert!(
+                reader.observe(&quiet).is_empty(),
+                "{quiet:?} is not activity"
+            );
+        }
+    }
+
+    /// The read-tool spellings are the ones the watched agents emit, and an
+    /// **overloaded** editor tool is a read only when its `command` says so.
+    ///
+    /// Each spelling is pinned to where it is seen in this repository (the
+    /// table on [`reads_files`]). Goose's `developer__text_editor` is the
+    /// case the M12 review named: one tool name for view, write,
+    /// str_replace and insert, so taking the name alone for a read would
+    /// count every Goose edit as a read — and turn the read-before-edit
+    /// shape into a `read_loop`, the very false positive B1 fixes.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_read_tool_spellings_are_the_ones_the_watchers_emit() {
+        // Claude Code and Codex (`session_watchers/{claude_code,codex}.rs`).
+        assert!(reads_files("Read"));
+        // opencode (`session_watchers/opencode.rs`).
+        assert!(reads_files("read"));
+        // Gemini CLI and Qwen Code (`session_watchers/gemini.rs`, whose
+        // format Qwen shares).
+        assert!(reads_files("read_file"));
+        assert!(reads_files("read_many_files"));
+        // The normalized vocabulary `libah-expected-events-notifier` uses.
+        assert!(reads_files("file_read"));
+        // The bare forms older Goose releases and several MCP servers
+        // register (`llm-api-proxy/src/scenario/tool_profiles.rs`).
+        assert!(reads_files("view"));
+        assert!(reads_files("view_file"));
+        // ACP's own file-reading method (`fs/read_text_file`), which an
+        // agent may expose under that name.
+        assert!(reads_files("read_text_file"));
+        // Notebooks, beside Claude Code's `NotebookEdit`.
+        assert!(reads_files("NotebookRead"));
+        // Case and separators do not matter.
+        assert!(reads_files("ReadFile") && reads_files("readfile") && reads_files("READ_FILE"));
+
+        // Not readers.
+        for writer in [
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "apply_patch",
+            "Bash",
+            "run_shell_command",
+        ] {
+            assert!(!reads_files(writer), "{writer} is not a read tool");
+        }
+        // And no entry matches nothing: the dead `filered` spelling the
+        // review found is gone, and `fileread` is the one that is real.
+        assert!(reads_files("fileread") && !reads_files("filered"));
+
+        // The overloaded editors, by `command`.
+        for editor in [
+            "developer__text_editor",
+            "str_replace_editor",
+            "text_editor",
+        ] {
+            assert!(!reads_files(editor), "{editor} is not a plain reader");
+            assert!(is_overloaded_editor(editor), "{editor} is overloaded");
+            assert_eq!(
+                read_target(
+                    editor,
+                    &serde_json::json!({"command": "view", "path": "/r/a.rs"})
+                )
+                .as_deref(),
+                Some("/r/a.rs"),
+                "{editor} with command=view is a read"
+            );
+            for command in ["write", "str_replace", "insert", "undo_edit"] {
+                assert_eq!(
+                    read_target(
+                        editor,
+                        &serde_json::json!({"command": command, "path": "/r/a.rs"})
+                    ),
+                    None,
+                    "{editor} with command={command} is not a read"
+                );
+            }
+            assert_eq!(
+                read_target(editor, &serde_json::json!({"path": "/r/a.rs"})),
+                None,
+                "{editor} with no command says nothing"
+            );
+        }
+    }
+
+    /// Where a read-tool call keeps its path, in the spellings the agents
+    /// use, and what it means when there is none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_reads_path_is_taken_from_the_argument_the_agent_used() {
+        for key in [
+            "file_path",
+            "path",
+            "filename",
+            "absolute_path",
+            "notebook_path",
+            "target_file",
+        ] {
+            assert_eq!(
+                read_path(&serde_json::json!({ key: "/r/a.rs" })).as_deref(),
+                Some("/r/a.rs"),
+                "{key} names the file"
+            );
+        }
+        assert_eq!(read_path(&serde_json::json!({})), None);
+        assert_eq!(
+            read_path(&serde_json::json!({"file_path": ""})),
+            None,
+            "an empty path names nothing"
+        );
+        assert_eq!(
+            read_path(&serde_json::json!({"pattern": "*.rs"})),
+            None,
+            "a glob is not a path"
+        );
+    }
+
+    /// Which commands the loop detector counts as **test runs**.
+    ///
+    /// The claims the milestone makes, tested: matched on the command's
+    /// words rather than as a substring, so a build with a `testing`
+    /// feature is not a test run; the subcommand is matched among the
+    /// program's own words, so `cargo --quiet test` and `just -f X test`
+    /// are test runs however the options are spelled; and the program has
+    /// to be in a program position, so `echo cargo test` is not one while
+    /// `bash -c 'cargo test'` is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_test_run_is_recognised_by_the_commands_own_words() {
+        for command in [
+            "cargo test -p auth",
+            "cargo --quiet test",
+            "cargo nextest run -p auth",
+            "just test",
+            "just -f /w/justfile test",
+            "pytest tests/",
+            "/usr/bin/pytest -x",
+            "npm test",
+            "go test ./...",
+            "jest --watch=false",
+            "dotnet test",
+            "make check",
+            "bash -c 'cargo test'",
+        ] {
+            assert!(is_test_command(command), "{command} runs tests");
+        }
+        for command in [
+            "cargo build --features testing",
+            "cargo build",
+            "grep -r test .",
+            "echo cargo test",
+            "ls tests",
+            "cargo run --bin tester",
+            "",
+        ] {
+            assert!(!is_test_command(command), "{command} does not run tests");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn agent_file_writes_are_successful_file_writing_tool_calls() {
         use crate::session_watchers::SessionEntryType;
         let use_of = |tool: &str, id: &str, args: serde_json::Value| SessionEntryType::ToolUse {
@@ -4630,6 +5475,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn descriptions_are_quoted_and_bounded() {
         assert_eq!(
             describe("/bin/sh", &args(&["sh", "-c", "sleep 600; :"])),
@@ -4651,6 +5497,7 @@ mod tests {
     /// read only in that agent's results, so it names nothing quoted in
     /// another agent's, or in an agent whose wording was not read at all.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_background_launches_are_read_from_tool_results() {
         use crate::session_watchers::SessionEntryType;
         use ah_core::AgentType;
@@ -4794,6 +5641,7 @@ mod tests {
     /// running them (`AI_AGENT=claude-code_<version with dashes>_agent`);
     /// anything else reports nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_command_reports_its_agent_and_version() {
         let env = |entries: &[&str]| -> Vec<Vec<u8>> {
             entries.iter().map(|entry| entry.as_bytes().to_vec()).collect()
@@ -4860,6 +5708,7 @@ mod tests {
     /// every command then gets its backoff reminder, replacing its line, and
     /// session end retracts them.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_live_monitor_resolves_each_commands_delivery_and_reminds() {
         use ah_command_trace_server::anti_halting::{
             ManualClock, ProcessTimeoutMode, ProcessTimeoutSettings,
@@ -5123,6 +5972,264 @@ mod tests {
         );
     }
 
+    /// Agent Notification Channel M12: the session's **behavioural**
+    /// detectors — the agent loop detector and the thinking-stall detector —
+    /// fed by a live session and publishing onto its notification queue.
+    ///
+    /// The layer is the real `LiveCommands` task with a real
+    /// `AntiHaltingChannel` over a real `NotificationStore`, driven by the
+    /// two real sources: the command-trace shim's reports (a command started
+    /// and ended) and the agent's own native session events
+    /// (`AgentActivityReader`'s tool calls, file reads and user turns). What
+    /// it proves, for each detector:
+    ///
+    ///  * the conclusion reaches the session's queue **once**, however many
+    ///    checks see the pattern still standing;
+    ///  * it is **retracted** when the pattern stops — the agent is told
+    ///    something else, or it writes a file;
+    ///  * its summary names the closed-vocabulary pattern and the count, and
+    ///    carries none of the text the agent assembled.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_loop_and_stall_detectors_publish_interventions_in_live_session() {
+        use ah_hang_diag::EngineConfig;
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            LOOP_DETECTED, NotificationStore, STALL_CONCLUDED, THINKING_STALL,
+            register_anti_halting_producer,
+        };
+
+        const ORG: &str = "org-m12";
+        const SESSION: &str = "ses_m12_behaviour";
+        /// The one command the agent keeps running.
+        const REPEATED: &str = "git status";
+        const PIDS: [u32; 3] = [7_001, 7_002, 7_003];
+        let parent = std::process::id();
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = NotificationStore::open_at_url(&format!(
+            "sqlite:{}",
+            directory.path().join("queue.sqlite").display()
+        ))
+        .await
+        .expect("open the session queue");
+        let mut allowlist = AdmissionAllowlist::new();
+        register_anti_halting_producer(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(queue.clone(), "recorder:m12"),
+            ORG,
+            SESSION,
+            SESSION,
+        );
+        let backend = PIDS.iter().fold(
+            ah_hang_diag::engine::mock::MockBackend::new(),
+            |backend, pid| backend.with_process(*pid, parent, "bash"),
+        );
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(backend),
+            EngineConfig::default(),
+        ));
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        // The hang ladder must stay out of this: a deadline no command in
+        // this test reaches, so the only thing that can publish is a
+        // behavioural detector.
+        let mut config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_secs(3_600))
+            .with_evidence_dir(evidence.path())
+            .with_loop_threshold(3)
+            .with_stall_timeout(Duration::from_millis(50));
+        // `warning_timeout` is also the window a stall needs **recent
+        // activity** inside (`AntiHaltingMonitor::check_stall_detection`), so
+        // it has to be longer than the wait below — otherwise the reads
+        // would age out and the session would read as idle rather than
+        // stuck, which is the rule working, not the detector failing.
+        config.behaviour.stall_warning_timeout = Duration::from_secs(5);
+        let setup = LiveAntiHaltingSetup::new(config, SESSION)
+            .with_channel(channel)
+            .with_engine(engine);
+        let mut live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+
+        // What the agent itself does reaches the detectors the way it does
+        // in a real session: as the agent's **native session events**, read
+        // by the same `AgentActivityReader` the recorder drives
+        // (`ah-tui/src/record.rs`). The test never hands `LiveCommands` an
+        // `AgentActivity` it made up; every one below is what the reader
+        // made of an entry a session watcher emitted.
+        let mut reader = AgentActivityReader::default();
+        fn feed(
+            live: &mut LiveCommands,
+            reader: &mut AgentActivityReader,
+            entry: &crate::session_watchers::SessionEntryType,
+        ) {
+            for activity in reader.observe(entry) {
+                live.agent_activity(activity);
+            }
+        }
+        let read_call = |id: &str, path: &str| crate::session_watchers::SessionEntryType::ToolUse {
+            tool_name: "Read".to_string(),
+            tool_id: Some(id.to_string()),
+            args: serde_json::json!({ "file_path": path }),
+        };
+        let succeeded = |id: &str| crate::session_watchers::SessionEntryType::ToolResult {
+            tool_id: id.to_string(),
+            content: String::new(),
+            is_error: false,
+        };
+
+        let bytes = |words: &[&str]| -> Vec<Vec<u8>> {
+            words.iter().map(|word| word.as_bytes().to_vec()).collect()
+        };
+        // The agent runs the same command three times: three shim reports of
+        // a command-string shell, each ending with the same failure.
+        for pid in PIDS {
+            let argv = ["bash", "-c", REPEATED];
+            let marks = StartMarks::read(&bytes(&argv), &[], parent);
+            live.started(u64::from(pid), pid, parent, argv[0], &args(&argv), marks);
+            live.ended(u64::from(pid), Some(1), None);
+        }
+
+        // One check concludes the loop and publishes it.
+        live.check();
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == LOOP_DETECTED)
+        })
+        .await;
+        let detected: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == LOOP_DETECTED).collect();
+        assert_eq!(detected.len(), 1, "the loop is published once: {events:#?}");
+        let line = detected[0];
+        assert!(
+            line.summary.contains("command_loop") && line.summary.contains("3 times"),
+            "the summary names the pattern and the count: {line:#?}"
+        );
+        assert!(
+            !line.summary.contains(REPEATED),
+            "and never the command the agent assembled: {line:#?}"
+        );
+        assert_eq!(
+            line.trust,
+            ah_notification_routing::Trust::Substrate,
+            "{line:#?}"
+        );
+
+        // Every further check sees the same pattern still standing and
+        // publishes nothing more: the conclusion is one line, not one per
+        // sampling interval.
+        for _ in 0..5 {
+            live.check();
+        }
+        let events = settled_events(&queue, ORG, SESSION).await;
+        assert_eq!(
+            events.iter().filter(|event| event.kind.as_str() == LOOP_DETECTED).count(),
+            1,
+            "a standing loop is never published twice: {events:#?}"
+        );
+
+        // A new instruction from the human ends the loop: the standing line
+        // is retracted rather than left for the agent to read.
+        feed(
+            &mut live,
+            &mut reader,
+            &crate::session_watchers::SessionEntryType::UserMessage {
+                content: "try something else".to_string(),
+            },
+        );
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.retracted)
+        })
+        .await;
+        let retracted = events
+            .iter()
+            .find(|event| event.retracted)
+            .unwrap_or_else(|| panic!("the loop line is retracted: {events:#?}"));
+        assert_eq!(retracted.id, line.id, "{events:#?}");
+        assert!(
+            events.iter().any(|event| event.supersedes == Some(line.id)),
+            "a reader that already drained it is told: {events:#?}"
+        );
+
+        // The thinking-stall detector. The agent reads five files and makes
+        // a few tool calls and changes nothing: a research loop.
+        for index in 0..5 {
+            // One read-tool call and its successful result: the reader makes
+            // that a tool call now and a file read when it succeeds, which
+            // is the pair the thinking-stall detector counts.
+            let id = format!("tool-{index}");
+            feed(
+                &mut live,
+                &mut reader,
+                &read_call(&id, &format!("/work/src/file{index}.rs")),
+            );
+            feed(&mut live, &mut reader, &succeeded(&id));
+        }
+        // Past the stall timeout with no write, no output and no new command.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        live.check();
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == THINKING_STALL)
+        })
+        .await;
+        let stalls: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == THINKING_STALL).collect();
+        assert_eq!(stalls.len(), 1, "the stall is published once: {events:#?}");
+        let stall = stalls[0];
+        assert!(
+            stall.summary.contains("research_loop"),
+            "the summary names the classification: {stall:#?}"
+        );
+        assert!(
+            !stall.summary.contains("/work/src/"),
+            "and never the paths the agent read: {stall:#?}"
+        );
+        for _ in 0..5 {
+            live.check();
+        }
+        let events = settled_events(&queue, ORG, SESSION).await;
+        assert_eq!(
+            events.iter().filter(|event| event.kind.as_str() == THINKING_STALL).count(),
+            1,
+            "a standing thinking stall is never published twice: {events:#?}"
+        );
+
+        // The agent writes a file: meaningful progress, so the stall no
+        // longer holds and its line is retracted.
+        live.file_written(UNATTRIBUTED_COMMAND_ID, "/work/src/lib.rs", 42);
+        live.check();
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.supersedes == Some(stall.id))
+        })
+        .await;
+        assert!(
+            events.iter().any(|event| event.id == stall.id && event.retracted),
+            "the thinking-stall line is retracted once the agent moves on: {events:#?}"
+        );
+
+        // Nothing the hang ladder owns was published: these two detectors
+        // watch the agent, not a command.
+        assert!(
+            !events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+            "no command stalled in this session: {events:#?}"
+        );
+        live.finish().await;
+    }
+
+    /// Read the session's queue once the class-1 producer has had time to
+    /// act on everything it was handed: for asserting that **nothing more**
+    /// was published, where waiting for a condition would wait for the whole
+    /// timeout every time.
+    async fn settled_events(
+        queue: &ah_notification_routing::AgentEventQueue,
+        org: &str,
+        session: &str,
+    ) -> Vec<ah_notification_routing::NotificationEvent> {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        queue
+            .read_from(org, session, ah_notification_routing::NO_EVENT_SEEN)
+            .await
+            .expect("read the queue")
+    }
+
     /// Read the session's queue until what it hands a reader satisfies
     /// `done` (the class-1 producer runs on its own task), at most 10 s.
     async fn eventually_events(
@@ -5150,6 +6257,9 @@ mod tests {
     #[cfg(unix)]
     struct StubTakeover {
         root_pid: Option<u32>,
+        /// Release the agent's call **without** reserving ownership first — a
+        /// transport in breach of [`TakeoverRequest::reserve`]'s contract.
+        skip_reservation: bool,
         /// Every request the monitor made: the pid and the rendered block.
         requests: std::sync::Mutex<Vec<(u32, String)>>,
     }
@@ -5159,6 +6269,16 @@ mod tests {
         fn new(root_pid: Option<u32>) -> Arc<Self> {
             Arc::new(Self {
                 root_pid,
+                skip_reservation: false,
+                requests: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        /// A transport that commits without reserving ownership.
+        fn without_reservation(root_pid: u32) -> Arc<Self> {
+            Arc::new(Self {
+                root_pid: Some(root_pid),
+                skip_reservation: true,
                 requests: std::sync::Mutex::new(Vec::new()),
             })
         }
@@ -5170,37 +6290,72 @@ mod tests {
 
     #[cfg(unix)]
     impl CommandTakeover for StubTakeover {
-        fn take_over(
-            &self,
-            request: TakeoverRequest<'_>,
-        ) -> Result<TakeoverOutcome, TakeoverUnavailable> {
+        fn take_over(&self, request: TakeoverRequest<'_>) -> Result<(), TakeoverUnavailable> {
             if let Ok(mut requests) = self.requests.lock() {
                 requests.push((request.pid, request.block.render()));
             }
-            match self.root_pid {
-                Some(root_pid) => Ok(TakeoverOutcome {
-                    root_pid,
-                    #[cfg(unix)]
-                    terminal: None,
-                }),
-                None => Err(TakeoverUnavailable("stub: no terminal available".into())),
+            let Some(root_pid) = self.root_pid else {
+                return Err(TakeoverUnavailable("stub: no terminal available".into()));
+            };
+            if !self.skip_reservation {
+                // The contract: reserve before the agent is told anything.
+                (request.reserve)(root_pid, None).map_err(TakeoverUnavailable)?;
             }
+            Ok(())
         }
     }
 
     /// Whether `pid` has terminated (gone or a zombie).
+    ///
+    /// Gone is `kill(pid, 0)` failing with `ESRCH`; a zombie (exited, only
+    /// its exit status left for a parent to reap) is read from the process
+    /// table: `/proc/<pid>/stat` on Linux (NixOS has no `/bin/ps`), `ps`
+    /// elsewhere.
     #[cfg(unix)]
     fn pid_terminated(pid: u32) -> bool {
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output();
-        match output {
-            Ok(output) => {
-                let state = String::from_utf8_lossy(&output.stdout);
-                let state = state.trim();
-                state.is_empty() || state.starts_with('Z')
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        // SAFETY: signal 0 only checks whether the process exists.
+        if unsafe { libc::kill(raw, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // The state is the field after the parenthesized command name,
+            // which may itself contain spaces and parentheses.
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .is_none_or(|state| state == "Z" || state == "X"),
+                Err(_) => true,
             }
-            Err(_) => true,
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // `/bin/ps` where the system has one (macOS, the BSDs), else
+            // whichever `ps` is on `PATH`. The process exists (`kill`
+            // succeeded), so a `ps` that cannot run says nothing about a
+            // zombie and the process counts as running.
+            let ps = if std::path::Path::new("/bin/ps").is_file() {
+                "/bin/ps"
+            } else {
+                "ps"
+            };
+            match std::process::Command::new(ps)
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+            {
+                Ok(output) => {
+                    let state = String::from_utf8_lossy(&output.stdout);
+                    let state = state.trim();
+                    state.is_empty() || state.starts_with('Z')
+                }
+                Err(_) => false,
+            }
         }
     }
 
@@ -5215,9 +6370,27 @@ mod tests {
         interactive: InteractiveBackgroundSettings,
         store: &ah_notification_routing::NotificationStore,
     ) -> (LiveCommands, ah_notification_routing::AgentEventQueue) {
-        use ah_command_trace_server::anti_halting::{
-            ManualClock, ProcessTimeoutMode, ProcessTimeoutSettings,
-        };
+        monitor_with_mode(
+            pid,
+            takeover,
+            interactive,
+            store,
+            ah_command_trace_server::anti_halting::ProcessTimeoutMode::AutoBackground,
+        )
+        .await
+    }
+
+    /// [`in_band_monitor`] with `[anti_halting.process_timeouts] mode` set to
+    /// `mode`, so the same command can be driven through either delivery.
+    #[cfg(unix)]
+    async fn monitor_with_mode(
+        pid: u32,
+        takeover: Option<Arc<dyn CommandTakeover>>,
+        interactive: InteractiveBackgroundSettings,
+        store: &ah_notification_routing::NotificationStore,
+        mode: ah_command_trace_server::anti_halting::ProcessTimeoutMode,
+    ) -> (LiveCommands, ah_notification_routing::AgentEventQueue) {
+        use ah_command_trace_server::anti_halting::{ManualClock, ProcessTimeoutSettings};
         use ah_hang_diag::engine::LevelFindings;
         use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
         use ah_notification_routing::{
@@ -5255,7 +6428,7 @@ mod tests {
             .with_evidence_dir(evidence.path())
             .with_process_timeouts(
                 ProcessTimeoutSettings {
-                    mode: ProcessTimeoutMode::AutoBackground,
+                    mode,
                     ..ProcessTimeoutSettings::default()
                 }
                 .validated()
@@ -5273,6 +6446,303 @@ mod tests {
         std::mem::forget(evidence);
         let live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
         (live, queue)
+    }
+
+    /// Per-test log file, named (with its size) in assertion messages, with
+    /// the relays' own diagnostics beside it.
+    #[cfg(unix)]
+    struct TakeoverLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    #[cfg(unix)]
+    impl TakeoverLog {
+        fn new(test: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah-agents-takeover-test-logs");
+            let _ = std::fs::create_dir_all(&dir);
+            let nanos = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let path = dir.join(format!("{test}-{}-{nanos}.log", std::process::id()));
+            let file = std::fs::File::create(&path).expect("create the test log");
+            Self { path, file }
+        }
+
+        fn line(&mut self, message: impl AsRef<str>) {
+            use std::io::Write as _;
+            let _ = writeln!(self.file, "{}", message.as_ref());
+        }
+
+        /// Where the relays of this test log (`AH_COMMAND_RELAY_LOG`).
+        fn relay_log(&self) -> PathBuf {
+            self.path.with_extension("relay.log")
+        }
+    }
+
+    #[cfg(unix)]
+    impl std::fmt::Display for TakeoverLog {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let size = std::fs::metadata(&self.path).map(|file| file.len()).unwrap_or(0);
+            let relays = std::fs::read_to_string(self.relay_log()).unwrap_or_default();
+            write!(
+                f,
+                "log={} ({size} bytes)\n--- relay log ---\n{relays}",
+                self.path.display()
+            )
+        }
+    }
+
+    /// The `ah-command-relay` binary the takeover transport runs. Built by
+    /// `just build-rust-test-binaries` with the rest of the helper binaries;
+    /// a test must fail rather than skip without it.
+    #[cfg(unix)]
+    fn relay_binary() -> PathBuf {
+        let binary = crate::command_trace_bridge::relay_takeover::find_relay_binary()
+            .unwrap_or_else(|| {
+                panic!(
+                    "the ah-command-relay binary is not beside {:?}; build it (cargo build -p \
+                     ah-command-relay, or `just test-rust-package ah-agents`, which pre-builds \
+                     the helper binaries)",
+                    std::env::current_exe().ok()
+                )
+            });
+        // A stale binary would make every test below exercise the previous
+        // build — and pass against a mutation of the current source.
+        let sources = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(|crates| crates.join("ah-command-relay/src"))
+            .unwrap_or_default();
+        ah_command_relay::testing::require_fresh(
+            &binary,
+            &sources,
+            "cargo build -p ah-command-relay",
+        );
+        binary
+    }
+
+    /// Spawn `script` under the transport's relay the way every surveyed
+    /// harness spawns a command: in a session of its own, on pipes — standard
+    /// input among them, so a command that reads it blocks instead of seeing
+    /// end-of-file (`specs/Agent-Anti-Halting.md` § "What each harness waits
+    /// for"). The caller holds the standard input it returns open.
+    #[cfg(unix)]
+    fn spawn_relayed(
+        tree: &mut ah_test_process_tree::ProcessTree,
+        transport: &crate::command_trace_bridge::relay_takeover::RelayTakeover,
+        script: &str,
+    ) -> std::process::Child {
+        use std::os::unix::process::CommandExt as _;
+
+        let environment = transport.agent_environment();
+        let mut command = std::process::Command::new(
+            environment
+                .iter()
+                .find(|(key, _): &&(String, String)| {
+                    key == ah_command_trace_proto::command_relay::RELAY_PATH_ENV
+                })
+                .map(|(_, value)| value.clone())
+                .expect("the relay binary"),
+        );
+        command
+            .args(["--exec", "/bin/sh", "--", "sh", "-c", script])
+            .envs(environment)
+            .env_remove("AI_AGENT")
+            .env(tree.marker(), "relay_transport")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: `setsid` in the forked child before exec is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().expect("spawn the relay");
+        tree.adopt(child.id());
+        child
+    }
+
+    /// As [`spawn_relayed`], but the relay runs on a **pseudo-terminal** —
+    /// the shape an agent that gives its commands a terminal produces, whose
+    /// takeover hands the manager a terminal rather than pipes. Returns the
+    /// agent's side of that terminal with the child.
+    #[cfg(unix)]
+    // `TIOCSCTTY` is a `u32` on macOS and a `c_ulong` on Linux, while `ioctl`
+    // takes a `c_ulong` on both: the cast is needed on one and redundant on
+    // the other.
+    #[allow(clippy::unnecessary_cast)]
+    fn spawn_relayed_on_a_terminal(
+        tree: &mut ah_test_process_tree::ProcessTree,
+        transport: &crate::command_trace_bridge::relay_takeover::RelayTakeover,
+        log: &TakeoverLog,
+        script: &str,
+    ) -> (std::process::Child, std::fs::File) {
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::process::CommandExt as _;
+
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+        size.ws_col = 80;
+        size.ws_row = 24;
+        // SAFETY: openpty(3) with two out-parameters and a window size; the
+        // name and termios arguments are optional and left null.
+        //
+        // `unnecessary_mut_passed` is allowed because the `&mut` on the size is
+        // what makes this portable: macOS declares that argument
+        // `*mut winsize` and Linux `*const`, and only a `&mut` coerces to
+        // both. Clippy only ever sees one of the two signatures, so on Linux it
+        // reads the reference as needlessly mutable. `-D warnings` turns that
+        // into a build failure for the whole crate's test target.
+        #[allow(clippy::unnecessary_mut_passed)]
+        let opened = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                // A raw `*mut`: macOS declares the size `*mut`, Linux `*const`,
+                // and a `*mut` coerces to either. A `&mut` reference compiled on
+                // both but trips Linux clippy's `unnecessary_mut_passed`.
+                &raw mut size,
+            )
+        };
+        assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
+        // SAFETY: both descriptors are fresh and owned by this process.
+        let master = unsafe { std::fs::File::from_raw_fd(master_fd) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        // `openpty` returns inheritable descriptors. The relay refuses to
+        // interpose on a command that would keep another copy of a relayed
+        // standard stream, and the agent's own side must not survive in the
+        // command either, so neither original crosses the exec: the master is
+        // closed on exec, and the slave is closed here before the spawn (the
+        // child gets the three clones below as its standard streams).
+        // SAFETY: fcntl(2) on a live owned descriptor.
+        assert_eq!(
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) },
+            0,
+            "close the agent's terminal on exec: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let environment = transport.agent_environment();
+        let mut command = std::process::Command::new(
+            environment
+                .iter()
+                .find(|(key, _): &&(String, String)| {
+                    key == ah_command_trace_proto::command_relay::RELAY_PATH_ENV
+                })
+                .map(|(_, value)| value.clone())
+                .expect("the relay binary"),
+        );
+        command
+            .args(["--exec", "/bin/sh", "--", "sh", "-c", script])
+            .envs(environment)
+            .env_remove("AI_AGENT")
+            .env(tree.marker(), "relay_transport_terminal")
+            .env(ah_command_relay::log::LOG_ENV, log.relay_log())
+            .stdin(slave.try_clone().expect("the terminal for the relay's input"))
+            .stdout(slave.try_clone().expect("the terminal for the relay's output"))
+            .stderr(slave.try_clone().expect("the terminal for the relay's error"));
+        // The relay only relays a terminal that is the command's OWN: its
+        // controlling terminal, in a session it leads (`check_terminals` in
+        // `ah-command-relay`). That is what an agent running a command on a
+        // pseudo-terminal sets up, and what this reproduces: a new session,
+        // then the slave (already standard input here — the standard library
+        // redirects the child's descriptors before it runs these callbacks)
+        // made its controlling terminal.
+        //
+        // SAFETY: `setsid` and `ioctl` in the forked child before exec are
+        // async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY as libc::c_ulong, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        drop(slave);
+        let child = command.spawn().expect("spawn the relay on a terminal");
+        tree.adopt(child.id());
+        (child, master)
+    }
+
+    /// The pid of the command the transport's relay started, once it has
+    /// registered.
+    #[cfg(unix)]
+    fn awaited_command(
+        transport: &crate::command_trace_bridge::relay_takeover::RelayTakeover,
+        log: &mut TakeoverLog,
+    ) -> u32 {
+        awaited_command_after(transport, &[], log)
+    }
+
+    /// The pid of the **next** command to register, ignoring those already
+    /// known — a test that relays more than one command must not pick an
+    /// earlier one up again.
+    #[cfg(unix)]
+    fn awaited_command_after(
+        transport: &crate::command_trace_bridge::relay_takeover::RelayTakeover,
+        known: &[u32],
+        log: &mut TakeoverLog,
+    ) -> u32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(pid) =
+                transport.relayed_commands().into_iter().find(|pid| !known.contains(pid))
+            {
+                return pid;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the relay registered its command: {log}");
+    }
+
+    /// Wait for the process the agent waits on to end, at most `timeout`: a
+    /// takeover that never happens must **fail** the test promptly, not hang
+    /// it until the process tree's teardown.
+    #[cfg(unix)]
+    async fn released_within(
+        child: &mut std::process::Child,
+        timeout: Duration,
+        log: &TakeoverLog,
+    ) -> std::process::ExitStatus {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status,
+                Ok(None) => {}
+                Err(error) => panic!("waiting for the agent's child: {error}: {log}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the agent's call must be released within {timeout:?} of the conclusion: {log}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Poll `done` until it holds, for up to `timeout`.
+    #[cfg(unix)]
+    async fn eventually(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if done() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     /// Drive `live` until its single command is concluded.
@@ -5317,6 +6787,7 @@ mod tests {
     /// published on the queue — and session end terminates the taken-over tree.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_takeover_adopts_the_tree_and_session_end_reaps_it() {
         use ah_notification_routing::STALL_CONCLUDED;
         use ah_test_process_tree::ProcessTree;
@@ -5399,6 +6870,7 @@ mod tests {
     /// timeout` is terminated while the session is still running.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick() {
         use ah_test_process_tree::ProcessTree;
 
@@ -5455,6 +6927,7 @@ mod tests {
     /// queue and the command is left alone.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_takeover_is_not_attempted_when_the_manager_would_refuse() {
         use ah_notification_routing::STALL_CONCLUDED;
 
@@ -5507,12 +6980,12 @@ mod tests {
         }
     }
 
-    /// Deliverable 2 (safe degradation): with no takeover transport — every
-    /// session until M11 phase 2b installs one — an `auto_background`
-    /// conclusion is published on the queue instead, so the agent's call never
-    /// hangs.
+    /// Deliverable 2 (safe degradation): with no takeover transport (a session
+    /// the recorder installed none for) an `auto_background` conclusion is
+    /// published on the queue instead, so the agent's call never hangs.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_without_a_transport_degrades_to_the_queue() {
         use ah_notification_routing::STALL_CONCLUDED;
 
@@ -5553,6 +7026,7 @@ mod tests {
     /// queue just like no transport at all.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_takeover_failure_degrades_to_the_queue() {
         use ah_notification_routing::STALL_CONCLUDED;
 
@@ -5593,5 +7067,848 @@ mod tests {
             "a failed takeover degrades to the queue: {events:#?}"
         );
         live.finish().await;
+    }
+
+    /// The **production transport** (`ah-command-relay`, M11 phase 2b) end to
+    /// end at this layer: a real command blocked on its input, spawned under a
+    /// real relay the way a harness spawns one (its own session, pipes), is
+    /// detached from the process waiting on it — which exits **normally** with
+    /// 130 and the `[AH-ANTI-HALT]` block as its output — while the command
+    /// keeps running, owned by the manager: the snapshot shows what it printed,
+    /// `send_keys` reaches its standard input and it reacts, and session end
+    /// terminates it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_the_relay_transport_detaches_a_blocked_command_and_the_manager_drives_it() {
+        use ah_background_proc::KeySequence;
+        use ah_notification_routing::STALL_CONCLUDED;
+        use std::io::Read as _;
+
+        let mut log = TakeoverLog::new("relay_transport_detaches");
+        let mut tree = ah_test_process_tree::ProcessTree::new("live_relay_transport");
+        let sockets = tempfile::tempdir().expect("socket dir");
+        let transport = Arc::new(
+            crate::command_trace_bridge::relay_takeover::RelayTakeover::bind(
+                &sockets.path().join("takeover.sock"),
+                relay_binary(),
+            )
+            .expect("bind the takeover socket"),
+        );
+
+        // The agent's side: a command blocked on its input, under the relay.
+        let mut child = spawn_relayed(
+            &mut tree,
+            &transport,
+            "printf 'Proceed? [y/N] '; IFS= read -r answer; echo \"answered $answer\"; \
+             exec sleep 100000",
+        );
+        let mut agent_output = child.stdout.take().expect("the agent's pipe");
+        // Held open: the command blocks on its input until the takeover.
+        let agent_input = child.stdin.take().expect("the agent's input pipe");
+        let pid = awaited_command(&transport, &mut log);
+        log.line(format!("the relayed command is pid {pid}"));
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+        let (mut live, queue) = in_band_monitor(
+            pid,
+            Some(transport.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read answer"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        // The process the agent waits on returned, normally, with 130.
+        let status = released_within(&mut child, Duration::from_secs(30), &log).await;
+        drop(agent_input);
+        log.line(format!("the agent's child ended: {status:?}"));
+        assert_eq!(
+            (
+                status.code(),
+                std::os::unix::process::ExitStatusExt::signal(&status)
+            ),
+            (Some(ah_background_proc::SYNTHETIC_EXIT_CODE), None),
+            "the agent's direct child exits normally with the synthetic code: {log}"
+        );
+        let mut returned = String::new();
+        let _ = agent_output.read_to_string(&mut returned);
+        log.line(format!("the agent's tool output: {returned:?}"));
+        assert!(
+            returned.starts_with("Proceed? [y/N] \n[AH-ANTI-HALT] Process moved to background"),
+            "the command's own output, then the block on a line of its own: {log}"
+        );
+        assert!(
+            returned.contains("Exit code: 130 (synthetic - process backgrounded)"),
+            "{log}"
+        );
+        assert!(
+            returned.contains("| Proceed? [y/N]"),
+            "the block quotes what the command last printed: {log}"
+        );
+
+        // The command keeps running, owned by the manager.
+        assert!(
+            !pid_terminated(pid),
+            "the taken-over command keeps running: {log}"
+        );
+        assert_eq!(live.background.taken_over_count(), 1, "{log}");
+        let id = live.background.list().first().map(|entry| entry.id).expect("a managed entry");
+        let events = queue
+            .read_from(
+                "org-m11p2",
+                "ses_m11p2_inband",
+                ah_notification_routing::NO_EVENT_SEEN,
+            )
+            .await
+            .expect("read the queue");
+        assert!(
+            !events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+            "an in-band conclusion reaches the agent, not the queue: {events:#?} {log}"
+        );
+
+        // It accepts input through the manager and reacts.
+        let snapshot = live.background.pty_snapshot(id).expect("snapshot");
+        log.line(format!(
+            "snapshot before the input: {:?}",
+            snapshot.recent_output
+        ));
+        assert_eq!(
+            snapshot.recent_output,
+            vec!["Proceed? [y/N] ".to_string()],
+            "the snapshot shows the prompt the command is waiting at — what it printed before \
+             the takeover, with the cursor after it: {log}"
+        );
+        live.background
+            .send_keys(id, &KeySequence::from_text("yes").enter())
+            .expect("send keys to the taken-over command");
+        let answered = eventually(Duration::from_secs(10), || {
+            live.background
+                .pty_snapshot(id)
+                .map(|snapshot| {
+                    // The prompt ended without a newline, so the command's
+                    // answer continues that line.
+                    snapshot.recent_output.iter().any(|line| line.contains("answered yes"))
+                })
+                .unwrap_or(false)
+        })
+        .await;
+        log.line(format!(
+            "snapshot after the input: {:?}",
+            live.background.pty_snapshot(id).map(|snapshot| snapshot.recent_output)
+        ));
+        assert!(
+            answered,
+            "the command reacts to input sent through the manager: {log}"
+        );
+
+        // Session end terminates it.
+        live.finish().await;
+        assert!(
+            eventually_terminated(pid).await,
+            "session end must terminate the taken-over command (pid {pid}): {log}"
+        );
+    }
+
+    /// The same production transport when the agent gave its command a
+    /// **terminal** rather than pipes: the keeper hands the monitor the
+    /// command's pseudo-terminal, and the screen the manager drives starts
+    /// with what the command had already printed — the bytes the agent has
+    /// seen — so `ah agent pty-snapshot` shows the prompt it is waiting at
+    /// rather than a blank screen (`terminal_of`, `TerminalSession::new`).
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_takeover_on_a_terminal_starts_the_screen_where_the_agent_s_view_ended() {
+        use ah_background_proc::KeySequence;
+        use std::io::Read as _;
+
+        let mut log = TakeoverLog::new("relay_transport_terminal");
+        let mut tree = ah_test_process_tree::ProcessTree::new("live_relay_terminal");
+        let sockets = tempfile::tempdir().expect("socket dir");
+        let transport = Arc::new(
+            crate::command_trace_bridge::relay_takeover::RelayTakeover::bind(
+                &sockets.path().join("takeover.sock"),
+                relay_binary(),
+            )
+            .expect("bind the takeover socket"),
+        );
+
+        // The agent's side: a command on a terminal, blocked on its input.
+        let (mut child, agent_terminal) = spawn_relayed_on_a_terminal(
+            &mut tree,
+            &transport,
+            &log,
+            "printf 'Proceed? [y/N] '; IFS= read -r answer; echo \"answered $answer\"; \
+             exec sleep 100000",
+        );
+        // An agent reads its terminal as the command writes it (a pseudo-
+        // terminal holds only a few hundred bytes), so this does too.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let drain = {
+            let seen = Arc::clone(&seen);
+            let mut terminal = agent_terminal.try_clone().expect("the agent's terminal");
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 4096];
+                while let Ok(read) = terminal.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    seen.lock().expect("the agent's view").extend_from_slice(&buffer[..read]);
+                }
+            })
+        };
+        let pid = awaited_command(&transport, &mut log);
+        log.line(format!("the relayed command is pid {pid}"));
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+        let (mut live, _queue) = in_band_monitor(
+            pid,
+            Some(transport.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read answer"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        let status = released_within(&mut child, Duration::from_secs(30), &log).await;
+        log.line(format!("the agent's child ended: {status:?}"));
+        assert_eq!(
+            (
+                status.code(),
+                std::os::unix::process::ExitStatusExt::signal(&status)
+            ),
+            (Some(ah_background_proc::SYNTHETIC_EXIT_CODE), None),
+            "the agent's direct child exits normally with the synthetic code: {log}"
+        );
+        // Everything the agent saw on its terminal, up to the relay's exit.
+        drop(agent_terminal);
+        let _ = drain.join();
+        let shown = String::from_utf8_lossy(&seen.lock().expect("the agent's view")).into_owned();
+        log.line(format!("the agent's terminal showed: {shown:?}"));
+        assert!(
+            shown.contains("Proceed? [y/N]"),
+            "the agent saw the prompt before the takeover: {log}"
+        );
+        assert!(
+            shown.contains("[AH-ANTI-HALT] Process moved to background"),
+            "the block reaches the agent on its terminal too: {log}"
+        );
+
+        // The takeover handed over a terminal, and its screen starts where the
+        // agent's view of it ended.
+        let id = live.background.list().first().map(|entry| entry.id).expect("a managed entry");
+        let snapshot = live.background.pty_snapshot(id).expect("snapshot");
+        log.line(format!(
+            "snapshot after the takeover: {:?}",
+            snapshot.recent_output
+        ));
+        assert_eq!(
+            snapshot.recent_output,
+            vec!["Proceed? [y/N] ".to_string()],
+            "the handed-over terminal's screen starts with what the command had already \
+             printed, not blank: {log}"
+        );
+
+        // It is a real terminal: the line discipline turns the keys into input.
+        live.background
+            .send_keys(id, &KeySequence::from_text("yes").enter())
+            .expect("send keys to the taken-over command");
+        let answered = eventually(Duration::from_secs(10), || {
+            live.background
+                .pty_snapshot(id)
+                .map(|snapshot| {
+                    snapshot.recent_output.iter().any(|line| line.contains("answered yes"))
+                })
+                .unwrap_or(false)
+        })
+        .await;
+        log.line(format!(
+            "snapshot after the input: {:?}",
+            live.background.pty_snapshot(id).map(|snapshot| snapshot.recent_output)
+        ));
+        assert!(
+            answered,
+            "the command on the handed-over terminal reacts to input: {log}"
+        );
+
+        live.finish().await;
+        assert!(
+            eventually_terminated(pid).await,
+            "session end must terminate the taken-over command (pid {pid}): {log}"
+        );
+    }
+
+    /// The milestone's selection test (Agent Notification Channel M11), with
+    /// phase 2b's transport: `[anti_halting.process_timeouts] mode` decides
+    /// what happens to **the same real, blocked command**, run twice under a
+    /// real `ah-command-relay`:
+    ///
+    /// * `monitor` — the stall is published on the session's queue as one
+    ///   class-1 `stall.concluded` and **nothing is detached**: the agent's
+    ///   call is still waiting on its command, which is still relayed;
+    /// * `auto_background` — the command is **detached from the agent**: the
+    ///   process the agent waits on exits normally with the synthetic exit
+    ///   code 130 and the `[AH-ANTI-HALT]` block as its output, the command
+    ///   itself keeps running under the manager, and nothing reaches the
+    ///   queue.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_process_timeouts_mode_selects_monitor_vs_auto_background() {
+        use ah_command_trace_server::anti_halting::ProcessTimeoutMode;
+        use ah_notification_routing::STALL_CONCLUDED;
+        use std::io::Read as _;
+
+        let mut log = TakeoverLog::new("mode_selects_monitor_vs_auto_background");
+        let mut tree = ah_test_process_tree::ProcessTree::new("live_mode_selection");
+        let sockets = tempfile::tempdir().expect("socket dir");
+
+        // The `monitor` half: the same command, the same transport, a
+        // different mode.
+        let monitor_transport = Arc::new(
+            crate::command_trace_bridge::relay_takeover::RelayTakeover::bind(
+                &sockets.path().join("monitor.sock"),
+                relay_binary(),
+            )
+            .expect("bind the takeover socket"),
+        );
+        let mut monitored = spawn_relayed(
+            &mut tree,
+            &monitor_transport,
+            "printf 'Proceed? [y/N] '; IFS= read -r answer; echo \"answered $answer\"",
+        );
+        let monitored_input = monitored.stdin.take().expect("its input");
+        let monitored_pid = awaited_command(&monitor_transport, &mut log);
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+        let (mut live, queue) = monitor_with_mode(
+            monitored_pid,
+            Some(monitor_transport.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+            ProcessTimeoutMode::Monitor,
+        )
+        .await;
+        live.started(
+            u64::from(monitored_pid),
+            monitored_pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read answer"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        let events = eventually_events(&queue, "org-m11p2", "ses_m11p2_inband", |events| {
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+        })
+        .await;
+        log.line(format!("monitor mode: {} queue event(s)", events.len()));
+        assert_eq!(
+            events.iter().filter(|event| event.kind.as_str() == STALL_CONCLUDED).count(),
+            1,
+            "`monitor`: exactly one class-1 conclusion on the session's queue: {log}"
+        );
+        assert_eq!(
+            live.background.taken_over_count(),
+            0,
+            "`monitor`: nothing is taken over: {log}"
+        );
+        assert!(
+            monitored.try_wait().ok().flatten().is_none(),
+            "`monitor`: the agent's call still waits on its command: {log}"
+        );
+        assert!(
+            !pid_terminated(monitored_pid),
+            "`monitor`: it keeps running: {log}"
+        );
+        live.finish().await;
+        drop(monitored_input);
+        let _ = monitored.kill();
+
+        // The `auto_background` half.
+        let transport = Arc::new(
+            crate::command_trace_bridge::relay_takeover::RelayTakeover::bind(
+                &sockets.path().join("auto-background.sock"),
+                relay_binary(),
+            )
+            .expect("bind the takeover socket"),
+        );
+        let mut detached = spawn_relayed(
+            &mut tree,
+            &transport,
+            "printf 'Proceed? [y/N] '; IFS= read -r answer; echo \"answered $answer\"; \
+             exec sleep 100000",
+        );
+        let mut detached_output = detached.stdout.take().expect("the agent's pipe");
+        let detached_input = detached.stdin.take().expect("its input");
+        let detached_pid = awaited_command(&transport, &mut log);
+        let (mut live, queue) = monitor_with_mode(
+            detached_pid,
+            Some(transport.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+            ProcessTimeoutMode::AutoBackground,
+        )
+        .await;
+        live.started(
+            u64::from(detached_pid),
+            detached_pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read answer"]),
+            StartMarks::default(),
+        );
+        let before = queue
+            .read_from(
+                "org-m11p2",
+                "ses_m11p2_inband",
+                ah_notification_routing::NO_EVENT_SEEN,
+            )
+            .await
+            .expect("read the queue")
+            .len();
+        conclude(&mut live);
+
+        let status = released_within(&mut detached, Duration::from_secs(30), &log).await;
+        drop(detached_input);
+        log.line(format!(
+            "auto_background: the agent's child ended {status:?}"
+        ));
+        assert_eq!(
+            (
+                status.code(),
+                std::os::unix::process::ExitStatusExt::signal(&status)
+            ),
+            (Some(ah_background_proc::SYNTHETIC_EXIT_CODE), None),
+            "`auto_background`: the agent's call is released with the synthetic exit code, \
+             by a normal exit: {log}"
+        );
+        let mut returned = String::new();
+        let _ = detached_output.read_to_string(&mut returned);
+        log.line(format!("auto_background: the tool output was {returned:?}"));
+        assert!(
+            returned.contains("[AH-ANTI-HALT] Process moved to background")
+                && returned.contains("Exit code: 130 (synthetic - process backgrounded)"),
+            "`auto_background`: with the block as its output: {log}"
+        );
+        assert_eq!(
+            live.background.taken_over_count(),
+            1,
+            "`auto_background`: the command is the manager's now: {log}"
+        );
+        assert!(
+            !pid_terminated(detached_pid),
+            "`auto_background`: and it keeps running: {log}"
+        );
+        let after = queue
+            .read_from(
+                "org-m11p2",
+                "ses_m11p2_inband",
+                ah_notification_routing::NO_EVENT_SEEN,
+            )
+            .await
+            .expect("read the queue");
+        assert_eq!(
+            after.len(),
+            before,
+            "`auto_background`: nothing is published on the queue — it reached the agent in \
+             band: {after:#?} {log}"
+        );
+        live.finish().await;
+        assert!(
+            eventually_terminated(detached_pid).await,
+            "session end terminates the taken-over command: {log}"
+        );
+    }
+
+    /// A takeover is **all or nothing**, and the transport is what makes it
+    /// so: it reserves ownership of the detached tree *between* taking the
+    /// command's I/O and releasing the agent's call, and abandons the
+    /// takeover when the reservation is refused.
+    ///
+    /// Driven directly against the real transport and a real relayed command,
+    /// because the ordering is the whole point:
+    ///
+    /// * when the reservation is refused, the agent's call is **still
+    ///   waiting** — the command was never released in band and is still the
+    ///   agent's, relayed exactly as before;
+    /// * when it is accepted, the monitor already holds the tree at the
+    ///   moment the call is released, so adopting it cannot fail and no
+    ///   detached command can be left with no owner.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_the_transport_reserves_ownership_before_it_releases_the_call() {
+        let mut log = TakeoverLog::new("transport_reserves_before_release");
+        let mut tree = ah_test_process_tree::ProcessTree::new("live_reserve_order");
+        let sockets = tempfile::tempdir().expect("socket dir");
+        let transport = crate::command_trace_bridge::relay_takeover::RelayTakeover::bind(
+            &sockets.path().join("takeover.sock"),
+            relay_binary(),
+        )
+        .expect("bind the takeover socket");
+        let block = ah_background_proc::AntiHaltBlock {
+            command: "/bin/sh -c 'read answer'".to_string(),
+            command_id: "cmd-reserve".to_string(),
+            pid: 0,
+            classification: "interactive".to_string(),
+            confidence: None,
+            last_output: Vec::new(),
+            auto_terminate_in: Duration::from_secs(300),
+            alternatives: Vec::new(),
+            show_alternatives: false,
+        };
+
+        // (a) the reservation is refused: nothing may reach the agent.
+        let mut refused = spawn_relayed(&mut tree, &transport, "IFS= read -r answer; echo done");
+        let refused_input = refused.stdin.take().expect("its input");
+        let refused_pid = awaited_command(&transport, &mut log);
+        let mut asked_while_waiting = None;
+        let outcome = {
+            let mut waiting = || refused.try_wait().ok().flatten().is_none();
+            let mut reserve = |pid: u32, terminal: Option<ah_background_proc::TerminalSession>| {
+                // The call must still be waiting when ownership is offered.
+                asked_while_waiting = Some((pid, waiting()));
+                drop(terminal);
+                Err("the manager will not take another tree".to_string())
+            };
+            transport.take_over(TakeoverRequest {
+                command_id: "cmd-reserve",
+                pid: refused_pid,
+                block: &block,
+                reserve: &mut reserve,
+            })
+        };
+        log.line(format!(
+            "refused reservation: asked_while_waiting={asked_while_waiting:?} outcome={outcome:?}"
+        ));
+        assert_eq!(
+            asked_while_waiting,
+            Some((refused_pid, true)),
+            "ownership is offered while the agent's call is still waiting: {log}"
+        );
+        assert!(
+            outcome.is_err(),
+            "a refused reservation abandons the takeover: {log}"
+        );
+        let released = eventually(Duration::from_secs(3), || {
+            refused.try_wait().ok().flatten().is_some()
+        })
+        .await;
+        assert!(
+            !released,
+            "the agent's call must NOT have been released: the takeover failed before anything \
+             reached the agent: {log}"
+        );
+        assert!(
+            !pid_terminated(refused_pid),
+            "the command keeps running, relayed: {log}"
+        );
+        drop(refused_input);
+        let _ = refused.kill();
+
+        // (b) the reservation is accepted: the call is released, and the
+        //     monitor holds the tree before that happens.
+        let mut accepted = spawn_relayed(
+            &mut tree,
+            &transport,
+            "IFS= read -r answer; exec sleep 100000",
+        );
+        let accepted_input = accepted.stdin.take().expect("its input");
+        let accepted_pid = awaited_command_after(&transport, &[refused_pid], &mut log);
+        let mut manager = ah_background_proc::BackgroundProcessManager::default();
+        let mut reserved = None;
+        let outcome = {
+            let mut waiting = || accepted.try_wait().ok().flatten().is_none();
+            let mut reserve = |pid: u32, terminal| {
+                let prepared =
+                    manager.prepare_take_over(pid, terminal).map_err(|error| error.to_string())?;
+                reserved = Some((prepared, waiting()));
+                Ok(())
+            };
+            transport.take_over(TakeoverRequest {
+                command_id: "cmd-reserve",
+                pid: accepted_pid,
+                block: &block,
+                reserve: &mut reserve,
+            })
+        };
+        assert!(outcome.is_ok(), "the takeover completes: {outcome:?} {log}");
+        let (prepared, was_waiting) = reserved.expect("ownership was reserved");
+        assert!(
+            was_waiting,
+            "the tree was reserved before the call was released: {log}"
+        );
+        assert_eq!(prepared.root_pid(), accepted_pid);
+        let status = released_within(&mut accepted, Duration::from_secs(30), &log).await;
+        assert_eq!(
+            status.code(),
+            Some(ah_background_proc::SYNTHETIC_EXIT_CODE),
+            "and then the call is released with the synthetic code: {log}"
+        );
+        // Adopting what was reserved cannot fail.
+        manager.adopt_prepared(prepared, "/bin/sh -c 'read answer'".to_string());
+        assert_eq!(manager.taken_over_count(), 1, "{log}");
+        assert!(
+            !pid_terminated(accepted_pid),
+            "the command keeps running: {log}"
+        );
+        drop(accepted_input);
+        assert!(manager.terminate_all().is_empty(), "{log}");
+        assert!(
+            eventually_terminated(accepted_pid).await,
+            "the manager owns it, so it ends with the session: {log}"
+        );
+    }
+
+    /// The safety net under the contract: a transport that releases the
+    /// agent's call **without** reserving ownership first must still never
+    /// leave the command running with no owner. It is adopted late when the
+    /// manager has room, and terminated when it does not — never simply left.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_transport_that_skips_the_reservation_never_leaves_a_command_unowned() {
+        use ah_test_process_tree::ProcessTree;
+
+        let mut tree = ProcessTree::new("live_unreserved");
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+
+        // With room: adopted late.
+        let child = tree
+            .spawn(std::process::Command::new("/bin/sh").args(["-c", "exec sleep 100000"]))
+            .expect("spawn a command");
+        let pid = child.id();
+        let (mut live, _queue) = in_band_monitor(
+            pid,
+            Some(StubTakeover::without_reservation(pid)),
+            InteractiveBackgroundSettings::default(),
+            &store,
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "sleep 100000"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+        assert_eq!(
+            live.background.taken_over_count(),
+            1,
+            "a released command with no reservation is adopted late rather than abandoned"
+        );
+        assert!(!pid_terminated(pid), "and it is still running, now owned");
+        live.finish().await;
+        assert!(eventually_terminated(pid).await, "session end reaps it");
+
+        // The reachable failure: the command is gone by the time the
+        // monitor tries to own it (the containment has nothing to attach
+        // to). Capacity cannot be the cause — the pre-flight refuses a
+        // takeover before the transport is asked, so a manager that is full
+        // never releases a call in the first place.
+        let dead = tree
+            .spawn(std::process::Command::new("/bin/sh").args(["-c", "exit 0"]))
+            .expect("spawn a command that ends at once");
+        let dead_pid = dead.id();
+        assert!(eventually_terminated(dead_pid).await, "it ended");
+        let (mut live, queue) = in_band_monitor(
+            dead_pid,
+            Some(StubTakeover::without_reservation(dead_pid)),
+            InteractiveBackgroundSettings::default(),
+            &store,
+        )
+        .await;
+        live.started(
+            u64::from(dead_pid),
+            dead_pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "exit 0"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+        assert_eq!(
+            live.background.taken_over_count(),
+            0,
+            "nothing is adopted when there is nothing left to own"
+        );
+        let events = eventually_events(&queue, "org-m11p2", "ses_m11p2_inband", |events| {
+            events
+                .iter()
+                .any(|event| event.kind.as_str() == ah_notification_routing::STALL_CONCLUDED)
+        })
+        .await;
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind.as_str() == ah_notification_routing::STALL_CONCLUDED),
+            "and the conclusion degrades to the queue: {events:#?}"
+        );
+        live.finish().await;
+    }
+
+    /// With the real transport, a command the **agent reported it left running
+    /// in the background** is never detached: no tool call waits on it, so its
+    /// stall is delivered on the queue and the relay keeps relaying it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_the_relay_transport_is_not_asked_for_a_backgrounded_command() {
+        use ah_notification_routing::STALL_CONCLUDED;
+
+        let mut log = TakeoverLog::new("relay_transport_background");
+        let mut tree = ah_test_process_tree::ProcessTree::new("live_relay_background");
+        let sockets = tempfile::tempdir().expect("socket dir");
+        let transport = Arc::new(
+            crate::command_trace_bridge::relay_takeover::RelayTakeover::bind(
+                &sockets.path().join("takeover.sock"),
+                relay_binary(),
+            )
+            .expect("bind the takeover socket"),
+        );
+        let mut child = spawn_relayed(&mut tree, &transport, "exec sleep 100000");
+        let pid = awaited_command(&transport, &mut log);
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+        let (mut live, queue) = in_band_monitor(
+            pid,
+            Some(transport.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "sleep 100000"]),
+            StartMarks::default(),
+        );
+        // The agent says it left this command running (Gemini CLI's "PID: n").
+        live.background_launched(BackgroundLaunch::Pid(pid));
+        conclude(&mut live);
+
+        assert_eq!(
+            live.background.taken_over_count(),
+            0,
+            "a backgrounded command is never taken over: {log}"
+        );
+        assert!(
+            !pid_terminated(pid),
+            "it keeps running, relayed as before: {log}"
+        );
+        assert!(
+            child.try_wait().ok().flatten().is_none(),
+            "nothing was returned to the agent: {log}"
+        );
+        let events = eventually_events(&queue, "org-m11p2", "ses_m11p2_inband", |events| {
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+        })
+        .await;
+        assert!(
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+            "its stall is delivered on the queue instead: {events:#?} {log}"
+        );
+        live.finish().await;
+        let _ = child.kill();
+    }
+
+    /// With the real transport, a takeover the transport cannot complete — the
+    /// command is not one of this session's relayed commands — leaves the
+    /// agent's call untouched and degrades to the queue.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_real_transport_refusal_leaves_the_call_and_degrades_to_the_queue() {
+        use ah_notification_routing::STALL_CONCLUDED;
+
+        let mut log = TakeoverLog::new("relay_transport_refusal");
+        let mut tree = ah_test_process_tree::ProcessTree::new("live_relay_refusal");
+        let sockets = tempfile::tempdir().expect("socket dir");
+        let transport = Arc::new(
+            crate::command_trace_bridge::relay_takeover::RelayTakeover::bind(
+                &sockets.path().join("takeover.sock"),
+                relay_binary(),
+            )
+            .expect("bind the takeover socket"),
+        );
+        // A real command of this session, but started without a relay (an
+        // image the shim could not load into, a command spawned before the
+        // transport was installed): the transport knows nothing about it.
+        let child = tree
+            .spawn(
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", "exec sleep 100000"])
+                    .stdout(std::process::Stdio::piped()),
+            )
+            .expect("spawn an unrelayed command");
+        let pid = child.id();
+        log.line(format!("an unrelayed command: pid {pid}"));
+        assert!(
+            transport.relayed_commands().is_empty(),
+            "no relayed command: {log}"
+        );
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+        let (mut live, queue) = in_band_monitor(
+            pid,
+            Some(transport.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "sleep 100000"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        assert_eq!(
+            live.background.taken_over_count(),
+            0,
+            "a refused takeover adopts nothing: {log}"
+        );
+        assert!(!pid_terminated(pid), "the command is untouched: {log}");
+        let events = eventually_events(&queue, "org-m11p2", "ses_m11p2_inband", |events| {
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+        })
+        .await;
+        assert!(
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+            "the conclusion degrades to the queue: {events:#?} {log}"
+        );
+        live.finish().await;
+        let _ = child.kill();
     }
 }

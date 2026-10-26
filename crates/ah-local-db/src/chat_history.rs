@@ -60,6 +60,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
 
+mod structured;
+pub use structured::{
+    ChatHistoryFacetValue, ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature,
+    ChatHistoryScopedFacetValue, ChatModelFacetCache, ChatOriginKind, ChatSessionRowDecryptor,
+    ChatStructuredSearchHit, EncryptedSessionRow,
+};
+
 use crate::chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader,
 };
@@ -416,7 +423,7 @@ const STOP_WORDS: &[&str] = &[
     "with", "you", "your",
 ];
 
-fn is_stop_word(word: &str) -> bool {
+pub(crate) fn is_stop_word(word: &str) -> bool {
     STOP_WORDS.binary_search(&word).is_ok()
 }
 
@@ -425,7 +432,7 @@ fn is_stop_word(word: &str) -> bool {
 /// words that remain after [`tokenize_words`] has blanked every secret the
 /// shared detectors ([`ah_domain_types::secret_patterns`]) recognize in the
 /// text, and catches what is only recognizable as a single word.
-fn looks_like_high_entropy_secret(word: &str) -> bool {
+pub(crate) fn looks_like_high_entropy_secret(word: &str) -> bool {
     if word.len() > 48 {
         return true;
     }
@@ -505,6 +512,22 @@ pub fn build_session_blind_index(
     title: &str,
     turns: &[ChatTurn],
 ) -> Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> {
+    build_blind_index_over(
+        blind_index_key,
+        title,
+        turns.iter().map(|turn| turn.content.as_str()),
+    )
+}
+
+/// Build the deduplicated set of `(token_hmac, BlindTokenKind)` entries for a
+/// title and any sequence of body texts (SDS9: the history adapters' messages
+/// and the text extracted from their attachments), under the same caps and
+/// secret filtering as [`build_session_blind_index`].
+pub fn build_blind_index_over<'a>(
+    blind_index_key: &SymmetricKey,
+    title: &str,
+    bodies: impl IntoIterator<Item = &'a str>,
+) -> Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> {
     let mut entries: BTreeSet<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> = BTreeSet::new();
     let mut word_count = 0usize;
     let mut trigram_count = 0usize;
@@ -534,9 +557,9 @@ pub fn build_session_blind_index(
         }
     }
 
-    // 2. Index turn content words + trigrams.
-    for turn in turns {
-        for word in tokenize_words(&turn.content) {
+    // 2. Index body words + trigrams.
+    for body in bodies {
+        for word in tokenize_words(body) {
             if word_count < MAX_WORDS_PER_SESSION {
                 entries.insert((
                     compute_blind_token(blind_index_key, BlindTokenKind::Word, &word),
@@ -1109,6 +1132,22 @@ pub struct UpsertChatSessionRequest {
     pub payload: ChatConversationPayload,
     /// The provider's raw payload. `None` keeps a previously stored capture.
     pub source: Option<ChatSourceCapture>,
+    /// The account the session belongs to (`specs/Chat-History-Sync-State.md`
+    /// §4.1): required for a chat session of a backfill provider, which
+    /// [`EncryptedChatHistoryStore::upsert_session`] refuses without one
+    /// (§4.4 invariant 1); `None` for every other session.
+    pub account: Option<ChatSessionAccount>,
+}
+
+/// The account of a chat session (`specs/Chat-History-Sync-State.md` §4.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSessionAccount {
+    /// `id:<provider account id>`, or `archived:<n>` for an archive account
+    /// (§4.1.4).
+    pub account_key: String,
+    /// The label to record when the store has no `chat_accounts` row for the
+    /// account yet (§4.1.3, §6.4). A stored account keeps its own label.
+    pub label: Option<String>,
 }
 
 /// Input parameters for indexing an Agent Harbor coding session (`.ahr` recording / task)
@@ -1143,6 +1182,12 @@ pub struct DecryptedChatSession {
     pub updated_at: String,
     pub summary: ChatSessionSummary,
     pub payload: ChatConversationPayload,
+    /// The session's account key (`specs/Chat-History-Sync-State.md` §4.1),
+    /// for a chat session of a backfill provider.
+    pub account_key: Option<String>,
+    /// The account's current label, the `account_email` column (§4.1.3).
+    /// Read only when [`Self::account_key`] is set.
+    pub account_label: Option<String>,
 }
 
 impl DecryptedChatSession {
@@ -1158,7 +1203,15 @@ impl DecryptedChatSession {
     }
 
     /// Return the associated account email (e.g. `alice@example.com`), if recorded.
+    ///
+    /// For a session with an account key this is the account's current
+    /// label, not the email sealed into the payload at capture
+    /// (`specs/Chat-History-Sync-State.md` §4.1.3), so `show`, search
+    /// results and `export` print the label the provider reports now.
     pub fn account_email(&self) -> Option<&str> {
+        if self.account_key.is_some() {
+            return self.account_label.as_deref().filter(|s| !s.is_empty());
+        }
         self.payload
             .extra_metadata
             .get("account_email")
@@ -1270,6 +1323,20 @@ pub struct BackfillCursor {
     pub last_sync_started_at: Option<String>,
     pub last_sync_completed_at: Option<String>,
     pub next_eligible_sync_at: Option<String>,
+}
+
+/// How the last `ah chat-history backfill` sweep of a `(provider, profile_name)`
+/// ended, kept in `chat_backfill_cursors` beside the [`BackfillCursor`]
+/// (`specs/Encrypted-Chat-History-Database.md` §6.6 "Resuming").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillSweepState {
+    /// RFC 3339: no sweep of this pair starts before it (the end of the last
+    /// throttle stop's `Retry-After`).
+    pub throttled_until: Option<String>,
+    /// The last sweep's outcome (`ok`, `throttled`, `partial`, …).
+    pub last_outcome: Option<String>,
+    /// Listed conversations the last sweep left unread.
+    pub deferred_count: u64,
 }
 
 /// Concrete execution plan for a single background backfill sweep over one
@@ -1413,6 +1480,9 @@ pub struct EncryptedChatHistoryStore {
     pool: AnyPool,
     keys: ChatHistoryKeyHierarchy,
     _db_keeper: Option<std::sync::Arc<crate::Database>>,
+    /// What the open-time duplicate merge and seeding did (HBR6, §6.2/§6.3
+    /// of `specs/Chat-History-Sync-State.md`).
+    open_report: std::sync::Arc<OpenMaintenanceReport>,
 }
 
 impl EncryptedChatHistoryStore {
@@ -1423,13 +1493,14 @@ impl EncryptedChatHistoryStore {
         pool: AnyPool,
         master_key: SymmetricKey,
     ) -> ChatHistoryResult<Self> {
-        Self::ensure_schema(&pool).await?;
+        let open_report = Self::ensure_schema_reporting(&pool).await?;
         let db_salt = Self::load_or_create_db_salt(&pool).await?;
         let keys = ChatHistoryKeyHierarchy::from_master_key(master_key, db_salt);
         Ok(Self {
             pool,
             keys,
             _db_keeper: None,
+            open_report: std::sync::Arc::new(open_report),
         })
     }
 
@@ -1448,26 +1519,62 @@ impl EncryptedChatHistoryStore {
         pool: AnyPool,
         keys: std::sync::Arc<dyn ChatHistoryKeySource>,
     ) -> ChatHistoryResult<Self> {
-        let master_key = tokio::task::spawn_blocking(move || keys.load_master_key())
-            .await
-            .map_err(|e| {
-                ChatHistoryError::KeyUnavailable(format!("the key loader failed: {e}"))
-            })??;
+        let master_key = Self::load_master_key_off_runtime(keys).await?;
         Self::open_with_master_key(pool, master_key).await
+    }
+
+    /// Load the master key from `keys` on a blocking thread, logging how long
+    /// it took. A production loader bounds its own wait and runs the store
+    /// call on a detached thread of its own, so this blocking task (which the
+    /// runtime joins when it shuts down) ends within that bound even when the
+    /// store never answers.
+    async fn load_master_key_off_runtime(
+        keys: std::sync::Arc<dyn ChatHistoryKeySource>,
+    ) -> ChatHistoryResult<SymmetricKey> {
+        let started = std::time::Instant::now();
+        let loaded = tokio::task::spawn_blocking(move || keys.load_master_key())
+            .await
+            .map_err(|e| ChatHistoryError::KeyUnavailable(format!("the key loader failed: {e}")))?;
+        tracing::debug!(
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ok = loaded.is_ok(),
+            "chat history master key load finished"
+        );
+        loaded
     }
 
     /// Open the unified daemon SQLite database (`Database::open_daemon_default()`)
     /// and initialize the encrypted chat history store with the master key
     /// from `keys`.
+    ///
+    /// The key is loaded before the database is opened. Opening the database
+    /// can wait on other processes (the migration lock, SQLite's busy timeout
+    /// while the daemon writes, first-open migrations of a new build), and a
+    /// caller whose key the OS store will not release should learn that
+    /// within the key loader's bound instead of after those waits. A key that
+    /// cannot be loaded also leaves the database unopened and unmigrated.
+    ///
+    /// The loader never consulted the database, so this order does not change
+    /// when a key is provisioned. A future "never provision for a non-empty
+    /// store" check (issue
+    /// `2026-10-22-chat-history-provisions-a-new-master-key-for-a-store-sealed-under-another-and-reports-it-empty`)
+    /// must keep the refusal path first: load without provisioning, open the
+    /// database, and provision only for an empty store.
     pub async fn open_default_daemon(
         keys: std::sync::Arc<dyn ChatHistoryKeySource>,
     ) -> ChatHistoryResult<Self> {
+        let master_key = Self::load_master_key_off_runtime(keys).await?;
+        let started = std::time::Instant::now();
         let db = std::sync::Arc::new(
             crate::Database::open_daemon_default()
                 .await
                 .map_err(|e| ChatHistoryError::DatabaseOpen(e.to_string()))?,
         );
-        let mut store = Self::open_with_key_source(db.pool().clone(), keys).await?;
+        tracing::debug!(
+            elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            "opened the daemon database for the chat history store"
+        );
+        let mut store = Self::open_with_master_key(db.pool().clone(), master_key).await?;
         store._db_keeper = Some(db);
         Ok(store)
     }
@@ -1503,6 +1610,15 @@ impl EncryptedChatHistoryStore {
 
     /// Create the required SQLite tables and indexes if they do not yet exist.
     pub async fn ensure_schema(pool: &AnyPool) -> ChatHistoryResult<()> {
+        Self::ensure_schema_reporting(pool).await.map(|_| ())
+    }
+
+    /// [`Self::ensure_schema`], returning what its data steps did: the
+    /// duplicate merge and the sync-row seeding of HBR6, which run on every
+    /// open after the DDL (`specs/Chat-History-Sync-State.md` §6.1).
+    pub async fn ensure_schema_reporting(
+        pool: &AnyPool,
+    ) -> ChatHistoryResult<OpenMaintenanceReport> {
         let statements = [
             r#"
             CREATE TABLE IF NOT EXISTS chat_history_meta (
@@ -1539,11 +1655,12 @@ impl EncryptedChatHistoryStore {
                 encrypted_payload_blob   BLOB NOT NULL
             )
             "#,
-            r#"
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_provider_conv
-                ON chat_sessions (provider, profile_name, provider_conversation_id)
-                WHERE provider_conversation_id IS NOT NULL
-            "#,
+            // HBR8 removed the unique index `idx_chat_sessions_provider_conv`
+            // on (provider, profile_name, provider_conversation_id), by
+            // operator decision (`specs/Chat-History-Sync-State.md` §4.2,
+            // §6.1): the profile is an attribute, and a conversation's
+            // uniqueness is its sync row's key (§6.4). The one-time migration
+            // drops it from the stores written before.
             r#"
             CREATE INDEX IF NOT EXISTS idx_chat_sessions_origin_updated
                 ON chat_sessions (origin_kind, updated_at DESC)
@@ -1573,27 +1690,17 @@ impl EncryptedChatHistoryStore {
                 created_at               TEXT NOT NULL
             )
             "#,
-            r#"
-            CREATE TABLE IF NOT EXISTS chat_backfill_cursors (
-                provider                      TEXT NOT NULL,
-                profile_name                  TEXT NOT NULL,
-                high_watermark_conv_id        TEXT,
-                oldest_backfilled_conv_id     TEXT,
-                backfill_complete             INTEGER NOT NULL DEFAULT 0,
-                total_synced_conversations    INTEGER NOT NULL DEFAULT 0,
-                consecutive_failures          INTEGER NOT NULL DEFAULT 0,
-                last_error                    TEXT,
-                last_sync_started_at          TEXT,
-                last_sync_completed_at        TEXT,
-                next_eligible_sync_at         TEXT,
-                PRIMARY KEY (provider, profile_name)
-            )
-            "#,
         ];
 
         for stmt in statements {
             sqlx::query(stmt).execute(pool).await?;
         }
+        // `chat_backfill_cursors` and the columns later milestones added to
+        // it (HBR3's sweep outcome, HBR7's status columns), through the one
+        // key-free function the account limits browser collector's
+        // `BrowserProfileThrottle` also calls (AL13), so the table is the
+        // same whichever creates it first.
+        profile_throttle::ensure_backfill_cursor_schema(pool).await?;
 
         // Idempotent migration guards for databases created before `session_kind`,
         // `account_email`, `task_id` and the source-capture columns were added
@@ -1609,11 +1716,33 @@ impl EncryptedChatHistoryStore {
             "ALTER TABLE chat_sessions ADD COLUMN source_uncompressed_bytes INTEGER",
             "ALTER TABLE chat_sessions ADD COLUMN source_compressed_bytes INTEGER",
             "CREATE INDEX IF NOT EXISTS idx_chat_sessions_kind_updated ON chat_sessions (session_kind, updated_at DESC)",
+            // HBR8: the session's account (`specs/Chat-History-Sync-State.md`
+            // §4.1, §4.2), appended after every earlier column, as the
+            // one-time migration appends it, so a new and a migrated store
+            // have the same column order.
+            "ALTER TABLE chat_sessions ADD COLUMN account_key TEXT",
         ] {
             let _ = sqlx::query(alter).execute(pool).await;
         }
+        // Not unique (§4.2): its exact text is the migration's.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_chat_sessions_account_conv ON chat_sessions (provider, account_key, provider_conversation_id)",
+        )
+        .execute(pool)
+        .await?;
 
-        Ok(())
+        // HBR6: the per-conversation sync tables (edited in place only by
+        // HBR8, `specs/Chat-History-Sync-State.md` §6.1), then the
+        // idempotent, key-free merge and seeding in one write transaction.
+        for stmt in sync::SYNC_SCHEMA_STATEMENTS {
+            sqlx::query(stmt).execute(pool).await?;
+        }
+        // SDS8: the conversation model's per-source sync cursors
+        // (`crate::history`), an added table only.
+        for stmt in crate::history::HISTORY_SCHEMA_STATEMENTS {
+            sqlx::query(stmt).execute(pool).await?;
+        }
+        sync::run_open_maintenance(pool).await
     }
 
     async fn load_or_create_db_salt(pool: &AnyPool) -> ChatHistoryResult<[u8; KEY_LEN]> {
@@ -1685,6 +1814,7 @@ impl EncryptedChatHistoryStore {
             },
             cipher: ChatAeadCipher::Aes256Gcm,
             source: None,
+            account: None,
             created_at: input.created_at.clone(),
             updated_at: input.updated_at.clone(),
             payload: ChatConversationPayload {
@@ -1701,9 +1831,21 @@ impl EncryptedChatHistoryStore {
     /// Insert or update a conversation in the encrypted store and refresh its
     /// HMAC-SHA-256 blind-index entries.
     ///
+    /// **Which row is written** (`specs/Chat-History-Sync-State.md` §6.4): a
+    /// chat session of a backfill provider (`chatgpt`, `claude`, `gemini`,
+    /// `grok`) is matched by provider, account key and conversation id,
+    /// ignoring the profile, after resolving a merged-away session id through
+    /// `chat_session_aliases`; a stored row of another account is never
+    /// matched, and one holding the request's `session_id` makes the write an
+    /// error. Such a session must carry its account
+    /// ([`UpsertChatSessionRequest::account`], §4.4 invariant 1); the
+    /// account's `chat_accounts` row is created when the store has none, and
+    /// the `account_email` column holds the account's label (§4.1.3). Any
+    /// other session keeps the earlier rule: the same `(provider,
+    /// profile_name, provider_conversation_id)` or `session_id`.
+    ///
     /// **Monotonic `AgentAsk` Origin Preservation:**
-    /// If a row already exists for `(provider, profile_name, provider_conversation_id)`
-    /// (or `session_id`) with `origin_kind = 'agent_ask'`, and the incoming
+    /// If the matched row has `origin_kind = 'agent_ask'`, and the incoming
     /// upsert has `ChatOrigin::Human { surface: ChatSurface::Backfill }`, the
     /// existing `AgentAsk` origin (including `in_agent_shell`, `incognito`,
     /// `ahr_session_id`, and `ahr_path`) and `session_id` are preserved so
@@ -1716,37 +1858,175 @@ impl EncryptedChatHistoryStore {
     /// conversation times, so a forced re-backfill repairs rows that were
     /// first written with the wrong times. Callers that have no authoritative
     /// time must pass the row's existing values instead of "now".
+    ///
+    /// **One transaction** (invariant 4): the row, its source capture, its
+    /// blind-index tokens and its sync row are written in one `BEGIN
+    /// IMMEDIATE` transaction, so a crash never leaves a row without its
+    /// capture. A chat session of a backfill provider that has no sync row
+    /// gets one, as the seeding would give it.
     pub async fn upsert_session(
         &self,
         req: &UpsertChatSessionRequest,
     ) -> ChatHistoryResult<String> {
-        let existing_row = if let Some(ref prov_conv_id) = req.provider_conversation_id {
-            sqlx::query(
-                "SELECT session_id, origin_kind, surface, in_agent_shell, incognito, ahr_session_id, ahr_path \
-                 FROM chat_sessions \
-                 WHERE (provider = ? AND profile_name = ? AND provider_conversation_id = ?) OR session_id = ? \
-                 LIMIT 1",
-            )
-            .bind(&req.provider)
-            .bind(&req.profile_name)
-            .bind(prov_conv_id)
-            .bind(&req.session_id)
-            .fetch_optional(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT session_id, origin_kind, surface, in_agent_shell, incognito, ahr_session_id, ahr_path \
-                 FROM chat_sessions WHERE session_id = ? LIMIT 1",
-            )
-            .bind(&req.session_id)
-            .fetch_optional(&self.pool)
-            .await?
+        Ok(self.upsert_session_with(req, sync::SyncWriteMode::Generic).await?.session_id())
+    }
+
+    /// [`Self::upsert_session`] for a bundle import that replaces the stored
+    /// body: the sync row's `fetched_remote_updated_at` is cleared, so the
+    /// next listing compares again (spec §6.4).
+    async fn upsert_imported_session(
+        &self,
+        req: &UpsertChatSessionRequest,
+    ) -> ChatHistoryResult<String> {
+        Ok(self.upsert_session_with(req, sync::SyncWriteMode::Import).await?.session_id())
+    }
+
+    async fn upsert_session_with(
+        &self,
+        req: &UpsertChatSessionRequest,
+        mode: sync::SyncWriteMode<'_>,
+    ) -> ChatHistoryResult<SyncReadStored> {
+        let session_kind = req
+            .payload
+            .extra_metadata
+            .get("session_kind")
+            .map(|s| SessionKind::parse(s))
+            .unwrap_or_else(|| {
+                if req.provider == "coding"
+                    || req.profile_name == "coding"
+                    || req.payload.extra_metadata.contains_key("task_id")
+                {
+                    SessionKind::Coding
+                } else {
+                    SessionKind::Chat
+                }
+            });
+        let account_email = req
+            .payload
+            .extra_metadata
+            .get("account_email")
+            .cloned()
+            .filter(|s| !s.is_empty());
+        // §4.4 invariant 1: a chat session of a backfill provider belongs to
+        // an account, keyed `id:<provider account id>` or `archived:<n>`;
+        // no other kind of session carries one.
+        let keyed = session_kind == SessionKind::Chat && sync::is_sync_provider(&req.provider);
+        match (&req.account, keyed) {
+            (None, true) => {
+                return Err(ChatHistoryError::InvalidArgument(format!(
+                    "session {}: a {} chat session needs its account key \
+                     (specs/Chat-History-Sync-State.md §4.4 invariant 1)",
+                    req.session_id, req.provider
+                )));
+            }
+            (Some(account), true)
+                if !sync::is_valid_account_key(&req.provider, &account.account_key) =>
+            {
+                return Err(ChatHistoryError::InvalidArgument(format!(
+                    "session {}: {:?} is not an account key of {}",
+                    req.session_id, account.account_key, req.provider
+                )));
+            }
+            (Some(_), false) => {
+                return Err(ChatHistoryError::InvalidArgument(format!(
+                    "session {}: only chat sessions of the backfill providers carry an account",
+                    req.session_id
+                )));
+            }
+            _ => {}
+        }
+
+        // Everything that does not depend on the stored row is prepared
+        // before the write lock is taken.
+        let payload_json = serde_json::to_vec(&req.payload)?;
+        let content_hash = hmac_sha256(self.keys.payload_aead_key().as_bytes(), &payload_json);
+        let blind_tokens = build_session_blind_index(
+            self.keys.blind_index_key(),
+            &req.payload.title,
+            &req.payload.turns,
+        );
+        let prepared = PreparedUpsert {
+            session_kind,
+            account_email,
+            payload_json,
+            content_hash,
+            blind_tokens,
         };
 
+        let mut tx = sync::ImmediateTx::begin(&self.pool).await?;
+        let result = self.upsert_in(tx.conn(), req, &mode, &prepared).await;
+        tx.finish(result).await
+    }
+
+    async fn upsert_in(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        req: &UpsertChatSessionRequest,
+        mode: &sync::SyncWriteMode<'_>,
+        prepared: &PreparedUpsert,
+    ) -> ChatHistoryResult<SyncReadStored> {
+        let is_chat = prepared.session_kind == SessionKind::Chat;
+        // `upsert_session_with` checked that a chat session of a backfill
+        // provider has one, and that no other session does.
+        let account_key = req.account.as_ref().map(|a| a.account_key.as_str());
+        let write_identity = sync::WriteIdentity {
+            session_id: &req.session_id,
+            provider: &req.provider,
+            profile_name: &req.profile_name,
+            provider_conversation_id: req.provider_conversation_id.as_deref(),
+            is_chat,
+            account_key,
+        };
+        let existing_row = sync::resolve_write_target(conn, &write_identity).await?;
+        let syncs = is_chat && sync::is_sync_provider(&req.provider);
+
+        if let (sync::SyncWriteMode::Read(read), Some(existing)) = (mode, &existing_row) {
+            // A page-scraped body never replaces one read through the
+            // endpoint (§6.6 of the domain spec), not even under `--force`.
+            if req.source.is_none() && existing.has_source {
+                if let Some(failure) = &read.page_only {
+                    sync::record_failure_in(
+                        conn,
+                        &read.provider,
+                        &read.account_key,
+                        &read.conversation_id,
+                        failure,
+                        read.read_at,
+                    )
+                    .await?;
+                }
+                return Ok(SyncReadStored::KeptCaptured {
+                    session_id: existing.session_id.clone(),
+                });
+            }
+            // An unversioned refresh (spec §5.6.1) replaces the body only
+            // when its content changed; otherwise only `fetched_at` moves.
+            // That holds for a captured read too (Gemini's `hNvQHb`); only a
+            // read that would add a capture to a row without one is written.
+            if read.pre_read_remote_updated_at.is_none()
+                && existing.content_hash == prepared.content_hash.as_slice()
+                && (existing.has_source || req.source.is_none())
+            {
+                sync::update_sync_after_write(
+                    conn,
+                    mode,
+                    &req.provider,
+                    req.provider_conversation_id.as_deref().unwrap_or_default(),
+                    &existing.session_id,
+                    &read.account_key,
+                    existing.has_source,
+                    req.payload.turns.len(),
+                )
+                .await?;
+                return Ok(SyncReadStored::Unchanged {
+                    session_id: existing.session_id.clone(),
+                });
+            }
+        }
+
+        let had_source = existing_row.as_ref().is_some_and(|e| e.has_source);
         let (effective_session_id, effective_origin) = if let Some(row) = existing_row {
-            let existing_session_id: String = row.try_get("session_id")?;
-            let existing_origin_kind: String = row.try_get("origin_kind")?;
-            if existing_origin_kind == "agent_ask"
+            if row.origin_kind == "agent_ask"
                 && matches!(
                     req.origin,
                     ChatOrigin::Human {
@@ -1754,23 +2034,31 @@ impl EncryptedChatHistoryStore {
                     }
                 )
             {
-                let in_agent_shell: i64 = row.try_get("in_agent_shell")?;
-                let incognito: i64 = row.try_get("incognito")?;
-                let ahr_session_id: Option<String> = row.try_get("ahr_session_id")?;
-                let ahr_path: Option<String> = row.try_get("ahr_path")?;
                 (
-                    existing_session_id,
+                    row.session_id,
                     ChatOrigin::AgentAsk {
-                        in_agent_shell: in_agent_shell != 0,
-                        incognito: incognito != 0,
-                        ahr_session_id,
-                        ahr_path,
+                        in_agent_shell: row.in_agent_shell != 0,
+                        incognito: row.incognito != 0,
+                        ahr_session_id: row.ahr_session_id,
+                        ahr_path: row.ahr_path,
                     },
                 )
             } else {
-                (existing_session_id, req.origin.clone())
+                (row.session_id, req.origin.clone())
             }
         } else {
+            // No row matches. One of another account may still hold this
+            // session id (spec §6.4: never matched); writing over it would
+            // replace that account's conversation. The
+            // bundle import plans such an entry as skipped with the same
+            // check (`import_decision`), so an import reaches this only if
+            // another writer changed the store after the import planned.
+            if sync::unmatched_write_collides(conn, &write_identity).await? {
+                return Err(ChatHistoryError::InvalidArgument(format!(
+                    "session {} is stored for another account; not overwriting it",
+                    req.session_id
+                )));
+            }
             (req.session_id.clone(), req.origin.clone())
         };
 
@@ -1796,27 +2084,6 @@ impl EncryptedChatHistoryStore {
             ),
         };
 
-        let session_kind = req
-            .payload
-            .extra_metadata
-            .get("session_kind")
-            .map(|s| SessionKind::parse(s))
-            .unwrap_or_else(|| {
-                if req.provider == "coding"
-                    || req.profile_name == "coding"
-                    || req.payload.extra_metadata.contains_key("task_id")
-                {
-                    SessionKind::Coding
-                } else {
-                    SessionKind::Chat
-                }
-            });
-        let account_email = req
-            .payload
-            .extra_metadata
-            .get("account_email")
-            .cloned()
-            .filter(|s| !s.is_empty());
         let task_id = req.payload.extra_metadata.get("task_id").cloned().filter(|s| !s.is_empty());
 
         let preview_snippet = req
@@ -1834,8 +2101,7 @@ impl EncryptedChatHistoryStore {
         };
 
         let summary_json = serde_json::to_vec(&summary)?;
-        let payload_json = serde_json::to_vec(&req.payload)?;
-        let uncompressed_bytes = payload_json.len();
+        let uncompressed_bytes = prepared.payload_json.len();
 
         let dek = self.keys.conversation_dek(&effective_session_id);
         let schema_version = 1u32;
@@ -1857,15 +2123,33 @@ impl EncryptedChatHistoryStore {
         let (encrypted_summary_blob, _) =
             compress_and_encrypt_bytes(req.cipher, &dek, &summary_json, &summary_aad)?;
         let (encrypted_payload_blob, compressed_bytes) =
-            compress_and_encrypt_bytes(req.cipher, &dek, &payload_json, &payload_aad)?;
+            compress_and_encrypt_bytes(req.cipher, &dek, &prepared.payload_json, &payload_aad)?;
 
-        let content_hash = hmac_sha256(self.keys.payload_aead_key().as_bytes(), &payload_json);
         let now_str = format_chat_timestamp(Utc::now());
         // Store timestamps canonically so the text ordering used by list and
         // search queries is chronological across providers (see
         // `format_chat_timestamp`).
         let created_at = normalize_chat_timestamp(&req.created_at);
         let updated_at = normalize_chat_timestamp(&req.updated_at);
+
+        // A keyed session's `account_email` is its account's label
+        // (spec §4.1.3), from the account's `chat_accounts` row, which is
+        // created here, in the write's transaction, when the store has none
+        // (§6.4). Any other session keeps the email its payload names.
+        let account_email = match &req.account {
+            Some(account) => {
+                let hint = account.label.as_deref().or(prepared.account_email.as_deref());
+                sync::ensure_account_row_in(
+                    conn,
+                    &req.provider,
+                    &account.account_key,
+                    hint,
+                    Utc::now(),
+                )
+                .await?
+            }
+            None => prepared.account_email.clone(),
+        };
 
         sqlx::query(
             r#"
@@ -1875,11 +2159,14 @@ impl EncryptedChatHistoryStore {
                 ahr_session_id, ahr_path, turn_count,
                 uncompressed_bytes, compressed_bytes, aead_alg, schema_version,
                 created_at, updated_at, last_synced_at,
-                content_hash, encrypted_summary_blob, encrypted_payload_blob
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                content_hash, encrypted_summary_blob, encrypted_payload_blob, account_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
                 session_kind             = excluded.session_kind,
-                account_email            = COALESCE(excluded.account_email, chat_sessions.account_email),
+                account_email            = CASE WHEN excluded.account_key IS NOT NULL
+                                                THEN excluded.account_email
+                                                ELSE COALESCE(excluded.account_email, chat_sessions.account_email) END,
+                account_key              = COALESCE(excluded.account_key, chat_sessions.account_key),
                 task_id                  = COALESCE(excluded.task_id, chat_sessions.task_id),
                 provider_conversation_id = excluded.provider_conversation_id,
                 origin_kind              = excluded.origin_kind,
@@ -1901,7 +2188,7 @@ impl EncryptedChatHistoryStore {
             "#,
         )
         .bind(&effective_session_id)
-        .bind(session_kind.as_str())
+        .bind(prepared.session_kind.as_str())
         .bind(&req.provider)
         .bind(&req.profile_name)
         .bind(&account_email)
@@ -1921,51 +2208,72 @@ impl EncryptedChatHistoryStore {
         .bind(&created_at)
         .bind(&updated_at)
         .bind(&now_str)
-        .bind(&content_hash[..])
+        .bind(&prepared.content_hash[..])
         .bind(&encrypted_summary_blob)
         .bind(&encrypted_payload_blob)
-        .execute(&self.pool)
+        .bind(account_key)
+        .execute(&mut *conn)
         .await?;
 
         if let Some(source) = &req.source {
-            self.store_source_capture(&effective_session_id, &req.provider, req.cipher, source)
-                .await?;
+            self.store_source_capture(
+                conn,
+                &effective_session_id,
+                &req.provider,
+                req.cipher,
+                source,
+            )
+            .await?;
         }
 
-        // Refresh blind-index tokens for this session in one transaction: a
-        // conversation yields thousands of tokens, and committing each insert
-        // on its own made a single upsert take seconds on a large database.
-        let blind_tokens = build_session_blind_index(
-            self.keys.blind_index_key(),
-            &req.payload.title,
-            &req.payload.turns,
-        );
-        let mut tx = self.pool.begin().await?;
+        // Refresh blind-index tokens for this session in the same
+        // transaction: a conversation yields thousands of tokens, and
+        // committing each insert on its own made a single upsert take
+        // seconds on a large database.
         sqlx::query("DELETE FROM chat_blind_index WHERE session_id = ?")
             .bind(&effective_session_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-        for (token_hmac, kind) in blind_tokens {
+        for (token_hmac, kind) in &prepared.blind_tokens {
             sqlx::query(
                 "INSERT OR IGNORE INTO chat_blind_index (token_hmac, token_kind, session_id) VALUES (?, ?, ?)",
             )
             .bind(&token_hmac[..])
             .bind(kind.as_i32())
             .bind(&effective_session_id)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
         }
-        tx.commit().await?;
 
-        Ok(effective_session_id)
+        if let (true, Some(conversation), Some(key)) =
+            (syncs, req.provider_conversation_id.as_deref(), account_key)
+        {
+            sync::update_sync_after_write(
+                conn,
+                mode,
+                &req.provider,
+                conversation,
+                &effective_session_id,
+                key,
+                had_source || req.source.is_some(),
+                req.payload.turns.len(),
+            )
+            .await?;
+        }
+
+        Ok(SyncReadStored::Written {
+            session_id: effective_session_id,
+        })
     }
 
-    /// Seal `source` into `chat_sessions.encrypted_source_blob` of an existing row.
+    /// Seal `source` into `chat_sessions.encrypted_source_blob` of an existing
+    /// row, on the caller's connection (inside its transaction).
     ///
     /// The capture is compressed and encrypted exactly like the payload, with
     /// the conversation's own key, under [`source_capture_aad`].
     async fn store_source_capture(
         &self,
+        conn: &mut sqlx::AnyConnection,
         session_id: &str,
         provider: &str,
         cipher: ChatAeadCipher,
@@ -1984,7 +2292,7 @@ impl EncryptedChatHistoryStore {
         .bind(source_json.len() as i64)
         .bind(compressed_bytes as i64)
         .bind(session_id)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
@@ -2064,7 +2372,24 @@ impl EncryptedChatHistoryStore {
     }
 
     /// Retrieve, authenticate, decrypt, and `zstd`-decompress a stored chat session by ID.
+    ///
+    /// An id the duplicate merge retired resolves to the session it was
+    /// merged into (`chat_session_aliases`, `specs/Chat-History-Sync-State.md`
+    /// §6.3); the returned session carries the surviving id.
     pub async fn get_session(
+        &self,
+        session_id: &str,
+    ) -> ChatHistoryResult<Option<DecryptedChatSession>> {
+        if let Some(session) = self.get_session_exact(session_id).await? {
+            return Ok(Some(session));
+        }
+        match self.resolve_session_alias(session_id).await? {
+            Some(target) if target != session_id => self.get_session_exact(&target).await,
+            _ => Ok(None),
+        }
+    }
+
+    async fn get_session_exact(
         &self,
         session_id: &str,
     ) -> ChatHistoryResult<Option<DecryptedChatSession>> {
@@ -2074,7 +2399,7 @@ impl EncryptedChatHistoryStore {
                    provider_conversation_id, origin_kind, surface, in_agent_shell, incognito,
                    ahr_session_id, ahr_path, turn_count,
                    uncompressed_bytes, compressed_bytes, aead_alg, schema_version,
-                   created_at, updated_at,
+                   created_at, updated_at, account_key,
                    encrypted_summary_blob, encrypted_payload_blob
             FROM chat_sessions
             WHERE session_id = ?
@@ -2122,7 +2447,7 @@ impl EncryptedChatHistoryStore {
                    provider_conversation_id, origin_kind, surface, in_agent_shell, incognito,
                    ahr_session_id, ahr_path, turn_count,
                    uncompressed_bytes, compressed_bytes, aead_alg, schema_version,
-                   created_at, updated_at,
+                   created_at, updated_at, account_key,
                    encrypted_summary_blob, encrypted_payload_blob
             FROM chat_sessions
             ORDER BY updated_at DESC
@@ -2186,6 +2511,9 @@ impl EncryptedChatHistoryStore {
         let provider: String = row.try_get("provider")?;
         let profile_name: String = row.try_get("profile_name")?;
         let account_email_col: Option<String> = row.try_get("account_email").ok().flatten();
+        // HBR8: the session's account, and with it the label as the session's
+        // account email (spec §4.1.3).
+        let account_key: Option<String> = row.try_get("account_key")?;
         let task_id_col: Option<String> = row.try_get("task_id").ok().flatten();
         let provider_conversation_id: Option<String> = row.try_get("provider_conversation_id")?;
         let origin_kind: String = row.try_get("origin_kind")?;
@@ -2247,6 +2575,7 @@ impl EncryptedChatHistoryStore {
         if let Some(kind_str) = session_kind_col {
             payload.extra_metadata.entry("session_kind".to_string()).or_insert(kind_str);
         }
+        let account_label = account_key.as_ref().and(account_email_col.clone());
         if let Some(email) = account_email_col {
             if !email.is_empty() {
                 payload.extra_metadata.entry("account_email".to_string()).or_insert(email);
@@ -2272,6 +2601,8 @@ impl EncryptedChatHistoryStore {
             updated_at,
             summary,
             payload,
+            account_key,
+            account_label,
         })
     }
 
@@ -2410,6 +2741,65 @@ impl EncryptedChatHistoryStore {
         Ok(hits)
     }
 
+    /// SDS8: the sessions whose blind index holds every character 3-gram of
+    /// every word in `words`, the candidate set the history search verifies
+    /// with FTS5 (`crate::history`); `None` when no word has a 3-gram, so the
+    /// index cannot narrow the search. The words are lowercased and never
+    /// leave the process; only their keyed HMACs reach the database.
+    pub(crate) async fn trigram_candidates(
+        &self,
+        words: &[String],
+    ) -> ChatHistoryResult<Option<BTreeSet<String>>> {
+        let hmacs: BTreeSet<[u8; BLIND_TOKEN_HMAC_LEN]> = words
+            .iter()
+            .flat_map(|word| extract_word_trigrams(word))
+            .map(|tri| {
+                compute_blind_token(self.keys.blind_index_key(), BlindTokenKind::Trigram, &tri)
+            })
+            .collect();
+        if hmacs.is_empty() {
+            return Ok(None);
+        }
+        let hmacs: Vec<_> = hmacs.into_iter().collect();
+        Ok(Some(
+            self.intersect_blind_tokens(&hmacs, BlindTokenKind::Trigram).await?,
+        ))
+    }
+
+    /// SDS8: the plaintext classification columns of every session (no
+    /// content), the most recently updated first: id, kind, provider,
+    /// account, profile and last update. The history store classifies
+    /// sessions into sources with them before it decrypts any, and counts the
+    /// sources summary from them.
+    pub(crate) async fn session_index_rows(&self) -> ChatHistoryResult<Vec<SessionIndexRow>> {
+        let rows = sqlx::query(
+            "SELECT session_id, session_kind, provider, profile_name, account_email, task_id, \
+                    updated_at \
+             FROM chat_sessions ORDER BY updated_at DESC, session_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(SessionIndexRow {
+                session_id: row.try_get("session_id")?,
+                session_kind: row.try_get::<Option<String>, _>("session_kind").ok().flatten(),
+                provider: row.try_get("provider")?,
+                profile_name: row.try_get("profile_name")?,
+                account_email: row.try_get::<Option<String>, _>("account_email").ok().flatten(),
+                task_id: row.try_get::<Option<String>, _>("task_id").ok().flatten(),
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// SDS8: the database pool, for the history store's own tables
+    /// (`crate::history`).
+    pub(crate) fn pool(&self) -> &AnyPool {
+        &self.pool
+    }
+
     async fn intersect_blind_tokens(
         &self,
         hmacs: &[[u8; BLIND_TOKEN_HMAC_LEN]],
@@ -2454,7 +2844,7 @@ impl EncryptedChatHistoryStore {
                    provider_conversation_id, origin_kind, surface, in_agent_shell, incognito,
                    ahr_session_id, ahr_path, turn_count,
                    uncompressed_bytes, compressed_bytes, aead_alg, schema_version,
-                   created_at, updated_at,
+                   created_at, updated_at, account_key,
                    encrypted_summary_blob, encrypted_payload_blob
             FROM chat_sessions
             ORDER BY updated_at ASC
@@ -2734,6 +3124,88 @@ impl EncryptedChatHistoryStore {
         }
         Ok(out)
     }
+
+    /// Provider conversation ids of every stored conversation of `provider`
+    /// (any profile) that has a source capture: the conversations a resumed
+    /// backfill sweep skips (§6.6 "Resuming"). Nothing is decrypted and there
+    /// is no row limit; a page-scraped row (no capture) is not included, so
+    /// it is read through the endpoint again.
+    pub async fn captured_conversation_ids(
+        &self,
+        provider: &str,
+    ) -> ChatHistoryResult<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT provider_conversation_id FROM chat_sessions \
+             WHERE provider = ? AND provider_conversation_id IS NOT NULL \
+             AND encrypted_source_blob IS NOT NULL \
+             ORDER BY provider_conversation_id",
+        )
+        .bind(provider)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            ids.push(row.try_get::<String, _>("provider_conversation_id")?);
+        }
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// The last sweep's [`BackfillSweepState`] for `(provider, profile_name)`;
+    /// the default (nothing recorded) when there is no cursor row.
+    pub async fn get_backfill_sweep_state(
+        &self,
+        provider: &str,
+        profile_name: &str,
+    ) -> ChatHistoryResult<BackfillSweepState> {
+        let row = sqlx::query(
+            "SELECT throttled_until, last_outcome, deferred_count FROM chat_backfill_cursors \
+             WHERE provider = ? AND profile_name = ?",
+        )
+        .bind(provider)
+        .bind(profile_name)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(BackfillSweepState::default());
+        };
+        Ok(BackfillSweepState {
+            throttled_until: row.try_get("throttled_until")?,
+            last_outcome: row.try_get("last_outcome")?,
+            deferred_count: u64::try_from(row.try_get::<i64, _>("deferred_count")?).unwrap_or(0),
+        })
+    }
+
+    /// Record how a sweep of `(provider, profile_name)` ended, replacing the
+    /// previous [`BackfillSweepState`] and leaving the cursor columns as they
+    /// are. The caller decides `throttled_until`: the new window for a
+    /// throttled sweep, `None` to clear it.
+    pub async fn record_backfill_sweep_outcome(
+        &self,
+        provider: &str,
+        profile_name: &str,
+        state: &BackfillSweepState,
+    ) -> ChatHistoryResult<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO chat_backfill_cursors (
+                provider, profile_name, throttled_until, last_outcome, deferred_count
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(provider, profile_name) DO UPDATE SET
+                throttled_until = excluded.throttled_until,
+                last_outcome    = excluded.last_outcome,
+                deferred_count  = excluded.deferred_count
+            "#,
+        )
+        .bind(provider)
+        .bind(profile_name)
+        .bind(&state.throttled_until)
+        .bind(&state.last_outcome)
+        .bind(i64::try_from(state.deferred_count).unwrap_or(i64::MAX))
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }
 
 // ===========================================================================
@@ -2895,6 +3367,19 @@ fn rank_decrypted_candidates(
     hits
 }
 
+/// The plaintext classification columns of one stored session (SDS8: the
+/// history sources summary reads these without decrypting content).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionIndexRow {
+    pub session_id: String,
+    pub session_kind: Option<String>,
+    pub provider: String,
+    pub profile_name: String,
+    pub account_email: Option<String>,
+    pub task_id: Option<String>,
+    pub updated_at: String,
+}
+
 /// Order sessions by last activity, newest first.
 ///
 /// Rows written before timestamps were stored canonically can mix `Z`,
@@ -2949,6 +3434,51 @@ fn extract_snippet(text: &str, needle_lower: &str, window_chars: usize) -> Strin
     snippet
 }
 
+/// What [`EncryptedChatHistoryStore::upsert_session_with`] prepares before it
+/// takes the write lock: everything that does not depend on the stored row.
+struct PreparedUpsert {
+    session_kind: SessionKind,
+    account_email: Option<String>,
+    payload_json: Vec<u8>,
+    content_hash: [u8; 32],
+    blind_tokens: Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)>,
+}
+
+// Per-conversation sync state (HBR6), kept in its own file.
+mod sync;
+pub(crate) use sync::ImmediateTx;
+pub use sync::{
+    AccountSighting, CompleteListing, EnvelopeInput, EnvelopePage, GoneOutcome, ItemComparison,
+    MAX_READ_ATTEMPTS, OpenMaintenanceReport, PageComparison, ProviderMergeCounts, SYNC_PROVIDERS,
+    SyncAccountState, SyncBodyState, SyncFailureKind, SyncQueueItem, SyncQueueOptions,
+    SyncReadFailure, SyncReadStored, SyncReadWrite, SyncStatusBlock, account_key_for_id,
+    canonical_remote_time, envelope_aad, final_backoff_secs, is_archived_account_key,
+    is_sync_provider, is_valid_account_key, is_valid_provider_account_id,
+    provider_account_id_of_key, sync_conversation_id, time_is_newer,
+};
+
+// What `ah chat-history status` reads (HBR7), kept in its own file.
+mod status;
+pub use status::{
+    AccountSyncSummary, AccountThrottleRow, BackfillOutcomeRecord, BackfillProfileStatus,
+    ChatAccountRow, ChatSessionCount, ConflictingConversation, ConflictingSession,
+    ERROR_DETAIL_MAX_CHARS, SweepReason, error_detail,
+};
+
+// The throttle window a browser profile shares with the account limits
+// browser collector (AL13), kept in its own file.
+mod profile_throttle;
+pub use profile_throttle::{BrowserProfileThrottle, ensure_backfill_cursor_schema};
+
+// `AHH1` export/import bundles (HBR4), kept in their own file.
+mod bundle;
+pub use bundle::{
+    BUNDLE_FORMAT_VERSION, BUNDLE_MAGIC, BundleBuilder, BundleEntry, BundleError,
+    BundleExportFilter, BundleHeader, BundleLayout, BundleTrust, ExportedBundle, ImportAction,
+    ImportReport, ImportedSession, MAX_BUNDLE_BYTES, MAX_DEVICE_LABEL_BYTES, ParsedBundle,
+    SkipReason, VerifiedBundle,
+};
+
 // ===========================================================================
 // 8. Unit Tests
 // ===========================================================================
@@ -2957,6 +3487,21 @@ fn extract_snippet(text: &str, needle_lower: &str, window_chars: usize) -> Strin
 mod tests {
     use super::*;
     use crate::Database;
+
+    /// An invented account of `provider`, of its id shape
+    /// (`specs/Chat-History-Sync-State.md` §4.1.2): a chat session of a
+    /// backfill provider is written only with its account.
+    fn test_account(provider: &str) -> Option<ChatSessionAccount> {
+        let id = match provider {
+            "chatgpt" => "user-Ex4mpleAcc0untId00000001",
+            "gemini" => "123456789012345678901",
+            _ => "0e0e0e0e-1111-4222-8333-944444444444",
+        };
+        Some(ChatSessionAccount {
+            account_key: sync::account_key_for_id(id),
+            label: None,
+        })
+    }
 
     fn sample_turns() -> Vec<ChatTurn> {
         vec![
@@ -3267,6 +3812,7 @@ mod tests {
                     surface: ChatSurface::SlintUi,
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
+                account: test_account("claude"),
                 source: None,
                 created_at: "2026-10-15T10:00:00Z".to_string(),
                 updated_at: "2026-10-15T10:05:00Z".to_string(),
@@ -3295,6 +3841,7 @@ mod tests {
                     ahr_path: Some("/var/ah/sessions/ahr-run-77/events.ahr".to_string()),
                 },
                 cipher: ChatAeadCipher::XChaCha20Poly1305,
+                account: test_account("chatgpt"),
                 source: None,
                 created_at: "2026-10-15T11:00:00Z".to_string(),
                 updated_at: "2026-10-15T11:01:00Z".to_string(),
@@ -3365,6 +3912,7 @@ mod tests {
                     surface: ChatSurface::Backfill,
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
+                account: test_account("chatgpt"),
                 source: None,
                 created_at: "2026-10-15T11:00:00Z".to_string(),
                 updated_at: "2026-10-15T11:05:00Z".to_string(),
@@ -3455,6 +4003,7 @@ mod tests {
                     surface: ChatSurface::Backfill,
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
+                account: test_account("gemini"),
                 source: None,
                 created_at: "2026-10-15T15:00:00Z".to_string(),
                 updated_at: "2026-10-15T15:05:00Z".to_string(),
@@ -3598,6 +4147,97 @@ mod tests {
         );
     }
 
+    /// HBR8 (`specs/Chat-History-Sync-State.md` §4.4 invariant 1, §6.4): a
+    /// chat session of a backfill provider is written only with its account
+    /// key, of `id:<provider account id>` or `archived:<n>` form; a session of
+    /// any other kind carries none. A written session creates its account's
+    /// `chat_accounts` row, labelled with the request's label, and its
+    /// `account_email` column is the account's label from then on.
+    #[tokio::test]
+    async fn test_upsert_requires_a_valid_account_key_for_backfill_chats() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::generate(),
+        )
+        .await
+        .unwrap();
+        let t = "2026-10-20T08:00:00Z";
+        let mut req = backfill_request("conv-k", t, t);
+        req.account = None;
+        assert!(
+            matches!(
+                store.upsert_session(&req).await,
+                Err(ChatHistoryError::InvalidArgument(_))
+            ),
+            "a backfill provider's chat session needs its account key"
+        );
+        for bad in [
+            "email:avery@example.test",
+            "",
+            "id:user-Ex4mpleAcc0untId00000001",
+            "archived:0",
+        ] {
+            req.account = Some(ChatSessionAccount {
+                account_key: bad.to_string(),
+                label: None,
+            });
+            assert!(
+                matches!(
+                    store.upsert_session(&req).await,
+                    Err(ChatHistoryError::InvalidArgument(_))
+                ),
+                "{bad:?} is not a gemini account key"
+            );
+        }
+        let count = |sql: &'static str| {
+            let pool = db.pool().clone();
+            async move { sqlx::query(sql).fetch_one(&pool).await.unwrap().try_get::<i64, _>(0).unwrap() }
+        };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM chat_sessions").await,
+            0,
+            "nothing was written"
+        );
+
+        req.account = Some(ChatSessionAccount {
+            account_key: "id:123456789012345678901".to_string(),
+            label: Some("Avery@Example.TEST".to_string()),
+        });
+        let id = store.upsert_session(&req).await.unwrap();
+        let session = store.get_session(&id).await.unwrap().unwrap();
+        assert_eq!(
+            session.account_key.as_deref(),
+            Some("id:123456789012345678901")
+        );
+        assert_eq!(session.account_email(), Some("avery@example.test"));
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM chat_accounts WHERE provider = 'gemini' \
+                 AND account_key = 'id:123456789012345678901' \
+                 AND provider_account_id = '123456789012345678901' \
+                 AND email = 'avery@example.test' AND archived_at IS NULL"
+            )
+            .await,
+            1
+        );
+
+        let mut coding = backfill_request("conv-coding", t, t);
+        coding
+            .payload
+            .extra_metadata
+            .insert("session_kind".to_string(), "coding".to_string());
+        assert!(
+            matches!(
+                store.upsert_session(&coding).await,
+                Err(ChatHistoryError::InvalidArgument(_))
+            ),
+            "only chat sessions of the backfill providers carry an account"
+        );
+        coding.account = None;
+        store.upsert_session(&coding).await.expect("a coding session needs no account");
+    }
+
     fn backfill_request(
         conv_id: &str,
         created_at: &str,
@@ -3612,6 +4252,7 @@ mod tests {
                 surface: ChatSurface::Backfill,
             },
             cipher: ChatAeadCipher::Aes256Gcm,
+            account: test_account("gemini"),
             source: None,
             created_at: created_at.to_string(),
             updated_at: updated_at.to_string(),
@@ -3623,6 +4264,101 @@ mod tests {
                 extra_metadata: BTreeMap::new(),
             },
         }
+    }
+
+    /// HBR3 (§6.6 "Resuming"): a resumed sweep skips the conversations with a
+    /// source capture, of every profile, and no page-scraped row; the sweep
+    /// state round-trips without touching the cursor columns, and creates the
+    /// row for a pair that has none.
+    #[tokio::test]
+    async fn test_captured_ids_and_backfill_sweep_state() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::generate(),
+        )
+        .await
+        .unwrap();
+        let t = "2026-10-20T08:00:00Z";
+        let with_source = |mut req: UpsertChatSessionRequest| {
+            req.source = Some(ChatSourceCapture {
+                provider: req.provider.clone(),
+                schema: "invented.capture/v1".to_string(),
+                captured_at: t.to_string(),
+                body: "{}".to_string(),
+            });
+            req
+        };
+        let captured = with_source(backfill_request("conv-a", t, t));
+        store.upsert_session(&captured).await.unwrap();
+        // The same conversation under a second profile is listed once.
+        let mut second_profile = captured.clone();
+        second_profile.session_id = "gemini:home:conv-a".to_string();
+        second_profile.profile_name = "home".to_string();
+        store.upsert_session(&second_profile).await.unwrap();
+        store.upsert_session(&backfill_request("conv-scraped", t, t)).await.unwrap();
+        let mut other_provider = with_source(backfill_request("conv-b", t, t));
+        other_provider.provider = "chatgpt".to_string();
+        other_provider.account = test_account("chatgpt");
+        other_provider.session_id = "chatgpt:work:conv-b".to_string();
+        store.upsert_session(&other_provider).await.unwrap();
+
+        assert_eq!(
+            store.captured_conversation_ids("gemini").await.unwrap(),
+            vec!["conv-a".to_string()]
+        );
+        assert_eq!(
+            store.captured_conversation_ids("chatgpt").await.unwrap(),
+            vec!["conv-b".to_string()]
+        );
+        assert!(store.captured_conversation_ids("grok").await.unwrap().is_empty());
+
+        assert_eq!(
+            store.get_backfill_sweep_state("gemini", "work").await.unwrap(),
+            BackfillSweepState::default()
+        );
+        let plan = BackfillSyncPlanner::plan_sweep(&[], None, 10);
+        store
+            .record_backfill_sweep_success("gemini", "work", &plan, 4, 900, Utc::now())
+            .await
+            .unwrap();
+        let cursor = store.get_backfill_cursor("gemini", "work").await.unwrap();
+        let throttled = BackfillSweepState {
+            throttled_until: Some("2026-10-20T09:00:00Z".to_string()),
+            last_outcome: Some("throttled".to_string()),
+            deferred_count: 3,
+        };
+        store.record_backfill_sweep_outcome("gemini", "work", &throttled).await.unwrap();
+        assert_eq!(
+            store.get_backfill_sweep_state("gemini", "work").await.unwrap(),
+            throttled
+        );
+        assert_eq!(
+            store.get_backfill_cursor("gemini", "work").await.unwrap(),
+            cursor
+        );
+        let cleared = BackfillSweepState {
+            throttled_until: None,
+            last_outcome: Some("ok".to_string()),
+            deferred_count: 0,
+        };
+        store.record_backfill_sweep_outcome("gemini", "work", &cleared).await.unwrap();
+        assert_eq!(
+            store.get_backfill_sweep_state("gemini", "work").await.unwrap(),
+            cleared
+        );
+
+        store
+            .record_backfill_sweep_outcome("gemini", "fresh", &throttled)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_backfill_sweep_state("gemini", "fresh").await.unwrap(),
+            throttled
+        );
+        let fresh = store.get_backfill_cursor("gemini", "fresh").await.unwrap().unwrap();
+        assert_eq!(fresh.total_synced_conversations, 0);
+        assert_eq!(fresh.consecutive_failures, 0);
     }
 
     #[test]
@@ -3764,6 +4500,8 @@ mod tests {
                 turns: Vec::new(),
                 extra_metadata: BTreeMap::new(),
             },
+            account_key: None,
+            account_label: None,
         };
         // Text order would put "+00:00" after "Z" within the same second and
         // rank "2026-10-16T03:00:00+02:00" (01:00 UTC) above 02:00 UTC.

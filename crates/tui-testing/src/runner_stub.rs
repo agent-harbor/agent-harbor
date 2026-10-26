@@ -20,6 +20,10 @@ impl TestedTerminalProgram {
         }
     }
 
+    pub fn current_dir(self, _dir: impl Into<PathBuf>) -> Self {
+        self
+    }
+
     pub fn arg(self, _arg: impl Into<String>) -> Self {
         self
     }

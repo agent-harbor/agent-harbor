@@ -46,6 +46,10 @@ tracing = { workspace = true }
 utoipa = { version = "5", optional = true }
 validator = { version = "0.18", features = ["derive"] }
 
+# The build script computes the checkout id (SHA-256), see build.rs.
+[build-dependencies]
+sha2 = { workspace = true }
+
 [dev-dependencies]
 jsonschema = "0.29"
 # Capability advertisement (M8.a): the integration test in

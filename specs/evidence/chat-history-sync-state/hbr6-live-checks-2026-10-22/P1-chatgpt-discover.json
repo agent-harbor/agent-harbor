@@ -1,0 +1,1226 @@
+{
+ "label": "P1",
+ "provider": "chatgpt",
+ "mode": "discover",
+ "startedAt": "2026-10-22T01:49:08.329Z",
+ "requests": [
+  {
+   "n": 1,
+   "at": "2026-10-22T01:49:35.964Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 1
+  },
+  {
+   "n": 2,
+   "at": "2026-10-22T01:49:38.015Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 2
+  },
+  {
+   "n": 3,
+   "at": "2026-10-22T01:49:40.402Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 3
+  },
+  {
+   "n": 4,
+   "at": "2026-10-22T01:49:42.632Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 4
+  },
+  {
+   "n": 5,
+   "at": "2026-10-22T01:49:44.673Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 5
+  },
+  {
+   "n": 6,
+   "at": "2026-10-22T01:49:47.280Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 6
+  },
+  {
+   "n": 7,
+   "at": "2026-10-22T01:49:49.357Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 7
+  },
+  {
+   "n": 8,
+   "at": "2026-10-22T01:49:51.667Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 8
+  },
+  {
+   "n": 9,
+   "at": "2026-10-22T01:49:54.281Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 9
+  },
+  {
+   "n": 10,
+   "at": "2026-10-22T01:49:56.620Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 10
+  },
+  {
+   "n": 11,
+   "at": "2026-10-22T01:49:59.100Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 11
+  },
+  {
+   "n": 12,
+   "at": "2026-10-22T01:50:01.989Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 12
+  },
+  {
+   "n": 13,
+   "at": "2026-10-22T01:50:04.353Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 13
+  },
+  {
+   "n": 14,
+   "at": "2026-10-22T01:50:06.493Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 14
+  },
+  {
+   "n": 15,
+   "at": "2026-10-22T01:50:09.406Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "json": false,
+   "attempt": 15
+  }
+ ],
+ "notes": [],
+ "sessionPath": "root",
+ "providerCookieCount": 26,
+ "pageRequestsAtLoad": [
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "image",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:10.462Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/settings/is_adult",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:10.486Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/tpp/default-tab-recommendation",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:10.515Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/accounts/optimized/check",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:10.541Z",
+   "method": "POST",
+   "url": "chatgpt.com/backend-api/sentinel/chat-requirements/prepare",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:10.586Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/settings/user",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:10.638Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/models?iim=false&include_icons=false&is_gizmo=false",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:10.647Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/user_granular_consent",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:10.669Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/celsius/ws/user",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:10.683Z",
+   "method": "POST",
+   "url": "chatgpt.com/backend-api/sentinel/chat-requirements/finalize",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:10.731Z",
+   "method": "POST",
+   "url": "chatgpt.com/cdn-cgi/challenge-platform/h/b/jsd/oneshot/#f6abf6a6/#72e98182/jsdapi-n1yqgu",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:10.770Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/settings/user",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:10.791Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/me",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:10.832Z",
+   "method": "POST",
+   "url": "chatgpt.com/ces/v1/rgstr?k=#6ec43589&st=javascript-client-react&sv=3.34.1&t=#984150fa&sid=#dfaafa95&ec=1",
+   "status": 202,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:10.854Z",
+   "method": "POST",
+   "url": "chatgpt.com/ces/v1/rgstr?k=#6ec43589&st=javascript-client-react&sv=3.34.1&t=#ddb5353f&sid=#dfaafa95&ec=100",
+   "status": 202,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:10.877Z",
+   "method": "OPTIONS",
+   "url": "ab.chatgpt.com/v1/initialize?k=#6ec43589&st=javascript-client-react&sv=3.34.1&t=#0d9b7f39&sid=#dfaafa95&se=1",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:10.879Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/accounts/check/v4-2023-04-27",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "type": "mainFrame",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:10.885Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/wham/usage",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:10.953Z",
+   "method": "OPTIONS",
+   "url": "ab.chatgpt.com/v1/initialize?k=#6ec43589&st=javascript-client-react&sv=3.34.1&t=#236d594f&sid=#dfaafa95&se=1",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:10.955Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/celsius/ws/user",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.005Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/wham/accounts/check",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:11.027Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/user_segments/codex_surface_usage",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.036Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/pins?item_type=feature",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.038Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/aip/first-party/eligibility",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.040Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/codex/sites/access",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.166Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/ps/plugins/installed?limit=1000&includeExtensions=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:11.214Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/tpp/models/?iim=false&include_icons=false",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.240Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/user_system_messages",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.374Z",
+   "method": "POST",
+   "url": "chatgpt.com/backend-api/conversation/init",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.379Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/system_hints?exclude_logo=true&mode=basic",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.380Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/system_hints?exclude_logo=false&mode=custom_agents",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:11.439Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/settings/is_adult",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:11.510Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/spaces/v2?limit=100&include_checkpoint_cdn=true&prefer_lite_checkpoint=true",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.515Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/celsius/ws/user",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.516Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/pins?item_type=gizmo",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.516Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/pins?item_type=conversation",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.516Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/pins?item_type=project",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:11.648Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=5&limit=20&owned_only=false",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:11.757Z",
+   "method": "POST",
+   "url": "ab.chatgpt.com/v1/initialize?k=#6ec43589&st=javascript-client-react&sv=3.34.1&t=#0d9b7f39&sid=#dfaafa95&se=1",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:11.777Z",
+   "method": "POST",
+   "url": "ab.chatgpt.com/v1/initialize?k=#6ec43589&st=javascript-client-react&sv=3.34.1&t=#236d594f&sid=#dfaafa95&se=1",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.853Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/codex-cloud/v1/environment-configs?scope=user&limit=100&omitDraft=true&view=picker",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.861Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/codex-cloud/v1/environment-configs?scope=workspace&limit=100&omitDraft=true&view=picker",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:11.904Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/pins/content?include_sites=false&include_pages=true&limit=20&include_checkpoint_cdn=true&prefer_lite_checkpoint=true",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.935Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/profiles/me",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:11.963Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/composer/items?limit=3&entrypoint=chat",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:12.119Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/amphora/notifications?limit=20",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:12.123Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/celsius/ws/user",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:12.443Z",
+   "method": "POST",
+   "url": "chatgpt.com/ces/v1/rgstr?k=#6ec43589&st=javascript-client-react&sv=3.34.1&t=#ec4785c4&sid=#dfaafa95&ec=100&gz=1",
+   "status": 202,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:12.449Z",
+   "method": "POST",
+   "url": "chatgpt.com/ces/v1/rgstr?k=#6ec43589&st=javascript-client-react&sv=3.34.1&t=#ec4785c4&sid=#dfaafa95&ec=71&gz=1",
+   "status": 202,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:12.484Z",
+   "method": "POST",
+   "url": "chatgpt.com/ces/v1/rgstr?k=#6ec43589&st=javascript-client-react&sv=3.34.1&t=#605a703a&sid=#dfaafa95&ec=100",
+   "status": 202,
+   "type": "xhr"
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:12.726Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/prompt_library/?limit=4&use_v2=true&model_slug=gpt-6",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:12.751Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/hazelnuts?scope=installed&include_permissions=true",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:12.806Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/wham/tasks/list?limit=20&task_filter=current",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:12.863Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/pins?item_type=feature",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:12.866Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/aip/first-party/eligibility",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:13.007Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/files/library/mounted/capabilities",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:13.043Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/subscriptions?account_id=#ed7bc1cf",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:13.048Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/pageConfigs/billing",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:13.053Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/beacons/home?product=chatgpt&selected_model_slug=gpt-6&web_frontend=codex_webview&codex_window_type=browser&home_sms_backup_supported=true&pepper_home_banner_supported=true&browser_family=chrome&browser_extension_installed=false&browser_tab_search_available=false&space_tooltip_ready=false",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:13.057Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/accounts/check/v4-2023-04-27",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:13.186Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/accounts/check/v4-2023-04-27",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:15.830Z",
+   "method": "POST",
+   "url": "chatgpt.com/ces/v1/telemetry/intake?ddforward=#aced6968",
+   "status": 202,
+   "type": "xhr"
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "stylesheet",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "type": "script",
+   "host": "chatgpt.com",
+   "status": 200
+  },
+  {
+   "at": "2026-10-22T01:49:20.006Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/celsius/ws/user",
+   "status": 200,
+   "type": "xhr"
+  }
+ ],
+ "savedAt": "2026-10-22T01:50:12.409Z",
+ "session": {
+  "json": false,
+  "hasToken": false,
+  "hasUserId": false
+ },
+ "outcome": "no-session-token",
+ "pageRequestsAfter": [
+  {
+   "at": "2026-10-22T01:49:35.964Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:38.014Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:40.402Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:42.632Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:44.672Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:47.279Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:49.357Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:51.898Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:54.281Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:56.620Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:49:59.100Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:50:01.989Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:50:04.354Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:50:06.492Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:50:09.405Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 403,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:50:10.460Z",
+   "method": "POST",
+   "url": "chatgpt.com/ces/v1/rgstr?k=#6ec43589&st=javascript-client-react&sv=3.34.1&t=#4a937cd8&sid=#dfaafa95&ec=25&gz=1",
+   "status": 202,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T01:50:11.244Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/wham/usage",
+   "status": 200,
+   "type": "xhr"
+  }
+ ],
+ "requestCount": 15
+}

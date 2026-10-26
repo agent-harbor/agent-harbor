@@ -43,17 +43,97 @@ Grok Build CLI (`grok` v0.2.73) persists every conversation under `$GROK_HOME/se
 | `plan.json`           | JSON   | TODO state                        |
 | `terminal/*.log`      | text   | Shell tool output by `toolCallId` |
 
+Grok 1.0.52 also writes a `<file>.lock` beside `summary.json`,
+`chat_history.jsonl`, `updates.jsonl` and `rewind_points.jsonl`, and further
+files in a session directory (`events.jsonl`, `prompt_context.json`,
+`system_prompt.txt`, `tool_definitions.json`, `usage.json`,
+`title_refresh_idx`). In the sessions root it writes
+`<url-encoded-cwd>/prompt_history.jsonl`, one per working directory, and
+`session_search.sqlite` (see below). These were seen in a structural survey
+of the fleet's stores on 2026-10-22, which recorded file names and key names
+only.
+
+### Sessions without a transcript
+
+Grok writes `summary.json` when a session starts, and `chat_history.jsonl`,
+`updates.jsonl` and the other files only once the session has a message. A
+session that was started and then left without a prompt keeps a directory
+that holds only `summary.json`, with `num_messages` and `num_chat_messages`
+both `0`. On the fleet these are most session directories. On every Linux
+host of the 2026-10-22 survey, every directory that held only a summary
+counted zero messages, and no summary that counted messages lacked its
+`chat_history.jsonl`. One host also had an empty session directory.
+
+Agent Harbor reads such a directory from its summary
+(`grok_sessions_without_transcript` in
+`crates/ah-agents/src/session_watchers/store_layout.rs`). If both counts are
+zero, it is an empty session with nothing to convert. If either count is not
+zero, the session's transcript is missing, which `ah session-file audit`
+reports as a failure (`read:transcript-missing`). Session discovery lists
+only `chat_history.jsonl`, so a directory with only a summary is never
+listed, searched or converted.
+
+### `session_search.sqlite`
+
+`~/.grok/sessions/session_search.sqlite` is Grok's own index for searching
+sessions. It has a `meta` table (`session_search_schema_version`,
+`bootstrap_claimed_at`, `last_bootstrap_at`) and a `session_docs` table
+(`session_id`, `cwd`, `updated_at`, `title`, `content`, `content_hash`, and
+in newer stores `last_indexed_offset`). An external-content FTS5 table,
+`session_docs_fts`, indexes `title` and `content`, and triggers keep it in
+step with `session_docs`. The index is derived from the transcripts, it
+holds no transcript of its own, and it can be empty while transcripts exist.
+Agent Harbor never reads it, and the audit counts it as
+`not-a-session:search-index`.
+
 ## `chat_history.jsonl`
 
 ### Entry types
 
-| `type`        | Purpose                          |
-| ------------- | -------------------------------- |
-| `system`      | System prompt (line 1)           |
-| `user`        | User messages (text blocks)      |
-| `reasoning`   | Thinking blocks                  |
-| `assistant`   | Model text + optional tool_calls |
-| `tool_result` | Tool output                      |
+| `type`              | Purpose                                      |
+| ------------------- | -------------------------------------------- |
+| `system`            | System prompt (line 1)                       |
+| `user`              | User messages (text blocks)                  |
+| `reasoning`         | Thinking blocks                              |
+| `assistant`         | Model text + optional tool_calls             |
+| `tool_result`       | Tool output                                  |
+| `backend_tool_call` | A tool the xAI API ran itself (`web_search`) |
+
+Agent Harbor's reader (`GrokSessionWatcher`) converts `user`, `reasoning`
+with summary text, `assistant`, `tool_result` and `backend_tool_call`. It
+converts the rest to no event, each for a reason that the import audit
+counts it under as `ignored` (`GrokSessionWatcher::no_event_reason`):
+`system` is `instructions`, a `reasoning` record with no summary text (only
+`encrypted_content`) is `unreadable-reasoning`, and a `user` record without
+text is `empty-content`. Any other type is handed on as `Unknown`.
+
+### Backend tool call structure
+
+Grok 1.0.52 writes one record when a server-side tool has finished; FSA1
+found two, both web searches, on gpu-server-002:
+
+```json
+{
+  "type": "backend_tool_call",
+  "kind": {
+    "tool_type": "web_search",
+    "id": "ws_…",
+    "status": "completed",
+    "action": {
+      "type": "search",
+      "query": "…",
+      "sources": [{ "type": "url", "url": "https://…" }]
+    }
+  }
+}
+```
+
+The record is both the call and its completion, so it converts to both, as
+Codex's hosted `web_search_call` does: a `ToolUse` of `tool_type` with the
+`kind.id` (or `grok-backend-<offset>`) and the action without its
+`sources` as arguments, and its `ToolResult`, the sources' URLs one per
+line, or the status when there are none (an error when it is `failed` or
+`error`). Until FSA2 round E it was `Unknown`.
 
 ### Tool call structure
 

@@ -184,6 +184,7 @@ import type {
   CreateLoginResponse,
   LoginSurfaceViewerQuery,
   LoginSurfaceResponse,
+  LoginEnrollmentStatusResponse,
   LoginCapabilitiesResponse,
   SubmitSuggestionRequest,
   SubmitSuggestionResponse,
@@ -308,6 +309,16 @@ import type {
   LeaderboardFilters,
   LeaderboardResponse,
   UserPreferences,
+  AccountLimitHistory,
+  AccountLimitHistoryQuery,
+  AccountLimits,
+  AccountLimitsEvent,
+  AccountLimitsList,
+  AccountLimitsQuery,
+  AccountLimitsRefreshAccepted,
+  AccountLimitsRefreshRefused,
+  AccountLimitsRefreshRequest,
+  AccountLimitsRefreshResult,
 } from './types.js';
 
 /**
@@ -1192,7 +1203,15 @@ export class ApiClient {
       return undefined as T;
     }
 
-    return JSON.parse(text) as T;
+    try {
+      return JSON.parse(text) as T;
+    } catch {
+      // A 2xx body that is not JSON means something other than the API answered
+      // (an SPA fallback route, a CDN error page, a sign-in redirect). Report
+      // that instead of letting a bare `SyntaxError: Unexpected token '<'`
+      // escape, which gives the caller nothing to act on.
+      throw ApiClientError.fromNonJsonBody(response, text);
+    }
   }
 
   /**
@@ -1677,6 +1696,156 @@ export class ApiClient {
     };
 
     return eventSource;
+  }
+
+  // ===========================================================================
+  // Account Limits (specs/Account-Limits-Dashboard.md § REST API)
+  // ===========================================================================
+
+  /** `?provider=…&agent=…&sort=…&changed_since=…`, or `''` for no filter. */
+  private static accountLimitsQueryString(
+    query?: AccountLimitsQuery,
+    includeChangedSince = true,
+  ): string {
+    const params = new URLSearchParams();
+    if (query?.provider) params.set('provider', query.provider);
+    if (query?.agent) params.set('agent', query.agent);
+    if (query?.sort) params.set('sort', query.sort);
+    if (includeChangedSince && query?.changed_since !== undefined) {
+      params.set('changed_since', String(query.changed_since));
+    }
+    const text = params.toString();
+    return text ? `?${text}` : '';
+  }
+
+  /**
+   * Lists every account's usage-limit windows, credential expiry and
+   * availability (`GET /api/v1/account-limits`). A data endpoint: the caller
+   * needs a UI credential, a REST credential or an `account-limits` grant.
+   */
+  async listAccountLimits(query?: AccountLimitsQuery): Promise<AccountLimitsList> {
+    return this.request(`/account-limits${ApiClient.accountLimitsQueryString(query)}`);
+  }
+
+  /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */
+  async getAccountLimits(accountId: string): Promise<AccountLimits> {
+    return this.request(`/account-limits/${encodeURIComponent(accountId)}`);
+  }
+
+  /**
+   * One window's stored history (`GET /api/v1/account-limits/{account_id}/history`,
+   * AL18): the newest `limit` rows of the range, oldest first, and whether
+   * older rows were left out (`truncated`).
+   */
+  async getAccountLimitHistory(
+    accountId: string,
+    query: AccountLimitHistoryQuery,
+  ): Promise<AccountLimitHistory> {
+    const params = new URLSearchParams();
+    params.set('window_kind', query.window_kind);
+    if (query.scope !== undefined) params.set('scope', query.scope);
+    if (query.since_ms !== undefined) params.set('since_ms', String(query.since_ms));
+    if (query.until_ms !== undefined) params.set('until_ms', String(query.until_ms));
+    if (query.before_observation_id !== undefined) {
+      params.set('before_observation_id', query.before_observation_id);
+    }
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    return this.request(`/account-limits/${encodeURIComponent(accountId)}/history?${params}`);
+  }
+
+  /**
+   * URL of the account limits event stream, for the
+   * `@agent-harbor/sse-client` package outside the browser. `changed_since`
+   * is not sent: it narrows the list only.
+   */
+  getAccountLimitsEventsUrl(query?: Omit<AccountLimitsQuery, 'changed_since'>): string {
+    return this.activeTeamUrl(
+      `${this.baseUrl}/account-limits/events${ApiClient.accountLimitsQueryString(query, false)}`,
+    );
+  }
+
+  /**
+   * Subscribes to the account limits stream with the browser's EventSource
+   * (`GET /api/v1/account-limits/events`): first a `snapshot` (the list), then
+   * `window_updated` and `credentials_updated`. The WebUI authenticates with
+   * its session cookie, which EventSource sends.
+   *
+   * @returns EventSource instance (call .close() to unsubscribe)
+   */
+  subscribeAccountLimits(
+    onEvent: (event: AccountLimitsEvent) => void,
+    query?: Omit<AccountLimitsQuery, 'changed_since'>,
+  ): EventSource {
+    if (typeof EventSource === 'undefined') {
+      throw new Error(
+        'EventSource is not available. Use @agent-harbor/sse-client with getAccountLimitsEventsUrl() outside the browser.',
+      );
+    }
+    const eventSource = new EventSource(this.getAccountLimitsEventsUrl(query), {
+      withCredentials: true,
+    });
+    const listen = (type: AccountLimitsEvent['type']) => {
+      eventSource.addEventListener(type, (event: MessageEvent<string>) => {
+        try {
+          onEvent({ type, data: JSON.parse(event.data) } as AccountLimitsEvent);
+        } catch (error) {
+          console.error(`Failed to parse the account limits ${type} event:`, error);
+        }
+      });
+    };
+    listen('snapshot');
+    listen('window_updated');
+    listen('credentials_updated');
+    listen('refresh_started');
+    listen('refresh_finished');
+    listen('refresh_recorded');
+    listen('sync_status');
+    eventSource.onerror = () => {
+      if (eventSource.readyState === EventSource.CLOSED) {
+        console.error('Account limits stream closed');
+      }
+    };
+    return eventSource;
+  }
+
+  /**
+   * Asks the daemon for a manual refresh (AL11): of one account
+   * (`POST /api/v1/account-limits/{account_id}/refresh`), or of every account
+   * (`POST /api/v1/account-limits/refresh`) when `accountId` is omitted. It
+   * resolves when the refresh is accepted (`202`, its progress arrives as
+   * `refresh_started` and `refresh_finished` events) or refused (`409`, with
+   * the reason and when it ends); other failures throw `ApiClientError`.
+   *
+   * It sends `X-AH-Requested-With: webui`, which the daemon requires before
+   * the WebUI's session cookie may authenticate a refresh
+   * (`specs/Account-Limits-Dashboard.md` § Open Questions 1, Option A).
+   */
+  async refreshAccountLimits(
+    accountId?: string,
+    request: AccountLimitsRefreshRequest = {},
+  ): Promise<AccountLimitsRefreshResult> {
+    const endpoint =
+      accountId === undefined
+        ? '/account-limits/refresh'
+        : `/account-limits/${encodeURIComponent(accountId)}/refresh`;
+    const response = await this.fetchResponse(
+      endpoint,
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+        headers: { 'X-AH-Requested-With': 'webui' },
+      },
+      true,
+    );
+    if (response.status === 409) {
+      const refused = JSON.parse(await response.text()) as AccountLimitsRefreshRefused;
+      return { status: 'refused', refused };
+    }
+    if (!response.ok) {
+      throw await ApiClientError.fromResponse(response);
+    }
+    const accepted = JSON.parse(await response.text()) as AccountLimitsRefreshAccepted;
+    return { status: 'accepted', accepted };
   }
 
   // ===========================================================================
@@ -5712,6 +5881,23 @@ export class ApiClient {
    */
   async getLoginCapabilities(provider: string): Promise<LoginCapabilitiesResponse> {
     return this.request(`/login-capabilities/${encodeURIComponent(provider)}`);
+  }
+
+  /**
+   * Reads the enrollment step of a login request: which requested hard
+   * credentials (passkey / TOTP / email channel / setup-token) are pending,
+   * established or failed, and the command that runs them.
+   *
+   * Backed by `GET /api/v1/login-requests/{id}/enrollment`. Metadata only. The
+   * ceremonies are not started from the server: they run on the host that holds
+   * the account's browser profile and vault, in a window the developer sees, so
+   * the WebUI shows the returned `command` and polls this for progress. See
+   * `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.5.2.
+   *
+   * @param requestId - Login request id
+   */
+  async getLoginEnrollment(requestId: string): Promise<LoginEnrollmentStatusResponse> {
+    return this.request(`/login-requests/${requestId}/enrollment`);
   }
 
   /**

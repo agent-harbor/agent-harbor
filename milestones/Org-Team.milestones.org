@@ -562,8 +562,57 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =c01eea2524e4d4e09ca2455b9d16348cfea5440e=.
-      (2026-10-18: the gitlink moves to =c01eea2=, the platform lock refresh
+      reviewed platform commit =291e140e266009d3ece3acca52dc28b31d1ca2ba=.
+      (2026-10-25: the gitlink moves to =4609291=, the platform lock entry
+      for ah-account-limits' new ah-breakage-report dependency (Account
+      Limits AL22), on top of =1c92a3a=; the lock, the three contract
+      oracles and this record move with it.)
+      (2026-10-24: the gitlink moves to =1c92a3a=, the breakage client
+      runtime's end-to-end test against the real ingest service (Breakage
+      Ingestion API BI7) and an issue record, on top of =50a7ef9=; the lock,
+      the three contract oracles and this record move with it.)
+      (2026-10-24: the gitlink moves to =50a7ef9=, the admin breakage
+      triage pages and their view model (Breakage Ingestion API BI6) and an
+      issue record, on top of =f6bf2bf=; the lock, the three contract
+      oracles and this record move with it.)
+      (2026-10-23: the gitlink moves to =bcb2def=, the breakage retention
+      job, epoch key destruction, the regression rule and the service
+      metrics (Breakage Ingestion API BI4) on top of =809e4d7=; the lock,
+      the three contract oracles and this record move with it.)
+      (2026-10-23: the gitlink moves to =809e4d7=, the breakage operator
+      triage plane (Breakage Ingestion API BI3: the shared ah-auth
+      operator-plane check, the triage REST and CLI, Idempotency-Key replay)
+      merged with =3caac4c= on top of =2d1bef4=; the lock, the three contract
+      oracles and this record move with it.)
+      (2026-10-23: the gitlink moves to =1b69ced=, the breakage ingest rate
+      limits (Breakage Ingestion API BI2b: the ah-auth keyed limiter and
+      ah-breakage-ingest's per-IP and per-installation limits) on top of
+      =c32c07e=; the lock, the three contract oracles and this record move
+      with it.)
+      (2026-10-23: the gitlink moves to =57ce57d=, the breakage ingestion
+      service crate (Breakage Ingestion API BI2: ah-breakage-ingest) on top
+      of =5a146e4=, its spec map, itself on =d048c1d=; the lock, the three
+      contract oracles and this record move with it.)
+      (2026-10-23: the gitlink moves to =d048c1d=, the platform lock entry
+      for ah-account-limits' four new dependencies (Account Limits AL10:
+      async-trait, httpdate, reqwest, url), on top of =a25c879=; the lock,
+      the three contract oracles and this record move with it.)
+      (2026-10-22: the gitlink moves to =a25c879=, the openssl-src Windows
+      vendored-build patch (a $-free --openssldir, no-makedepend and
+      no-sm2/3/4, fixing the three-layer `ah-cli` Windows build break --
+      agent-harbor-pm issues/2026-10-22-vendored-openssl-windows-nmake-
+      three-layer-build-break.md), on top of =4979a36=; the lock, the three
+      contract oracles and this record move with it.)
+      (2026-10-22: the gitlink moves to =f797153=, the platform lock refresh
+      for the 0.6.16 version bump, on top of =a202ce2=; the lock, the three
+      contract oracles and this record move with it.)
+      (2026-10-21: the gitlink had moved to =4d8413f=, the platform lock refresh
+      for the 0.6.15 version bump, on top of =a274a0a=; the lock, the three
+      contract oracles and this record move with it.)
+      (2026-10-19: the gitlink had moved to =ffc241b=, the platform lock refresh
+      for the 0.6.14 version bump, on top of =c01eea2=; the lock, the three
+      contract oracles and this record move with it.)
+      (2026-10-18: the gitlink had moved to =c01eea2=, the platform lock refresh
       for the 0.6.13 version bump, on top of =d2cbd7e=; the lock, the three
       contract oracles and this record move with it.)
       (2026-10-17: the gitlink had moved to =17fd577= (M26 unit 9), on top of
@@ -761,7 +810,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-0CFo/HIcmQBR5kApDPqovn6n8ksV8ka8CrPhRyXKSnU== with lastModified =1792308305=.
+      reviewed platform lock NAR =sha256-iMdNhW2i8KgGmnk2c7QucBG/YraLM/PMDx5P5vGRbns== with lastModified =1793010992=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

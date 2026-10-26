@@ -13,6 +13,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+
+# Out of the GuiAssert desktop substrate's scope (see
+# run_linux_computer_use_suite.sh): screen-reader speech capture and the native Appium backend. This test exercises the
+# native substrate, so it selects it; GuiAssert is the Linux default.
+export AH_DESKTOP_SUBSTRATE=native
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
 echo "=== e2e_linux_appium_and_orca_run_concurrently_without_loss ==="

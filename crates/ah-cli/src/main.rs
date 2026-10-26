@@ -316,7 +316,17 @@ async fn run() -> Result<()> {
                     {
                         use std::io::Write as _;
                         let mut stdout = std::io::stdout();
-                        writeln!(stdout, "{}", lifecycle.session_id())?;
+                        // Line 1: the session id. Line 2: the environment
+                        // the agent would receive, for the tests of the
+                        // agent-owned session. One write, so a reader that
+                        // takes only the first line and closes the pipe
+                        // cannot make the second one fail.
+                        let set: std::collections::BTreeMap<String, String> =
+                            lifecycle.env_pairs().into_iter().collect();
+                        let env = serde_json::json!({"set": set, "unset": lifecycle.env_unset()});
+                        stdout
+                            .write_all(format!("{}\n{env}\n", lifecycle.session_id()).as_bytes())?;
+                        stdout.flush()?;
                     }
                     let hold_ms = std::env::var("AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS")
                         .ok()
@@ -405,6 +415,8 @@ async fn run() -> Result<()> {
                 // or parses its stdout and stderr; diagnostics must not land
                 // on either (specs/Agent-Notification-Channel.md, M4).
                 | AgentCommands::NotificationHook(_)
+                // So does the turn-boundary hook (M6).
+                | AgentCommands::TurnBoundary(_)
         ),
         // ACP client (bridges to external agent) logs to file
         Some(Commands::Acp(ref args))
@@ -473,6 +485,17 @@ async fn run() -> Result<()> {
     let _logging_guard =
         logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
 
+    // Reap what a crashed Agent Harbor left running, before this command does
+    // anything of its own (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
+    // Guarantees" item 3). Bounded, because every `ah` invocation runs it: in
+    // the ordinary case — nothing crashed — it is one read of an empty
+    // directory, and a sweep that cannot finish in its budget leaves the rest
+    // for the next one rather than delaying the command the user typed.
+    #[cfg(unix)]
+    ah_cli::live_anti_halting::reap_orphaned_processes(
+        ah_cli::live_anti_halting::CLI_STARTUP_REAP_BUDGET,
+    );
+
     // Helper function to get TUI dependencies for record/replay commands
     async fn get_record_tui_dependencies(
         cli: &Cli,
@@ -524,6 +547,8 @@ async fn run() -> Result<()> {
                     host: "127.0.0.1".parse().expect("valid loopback address"),
                     port: None,
                     open: true,
+                    login_url: false,
+                    gui_token: false,
                 };
                 args.run().await
             }
@@ -650,7 +675,14 @@ async fn run() -> Result<()> {
                         unsafe { std::env::set_var("AH_NET_CONFIG_JSON", json) };
                     }
                 }
-                args.run().await
+                // `--priority` of the command itself (the launchers resolve
+                // their own): validated before any side effect, and reported
+                // when this launch has no session record to store it on.
+                let adopted = args.settle_local_session_priority().await?;
+                adopted.hand_to(&mut args);
+                let result = args.run().await;
+                adopted.settle(&result).await;
+                result
             }
             AgentCommands::Models(ref args) => {
                 let mut args = args.clone();
@@ -759,11 +791,20 @@ async fn run() -> Result<()> {
             },
             AgentCommands::Monitor(ref args) => args.clone().run().await,
             AgentCommands::NotificationHook(ref args) => args.clone().run().await,
+            AgentCommands::TurnBoundary(ref args) => args.clone().run().await,
             AgentCommands::Issue { ref subcommand } => match subcommand {
                 ah_cli::agent::issue::IssueCommands::Confirmed(args) => args.clone().run().await,
                 ah_cli::agent::issue::IssueCommands::Withdrawn(args) => args.clone().run().await,
                 ah_cli::agent::issue::IssueCommands::Show(args) => args.clone().run(),
             },
+            #[cfg(unix)]
+            AgentCommands::PtySnapshot(ref args) => args.run(cli.json),
+            #[cfg(unix)]
+            AgentCommands::SendKeys(ref args) => args.run(cli.json),
+            #[cfg(unix)]
+            AgentCommands::Kill(ref args) => args.run(cli.json),
+            #[cfg(unix)]
+            AgentCommands::ListBackground(ref args) => args.run(cli.json),
             AgentCommands::Evidence { ref subcommand } => match subcommand {
                 ah_cli::agent::evidence::EvidenceCommands::Show(args) => args.run(cli.json),
             },
@@ -780,10 +821,16 @@ async fn run() -> Result<()> {
             }
             args.run(&config_result.config).await
         }
-        Some(Commands::Threads(args)) => args.run().await,
-        Some(Commands::ChatHistory(args)) => args.run(cli.json).await,
+        Some(Commands::Threads(args)) => args.run(&config_result).await,
+        Some(Commands::ChatHistory(args)) => args.run(cli.json, &config_result).await,
+        Some(Commands::History(args)) => args.run(cli.json).await,
+        Some(Commands::Mcp(args)) => args.run().await,
         Some(Commands::Research(args)) => args.run(&config_result.config, &ah_lib).await,
-        Some(Commands::Spec(args)) => args.run(&config_result.config, &ah_lib, cli.json).await,
+        Some(Commands::Spec(args)) => {
+            args.with_repo_flag(cli.repo.clone())
+                .run(&config_result.config, &ah_lib, cli.json)
+                .await
+        }
         Some(Commands::Plan(args)) => args.run(&config_result.config, &ah_lib, cli.json).await,
         Some(Commands::Exec(args)) => {
             let repo_root =
@@ -814,12 +861,22 @@ async fn run() -> Result<()> {
         Some(Commands::Open(args)) => args.run(&config_result.config).await,
         Some(Commands::Login(args)) => args.run(&config_result).await,
         Some(Commands::Logout(args)) => args.run(&config_result).await,
-        Some(Commands::Credentials(args)) => args.run(&config_result).await,
+        Some(Commands::Credentials(args)) => match args.run(&config_result).await {
+            // `credentials login` printed why it failed; exit with its status
+            // rather than adding a second, vaguer line under it.
+            Err(error) => match error.downcast_ref::<ah_cli::credentials::login::LoginExit>() {
+                Some(exit) => std::process::exit(exit.code),
+                None => Err(error),
+            },
+            Ok(()) => Ok(()),
+        },
         Some(Commands::Extras(args)) => args.run(&config_result).await,
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Webui(args)) => args.run().await,
+        Some(Commands::Audit(args)) => args.run(cli.json).await,
+        Some(Commands::BreakageReports(args)) => args.run(&config_result, cli.json).await,
         // Handled via early return above; this arm is unreachable but required
         // for exhaustiveness.
         Some(Commands::ShellCompletion(_)) => {
@@ -908,91 +965,127 @@ async fn run() -> Result<()> {
             let cwd = std::env::current_dir()?;
             ah_cli::execution_profile_cmd::run(args, &cwd, &config_result).await
         }
-        Some(Commands::Desktop(ref desktop_args)) => match desktop_args.subcommand {
-            ah_cli::use_cmd::desktop::DesktopCommands::Session(ref args) => {
-                args.clone().run().await
+        // The desktop substrate (`--substrate`, `AH_DESKTOP_SUBSTRATE`) is resolved
+        // before any verb runs, so a verb that is not routed through the selected
+        // substrate is refused instead of silently running natively.
+        Some(Commands::Desktop(ref desktop_args)) => {
+            match ah_cli::use_cmd::desktop::substrate::prepare(desktop_args) {
+                Err(error) => Err(error),
+                Ok(()) => match desktop_args.subcommand {
+                    ah_cli::use_cmd::desktop::DesktopCommands::Session(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Doctor(ref doctor_args) => {
+                        doctor_args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Tree(ref tree_args) => {
+                        tree_args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Windows(ref windows_args) => {
+                        windows_args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Find(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Element(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Text(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Wait(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Action(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Focus(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Type(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Key(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Click(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Scroll(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Drag(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::RunScript(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Launch(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::ListApps(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Screenshot(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::CapturePass(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Record(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::RecordStart(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::RecordStop(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::LoginSession(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Ocr(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrStart(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrStop(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrGetSpeech(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrLastUtterance(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrNavigate(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrSpeakElement(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::SrAssertSpeech(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::ProfileCreate(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::ProfileLogin(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::McpServer(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::InternalSessionHost(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::WebdriverRun(ref args) => {
+                        args.clone().run().await
+                    }
+                },
             }
-            ah_cli::use_cmd::desktop::DesktopCommands::Doctor(ref doctor_args) => {
-                doctor_args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::Tree(ref tree_args) => {
-                tree_args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::Windows(ref windows_args) => {
-                windows_args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::Find(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::Element(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::Text(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::Wait(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::Action(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::Focus(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::Type(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::Key(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::Click(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::Scroll(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::Drag(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::RunScript(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::Launch(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::ListApps(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::Screenshot(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::CapturePass(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::Record(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::RecordStart(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::RecordStop(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::LoginSession(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::Ocr(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::SrStart(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::SrStop(ref args) => args.clone().run().await,
-            ah_cli::use_cmd::desktop::DesktopCommands::SrGetSpeech(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::SrLastUtterance(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::SrNavigate(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::SrSpeakElement(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::SrAssertSpeech(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::ProfileCreate(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::ProfileLogin(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::McpServer(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::InternalSessionHost(ref args) => {
-                args.clone().run().await
-            }
-            ah_cli::use_cmd::desktop::DesktopCommands::WebdriverRun(ref args) => {
-                args.clone().run().await
-            }
-        },
+        }
 
         // Direct agent launchers. Each is handed the global `--json` because
         // each is detachable, and a detached launch has to answer a machine

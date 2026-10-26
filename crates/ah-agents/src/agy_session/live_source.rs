@@ -31,10 +31,11 @@
 //!   - Linux keeps them apart (`F_GETLK` never sees a `flock`), but lists
 //!     every lock in `/proc/locks` by device and inode, which is read
 //!     instead;
-//!   - elsewhere (Windows, the BSDs) a shared non-blocking lock is tried and released
-//!     at once (`std::fs::File::try_lock_shared`, `LockFileEx` as
-//!     `gofrs/flock` uses there); only there could an `agy` acquiring the
-//!     conversation in that microsecond window see it held once.
+//!   - elsewhere (Windows, the BSDs) an exclusive non-blocking lock is tried
+//!     and released at once (`std::fs::File::try_lock`, `LockFileEx` as
+//!     `gofrs/flock` uses there) — exclusive, so a holder of a shared lock
+//!     is seen too; only there could an `agy` acquiring the conversation in
+//!     that microsecond window see it held once.
 //!
 //! The lock is looked for under every data root given (the conversation's own
 //! root and every known root: an `agy` started without `--app_data_dir` that
@@ -174,10 +175,17 @@ fn probe_lock(file: &std::fs::File) -> PresenceLockState {
     }
 }
 
-/// Elsewhere: try a shared lock and release it at once.
+/// Elsewhere: try an exclusive lock and release it at once.
+///
+/// Exclusive, because only an exclusive request conflicts with **every**
+/// holder: a shared request is granted alongside another shared holder
+/// (`LockFileEx` on Windows, `flock(2)` on the BSDs), so it would report a
+/// lock held shared as unheld. It interferes no more than a shared probe
+/// would with what `agy` itself takes — an exclusive lock, which conflicts
+/// with either.
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 fn probe_lock(file: &std::fs::File) -> PresenceLockState {
-    match file.try_lock_shared() {
+    match file.try_lock() {
         Ok(()) => {
             let _ = file.unlock();
             PresenceLockState::Unheld
@@ -339,6 +347,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn presence_lock_is_live_only_while_another_holder_has_it() {
         let dir = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
@@ -379,31 +388,39 @@ mod tests {
         // acquiring the conversation never fails.
         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
         {
+            use std::sync::atomic::Ordering;
             let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let probes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
             let prober = {
-                let (stop, path) = (stop.clone(), path.clone());
+                let (stop, probes, path) = (stop.clone(), probes.clone(), path.clone());
                 std::thread::spawn(move || {
-                    let mut probes = 0u64;
-                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    while !stop.load(Ordering::Relaxed) {
                         let _ = presence_lock_state(&path);
-                        probes += 1;
+                        probes.fetch_add(1, Ordering::Relaxed);
                     }
-                    probes
                 })
             };
+            // On a loaded host the prober may not be scheduled before the
+            // attempts below are done; they only race it once it probes.
+            while probes.load(Ordering::Relaxed) == 0 {
+                std::thread::yield_now();
+            }
             for attempt in 0..2000 {
                 holder.try_lock().unwrap_or_else(|err| {
                     panic!("attempt {attempt}: agy would see it held: {err}")
                 });
                 holder.unlock().unwrap();
             }
-            stop.store(true, std::sync::atomic::Ordering::Relaxed);
-            assert!(prober.join().unwrap() > 0, "the probes ran");
+            let probed_during_the_attempts = probes.load(Ordering::Relaxed);
+            stop.store(true, Ordering::Relaxed);
+            prober.join().unwrap();
+            assert!(probed_during_the_attempts > 0, "the probes ran");
         }
         assert_eq!(std::fs::read(&path).unwrap(), b"", "the probe never writes");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn proc_locks_text_is_matched_by_device_and_inode() {
         let locks = "1: FLOCK  ADVISORY  WRITE 4242 fd:01:5678 0 EOF\n\
                      1: -> FLOCK  ADVISORY  WRITE 4243 fd:01:9999 0 EOF\n\
@@ -437,6 +454,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn data_root_comes_from_the_brain_layout() {
         let transcript = Path::new(
             "/h/.gemini/antigravity/brain/abc/.system_generated/logs/transcript_full.jsonl",
@@ -452,6 +470,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_process_names_an_unused_conversation() {
         assert!(agy_processes_naming(&uuid::Uuid::new_v4().to_string()).is_empty());
         assert!(agy_processes_naming("").is_empty());
@@ -465,6 +484,7 @@ mod tests {
     /// Not a test: the body of the multithreaded fake `agy` that
     /// [`a_multithreaded_agy_is_reported_once`] runs.
     #[test]
+    #[serial_test::parallel(env)]
     #[ignore = "helper process for a_multithreaded_agy_is_reported_once"]
     fn agy_sleeper_helper() {
         let Some(ready) = std::env::var_os(AGY_SLEEPER_READY_ENV) else {
@@ -482,6 +502,7 @@ mod tests {
     /// entry with the process's name and arguments; only the process counts.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_multithreaded_agy_is_reported_once() {
         let dir = tempfile::tempdir().unwrap();
         let agy = dir.path().join("agy");

@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The remote LLM proxy's server side (`specs/Remote-LLM-Proxy.md`
+//! The remote LLM proxy's server side (`specs/Remote-LLM-Proxy-Trust.md`
 //! § Device authentication, § Certificate distribution;
 //! `specs/REST-Service/API.md` § "Remote LLM Proxy"; milestone M3 of
 //! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
@@ -29,6 +29,10 @@
 //! refuse a deployment without REST authentication (`403`
 //! `llm_proxy_requires_authentication`): on such a server anyone who reaches
 //! the port could mint tokens for the proxy, which injects real credentials.
+//! The two issuing routes also refuse a request that reached the server over
+//! plain HTTP from another host (`403` `llm_proxy_plain_http_refused`,
+//! [`require_token_channel`], decision Q29), because the response carries
+//! the token, unless `[llm-proxy] allow-plain-http` is set.
 //!
 //! The two service routes (`POST /llm-proxy/tokens/introspect`,
 //! `PUT /llm-proxy/registration`) are exempt from tenant resolution
@@ -55,7 +59,7 @@
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
 };
 use base64::Engine as _;
 use chrono::{DateTime, SecondsFormat, TimeZone as _, Utc};
@@ -65,14 +69,15 @@ use sha2::{Digest as _, Sha256};
 
 use ah_local_db::{
     DeviceTokenRefusal, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
-    ProxyTokenKind, ProxyTokenRow, TenantContext,
+    ProxyTokenKind, ProxyTokenRow, SERVICE_TOKEN_SCOPES, TenantContext,
 };
 use ah_rest_api_contract::{
     IssueDeviceTokenRequest, IssueServiceTokenRequest, IssuedLlmProxyToken,
     LLM_PROXY_DEVICE_TOKEN_PREFIX, LLM_PROXY_SERVICE_TOKEN_PREFIX, LlmProxyDeviceState,
-    LlmProxyInactiveReason, LlmProxyIntrospectionRequest, LlmProxyIntrospectionResponse,
-    LlmProxyNameConstraints, LlmProxyRegistration, LlmProxyRegistrationRequest, LlmProxyTokenKind,
-    LlmProxyTokenList, LlmProxyTokenSummary, RevokeLlmProxyDeviceRequest,
+    LlmProxyHeldAccount, LlmProxyInactiveReason, LlmProxyIntrospectionRequest,
+    LlmProxyIntrospectionResponse, LlmProxyNameConstraints, LlmProxyRegistration,
+    LlmProxyRegistrationRequest, LlmProxyTokenKind, LlmProxyTokenList, LlmProxyTokenSummary,
+    RevokeLlmProxyDeviceRequest,
 };
 
 use crate::error::{ServerError, ServerResult};
@@ -104,6 +109,10 @@ const MAX_REASON_LEN: usize = 256;
 const MAX_URL_LEN: usize = 2048;
 const MAX_CONSTRAINT_ENTRIES: usize = 256;
 const MAX_CONSTRAINT_LEN: usize = 253;
+/// Bounds of the custody fields of a registration
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins).
+const MAX_HELD_ACCOUNTS: usize = 512;
+const MAX_CUSTODY_NAME_LEN: usize = 128;
 
 /// `GET /llm-proxy/tokens` filters.
 #[derive(Debug, Default, Deserialize)]
@@ -159,6 +168,90 @@ fn require_authenticated_deployment(state: &AppState) -> ServerResult<()> {
                 .to_string(),
         ))
     }
+}
+
+/// Decision Q29 (`specs/Remote-LLM-Proxy-Trust.md` § Device authentication): refuse
+/// to put a token value in a response that would cross a network in plain
+/// HTTP, unless the server's `[llm-proxy] allow-plain-http` allows it.
+///
+/// This server never terminates TLS itself, so a request is taken to have
+/// arrived in plain HTTP from another host when
+///
+/// - its peer address is not a loopback address (or is unknown), or
+/// - its peer is a loopback front end (a reverse proxy on this host) that
+///   reports `http` in any `X-Forwarded-Proto` entry and whose
+///   `X-Forwarded-For` is missing or has any entry that is not a loopback
+///   address.
+///
+/// A loopback peer that reports nothing, or only `https`, is a local client
+/// or a same-host front end that terminated TLS. Forwarding headers are
+/// consulted only from a loopback peer (anyone else could set them), and
+/// only to refuse: every `X-Forwarded-Proto` entry counts, so a client that
+/// sends its own `https` cannot hide the front end's `http`; and every
+/// `X-Forwarded-For` entry counts, because a front end appends the real
+/// client to whatever the client sent, so a client's own `127.0.0.1` entry
+/// cannot make it pass as local
+/// (<https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/X-Forwarded-For#security_and_privacy_concerns>).
+pub fn require_token_channel(
+    peer: Option<std::net::SocketAddr>,
+    headers: &HeaderMap,
+    allow_plain_http: bool,
+) -> ServerResult<()> {
+    if allow_plain_http {
+        return Ok(());
+    }
+    let refused = |why: &str| {
+        ServerError::Forbidden(format!(
+            "llm_proxy_plain_http_refused: {why}, so the token in the response would cross the \
+             network in clear text; reach the server over https:// (a TLS front end on this \
+             host), or set [llm-proxy] allow-plain-http = true in the server configuration for \
+             a network that protects the traffic itself"
+        ))
+    };
+    let Some(peer) = peer else {
+        return Err(refused("the request's peer address is unknown"));
+    };
+    if !peer.ip().to_canonical().is_loopback() {
+        return Err(refused(
+            "the request reached the server over plain HTTP from another host",
+        ));
+    }
+    // Every comma-separated entry of every instance of a header, in order. A
+    // value that is not visible ASCII yields one entry that matches nothing.
+    let entries = |name: &str| -> Vec<String> {
+        headers
+            .get_all(name)
+            .iter()
+            .flat_map(|value| {
+                value
+                    .to_str()
+                    .unwrap_or("\u{fffd}")
+                    .split(',')
+                    .map(|entry| entry.trim().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    if entries("x-forwarded-proto")
+        .iter()
+        .any(|proto| proto.eq_ignore_ascii_case("http"))
+    {
+        let hops = entries("x-forwarded-for");
+        let client_is_loopback = !hops.is_empty()
+            && hops.iter().all(|hop| {
+                hop.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|hop| hop.to_canonical().is_loopback())
+            });
+        if !client_is_loopback {
+            return Err(refused(
+                "a front end on this host forwarded the request from a plain HTTP connection of \
+                 another host",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn require_org_admin(principal: &AuthenticatedTenantPrincipal) -> ServerResult<()> {
@@ -220,6 +313,7 @@ fn summary(row: &ProxyTokenRow, now: i64) -> LlmProxyTokenSummary {
         revoked_at: row.revoked_at.map(time_of),
         device_revoked: row.device_revoked,
         active: row.is_active_at(now),
+        scopes: row.scopes.clone(),
     }
 }
 
@@ -240,7 +334,7 @@ fn may_manage(principal: &AuthenticatedTenantPrincipal, row: &ProxyTokenRow) -> 
         (status = 201, description = "The token; its value appears in this response only", body = IssuedLlmProxyToken),
         (status = 400, description = "Malformed device id, label or lifetime"),
         (status = 401, description = "No authenticated session"),
-        (status = 403, description = "The device is revoked (llm_proxy_device_revoked), or the server has no REST authentication")
+        (status = 403, description = "The device is revoked (llm_proxy_device_revoked), the server has no REST authentication, or the request arrived over plain HTTP from another host (llm_proxy_plain_http_refused)")
     ),
     tag = "llm-proxy"
 )]
@@ -249,9 +343,16 @@ pub async fn issue_device_token(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
     Json(request): Json<IssueDeviceTokenRequest>,
 ) -> ServerResult<(StatusCode, Json<IssuedLlmProxyToken>)> {
     require_authenticated_deployment(&state)?;
+    require_token_channel(
+        peer.map(|ConnectInfo(addr)| addr),
+        &headers,
+        state.config.llm_proxy_allow_plain_http,
+    )?;
     let device_id = parse_device_id(&request.device_id)?;
     let label = optional_text(request.label.as_deref(), "label", MAX_LABEL_LEN)?;
     let ttl = request.expires_in_seconds.unwrap_or(DEFAULT_DEVICE_TOKEN_TTL_SECS);
@@ -278,6 +379,7 @@ pub async fn issue_device_token(
             user_id: principal.user_id.as_deref(),
             created_at: now,
             expires_at: Some(expires_at),
+            scopes: "",
         })
         .await?;
     if let Err(DeviceTokenRefusal::DeviceRevoked) = inserted {
@@ -311,7 +413,7 @@ pub async fn issue_device_token(
         (status = 201, description = "The proxy service token; its value appears in this response only", body = IssuedLlmProxyToken),
         (status = 400, description = "Malformed name or lifetime"),
         (status = 401, description = "No authenticated session"),
-        (status = 403, description = "Not an organization owner or operator, or the server has no REST authentication")
+        (status = 403, description = "Not an organization owner or operator, the server has no REST authentication, or the request arrived over plain HTTP from another host (llm_proxy_plain_http_refused)")
     ),
     tag = "llm-proxy"
 )]
@@ -320,9 +422,16 @@ pub async fn issue_service_token(
     Extension(tenant): Extension<TenantContext>,
     Extension(principal): Extension<AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
+    peer: Option<ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
     Json(request): Json<IssueServiceTokenRequest>,
 ) -> ServerResult<(StatusCode, Json<IssuedLlmProxyToken>)> {
     require_authenticated_deployment(&state)?;
+    require_token_channel(
+        peer.map(|ConnectInfo(addr)| addr),
+        &headers,
+        state.config.llm_proxy_allow_plain_http,
+    )?;
     require_org_admin(&principal)?;
     let name = optional_text(Some(&request.name), "name", MAX_LABEL_LEN)?
         .ok_or_else(|| ServerError::BadRequest("name must not be empty".to_string()))?;
@@ -334,6 +443,7 @@ pub async fn issue_service_token(
             )));
         }
     }
+    let scopes = service_token_scopes(&request.scopes)?;
     let org_id = tenant.org_id().as_str();
     let token = mint_token(LLM_PROXY_SERVICE_TOKEN_PREFIX);
     let digest = token_sha256(&token);
@@ -351,6 +461,7 @@ pub async fn issue_service_token(
             user_id: principal.user_id.as_deref(),
             created_at: now,
             expires_at,
+            scopes: &scopes,
         })
         .await?;
     tracing::info!(target: "ah_audit", event = "llm_proxy_service_token_issued", org_id, %token_id, "minted a proxy service token");
@@ -535,15 +646,35 @@ pub async fn allow_device(
     }))
 }
 
+/// The scopes of a service token to mint, space-separated as stored: each
+/// one known ([`SERVICE_TOKEN_SCOPES`]), each once.
+fn service_token_scopes(requested: &[String]) -> ServerResult<String> {
+    let mut scopes: Vec<&str> = Vec::new();
+    for scope in requested.iter().map(|scope| scope.trim()) {
+        if !SERVICE_TOKEN_SCOPES.contains(&scope) {
+            return Err(ServerError::BadRequest(format!(
+                "unknown service token scope {scope:?}; known: {}",
+                SERVICE_TOKEN_SCOPES.join(", ")
+            )));
+        }
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+    Ok(scopes.join(" "))
+}
+
 /// The proxy a service-token request comes from.
-struct ServiceCaller {
-    org_id: String,
-    token_id: String,
+pub(crate) struct ServiceCaller {
+    pub(crate) org_id: String,
+    pub(crate) token_id: String,
+    /// The token's scopes.
+    pub(crate) scopes: Vec<String>,
 }
 
 /// Authenticate a service-token request: `Authorization: Bearer ahps_…`
 /// naming an active service token. Everything else is `401`.
-async fn authenticate_service(
+pub(crate) async fn authenticate_service(
     state: &AppState,
     headers: &HeaderMap,
 ) -> ServerResult<ServiceCaller> {
@@ -569,6 +700,7 @@ async fn authenticate_service(
     Ok(ServiceCaller {
         org_id: row.org_id,
         token_id: row.token_id,
+        scopes: row.scopes,
     })
 }
 
@@ -671,7 +803,92 @@ fn validate_registration(request: &LlmProxyRegistrationRequest) -> ServerResult<
             "name_constraints.permitted_dns must not be empty: the proxy CA is name-constrained",
         );
     }
+    validate_custody(request)?;
     Ok(())
+}
+
+/// A vault device id: 1-128 lowercase hexadecimal characters (enrollment
+/// draws 128 random bits, 32 characters).
+fn is_device_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CUSTODY_NAME_LEN
+        && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// An agent or account name: 1-128 printable characters, no whitespace.
+fn is_custody_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_CUSTODY_NAME_LEN
+        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+/// The custody fields of a registration: the store the proxy serves and the
+/// rotating logins it holds (`specs/REST-Service/API.md`,
+/// `PUT /api/v1/llm-proxy/registration`). `held_accounts` names a vault's
+/// accounts, so it means nothing without the vault it belongs to.
+fn validate_custody(request: &LlmProxyRegistrationRequest) -> ServerResult<()> {
+    let bad = |message: &str| Err(ServerError::BadRequest(message.to_string()));
+    if let Some(device) = &request.vault_device {
+        if !is_device_id(device) {
+            return bad("vault_device must be 1-128 lowercase hexadecimal characters");
+        }
+    }
+    if let Some(fingerprint) = &request.vault_fingerprint {
+        if !is_sha256_hex(fingerprint) {
+            return bad("vault_fingerprint must be 64 lowercase hexadecimal characters");
+        }
+    }
+    if request.held_accounts.is_empty() {
+        return Ok(());
+    }
+    if request.vault_device.is_none() || request.vault_fingerprint.is_none() {
+        return bad("held_accounts requires vault_device and vault_fingerprint");
+    }
+    if request.held_accounts.len() > MAX_HELD_ACCOUNTS {
+        return bad("held_accounts must have at most 512 entries");
+    }
+    for held in &request.held_accounts {
+        if !is_custody_name(&held.agent) || !is_custody_name(&held.account) {
+            return bad(
+                "held_accounts agent and account must be 1-128 printable characters without \
+                 whitespace",
+            );
+        }
+        if !is_device_id(&held.holder_device) {
+            return bad(
+                "held_accounts holder_device must be 1-128 lowercase hexadecimal characters",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The stored form of the custody fields (the `custody` column), `None` when
+/// the proxy reported none.
+#[derive(Debug, Default, serde::Serialize, Deserialize)]
+struct StoredCustody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    held_accounts: Vec<LlmProxyHeldAccount>,
+}
+
+fn custody_json(request: &LlmProxyRegistrationRequest) -> ServerResult<Option<String>> {
+    if request.vault_device.is_none()
+        && request.vault_fingerprint.is_none()
+        && request.held_accounts.is_empty()
+    {
+        return Ok(None);
+    }
+    serde_json::to_string(&StoredCustody {
+        vault_device: request.vault_device.clone(),
+        vault_fingerprint: request.vault_fingerprint.clone(),
+        held_accounts: request.held_accounts.clone(),
+    })
+    .map(Some)
+    .map_err(|error| ServerError::Internal(format!("serialize registration custody: {error}")))
 }
 
 fn rfc3339(time: &DateTime<Utc>) -> String {
@@ -694,6 +911,14 @@ fn registration_of(row: ProxyRegistrationRow) -> ServerResult<LlmProxyRegistrati
                 "stored llm proxy registration has malformed name constraints".to_string(),
             )
         })?;
+    let custody: StoredCustody = match row.custody.as_deref() {
+        None => StoredCustody::default(),
+        Some(text) => serde_json::from_str(text).map_err(|_| {
+            ServerError::Internal(
+                "stored llm proxy registration has a malformed custody record".to_string(),
+            )
+        })?,
+    };
     Ok(LlmProxyRegistration {
         url: row.url,
         sha256: row.ca_sha256,
@@ -701,6 +926,9 @@ fn registration_of(row: ProxyRegistrationRow) -> ServerResult<LlmProxyRegistrati
         rotated_at: parse_time(&row.rotated_at)?,
         name_constraints,
         updated_at: time_of(row.updated_at),
+        vault_device: custody.vault_device,
+        vault_fingerprint: custody.vault_fingerprint,
+        held_accounts: custody.held_accounts,
     })
 }
 
@@ -735,6 +963,7 @@ pub async fn put_registration(
         })?,
         service_token_id: caller.token_id.clone(),
         updated_at: now_ms(),
+        custody: custody_json(&request)?,
     };
     store(&state).upsert_registration(&row).await?;
     tracing::info!(
@@ -743,6 +972,7 @@ pub async fn put_registration(
         org_id = %caller.org_id,
         service_token_id = %caller.token_id,
         ca_sha256 = %request.sha256,
+        held_accounts = request.held_accounts.len(),
         "stored the remote proxy's CA fingerprint report"
     );
     Ok(Json(registration_of(row)?))
@@ -776,7 +1006,115 @@ pub async fn get_registration(
 mod tests {
     use super::*;
 
+    /// Decision Q29: the token-issuing routes' channel rule.
     #[test]
+    #[serial_test::parallel(env)]
+    fn token_channel_refuses_plain_http_from_another_host() {
+        let none = HeaderMap::new();
+        let peer = |addr: &str| Some(addr.parse::<std::net::SocketAddr>().expect("addr"));
+        let refused = |result: ServerResult<()>| {
+            matches!(result, Err(ServerError::Forbidden(message))
+                if message.starts_with("llm_proxy_plain_http_refused"))
+        };
+        // Loopback peers (IPv4, IPv6, IPv4-mapped) are local clients or a
+        // same-host TLS front end.
+        for addr in [
+            "127.0.0.1:5000",
+            "127.8.9.10:5000",
+            "[::1]:5000",
+            "[::ffff:127.0.0.1]:5000",
+        ] {
+            assert!(
+                require_token_channel(peer(addr), &none, false).is_ok(),
+                "{addr}"
+            );
+        }
+        // Another host, or an unknown peer, is refused...
+        for addr in [
+            "198.51.100.7:5000",
+            "[2001:db8::7]:5000",
+            "[::ffff:198.51.100.7]:5000",
+        ] {
+            assert!(
+                refused(require_token_channel(peer(addr), &none, false)),
+                "{addr}"
+            );
+        }
+        assert!(refused(require_token_channel(None, &none, false)));
+        // ...unless the operator allows plain HTTP.
+        assert!(require_token_channel(peer("198.51.100.7:5000"), &none, true).is_ok());
+        assert!(require_token_channel(None, &none, true).is_ok());
+
+        // A same-host front end that says the client used plain HTTP from
+        // another host is refused; from a loopback client, or over https,
+        // it is not.
+        let forwarded = |proto: &str, client: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-forwarded-proto", proto.parse().expect("header"));
+            if let Some(client) = client {
+                headers.insert("x-forwarded-for", client.parse().expect("header"));
+            }
+            headers
+        };
+        let local = peer("127.0.0.1:5000");
+        assert!(refused(require_token_channel(
+            local,
+            &forwarded("http", Some("198.51.100.7, 127.0.0.1")),
+            false
+        )));
+        assert!(refused(require_token_channel(
+            local,
+            &forwarded("HTTP", None),
+            false
+        )));
+        // A remote client cannot pass as local by sending its own
+        // `X-Forwarded-For: 127.0.0.1`: the front end appends the real client
+        // (to the same value or as another header instance).
+        assert!(refused(require_token_channel(
+            local,
+            &forwarded("http", Some("127.0.0.1, 198.51.100.7")),
+            false
+        )));
+        let mut spoofed = forwarded("http", Some("127.0.0.1"));
+        spoofed.append("x-forwarded-for", "198.51.100.7".parse().expect("header"));
+        assert!(refused(require_token_channel(local, &spoofed, false)));
+        assert!(refused(require_token_channel(
+            local,
+            &forwarded("http", Some("127.0.0.1, not-an-address")),
+            false
+        )));
+        // Nor hide the front end's `http` behind an `https` of its own, in
+        // the same value or another header instance.
+        assert!(refused(require_token_channel(
+            local,
+            &forwarded("https, http", Some("198.51.100.7")),
+            false
+        )));
+        let mut hidden = forwarded("https", Some("198.51.100.7"));
+        hidden.append("x-forwarded-proto", "http".parse().expect("header"));
+        assert!(refused(require_token_channel(local, &hidden, false)));
+        // A chain of local hops is local.
+        assert!(
+            require_token_channel(local, &forwarded("http", Some("127.0.0.1, ::1")), false).is_ok()
+        );
+        assert!(require_token_channel(local, &forwarded("http", Some("127.0.0.1")), false).is_ok());
+        assert!(require_token_channel(local, &forwarded("http", Some("[::1]")), false).is_ok());
+        assert!(
+            require_token_channel(local, &forwarded("https", Some("198.51.100.7")), false).is_ok()
+        );
+        assert!(
+            require_token_channel(local, &forwarded("http", Some("198.51.100.7")), true).is_ok()
+        );
+        // Forwarding headers from a non-loopback peer change nothing.
+        assert!(refused(require_token_channel(
+            peer("198.51.100.7:5000"),
+            &forwarded("https", Some("127.0.0.1")),
+            false
+        )));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn minted_tokens_have_the_prefix_and_256_bits() {
         let a = mint_token(LLM_PROXY_DEVICE_TOKEN_PREFIX);
         let b = mint_token(LLM_PROXY_DEVICE_TOKEN_PREFIX);
@@ -802,10 +1140,90 @@ mod tests {
                 permitted_dns: dns.iter().map(|s| s.to_string()).collect(),
                 ..Default::default()
             },
+            vault_device: None,
+            vault_fingerprint: None,
+            held_accounts: Vec::new(),
+        }
+    }
+
+    fn held(agent: &str, account: &str, device: &str) -> LlmProxyHeldAccount {
+        LlmProxyHeldAccount {
+            agent: agent.into(),
+            account: account.into(),
+            holder_device: device.into(),
+            since: Utc::now(),
+            state: ah_rest_api_contract::LlmProxyHeldState::Ok,
+            state_changed_at: Utc::now(),
         }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
+    fn custody_validation_and_storage() {
+        let sha = "a".repeat(64);
+        let device = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        let base = || registration("https://proxy.example.com", &sha, &["chatgpt.com"]);
+
+        let none = base();
+        assert!(validate_registration(&none).is_ok());
+        assert_eq!(custody_json(&none).unwrap(), None, "no custody, no column");
+
+        let mut full = base();
+        full.vault_device = Some(device.into());
+        full.vault_fingerprint = Some("b".repeat(64));
+        full.held_accounts = vec![held("codex", "work", device)];
+        assert!(validate_registration(&full).is_ok());
+        let stored = custody_json(&full).unwrap().expect("custody column");
+        let row = ProxyRegistrationRow {
+            org_id: "org".into(),
+            url: full.url.clone(),
+            ca_sha256: sha.clone(),
+            not_after: rfc3339(&full.not_after),
+            rotated_at: rfc3339(&full.rotated_at),
+            name_constraints: serde_json::to_string(&full.name_constraints).unwrap(),
+            service_token_id: "svc".into(),
+            updated_at: 0,
+            custody: Some(stored),
+        };
+        let read = registration_of(row).unwrap();
+        assert_eq!(read.vault_device, full.vault_device);
+        assert_eq!(read.vault_fingerprint, full.vault_fingerprint);
+        assert_eq!(read.held_accounts, full.held_accounts);
+
+        let mut orphan = base();
+        orphan.held_accounts = vec![held("codex", "work", device)];
+        assert!(
+            validate_registration(&orphan).is_err(),
+            "held_accounts without its vault"
+        );
+
+        for (field, value) in [
+            ("vault_device", "ABCDEF"),
+            ("vault_device", ""),
+            ("vault_fingerprint", "abc"),
+        ] {
+            let mut bad = full.clone();
+            match field {
+                "vault_device" => bad.vault_device = Some(value.into()),
+                _ => bad.vault_fingerprint = Some(value.into()),
+            }
+            assert!(validate_registration(&bad).is_err(), "{field} = {value:?}");
+        }
+        let mut bad_name = full.clone();
+        bad_name.held_accounts = vec![held("codex", "a b", device)];
+        assert!(validate_registration(&bad_name).is_err());
+        let mut bad_holder = full.clone();
+        bad_holder.held_accounts = vec![held("codex", "work", "not-hex")];
+        assert!(validate_registration(&bad_holder).is_err());
+        let mut too_many = full.clone();
+        too_many.held_accounts = (0..=MAX_HELD_ACCOUNTS)
+            .map(|index| held("codex", &format!("a{index}"), device))
+            .collect();
+        assert!(validate_registration(&too_many).is_err());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn registration_validation() {
         let sha = "a".repeat(64);
         assert!(
@@ -837,6 +1255,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rfc3339_round_trips_at_full_precision() {
         let time = DateTime::parse_from_rfc3339("2026-10-17T10:00:00.123456789Z")
             .unwrap()

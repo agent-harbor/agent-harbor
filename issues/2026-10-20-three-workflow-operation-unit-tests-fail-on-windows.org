@@ -1,0 +1,49 @@
+#+TITLE: Three workflow-operation unit tests fail on Windows
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 83f546afd (plain origin/agents); introduced by eddac6358
+  :area: crates/ah-rest-server/src/operation_registry.rs (tests); crates/ah-rest-server/src/operation_effects.rs (tests::a_refused_connection_sent_nothing)
+  :END:
+
+* Observed
+
+  On native Windows, =cargo nextest run -p ah-rest-server --profile single
+  --lib= (through =scripts/run-test-suite.sh=):
+
+  #+begin_example
+  FAIL operation_registry::tests::a_registry_parses_commands_actions_and_limits
+    called `Result::unwrap()` on an `Err` value: "operations.workflow-commands.lint-report.program must be an absolute path with no '..' component"
+  FAIL operation_registry::tests::invalid_registrations_are_refused_whole
+    [operations.workflow-commands.x]
+    program = "/a"
+  FAIL operation_effects::tests::a_refused_connection_sent_nothing
+    Ambiguous("the request may have been delivered, but no answer came back: error sending request for url (http://127.0.0.1:50806/hook)")
+  #+end_example
+
+  The two registry fixtures spell =program= as a Unix absolute path, which
+  =Path::is_absolute= rejects on Windows. The effects test expects a
+  connection to a port nothing listens on to be reported as =NotSent=; on
+  Windows the refused connection surfaces after the 2 s timeout as
+  =Ambiguous= (a refused =connect= to localhost on Windows is retried for
+  about 2 s before it fails, so the request deadline expires first). Not
+  confirmed beyond the message; inferred.
+
+* Expected
+
+  Not specified. Proposed: fixtures that spell a path absolute on the host
+  running them, and a refused-connection test that does not depend on how
+  long the platform takes to report the refusal (a longer deadline, or a
+  classification of "connect failed" that does not wait for the deadline).
+
+* Evidence
+
+  Same three failures on a plain checkout of =origin/agents= at 83f546afd and
+  on Batch E1 rebased onto it (E1 touches neither file), Windows 11,
+  rustc 1.92 MSVC.
+
+* Related
+
+  eddac6358 =feat(workflows): script, workflow, integration and wait ops (GW2)=.

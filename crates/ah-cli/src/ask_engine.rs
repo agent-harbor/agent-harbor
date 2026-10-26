@@ -116,7 +116,7 @@ impl CliAskService {
     /// own credential and only falls back to [`PROXY_PLACEHOLDER_KEY`] when
     /// there is none — see [`ah_agents::llm_credentials`] and
     /// `specs/LLM-Request-Capture.md`.
-    fn endpoint_with_credential(
+    pub(crate) fn endpoint_with_credential(
         llm_provider_url: Option<String>,
         model: Option<String>,
         configured_key: Option<String>,
@@ -151,7 +151,7 @@ impl CliAskService {
     ///
     /// A preset that cannot be read is not an error here: the ask still runs,
     /// with the operator's own credential or the placeholder.
-    fn configured_key_for(
+    pub(crate) fn configured_key_for(
         presets: &[ah_config_types::llm_provider::LlmProviderPreset],
         base_url: Option<&str>,
     ) -> Option<String> {
@@ -333,6 +333,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn selection_mode_follows_the_cli_precedence() {
         let only_agents = AskRequest {
             only_agents: true,
@@ -381,6 +382,7 @@ mod tests {
     // so demanding a local login would reject exactly the agents it can drive
     // — and would push per-agent secrets back out to every caller.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_configured_proxy_is_what_makes_an_agent_usable() {
         let service = |url: Option<&str>| CliAskService {
             ask_config: AskConfig::default(),
@@ -427,6 +429,7 @@ mod tests {
     /// exists only so a CLI that demands a key will start and must never
     /// displace anything. See `ah_agents::llm_credentials`.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_preset_for_the_endpoint_supplies_a_real_credential() {
         use ah_config_types::llm_provider::LlmProviderPreset;
 
@@ -482,6 +485,7 @@ mod tests {
     // `--deep-research` raises the reasoning level as well as turning on the
     // multi-step feature; `--instant` must not.
     #[test]
+    #[serial_test::parallel(env)]
     fn modality_maps_onto_the_reasoning_level() {
         assert_eq!(
             thinking_level_for(AskModality::Instant),

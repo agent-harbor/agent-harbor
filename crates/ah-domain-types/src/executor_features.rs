@@ -632,6 +632,8 @@ pub mod canonical {
     canonical_feature!(OS_LINUX, "os.linux");
     canonical_feature!(OS_MACOS, "os.macos");
     canonical_feature!(OS_WINDOWS, "os.windows");
+    canonical_feature!(OPERATIONS_PROGRAM, "operations.program");
+    canonical_feature!(SESSIONS_RESUME, "sessions.resume");
 
     /// All canonical feature names, in the order they appear in the
     /// Executor Enrollment §6.8 catalog table.
@@ -662,6 +664,8 @@ pub mod canonical {
             &OS_LINUX,
             &OS_MACOS,
             &OS_WINDOWS,
+            &OPERATIONS_PROGRAM,
+            &SESSIONS_RESUME,
         ];
         ALL
     }
@@ -765,10 +769,12 @@ mod tests {
 
     #[test]
     fn canonical_catalog_has_every_documented_name() {
-        // The §6.8 catalog table lists 25 canonical names; verify
-        // all 25 are present and the helper returns them all.
+        // The §6.8 catalog table lists 27 canonical names; verify
+        // all 27 are present and the helper returns them all.
         let names: Vec<&str> = canonical::all().iter().map(|n| n.as_str()).collect();
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 27);
+        assert!(names.contains(&"operations.program"));
+        assert!(names.contains(&"sessions.resume"));
         assert!(names.contains(&"browser.automation"));
         assert!(names.contains(&"messaging.imessage"));
         assert!(names.contains(&"os.linux"));

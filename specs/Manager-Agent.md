@@ -1,7 +1,7 @@
 ---
 title: Manager Agent
 status: Draft
-last_updated: 2026-05-19
+last_updated: 2026-10-20
 ---
 
 # Manager Agent
@@ -402,9 +402,14 @@ internal `ConsentBoundary` (`crates/ah-manager-agent/src/decision/boundary.rs`),
 The **user-facing surface** for this boundary is the single `--auto-answer` knob (a set of
 category values: `questions`, `permissions`, `feedback`, `product-decisions`, plus `all` /
 `none`). Its **default is engine-derived** (`all` for the `agent-harbor` / `manager-harness`
-engines, `none` for `native`), applied after configuration is merged. The authoritative
-documentation of the knob — its values, the mapping to `ConsentBoundary`, its CLI / env / TOML
-/ REST surfaces, its precedence, and the engine-derived default — lives in
+engines, `none` for `native`), applied after configuration is merged. The knob carries one
+further value, `safety-prompts`, that is **not** part of this boundary at all: it permits
+answering a third-party agent's own destructive-command confirmation rather than any of the four
+actions above, so it maps to no flag, is excluded from `all`, and is specified in
+[`Agent-Safety-Prompts.md`](Agent-Safety-Prompts.md#auto-accepting-safety-prompts).
+
+The authoritative documentation of the knob — its values, the mapping to `ConsentBoundary`, its
+CLI / env / TOML / REST surfaces, its precedence, and the engine-derived default — lives in
 [`Configuration.md`](Configuration.md#manager-section) and
 [`Agent-Question-Automation.md`](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
 The **autonomy curve** above is the orthogonal timing refinement: `--auto-answer` decides

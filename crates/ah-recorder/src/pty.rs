@@ -57,6 +57,17 @@ pub struct PtyRecorderConfig {
     /// requests): a shared `set_current_dir` would race across spawns and cause
     /// spurious "failed to spawn child under PTY" errors.
     pub cwd: Option<std::path::PathBuf>,
+    /// Whether this recording is **non-interactive** — the launcher's
+    /// `--non-interactive` (the agent takes one turn and exits).
+    ///
+    /// When it is, the child is launched with the prompt-suppressing
+    /// environment defaults and auto-flags of
+    /// [`crate::non_interactive`]: every command the recording runs inherits
+    /// them, which is where the prompts that hang an agent actually appear.
+    /// A CI environment says the same thing on its own
+    /// ([`crate::non_interactive::recorded_session_is_non_interactive`]), so
+    /// `false` here does not by itself mean "interactive".
+    pub non_interactive: bool,
 }
 
 pub const RECORDED_CHILD_DEFAULT_RUST_LOG: &str = "error";
@@ -98,6 +109,35 @@ fn ambient_command_trace_env_keys() -> &'static [&'static str] {
     }
 }
 
+/// Variables that hold the credential vault's unlock secret for the daemon that
+/// launches recorded children. A daemon that must open its vault unattended (an
+/// executor opening a credential projection needs `AH_VAULT_PASSPHRASE`) has them
+/// in its environment, and the agent it launches runs model-chosen commands: a
+/// child that inherited the passphrase could unlock the vault on the same host.
+/// They are therefore never inherited, only passed when the caller names them.
+fn ambient_vault_secret_env_keys() -> &'static [&'static str] {
+    &["AH_VAULT_PASSPHRASE", "AH_VAULT_PASSPHRASE_FILE"]
+}
+
+/// Remove the vault unlock secret ([`ambient_vault_secret_env_keys`]) from what
+/// `cmd` would inherit from this process, unless the caller named it in
+/// `explicit_env`. Every backend that spawns a recorded child through
+/// [`std::process::Command`] (the Windows piped backend) calls this, so no spawn
+/// path passes the daemon's passphrase on by inheritance; the PTY backend
+/// applies the same rule to its own command builder.
+// Only the Windows piped backend spawns through `std::process::Command`.
+#[cfg(any(windows, test))]
+pub(crate) fn withhold_vault_secret_env(
+    cmd: &mut std::process::Command,
+    explicit_env: &[(String, String)],
+) {
+    for key in ambient_vault_secret_env_keys() {
+        if !has_env_var(explicit_env, key) {
+            cmd.env_remove(key);
+        }
+    }
+}
+
 fn should_inherit_ambient_env_var(
     key: &std::ffi::OsStr,
     explicit_env: &[(String, String)],
@@ -106,7 +146,9 @@ fn should_inherit_ambient_env_var(
         return true;
     };
 
-    !ambient_command_trace_env_keys().contains(&key) || has_env_var(explicit_env, key)
+    !(ambient_command_trace_env_keys().contains(&key)
+        || ambient_vault_secret_env_keys().contains(&key))
+        || has_env_var(explicit_env, key)
 }
 
 /// Add safe logging defaults for a recorded child process.
@@ -146,6 +188,7 @@ impl Default for PtyRecorderConfig {
             capture_input: false,
             env_vars: Vec::new(),
             cwd: None,
+            non_interactive: false,
         }
     }
 }
@@ -347,9 +390,30 @@ impl PtyRecorder {
     /// asserted without opening a PTY or starting a real agent — the divergence
     /// this guards against produces a child that runs perfectly, in the wrong
     /// directory, so there is nothing else to observe.
-    fn build_pty_command(cmd: &str, args: &[String], config: &PtyRecorderConfig) -> CommandBuilder {
+    ///
+    /// `pub(crate)` so the non-interactive defaults
+    /// ([`crate::non_interactive`]) can be asserted against the real launch
+    /// this builds, rather than against a copy of the rule.
+    pub(crate) fn build_pty_command(
+        cmd: &str,
+        args: &[String],
+        config: &PtyRecorderConfig,
+    ) -> CommandBuilder {
+        // The non-interactive defaults of `specs/Agent-Anti-Halting.md`
+        // § "Proactive Non-Interactive Defaults", applied to this launch:
+        // the environment every command the recording runs inherits, and the
+        // recorded command's own prompt-suppressing flags. A no-op for an
+        // interactive session, and never over a value the caller set.
+        let mut args = args.to_vec();
+        let mut env_vars = config.env_vars.clone();
+        crate::non_interactive::apply_non_interactive_launch(
+            config.non_interactive,
+            cmd,
+            &mut args,
+            &mut env_vars,
+        );
         let mut cmd_builder = CommandBuilder::new(cmd);
-        cmd_builder.args(args);
+        cmd_builder.args(&args);
 
         // Prefer an explicit per-spawn cwd (concurrency-safe); fall back to the
         // launching process's cwd only when the caller did not request one.
@@ -367,8 +431,8 @@ impl PtyRecorder {
         // Agent Harbor's own tracing controls unless this recording explicitly
         // requested them; otherwise a nested recorder/test harness can inherit
         // an unrelated LD_PRELOAD/DYLD shim and fail before the PTY child starts.
-        for key in ambient_command_trace_env_keys() {
-            if !has_env_var(&config.env_vars, key) {
+        for key in ambient_command_trace_env_keys().iter().chain(ambient_vault_secret_env_keys()) {
+            if !has_env_var(&env_vars, key) {
                 cmd_builder.env_remove(key);
             }
         }
@@ -391,7 +455,7 @@ impl PtyRecorder {
         // no-op semantically on Unix (the values match `vars_os`) and fixes
         // the lost-`PATH` bug on Windows.
         for (key, value) in std::env::vars_os() {
-            if should_inherit_ambient_env_var(&key, &config.env_vars) {
+            if should_inherit_ambient_env_var(&key, &env_vars) {
                 cmd_builder.env(key, value);
             }
         }
@@ -414,7 +478,7 @@ impl PtyRecorder {
         }
 
         // Set environment variables
-        for (key, value) in &config.env_vars {
+        for (key, value) in &env_vars {
             cmd_builder.env(key, value);
         }
 
@@ -1695,6 +1759,12 @@ mod tests {
         let _ = write_test_log("fast-child-output-is-delivered-before-exit", &log);
     }
 
+    /// Hang guard for the process-group fixtures below: how long they wait
+    /// for a shell to report its background child, and for a killed child to
+    /// disappear. Both normally take milliseconds.
+    #[cfg(unix)]
+    const PROCESS_GROUP_FIXTURE_HANG_GUARD: Duration = Duration::from_secs(30);
+
     #[cfg(unix)]
     #[test]
     fn pty_child_killer_terminates_background_process_group_members() {
@@ -1715,19 +1785,23 @@ mod tests {
         )
         .expect("spawn PTY process-group fixture");
         let child_pid = recorder.child_pid().expect("PTY child PID");
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !grandchild_pid_file.exists() {
+        // The shell's `>` creates the file before `echo` writes to it, so the
+        // file existing is not the PID being there: wait for the whole line.
+        // (Reading as soon as the file appeared parsed an empty string once.)
+        // The bound is a hang guard, not an expected duration.
+        let deadline = Instant::now() + PROCESS_GROUP_FIXTURE_HANG_GUARD;
+        let grandchild_pid: i32 = loop {
+            if let Ok(contents) = std::fs::read_to_string(&grandchild_pid_file) {
+                if contents.ends_with('\n') {
+                    break contents.trim().parse().expect("parse PTY background process PID");
+                }
+            }
             assert!(
                 Instant::now() < deadline,
                 "PTY child did not report background process PID"
             );
             thread::sleep(Duration::from_millis(20));
-        }
-        let grandchild_pid: i32 = std::fs::read_to_string(&grandchild_pid_file)
-            .expect("read PTY background process PID")
-            .trim()
-            .parse()
-            .expect("parse PTY background process PID");
+        };
 
         let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
         let signal_target = crate::validated_pty_signal_target(child_pid)
@@ -1743,7 +1817,9 @@ mod tests {
             .expect("PTY capture thread must not panic")
             .expect("PTY capture must finish after process-group termination");
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Generous: a killed descendant is only gone once the reparenting
+        // `init`/`launchd` reaps it, which a loaded host can delay.
+        let deadline = Instant::now() + PROCESS_GROUP_FIXTURE_HANG_GUARD;
         let grandchild_exited = loop {
             // SAFETY: signal 0 only probes the dedicated fixture PID.
             let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };
@@ -1815,7 +1891,9 @@ mod tests {
         let leader_is_reaped = crate::validated_pty_signal_target(child_pid).is_err();
 
         let kill_result = killer.kill();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Generous: a killed descendant is only gone once the reparenting
+        // `init`/`launchd` reaps it, which a loaded host can delay.
+        let deadline = Instant::now() + PROCESS_GROUP_FIXTURE_HANG_GUARD;
         let grandchild_exited = loop {
             // SAFETY: signal 0 only probes the dedicated fixture PID.
             let alive = unsafe { libc::kill(grandchild_pid, 0) == 0 };
@@ -1865,6 +1943,53 @@ mod tests {
             log_path.display(),
             std::fs::metadata(&log_path).map(|metadata| metadata.len()).unwrap_or_default()
         );
+    }
+
+    /// Regression: the Windows piped backend spawned the recorded child through
+    /// `std::process::Command`, which inherits the whole environment, so the
+    /// executor daemon's `AH_VAULT_PASSPHRASE` reached the agent there.
+    #[test]
+    fn a_std_command_spawn_withholds_the_vault_unlock_secret() {
+        let mut cmd = std::process::Command::new("agent");
+        withhold_vault_secret_env(&mut cmd, &[]);
+        let removed: Vec<_> = cmd
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        for key in ambient_vault_secret_env_keys() {
+            assert!(
+                removed.iter().any(|k| k == key),
+                "{key} not withheld: {removed:?}"
+            );
+        }
+
+        let mut named = std::process::Command::new("agent");
+        let explicit = vec![("AH_VAULT_PASSPHRASE".to_string(), "named".to_string())];
+        withhold_vault_secret_env(&mut named, &explicit);
+        assert!(
+            !named.get_envs().any(|(key, _)| key == "AH_VAULT_PASSPHRASE"),
+            "an explicitly named variable is left to the caller"
+        );
+    }
+
+    #[test]
+    fn the_vault_unlock_secret_is_never_inherited_but_can_be_passed_explicitly() {
+        for key in ambient_vault_secret_env_keys() {
+            assert!(!should_inherit_ambient_env_var(
+                std::ffi::OsStr::new(key),
+                &[]
+            ));
+            let explicit = vec![((*key).to_string(), "named-by-the-caller".to_string())];
+            assert!(should_inherit_ambient_env_var(
+                std::ffi::OsStr::new(key),
+                &explicit
+            ));
+        }
+        assert!(should_inherit_ambient_env_var(
+            std::ffi::OsStr::new("HOME"),
+            &[]
+        ));
     }
 
     #[test]

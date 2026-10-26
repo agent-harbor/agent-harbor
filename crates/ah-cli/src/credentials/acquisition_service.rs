@@ -3,7 +3,7 @@
 
 use ah_agents::{AcquisitionOptions, AcquisitionResult, CredentialAcquirer, run_acquisition};
 use ah_credentials::{
-    Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
+    Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialKind, CredentialsConfig,
     storage::write_account_credentials,
 };
 use anyhow::{Result, anyhow};
@@ -32,11 +32,46 @@ impl AcquisitionService {
         let opts = options.unwrap_or_else(|| AcquisitionOptions::with_temp_root(temp_root));
 
         let acquisition = run_acquisition(acquirer, opts).await?;
-
-        let mut account = Account::new(
-            account_name.to_string(),
+        self.store_acquired(
+            account_name,
             map_agent_type(acquirer.agent_kind())?,
-        );
+            acquisition,
+            encrypted,
+            passphrase,
+        )
+        .await
+    }
+
+    /// Persist `credentials`, a login of `agent` obtained without running
+    /// the agent (an API key the operator supplied, `ah credentials add
+    /// amp`), exactly as an acquired login is persisted.
+    pub async fn store_supplied(
+        &self,
+        account_name: &str,
+        agent: AgentSoftware,
+        credentials: serde_json::Value,
+        encrypted: bool,
+        passphrase: Option<&str>,
+    ) -> Result<StoredAcquisition> {
+        let acquisition = AcquisitionResult {
+            credentials,
+            expires_at: None,
+            temp_home: std::path::PathBuf::new(),
+        };
+        self.store_acquired(account_name, agent, acquisition, encrypted, passphrase)
+            .await
+    }
+
+    /// Write the registry entry and the credential file of `acquisition`.
+    async fn store_acquired(
+        &self,
+        account_name: &str,
+        agent: AgentSoftware,
+        acquisition: AcquisitionResult,
+        encrypted: bool,
+        passphrase: Option<&str>,
+    ) -> Result<StoredAcquisition> {
+        let mut account = Account::new(account_name.to_string(), agent);
         account.encrypted = encrypted;
         account.status = if acquisition.is_expired() {
             AccountStatus::Expired
@@ -44,6 +79,10 @@ impl AcquisitionService {
             AccountStatus::Active
         };
         account.last_used = Utc::now();
+        // An acquired login is the agent's own OAuth login, which usually
+        // carries a refresh token: record it as executor-scoped, exactly as
+        // `ah credentials import` records an imported login.
+        account.credential_kind = recorded_login_kind(&account.agent, &acquisition.credentials);
 
         let registry = AccountRegistry::new(self.config.clone());
         registry.load().await?;
@@ -71,6 +110,34 @@ impl AcquisitionService {
             acquisition,
         })
     }
+}
+
+/// The `credential_kind` to record for a credential taken from an agent's own
+/// login (`ah credentials add` acquires one, `ah credentials import` copies
+/// one).
+///
+/// Such a login usually carries a refresh token, often nested (agy
+/// `token.refresh_token`, Grok `<issuer>::<client>.refresh_token`, Codex
+/// `tokens.refresh_token`), so the payload is classified with
+/// [`CredentialKind::classify_deep`], which asks the provider table
+/// ([`ah_credentials::RefreshTokenSemantics::of`]) whether that refresh token
+/// rotates. An executor-scoped kind (`rotating-token`, `browser-session`) is
+/// returned so the account is never treated as a shareable key, and so
+/// `add`/`import` can warn about or hold back syncing it. Any other payload,
+/// including a Google login (agy, Gemini CLI) whose refresh token does not
+/// rotate, returns `None` and keeps an unrecorded kind: recording a shared
+/// kind would change how a launch treats the account (see `credential_kind`
+/// in `agent/start.rs`). Such an account is sealed like an API key, and
+/// `push` decides from the same table that it is not rotating.
+///
+/// Spec: `specs/Credential-Minting-and-Sync.md` §"Sync Policy by Credential
+/// Tier".
+pub fn recorded_login_kind(
+    agent: &AgentSoftware,
+    credentials: &serde_json::Value,
+) -> Option<CredentialKind> {
+    let classified = CredentialKind::classify_deep(agent, credentials);
+    classified.requires_executor_scope().then_some(classified)
 }
 
 fn map_agent_type(kind: &str) -> Result<AgentSoftware> {

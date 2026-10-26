@@ -55,6 +55,28 @@ use tokio::fs;
 use tokio::process::Child;
 use tracing::{debug, info};
 
+/// The Amp access token a stored Amp account holds: `AMP_API_KEY`, a bare
+/// `api_key` / `apiKey`, or an `apiKey@<server URL>` entry of Amp's own
+/// `secrets.json`. Agent Harbor hands it to Amp as `AMP_API_KEY`, which Amp
+/// documents as its access token and which "takes precedence over stored
+/// credentials" (`amp --help`, 0.0.1792022479).
+pub fn api_key_from_account(credentials: &serde_json::Value) -> Option<String> {
+    let object = credentials.as_object()?;
+    ["AMP_API_KEY", "api_key", "apiKey"]
+        .iter()
+        .filter_map(|key| object.get(*key))
+        .chain(
+            object
+                .iter()
+                .filter(|(key, _)| key.starts_with("apiKey@"))
+                .map(|(_, value)| value),
+        )
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .find(|key| !key.is_empty())
+        .map(str::to_string)
+}
+
 /// Credential paths for Amp Code agent.
 /// These paths are relative to the HOME directory.
 ///
@@ -405,20 +427,12 @@ impl AgentExecutor for AmpAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Amp CLI version");
 
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {}",
-                        e
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -613,7 +627,15 @@ impl AgentExecutor for AmpAgent {
             );
         }
 
-        if config.unrestricted {
+        // The operator's own `--dangerously-allow-all` after `--` is appended
+        // later; emitting ours as well would repeat the flag
+        // (specs/CLI/direct-launchers.md §"Permission posture").
+        if config.unrestricted
+            && !crate::passthrough_args::contains_option(
+                &config.passthrough_args,
+                &crate::passthrough_args::DANGEROUSLY_ALLOW_ALL,
+            )
+        {
             cmd.arg("--dangerously-allow-all");
         }
 
@@ -897,9 +919,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
@@ -914,6 +938,7 @@ mod tests {
 
     /// Verifies version parsing from "amp vX.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version() {
         let output = "amp v0.0.1770366910";
         let result = AmpAgent::parse_version(output);
@@ -926,6 +951,7 @@ mod tests {
 
     /// Verifies version parsing with git commit hash.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_with_commit() {
         let output = "0.0.1770366910-g1852ef";
         let result = AmpAgent::parse_version(output);
@@ -937,6 +963,7 @@ mod tests {
 
     /// Verifies version parsing with uppercase commit hash.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_with_uppercase_commit() {
         let output = "1.2.3-gABCDEF";
         let result = AmpAgent::parse_version(output);
@@ -948,6 +975,7 @@ mod tests {
 
     /// Verifies version parsing from bare version number.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_simple() {
         let output = "0.0.1760534862";
         let result = AmpAgent::parse_version(output);
@@ -959,6 +987,7 @@ mod tests {
 
     /// Verifies version parsing fails gracefully for invalid input.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_invalid_format() {
         let test_cases = [
             "",            // Empty string
@@ -989,6 +1018,7 @@ mod tests {
 
     /// Verifies version parsing with surrounding whitespace and text.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_with_extra_text() {
         let test_cases = [
             ("  1.2.3  ", "1.2.3", None),
@@ -1013,6 +1043,7 @@ mod tests {
 
     /// Verifies agent name returns "amp".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_name() {
         let agent = AmpAgent::new();
         assert_eq!(agent.name(), "amp");
@@ -1020,6 +1051,7 @@ mod tests {
 
     /// Verifies Default trait implementation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_default() {
         let agent = AmpAgent::default();
         assert_eq!(agent.name(), "amp");
@@ -1027,6 +1059,7 @@ mod tests {
 
     /// Verifies config directory is ~/.config/amp under home.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_dir() {
         let agent = AmpAgent::new();
         let home = PathBuf::from("/home/user");
@@ -1036,6 +1069,7 @@ mod tests {
 
     /// Verifies config_dir handles various path formats.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_dir_various_paths() {
         let agent = AmpAgent::new();
 
@@ -1054,6 +1088,7 @@ mod tests {
 
     /// Verifies state directory is ~/.local/share/amp under home.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_state_dir() {
         let agent = AmpAgent::new();
         let home = PathBuf::from("/home/user");
@@ -1063,6 +1098,7 @@ mod tests {
 
     /// Verifies credential_paths includes secrets.json path.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_paths() {
         let agent = AmpAgent::new();
         let paths = agent.credential_paths();
@@ -1072,6 +1108,7 @@ mod tests {
 
     /// Verifies module-level credential_paths function.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_module_credential_paths() {
         let paths = credential_paths();
         assert_eq!(paths.len(), 1);
@@ -1082,6 +1119,7 @@ mod tests {
 
     /// Verifies prepare_session_amp_home creates necessary directories.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_session_amp_home_creates_directories() {
         let temp_home = tempfile::TempDir::new().unwrap();
 
@@ -1098,6 +1136,7 @@ mod tests {
 
     /// Verifies prepare_session_amp_home is idempotent.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_session_amp_home_idempotent() {
         let temp_home = tempfile::TempDir::new().unwrap();
 
@@ -1112,6 +1151,7 @@ mod tests {
 
     /// Verifies read_secrets_from_home returns None when file doesn't exist.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_read_secrets_from_home_not_found() {
         let temp_home = tempfile::TempDir::new().unwrap();
 
@@ -1122,6 +1162,7 @@ mod tests {
 
     /// Verifies read_secrets_from_home reads existing file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_read_secrets_from_home_exists() {
         let temp_home = tempfile::TempDir::new().unwrap();
         let secrets_dir = temp_home.path().join(".local/share/amp");
@@ -1431,6 +1472,7 @@ mod tests {
 
     /// Verifies MCP config JSON generation for stdio server.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_stdio() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1470,6 +1512,7 @@ mod tests {
 
     /// Verifies MCP config JSON includes environment variables.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_stdio_with_env() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1505,6 +1548,7 @@ mod tests {
 
     /// Verifies MCP config JSON generation for Local transport (same as Stdio).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_local() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1534,6 +1578,7 @@ mod tests {
 
     /// Verifies MCP config JSON generation for HTTP server.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_http() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1565,6 +1610,7 @@ mod tests {
 
     /// Verifies MCP config JSON generation for SSE transport.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_sse() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1593,6 +1639,7 @@ mod tests {
 
     /// Verifies MCP config JSON includes headers for HTTP/SSE.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_http_with_headers() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1634,6 +1681,7 @@ mod tests {
 
     /// Verifies None returned when no MCP servers configured.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_empty() {
         let temp_home = tempfile::TempDir::new().unwrap();
         let temp_work = tempfile::TempDir::new().unwrap();
@@ -1645,6 +1693,7 @@ mod tests {
 
     /// Verifies MCP config JSON with multiple servers.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_multiple_servers() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1691,6 +1740,7 @@ mod tests {
 
     /// Verifies prepare_launch sets correct environment variables.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_environment() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1734,6 +1784,7 @@ mod tests {
 
     /// Verifies XDG directories are set correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_xdg_dirs() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1764,6 +1815,7 @@ mod tests {
 
     /// Verifies --execute and --stream-json flags are added for streaming JSON output.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_stream_json() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1789,6 +1841,7 @@ mod tests {
 
     /// Verifies JSON output format also adds --execute and --stream-json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_json_output() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1812,6 +1865,7 @@ mod tests {
 
     /// Verifies non-interactive text launches pass the prompt through --execute.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_non_interactive_text_uses_execute_prompt() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1838,15 +1892,14 @@ mod tests {
     /// The production command must expose EOF, not an unwritten stdin pipe.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_non_interactive_execute_observes_closed_stdin() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let mut log = TestLog::new("non-interactive-execute-closes-stdin");
         let temp_home = tempfile::TempDir::new().unwrap();
         let temp_work = tempfile::TempDir::new().unwrap();
         let stdin_result = temp_work.path().join("stdin-result");
         let fake_amp = temp_work.path().join("amp-stdin-probe");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &fake_amp,
             format!(
                 "#!/bin/sh\nif IFS= read -r line; then\n  printf 'read:%s\\n' \"$line\" > '{}'\n  exit 19\nfi\nprintf 'eof\\n' > '{}'\n",
@@ -1855,10 +1908,6 @@ mod tests {
             ),
         )
         .expect("write fake Amp stdin probe");
-        let mut permissions =
-            std::fs::metadata(&fake_amp).expect("fake Amp metadata").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_amp, permissions).expect("make fake Amp executable");
         let agent = AmpAgent {
             binary_path: fake_amp.to_string_lossy().into_owned(),
         };
@@ -1887,24 +1936,29 @@ mod tests {
             "execute-mode Amp must not expose a writable child stdin handle; log={}",
             log.path.display()
         );
-        let status =
-            match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
-                Ok(result) => result.expect("wait for fake Amp stdin probe"),
-                Err(_) => {
-                    log.record("timeout=child-still-waiting-for-stdin");
-                    let kill_result = child.start_kill();
-                    let reap_result =
-                        tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
-                    log.record(format!(
-                        "kill_result={kill_result:?} reap_result={reap_result:?}"
-                    ));
-                    panic!(
-                        "fake Amp remained blocked reading stdin instead of observing EOF; \
+        // A hang guard, not a latency bound: with closed stdin the probe exits
+        // as soon as its shell runs, so only a probe blocked on a held stdin
+        // ever reaches it. Under a loaded test run starting `/bin/sh` alone
+        // can take seconds, so the guard is generous; the passing case never
+        // waits for it.
+        const BLOCKED_ON_STDIN_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+        let status = match tokio::time::timeout(BLOCKED_ON_STDIN_GUARD, child.wait()).await {
+            Ok(result) => result.expect("wait for fake Amp stdin probe"),
+            Err(_) => {
+                log.record("timeout=child-still-waiting-for-stdin");
+                let kill_result = child.start_kill();
+                let reap_result =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await;
+                log.record(format!(
+                    "kill_result={kill_result:?} reap_result={reap_result:?}"
+                ));
+                panic!(
+                    "fake Amp remained blocked reading stdin instead of observing EOF; \
                          kill_result={kill_result:?}; reap_result={reap_result:?}; log={}",
-                        log.path.display()
-                    );
-                }
-            };
+                    log.path.display()
+                );
+            }
+        };
         let observed = std::fs::read_to_string(&stdin_result).expect("read stdin probe result");
         log.record(format!("status={status} stdin={observed:?}"));
         assert!(
@@ -1922,6 +1976,7 @@ mod tests {
 
     /// Verifies unrestricted launches use Amp's documented permission bypass flag.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_unrestricted_uses_dangerously_allow_all() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -1940,6 +1995,7 @@ mod tests {
 
     /// Verifies MCP config passed via --mcp-config flag.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1984,6 +2040,7 @@ mod tests {
 
     /// Verifies interactive mode with prompt uses shell wrapper.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_interactive_with_prompt() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -2029,6 +2086,7 @@ mod tests {
 
     /// Verifies interactive prompt piping still forwards later Amp flags.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_interactive_shell_wrapper_forwards_flags() {
         let agent = create_test_agent();
         let temp_home = tempfile::TempDir::new().unwrap();
@@ -2166,6 +2224,7 @@ mod tests {
 
     /// Verifies output parsing for streaming JSON assistant events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_streaming_json() {
         let agent = AmpAgent::new();
 
@@ -2193,6 +2252,7 @@ mod tests {
 
     /// Verifies output parsing for system events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_system_event() {
         let agent = AmpAgent::new();
 
@@ -2212,6 +2272,7 @@ mod tests {
 
     /// Verifies output parsing handles result without session_id.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_result_without_session_id() {
         let agent = AmpAgent::new();
 
@@ -2230,6 +2291,7 @@ mod tests {
 
     /// Verifies output parsing for unknown JSON event types.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_unknown_json_type() {
         let agent = AmpAgent::new();
 
@@ -2248,6 +2310,7 @@ mod tests {
 
     /// Verifies output parsing for plain text.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_plain_text() {
         let agent = AmpAgent::new();
 
@@ -2273,6 +2336,7 @@ mod tests {
 
     /// Verifies error lines detected in output (case insensitive).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_error() {
         let agent = AmpAgent::new();
 
@@ -2301,6 +2365,7 @@ mod tests {
 
     /// Verifies empty output returns empty events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_empty() {
         let agent = AmpAgent::new();
 
@@ -2313,6 +2378,7 @@ mod tests {
 
     /// Verifies mixed JSON and plain text parsing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_mixed() {
         let agent = AmpAgent::new();
 
@@ -2345,6 +2411,7 @@ Done!"#;
 
     /// Verifies parsing handles multi-content blocks in assistant message.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_multi_content_blocks() {
         let agent = AmpAgent::new();
 
@@ -2365,6 +2432,7 @@ Done!"#;
 
     /// Verifies parsing handles invalid JSON gracefully (treats as plain text).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_invalid_json() {
         let agent = AmpAgent::new();
 
@@ -2383,6 +2451,7 @@ Done!"#;
 
     /// Verifies parsing handles UTF-8 content.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_utf8() {
         let agent = AmpAgent::new();
 

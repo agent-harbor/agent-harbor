@@ -56,6 +56,7 @@
 //! - [cgroup v2 Documentation](https://docs.kernel.org/admin-guide/cgroup-v2.html)
 //! - [Control Group v2](https://www.kernel.org/doc/Documentation/cgroup-v2.txt)
 
+pub mod adopt;
 pub mod container;
 pub mod detect;
 pub mod freeze;
@@ -63,6 +64,7 @@ pub mod kill;
 pub mod spawn;
 
 // Re-export main types for convenience
+pub use adopt::{AdoptError, AdoptedCgroup, own_cgroup_dir};
 pub use container::{CgroupContainedProcess, CgroupContainer, CgroupContainerConfig};
 pub use detect::{CGROUP_ROOT, CgroupCapabilities};
 
@@ -73,6 +75,7 @@ mod tests {
 
     /// Test that all submodules are accessible.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_module_exports() {
         // Test that types are accessible
         let _: detect::CgroupCapabilities = Default::default();
@@ -87,6 +90,7 @@ mod tests {
     /// Integration test that verifies the full container lifecycle.
     /// Requires cgroup v2 access and elevated privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     #[allow(unused_imports)]
     fn test_container_lifecycle_integration() {
@@ -157,6 +161,7 @@ mod tests {
     /// Test that child processes inherit cgroup membership.
     /// Requires cgroup v2 access and elevated privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     #[allow(unused_imports)]
     fn test_child_inherits_cgroup() {
@@ -214,6 +219,7 @@ mod tests {
     /// Test cgroup cleanup on drop.
     /// Requires cgroup v2 access and elevated privileges.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     #[allow(unused_imports)]
     fn test_cgroup_cleanup_on_drop() {

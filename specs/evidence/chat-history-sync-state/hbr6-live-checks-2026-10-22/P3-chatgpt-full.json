@@ -1,0 +1,1948 @@
+{
+ "label": "P3",
+ "provider": "chatgpt",
+ "mode": "full",
+ "startedAt": "2026-10-22T02:22:30.197Z",
+ "requests": [
+  {
+   "n": 1,
+   "at": "2026-10-22T02:22:38.676Z",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 200,
+   "json": true,
+   "hasToken": true,
+   "attempt": 1
+  },
+  {
+   "n": 2,
+   "at": "2026-10-22T02:22:43.321Z",
+   "url": "chatgpt.com/backend-api/accounts/check/v4-2023-04-27",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 10925,
+   "headers": {
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "cross-origin-opener-policy": "",
+    "date": "",
+    "nel": "",
+    "referrer-policy": "",
+    "report-to": "",
+    "server": "",
+    "strict-transport-security": "",
+    "x-build": "",
+    "x-content-type-options": "nosniff",
+    "x-oai-request-id": ""
+   },
+   "note": "accounts/check"
+  },
+  {
+   "n": 3,
+   "at": "2026-10-22T02:22:46.281Z",
+   "url": "chatgpt.com/backend-api/conversations?offset=0&limit=100&order=updated",
+   "ctx": "#bb9c2905",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 91272,
+   "headers": {
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "cross-origin-opener-policy": "",
+    "date": "",
+    "nel": "",
+    "referrer-policy": "",
+    "report-to": "",
+    "server": "",
+    "strict-transport-security": "",
+    "x-build": "",
+    "x-content-type-options": "nosniff",
+    "x-oai-request-id": ""
+   },
+   "note": "default"
+  },
+  {
+   "n": 4,
+   "at": "2026-10-22T02:22:48.478Z",
+   "url": "chatgpt.com/backend-api/conversations?offset=99&limit=100&order=updated",
+   "ctx": "#bb9c2905",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 91293,
+   "headers": {
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "cross-origin-opener-policy": "",
+    "date": "",
+    "nel": "",
+    "referrer-policy": "",
+    "report-to": "",
+    "server": "",
+    "strict-transport-security": "",
+    "x-build": "",
+    "x-content-type-options": "nosniff",
+    "x-oai-request-id": ""
+   },
+   "note": "default"
+  },
+  {
+   "n": 5,
+   "at": "2026-10-22T02:22:51.454Z",
+   "url": "chatgpt.com/backend-api/conversations?offset=198&limit=100&order=updated",
+   "ctx": "#bb9c2905",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 91405,
+   "headers": {
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "cross-origin-opener-policy": "",
+    "date": "",
+    "nel": "",
+    "referrer-policy": "",
+    "report-to": "",
+    "server": "",
+    "strict-transport-security": "",
+    "x-build": "",
+    "x-content-type-options": "nosniff",
+    "x-oai-request-id": ""
+   },
+   "note": "default"
+  },
+  {
+   "n": 6,
+   "at": "2026-10-22T02:22:53.099Z",
+   "url": "chatgpt.com/backend-api/conversations?offset=297&limit=100&order=updated",
+   "ctx": "#bb9c2905",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 31213,
+   "headers": {
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "cross-origin-opener-policy": "",
+    "date": "",
+    "nel": "",
+    "referrer-policy": "",
+    "report-to": "",
+    "server": "",
+    "strict-transport-security": "",
+    "x-build": "",
+    "x-content-type-options": "nosniff",
+    "x-oai-request-id": ""
+   },
+   "note": "default"
+  },
+  {
+   "n": 7,
+   "at": "2026-10-22T02:22:55.345Z",
+   "url": "chatgpt.com/backend-api/conversations?offset=0&limit=100&order=updated&is_archived=true",
+   "ctx": "#bb9c2905",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 45,
+   "headers": {
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-length": "",
+    "content-type": "application/json",
+    "cross-origin-opener-policy": "",
+    "date": "",
+    "nel": "",
+    "referrer-policy": "",
+    "report-to": "",
+    "server": "",
+    "strict-transport-security": "",
+    "x-build": "",
+    "x-content-type-options": "nosniff",
+    "x-oai-request-id": ""
+   },
+   "note": "archived"
+  },
+  {
+   "n": 8,
+   "at": "2026-10-22T02:22:57.994Z",
+   "url": "chatgpt.com/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=5&limit=20&owned_only=false",
+   "ctx": "#bb9c2905",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 19387,
+   "headers": {
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "cross-origin-opener-policy": "",
+    "date": "",
+    "nel": "",
+    "referrer-policy": "",
+    "report-to": "",
+    "server": "",
+    "strict-transport-security": "",
+    "x-build": "",
+    "x-content-type-options": "nosniff",
+    "x-oai-request-id": ""
+   },
+   "note": "projects sidebar"
+  }
+ ],
+ "notes": [],
+ "sessionPath": "root",
+ "providerCookieCount": 28,
+ "pageRequestsAtLoad": [
+  {
+   "at": "2026-10-22T02:22:30.654Z",
+   "method": "POST",
+   "url": "chatgpt.com/cdn-cgi/challenge-platform/h/b/fo/#77f479bf/#64998d9c/#f1b25286",
+   "status": 200,
+   "type": "xhr"
+  }
+ ],
+ "savedAt": "2026-10-22T02:22:57.995Z",
+ "session": {
+  "json": true,
+  "hasToken": true,
+  "hasUserId": true
+ },
+ "chatgptContexts": {
+  "cookieAccountSet": true,
+  "cookieAccount": "#bb9c2905",
+  "accountsCheckStatus": 200,
+  "accounts": [
+   {
+    "key": "#bb9c2905",
+    "id": "#bb9c2905",
+    "structure": "workspace",
+    "planType": "team",
+    "isCookieAccount": true
+   },
+   {
+    "key": "default",
+    "id": "#bb9c2905",
+    "structure": "workspace",
+    "planType": "team",
+    "isCookieAccount": true
+   }
+  ],
+  "listed": [
+   "#bb9c2905"
+  ]
+ },
+ "listings": [
+  {
+   "context": "#bb9c2905",
+   "archived": false,
+   "pages": [
+    {
+     "offset": 0,
+     "n": 100,
+     "total": 101,
+     "limitField": 100,
+     "offsetField": 0,
+     "overlapIndex": null,
+     "appended": 100,
+     "alreadySeen": 0,
+     "first": {
+      "id": "6276c8fb",
+      "t": 1791919904.945
+     },
+     "last": {
+      "id": "83c5281b",
+      "t": 1773133654.163
+     }
+    },
+    {
+     "offset": 99,
+     "n": 100,
+     "total": 200,
+     "limitField": 100,
+     "offsetField": 99,
+     "overlapIndex": 0,
+     "appended": 99,
+     "alreadySeen": 1,
+     "first": {
+      "id": "83c5281b",
+      "t": 1773133654.163
+     },
+     "last": {
+      "id": "355c8f27",
+      "t": 1766062178.324
+     }
+    },
+    {
+     "offset": 198,
+     "n": 100,
+     "total": 299,
+     "limitField": 100,
+     "offsetField": 198,
+     "overlapIndex": 0,
+     "appended": 99,
+     "alreadySeen": 1,
+     "first": {
+      "id": "355c8f27",
+      "t": 1766062178.324
+     },
+     "last": {
+      "id": "5a99fb66",
+      "t": 1754232096.014
+     }
+    },
+    {
+     "offset": 297,
+     "n": 34,
+     "total": 331,
+     "limitField": 100,
+     "offsetField": 297,
+     "overlapIndex": 0,
+     "appended": 33,
+     "alreadySeen": 1,
+     "first": {
+      "id": "5a99fb66",
+      "t": 1754232096.014
+     },
+     "last": {
+      "id": "f32f327d",
+      "t": 1748426992.403
+     }
+    }
+   ],
+   "requests": 4,
+   "totalFieldValues": [
+    101,
+    200,
+    299,
+    331
+   ],
+   "totalMatchesListed": false,
+   "shiftsDetected": 0,
+   "order": {
+    "items": 331,
+    "unique": 331,
+    "duplicates": 0,
+    "adjacentTiePairs": 0,
+    "itemsInTies": 0,
+    "outOfOrderPairs": 0,
+    "outOfOrderSamples": [],
+    "missingTime": 0,
+    "nonIncreasing": true,
+    "newest": 1791919904.945,
+    "oldest": 1748426992.403
+   },
+   "boundaries": [
+    {
+     "page": 1,
+     "prevT": 1773133654.163,
+     "curT": 1773133021.619,
+     "ok": true,
+     "tie": false
+    },
+    {
+     "page": 2,
+     "prevT": 1766062178.324,
+     "curT": 1765965811.752,
+     "ok": true,
+     "tie": false
+    },
+    {
+     "page": 3,
+     "prevT": 1754232096.014,
+     "curT": 1753884572.011,
+     "ok": true,
+     "tie": false
+    }
+   ],
+   "fractionalUpdateTimes": 331,
+   "projectFields": {
+    "gizmoIdNonNull": 7,
+    "gizmoIdProjectPrefix": 6,
+    "templateIdNonNull": 7,
+    "templateIdProjectPrefix": 6,
+    "gizmoTypeValues": [],
+    "isArchivedTrue": 0,
+    "workspaceIdNonNull": 331
+   },
+   "itemKeys": {
+    "id": 331,
+    "title": 331,
+    "create_time": 331,
+    "update_time": 331,
+    "latest_assistant_turn_created_at": 331,
+    "pinned_time": 331,
+    "mapping": 331,
+    "current_node": 331,
+    "conversation_template_id": 331,
+    "gizmo_id": 331,
+    "is_archived": 331,
+    "is_starred": 331,
+    "is_temporary_chat": 331,
+    "is_do_not_remember": 331,
+    "memory_scope": 331,
+    "context_scopes": 331,
+    "context_scopes_v2": 331,
+    "workspace_id": 331,
+    "async_status": 331,
+    "safe_urls": 331,
+    "blocked_urls": 331,
+    "conversation_origin": 331,
+    "trial_conversation_type": 331,
+    "is_automation_conversation": 331,
+    "snippet": 331,
+    "summary_metadata": 331,
+    "sugar_item_id": 331,
+    "sugar_item_visible": 331
+   },
+   "sequence": [
+    [
+     "6276c8fb",
+     1791919904.945
+    ],
+    [
+     "19b5326f",
+     1791279492.12
+    ],
+    [
+     "74e5433f",
+     1790688227.744
+    ],
+    [
+     "89b7a68f",
+     1790536780.319
+    ],
+    [
+     "a80d2c62",
+     1790458032.539
+    ],
+    [
+     "4839878a",
+     1790157075.833
+    ],
+    [
+     "d5628115",
+     1789855768.528
+    ],
+    [
+     "5541be59",
+     1789851232.675
+    ],
+    [
+     "f24e2500",
+     1789106338.032
+    ],
+    [
+     "892247c0",
+     1789025867.582
+    ],
+    [
+     "41f0cbe5",
+     1788984014.972
+    ],
+    [
+     "befb6490",
+     1788246379.341
+    ],
+    [
+     "112d9967",
+     1788244058.691
+    ],
+    [
+     "f4b2963f",
+     1787902054.307
+    ],
+    [
+     "3a10ac14",
+     1787346176.959
+    ],
+    [
+     "6523feb2",
+     1787334486.021
+    ],
+    [
+     "7466763c",
+     1787324384.113
+    ],
+    [
+     "12cdf775",
+     1784610813.891
+    ],
+    [
+     "b79b342a",
+     1784119851.334
+    ],
+    [
+     "b302d335",
+     1783693708.389
+    ],
+    [
+     "ef612f6c",
+     1781637899.455
+    ],
+    [
+     "af4a3870",
+     1780573948.346
+    ],
+    [
+     "1c0be830",
+     1779195771.165
+    ],
+    [
+     "f0d0c74b",
+     1778322790.496
+    ],
+    [
+     "039ce5e8",
+     1778276830.457
+    ],
+    [
+     "7a3175cd",
+     1778150581.57
+    ],
+    [
+     "2ec4ddca",
+     1778150479.107
+    ],
+    [
+     "e11bbbfb",
+     1778142582.905
+    ],
+    [
+     "bfa49c63",
+     1778084907.247
+    ],
+    [
+     "ef861a6a",
+     1778084880.258
+    ],
+    [
+     "b856d78e",
+     1777835375.875
+    ],
+    [
+     "35d28536",
+     1777471897.536
+    ],
+    [
+     "bfe83af1",
+     1777465389.122
+    ],
+    [
+     "4be00aef",
+     1777404283.411
+    ],
+    [
+     "a911944d",
+     1777381946.759
+    ],
+    [
+     "85f0fd7a",
+     1777179128.414
+    ],
+    [
+     "a37c56a4",
+     1777074374.023
+    ],
+    [
+     "7c10e54d",
+     1777067631.15
+    ],
+    [
+     "19ead195",
+     1777035546.405
+    ],
+    [
+     "3895dd68",
+     1776961461.036
+    ],
+    [
+     "412dcdd7",
+     1776956696.781
+    ],
+    [
+     "183be988",
+     1776956038.936
+    ],
+    [
+     "cc3cc2f6",
+     1776932663.832
+    ],
+    [
+     "3ac5e083",
+     1776838664.463
+    ],
+    [
+     "a6b5fcee",
+     1776767091.045
+    ],
+    [
+     "03395926",
+     1776630029.106
+    ],
+    [
+     "a5bfbf9b",
+     1776420226.564
+    ],
+    [
+     "bbfa3734",
+     1776242080.379
+    ],
+    [
+     "8f88a29d",
+     1776229003.596
+    ],
+    [
+     "676ad574",
+     1775769472.521
+    ],
+    [
+     "1e116724",
+     1775721862.948
+    ],
+    [
+     "a85e20cc",
+     1775564552.689
+    ],
+    [
+     "539abc7b",
+     1775508360.681
+    ],
+    [
+     "be43a986",
+     1775449221.285
+    ],
+    [
+     "cbf3059c",
+     1775297363.821
+    ],
+    [
+     "af976909",
+     1775249141.758
+    ],
+    [
+     "eee6fb0b",
+     1775225309.065
+    ],
+    [
+     "1e3a1e53",
+     1775224011.704
+    ],
+    [
+     "f8cb434d",
+     1775215631.032
+    ],
+    [
+     "bcd99e3c",
+     1775215318.138
+    ],
+    [
+     "55ac7883",
+     1775215039.196
+    ],
+    [
+     "5661a74a",
+     1775213341.451
+    ],
+    [
+     "8c65557b",
+     1775212584.966
+    ],
+    [
+     "4e01b173",
+     1775211374.451
+    ],
+    [
+     "9578337e",
+     1775202775.75
+    ],
+    [
+     "923747cb",
+     1775198836.317
+    ],
+    [
+     "4a2ad0fe",
+     1775189694.078
+    ],
+    [
+     "2af21b57",
+     1775186126.344
+    ],
+    [
+     "46147120",
+     1775144625.416
+    ],
+    [
+     "4a92ddd8",
+     1775123345.543
+    ],
+    [
+     "43062503",
+     1775045829.813
+    ],
+    [
+     "bb7868b1",
+     1774949938.718
+    ],
+    [
+     "8e931cc3",
+     1774949080.185
+    ],
+    [
+     "24e4f782",
+     1774948799.535
+    ],
+    [
+     "735aa0ad",
+     1774917600.534
+    ],
+    [
+     "d820ba71",
+     1774907346.51
+    ],
+    [
+     "70967d84",
+     1774022533.269
+    ],
+    [
+     "e35a12f9",
+     1774021307.061
+    ],
+    [
+     "40a4caa0",
+     1774016971.042
+    ],
+    [
+     "3759a50c",
+     1774016040.786
+    ],
+    [
+     "1b82f268",
+     1774009983.571
+    ],
+    [
+     "bc4ac6ad",
+     1774007489.973
+    ],
+    [
+     "a625ec45",
+     1774007267.432
+    ],
+    [
+     "e1a389ee",
+     1774000862.183
+    ],
+    [
+     "1884a0a5",
+     1773935418.994
+    ],
+    [
+     "88a308ed",
+     1773808936.328
+    ],
+    [
+     "06d56389",
+     1773593388.723
+    ],
+    [
+     "dcca60d8",
+     1773304623.194
+    ],
+    [
+     "874f2cf8",
+     1773303622.308
+    ],
+    [
+     "80b3a38e",
+     1773279318.745
+    ],
+    [
+     "88d59950",
+     1773213764.93
+    ],
+    [
+     "f9816946",
+     1773144348.353
+    ],
+    [
+     "05a07a8f",
+     1773136266.245
+    ],
+    [
+     "b22fdabf",
+     1773135634.572
+    ],
+    [
+     "4ca869bc",
+     1773135190.703
+    ],
+    [
+     "668fc83d",
+     1773134482.333
+    ],
+    [
+     "c130de1c",
+     1773134416.288
+    ],
+    [
+     "5d85c857",
+     1773134028.149
+    ],
+    [
+     "cc10bccb",
+     1773133692.313
+    ],
+    [
+     "83c5281b",
+     1773133654.163
+    ],
+    [
+     "678a03db",
+     1773133021.619
+    ],
+    [
+     "7714f62b",
+     1773131496.904
+    ],
+    [
+     "d05169d7",
+     1773130304.663
+    ],
+    [
+     "a827aa15",
+     1773127583.709
+    ],
+    [
+     "053997ad",
+     1773127214.83
+    ],
+    [
+     "cf02157a",
+     1773126972.676
+    ],
+    [
+     "2e17525d",
+     1772494433.724
+    ],
+    [
+     "65a70dd9",
+     1772488000.149
+    ],
+    [
+     "a596977d",
+     1772487986.107
+    ],
+    [
+     "b0eb8482",
+     1772132981.747
+    ],
+    [
+     "7536f1e1",
+     1771949696.522
+    ],
+    [
+     "51cccb72",
+     1771942942.861
+    ],
+    [
+     "0ec91ba2",
+     1771932723.44
+    ],
+    [
+     "2a854e2c",
+     1771870030.216
+    ],
+    [
+     "5a66a9d1",
+     1771867698.09
+    ],
+    [
+     "8260c61c",
+     1771867298.669
+    ],
+    [
+     "8130caff",
+     1771685226.6
+    ],
+    [
+     "b009a02c",
+     1771532929.265
+    ],
+    [
+     "f61bdcd6",
+     1771505130.369
+    ],
+    [
+     "3461659d",
+     1771261369.845
+    ],
+    [
+     "98894836",
+     1771172799.969
+    ],
+    [
+     "2f0740a5",
+     1771066439.14
+    ],
+    [
+     "aa9e798e",
+     1771016415.691
+    ],
+    [
+     "e1d607de",
+     1770575969.683
+    ],
+    [
+     "fbf7c13c",
+     1770561090.706
+    ],
+    [
+     "a1911f80",
+     1770560763.823
+    ],
+    [
+     "967bc780",
+     1770554773.457
+    ],
+    [
+     "6a2fd093",
+     1770551840.023
+    ],
+    [
+     "25ab45e7",
+     1770522768.564
+    ],
+    [
+     "e3a9c864",
+     1770407481.693
+    ],
+    [
+     "9bbc77d2",
+     1770320404.699
+    ],
+    [
+     "cef0c6ea",
+     1770141433.607
+    ],
+    [
+     "9105e453",
+     1770107296.496
+    ],
+    [
+     "b6ea8fdc",
+     1770106917.598
+    ],
+    [
+     "75d1608b",
+     1770030618.168
+    ],
+    [
+     "1dd3d290",
+     1769775865.342
+    ],
+    [
+     "a4c1fca2",
+     1769762298.386
+    ],
+    [
+     "b32c2906",
+     1769762191.293
+    ],
+    [
+     "cef31d9c",
+     1769598207.231
+    ],
+    [
+     "960aa90d",
+     1769598119.162
+    ],
+    [
+     "0b686489",
+     1769598058.574
+    ],
+    [
+     "2f6ffb09",
+     1769501415.973
+    ],
+    [
+     "d4cf0771",
+     1769459488.242
+    ],
+    [
+     "56a9735b",
+     1769440350.366
+    ],
+    [
+     "a7b021a0",
+     1769440268.161
+    ],
+    [
+     "5a369840",
+     1769439767.258
+    ],
+    [
+     "1bdbec12",
+     1769431852.099
+    ],
+    [
+     "bc7cfcab",
+     1769333131.88
+    ],
+    [
+     "fc5a80aa",
+     1769116269.285
+    ],
+    [
+     "038a806c",
+     1769077565.049
+    ],
+    [
+     "fe00aeb6",
+     1768231397.886
+    ],
+    [
+     "7afd2f14",
+     1768219914.047
+    ],
+    [
+     "9fa20008",
+     1768051197.996
+    ],
+    [
+     "8a86c8a0",
+     1767880450.977
+    ],
+    [
+     "406e8607",
+     1767878451.935
+    ],
+    [
+     "000ece2b",
+     1767875971.599
+    ],
+    [
+     "d50a386f",
+     1767862835.308
+    ],
+    [
+     "41128196",
+     1767862165.04
+    ],
+    [
+     "d777cba1",
+     1767710062.126
+    ],
+    [
+     "63bf0c18",
+     1767559181.016
+    ],
+    [
+     "78aaab82",
+     1767555294.4
+    ],
+    [
+     "145f5b24",
+     1767555173.986
+    ],
+    [
+     "a8ca751f",
+     1767545135.091
+    ],
+    [
+     "16d59010",
+     1767168049.017
+    ],
+    [
+     "a221550a",
+     1767115878.543
+    ],
+    [
+     "aae59f58",
+     1767095610.667
+    ],
+    [
+     "d7a9fc26",
+     1767094067.797
+    ],
+    [
+     "4413a080",
+     1767025454.124
+    ],
+    [
+     "210ab300",
+     1767011351.911
+    ],
+    [
+     "930b2b83",
+     1767010921.009
+    ],
+    [
+     "6d6b36b5",
+     1767006527.895
+    ],
+    [
+     "184c33f6",
+     1767006021.255
+    ],
+    [
+     "2dfeb9d0",
+     1767005712.995
+    ],
+    [
+     "699e7176",
+     1767005035.133
+    ],
+    [
+     "e8169d13",
+     1767003078.834
+    ],
+    [
+     "25d6eb58",
+     1766958985.166
+    ],
+    [
+     "ae36c121",
+     1766824322.908
+    ],
+    [
+     "c3f7103f",
+     1766817153.865
+    ],
+    [
+     "3671c500",
+     1766566403.263
+    ],
+    [
+     "d22ebf8d",
+     1766357284.913
+    ],
+    [
+     "f2a597c7",
+     1766352571.073
+    ],
+    [
+     "62bd4544",
+     1766237306.544
+    ],
+    [
+     "a73b6ed5",
+     1766229876.635
+    ],
+    [
+     "72a53226",
+     1766224264.08
+    ],
+    [
+     "6400469f",
+     1766216628.612
+    ],
+    [
+     "dcc79c6e",
+     1766181835.007
+    ],
+    [
+     "a65e4d51",
+     1766177477.965
+    ],
+    [
+     "6776393d",
+     1766164774.923
+    ],
+    [
+     "4c325fe3",
+     1766163942.946
+    ],
+    [
+     "2cdf4d28",
+     1766161822.019
+    ],
+    [
+     "dce8eaa1",
+     1766154823.759
+    ],
+    [
+     "cf60a48e",
+     1766149894.1
+    ],
+    [
+     "bf879408",
+     1766149689.414
+    ],
+    [
+     "49540556",
+     1766145008.908
+    ],
+    [
+     "72a117d8",
+     1766142003.638
+    ],
+    [
+     "dbe8b979",
+     1766078193.593
+    ],
+    [
+     "59f2a5de",
+     1766076808.263
+    ],
+    [
+     "ee2e522f",
+     1766069310.615
+    ],
+    [
+     "355c8f27",
+     1766062178.324
+    ],
+    [
+     "18845686",
+     1765965811.752
+    ],
+    [
+     "14f22127",
+     1765903852.059
+    ],
+    [
+     "41dd10ef",
+     1765902901.054
+    ],
+    [
+     "f3e298f6",
+     1764789939.606
+    ],
+    [
+     "f73ddc9a",
+     1764783047.628
+    ],
+    [
+     "eb63789c",
+     1764770683.265
+    ],
+    [
+     "04018a1b",
+     1764763848.857
+    ],
+    [
+     "e2868a6c",
+     1764754546.575
+    ],
+    [
+     "f9bc5af9",
+     1764337010.445
+    ],
+    [
+     "ceddac46",
+     1764331546.065
+    ],
+    [
+     "b8db90af",
+     1764320537.332
+    ],
+    [
+     "9a351e9d",
+     1764232592.388
+    ],
+    [
+     "9883d901",
+     1764199036.84
+    ],
+    [
+     "1e686460",
+     1764196305.901
+    ],
+    [
+     "2d831d16",
+     1764150684.935
+    ],
+    [
+     "e30423a5",
+     1763927932.948
+    ],
+    [
+     "189b4c03",
+     1762349991.789
+    ],
+    [
+     "686da313",
+     1762349483.261
+    ],
+    [
+     "8ed4e1ec",
+     1761757179.56
+    ],
+    [
+     "f86d95cd",
+     1761757119.824
+    ],
+    [
+     "311737fc",
+     1761672919.211
+    ],
+    [
+     "f50ab938",
+     1761670476.992
+    ],
+    [
+     "f80b5398",
+     1761664687.823
+    ],
+    [
+     "2ca86f93",
+     1761664681.912
+    ],
+    [
+     "0829c518",
+     1761453345.297
+    ],
+    [
+     "ca28de17",
+     1761453196.721
+    ],
+    [
+     "4c8c2b64",
+     1761415097.389
+    ],
+    [
+     "87bde424",
+     1761226019.716
+    ],
+    [
+     "4ff436f8",
+     1761211544.506
+    ],
+    [
+     "fbb3254f",
+     1760686638.159
+    ],
+    [
+     "135eb370",
+     1760526925.655
+    ],
+    [
+     "dca4763e",
+     1760354506.297
+    ],
+    [
+     "844e926d",
+     1760135882.901
+    ],
+    [
+     "a007f7af",
+     1760132508.275
+    ],
+    [
+     "aa0df57a",
+     1760128925.513
+    ],
+    [
+     "54e32afb",
+     1760125720.276
+    ],
+    [
+     "91b9d374",
+     1760107353.537
+    ],
+    [
+     "5c00e95c",
+     1759751125.636
+    ],
+    [
+     "4f72d967",
+     1759591280.078
+    ],
+    [
+     "97dea8ea",
+     1759591244.326
+    ],
+    [
+     "fc824a24",
+     1759591071.863
+    ],
+    [
+     "abc1313c",
+     1759503310.017
+    ],
+    [
+     "df94e3f9",
+     1759480708.502
+    ],
+    [
+     "67926e71",
+     1759443520.196
+    ],
+    [
+     "bbfccebe",
+     1759440462.406
+    ],
+    [
+     "620a1948",
+     1759437670.836
+    ],
+    [
+     "5110364a",
+     1759436886.113
+    ],
+    [
+     "55780f27",
+     1759436623.177
+    ],
+    [
+     "2469f71d",
+     1759436286.404
+    ],
+    [
+     "a303edf3",
+     1759435525.009
+    ],
+    [
+     "10dbe57a",
+     1759435056.246
+    ],
+    [
+     "313bbcc6",
+     1758800255.648
+    ],
+    [
+     "f0c5f311",
+     1758716442.818
+    ],
+    [
+     "d60fd927",
+     1758629904.32
+    ],
+    [
+     "baf460b6",
+     1758477454.61
+    ],
+    [
+     "11b53c81",
+     1758461752.988
+    ],
+    [
+     "731adc5e",
+     1758282552.114
+    ],
+    [
+     "d286c178",
+     1758224200.993
+    ],
+    [
+     "ff469cb3",
+     1758213742.961
+    ],
+    [
+     "cd0e2391",
+     1758192960.722
+    ],
+    [
+     "7b66a734",
+     1758186441.754
+    ],
+    [
+     "87591b28",
+     1758122608.64
+    ],
+    [
+     "f0ce3b44",
+     1758113530.796
+    ],
+    [
+     "90e53c9e",
+     1758037997.086
+    ],
+    [
+     "25743fd0",
+     1757969597.469
+    ],
+    [
+     "74459d36",
+     1757544257.87
+    ],
+    [
+     "971694e3",
+     1757542793.779
+    ],
+    [
+     "03ee3825",
+     1757542646.157
+    ],
+    [
+     "74363830",
+     1757541212.932
+    ],
+    [
+     "9f0cebe1",
+     1757539630.332
+    ],
+    [
+     "c2cf1d90",
+     1757536893.795
+    ],
+    [
+     "5bcae2f6",
+     1757535372.054
+    ],
+    [
+     "4ae1db73",
+     1757525074.984
+    ],
+    [
+     "b477cf49",
+     1757524575.276
+    ],
+    [
+     "dffd9716",
+     1757519849.611
+    ],
+    [
+     "db831c91",
+     1757487991.36
+    ],
+    [
+     "53762194",
+     1757085190.755
+    ],
+    [
+     "579cad3a",
+     1756890032.682
+    ],
+    [
+     "b11ef15a",
+     1756883200.243
+    ],
+    [
+     "fd17f2c8",
+     1756847316.825
+    ],
+    [
+     "7749e383",
+     1756827891.406
+    ],
+    [
+     "c6e7de45",
+     1756807177.659
+    ],
+    [
+     "c9a7b5d9",
+     1756806878.371
+    ],
+    [
+     "5727e79e",
+     1756798876.346
+    ],
+    [
+     "3179c707",
+     1756498316.667
+    ],
+    [
+     "49a4611c",
+     1756086030.824
+    ],
+    [
+     "0a18012b",
+     1756084969.042
+    ],
+    [
+     "9c461224",
+     1756084665.114
+    ],
+    [
+     "80f620be",
+     1755446520.077
+    ],
+    [
+     "cd0b75c4",
+     1755445761.101
+    ],
+    [
+     "bfd31730",
+     1755440402.491
+    ],
+    [
+     "297de15a",
+     1755435762.144
+    ],
+    [
+     "9d8a9e47",
+     1755414926.178
+    ],
+    [
+     "595c0a0c",
+     1755409603.551
+    ],
+    [
+     "75e01c8c",
+     1755383264.793
+    ],
+    [
+     "23e239b7",
+     1755364658.812
+    ],
+    [
+     "50de3b91",
+     1755361284.172
+    ],
+    [
+     "74a7e1bf",
+     1755178287.169
+    ],
+    [
+     "5a99fb66",
+     1754232096.014
+    ],
+    [
+     "b2668bd6",
+     1753884572.011
+    ],
+    [
+     "92d66281",
+     1753884535.241
+    ],
+    [
+     "46223e74",
+     1753874162.973
+    ],
+    [
+     "a77e5754",
+     1753866166.72
+    ],
+    [
+     "9de290f0",
+     1753819971.261
+    ],
+    [
+     "616268ee",
+     1753810167.686
+    ],
+    [
+     "2aa19017",
+     1753810120.983
+    ],
+    [
+     "4abf688b",
+     1753519084.01
+    ],
+    [
+     "b1530c2e",
+     1753470205.35
+    ],
+    [
+     "744a7eb4",
+     1753464158.768
+    ],
+    [
+     "dec0d38f",
+     1753449627.624
+    ],
+    [
+     "825fbf27",
+     1753443477.873
+    ],
+    [
+     "1e0ea5ec",
+     1753375093.981
+    ],
+    [
+     "93364575",
+     1753370277.221
+    ],
+    [
+     "bcc3f30c",
+     1753359144.072
+    ],
+    [
+     "b3821bb6",
+     1753351918.66
+    ],
+    [
+     "915ec640",
+     1753314439.01
+    ],
+    [
+     "29387f1f",
+     1753296952.396
+    ],
+    [
+     "3227f6e7",
+     1753294980.1
+    ],
+    [
+     "9fe3f60d",
+     1753290859.334
+    ],
+    [
+     "aea54103",
+     1753113669.838
+    ],
+    [
+     "f5f747da",
+     1753097255.99
+    ],
+    [
+     "eb35b710",
+     1752859102.921
+    ],
+    [
+     "e276f959",
+     1752856963.862
+    ],
+    [
+     "bda80640",
+     1750982245.528
+    ],
+    [
+     "82375073",
+     1750977490.852
+    ],
+    [
+     "e860b29f",
+     1750975561.926
+    ],
+    [
+     "c3774b4c",
+     1749220737.489
+    ],
+    [
+     "dc2b3a07",
+     1749219892.537
+    ],
+    [
+     "9e0e9799",
+     1749218987.934
+    ],
+    [
+     "ed4d1c46",
+     1748522646.064
+    ],
+    [
+     "a9dcff5f",
+     1748427068.074
+    ],
+    [
+     "f32f327d",
+     1748426992.403
+    ]
+   ]
+  },
+  {
+   "context": "#bb9c2905",
+   "archived": true,
+   "pages": [
+    {
+     "offset": 0,
+     "n": 0,
+     "total": 0,
+     "limitField": 100,
+     "offsetField": 0,
+     "overlapIndex": null,
+     "appended": 0,
+     "alreadySeen": 0,
+     "first": null,
+     "last": null
+    }
+   ],
+   "requests": 1,
+   "totalFieldValues": [
+    0
+   ],
+   "totalMatchesListed": true,
+   "shiftsDetected": 0,
+   "order": {
+    "items": 0,
+    "unique": 0,
+    "duplicates": 0,
+    "adjacentTiePairs": 0,
+    "itemsInTies": 0,
+    "outOfOrderPairs": 0,
+    "outOfOrderSamples": [],
+    "missingTime": 0,
+    "nonIncreasing": true
+   },
+   "boundaries": [],
+   "fractionalUpdateTimes": 0,
+   "projectFields": {
+    "gizmoIdNonNull": 0,
+    "gizmoIdProjectPrefix": 0,
+    "templateIdNonNull": 0,
+    "templateIdProjectPrefix": 0,
+    "gizmoTypeValues": [],
+    "isArchivedTrue": 0,
+    "workspaceIdNonNull": 0
+   },
+   "itemKeys": {},
+   "sequence": []
+  }
+ ],
+ "projects": [
+  {
+   "context": "#bb9c2905",
+   "sidebarPages": [
+    {
+     "status": 200,
+     "n": 3,
+     "keys": [
+      "items",
+      "cursor"
+     ],
+     "hasCursor": false,
+     "itemKeys": [
+      "gizmo",
+      "conversations"
+     ]
+    }
+   ],
+   "projects": [
+    {
+     "id": "#9395e126",
+     "embedded": 1,
+     "embeddedHasCursor": false,
+     "convWrapperKeys": [
+      "items",
+      "cursor"
+     ],
+     "pages": [],
+     "conversations": 1,
+     "absentFromMain": 0,
+     "order": {
+      "items": 1,
+      "unique": 1,
+      "duplicates": 0,
+      "adjacentTiePairs": 0,
+      "itemsInTies": 0,
+      "outOfOrderPairs": 0,
+      "outOfOrderSamples": [],
+      "missingTime": 0,
+      "nonIncreasing": true,
+      "newest": 1788246379.341,
+      "oldest": 1788246379.341
+     },
+     "complete": true
+    },
+    {
+     "id": "#830a65a5",
+     "embedded": 2,
+     "embeddedHasCursor": false,
+     "convWrapperKeys": [
+      "items",
+      "cursor"
+     ],
+     "pages": [],
+     "conversations": 2,
+     "absentFromMain": 0,
+     "order": {
+      "items": 2,
+      "unique": 2,
+      "duplicates": 0,
+      "adjacentTiePairs": 0,
+      "itemsInTies": 0,
+      "outOfOrderPairs": 0,
+      "outOfOrderSamples": [],
+      "missingTime": 0,
+      "nonIncreasing": true,
+      "newest": 1757085190.755,
+      "oldest": 1756084665.114
+     },
+     "complete": true
+    },
+    {
+     "id": "#257c9242",
+     "embedded": 3,
+     "embeddedHasCursor": false,
+     "convWrapperKeys": [
+      "items",
+      "cursor"
+     ],
+     "pages": [],
+     "conversations": 3,
+     "absentFromMain": 0,
+     "order": {
+      "items": 3,
+      "unique": 3,
+      "duplicates": 0,
+      "adjacentTiePairs": 0,
+      "itemsInTies": 0,
+      "outOfOrderPairs": 0,
+      "outOfOrderSamples": [],
+      "missingTime": 0,
+      "nonIncreasing": true,
+      "newest": 1770561090.706,
+      "oldest": 1750977490.852
+     },
+     "complete": true
+    }
+   ],
+   "perProjectEndpointWorks": null,
+   "projectCount": 3,
+   "projectConversations": 6,
+   "projectConversationsAbsentFromMain": 0,
+   "projectConversationsPresentInMain": 6,
+   "allProjectsComplete": true,
+   "mainItemsTaggedAsProject": 6,
+   "mainProjectTaggedNotInProjectListings": 0
+  }
+ ],
+ "outcome": "ok",
+ "requestCount": 8,
+ "blockedLogoutRequests": [],
+ "pageRequestsTail": [
+  {
+   "at": "2026-10-22T02:22:38.674Z",
+   "method": "GET",
+   "url": "chatgpt.com/api/auth/session",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:22:43.320Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/accounts/check/v4-2023-04-27",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:22:46.279Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/conversations?offset=0&limit=100&order=updated",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:22:48.476Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/conversations?offset=99&limit=100&order=updated",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:22:51.453Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/conversations?offset=198&limit=100&order=updated",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:22:53.098Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/conversations?offset=297&limit=100&order=updated",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:22:55.344Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/conversations?offset=0&limit=100&order=updated&is_archived=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:22:57.993Z",
+   "method": "GET",
+   "url": "chatgpt.com/backend-api/gizmos/snorlax/sidebar?conversations_per_gizmo=5&limit=20&owned_only=false",
+   "status": 200,
+   "type": "xhr"
+  }
+ ]
+}

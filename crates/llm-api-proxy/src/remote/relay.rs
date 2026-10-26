@@ -1,0 +1,1405 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The device relay: the device side of a remote-proxy launch
+//! (`specs/Remote-LLM-Proxy-Launch.md` § Client side; decisions Q6, Q8 and Q15 of
+//! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
+//!
+//! `llm-api-proxy raw-tls-mitm-launch --remote-proxy URL ...` binds a loopback
+//! listener that the agent reaches through `HTTPS_PROXY`, and starts the agent
+//! with that variable and the process-scoped trust environment pointing at the
+//! remote proxy's verified CA certificate. The relay itself:
+//!
+//! - **holds no CA and terminates no TLS.** It speaks plain HTTP proxy
+//!   (`CONNECT`, RFC 9110 §9.3.6) to the agent on loopback and forwards the
+//!   tunnel's bytes unchanged; the agent's TLS session ends at the remote
+//!   proxy, which intercepts it with a leaf signed by its name-constrained CA.
+//! - **adds the device credential itself.** For a provider host (one of
+//!   [`ah_domain_types::remote_proxy_intercept_hosts`], the same set the
+//!   remote route table and the CA's name constraints come from) it opens a
+//!   TLS connection to the remote proxy that trusts **only** the verified CA,
+//!   and sends `CONNECT host:port` with
+//!   `Proxy-Authorization: Basic base64(capture_session_id:token)` (Q15). Any
+//!   `Proxy-Authorization` the agent sent is dropped, never forwarded. The
+//!   agent never holds the token: not in its environment, its argv or any file
+//!   (Q6). Google's OAuth and API hosts
+//!   ([`ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS`]) are forwarded
+//!   only when the launcher names them (`--remote-proxy-session-host`), for
+//!   a session whose placeholder login needs them (decision Q32).
+//! - **tunnels every other `CONNECT` target locally** (Q8): the remote proxy
+//!   refuses non-provider targets, so the agent's other HTTPS traffic must not
+//!   traverse it.
+//! - **serves nothing else.** A request that is not `CONNECT` is answered
+//!   `405` (`remote_relay_connect_only`).
+//!
+//! A **guest relay** ([`DeviceRelay::bind_for_guest`]; RLP-AREQ5,
+//! `specs/Remote-LLM-Proxy-Launch.md` § Devcontainer and VM guests, decisions
+//! Q63-Q66) is the same relay run by `ah` on the host for one devcontainer or
+//! VM guest session, with no child: the guest dials it over its executor's
+//! channel to the host's loopback, and every request must present the
+//! session's [`GuestAccessKey`] ([`guest_proxy_env`]). Its
+//! [`RelayHandle`] ends the listener and every tunnel when the session ends.
+//!
+//! The credential reaches the relay through a pipe: a named pipe the launcher
+//! fills before it starts the relay ([`create_credential_fifo`],
+//! [`read_credential_fifo`]). An argument or an environment variable would be
+//! readable by every process of the same user (`/proc/<pid>/cmdline`,
+//! `/proc/<pid>/environ`), the agent included. The relay drains the pipe and
+//! unlinks it before the agent starts, so the agent can neither open nor read
+//! it.
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ah_config_types::llm_proxy::LlmProxyUrl;
+use base64::Engine as _;
+use serde::Deserialize;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::crypto::aws_lc_rs;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+use super::ca::{self, PublicName};
+
+/// The largest credential payload accepted on the credential pipe.
+pub const MAX_CREDENTIAL_BYTES: usize = 4096;
+
+/// The largest token accepted (the remote listener refuses longer
+/// `Proxy-Authorization` values anyway).
+const MAX_TOKEN_BYTES: usize = 1024;
+
+/// The largest request or response head the relay reads.
+const MAX_HEAD_BYTES: usize = 16 * 1024;
+
+/// The largest error body relayed from the remote proxy to the agent.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+/// How long a peer may take to send a head, and a dial or handshake may take.
+const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The file the verified CA certificate is copied to in the launch's output
+/// directory. The agent's trust environment points at this copy, so a change
+/// to the device's cache after the check cannot change what the agent trusts.
+pub const REMOTE_CA_FILE_NAME: &str = "remote-proxy-ca.pem";
+
+/// Hosts the agent reaches without any proxy (`NO_PROXY`).
+const NO_PROXY_HOSTS: &str = "localhost,127.0.0.1,::1";
+
+/// Every way the relay fails. No variant carries the token.
+#[derive(Debug, thiserror::Error)]
+pub enum RelayError {
+    /// The credential pipe could not be read or held an invalid payload.
+    #[error("device relay credential: {0}")]
+    Credential(String),
+    /// The remote proxy's CA certificate is not the verified one.
+    #[error("remote proxy CA certificate {path}: {detail}")]
+    Ca {
+        /// The certificate file.
+        path: PathBuf,
+        /// What was wrong.
+        detail: String,
+    },
+    /// The launch configuration is invalid.
+    #[error("device relay: {0}")]
+    Invalid(String),
+    /// An I/O failure.
+    #[error("device relay I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// The device credential the relay presents: the capture session it opened
+/// and the device token. `Debug` never shows either value.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayCredential {
+    capture_session_id: String,
+    token: String,
+}
+
+impl std::fmt::Debug for RelayCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RelayCredential(<redacted>)")
+    }
+}
+
+/// The wire form of the credential pipe's payload.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CredentialPayload {
+    capture_session_id: String,
+    token: String,
+}
+
+impl RelayCredential {
+    /// A credential for `capture_session_id` and `token`.
+    ///
+    /// The capture session id becomes the `Basic` user name, so it must not
+    /// contain `:` (RFC 7617 §2); it is 1-128 characters of
+    /// `[A-Za-z0-9-_.]` (the proxy issues UUIDs). The token is 1-1024
+    /// printable ASCII characters without whitespace.
+    pub fn new(capture_session_id: String, token: String) -> Result<Self, RelayError> {
+        let id_ok = !capture_session_id.is_empty()
+            && capture_session_id.len() <= 128
+            && capture_session_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        if !id_ok {
+            return Err(RelayError::Credential(
+                "the capture session id must be 1-128 characters of letters, digits, '-', '_' \
+                 and '.'"
+                    .to_string(),
+            ));
+        }
+        let token_ok = !token.is_empty()
+            && token.len() <= MAX_TOKEN_BYTES
+            && token.bytes().all(|byte| byte.is_ascii_graphic());
+        if !token_ok {
+            return Err(RelayError::Credential(
+                "the device token must be 1-1024 printable characters without whitespace"
+                    .to_string(),
+            ));
+        }
+        Ok(Self {
+            capture_session_id,
+            token,
+        })
+    }
+
+    /// Parse the credential pipe's payload:
+    /// `{"capture_session_id": "...", "token": "..."}`.
+    pub fn parse(payload: &[u8]) -> Result<Self, RelayError> {
+        if payload.len() > MAX_CREDENTIAL_BYTES {
+            return Err(RelayError::Credential(format!(
+                "the payload exceeds {MAX_CREDENTIAL_BYTES} bytes"
+            )));
+        }
+        // The serde error is dropped: it could quote the payload.
+        let parsed: CredentialPayload = serde_json::from_slice(payload).map_err(|_| {
+            RelayError::Credential(
+                "the payload is not {\"capture_session_id\", \"token\"} JSON".to_string(),
+            )
+        })?;
+        Self::new(parsed.capture_session_id, parsed.token)
+    }
+
+    /// The capture session id (not secret on its own: the proxy binds it to
+    /// the device and the token).
+    pub fn capture_session_id(&self) -> &str {
+        &self.capture_session_id
+    }
+
+    /// The `Proxy-Authorization` value: `Basic base64(id:token)` (Q15).
+    fn proxy_authorization(&self) -> String {
+        let pair = format!("{}:{}", self.capture_session_id, self.token);
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(pair)
+        )
+    }
+}
+
+/// The prefix of the private directory a credential FIFO is created in.
+pub const CREDENTIAL_FIFO_DIR_PREFIX: &str = ".relay-credential-";
+
+/// The FIFO's file name inside that directory.
+pub const CREDENTIAL_FIFO_NAME: &str = "credential";
+
+/// How long the relay waits for the credential to arrive in the FIFO.
+#[cfg(unix)]
+const CREDENTIAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The launcher's half of the credential hand-off: a named pipe (FIFO),
+/// already holding the payload, that the relay drains and unlinks before it
+/// starts the agent.
+///
+/// `parent` is the launch's output directory, which every launch substrate
+/// makes visible to the relay at the same path (the Linux namespace sandbox
+/// bind-mounts it; the macOS sandbox profile allows it). A fresh `0700`
+/// directory is created in it and the FIFO (`0600`) inside, so no other user
+/// can reach it. Returns the FIFO's path, for the relay's
+/// `--remote-proxy-credential-fifo`.
+///
+/// Why a pre-filled FIFO and not an inherited descriptor: the Linux sandbox
+/// marks every descriptor above stderr close-on-exec before it starts the
+/// relay (`sandbox-core`'s `mark_inherited_fds_cloexec`), and the macOS
+/// sandbox launcher applies its profile to the launcher and `exec`s, so no
+/// single descriptor-passing scheme survives every substrate. A pipe's
+/// contents exist only in the kernel's pipe buffer, never on disk.
+///
+/// The payload stays in the pipe buffer only while some descriptor of the
+/// pipe is open, so this function opens the FIFO read-write itself, writes
+/// the payload, and **keeps that descriptor open for the rest of this
+/// process's life** (it is deliberately leaked). On macOS the descriptor is
+/// left inheritable, because the sandbox launcher `exec`s into the relay and
+/// a close-on-exec descriptor would take the payload with it; the relay
+/// drains the pipe before it starts the agent, so an agent that inherits the
+/// descriptor finds the pipe empty and its name unlinked. Elsewhere it is
+/// close-on-exec, so nothing this process spawns inherits it.
+///
+/// The payload is a few hundred bytes, far below any pipe buffer (POSIX
+/// guarantees `PIPE_BUF` >= 512 bytes written atomically; Linux and macOS
+/// buffer at least 16 KiB), so the write never blocks.
+#[cfg(unix)]
+pub fn create_credential_fifo(
+    parent: &Path,
+    capture_session_id: &str,
+    token: &str,
+) -> std::io::Result<PathBuf> {
+    use std::ffi::CString;
+    use std::io::Write as _;
+    use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::DirBuilderExt as _;
+
+    // Validate before anything is created.
+    RelayCredential::new(capture_session_id.to_string(), token.to_string()).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let dir = parent.join(format!(
+        "{CREDENTIAL_FIFO_DIR_PREFIX}{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let fifo = dir.join(CREDENTIAL_FIFO_NAME);
+    let c_path = CString::new(fifo.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    // SAFETY: `mkfifo` reads a NUL-terminated path.
+    if unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut flags = libc::O_RDWR | libc::O_NOFOLLOW;
+    if !cfg!(target_os = "macos") {
+        flags |= libc::O_CLOEXEC;
+    }
+    // SAFETY: `open` reads a NUL-terminated path; O_RDWR on a FIFO never
+    // blocks (it is its own reader and writer).
+    let raw = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` was just opened and is owned here.
+    let mut holder = unsafe { std::fs::File::from_raw_fd(raw) };
+    let mut payload =
+        serde_json::json!({ "capture_session_id": capture_session_id, "token": token }).to_string();
+    payload.push('\n');
+    let written = holder.write_all(payload.as_bytes());
+    // SAFETY: zeros keep the string valid UTF-8; this scrubs the copy of the
+    // token before it is freed.
+    unsafe { payload.as_bytes_mut() }.iter_mut().for_each(|byte| *byte = 0);
+    written?;
+    // Kept open for this process's lifetime (see above).
+    let _ = holder.into_raw_fd();
+    Ok(fifo)
+}
+
+/// Read the credential from the FIFO the launcher created
+/// ([`create_credential_fifo`]), then unlink it and its directory.
+///
+/// The FIFO must be a FIFO (not a symlink) owned by this user with no group
+/// or other permission bits, in a directory owned by this user with none
+/// either; it is opened without following links and must be the same file
+/// after opening. Its name is unlinked as soon as it is open, so nothing
+/// started afterwards — the agent included — can open it. The payload is one
+/// JSON line of at most [`MAX_CREDENTIAL_BYTES`]; a pipe that stays empty for
+/// 30 seconds, or ends before a full line, fails the launch.
+#[cfg(unix)]
+pub async fn read_credential_fifo(path: &Path) -> Result<RelayCredential, RelayError> {
+    use std::ffi::CString;
+    use std::io::Read as _;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let refuse = |detail: &str| RelayError::Credential(format!("{}: {detail}", path.display()));
+    // SAFETY: `geteuid` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let meta = std::fs::symlink_metadata(path).map_err(|error| refuse(&error.to_string()))?;
+    if !meta.file_type().is_fifo() {
+        return Err(refuse("not a FIFO"));
+    }
+    if meta.uid() != euid || meta.mode() & 0o077 != 0 {
+        return Err(refuse(
+            "must be owned by this user with no group or other access",
+        ));
+    }
+    let dir = path.parent().ok_or_else(|| refuse("has no parent directory"))?;
+    let dir_meta = std::fs::symlink_metadata(dir).map_err(|error| refuse(&error.to_string()))?;
+    if !dir_meta.is_dir() || dir_meta.uid() != euid || dir_meta.mode() & 0o077 != 0 {
+        return Err(refuse(
+            "its directory must be owned by this user with no group or other access",
+        ));
+    }
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| refuse("NUL in path"))?;
+    // SAFETY: `open` reads a NUL-terminated path. O_NONBLOCK keeps the open
+    // from waiting for a writer.
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return Err(refuse(&std::io::Error::last_os_error().to_string()));
+    }
+    // SAFETY: `raw` was just opened and is owned here.
+    let mut fifo = unsafe { std::fs::File::from_raw_fd(raw) };
+    let opened = fifo.metadata().map_err(|error| refuse(&error.to_string()))?;
+    if opened.dev() != meta.dev() || opened.ino() != meta.ino() {
+        return Err(refuse("was replaced while it was opened"));
+    }
+    // Unlink at once: from here on nothing can open it by name.
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir(dir);
+
+    let deadline = tokio::time::Instant::now() + CREDENTIAL_READ_TIMEOUT;
+    let mut payload = Vec::new();
+    let mut chunk = [0_u8; 512];
+    let result = loop {
+        if let Some(end) = payload.iter().position(|byte| *byte == b'\n') {
+            break RelayCredential::parse(&payload[..end]);
+        }
+        if payload.len() > MAX_CREDENTIAL_BYTES {
+            break Err(refuse("the payload is too large"));
+        }
+        match fifo.read(&mut chunk) {
+            Ok(0) => break Err(refuse("the pipe ended before the credential was complete")),
+            Ok(read) => payload.extend_from_slice(&chunk[..read]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if tokio::time::Instant::now() >= deadline {
+                    break Err(refuse("no credential arrived within 30 seconds"));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => break Err(refuse(&error.to_string())),
+        }
+    };
+    chunk.iter_mut().for_each(|byte| *byte = 0);
+    payload.iter_mut().for_each(|byte| *byte = 0);
+    result
+}
+
+/// Read a CA certificate file, check it is the verified one (`sha256`) and
+/// still name-constrained for `proxy_host`, and return its PEM.
+pub fn load_verified_ca(path: &Path, sha256: &str, proxy_host: &str) -> Result<String, RelayError> {
+    let ca_error = |detail: String| RelayError::Ca {
+        path: path.to_path_buf(),
+        detail,
+    };
+    let pem = std::fs::read_to_string(path).map_err(|error| ca_error(error.to_string()))?;
+    let inspected = ca::inspect(&pem).map_err(|error| ca_error(error.to_string()))?;
+    let expected = sha256.trim().to_ascii_lowercase();
+    if inspected.sha256 != expected {
+        return Err(ca_error(format!(
+            "its fingerprint is {}, not the verified {expected}",
+            inspected.sha256
+        )));
+    }
+    let public_name: PublicName =
+        proxy_host.parse().map_err(|error: ca::CaError| ca_error(error.to_string()))?;
+    // `ah` verified this certificate against the server's report (whose
+    // declared public names it checked) and pinned it by fingerprint; the
+    // relay re-checks the same structure with the certificate's own extra
+    // names as the declared ones (`specs/Remote-LLM-Proxy-Trust.md` § Certificate
+    // distribution, decision Q30).
+    let declared = inspected
+        .name_constraints
+        .as_ref()
+        .map(|extension| ca::declared_public_names(&extension.constraints))
+        .unwrap_or_default();
+    ca::require_proxy_ca(&inspected, &public_name, &declared)
+        .map_err(|error| ca_error(error.to_string()))?;
+    Ok(pem)
+}
+
+/// Where the relay forwards provider tunnels, and how it authenticates.
+pub struct RelayTarget {
+    /// The remote proxy's origin.
+    pub url: LlmProxyUrl,
+    /// The verified CA certificate, PEM: the only root trusted for the
+    /// connection to the remote listener.
+    pub ca_pem: String,
+    /// The device credential.
+    pub credential: RelayCredential,
+    /// Where to open the TCP connection to the remote proxy, when that is not
+    /// the URL's own `host:port`. The TLS handshake still verifies the URL's
+    /// host against the verified CA, so this changes the route, never what
+    /// is trusted (like `curl --connect-to`). The launcher sets it for a
+    /// relay in a Linux namespace sandbox: the gateway address
+    /// (`sandbox_core::SLIRP_HOST_ADDR`) for a proxy on the host's loopback,
+    /// and otherwise the address the host resolved the proxy's name to,
+    /// which the sandbox's own resolver may not see (decision Q93).
+    pub dial: Option<SocketAddr>,
+}
+
+/// What the relay shares between connections.
+struct RelayInner {
+    connector: TlsConnector,
+    server_name: ServerName<'static>,
+    remote_authority: String,
+    /// The `Proxy-Authorization` value. Secret: never logged.
+    authorization: String,
+    intercept_hosts: BTreeSet<String>,
+    /// For a guest relay ([`DeviceRelay::bind_for_guest`]), the session's
+    /// guest access key every request must present; `None` for the relay an
+    /// agent on this device is started under.
+    guest_access: Option<GuestAccessKey>,
+}
+
+/// The `Proxy-Authorization` user name a guest presents to its guest relay,
+/// with the session's [`GuestAccessKey`] as the password
+/// (`specs/Remote-LLM-Proxy-Launch.md` § Devcontainer and VM guests, decision
+/// Q64).
+pub const GUEST_PROXY_USER: &str = "ah-guest";
+
+/// The per-session key a devcontainer or VM guest presents to the guest
+/// relay serving its session (decision Q64): 256 random bits, hex-encoded.
+///
+/// It authorises connections to **one** relay listener only. The remote
+/// proxy and the server never see it, so it is useless anywhere but at that
+/// listener, which exists only while the guest session runs. It is not the
+/// device token: a guest holding it can use its session's scope while the
+/// session lives, and nothing more. `Debug` never shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GuestAccessKey(String);
+
+impl std::fmt::Debug for GuestAccessKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GuestAccessKey(<redacted>)")
+    }
+}
+
+impl GuestAccessKey {
+    /// A fresh key from the operating system's secure random source.
+    pub fn generate() -> Result<Self, RelayError> {
+        let mut bytes = [0_u8; 32];
+        aws_lc_rs::default_provider()
+            .secure_random
+            .fill(&mut bytes)
+            .map_err(|_| RelayError::Invalid("no secure random source".to_string()))?;
+        Ok(Self(hex::encode(bytes)))
+    }
+
+    /// The key, for the guest's proxy URL only.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `header`, a `Proxy-Authorization` value, presents this key as
+    /// `Basic base64(ah-guest:<key>)`. The comparison takes the same time
+    /// wherever the presented key first differs.
+    fn admits(&self, header: &str) -> bool {
+        let Some(encoded) = header
+            .trim()
+            .split_once(' ')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+            .map(|(_, encoded)| encoded.trim())
+        else {
+            return false;
+        };
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+            return false;
+        };
+        let expected = format!("{GUEST_PROXY_USER}:{}", self.0);
+        decoded.len() == expected.len()
+            && decoded
+                .iter()
+                .zip(expected.as_bytes())
+                .fold(0_u8, |diff, (left, right)| diff | (left ^ right))
+                == 0
+    }
+}
+
+/// The loopback relay listener (see the module documentation).
+pub struct DeviceRelay {
+    listener: TcpListener,
+    inner: Arc<RelayInner>,
+}
+
+/// A relay serving in the background ([`DeviceRelay::spawn`]). Dropping it,
+/// or [`RelayHandle::shutdown`], closes the listener and ends every tunnel it
+/// carries, so nothing reaches the session's scope through it afterwards.
+pub struct RelayHandle {
+    addr: SocketAddr,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RelayHandle {
+    /// The address the relay listens on.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Close the listener and every tunnel, and wait until they are gone.
+    pub async fn shutdown(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for RelayHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+impl DeviceRelay {
+    /// Bind the relay on `listen` (a loopback address; port 0 picks one),
+    /// forwarding provider tunnels to `target`. `session_hosts` names the
+    /// session-scoped hosts this session's placeholder login needs
+    /// ([`ah_domain_types::remote_proxy_relay_hosts`]): without them,
+    /// Google's OAuth and API hosts are tunnelled locally like any other
+    /// host, so the processes of a session the proxy serves no Google login
+    /// for keep reaching them with the device's own credentials.
+    pub async fn bind<S: AsRef<str>>(
+        listen: SocketAddr,
+        target: RelayTarget,
+        session_hosts: &[S],
+    ) -> Result<Self, RelayError> {
+        Self::bind_with_hosts(
+            listen,
+            target,
+            ah_domain_types::remote_proxy_relay_hosts(session_hosts)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+        )
+        .await
+    }
+
+    /// A **guest relay** (decision Q63): [`DeviceRelay::bind`] for one
+    /// devcontainer or VM guest session. It admits only requests that present
+    /// `guest_access` ([`GuestAccessKey`], decision Q64) and answers every
+    /// other one `407` (`remote_relay_guest_access_required`). The listener
+    /// is on this host's loopback like any relay: a host-network container
+    /// shares that loopback, and QEMU's user-mode networking reaches it at the
+    /// guest's gateway address.
+    pub async fn bind_for_guest<S: AsRef<str>>(
+        listen: SocketAddr,
+        target: RelayTarget,
+        session_hosts: &[S],
+        guest_access: GuestAccessKey,
+    ) -> Result<Self, RelayError> {
+        Self::bind_inner(
+            listen,
+            target,
+            ah_domain_types::remote_proxy_relay_hosts(session_hosts)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            Some(guest_access),
+        )
+        .await
+    }
+
+    /// [`DeviceRelay::bind`] with an explicit provider host set.
+    pub async fn bind_with_hosts(
+        listen: SocketAddr,
+        target: RelayTarget,
+        intercept_hosts: BTreeSet<String>,
+    ) -> Result<Self, RelayError> {
+        Self::bind_inner(listen, target, intercept_hosts, None).await
+    }
+
+    async fn bind_inner(
+        listen: SocketAddr,
+        target: RelayTarget,
+        intercept_hosts: BTreeSet<String>,
+        guest_access: Option<GuestAccessKey>,
+    ) -> Result<Self, RelayError> {
+        if !listen.ip().is_loopback() {
+            return Err(RelayError::Invalid(format!(
+                "the relay listens on loopback only, not {listen}"
+            )));
+        }
+        let mut roots = RootCertStore::empty();
+        for cert in rustls_pemfile::certs(&mut target.ca_pem.as_bytes()) {
+            let cert = cert.map_err(|error| RelayError::Invalid(format!("CA PEM: {error}")))?;
+            roots
+                .add(cert)
+                .map_err(|error| RelayError::Invalid(format!("CA certificate: {error}")))?;
+        }
+        if roots.is_empty() {
+            return Err(RelayError::Invalid(
+                "the CA PEM holds no certificate".to_string(),
+            ));
+        }
+        let mut config =
+            ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|error| RelayError::Invalid(format!("TLS versions: {error}")))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        // The remote listener speaks HTTP/1.1 only.
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let server_name = ServerName::try_from(target.url.bare_host().to_string())
+            .map_err(|error| RelayError::Invalid(format!("remote proxy host: {error}")))?;
+        let listener = TcpListener::bind(listen).await?;
+        Ok(Self {
+            listener,
+            inner: Arc::new(RelayInner {
+                connector: TlsConnector::from(Arc::new(config)),
+                server_name,
+                remote_authority: match target.dial {
+                    Some(dial) => dial.to_string(),
+                    None => format!("{}:{}", target.url.host(), target.url.port()),
+                },
+                authorization: target.credential.proxy_authorization(),
+                intercept_hosts: intercept_hosts
+                    .into_iter()
+                    .map(|host| host.to_ascii_lowercase())
+                    .collect(),
+                guest_access,
+            }),
+        })
+    }
+
+    /// The bound address.
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    /// Serve connections until the task is dropped. Connections are tasks of
+    /// this one, so dropping it ends every tunnel too, not only the listener.
+    pub async fn run(self) {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let accepted = tokio::select! {
+                accepted = self.listener.accept() => accepted,
+                // Reap finished connections so the set does not grow.
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            };
+            let (stream, peer) = match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    tracing::warn!(%error, "device relay accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let inner = Arc::clone(&self.inner);
+            connections.spawn(async move {
+                if let Err(error) = handle_connection(&inner, stream).await {
+                    tracing::debug!(%peer, %error, "device relay connection ended");
+                }
+            });
+        }
+    }
+
+    /// Serve in the background until the returned handle is dropped or shut
+    /// down.
+    pub fn spawn(self) -> std::io::Result<RelayHandle> {
+        let addr = self.local_addr()?;
+        Ok(RelayHandle {
+            addr,
+            task: Some(tokio::spawn(self.run())),
+        })
+    }
+}
+
+/// The value of header `name` in a request head (the first one), if any.
+fn header_value<'a>(head: &'a [u8], name: &str) -> Option<&'a str> {
+    std::str::from_utf8(head).ok()?.split("\r\n").skip(1).find_map(|line| {
+        let (header, value) = line.split_once(':')?;
+        header.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
+/// One parsed proxy request head.
+struct RequestHead {
+    method: String,
+    target: String,
+}
+
+/// Read one HTTP/1.1 head (through the blank line) from `stream`; any bytes
+/// read past it are returned too.
+async fn read_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut buffer = Vec::with_capacity(1024);
+    let mut chunk = [0_u8; 2048];
+    loop {
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            let rest = buffer.split_off(end + 4);
+            return Ok((buffer, rest));
+        }
+        if buffer.len() > MAX_HEAD_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "head too large",
+            ));
+        }
+        let read = tokio::time::timeout(STEP_TIMEOUT, stream.read(&mut chunk))
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "head timed out"))??;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed before the head ended",
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+}
+
+fn parse_request_head(head: &[u8]) -> Option<RequestHead> {
+    let text = std::str::from_utf8(head).ok()?;
+    let line = text.split("\r\n").next()?;
+    let mut parts = line.split(' ');
+    let method = parts.next()?.to_string();
+    let target = parts.next()?.to_string();
+    let version = parts.next()?;
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
+        return None;
+    }
+    Some(RequestHead { method, target })
+}
+
+/// The host of a `CONNECT` authority (`host:port`, `[v6]:port`), lowercased
+/// and without a trailing dot, and its port.
+fn split_authority(target: &str) -> Option<(String, u16)> {
+    let (host, port) = if let Some(rest) = target.strip_prefix('[') {
+        let (host, after) = rest.split_once(']')?;
+        (host, after.strip_prefix(':')?)
+    } else {
+        target.rsplit_once(':')?
+    };
+    let port: u16 = port.parse().ok().filter(|port| *port != 0)?;
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b':'))
+    {
+        return None;
+    }
+    Some((host, port))
+}
+
+async fn respond<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: &str,
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    respond_with_headers(stream, status, "", code, message).await
+}
+
+/// [`respond`] with extra header lines, each ending in CRLF.
+async fn respond_with_headers<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: &str,
+    extra_headers: &str,
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    let body = serde_json::json!({ "error": code, "message": message }).to_string();
+    let response = format!(
+        "HTTP/1.1 {status}\r\n{extra_headers}content-type: application/json\r\ncontent-length: \
+         {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await
+}
+
+async fn handle_connection(inner: &RelayInner, mut agent: TcpStream) -> std::io::Result<()> {
+    let (head, early) = read_head(&mut agent).await?;
+    let Some(request) = parse_request_head(&head) else {
+        return respond(
+            &mut agent,
+            "400 Bad Request",
+            "remote_relay_bad_request",
+            "not an HTTP/1.1 request",
+        )
+        .await;
+    };
+    // Decision Q64: a guest relay serves only the guest holding its session's
+    // key, checked before anything else is answered. The guest's header is
+    // never forwarded: the relay builds its own `CONNECT` to the proxy.
+    if let Some(key) = &inner.guest_access {
+        if !header_value(&head, "proxy-authorization").is_some_and(|value| key.admits(value)) {
+            tracing::warn!("guest relay: refused a request without the session's guest key");
+            return respond_with_headers(
+                &mut agent,
+                "407 Proxy Authentication Required",
+                "proxy-authenticate: Basic realm=\"agent-harbor-guest-relay\"\r\n",
+                "remote_relay_guest_access_required",
+                "this relay serves one guest session; the session's proxy URL carries its key",
+            )
+            .await;
+        }
+    }
+    if !request.method.eq_ignore_ascii_case("CONNECT") {
+        return respond(
+            &mut agent,
+            "405 Method Not Allowed",
+            "remote_relay_connect_only",
+            "the device relay serves CONNECT only; point the agent at it with HTTPS_PROXY",
+        )
+        .await;
+    }
+    let Some((host, port)) = split_authority(&request.target) else {
+        return respond(
+            &mut agent,
+            "400 Bad Request",
+            "remote_relay_bad_request",
+            "CONNECT needs a host:port target",
+        )
+        .await;
+    };
+    if inner.intercept_hosts.contains(&host) {
+        tracing::debug!(target_host = %host, "device relay: forwarding to the remote proxy");
+        forward_to_remote(inner, agent, &request.target, early).await
+    } else {
+        tracing::debug!(target_host = %host, "device relay: tunnelling locally");
+        tunnel_locally(agent, &host, port, early).await
+    }
+}
+
+/// Test seam: with this variable set to `1` the relay refuses every target
+/// it would tunnel from the device directly (`502`
+/// `remote_relay_tunnel_refused`) instead of dialing it. The real-binary
+/// checks set it so an agent's background traffic to hosts the remote proxy
+/// does not intercept (agy's feature catalog, telemetry and updater) never
+/// leaves the test host. It is not a setting: it only removes a capability,
+/// and the relay still logs every such target ("tunnelling locally").
+pub const REFUSE_LOCAL_TUNNELS_TEST_ENV: &str = "_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS";
+
+/// Q8: a non-provider target is tunnelled from this device directly.
+async fn tunnel_locally(
+    mut agent: TcpStream,
+    host: &str,
+    port: u16,
+    early: Vec<u8>,
+) -> std::io::Result<()> {
+    if std::env::var_os(REFUSE_LOCAL_TUNNELS_TEST_ENV).is_some_and(|value| value == "1") {
+        return respond(
+            &mut agent,
+            "502 Bad Gateway",
+            "remote_relay_tunnel_refused",
+            "this relay tunnels nothing from the device directly (test seam)",
+        )
+        .await;
+    }
+    let dial = tokio::time::timeout(STEP_TIMEOUT, TcpStream::connect((host, port))).await;
+    let mut upstream = match dial {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(_)) | Err(_) => {
+            return respond(
+                &mut agent,
+                "502 Bad Gateway",
+                "remote_relay_tunnel_failed",
+                "the CONNECT target could not be reached",
+            )
+            .await;
+        }
+    };
+    agent.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+    agent.flush().await?;
+    if !early.is_empty() {
+        upstream.write_all(&early).await?;
+    }
+    tokio::io::copy_bidirectional(&mut agent, &mut upstream).await?;
+    Ok(())
+}
+
+/// A provider target goes to the remote proxy, over TLS trusting only the
+/// verified CA, with the relay's own `Proxy-Authorization`.
+async fn forward_to_remote(
+    inner: &RelayInner,
+    mut agent: TcpStream,
+    target: &str,
+    early: Vec<u8>,
+) -> std::io::Result<()> {
+    let unreachable = "the remote LLM proxy could not be reached";
+    let tcp = match tokio::time::timeout(
+        STEP_TIMEOUT,
+        TcpStream::connect(inner.remote_authority.as_str()),
+    )
+    .await
+    {
+        Ok(Ok(tcp)) => tcp,
+        Ok(Err(_)) | Err(_) => {
+            return respond(
+                &mut agent,
+                "502 Bad Gateway",
+                "remote_relay_proxy_unreachable",
+                unreachable,
+            )
+            .await;
+        }
+    };
+    let mut remote = match tokio::time::timeout(
+        STEP_TIMEOUT,
+        inner.connector.connect(inner.server_name.clone(), tcp),
+    )
+    .await
+    {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "device relay: TLS to the remote proxy failed");
+            return respond(
+                &mut agent,
+                "502 Bad Gateway",
+                "remote_relay_proxy_tls_failed",
+                "the remote LLM proxy's certificate is not trusted",
+            )
+            .await;
+        }
+        Err(_) => {
+            return respond(
+                &mut agent,
+                "502 Bad Gateway",
+                "remote_relay_proxy_unreachable",
+                unreachable,
+            )
+            .await;
+        }
+    };
+    let connect = format!(
+        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {}\r\n\r\n",
+        inner.authorization
+    );
+    remote.write_all(connect.as_bytes()).await?;
+    remote.flush().await?;
+    let (head, rest) = match read_head(&mut remote).await {
+        Ok(read) => read,
+        Err(_) => {
+            return respond(
+                &mut agent,
+                "502 Bad Gateway",
+                "remote_relay_proxy_unreachable",
+                "the remote LLM proxy closed the connection",
+            )
+            .await;
+        }
+    };
+    let status = std::str::from_utf8(&head)
+        .ok()
+        .and_then(|text| text.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status != 200 {
+        tracing::warn!(status, "device relay: the remote proxy refused the tunnel");
+        // Relay the refusal (status and the proxy's JSON error) verbatim, so
+        // the agent's diagnostic names the proxy's reason. Nothing in it is
+        // secret: the proxy never echoes the token.
+        agent.write_all(&head).await?;
+        agent.write_all(&rest).await?;
+        let mut body = Vec::new();
+        let _ = tokio::time::timeout(
+            STEP_TIMEOUT,
+            (&mut remote)
+                .take((MAX_ERROR_BODY_BYTES.saturating_sub(rest.len())) as u64)
+                .read_to_end(&mut body),
+        )
+        .await;
+        agent.write_all(&body).await?;
+        agent.flush().await?;
+        return Ok(());
+    }
+    agent.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+    if !rest.is_empty() {
+        agent.write_all(&rest).await?;
+    }
+    agent.flush().await?;
+    if !early.is_empty() {
+        remote.write_all(&early).await?;
+    }
+    tokio::io::copy_bidirectional(&mut agent, &mut remote).await?;
+    Ok(())
+}
+
+/// The proxy variables the agent is started with: `HTTPS_PROXY` (both
+/// spellings) at the relay, and `NO_PROXY` replaced by loopback only, so an
+/// operator's `NO_PROXY` cannot exempt a provider host from the relay.
+pub fn agent_proxy_env(relay: SocketAddr) -> Vec<(&'static str, String)> {
+    let url = format!("http://{relay}");
+    vec![
+        ("HTTPS_PROXY", url.clone()),
+        ("https_proxy", url),
+        ("NO_PROXY", NO_PROXY_HOSTS.to_string()),
+        ("no_proxy", NO_PROXY_HOSTS.to_string()),
+    ]
+}
+
+/// The proxy variables a devcontainer or VM guest's agent is started with
+/// (decision Q63): `HTTPS_PROXY` (both spellings) at the guest relay as the
+/// guest reaches it (`guest_host:port`), carrying the session's
+/// [`GuestAccessKey`] as the proxy URL's credentials (decision Q64), and
+/// `NO_PROXY` replaced by the guest's loopback only.
+pub fn guest_proxy_env(
+    guest_host: &str,
+    port: u16,
+    key: &GuestAccessKey,
+) -> Vec<(&'static str, String)> {
+    let host = if guest_host.contains(':') && !guest_host.starts_with('[') {
+        format!("[{guest_host}]")
+    } else {
+        guest_host.to_string()
+    };
+    let url = format!("http://{GUEST_PROXY_USER}:{}@{host}:{port}", key.expose());
+    vec![
+        ("HTTPS_PROXY", url.clone()),
+        ("https_proxy", url),
+        ("NO_PROXY", NO_PROXY_HOSTS.to_string()),
+        ("no_proxy", NO_PROXY_HOSTS.to_string()),
+    ]
+}
+
+/// Expands the launcher's `--child-env-template` assignments once the relay
+/// address is known.
+pub type ChildEnvExpander =
+    Box<dyn FnOnce(SocketAddr) -> std::io::Result<Vec<(String, String)>> + Send>;
+
+/// One relay launch: the remote proxy, the verified CA, the credential and
+/// the agent command (`raw-tls-mitm-launch --remote-proxy ...`).
+pub struct RelayLaunch {
+    /// The remote proxy's origin.
+    pub remote: LlmProxyUrl,
+    /// The verified CA certificate the launcher checked.
+    pub ca_path: PathBuf,
+    /// Its fingerprint, re-checked here before anything trusts the file.
+    pub ca_sha256: String,
+    /// The device credential, read from the credential pipe.
+    pub credential: RelayCredential,
+    /// Where to dial the remote proxy instead of its URL's `host:port`
+    /// ([`RelayTarget::dial`]).
+    pub dial: Option<SocketAddr>,
+    /// The launch's output directory (`launcher.json`, the CA copy, the
+    /// augmented bundle, child logs).
+    pub out_dir: PathBuf,
+    /// The loopback address the relay binds.
+    pub listen: std::net::IpAddr,
+    /// Which trust variables the agent gets.
+    pub trust: crate::trust_env::TrustEnvFlags,
+    /// Extra child environment assignments.
+    pub child_env: ChildEnvExpander,
+    /// Inherit the child's stdio instead of writing it to the output dir.
+    pub inherit_child_stdio: bool,
+    /// Strip `AH_CMDTRACE_SKIP_REWRITE` from the child, as the local launch
+    /// does for native agents.
+    pub strip_cmdtrace_skip_guard: bool,
+    /// The session-scoped hosts the session's placeholder login needs
+    /// (`--remote-proxy-session-host`; [`DeviceRelay::bind`]).
+    pub session_hosts: Vec<String>,
+    /// The agent command and its arguments.
+    pub command: Vec<String>,
+}
+
+/// Run one relay launch: verify the CA file, bind the relay, start the agent
+/// pointed at it, and return the agent's exit code once it exits.
+///
+/// Nothing the agent can read holds the credential: it is not in the child's
+/// environment or argv, and nothing written to `out_dir` contains it.
+pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
+    let RelayLaunch {
+        remote,
+        ca_path,
+        ca_sha256,
+        credential,
+        dial,
+        out_dir,
+        listen,
+        trust,
+        child_env,
+        inherit_child_stdio,
+        strip_cmdtrace_skip_guard,
+        session_hosts,
+        command,
+    } = launch;
+    let Some(program) = command.first() else {
+        return Err(RelayError::Invalid("child command is required".to_string()));
+    };
+    let ca_pem = load_verified_ca(&ca_path, &ca_sha256, remote.bare_host())?;
+    std::fs::create_dir_all(&out_dir)?;
+    let trusted_ca = out_dir.join(REMOTE_CA_FILE_NAME);
+    std::fs::write(&trusted_ca, &ca_pem)?;
+
+    let relay = DeviceRelay::bind(
+        SocketAddr::new(listen, 0),
+        RelayTarget {
+            url: remote.clone(),
+            ca_pem,
+            credential,
+            dial,
+        },
+        &session_hosts,
+    )
+    .await?;
+    let relay_addr = relay.local_addr()?;
+    let relay_task = tokio::spawn(relay.run());
+
+    let metadata = serde_json::json!({
+        "mode": "remote-relay",
+        "relay_listener": relay_addr.to_string(),
+        "remote_proxy": remote.origin(),
+        "remote_proxy_dial": dial.map(|dial| dial.to_string()),
+        "ca_cert": trusted_ca,
+        "ca_sha256": ca_sha256.trim().to_ascii_lowercase(),
+        "inherit_child_stdio": inherit_child_stdio,
+    });
+    std::fs::write(
+        out_dir.join("launcher.json"),
+        serde_json::to_vec_pretty(&metadata).map_err(std::io::Error::other)?,
+    )?;
+
+    let mut child = tokio::process::Command::new(program);
+    child.args(&command[1..]).stdin(std::process::Stdio::inherit());
+    if inherit_child_stdio {
+        child
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit());
+    } else {
+        child
+            .stdout(std::fs::File::create(out_dir.join("child.stdout.log"))?)
+            .stderr(std::fs::File::create(out_dir.join("child.stderr.log"))?);
+    }
+    // As in the local launch: an Agent Harbor launcher marked this process as
+    // the agent's launcher, so the agent is marked as started by it.
+    if std::env::var_os(ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV).is_some() {
+        child.env(
+            ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV,
+            std::process::id().to_string(),
+        );
+    }
+    if strip_cmdtrace_skip_guard {
+        child.env_remove("AH_CMDTRACE_SKIP_REWRITE");
+    }
+    for (key, value) in child_env(relay_addr)? {
+        child.env(key, value);
+    }
+    // The relay's variables come after the templates, so no template can
+    // point the agent around the relay.
+    for (key, value) in agent_proxy_env(relay_addr) {
+        child.env(key, value);
+    }
+    crate::trust_env::TrustEnv::build(&trusted_ca, &out_dir, trust)?.apply_to(&mut child);
+
+    if !inherit_child_stdio {
+        #[allow(clippy::disallowed_methods)]
+        {
+            println!(
+                "[llm-api-proxy] device relay {relay_addr} -> {}",
+                remote.origin()
+            );
+        }
+    }
+    let status = child.status().await;
+    relay_task.abort();
+    let _ = relay_task.await;
+    Ok(status?.code().unwrap_or(128))
+}
+
+#[cfg(test)]
+mod tests {
+    //! No mocks: pure parsing and the payload/credential rules. The relay's
+    //! network behaviour is covered by `tests/device_relay.rs` against the
+    //! real `serve-remote`.
+
+    use super::*;
+
+    const ID: &str = "0190f1d2-3a4b-7c5d-8e6f-0123456789ab";
+
+    #[test]
+    fn credential_payload_round_trips_and_redacts() {
+        let payload = format!(r#"{{"capture_session_id":"{ID}","token":"ahpx_fake_token"}}"#);
+        let credential = RelayCredential::parse(payload.as_bytes()).expect("valid payload");
+        assert_eq!(credential.capture_session_id(), ID);
+        let expected =
+            base64::engine::general_purpose::STANDARD.encode(format!("{ID}:ahpx_fake_token"));
+        assert_eq!(
+            credential.proxy_authorization(),
+            format!("Basic {expected}")
+        );
+        let debug = format!("{credential:?}");
+        assert!(
+            !debug.contains("ahpx_fake_token") && !debug.contains(ID),
+            "{debug}"
+        );
+    }
+
+    #[test]
+    fn credential_payload_rejects_bad_shapes_without_echoing_them() {
+        for payload in [
+            r#"{"capture_session_id":"a:b","token":"t"}"#.to_string(),
+            r#"{"capture_session_id":"","token":"t"}"#.to_string(),
+            format!(r#"{{"capture_session_id":"{ID}","token":"has space"}}"#),
+            format!(r#"{{"capture_session_id":"{ID}","token":""}}"#),
+            format!(r#"{{"capture_session_id":"{ID}","token":"t","extra":1}}"#),
+            "not json secret-value".to_string(),
+        ] {
+            let error = RelayCredential::parse(payload.as_bytes()).expect_err(&payload);
+            assert!(!error.to_string().contains("secret-value"), "{error}");
+        }
+        let oversized = vec![b'a'; MAX_CREDENTIAL_BYTES + 1];
+        assert!(RelayCredential::parse(&oversized).is_err());
+    }
+
+    #[test]
+    fn connect_authority_parsing() {
+        assert_eq!(
+            split_authority("API.Anthropic.com.:443"),
+            Some(("api.anthropic.com".to_string(), 443))
+        );
+        assert_eq!(
+            split_authority("[::1]:8443"),
+            Some(("::1".to_string(), 8443))
+        );
+        assert_eq!(split_authority("example.com"), None);
+        assert_eq!(split_authority("example.com:0"), None);
+        assert_eq!(split_authority("exa mple.com:443"), None);
+    }
+
+    #[test]
+    fn request_head_parsing() {
+        let head = parse_request_head(b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n")
+            .expect("CONNECT head");
+        assert_eq!(head.method, "CONNECT");
+        assert_eq!(head.target, "api.anthropic.com:443");
+        assert!(parse_request_head(b"GARBAGE\r\n\r\n").is_none());
+        assert!(parse_request_head(b"GET / HTTP/2\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn guest_access_key_admits_only_its_own_basic_credentials() {
+        let key = GuestAccessKey::generate().expect("key");
+        let other = GuestAccessKey::generate().expect("key");
+        assert_eq!(key.expose().len(), 64);
+        assert_ne!(key, other, "every session gets a fresh key");
+        let basic = |pair: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(pair)
+            )
+        };
+        assert!(key.admits(&basic(&format!("ah-guest:{}", key.expose()))));
+        assert!(key.admits(&format!(
+            "basic  {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("ah-guest:{}", key.expose()))
+        )));
+        for refused in [
+            basic(&format!("ah-guest:{}", other.expose())),
+            basic(&format!("someone:{}", key.expose())),
+            basic(&format!("ah-guest:{}x", key.expose())),
+            basic("ah-guest:"),
+            format!("Bearer {}", key.expose()),
+            "Basic not-base64!".to_string(),
+            String::new(),
+        ] {
+            assert!(!key.admits(&refused), "{refused}");
+        }
+        assert!(!format!("{key:?}").contains(key.expose()));
+    }
+
+    #[test]
+    fn guest_proxy_env_carries_the_key_in_the_proxy_url() {
+        let key = GuestAccessKey::generate().expect("key");
+        let env = guest_proxy_env("10.0.2.2", 4321, &key);
+        let url = format!("http://ah-guest:{}@10.0.2.2:4321", key.expose());
+        assert!(env.contains(&("HTTPS_PROXY", url.clone())));
+        assert!(env.contains(&("https_proxy", url)));
+        assert!(env.contains(&("NO_PROXY", NO_PROXY_HOSTS.to_string())));
+        let env = guest_proxy_env("::1", 1, &key);
+        assert!(env[0].1.ends_with("@[::1]:1"), "{}", env[0].1);
+    }
+
+    #[test]
+    fn header_value_finds_a_header_case_insensitively() {
+        let head =
+            b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\nproxy-AUTHORIZATION:  Basic x \r\n\r\n";
+        assert_eq!(header_value(head, "Proxy-Authorization"), Some("Basic x"));
+        assert_eq!(header_value(head, "missing"), None);
+    }
+
+    #[test]
+    fn agent_proxy_env_points_at_the_relay_and_replaces_no_proxy() {
+        let env = agent_proxy_env("127.0.0.1:4321".parse().expect("addr"));
+        assert!(env.contains(&("HTTPS_PROXY", "http://127.0.0.1:4321".to_string())));
+        assert!(env.contains(&("https_proxy", "http://127.0.0.1:4321".to_string())));
+        assert!(env.contains(&("NO_PROXY", NO_PROXY_HOSTS.to_string())));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credential_fifo_round_trips_and_is_unlinked() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = create_credential_fifo(dir.path(), ID, "ahpx_fake").expect("create FIFO");
+        let credential = read_credential_fifo(&fifo).await.expect("read FIFO");
+        assert_eq!(credential.capture_session_id(), ID);
+        assert_eq!(credential.token, "ahpx_fake");
+        assert!(!fifo.exists(), "the FIFO is unlinked once read");
+        assert!(
+            !fifo.parent().expect("dir").exists(),
+            "its directory is removed"
+        );
+        // Nothing can read it a second time.
+        assert!(read_credential_fifo(&fifo).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credential_fifo_refuses_files_links_and_open_modes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A regular file holding a payload is refused.
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).expect("dir");
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let file = private.join("credential");
+        std::fs::write(
+            &file,
+            format!("{{\"capture_session_id\":\"{ID}\",\"token\":\"ahpx_fake\"}}\n"),
+        )
+        .expect("write");
+        let error = read_credential_fifo(&file).await.expect_err("a regular file is refused");
+        assert!(error.to_string().contains("not a FIFO"), "{error}");
+
+        // A symlink to a real FIFO is refused.
+        let fifo = create_credential_fifo(dir.path(), ID, "ahpx_fake").expect("create FIFO");
+        let link = private.join("link");
+        std::os::unix::fs::symlink(&fifo, &link).expect("symlink");
+        let error = read_credential_fifo(&link).await.expect_err("a symlink is refused");
+        assert!(error.to_string().contains("not a FIFO"), "{error}");
+
+        // A FIFO in a directory others can enter is refused.
+        let fifo_dir = fifo.parent().expect("dir").to_path_buf();
+        std::fs::set_permissions(&fifo_dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let error = read_credential_fifo(&fifo).await.expect_err("an open directory is refused");
+        assert!(error.to_string().contains("directory"), "{error}");
+        std::fs::set_permissions(&fifo_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        // A FIFO others can open is refused.
+        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let error = read_credential_fifo(&fifo).await.expect_err("an open FIFO is refused");
+        assert!(
+            error.to_string().contains("no group or other access"),
+            "{error}"
+        );
+        std::fs::set_permissions(&fifo, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+        // Restored, it reads.
+        assert_eq!(
+            read_credential_fifo(&fifo).await.expect("read").capture_session_id(),
+            ID
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_fifo_refuses_an_invalid_credential_before_creating_anything() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(create_credential_fifo(dir.path(), "a:b", "ahpx_fake").is_err());
+        assert!(create_credential_fifo(dir.path(), ID, "has space").is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 0);
+    }
+}

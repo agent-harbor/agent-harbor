@@ -290,7 +290,7 @@ Notes:
 
 Examples:
   $0 build .#packages.x86_64-linux.default
-  ATTIC_CACHE=agent-harbor $0 build .#devShells.x86_64-linux.default
+  ATTIC_CACHE=my-cache $0 build .#devShells.x86_64-linux.default
   $0 build --cache agent-harbor .#packages.x86_64-linux.ah
 EOF
       return 0
@@ -778,7 +778,7 @@ Output JSON structure:
   {
     "system": "x86_64-linux",
     "store_path": "/nix/store/xxx-pkg",
-    "narinfo_url": "https://cache.metacraft-labs.com/agent-harbor/xxx.narinfo",
+    "narinfo_url": "https://cache.metacraft-labs.com/my-cache/xxx.narinfo",
     "nar_size": "40.2 MiB",
     "file_size": "15.5 MiB",
     "closure_size": "196.7 MiB",
@@ -787,7 +787,7 @@ Output JSON structure:
 
 Examples:
   $0 metadata -o /tmp/meta.json .#packages.x86_64-linux.default
-  ATTIC_CACHE=agent-harbor $0 metadata .#packages.x86_64-linux.default
+  ATTIC_CACHE=my-cache $0 metadata .#packages.x86_64-linux.default
 EOF
       return 0
       ;;
@@ -1015,7 +1015,7 @@ Input JSON structure (per metadata file):
   {
     "system": "x86_64-linux",
     "store_path": "/nix/store/xxx-pkg",
-    "narinfo_url": "https://cache.metacraft-labs.com/agent-harbor/xxx.narinfo",
+    "narinfo_url": "https://cache.metacraft-labs.com/my-cache/xxx.narinfo",
     "nar_size": "40.2 MiB",
     "file_size": "15.5 MiB",
     "closure_size": "196.7 MiB",

@@ -2,19 +2,151 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- a worklist, not a defect
+  :status: open -- the darwin layer is closed; what remains is not this file's to fix
   :recorded: 2026-10-18
-  :observed_in: promotion PR #658, run 39134145983 (Linux 30 failures, darwin 44)
+  :observed_in: promotion PR #658, runs 39134145983 -> 39432778389
   :END:
+
+* STATE AS OF 2026-10-20 (read this first; the sections below are chronological)
+
+  *The darwin layer is closed: 22 -> 0.* Every failure in the darwin inventory is fixed or
+  Linux-gated with its reason stated, each verified locally before landing, all upstream
+  through =edef09170a= on =agents= and =agents-to-dev-2026-10-14=.
+
+  | cause                                                            |  n | where it went                       |
+  |------------------------------------------------------------------+----+-------------------------------------|
+  | =/proc= does not exist on macOS                                   | 11 | Linux-gated, scope documented        |
+  | an =FsCore= defect: an NT prefix over a POSIX-absolute target     |  3 | =vfs.rs= =link_target_host_spelling= |
+  | =is_zombie= unimplemented off Linux (also a product defect)       |  2 | =ah-server= via =ah-proc-inspect=    |
+  | assertions that contradicted their own specs                      |  3 | catalog, codex model, store root     |
+  | macOS 26.5.1 turning pointer auth on for all ten Apple tools      |  1 | =exec-image-compat=                  |
+  | harness bugs (=Path::join=; a socket closed with unread data)     |  2 | daemon fixture, =serve_once=         |
+  | libtest's progress prefix glued to the child's first output line  | 10 | =sandbox_repository_boundary=         |
+  | a =:current_milestone:= the milestone linter cannot parse         |  1 | RAR milestones file                  |
+  | two =.nix= files =nixfmt= rejects (the =lint= gate's other half)  |  2 | enrollment daemon module + its test   |
+
+  Three CI changes outlive the layer: the cargo-target disk sweep (confirmed on the runner,
+  "103GiB free >= 40GiB floor"), collecting =ah-w6f=/=ah-report=/=sandbox-core-tests= so
+  failures in those suites are readable at all, and =!cancelled()= so a flaky early suite
+  cannot skip the library-unit shard.
+
+  *What is NOT closed, and is not a test-layer problem:*
+
+  1. *Closed 2026-10-20, and my earlier attribution of it was wrong.* The =ah-w6f= artifact
+     the collection fix added finally arrived (run 39433389667, 586KB), and it settles the
+     =Sandbox isolation= failures: *all ten are one test-harness defect*, not a product
+     regression and not another session's to own.
+
+     =run_sandboxed= re-invokes the test binary with =--nocapture=. libtest prints
+     ~test sandbox_command_child ... ~ with *no trailing newline*, so the test script's
+     FIRST =echo= shares that line, and an assertion comparing a whole line against that
+     first echo can never match. The ten failures are exactly the five assertion sites that
+     sit first in their script (=refused=, =written <path>=, =assert_probed=, two
+     =committed=s); the identical comparison kept passing for every later line. The child
+     itself reported =test result: ok= in every one of them -- the sandbox did the right
+     thing and the test could not see it.
+
+     One site already knew this and worked around it with =ends_with=. =child_lines= strips
+     the one known prefix instead, which keeps all ten exact whole-line matches:
+     =ends_with("written /p")= also accepts =unwritten /p=, the opposite verdict for a test
+     about what a sandbox may write. Verified against the stdout the run actually captured
+     -- the committed comparison answers false on it, the fixed one true, later lines still
+     match, and the near-miss is refused.
+
+     The assertions arrived 2026-10-14/15 (=b7cc568aef=, =f2c4c564eb=, =b8ab4ce4f4=), all
+     new in this promotion, so this job has been failing since they landed rather than
+     regressing. Ruling my own production change out *by construction* was right; concluding
+     from that it needed another owner was not -- the artifact was the cheap answer and I
+     should have waited for it instead of messaging three times.
+  2. "The gate is capacity-bound" was *half right, and I leaned on it too early*. It was a
+     fair reading of run 39416216194, where all three reporting required jobs failed
+     environmentally (a flaky =ah-extensions= race, a 45-minute timeout overrun by 33
+     seconds, =ld returned 139= on an ephemeral guest). It did not survive the next run that
+     reported: in 39433389667, two of the three were *real and deterministic* -- =lint= for
+     two one-line reasons, =Sandbox isolation= for the harness defect above -- and only
+     =Commercial platform Postgres tests= repeated environmentally (45m46s, cancelled).
+
+     The lesson is narrow and worth keeping: *an environmental explanation for a red check
+     is cheap to believe and must be re-earned on each run.* Every earlier =lint= job in
+     this session was cancelled by my own pushes, so the first lint result I ever read was
+     this one -- the queue depth had hidden two trivially fixable failures behind a story
+     about fleet capacity.
+  3. =Commercial platform Postgres tests= is *out of clock, not broken*, and the job's own
+     comment already predicted why. Measured from run 39433389667 (killed at the 45-minute
+     mark, 45m46s wall):
+
+     | 16:32:22 -> 16:37:04 |  4m42s | devshell + yarn + dep alignment                   |
+     | 16:37:04 -> 16:50:22 | 13m18s | =check-cross-tree-generated-artifacts= (dev build) |
+     | 16:50:22 -> 16:57:13 |  6m39s | =test-platform= (test-profile build)              |
+     | 16:57:14 -> 17:17:36 | 20m22s | nextest, 1508 tests / 95 binaries -- killed       |
+
+     *19m52s of the 45-minute budget is two cold cargo builds of the same workspace in two
+     different profiles*, and nextest emitted no =FAIL= before the kill -- it was still
+     making progress. The run that passed took 35m14s. So the variable is how warm that
+     runner slot's =CARGO_TARGET_DIR= is, exactly as =timeout-minutes: 45= was written to
+     signal. Raising the timeout stays declined: it would convert a cold-cache signal into
+     a longer occupancy of the host that caused it.
+
+     *A red herring to not repeat:* the Postgres log looks like catastrophic I/O
+     starvation -- a checkpoint writing 2665 buffers (21 MiB) with =write=269.393 s=, i.e.
+     79 KiB/s. It is not. That is a =checkpoint starting: time= checkpoint, which Postgres
+     throttles on purpose, and 269.393s is =checkpoint_completion_target= 0.9 x
+     =checkpoint_timeout= 300s = 270s almost to the decimal. The =immediate force wait=
+     checkpoints in the same log run at 100-290 MiB/s on the same disk. I read this as
+     contention first; the budget table above is the honest measurement.
+
+  4. Open items with owners, each recorded with why it was left: the =ah-extensions= race
+     (its own issue), the =Commercial platform= timeout, =mandatory()='s guarantee that it
+     does not give, =ah-native-root='s 40 integration tests that run in no CI job, and
+     =test-agents-branch-ci-contract= being unrunnable on macOS.
+
+* 2026-10-20: the darwin library-unit shard, measured for the first time
+
+  =Rust tests | aarch64-darwin= had never been measured in this campaign -- every attempt
+  either never left the queue or died before the shard. Run locally on m3 in the dev shell
+  (=just test-rust-unit-shard 1 1 --retries 0=, the same recipe and filters CI uses):
+
+  : Summary [1048.281s] 17062 tests run: 17043 passed (3 slow), 4 failed, 15 timed out, 64 skipped
+
+  *Two of the four are fixed here, each verified:*
+
+  | test                                             | cause                                                      | state                 |
+  |--------------------------------------------------+------------------------------------------------------------+-----------------------|
+  | =scan_profiles_dir_reports_every_invalid_directory= | APFS/HFS+ answer EILSEQ for a non-UTF-8 filename, so the =cfg(unix)= case cannot be CONSTRUCTED on macOS | Linux-gated, 1 passed |
+  | =a_live_process_s_own_variable_is_read_from_the_kernel= | macOS withholds another process's environment; the test read a child's although its doc said "its own" | reads this process, 48/48 pass |
+
+  *Two are measured and NOT fixed, deliberately labelled rather than guessed at:*
+
+  - =ah-cli use_cmd::desktop::rustdesk_provider::...::the_launched_host_is_told_about_the_sessions_display_or_about_no_display=
+    fails with "host env missing the session's display". The tempting reading -- another
+    Linux-premise test -- is *ruled out*: =rustdesk_env= is not platform-gated and pushes
+    =DISPLAY= and =XDG_SESSION_TYPE=x11= whenever a session display is set, so the provider
+    intends to set them on macOS too and the launched host did not receive them. That needs
+    real work on the spawn path (=detach=, the marker the fixture writes), not a gate.
+  - =ah-agents agy_session::live_source::tests::presence_lock_is_live_only_while_another_holder_has_it=
+    panics "the probes ran" (=live_source.rs:401=). Not characterised.
+
+  *The 15 timeouts are almost certainly this host, not CI, and that is a hypothesis not a
+  finding.* All 15 are in two families that shell out -- =ah-core::devshell::*= plus
+  =ah-cli::task::test_devshell_validation_with_flake=, and the codex/adapter and
+  =passthrough_*= / =test_rigid_dry_run_*= tests -- and every one stopped at exactly 60.0s on
+  a machine where =nix develop= had just taken forty minutes. Entirely consistent with local
+  nix contention; not demonstrated. CI's darwin leg is the arbiter.
+
+  A caution for whoever reads the next shard log: a filtered re-run of one suite printed
+  nothing and read like "no failures". It was not -- the absence of a =Summary= line means
+  the suite never ran. Same family as the pipeline whose =$?= captured =tail= instead of
+  =just=. Capture the whole log.
 
 * Why this exists
 
   The =Rust tests= legs fail on a layer of tests in crates the plugin-host campaign does not
-  own. Seventeen of the Linux thirty are now fixed or gated; this records what is known about
-  the rest, so the next person starts from evidence rather than from the failure list.
+  own. This records what is known about each, so the next person starts from evidence rather
+  than from the failure list.
 
-  Everything below was read from the Linux leg of run 39134145983 and its
-  =test-logs-x86_64-linux-1= artifact.
+  The sections below are in the order they were learned, oldest first; the state above is
+  what they add up to. The earliest numbers (Linux 30, darwin 44) come from run 39134145983
+  and its =test-logs-x86_64-linux-1= artifact.
 
 * Fixed or gated already
 
@@ -87,3 +219,1002 @@
     also served the darwin CI leg, and 44 failed + 0 timed out when it did not.
 
   Always read the "N tests run" count, not just the absence of FAIL lines.
+
+* 2026-10-20: measured again, after the fixes landed (run 39246155416)
+
+  | leg    | before | now |
+  |--------+--------+-----|
+  | Linux  |     30 |  25 |
+  | darwin |     44 |  22 |
+
+  And =Sandbox isolation | x86_64-linux= is *green* for the first time, while =ah-plugin-host=
+  holds at 157/157 on Linux and 138/138 on darwin.
+
+  What the fixes did, per crate, read from the leg logs rather than assumed:
+
+  | crate                   | before | now | fix                                  |
+  |-------------------------+--------+-----+--------------------------------------|
+  | ah-hang-diag            |     12 |   0 | fixtures added to the shard's build  |
+  | ah-proc-contain         |      7 |   2 | =hidepid= tracked skips + self-check |
+  | llm-api-proxy (Linux)   |      2 |   0 | assert the central model defaults    |
+  | ah-domain-types         |      1 |   0 | literals that name no model          |
+  | ah-cli                  |      4 |   3 | a doc comment is not an encoding     |
+  | ah-command-trace-server |      2 |   1 | fixtures                             |
+
+** =iproute2= worked, and uncovered the layer under it
+
+   "ip (iproute2) ... not found on PATH" is gone from the Linux leg. The same seven
+   =ah-delegated-agent-session= tests now fail on
+
+   #+begin_example
+   Failed to establish the sandbox's private mount tree:
+   Failed to mount /proc: EPERM: Operation not permitted
+   #+end_example
+
+   which is a capability the shard's host does not have: the =Sandbox isolation= job asks for
+   =[self-hosted, linux, x64, ephemeral]= (a fresh guest, for cgroup delegation) while
+   =test-rust-unit-shard= runs on a persistent runner. Guarded with a real probe and a tracked
+   skip, as four other suites already do.
+
+   *The better home for those seven is the =Sandbox isolation= job*, where the capability
+   exists. That is a bigger change than a skip and belongs to whoever owns the split.
+
+** New since the fixtures let the shard run further
+
+   - =ah-background-proc= (5) and =ah-agents= (2) on Linux: not previously visible, because
+     the shard stopped earlier. No evidence gathered yet -- do not assume they relate to
+     anything above.
+   - =llm-api-proxy= still has 5 on *darwin* and 0 on Linux: the two stale-literal assertions
+     cleared on both, so the darwin five are the =credential_broker= tests that read =/proc=,
+     which macOS does not have.
+
+** One trap worth repeating
+
+   Adding a dev-dependency without refreshing =Cargo.lock= fails CI before a single test runs,
+   because the Rust legs build =--locked=. It reads exactly like a fresh regression. Check
+   with =cargo metadata --locked= (0 = consistent).
+
+* 2026-10-20: measured again on run 39246155416, and six more causes found
+
+  The Linux leg went *30 -> 26* with ah-plugin-host at 157/157 for the third run. What the
+  fixes actually did, per crate:
+
+  | crate                     | was | now | cause                                            |
+  |---------------------------+-----+-----+--------------------------------------------------|
+  | ah-proc-contain           |   7 |   2 | =hidepid= gates worked; the 2 left are the ones   |
+  |                           |     |     | this note already said were NOT =hidepid=         |
+  | llm-api-proxy             |   2 |   0 | central model constants                           |
+  | ah-server                 |   2 |   0 | -                                                 |
+  | ah-domain-types           |   1 |   0 | prefix-matching allowlist                         |
+  | ah-command-trace-server   |   2 |   1 | fixture build; the last one fixed since           |
+  | ah-delegated-agent-session|   7 |   7 | =iproute2= cleared ONE blocker, not the failure   |
+  | ah-background-proc        | new |   5 | =perl= absent from the dev shell (fixed since)    |
+
+** Corrected: "iproute2 fixes seven" was wrong
+
+  The =ip (iproute2)= error is gone from the log entirely, so that fix worked -- but the same
+  seven tests now fail one step later:
+
+  #+begin_example
+  agent-harbor sandbox: Failed to establish the sandbox's private mount tree:
+      Process execution failed: Failed to mount /proc: EPERM: Operation not permitted
+  #+end_example
+
+  Mounting =/proc= inside the sandbox's namespace is denied on these runners. That is a
+  capability question for whoever owns =ah-delegated-agent-session='s native sandbox, and it
+  sits *underneath* the tool gap, so clearing the tool only revealed it.
+
+** ah-agents =live_anti_halting= (2) -- examined, not solved
+
+  =test_in_band_takeover_adopts_the_tree_and_session_end_reaps_it= and
+  =test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick= fail on "the taken-over
+  tree keeps running". They spawn =/bin/sh -c "sleep 100000"= through
+  =ah_test_process_tree::ProcessTree=, so the tree starts; what fails is adoption or
+  termination. Ruled out: =perl= (they do not use it) and =hidepid= hiding the
+  =/proc/*/environ= scan the helper describes -- =hidepid=invisible= hides OTHER users'
+  processes, and these are the test's own children. Needs its own look.
+
+** Still untouched
+
+  =agentharborfs-core windows_links= (3, both platforms, owner's intent),
+  =agentharborfs-daemon= (1, same Windows-semantics family), =ah-cli= (3, one already tracked),
+  =ah-background fetches_the_tray_feedback_list= (1, =Connection reset by peer=).
+
+* 2026-10-20 (later): the 25 above is already stale, and why
+
+  Two of the groups listed as "new" are accounted for:
+
+  - *=ah-background-proc= (5) is fixed, by someone else.* I diagnosed
+    =spawn the perl tree: Os { code: 2, kind: NotFound }= as `perl` missing from the dev
+    shell -- the sixth instance this campaign of a host tool the tests assume and the
+    sandboxed environment lacks, after =dirname=, =sleep=, =/bin/true=, =setsid= and =ip=.
+    The fix had already landed as =7f06a3b0d build(devshell): the perl the takeover tests
+    already assume is there=, AFTER the run those 25 were counted from. So the current head
+    should read about 13 on Linux: 25 less those 5, less the 7 guarded here. Do not re-fix it.
+  - =ah-agents= (2), =command_trace_bridge::live_anti_halting=: fails on "the taken-over tree
+    keeps running", i.e. the tree was not alive. Siblings of the =perl= group -- both are
+    process-takeover tests -- so they may share that cause, but nothing proves it and no
+    =perl= reference exists in that crate. The next run settles it either way.
+
+** A trap when reading a CI log against a checkout
+
+   The line numbers in a failure (=live_anti_halting.rs:5389=) are the commit CI RAN, not
+   whatever is checked out now. On a branch this busy they drift within hours, and following
+   them lands in an unrelated helper -- which is how a confident wrong reading gets written
+   down. Check out the run's own revision before chasing a line, or read the message alone.
+
+* 2026-10-20: the darwin leg's full inventory, by cause
+
+  Twenty-two unique failures, read from =gh run view --job 118120650036 --log-failed= on run
+  39246155416 (the last run that produced a darwin result; every run since has been
+  =cancelled= by a superseding push). Grouped by cause rather than by crate, because the
+  crate list hides that half of the leg is one thing.
+
+** =/proc= does not exist on macOS (11 of 22)
+
+   | crate                           |  n | what it reads                                   |
+   |---------------------------------+----+-------------------------------------------------|
+   | ah-native-root                  |  4 | =/proc/self/status=, =/proc/version=            |
+   | llm-api-proxy =credential_broker= |  5 | pid -> real uid, dumpable, core-dump limit      |
+   | ah-credential-broker =isolation=  |  2 | =/proc/self/status=, =/proc/self/environ=       |
+
+   The =ah-native-root= four are one root cause: =current_uid()= reads only
+   =/proc/self/status= and *deliberately* answers =u32::MAX= where =/proc= is absent, so
+   that "a downstream comparison cannot silently succeed" (its own doc). That makes
+   =PathOwnership::classify= unable to reach its =OwnedByThisUser= arm on macOS, which is
+   what =the_resistance_predicate_classifies_all_three_real_cases= observed. It is the
+   crate's documented scope -- "Met on a Linux/Nix host", with macOS codesign explicitly
+   QUALIFIED as not implemented -- so the three =/proc=-subject tests are now
+   =#[cfg(target_os = "linux")]= rather than =#[cfg(unix)]=, and the limit is written into
+   the crate's QUALIFIED section instead of being rediscovered from a macOS failure.
+
+   The fourth, =a_writable_store_root_is_not_a_measurement_source=, was *not* a platform
+   issue. It read =/proc/version= to obtain a regular file that is "root-owned and
+   unwritable, so it reaches the directory check rather than being refused for writability
+   first" -- but =require_external= tests =is_dir= at measurement.rs:332 and writability
+   only at :341, so that ordering no longer holds and any readable regular file is a
+   subject. It now writes one into the test's own tempdir and stays portable.
+
+   The broker seven are a *scope question*, not a test question, and want M18's owner:
+   =pub mod credential_broker= and =pub mod isolation= are both unconditional, and two of
+   the five llm-api-proxy failures are about the production gate's reason --
+   =broker_gate_handshake_unreadable= where the decision table expects
+   =broker_colocated_with_agent=. It refuses either way, so it is fail-closed, but it means
+   the credential broker cannot be used on macOS at all. Either those modules are Linux-only
+   like =ah-native-root= says it is, and should say so, or they need a macOS uid/dumpable
+   reader. Both are answers; guessing is not.
+
+** Windows path spellings on a POSIX host (4)
+
+   - =agentharborfs-core tests::windows_links= (3):
+     =a_junction_is_a_link_node_and_never_a_reparse_point_in_the_backstore=,
+     =a_link_out_of_the_workspace_is_classified_by_its_target=,
+     =absolute_windows_targets_are_accepted_and_followed=. Twelve tests in that file use
+     NT-form =\??\= targets and *nine pass*, so "NT form is Windows-only" is false. The three
+     that fail are exactly the ones that *traverse* an absolute NT target; creation and
+     =link_query= work everywhere.
+   - =agentharborfs-daemon shared_opens= (1): expected =C:\backstore\ws\Kept=, got
+     =C:\backstore\ws/Kept= -- a =Path::join= on a Windows-shaped string, which separates
+     with =/= on a POSIX host. The same family, and the smallest instance of it.
+
+** Each its own cause (7)
+
+   | test                                                               | observed                                                            |
+   |--------------------------------------------------------------------+---------------------------------------------------------------------|
+   | ah-cli =test_list_models_for_grok=                                   | catalog listed the xAI API default, not the CLI's ids (fixed below) |
+   | ah-cli =test_codex_stored_account_...=                               | has its own note, issues/2026-10-15-codex-stored-account-...org     |
+   | ah-server =live_pid_with_mismatched_version_is_replaced_before_reuse= | a daemon pid under =/Users/Shared/.aht-*= "is still running and     |
+   | ah-server =live_pid_with_missing_control_socket_is_terminated_...=    | cannot be reached or replaced from here" -- leaked state, both      |
+   | ah-background =fetches_the_tray_feedback_list=                       | =Io(Connection reset by peer (os error 54))=                        |
+   | ah-hang-diag =macos::tests::test_macos_socket_connecting=            | classified =Unknown=, expected =Network=                            |
+   | exec-image-compat =test_system_tools_follow_the_kernels_...=         | =/bin/sh=: =Incompatible(PointerAuthentication)=, expected =Compatible= |
+
+   The two =ah-server= ones share a cause, and it IS a code defect -- my first reading of
+   them as leaked test state was wrong. The client sends SIGTERM
+   (=terminate_unreachable_daemon=) and then waits in =ensure_daemon_stopped=, whose own
+   comment says "a zombie has exited: neither is a daemon still running". But
+   =pidfile::is_zombie= is =#[cfg(target_os = "linux")]= over =/proc/<pid>/stat= and returns
+   =false= on every other OS, while =is_pid_alive= uses =kill(pid, 0)=, which *succeeds for
+   a zombie*. So on macOS a SIGTERM'd daemon whose parent has not reaped it is alive
+   forever as far as this check is concerned, and the client refuses to replace it. Both
+   tests spawn =sh -c "exec sleep 30"= and never reap it before the assertion, so they hit
+   exactly that.
+
+   The intent is platform-neutral and only the Linux implementation exists, so the fix is
+   to finish =is_zombie= on macOS rather than to change the tests. macOS reports =p_stat=
+   through =KERN_PROC_PID=, and this repo already decodes it: =BsdStatus::Zombie= in
+   =ah-proc-inspect='s =macos::libproc::task_info=. Reusing that is the choice this
+   codebase's "one implementation" rule asks for; it needs an =ah-server= -> =ah-proc-inspect=
+   dependency edge, which is the open question, since =ah-server= currently reaches for
+   =libc= directly.
+
+** The Grok catalog entry named the wrong kind of model
+
+   =ah agent models --agent grok= listed one model, =grok-4.7=, because the catalog entry
+   filled =supported_models= and =default_model= from
+   =model_defaults::agent_model(AgentSoftware::Grok)= -- which is =provider_model("xai")=,
+   the *provider API* default (specs/Configuration.md's table, overridable with
+   =AH_MODEL_DEFAULT_XAI=). specs/CLI/server.md:2236 states what the command must return:
+   =grok-build= (default) and =grok-composer-2.5-fast=, the Grok Build *CLI's* own ids, both
+   of which already exist as =model_defaults::identifiers::{GROK_BUILD,
+   GROK_COMPOSER_2_5_FAST}= and are both handled by the catalog's own display-name mapper.
+   So the ids were already central; only the entry read the wrong one.
+
+   The launcher keeps =grok-4.7= (=ah-agents/src/grok.rs:35=), which is not a contradiction:
+   server.md says the listing "is NOT authoritative for account entitlement" and "an
+   unlisted model ... is NOT rejected". The two are different questions with different
+   spec'd answers.
+
+   *2026-10-22 (FSA2 round C2):* the fix (=01f9f2b28=) left two =ah-core= tests asserting
+   the old entry, =agent_catalog_tests= =test_agent_catalog_lists_grok= and
+   =test_default_catalog_per_model_entries= (both expected =provider_model("xai")=, got
+   =grok-build=). Both failed on a clean =origin/agents= (=e3d8dafce=, scratch worktree).
+   They now assert what server.md states: =grok-build= as the default, and =grok-build= and
+   =grok-composer-2.5-fast= as the models; the per-model test leaves Grok to the first.
+
+   My earlier note here said =grok-build= being both a model id and a Cargo feature of
+   =ah-agents= made the obvious explanation not hold. That was a wrong lead: the feature has
+   nothing to do with it, and the catalog never listed the id under any feature set.
+
+* 2026-10-20: =retirement_filtered_stopped_child...= IS the =hidepid= cause after all
+
+  This file said it was "not the =hidepid= cause", reasoning that =command_supervisor= sets
+  =retired = empty= on Linux so =Pending= must mean a child really remains. That was the
+  wrong function. =Retirement::step= (retirement.rs:231) returns =Complete= only when
+
+  #+begin_src rust
+  guard.armed() && guard.members_complete() && guard.members_have_exited()
+  #+end_src
+
+  and =members_complete()= is =!members_lost= (walk.rs:409). =remember_where= sets
+  =guard.members_lost = true= the moment =list()= answers =Listing::Partial= (walk.rs:1008),
+  which is exactly what =proc_restricted()= produces on a =hidepid= mount. Nothing ever
+  clears the flag. So on the CI runners =Complete= is unreachable *by construction*, and the
+  observation that "every step passes and only =state == Complete= fails" is precisely what
+  that predicts -- the excluded neighbour is a red herring, because =remember_where= only
+  remembers candidates that pass =include=.
+
+  Fixed by keying the last assertion to its premise rather than skipping the test: on a
+  restricted host it asserts =!guard.members_complete()= -- the reason the conclusion is out
+  of reach -- and everything the test is actually about (CONT delivers the pending TERM, the
+  handler ran, the excluded neighbour survived) still runs on every host. Asserting
+  =Pending= instead would have been flaky: =abandon_at= is two seconds away and a loaded
+  runner can reach =TimedOut=.
+
+  The crate's other failure, =a_stopped_leftover_is_continued_so_it_can_act_on_sigterm=,
+  still has no captured per-test log, so which of its five assertions failed is unknown.
+  =hidepid=invisible= hides only processes of OTHER uids, and that test reads its own
+  child's =/proc/<pid>/stat=, so the same cause does not obviously apply. It needs the log
+  from the next complete run; guessing is what produced the wrong note above.
+
+* 2026-10-20: what the local darwin runs actually said
+
+** =windows_links= is fixed, and the cause was one missing arm
+
+   =just test-rust-package-focused agentharborfs-core -E "test(windows_links)"= ->
+   *21 tests run: 21 passed*, so all three failures are gone and none of the nine NT-form
+   tests that already passed regressed.
+
+   =FsCore::link_target_host_spelling= recognized "this target is absolute" only by a drive
+   letter. Off Windows an absolute host path starts with =/=, so =\??\/ws/tdir= fell past
+   that check into the verbatim-Win32 fallback and became =\\?\/ws/tdir=. That string is
+   *not absolute on POSIX*, so =link_target_path='s =parent.join(spelled)= APPENDED it to
+   the link's directory instead of replacing it -- which is exactly why creating and
+   querying such a link worked while following it answered =NotFound=. One
+   =#[cfg(not(windows))]= arm returning =rest= when it starts with =/= closes it; Windows
+   is untouched because the drive-letter arm already handled it there.
+
+** =exec-image-compat=: all ten Apple tools are pointer-auth ENABLED on macOS 26.5.1
+
+   My first attempt moved only =/bin/sh= to "recorded, not asserted". Running it said that
+   was wrong -- =/bin/bash=, =/bin/zsh= and =/usr/bin/perl= answer =Enabled= too, so the
+   whole "loads arm64 libraries" half of the list has gone away on this OS version:
+
+   #+begin_example
+   /bin/bash: expected Compatible, got Incompatible(PointerAuthentication)
+   /bin/zsh: expected Compatible, got Incompatible(PointerAuthentication)
+   /usr/bin/perl: expected Compatible, got Incompatible(PointerAuthentication)
+   #+end_example
+
+   Which tools Apple gives the exemption to is not a property this crate can be right or
+   wrong about -- the probe starts each binary suspended and reads the kernel's own flag --
+   so the test now asserts what the crate does own: every tool must come back as one of the
+   two REAL verdicts (never =NotJudged=, =ForeignArchitecture= or
+   =PointerAuthenticationUnobserved=, each of which means the measurement itself failed),
+   and at least one must be =Enabled= so that arm keeps a real binary behind it. The gap
+   this leaves is written into the test rather than left to be inferred: on macOS 26.5.1
+   nothing in the list reaches the =Disabled= arm, and a =cargo= test binary is plain
+   =arm64= so it answers =Compatible= without probing. That is the same shape of gap census
+   row =L02= recorded for the probe's file branch.
+
+   Collecting every tool's answer before reporting is what produced this in one run instead
+   of three: =assert_eq!= in a loop names only the first that moved.
+
+** The daemon fixture change broke a second test, and that was informative
+
+   Spelling the deferred object =C:\backstore\ws\a.txt= instead of
+   =PathBuf::from(r"C:\backstore\ws").join("a.txt")= made
+   =a_deferred_delete_a_handle_cancelled_completes_nothing= fail, because its
+   =settle_deferred= callback tests =object.ends_with("a.txt")= -- and =Path::ends_with=
+   compares whole COMPONENTS. A Windows path is one opaque component on a POSIX host, so
+   that callback matched only while =Path::join= was injecting a =/= into the middle of the
+   string. It was passing for the wrong reason. The callback now takes a string suffix,
+   which is right on both hosts.
+
+** Not mine, and not in the gate: an =ah-native-root= integration test times out
+
+   =ah-native-root::tpwi_m24_measured_launch t_native_measured_launch_declares_the_root_end_to_end=
+   hit nextest's 600 s limit on this host. It is a =tests/= target, so the CI unit shard
+   does not run it and it is absent from the darwin inventory above; recorded here because a
+   ten-minute hang in a package test is worth someone's attention even though it is not
+   blocking PR #658.
+
+** A fourth way to get a wrong number: the runners are saturated, not failing
+
+   =gh run view= showed =cancelled= for three consecutive runs and =pending= for a fourth,
+   and I read all four as "superseded by a push". Only the first three were. At 11:5x the
+   org had *22 runners, 21 busy, and 19 runs queued or pending* -- run 39392099354 had been
+   =pending= since 08:15 with its matrix never expanded, and 39389113238 =queued= since
+   07:49. A run that never started looks exactly like a run that was cancelled if you only
+   read its conclusion.
+
+   Two consequences worth writing down:
+
+   - =pending= with no jobs listed is not evidence about the code. Check
+     =gh api /orgs/<org>/actions/runners= before concluding anything from a run's state.
+   - There are only two macOS runners (=m3-agent-harbor-00{1,2}=) and they are on the same
+     host a darwin campaign runs its own =cargo= on. A local =just test-rust-package-focused=
+     competes with the darwin leg it is trying to predict -- which is the load effect this
+     file already records for the 69-failure reading, seen from the other side.
+
+*** The same macOS change has a product consequence, not just a test one
+
+    =exec_image_compat::injection_verdict= is not only a test subject.
+    =ah-agents='s =command_trace_bridge::live_anti_halting= calls it (live_anti_halting.rs
+    :2970) to decide whether a shell command can be traced on macOS, and
+    =stackable-hooks::propagation_hooks= calls =can_load_injected_libraries= before
+    injecting. With =/bin/sh=, =/bin/bash= and =/bin/zsh= all pointer-auth ENABLED on macOS
+    26.5.1, every one of those decisions now answers "withheld" where it previously
+    answered "injectable" for the shells an agent actually runs commands through.
+
+    Both consumers handle the arm correctly -- nothing is broken by the change in this repo
+    -- so this is an OS-driven loss of capability on macOS 26, not a defect here, and it is
+    out of scope for PR #658. Recorded because whoever owns the anti-halting bridge will
+    care about it considerably more than about the test that found it.
+
+** A fifth trap, and I walked into it: pushing cancels the run that was measuring you
+
+   Run 39398329158 was the first run to measure the eight fixes above. Its
+   =Commercial platform Postgres tests= went green, its =Sandbox isolation= leg failed (see
+   below), and its =Rust tests | aarch64-darwin= leg had reached "Starting 138 tests across
+   23 binaries" -- the plugin-host suite -- when *my own push* superseded the run and
+   cancelled it. The darwin and Linux legs never reached the unit shard, so the fixes went
+   unmeasured and the next run starts the clock again from a queue 29 deep.
+
+   With jobs over an hour long and 21 of 22 runners busy, a push is not cheap: it destroys
+   whatever measurement is in flight. Before pushing, read the required legs' =status= and
+   hold while any is =in_progress=. I had written exactly this warning to a peer session two
+   messages before doing it.
+
+   A sixth, smaller one, found while chasing the same run: =gh run view --log= and
+   =--log-failed= refuse while a run is in progress ("logs will be available when it is
+   complete") and =--log-failed= returned 81 bytes. The per-job REST endpoint
+   =/repos/<org>/<repo>/actions/jobs/<job-id>/logs= serves the full log of a *finished job in
+   a running run* -- 2.3 MB for the sandbox job -- which is the only way to read a failure
+   while its siblings are still going.
+
+* 2026-10-20: =Sandbox isolation | x86_64-linux= regressed, and its failures were unreadable
+
+  Green at =b6f60ef74= (run 39360178834), failed at =f8c9f82ca= (run 39398329158) in step
+  "Run sandboxed session suites": 19 tests run, 8 passed, *11 failed*. Sixty-five commits in
+  between.
+
+  - Ten are =ah-cli::sandbox_repository_boundary=, all at =sandbox_repository_boundary.rs:566=
+    with "the worktree must be writable". They fail in 0.15-0.4 s and the preceding
+    =assert!(output.status.success())= passes, so the sandbox ran and exited cleanly and
+    simply never printed =written <worktree>/sandbox-worktree=. Two of them are
+    =w6f_in_place_whole_workspace_is_writable= and =w6f_snapshot_view_whole_workspace_is_writable=.
+  - One is =ah-cli::sub_session_reporting a_sandboxed_background_job_still_running_at_settle_is_annotated=,
+    and it carries its own reason: the assembled report says
+    ="state":"finished","outcome":"succeeded","tally":{"workers":0,...}= with only an
+    =uncommitted-changes= annotation and no =background-job= annotation at all. A background
+    job still running at settle was not seen as running.
+
+  Not caused by this campaign's commits: the only non-test production change in the range
+  from here is =FsCore::link_target_host_spelling=, whose new arm is reachable only after a
+  successful =strip_prefix= of =\??\= or =\\?\=. A POSIX sandbox path has neither, so the
+  function returns what it returned before -- unchanged by construction -- and the
+  =ah-proc-contain= change is inside =#[cfg(test)] mod tests=.
+
+  One hypothesis checked and *not* asserted: the range also memoizes =detect_workspace_root()=
+  per working directory, and its own doc concedes that a =git init= under an
+  already-resolved path would need the process restarted. But the memoized function is
+  =ah_domain_types::workspace::detect_workspace_root()= (no arguments, used by
+  =ah_state_base_dir= and the fs-snapshots client), while the sandbox and FUSE paths call
+  =agentharborfs_core::workspace::detect_workspace_root(cwd)= -- a different function. So it
+  does not obviously reach the bind logic. Recorded as something to rule out.
+
+** None of the eleven could be diagnosed, which is now fixed
+
+   Every one panicked with only a path the job never uploaded:
+
+   #+begin_example
+   the worktree must be writable: .../target/ah-w6f/sandbox-git-provider-20d08a44-....log
+   test log: .../target/ah-report/sub-session-reporting/background-job-....log
+   #+end_example
+
+   Grepping the test sources for =../../target/<dir>= finds *three* log roots, not one:
+   =ah-w6f= (=sandbox_repository_boundary=, =sandbox_external_git_dir=), =ah-report=
+   (=sub_session_reporting=) and =sandbox-core-tests=. Both =ci.yml= upload steps collected
+   only =target/test-logs/=. The shards' step already carries a comment about having had
+   exactly this gap -- it had simply come back for the roots that step does not name. Both
+   now collect all three with =if-no-files-found: ignore=, so the next failing run hands the
+   reader the sandbox's own output instead of a filename on a runner nobody can log into.
+
+* 2026-10-20: =ah-native-root='s integration tests run in no CI job
+
+  Checked while deciding whether the 600 s timeout of
+  =tpwi_m24_measured_launch t_native_measured_launch_declares_the_root_end_to_end= was a
+  gate risk. It is not, and the reason is worth more than the timeout:
+
+  - =test-rust-unit-shard= passes =--lib=, so it runs *no* =tests/= target in any package.
+  - The only other Rust tests =ci.yml= runs are four named =test-rust-package-focused= calls
+    -- =ah-extensions=, =sandbox-fs=, =ah-rest-server --test complete_rest_m11_session_files=
+    -- plus the =ah-cli= suites in the sandbox-isolation job.
+  - Neither =Justfile= nor any workflow names =ah-native-root= or =tpwi_m2[34]=.
+
+  So the M23/M24 root-of-trust end-to-end tests -- =tpwi_m23_native_root= and
+  =tpwi_m24_measured_launch=, 40 tests between them -- execute nowhere in CI. That is also
+  why the =/proc/version= failure fixed in =tpwi_m23_native_root= never appeared in the
+  darwin inventory: the gate does not run the file.
+
+  *Not wired in here, deliberately.* Adding a test target to a required job during a
+  promotion adds unknown failures to the gate, which is the opposite of what this campaign
+  is for. It belongs in a change of its own, with its own measurement, after #658 lands.
+
+  On the timeout itself: observed once, at nextest's 600 s limit, on a host that was
+  simultaneously running a nix GC, two other sessions' =nix develop=, a =qemu= guest at
+  ~198% CPU and the darwin CI leg. The cause is not established and load is a sufficient
+  explanation, so nothing is claimed about it beyond "it has never been run by CI, and it
+  was slow here once".
+
+* 2026-10-20: =test-agents-branch-ci-contract= cannot be run on macOS, and should not be made to
+
+  Found while trying to validate a =ci.yml= change locally. The recipe dies on macOS before
+  reaching any of its =ci.yml= checks:
+
+  - =check_cgroup_wrapper= reads =/proc/self/cgroup= unconditionally ->
+    =FileNotFoundError=;
+  - past that, =check_prereqs= requires =setsid= on PATH (and drives
+    =check-sandbox-isolation-prereqs.sh= with =unshare= and =slirp4netns=), all Linux-only.
+
+  Both are Linux-only *by subject*: a cgroup v2 delegated scope through =systemd-run=, and a
+  Linux namespace prerequisite probe. So the obvious fix is to skip them off Linux -- which I
+  wrote, and which the repo's own hostile harness immediately refused:
+
+  #+begin_example
+  mutation 'wrapper-is-a-plain-exec' was accepted by the contract
+  #+end_example
+
+  =tests/agents_branch_ci_contract_mutations.py= mutates the tree and asserts the contract
+  REJECTS each mutation. Skipping =check_cgroup_wrapper= made it stop catching a wrapper that
+  is a plain =exec=, so the skip did not make the contract portable -- it made it weaker, and
+  the harness said so. Reverted.
+
+  That is the right outcome, and the lesson is worth keeping: a check that cannot be
+  performed on a platform must not be turned into a check that silently passes there. Making
+  this contract genuinely macOS-runnable means teaching the mutation harness which
+  guarantees are unverifiable off Linux and having it *say so*, which is a change of its own
+  with its own hostile test -- not something to bolt on mid-promotion to satisfy one local
+  verification.
+
+  The =ci.yml= change it was meant to validate (=!cancelled()= on the unit shard and the four
+  steps it needs) was instead checked by reading the contract: =mandatory()= -- "cannot
+  conditionally skip coverage" -- is applied to the =test-matrix= job, the plugin-host step,
+  the =sandbox-isolation= job and its prerequisite, the ZFS list step and =lint=, none of
+  which it touches; and the only constraint on the shard is ordering
+  (=unit[0] < index(test, HOSTED_STEP)=), which it preserves. CI runs this contract on Linux,
+  where it will check the change properly.
+
+** A tension in =mandatory()=: it forbids the =if:= that would make a step unconditional
+
+   =tests/agents_branch_ci_contract.py='s =mandatory(node, name)= is
+   =require("if" not in node, f"{name}: cannot conditionally skip coverage")=, applied to the
+   =test-matrix= job, the plugin-host step, the =sandbox-isolation= job and its prerequisite,
+   the ZFS list step and =lint=. The intent is clear: nobody may add a condition that lets
+   required coverage be skipped.
+
+   But a step with *no* =if:= already carries the implicit =success()=, so it is skipped
+   whenever any earlier step in its job fails. In run 39416216194 that is exactly what
+   happened to =Run complete plugin-host package tests= -- a =mandatory()= step, skipped,
+   because an unrelated =ah-extensions= test failed three steps earlier. The guard did not
+   prevent the skip; it only prevents writing down the condition that would *stop* it.
+
+   So =!cancelled()= -- which makes a step run even after an earlier failure, i.e. genuinely
+   unconditional short of cancellation -- is the one thing =mandatory()= would reject. That
+   is why the =!cancelled()= change covers the library-unit shard and the four steps it
+   needs, and *not* plugin-host: the contract forbids it there.
+
+   Worth reconciling: either =mandatory()= should require =if: ${{ !cancelled() }}= rather
+   than forbid any =if:=, or it should say that it governs event conditions only. As written
+   it reads as a guarantee it does not give.
+
+   *Deliberately not changed, and the two open contract items share one root cause.* The
+   change belongs with its own mutation case in
+   =tests/agents_branch_ci_contract_mutations.py=, which asserts the contract *rejects* each
+   mutation -- and I cannot run that harness here, because the contract is the same one that
+   is unrunnable on macOS (=check_cgroup_wrapper= reads =/proc/self/cgroup=,
+   =check_prereqs= wants =setsid= and =unshare=). So "reconcile =mandatory()=" is blocked on
+   "make the contract runnable off Linux", not independent of it.
+
+   That ordering matters because of what happened when I ignored it: the first attempt here
+   added =sys.platform != "linux"= skips to those two checks, and the mutation harness
+   immediately reported =mutation 'wrapper-is-a-plain-exec' was accepted by the contract= --
+   a check that cannot be performed on a platform must not become one that silently passes
+   there. The honest fix is a third outcome (NOT PERFORMED, distinct from pass) that the
+   mutation harness also understands, which is a design change to someone else's hostile
+   test, and editing it blind while =lint= is the gate I have just turned green is how =lint=
+   went red in the first place. Left to its owner with both options named.
+
+* 2026-10-20: =Commercial platform Postgres tests= timed out, 35m -> 45m+ on the same code
+
+  A required gate, =success= in run 39398329158 and =cancelled= in run 39416216194 with no
+  code change between them that touches it:
+
+  | run        | runner                        | started  | ended    | elapsed | result    |
+  |------------+-------------------------------+----------+----------+---------+-----------|
+  | 39398329158 | (bare-metal)                 | 10:15:15 | 10:50:29 | 35m14s  | success   |
+  | 39416216194 | gpu-server-001-agent-harbor-002 | 12:27:03 | 13:12:36 | 45m33s  | cancelled |
+
+  =timeout-minutes: 45=, and step 12 =Run hosted migration/serving split against real
+  Postgres= reads =cancelled= -- which is how GitHub reports a step killed by the job
+  timeout. So this is time, not code: ten minutes of headroom over a 35-minute baseline,
+  spent.
+
+  *Not raising the timeout.* The job's own comment says the tight value is deliberate: it
+  exists so an ephemeral =garm-*= runner with a cold =CARGO_TARGET_DIR= -- which rebuilds the
+  whole tree -- fails instead of passing slowly. Raising it trades that signal away, and the
+  decision belongs to whoever wrote it down.
+
+  Two candidate causes, the first much better supported:
+
+  - *Host load.* At the time, 19-21 of 23 org runners were busy, =gpu-server-001= hosts two
+    of them, and this job compiles the platform workspace with =cargo= rather than
+    =nix build= (so Attic cannot help it; only the persistent target dir can).
+  - *A swept cache*, which I cannot rule out and should name because it touches my own
+    change. =scripts/sweep-cargo-target.sh= prunes incremental sessions older than
+    =--max-age-hours= (default 24) across *every* workspace directory under the shared
+    =.cache/ah/cargo-target= root, not just the calling job's. The =test= job's sweep step
+    reported "103GiB free >= 40GiB floor -- no escalation", so it did not take whole
+    directories; it could still have pruned day-old incremental state belonging to this job.
+    Four other workflows already invoke the same script the same way, so this is not new
+    behaviour -- but it is a plausible cross-job interaction and nobody has measured it.
+
+  Action: rerun the job (a required check whose identical code passed ten minutes faster one
+  run earlier is a fair demonstration of flakiness), and leave the timeout to its author.
+
+* 2026-10-20: run 39416216194, or: the gate is now capacity-bound, not code-bound
+
+  The first run this promotion has got past the queue in a day. Every required job that
+  reported, failed -- and not one of them failed on code:
+
+  | required job                      | result    | cause                                        |
+  |-----------------------------------+-----------+----------------------------------------------|
+  | =Rust tests \vert x86_64-linux=   | failure   | a flaky 8-thread =ah-extensions= race, crate unchanged in range |
+  | =Commercial platform Postgres=    | cancelled | job timeout: 45m33s against =timeout-minutes: 45=, same code passed in 35m14s |
+  | =Sandbox isolation \vert x86_64-linux= | failure | =ld returned 139= -- the linker killed by a signal while linking =ah-cli= |
+  | =Rust tests \vert aarch64-darwin= | (started late) | -- |
+
+  The sandbox failure is worth separating from the previous run's. In 39398329158 that job
+  failed at step 9 with eleven real test failures; here it failed at *step 8*, in
+  =build-sandbox-isolation-tests=:
+
+  #+begin_example
+  error: linking with `cc` failed: exit status: 1
+            collect2: error: ld returned 139 exit status
+  error: could not compile `ah-cli` (bin "ah") due to 1 previous error
+  #+end_example
+
+  139 is 128+11: the linker took SIGSEGV, which linking a binary that size means resource
+  exhaustion rather than a bad object. It ran on =garm-uzmgzu7p9gps=, and the job asks for
+  that class deliberately -- =runs-on: [self-hosted, linux, x64, ephemeral] # fresh guest:
+  lingering for cgroup delegation=. So the bare-metal pinning that ten other jobs use is not
+  available to it, and the same class succeeded two runs ago (=garm-g5zqu7avtfnx=). The
+  guest's memory is infrastructure configuration and does not live in this repository.
+
+  It also means the =target/ah-w6f/= artifact the upload fix was for is *not* in this run:
+  step 9 never executed, so the suites that write it never ran. The fix is unchanged and
+  still right; it had nothing to collect.
+
+  The conclusion for anyone picking this up: the darwin test layer is closed (22 -> 0, all
+  verified locally), and what stands between #658 and a green gate right now is fleet
+  capacity -- 19 to 21 of 23 runners busy, a 29-deep queue, a 45-minute timeout with ten
+  minutes of headroom, and a linker dying on an ephemeral guest. Those are not fixed by
+  editing tests.
+
+* 2026-10-26: the gates that never spoke had one cause, and it was not test logic
+
+  Three required gates had, between them, never produced a single verdict in this campaign.
+  I had been reading that as a capacity story, then as a set of unrelated flukes. It was
+  neither. Every one of them was a *budget or a prerequisite that CI load exposed*, and in
+  each case the test logic underneath was correct and fast.
+
+  | gate / family                 | budget            | real work measured | outcome |
+  |-------------------------------+-------------------+--------------------+---------|
+  | =lint=                        | 120 min, cold guest | 19 min on bare-metal | GREEN |
+  | darwin library-unit shard     | 20 GiB free disk  | needed ~33 GiB     | now runs |
+  | =devshell= tests (x5)         | 60 s nextest      | 0.26 s each        | override |
+  | =rustdesk_provider= (x5)      | 2 s marker poll   | ~0.5 s each        | 30 s deadline |
+  | =sub_session_reporting_...=   | n/a: no =bwrap=   | n/a                | open |
+
+  The measurements, each taken against the budget that killed it:
+
+  - *=lint=*: 120m52s/CANCELLED on =garm-qno8igtdf1nq= versus 19m01s with real errors on
+    =gpu-server-002-agent-harbor-002=. The generic =[self-hosted, linux, x64]= label set
+    also matches the ephemeral guests, whose =CARGO_TARGET_DIR= is empty. Pinned to
+    =bare-metal=; =lint= is now *success* on run 40068765958 -- the first verdict it has
+    ever produced here, and the two one-line failures it had been hiding are fixed.
+
+  - *darwin shard*: see
+    =issues/2026-10-18-the-linux-rust-leg-dies-on-the-runners-cargo-target-disk-floor.org=.
+    The leg now runs: =17081 tests run: 17072 passed (6 slow, 2 leaky), 9 failed=, the first
+    darwin verdict of the campaign.
+
+  - *=devshell= x5*: killed at exactly 60.0 s on the linux leg; the whole =ah-core= family
+    runs in *1.177 s* on a 32-core x86_64 NixOS host in the dev shell. =devshell_names=
+    asks =nix eval= twice before the regex fallback the tests assert on, and a =nix= process
+    cannot start while the store's big GC lock is held -- CI sets min-free/max-free, so
+    auto-GC runs during the suite. 0.26 s of work behind an unbounded wait.
+
+  - *=rustdesk_provider= x5*: =fake host never wrote <path>= after ~3.4 s. =marker_of=
+    polled 100 x 20 ms, i.e. it gave up at *2 s*. All thirteen pass locally in 7.49 s. The
+    marker, not a dead PID, was what was missing, so the process had been spawned and simply
+    had not been scheduled on a leg running 17081 tests.
+
+** Two of my own earlier conclusions were wrong
+
+   1. =the_launched_host_is_told_about_the_sessions_display_or_about_no_display= was filed
+      here as needing \"real work on the spawn path\" after I ruled out the =DISPLAY= gating.
+      =DISPLAY= never enters it: the fake host had not run *yet*. It was one of five victims
+      of a 2-second poll, and the cheap answer -- run the family locally -- would have said
+      so immediately.
+
+   2. The 15 local darwin timeouts I held as \"probably local nix contention, CI will
+      arbitrate\" were *half* right. CI darwin shows them as =SLOW [>30s]= and CI linux kills
+      them at 60 s, so they are not a local artifact: they are genuinely marginal against a
+      60 s budget whenever =nix= start-up blocks. Naming CI as the arbiter was right;
+      concluding \"local only\" would have been wrong.
+
+** What this changes about reading a red gate here
+
+   A red required check on this repository is not evidence of a code defect until the budget
+   it died against has been compared with the work it was doing. Four of the six required
+   gates died against a budget, and in three of those the underlying tests were two to three
+   orders of magnitude faster than the budget they were killed at. The cheap discriminator is
+   to run the family on an unloaded host: 0.26 s versus 60 s is not a flake and not a bug,
+   it is a budget.
+
+** Still open on the linux leg (4 of 11, after the devshell five)
+
+   - =ah-cli agent::start::tests::sub_session_reporting_launch_contract= -- unconditionally
+     execs =bwrap= under =#[cfg(target_os = "linux")]= with no availability guard.
+     Bubblewrap is in neither the dev shell nor the host on a Linux dev machine
+     (=nix/package-sets/tools.nix= ships =pkgs.bubblewrap= only into the *codex wrapper's*
+     =makeBinPath=, not the shell's). So this test has always had an undeclared
+     prerequisite. Either declare it (add =pkgs.bubblewrap= to a group the dev shell
+     imports, keeping the filesystem-boundary coverage) or guard it with
+     =ci_skip_tracker::skip!=, which is the established idiom but loses the assertion.
+   - =ah-command-trace-server anti_halting::...on_stuck_process= -- =left:
+     ExtendDeadline(100ms), right: Kill= for =hang_busyloop_cpu=. A policy verdict, not a
+     timeout; plausibly load-sensitive, not yet characterized.
+   - =ah-proc-contain linux::process_tree::tests::a_stopped_leftover_is_continued...= --
+     panics with a bare duration, =25.009218251s=, at =tests.rs:128=, which is
+     =assert!(started.elapsed() < Duration::from_secs(10))=. The escalation it runs under
+     sets =term_grace: Duration::from_secs(15)=, so the assertion is really "we did NOT have
+     to wait out the grace": the child is =SIGSTOP=ped first, and the point of the test is
+     that =stop= must =SIGCONT= it so its =SIGTERM= trap can run at once.
+
+     What makes this one *not* obviously a budget: =report.killed= and =report.remaining=
+     were both empty and =marker.exists()= held, so the trap *did* run and no =SIGKILL= was
+     needed -- it just took 25 s, i.e. the full 15 s grace and then some. That is consistent
+     with either a real defect (the =SIGCONT= is late or ineffective, which is exactly what
+     the test exists to catch) or with the trap being scheduled late on a saturated host.
+     Run on an unloaded Linux box (32-core x86_64 NixOS, in the dev shell): it passes in
+     *0.03 s*. Against 25.009 s on CI that is a factor of about 800, so the =SIGCONT= path
+     is not defective -- this is the same budget-versus-load story as the rest of this
+     section, and the local run settles it.
+
+     Still NOT changed, deliberately. The bound is load-sensitive by construction: it is a
+     latency assertion sitting in the unit shard. Widening it to clear 25 s would make it
+     assert nothing, and the two obvious reframings both need a judgment I have not earned
+     yet. Worth noting for whoever takes it: a =SIGSTOP=ped process cannot run its =SIGTERM=
+     handler at all, so =marker.exists()= together with =report.killed.is_empty()= may
+     already prove "it was continued so it could act on SIGTERM" without any reference to
+     wall time -- which would make the elapsed bound a pure speed probe that the unit shard
+     is the wrong place for. That is a test-design call, not a timeout tweak, so it should be
+     made deliberately rather than folded into a CI-stabilisation pass.
+   - =ah-proc-contain linux::process_tree::tests::only_processes_in_other_mount_namespaces...=
+     -- panics with a bare =listed= at =tests.rs:434=, which is
+     =listed.iter().find(|d| d.pid == pid).expect("listed")=: a process it had just spawned
+     is absent from =tree.living_descendants()=. That list is derived from =/proc=, and this
+     file already records =answered= that the runners mount =/proc= with
+     =hidepid=invisible=. So this is very probably that same cause rather than a new one --
+     now with the specific evidence, which the earlier note lacked. Note the test *does*
+     carry a =ci_skip_tracker::skip_void!= for unavailable user/mount namespaces, and it did
+     not fire, so namespaces were available: the gap is visibility of the pid, not the
+     ability to create it.
+
+     Confirmed by the same local run: it passes in *0.03 s* on a host whose =/proc= is not
+     =hidepid=. So this is environmental and already answered elsewhere in this file, not a
+     new defect.
+
+   Not mine and already budgeted: =ah-cli vm::recipe::tests::production_derived_layer4_...=
+   timed out at *1800 s*, which is the budget its own override at =.config/nextest.toml=
+   already grants it. That one really is slow, not starved.
+
+** The darwin =ah-agents= four are the same pattern, and this file already said so once
+
+   The other four darwin failures are =ah-agents=: one =amp=, three =codex=. All four hinge
+   on a *fake binary that never got to record anything*:
+
+   | test                                                 | evidence                        |
+   |------------------------------------------------------+---------------------------------|
+   | =no_daemon_probe_asks_for_plain_help_under_clicolor...= | =left: []= -- probe recorded nothing |
+   | =no_daemon_probe_is_redone_when_the_codex_binary_changes= | =left: false, right: true=   |
+   | =interactive_launch_passes_no_daemon_when_codex_supports_it= | \"must pass --no-daemon once\" |
+   | =test_prepare_launch_non_interactive_execute_observes_closed_stdin= | \"fake Amp remained blocked reading stdin instead of observing EOF\" |
+
+   The three =codex= ones took *5.089 s, 5.080 s and 5.084 s*. The constant they are running
+   against is =codex.rs:70=:
+
+   #+begin_src rust
+   const CODEX_HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+   #+end_src
+
+   And the mechanism is already written down in the same file, at =codex.rs:4429=, where a
+   *different* deadline was raised from 5 s to 45 s for exactly this:
+
+   #+begin_quote
+   on macOS that means a cold =posix_spawn= + =execve= of the SIP-protected =/bin/sh=
+   (AMFI/syspolicyd signature validation) plus first-exec evaluation of a script created
+   milliseconds earlier. Under a saturated runner that routinely costs several seconds,
+   which is what made the previous 5s deadline fail here at 5.08s while the supervisor logic
+   was fine.
+   #+end_quote
+
+   Same platform, same 5 s, same 5.08 s. So this is not a new diagnosis -- it is the one
+   this file already made, biting a second constant that was not raised with the first.
+
+*** Why I did not simply raise it
+
+    =CODEX_HELP_PROBE_TIMEOUT= is a *production* bound, and its doc comment gives a real
+    reason to keep it short:
+
+    #+begin_quote
+    A timeout is not cached, so a binary that hangs costs this much on every launch; keep it
+    short.
+    #+end_quote
+
+    Raising it would make every launch behind a wedged =codex= pay the larger bound. The
+    right shape is a test seam, not a looser product default: read an override (defaulting to
+    5 s) and let the fake-binary tests set it, which is an idiom this file already uses --
+    =AH_CODEX_DISABLE_WEBSOCKETS= at =codex.rs:2011=. Three call sites: the constant at
+    =:70=, the =tokio::time::timeout= at =:1237=, and the diagnostic at =:1250=.
+
+    Left undone rather than half-done: it needs the fake-codex test helper to set the
+    override, and I could not verify a macOS-only spawn-latency fix on this machine within
+    this pass -- the local cargo target root went under the 20 GiB floor (exit 78), which is
+    the very condition the CI guard change in this campaign now handles.
+
+** The repository already has a guard for this entire failure class, and no CI job runs it
+
+   While verifying that my =.config/nextest.toml= change had not broken the test that guards
+   that file, I found three pre-existing failures in it. A/B run on the same host, same
+   commit, only the config swapped:
+
+   | variant                     | result                                     |
+   |-----------------------------+--------------------------------------------|
+   | with my override            | 2 failed -- 5.504 s, 9.010 s               |
+   | with the pre-change config  | 2 failed -- 5.453 s, 8.969 s               |
+
+   Identical, so my change did not cause them. (Worth doing rather than assuming: this is
+   the file whose own comments warn that override placement is load-bearing and asserted.)
+
+   What =detected_pty_test_sources_are_accounted_for_by_resource_group= actually says:
+
+   #+begin_example
+   found PTY/terminal-heavy test sources that are not listed in COVERED_PTY_SOURCES and
+   therefore may be missing nextest resource control:
+     crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+     crates/ah-background-proc/src/manager.rs
+     crates/ah-cli/tests/direct_session_activity.rs
+     crates/ah-cli/tests/sub_session_reporting.rs
+     crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs
+     tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs
+     tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs
+   #+end_example
+
+   Read that list against the rest of this file. =ah-background-proc/src/manager.rs= is the
+   crate whose =taken_over_tests= produced sixteen of the twenty-two linux failures measured
+   on 2026-10-20, and =ah-cli/tests/sub_session_reporting.rs= is the neighbour of the launch
+   contract test fixed in this pass. *The guard was already pointing at the failure class
+   this whole campaign has been chasing* -- \"may be missing nextest resource control\" is
+   precisely what a 60 s budget around a =nix= GC lock, or a 2 s poll around a =posix_spawn=,
+   turns into at the gate.
+
+   And it enforces nothing, because nothing runs it: =grep -nE 'cargo-test-catalog' on
+   =.github/workflows/*.yml= matches *zero lines*. It is an integration test, so the
+   library-unit shard (=--lib=) does not reach it either. So seven registrations accumulated
+   silently, and the guard that would have objected has no gate to object from.
+
+*** Why I did not fix it in this pass
+
+    Two reasons, and the first is the real one.
+
+    1. Registering a source is not a one-line edit: =COVERED_PTY_SOURCES= pairs with a
+       filterset in =.config/nextest.toml=, and that file's convention is that every resource
+       entry carries the measurement that justifies its budget and its group. Assigning seven
+       sources to groups without measuring each would put seven unjustified numbers into the
+       file that this campaign has spent its time showing are load-bearing. That is worse
+       than the current honest failure.
+    2. It is outside the gate set this campaign is stabilizing -- it is in no CI job at all,
+       so it cannot turn PR #658 red.
+
+    What should happen, in this order: give the guard a job to run in (it is cheap -- 5.4 s),
+    then register the seven with measurements. Doing it the other way round registers them
+    and then nothing checks the next one.
+
+** =test-matrix= is a five-second job on the critical path of two required gates
+
+   Both =Rust tests | x86_64-linux= and =Rust tests | aarch64-darwin= are matrix expansions
+   of the =test= job, which =needs: [test-matrix]=. =test-matrix= emits JSON and nothing
+   else -- its own comment says \"this job only emits JSON\" -- and it carries
+   =timeout-minutes: 5=. So the two heaviest required gates cannot start until a job whose
+   work is a shell =echo= gets a runner slot.
+
+   On run 40318704437 it sat queued while =lint=, =Commercial platform Postgres tests= and
+   =Sandbox isolation= all ran. A fleet snapshot taken at the same moment: *20 of 23 runners
+   busy*, the three idle ones all =bare-metal= (=gpu-server-002-agent-harbor-001=,
+   =high-mem-server-agent-harbor-001=, =high-mem-server-agent-harbor-002=).
+
+*** The obvious fix is the wrong one
+
+    =test-matrix= runs on the generic =[self-hosted, linux, x64]= set -- the same set this
+    campaign pinned =lint= away from. The reflex is to pin this one too. That would make it
+    worse, and the distinction is worth writing down because the two cases look identical
+    and are not:
+
+    - =lint= needed =bare-metal= for *warmth*. Its cost is a workspace build, so landing on
+      a cold ephemeral guest was fatal regardless of how quickly it got the slot.
+    - =test-matrix= needs *a slot*, nothing else. Five seconds of work is five seconds on any
+      runner in the fleet. Pinning it to =bare-metal= narrows its eligible pool from 23
+      runners to 6 and strictly increases its expected queue time.
+
+    So the generic set is right here, and the queue wait is plain fleet saturation rather
+    than a mislabelled job. What makes it expensive is only its position: it is a trivial job
+    gating two 60-plus-minute gates, so every minute it waits is a minute neither required
+    leg has started. Removing that coupling -- letting the =test= job derive its own matrix,
+    or publishing the matrix as a cheap repository variable -- is a workflow-structure change
+    and a bigger decision than this campaign should make unilaterally.
+
+    Related, and my own doing: each push to the branch cancels the in-flight run and sends
+    =test-matrix= back to the end of that queue. With the fleet at 20/23 that is a real cost,
+    and it is the second time this campaign has paid it. Batch pushes; never push docs
+    separately while a run is measuring.
+
+** =Sandbox isolation | x86_64-linux= also dies on exit 78, and the darwin remedy does not transfer
+
+   On run 40318704437 this required gate failed with =exit code 78= -- the disk pre-flight --
+   after every suite it managed to run had *passed*:
+
+   #+begin_example
+   Summary [  3.443s]   3 tests run:   3 passed, 39 skipped
+   Summary [ 16.185s] 246 tests run: 246 passed,  2 skipped
+   Summary [ 41.704s]  13 tests run:  13 passed,  0 skipped
+   error: Recipe `test-sandboxed-session-suites-linux` failed on line 1193 with exit code 78
+   #+end_example
+
+   So, once again, a red required check that contains no failing test. The four pre-flight
+   readings inside the one step tell the whole story:
+
+   | suite start | free   |
+   |-------------+--------|
+   | 1st         | 74 GiB |
+   | 2nd         | 66 GiB |
+   | 3rd         | 64 GiB |
+   | 4th         | 19 GiB |
+
+   Required is 20 GiB. It missed by *one gibibyte*, and the 64 -> 19 drop means a single
+   suite's build consumed about 45 GiB.
+
+*** Why the fix from this campaign does not apply
+
+    Tempting to conclude \"add the disk-floor guard step here too\" -- =sandbox-isolation=
+    has *zero* such steps, against the =test= job's one. Two reasons that is the wrong
+    conclusion, and both are visible in the numbers above:
+
+    1. *Nothing here is stale.* The path is =/home/runner/.cache/ah/cargo-target/...= on an
+       ephemeral =garm= guest -- a fresh machine, started with 74 GiB free. The darwin remedy
+       works by evicting =deps/= artifacts no build has read in a fortnight; on a guest whose
+       cache is minutes old there is nothing for =sweep-cargo-deps --days 14= to evict. The
+       disk is not dirty, it is *small relative to the work*.
+    2. *The consumption is inside one step, not before it.* All four readings above come from
+       within the single \"Run sandboxed session suites\" step, so a guard placed before that
+       step would measure 74 GiB, find the floor met, and do nothing. To help at all it would
+       have to run *between* suites -- i.e. inside the =test-sandboxed-session-suites-linux=
+       recipe, not in the workflow.
+
+    The honest remedies are a larger ephemeral guest disk (host provisioning, outside this
+    repository) or splitting the 45 GiB suite. Both are decisions with owners; neither is a
+    workflow patch, and patching the workflow would produce a step that logs reassuring
+    numbers and changes nothing.
+
+    What is cheap and worth doing regardless: the gate currently reports this as a test
+    failure. Exit 78 from the resource guard should be distinguishable at a glance from a
+    red suite, because three times in this campaign it has not been.
+
+* 2026-10-26, run 40318704437: what the fixes did, including the one that backfired
+
+  First run carrying all of this campaign's fixes. =lint= *success* for the second run
+  running. =test-matrix= success, so both heavy legs finally expanded and reported.
+
+** Confirmed in CI
+
+   - *rustdesk, 5 -> 0.* The 30 s marker deadline holds; none of the five appear.
+   - *=bwrap=, 1 -> 0.* =sub_session_reporting_launch_contract= is gone from the linux leg.
+     Declaring the prerequisite kept the assertion, which a skip would have dropped.
+   - The darwin =ah-agents= four cleared *without being touched*, which supports reading
+     them as load-dependent rather than deterministic -- and means they will come back.
+
+** The devshell override backfired on darwin, and I sized it from the wrong number
+
+   | leg    | before                                     | after                        |
+   |--------+--------------------------------------------+------------------------------|
+   | linux  | 5 killed at 60 s                           | pass, not even flagged slow  |
+   | darwin | 39.892 s and 52.680 s, PASSING inside 60 s | all four killed at 300.016 s |
+
+   The darwin leg went 666 s -> 1919 s, and the whole +21 min is those four timeouts.
+
+   The cause is the =test-group = { max-threads = 1 }= half, not the budget. Capping the
+   group moved these tests from mid-run (9030, 9357 on darwin; 9673-9676 on linux) to the
+   very end (17076-17080), where store pressure from the completed suite peaks and auto-GC
+   is likeliest to hold the big lock. Serializing them to the worst moment in the run is the
+   opposite of what it was meant to do. The group is removed; the budget stays.
+
+   The deeper error is what I sized the budget from. I measured 0.26 s per test on an
+   unloaded 32-core NixOS host and wrote that these tests "are not slow". The darwin leg
+   had *already* recorded 39.892 s and 52.680 s for two of them, in a log I had read. A
+   local timing plus an inference about GC locks was treated as a measured mechanism; the
+   honest claim was only ever "their assertions are trivial, their wall time is the host's".
+
+** And a caution that undercuts several attributions in this file
+
+   The same linux suite took *2219 s* on run 40068765958 and *421 s* on run 40318704437 --
+   5x, same shard, same filter. Its timeout count went 7 -> 0 in the process, which is far
+   more than any change of mine could do. So the linux devshell "fix" above is not
+   attributable to the override either; it is consistent with a less contended host.
+
+   Single-run before/after pairs on this fleet cannot establish that a timeout change fixed
+   anything. Where this file claims one did, read it as "consistent with", not "caused".
+
+** Corrected: =a_stopped_leftover= is deterministic, not load-dependent
+
+   Three independent runs: *25.009 s, 25.093 s, 25.101 s*, against a 10 s bound, while
+   passing in 0.03 s locally. A 0.1 s spread across three CI runs is not contention -- it
+   reliably waits out the 15 s =term_grace= and then some. Earlier in this file I offered
+   "either a real defect or a saturated host"; the spread rules out the second. It is
+   reproducible on CI and should be debugged there rather than widened.
+
+** Still failing on linux (4)
+
+   =only_processes_in_other_mount_namespaces...= (=/proc hidepid=, answered),
+   =anti_halting::...on_stuck_process= (30 s =check_until_decided= vs a degraded ladder),
+   =a_stopped_leftover...= (above), and =ah-agents
+   agy_session::live_source::tests::presence_lock_is_live_only_while_another_holder_has_it=,
+   which this file already carries as uncharacterized.
+
+** Still failing on darwin (1, new)
+
+   =ah-background-proc control::tests::every_operation_round_trips_over_the_socket=, at
+   =control.rs:780=: =matches!(answers.first(), Some(ControlAnswer::Background { session_id,
+   .. }) if session_id == "ses_control")=. New this run; not investigated.

@@ -106,6 +106,32 @@ pub enum ExpectedEventRequest {
     /// authoritative question content (prompt, kind, options, `tool_use_id`) —
     /// the recognizer then only signals readiness + confirmation.
     QuestionAsked(QuestionEventData),
+    /// Prevented-halt evidence: the proxy absorbed a provider overload inside
+    /// one request instead of letting it end the agent's turn
+    /// (`specs/Halt-Discovery.md` § "Provider overload absorption", counted
+    /// as "Rate-limit absorbed" by `specs/Prevented-Halts-Metric.md`). The
+    /// recorder writes it to the session's AHR file as a
+    /// `ProxyRateLimitAbsorbed` session event. Appended last so the SSZ union
+    /// indices of the earlier variants are unchanged.
+    RateLimitAbsorbed(RateLimitAbsorbedData),
+}
+
+/// One request's absorbed-overload episode
+/// ([`ExpectedEventRequest::RateLimitAbsorbed`]): every retry of one request
+/// folds into one episode, the prevented-halts metric's dedup unit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RateLimitAbsorbedData {
+    /// Agent Harbor session identifier (UTF-8; empty when unknown).
+    pub session_id: Vec<u8>,
+    /// Identifier of the proxied request the episode belongs to (UTF-8).
+    pub upstream_request_id: Vec<u8>,
+    /// Overload signals absorbed for this request: transparent retries plus
+    /// failures rewritten so the agent retries itself.
+    pub attempts: u32,
+    /// Cumulative time the proxy held the request open retrying, ms.
+    pub cumulative_wait_ms: u64,
+    /// When the episode ended (ns since the Unix epoch).
+    pub received_at_ns: u64,
 }
 
 /// Kind discriminator for [`QuestionEventData::kind`]. Mirrors the proxy side.
@@ -612,6 +638,7 @@ mod tests {
 
     /// Test SSZ encoding and decoding of ExpectedEventData.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_data_ssz_roundtrip() {
         let data = ExpectedEventData {
             session_id: b"test-session".to_vec(),
@@ -635,6 +662,7 @@ mod tests {
 
     /// Test SSZ encoding and decoding of ExpectedEventRequest::Event.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_request_event_roundtrip() {
         let data = ExpectedEventData {
             session_id: b"session-1".to_vec(),
@@ -657,6 +685,7 @@ mod tests {
 
     /// Test SSZ encoding and decoding of ExpectedEventRequest::SessionEnd.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_request_session_end_roundtrip() {
         let request = ExpectedEventRequest::SessionEnd(b"session-ended".to_vec());
         let encoded = request.as_ssz_bytes();
@@ -667,6 +696,7 @@ mod tests {
 
     /// Test SSZ encoding and decoding of ExpectedEventRequest::SubAgentBoundary.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_request_sub_agent_boundary_roundtrip() {
         let boundary = SubAgentBoundaryData {
             session_id: b"session-1".to_vec(),
@@ -695,6 +725,7 @@ mod tests {
     /// `Shielding` payload encoded on the proxy must decode here as the same
     /// variant. It also asserts no raw secret value rides along.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_request_shielding_roundtrip() {
         let data = ShieldingEventData {
             session_id: b"api.test.local".to_vec(),
@@ -718,6 +749,27 @@ mod tests {
         }
     }
 
+    /// SSZ round trip of `ExpectedEventRequest::RateLimitAbsorbed`, pinned to
+    /// union selector 7: the proxy-side enum appends the same variant last,
+    /// and the proxy's own test pins the same selector, so an absorbed-overload
+    /// notification decodes here as itself rather than as another variant.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_expected_event_request_rate_limit_absorbed_roundtrip() {
+        let data = RateLimitAbsorbedData {
+            session_id: b"sess-overload".to_vec(),
+            upstream_request_id: b"req-1".to_vec(),
+            attempts: 3,
+            cumulative_wait_ms: 7_000,
+            received_at_ns: 1_706_300_000_000_000_000,
+        };
+        let request = ExpectedEventRequest::RateLimitAbsorbed(data.clone());
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(encoded[0], 7, "union selector of RateLimitAbsorbed");
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
+        assert_eq!(decoded, ExpectedEventRequest::RateLimitAbsorbed(data));
+    }
+
     /// Test SSZ encoding and decoding of ExpectedEventRequest::QuestionAsked.
     ///
     /// Guards the SSZ union-index alignment with the proxy-side enum: a
@@ -725,6 +777,7 @@ mod tests {
     /// variant (both enums append it as the last variant). The recorder converts
     /// this into the native-TUI pipe's authoritative question content.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_request_question_asked_roundtrip() {
         let data = QuestionEventData {
             session_id: b"sess-q".to_vec(),
@@ -756,6 +809,7 @@ mod tests {
     /// wait-time analytics, otherwise SSZ decode fails and the recorder silently
     /// loses the request event.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_request_llm_api_call_roundtrip_with_timing_fields() {
         let data = LlmApiCallData {
             session_id: b"api.anthropic.com".to_vec(),
@@ -800,6 +854,7 @@ mod tests {
 
     /// Test SSZ encoding and decoding of ExpectedEventResponse::Ack.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_response_ack_roundtrip() {
         let response = ExpectedEventResponse::Ack(123);
         let encoded = response.as_ssz_bytes();
@@ -810,6 +865,7 @@ mod tests {
 
     /// Test SSZ encoding and decoding of ExpectedEventResponse::Error.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_response_error_roundtrip() {
         let response = ExpectedEventResponse::Error(b"Something failed".to_vec());
         let encoded = response.as_ssz_bytes();
@@ -820,6 +876,7 @@ mod tests {
 
     /// Test signature type constants match server values.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_signature_type_constants() {
         assert_eq!(signature_types::FILE_PATH, 0);
         assert_eq!(signature_types::COMMAND_PREFIX, 1);
@@ -828,6 +885,7 @@ mod tests {
 
     /// Test source format constants match server values.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_source_format_constants() {
         assert_eq!(source_formats::OPENAI, 0);
         assert_eq!(source_formats::ANTHROPIC, 1);

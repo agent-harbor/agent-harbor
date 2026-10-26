@@ -54,9 +54,22 @@ path = "src/bin/deferred_delete_probe.rs"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 signal-hook = "0.3"
+# `register_sigaction`: an `SA_SIGINFO` action beside any `tokio::signal` one,
+# which `ah agent start` needs to forward a stop signal to its agent exactly
+# once (`src/agent/launch_wait.rs`).
+signal-hook-registry = "1.4"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# `tests/common/fake_secret_service.rs` serves a fake freedesktop Secret
+# Service on a private bus. The `ah` binary's real `secret-service` client
+# (zbus 3) reads an agy keyring entry from it. zbus 3 is already in the graph
+# through `ah-browser-detect` and `secret-service`.
+zbus = "3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 agentharborfs = { workspace = true }
+# RLP-AREQ2/3: Keychain access lists and the SSL trust settings.
+ah-macos-keychain = { workspace = true }
 ah-macos-launcher = { workspace = true }
 ah-sandbox-macos = { workspace = true }
 core-foundation = { workspace = true }
@@ -75,7 +88,7 @@ sha1 = "0.10"
 [target.'cfg(unix)'.dependencies]
 ah-fs-snapshots-daemon = { workspace = true }
 libc = "0.2"
-nix = { workspace = true, features = ["fs", "ioctl", "user"] }
+nix = { workspace = true, features = ["fs", "ioctl", "term", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 ah-sandbox-windows = { workspace = true }
@@ -132,6 +145,13 @@ windows-sys = { version = "0.60", features = [
   # call `DefineDosDeviceW` (which, unhooked, would reach the logon-session
   # device map rather than the sandbox's private one).
   "Win32_System_LibraryLoader",
+  # `ah session-file audit`'s worker processes keep Windows Error
+  # Reporting from dumping their memory (the sessions they read) when they
+  # die: `SetErrorMode` and `SetUnhandledExceptionFilter`, whose
+  # `EXCEPTION_POINTERS` argument needs `Win32_System_Kernel`. See
+  # `src/session_file_audit/crash_dumps.rs`.
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Kernel",
 ] }
 
 # Windows-only test helper used by
@@ -281,6 +301,15 @@ embeddings = ["ah-rest-server/embeddings", "ah-semantic-index/fastembed"]
 # On Linux `fuser` is always linked regardless of this feature.
 agentharborfs-import-fuse = ["ah-rest-server/agentharborfs-import-fuse"]
 test-support = []
+# Account Limits AL25 review: the `ah` that `just build-rust-test-binaries`
+# builds for the other packages tests (a plain `cargo build`, without this
+# package dev-dependencies) must be built as `cargo test` builds it, with
+# `ah-account-limits/test-support`: its daemon collectors then call only a
+# loopback fixture, or an unreachable loopback port, never a real provider.
+# The staleness trigger refreshes registry accounts with no flag, so a test
+# daemon holding an invented credential would otherwise send it to the
+# provider. Never enabled by a release or Nix package build.
+account-limits-test-support = ["ah-account-limits/test-support"]
 
 # Voice backends. These re-expose the corresponding `ah-voice` Cargo features
 # so a release `ah.exe` can be built with voice support compiled in. They are
@@ -338,14 +367,25 @@ agent-client-protocol = { workspace = true }
 agentharborfs-core = { workspace = true }
 agentharborfs-proto = { workspace = true }
 ah-access-pointd = { workspace = true }
+# Account Limits AL4b: `ah credentials status` names the limit provider an
+# agent implies (`limit_provider_for`), to show a differing one inline. The
+# `credentials_status` tests also seed the daemon database with its types.
+ah-account-limits = { workspace = true }
 ah-acp-bridge = { workspace = true }
 ah-activation-store = { workspace = true }
 ah-agents = { workspace = true }
 # M8 — refresh-adapter interface is built over the AMPA `Primitive` trait so the
 # per-agent adapters drive a provider login through a bound browser profile.
 ah-ampa-ui-adapter-sdk = { workspace = true }
+ah-authenticator = { workspace = true }
+# Human cadence on the GuiAssert desktop substrate (use_cmd/desktop/substrate_pacing.rs)
+# and the account-limits browser collector's run pacing (milestone AL13).
+ah-automation-pacing = { workspace = true }
 ah-automation-sessions = { workspace = true }
 ah-bot-manager = { workspace = true }
+# Breakage Ingestion BI5b: `ah breakage-reports` and the device daemon's
+# outbox and sender run the client runtime (`breakage_reports_cmd`).
+ah-breakage-report = { workspace = true, features = ["client"] }
 ah-browser-detect = { workspace = true }
 # BI2 — `ah server bootstrap-from-carrier` reads the canonical
 # `BootstrapPayload` shape and reuses the NoCloud ISO parser.
@@ -362,11 +402,19 @@ ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
+# GA3 (GuiAssert desktop substrate): `ah desktop --substrate guiassert` routes
+# the desktop verbs through this binding (specs/Computer-Use/GuiAssert-Substrate.md).
+ah-desktop-guiassert = { workspace = true }
 ah-devcontainer = { workspace = true }
 # Fleet Connect M0: `ah login --device-name` defaults to the hostname via
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
 ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
+# Human-cadence jitter only (substrate_pacing.rs): never keys, tokens or
+# anything else that must be unpredictable.
+rand = { version = "0.8", features = ["std", "std_rng"] }
+# M23 CM5: the forwarding-playbook CLI holds API tokens in `Zeroizing`.
+zeroize = "1.6"
 
 # Mock REST client for testing
 ah-egress-broker = { workspace = true }
@@ -389,6 +437,9 @@ ah-extensions = { workspace = true }
 ah-file-ref = { workspace = true }
 ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
+# SDS2: the cookie importer opens browser stores with the untrusted-database
+# hardening and hands `rookie` only a validated private copy.
+ah-foreign-sqlite = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 # `ah agent evidence show` reads the Anti-Halting Monitor's persisted
@@ -399,12 +450,22 @@ ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
+# Credential-Automation M23 part T2B: the setup agent's `LlmSetupPolicy` reads
+# chat-completions answers with the helper `HttpManagerLlm` uses
+# (`ah_manager_agent::openai_chat`); already linked through ah-rest-server.
+ah-manager-agent = { workspace = true }
 
 # UI and TUI dependencies
 ah-analytics = { workspace = true }
+# `ah agent pty-snapshot|send-keys|kill|list-background`: the recorder control
+# protocol they speak, the key sequences they render, and the crash-recovery
+# sweep `ah` runs at startup (Agent Notification Channel M11 phase 3).
+ah-background-proc = { workspace = true }
 # WA2: the plain Git project materializer `ah` serves as its built-in
 # `plain-git` (`ah __project-materializer plain-git`).
 ah-git-materializer = { workspace = true }
+# SDS9: `ah history sync` reports and the Apple Messages store reader.
+ah-history-adapters = { workspace = true }
 ah-llm-cost = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
@@ -468,10 +529,15 @@ anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"
 base64 = { workspace = true }
+blake3 = "1.8"
 browser-credentials-migration = { workspace = true }
+cap-fs-ext = { workspace = true }
+cap-std = { workspace = true }
 
 # Time handling
 chrono = { workspace = true }
+# The browser collector's pacing window (`ah_automation_pacing::pacing::ActiveWindow`).
+chrono-tz = { workspace = true }
 # Workspace dependencies
 clap = { workspace = true, features = ["derive"] }
 clap_complete = { workspace = true }
@@ -502,6 +568,7 @@ gethostname = { workspace = true }
 glob = { workspace = true }
 
 # HTTP client
+ah-proxy-ca-custody = { workspace = true }
 hex = { workspace = true }
 hmac = "0.12"
 # EX4 D2: the launch-time Extras keychain injector stores `inject_as =
@@ -530,6 +597,9 @@ once_cell = "1.19"
 orgize = "=0.10.0-alpha.10"
 # Decoding desktop captures to refuse blank frames (Design-First M3).
 png = "0.18"
+# The account-limits agent-screen collector runs an agent's TUI in a
+# pseudo-terminal (milestone AL19); the version `ah-recorder` already uses.
+portable-pty = "0.8"
 quinn = { workspace = true }
 # PKCE (RFC 7636) verifier entropy for `ah login --browser`. Pinned to match
 # `ah-vault`'s existing dependency so no new lockfile entry is introduced.
@@ -557,6 +627,9 @@ scopeguard = "1.2.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+# `security delete-certificate -Z` names a certificate by its SHA-1
+# (`health::proxy_trust::system_trust`).
+sha1 = "0.10"
 sha2 = { workspace = true }
 shell-words = "1.1"
 sqlx = { version = "0.8", default-features = false, features = [
@@ -597,7 +670,32 @@ which = "6.0"
 x509-parser = "0.16"
 
 [dev-dependencies]
+# `e2e_import_resolves_names_emails_and_unlocks_the_keystore_once` encrypts the
+# fixture cookies the way Chromium's `v10` OSCrypt does (AES-128-CBC under a
+# PBKDF2-HMAC-SHA1 Safe Storage key), on every OS.
+aes = "0.8"
+# Account Limits AL10: `account_limits_scheduler_spawn` points the daemon's
+# Anthropic usage collector at the `ah-cred-test-server` fixture through
+# `AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL`, which only a `test-support`
+# build honours.
+ah-account-limits = { workspace = true, features = ["test-support"] }
+# Credential-Automation M17: `credential_enrollment_m17` signs an assertion
+# with the passkey `ah credentials enroll` sealed, for the mock RP to verify.
+ah-authenticator = { workspace = true }
+# `live_anti_halting_record` runs the `ah-command-relay` BINARY and the
+# command-trace shim from the build directory; `testing::require_fresh`
+# refuses a stale one rather than letting the test pass vacuously.
+ah-command-relay = { workspace = true }
+# Credential-Automation M23 CM5 part A2: `forwarding_setup_browser_m23` drives the
+# real setup window against the hermetic Gmail mock.
+ah-cred-test-server = { path = "../ah-cred-test-server" }
+# Credential-Automation M23 CM5 part B: the `setup --json` tests drive the real
+# Yahoo playbook against the hermetic mock in the hidden `FormBrowser`.
+ah-credentials = { workspace = true, features = ["test-support"] }
 ah-credentials-tests = { path = "../ah-credentials-tests" }
+# SDS10: `e2e_endpoint_broker_hides_credential_and_enforces_read_only` runs a
+# password-requiring PostgreSQL cluster for the endpoint broker.
+ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
 ah-m15-substrate = { workspace = true }
@@ -624,22 +722,41 @@ ah-test-paths = { workspace = true }
 # the whole process tree they start (recorder, launcher, agent, its MCP servers
 # and commands) on success, failure, panic and termination signals.
 ah-test-process-tree = { workspace = true }
+ah-vault-crypto = { workspace = true }
+# M13's acceptance gate: the walk validates its own component list through
+# `AcceptancePath`, so a run with a mocked executor or a hand-rolled enrollment
+# is refused at setup rather than passing and proving nothing.
+# The live-recorder anti-halting harness (`tests/common/takeover_session.rs`
+# re-exports it): the real `ah agent record` session, its queue and the
+# stand-in agent harnesses, shared with the two stuck-command suites.
+anti-halting-recorded-harness = { workspace = true }
 assert_cmd = "2.0"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }
 bytes = "1"
+cbc = { version = "0.1", features = ["alloc"] }
+# Inbound Email M3B: `credentials_email_forwarding` reuses ah-rest-server's
+# inbound-email test fixtures (DKIM-signed forwarded mail over the fixture
+# DNS), which sign with cfdkim's signer over an Ed25519 test key.
+cfdkim = { workspace = true }
 ci-skip-tracker = { workspace = true }
 dockerfile-parser = { workspace = true }
+ed25519-dalek = { version = "2.2", default-features = false, features = [
+  "std",
+  "rand_core",
+] }
 # `dunce` (used by tests to compute the expected repo path spelling, avoiding
 # the Windows \\?\ extended-length prefix) now lives in [dependencies], which
 # test targets inherit — see the comment there.
 # T15.3 Schema validation tests - agentharborfs-proto already in main dependencies
 ethereum_ssz = { workspace = true }
-# M13's acceptance gate: the walk validates its own component list through
-# `AcceptancePath`, so a run with a mocked executor or a hand-rolled enrollment
-# is refused at setup rather than passing and proving nothing.
 fleet-connect-e2e = { path = "../../tests/fleet-connect-e2e" }
+futures = { workspace = true }
 futures-core = "0.3"
+# Held-login custody tests (`tests/held_login_custody_e2e.rs`) reuse the
+# remote proxy fixtures of llm-api-proxy, whose HTTP/2 client needs it. Same
+# version as llm-api-proxy, so no new lockfile entry.
+h2 = "0.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -647,6 +764,8 @@ hyper-util = { version = "0.1", features = ["client"] }
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
 ] }
+mailparse = "0.14"
+pbkdf2 = "0.12"
 # M13 access-point handshake test parses the SVID PEMs returned by
 # the rest-server's `/enroll` endpoint.
 pem = "3"
@@ -654,6 +773,8 @@ prost = "0.14"
 prost-types = "0.14"
 serde_yaml = "0.9"
 serial_test = "3"
+sha1 = "0.10"
+slog = "2.7"
 spiffe = { version = "0.11", default-features = false, features = [
   "workload-api",
 ] }
@@ -663,6 +784,10 @@ syn = { workspace = true, features = ["visit"] }
 tempdir = "0.3"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# Remote LLM proxy M4 (`tests/remote_proxy_client.rs`): the TLS-terminating
+# recording relay in front of the real `serve-remote` and the hostile CA
+# stand-in. Same version as llm-api-proxy, so no new lockfile entry.
+tokio-rustls = "0.26"
 tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = { workspace = true }
@@ -670,6 +795,8 @@ tonic = { version = "0.14", features = ["transport", "codegen"] }
 tonic-prost = "0.14"
 tower = "0.5"
 tui-testing = { workspace = true }
+# SDS9: `history_adapters_e2e` serves the Slack Web API and the Gmail API
+# documented shapes on loopback for the daemon's real adapters.
 wiremock = "0.6"
 x509-parser = "0.16"
 

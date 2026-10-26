@@ -224,6 +224,11 @@ impl EnrollmentAgentArgs {
             control_socket = %paths.control_socket.display(),
             "starting enrollment-daemon"
         );
+        // The directories this daemon actually runs with are its own: no
+        // hosted workspace root or agent `cwd` may reach them, and no
+        // configured session account may read its registry or connect to its
+        // control socket (`specs/Executor-Enrollment.md` §6.9, §2.3.3).
+        crate::server::enrollment_pool::executor_workspace_state().protect_enrollment_paths(&paths);
 
         // M11: resolve §2.3.1 group GIDs up-front so a startup failure
         // is detected before we touch any persistent state. The
@@ -276,6 +281,10 @@ impl EnrollmentAgentArgs {
                     fleet: None,
                     acp_sock: None,
                     task_manager_sock: None,
+                    // Like the unified daemon, record this build's channel
+                    // and checkout id (Local-State-Channels.md § Runtime
+                    // endpoints and the handshake).
+                    build: Some(ah_domain_types::BuildIdentity::current()),
                 };
                 crate::daemon::write_pid_file_atomic(path, &contents).with_context(|| {
                     format!("write enrollment-daemon PID file {}", path.display())
@@ -299,7 +308,17 @@ impl EnrollmentAgentArgs {
         // identity material is missing still surface a clear error in
         // `ah enroll status`; the daemon stays up so siblings continue
         // to heartbeat.
-        let pool_config = PoolConfig::new(Arc::new(ProductionConnector::new()));
+        let mut pool_config = PoolConfig::new(Arc::new(ProductionConnector::new()));
+        // Account Limits AL17: a fleet executor reports the limit
+        // observations of the sessions it runs to each enrollment's server.
+        // Only this operator-installed multiplexer does: a workstation's own
+        // daemon sends its observations to a server only when its user
+        // configuration names a `sync-server` (AL16).
+        if let Some(reporting) =
+            crate::server::enrollment_pool::AccountLimitsReporting::for_this_host().await
+        {
+            pool_config = pool_config.with_account_limits_reporting(reporting);
+        }
         let state = Arc::new(DaemonState::new_with_config(pool_config));
 
         // LR1: resolve the idle-shutdown policy. The `--idle-shutdown`

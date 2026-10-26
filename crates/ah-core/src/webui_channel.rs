@@ -106,6 +106,7 @@ mod tests {
     use crate::communication::Urgency;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_webui_notification_from_message() {
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -125,6 +126,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_webui_broadcast_send_receive() {
         let (channel, mut receiver) = WebUiChannel::with_capacity(16);
 
@@ -145,12 +147,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_webui_status_with_receivers() {
         let (channel, _receiver) = WebUiChannel::with_capacity(16);
         assert_eq!(channel.status(), ChannelStatus::Connected);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_webui_status_no_receivers() {
         let (sender, _) = broadcast::channel::<Notification>(16);
         let channel = WebUiChannel::new(sender);
@@ -159,6 +163,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_webui_send_no_receivers_ok() {
         let (sender, _) = broadcast::channel::<Notification>(16);
         let channel = WebUiChannel::new(sender);
@@ -178,6 +183,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_webui_capabilities() {
         let (channel, _receiver) = WebUiChannel::with_capacity(16);
         let caps = channel.capabilities();
@@ -187,6 +193,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_webui_multiple_receivers() {
         let (channel, mut recv1) = WebUiChannel::with_capacity(16);
         let mut recv2 = channel.subscribe();

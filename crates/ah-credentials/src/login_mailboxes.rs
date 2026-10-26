@@ -127,6 +127,15 @@ impl LoginMailboxError {
     }
 }
 
+/// The domain of a `From:` address (lowercase; empty when it has none).
+fn from_domain(from: &str) -> String {
+    let address = from.rsplit_once('<').map_or(from, |(_, rest)| rest.trim_end_matches('>'));
+    address
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.trim().trim_end_matches('>').to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
 /// Unix milliseconds of `at`: the time unit of the shared store.
 fn millis(at: DateTime<Utc>) -> i64 {
     at.timestamp_millis()
@@ -267,21 +276,90 @@ impl LoginMailboxes {
         email: InboundEmail,
         now: DateTime<Utc>,
     ) -> Result<HeldLogin, LoginDeliveryError> {
+        let account = self
+            .registered_account(recipient)
+            .await?
+            .ok_or(LoginDeliveryError::UnknownAddress)?;
+        // The arrival record (Tier 2's gate reads it): every message that
+        // reaches a registered mailbox, held or refused, by metadata only.
+        let sender_domain =
+            email.authenticated_domain.clone().unwrap_or_else(|| from_domain(&email.from));
+        let authenticated = email.authenticated_domain.is_some();
+        let outcome = self.deliver_to(&account, email, now).await;
+        let code = match &outcome {
+            Ok(_) => "delivered",
+            Err(error) => error.as_str(),
+        };
+        self.record_arrival(&account, &sender_domain, authenticated, code, now).await;
+        outcome
+    }
+
+    /// Record an arrival at the login mailbox `account` (its mailbox id),
+    /// best effort: a failure is logged, never fatal to the delivery.
+    async fn record_arrival(
+        &self,
+        account: &str,
+        sender_domain: &str,
+        authenticated: bool,
+        outcome: &str,
+        now: DateTime<Utc>,
+    ) {
+        if let Err(error) = self
+            .store()
+            .record_arrival(account, millis(now), sender_domain, authenticated, outcome)
+            .await
+        {
+            tracing::warn!(%error, "could not record a login mailbox arrival");
+        }
+    }
+
+    /// Record that a message addressed to `recipient` was dropped before
+    /// delivery because it did not authenticate (the dispatcher refuses such
+    /// mail before any handler): its `From:` domain, unauthenticated. Tier 2's
+    /// positive probe reads it as a forwarder that broke DKIM. Nothing is
+    /// recorded for an unregistered address.
+    pub async fn record_unauthenticated(
+        &self,
+        recipient: &ParsedInboundAddress,
+        from_domain: &str,
+        outcome: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), LoginMailboxError> {
+        let Some(account) = self.registered_account(recipient).await? else {
+            return Ok(());
+        };
+        self.record_arrival(&account, from_domain, false, outcome, now).await;
+        Ok(())
+    }
+
+    /// The mailbox id `recipient`'s token and slug are registered for.
+    async fn registered_account(
+        &self,
+        recipient: &ParsedInboundAddress,
+    ) -> Result<Option<String>, LoginMailboxError> {
         let Some(token) = recipient.token() else {
-            return Err(LoginDeliveryError::UnknownAddress);
+            return Ok(None);
         };
         let registered = self
             .store()
             .find_address(&login_token_sha256(token.as_str()))
             .await
             .map_err(|e| LoginMailboxError::from_db("looking up a login address", e))?;
-        let account = registered
+        Ok(registered
             .filter(|address| {
                 address.slug.as_deref() == recipient.slug.as_ref().map(|slug| slug.as_str())
             })
-            .map(|address| address.account)
-            .ok_or(LoginDeliveryError::UnknownAddress)?;
+            .map(|address| address.account))
+    }
 
+    /// Correlate and hold `email` for the mailbox `account`.
+    async fn deliver_to(
+        &self,
+        account: &str,
+        email: InboundEmail,
+        now: DateTime<Utc>,
+    ) -> Result<HeldLogin, LoginDeliveryError> {
+        let account = account.to_string();
         let domain =
             email.authenticated_domain.as_deref().ok_or(EmailLinkError::Unauthenticated)?;
         // Correlate against every pending login of the account, expired ones
@@ -346,13 +424,7 @@ impl LoginLinkInbox for LoginMailboxes {
             // Moved, not copied, into a buffer wiped when dropped.
             TakeOutcome::Taken { request, plaintext } => (request, Zeroizing::new(plaintext)),
             TakeOutcome::Empty => return Err(InboxError::Empty),
-            TakeOutcome::Unsealable => {
-                return Err(InboxError::Unavailable(format!(
-                    "held login mail does not open with this server's key; the replicas must \
-                     share {}",
-                    ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV
-                )));
-            }
+            TakeOutcome::Unsealable => return Err(InboxError::KeyMismatch),
         };
         let email: InboundEmail = serde_json::from_slice(&plaintext)
             .map_err(|_| InboxError::Unavailable("held login mail is malformed".to_string()))?;
@@ -553,10 +625,15 @@ mod tests {
             Arc::clone(&mailboxes.db),
             LoginMailKey::generate_for_process(),
         );
-        assert!(matches!(
-            other.take_link("acct", now).await,
-            Err(InboxError::Unavailable(message)) if message.contains("AH_INBOUND_LOGIN_MAIL_KEY")
-        ));
+        let refused = other.take_link("acct", now).await;
+        assert_eq!(refused, Err(InboxError::KeyMismatch));
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains(ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV),
+            "the refusal names the key the replicas must share"
+        );
         assert!(mailboxes.is_open(nonce).await.unwrap());
         assert_eq!(mailboxes.take_link("acct", now).await.unwrap().nonce, nonce);
     }

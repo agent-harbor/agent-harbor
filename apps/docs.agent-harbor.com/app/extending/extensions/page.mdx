@@ -1,0 +1,262 @@
+---
+title: Portable Extensions (extension.toml)
+description: Bundle skills, MCP servers, vault credentials, UI plugins, and Active Proxy rules into a single extension.toml that translates automatically across coding agents.
+---
+
+import { Callout } from 'nextra/components';
+
+# Portable Extensions (`extension.toml` & `--with`)
+
+An **Extension** is a named, versioned bundle that you define once and reuse across machines, workspaces, and coding agents. A single Extension can package **skill files**, **MCP servers**, **agent-native plugins**, **workspace UI plugins**, **Active Proxy plugins**, and the **vault credentials** those pieces require.
+
+At launch, Agent Harbor resolves the effective Extension set for the task, translates each piece into the target coding agent's native format, and injects secrets from the encrypted credential vault into the session sandbox—without ever writing plaintext tokens into your repository.
+
+---
+
+## Complete `extension.toml` Manifest Schema
+
+An Extension directory contains an `extension.toml` manifest at its root plus its payload files. The manifest parser enforces `deny_unknown_fields` (every field must match the schema below).
+
+<Callout type="warning">
+  **Reserved Names**: Because Extension configuration lives under `[extensions.<name>]`, the names `default` and `trust` are reserved (`extensions.default` and `extensions.trust.*`), and `name` may not contain `.`. Legacy directories written before the rename may carry `extra.toml` if it is the only manifest, but a directory holding both `extension.toml` and `extra.toml` is refused.
+</Callout>
+
+```toml
+# extension.toml — Complete superset manifest example
+name        = "repo-stats"          # Stable identifier (single key segment, no dots)
+title       = "Repository Stats"    # Human display name in Marketplace & settings
+version     = "1.0.0"
+description = "Per-repo throughput, review latency, and CI health."
+readme      = "docs/repo-stats.md"  # Long-form markdown (path, ah-lib://, or ah-db://)
+
+# --- 1. Agent-Affecting Pieces --------------------------------------------
+
+[[skills]]                          # Materialized into agent-native skill files
+path = "skills/query-stats.md"
+
+[[mcp_servers]]                     # Materialized into agent-native MCP config
+name    = "stats"
+type    = "http"
+url     = "https://stats.example.com/mcp"
+# Typed option values interpolate into any piece via ${options.<key>}:
+headers = { "X-Project" = "${options.project}" }
+
+[[credentials]]                     # Vault-backed secrets injected at launch
+name      = "stats-token"
+kind      = "bearer_token"          # bearer_token | oauth_subscription | api_key
+scopes    = ["stats:read"]
+inject_as = { env = "STATS_TOKEN" }
+
+[[plugins]]                         # Optional agent-native plugins/extensions
+# Agent-specific plugin payload entries
+
+# --- 2. Workspace UI & Active Proxy Parts ---------------------------------
+
+[[ui_plugins]]                      # Plugin-Framework UI plugin directories
+path = "ui/repo-stats"              # Directory containing an ah-plugin.json manifest
+
+# Optional response-correction plugin for the foreground LLM Active Proxy:
+# [[active_proxy_plugins]]
+# id       = "direnv-enforcer"
+# manifest = "active-proxy/direnv/active-proxy-plugin.toml"
+
+# Optional project materializer (registered only from configured-tier layers):
+# [[project_materializers]]
+# id                    = "bazel-materializer"
+# executable            = "bin/materialize-bazel"
+# args                  = ["--strict"]
+# protocol_version      = 1
+# required_capabilities = []
+
+# --- 3. Typed, User-Settable Options --------------------------------------
+
+[[options]]
+key         = "project"
+type        = "string"              # string | bool | int | enum | secret-ref | duration
+label       = "Project key"
+description = "The forge project the stats panel scopes to."
+required    = true
+
+[[options]]
+key     = "window"
+type    = "enum"
+enum    = ["7d", "30d", "90d"]
+default = "30d"
+label   = "Rollup window"
+
+# --- 4. Classification, Capabilities & Pricing ----------------------------
+
+affects_sessions = true             # Derived true when skills/mcp/credentials/plugins exist
+superseded_by    = "repo-stats-2"   # Optional deprecation pointer to replacement Extension
+
+[requires]                          # Capability facets required from the target agent
+mcp    = true
+skills = true
+
+# Optional: present only for paid Marketplace Extensions (checked fail-closed at launch)
+# [pricing]
+# sku = "extension-repo-stats-pro"
+```
+
+### Focused Example: `figma-wireframing`
+
+For a pure agent-capability bundle (skill + remote MCP server + vault token), the manifest is concise:
+
+```toml
+# extension.toml
+name        = "figma-wireframing"
+version     = "1.0.0"
+description = "Wireframe websites in Figma from a Website-IA."
+
+[[skills]]
+path = "skills/figma-wireframing.md"
+
+[[mcp_servers]]
+name = "figma"
+type = "http"
+url  = "https://mcp.figma.com/mcp"
+
+[[credentials]]
+name      = "figma-pat"
+kind      = "bearer_token"
+scopes    = ["file_content:read"]
+inject_as = { env = "FIGMA_API_KEY" }
+
+[requires]
+mcp    = true
+skills = true
+```
+
+---
+
+## Per-Agent Translation Matrix
+
+When you launch an agent session, Agent Harbor queries the agent's capability profile (`supports_skills()`, MCP transport support, and plugin support) and translates the effective Extension set into each agent's native files inside the isolated session home/workspace:
+
+| Extension Piece       | Claude Code                      | Cursor                              | Goose                               | OpenAI Codex                        |
+| :-------------------- | :------------------------------- | :---------------------------------- | :---------------------------------- | :---------------------------------- |
+| **`[[skills]]`**      | `.claude/skills/<name>/SKILL.md` | _(unsupported — surfaced honestly)_ | _(unsupported — surfaced honestly)_ | _(unsupported — surfaced honestly)_ |
+| **`[[mcp_servers]]`** | `.mcp.json` entry                | `.cursor/mcp.json`                  | `--with-remote-extension`           | `config.toml`                       |
+| **`[[plugins]]`**     | plugin install                   | extension                           | `--with-extension`                  | —                                   |
+| **`[[credentials]]`** | `env` / keychain per `inject_as` | `env` / keychain per `inject_as`    | `env` / keychain per `inject_as`    | `env` / keychain per `inject_as`    |
+
+<Callout type="info">
+  **Honest Per-Agent Translation, Never Silent Drop**: When a target agent cannot host part of an
+  Extension (for example, an agent that does not support `SKILL.md` files), Agent Harbor surfaces
+  that piece as *unsupported* rather than silently dropping it or pretending the Extension is fully
+  active.
+</Callout>
+
+---
+
+## Vault Credential Integration
+
+Extension secrets never live in `.mcp.json` or `.agents/config.toml`. Instead, `[[credentials]]` entries reference sealed credentials stored in the Agent Harbor vault (`RUK → UMK → identity → DEK` envelope):
+
+```bash
+# 1. Seal the token into your encrypted vault once (syncs across your devices)
+ah credentials add --service figma --credential figma-pat --kind bearer_token
+
+# 2. Register the Extension from the built-in standard library or a local path
+ah extensions add figma-wireframing --from ah-lib/extensions/figma-wireframing
+```
+
+When an option in `[[options]]` uses `type = "secret-ref"`, the WebUI/TUI renders a vault credential picker and stores only the **reference** in configuration—secrets are strictly excluded from configuration fragments and virtual files.
+
+---
+
+## Layering, Repo/Workspace Defaults & Per-Task Overrides
+
+Extension enablement and options use the standard layered configuration system under the `extensions` config fragment across `org`, `team`, `workspace`, and `repo` scopes.
+
+### 1. Repository & Workspace Defaults (`.agents/config.toml`)
+
+Because keys are namespace-disjoint per Extension (`extensions.<name>.enabled`), different scopes enabling different Extensions automatically merge as a union:
+
+```toml
+# .agents/config.toml (committed at repository root)
+# Applies automatically to every workspace that includes this repository
+
+[extensions.figma-wireframing]
+enabled = true
+
+[extensions.repo-stats]
+enabled = true
+
+[extensions.repo-stats.options]
+project = "storefront"
+window  = "90d"
+```
+
+### 2. Per-Task Launch Overrides (`--with` / `--without`)
+
+Override the default Extension set—or pass per-task option values—when launching any coding agent from the CLI:
+
+```bash
+# Attach an extension and override an option for a single task
+ah claude --with repo-stats:window=7d --with figma-wireframing \
+  "Audit the storefront checkout wireframe and recent CI latency"
+
+# Exclude a repo-default extension for a specific run
+ah codex --without figma-wireframing "Refactor the token bucket limiter"
+
+# Equivalent flags on ah agent start
+ah agent start --with repo-stats:project=payments --without spec-review
+```
+
+On the REST API, `POST /api/v1/tasks` accepts the equivalent `extensions` field on `CreateTaskRequest`:
+
+```json
+{
+  "prompt": "Audit the storefront checkout wireframe",
+  "extensions": {
+    "with": [
+      { "name": "repo-stats", "options": { "window": "7d" } },
+      { "name": "figma-wireframing" }
+    ],
+    "without": ["spec-review"]
+  }
+}
+```
+
+### 3. Per-Role Extensions (`[[review_agents]]`)
+
+Only `affects_sessions = true` Extensions are eligible per-role. Each role's effective set is `UNION(task session-affecting set, role set)` minus the role's `without` list. For example, in `.agents/config.toml`, review roles under `[[review_agents]]` can declare their own `extensions` / `with` / `without` fields.
+
+### 4. Governance & Non-Overridable Pins
+
+Because Extensions can carry code execution, network egress, and secret access (`privileged` Extensions), a lower-trust layer (such as an untrusted repository checkout) cannot enable a `privileged` Extension by itself unless a trusted layer also enables or lists it.
+
+Organization and team administrators can **mandate** (`extensions.<name>.enabled = true`) or **forbid** (`extensions.<name>.enabled = false`) an Extension across all workspaces by adding the key to the `extensions` fragment's `enforced` pin array.
+
+---
+
+## CLI & Marketplace Workflow
+
+Manage Extensions from the terminal or through the WebUI **Extensions Marketplace**:
+
+```bash
+# List enabled and available extensions across scopes
+ah extensions list
+
+# Show detailed manifest, capability requests, and part grants
+ah extensions info repo-stats
+
+# Add an extension from a local directory to the current scope's default set
+ah extensions add repo-stats --from ./extensions/repo-stats
+
+# Install a signed, content-addressed extension from the Marketplace
+ah extensions install repo-stats@1.0.0
+
+# Configure typed options at a specific scope (org | team | workspace | repo)
+ah extensions options repo-stats --set project=storefront --scope repo
+
+# Explain where an extension's enablement or option value comes from
+ah config extensions.repo-stats.enabled --explain
+
+# Remove an extension from the scope's default set
+ah extensions remove repo-stats
+
+# Publish a verified extension package to the Extensions Marketplace
+ah extensions publish
+```

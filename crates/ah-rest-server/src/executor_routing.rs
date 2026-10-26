@@ -463,21 +463,25 @@ struct DurableExecutorPullClient {
 impl ExecutorPullClient for DurableExecutorPullClient {
     async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError> {
         let execute_agent = matches!(&request, PullRpcRequest::ExecuteAgent { .. });
-        let timeout = if execute_agent {
+        // An agent or an operation's program: the placement's own launch.
+        let launch = request.is_launch();
+        let timeout = if launch {
             self.execution_timeout
         } else {
             self.command_timeout
         };
-        let command_id = if execute_agent {
+        let command_id = if launch {
             // One durable non-idempotent launch identity is allocated together
             // with the hosted assignment. Re-entering this call after an HTTP
             // replica restart observes/enqueues the same command rather than
-            // executing the agent twice.
+            // launching the agent or the program twice.
             self.assignment.command_id.clone()
         } else {
             uuid::Uuid::new_v4().to_string()
         };
-        let idempotent = !execute_agent;
+        // A workspace write, snapshot or fork is not idempotent either, and
+        // the executor runs it behind its command journal.
+        let idempotent = request.is_idempotent();
         let verb = request.method_name().to_string();
         // The command never carries a credential value: an `ExecuteAgent`'s
         // credentials are sealed into a grant bound to this command and its
@@ -549,9 +553,9 @@ impl ExecutorPullClient for DurableExecutorPullClient {
                 .enqueue(&command)
                 .await
                 .map_err(|err| PullClientError::Transport(err.to_string()))?;
-            if execute_agent {
-                // A re-entered `ExecuteAgent` whose command still waits for
-                // delivery carries this dispatch's payload.
+            if launch {
+                // A re-entered launch whose command still waits for delivery
+                // carries this dispatch's payload.
                 if let Err(err) = store.replace_queued_payload(&command_id, &payload).await {
                     tracing::warn!(
                         command_id = %command_id,
@@ -1434,6 +1438,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn typed_client_unwraps_session_diff() {
         let client: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
             diff: SessionDiffPayload {
@@ -1454,6 +1459,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_router_reuses_stable_execute_command_across_replica_reentry() {
         let db = Database::open_in_memory().await.expect("database");
         let tenant = TenantContext::default();
@@ -1497,6 +1503,8 @@ mod tests {
                 effective_allowed_providers: None,
                 effective_allowed_accounts: None,
                 history_exposed_repositories: Vec::new(),
+                priority: Default::default(),
+                governing_data_sources: Vec::new(),
             })
             .await
             .expect("session");
@@ -1532,6 +1540,7 @@ mod tests {
             credential_files: Vec::new(),
             credential_env: Vec::new(),
             credential_reference: None,
+            credential_projection: None,
             output_files: Vec::new(),
         };
         let first_client = client.clone();
@@ -1583,6 +1592,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn static_router_returns_executor_route() {
         let router = StaticExecutorRouter::new();
         let client: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1608,6 +1618,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn router_returns_none_for_unknown_session() {
         let router = StaticExecutorRouter::new();
         assert!(router.route_session("no-such-session").await.is_none());
@@ -1618,6 +1629,7 @@ mod tests {
     /// unrelated routes (other executors + server-resident routes)
     /// alone. The return value is the number of routes removed.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn forget_routes_for_executor_drops_matching_routes() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1671,6 +1683,7 @@ mod tests {
     /// only org B's routes (and a route bound to no organization) under the
     /// id are dropped; org A's route keeps resolving to its executor.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn forget_routes_for_executor_keeps_another_orgs_routes_under_the_same_id() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1719,6 +1732,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn alias_route_with_tenant_records_executor_session_and_tenant() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1763,6 +1777,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn conditional_forget_preserves_alias_rebound_to_new_executor() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1814,6 +1829,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn exact_binding_forget_preserves_alias_rebound_to_new_child_on_same_executor() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1876,6 +1892,7 @@ mod tests {
     /// single-use reference; a request without credentials is unchanged; a
     /// credentialed request without a key is refused rather than carried.
     #[test]
+    #[serial_test::parallel(env)]
     fn credentials_move_behind_a_reference_or_the_dispatch_is_refused() {
         let key = ah_local_db::ExecutorCredentialKey::from_bytes(&[0x61; 32]).expect("key");
         let binding = ah_local_db::GrantBinding {

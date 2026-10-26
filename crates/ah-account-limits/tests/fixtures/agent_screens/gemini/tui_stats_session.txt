@@ -1,0 +1,14 @@
+╭──────────────────────────────────────────────────────────────────────────────╮
+│                                                                              │
+│  Session Stats                                                               │
+│                                                                              │
+│  Interaction Summary                                                         │
+│  Session ID:                 fixture-session-al19                            │
+│  Auth Method:                Signed in with Google (screen-fixture-al19@example.com) │
+│  Tier:                       Fixture Tier                                    │
+│                                                                              │
+│  Performance                                                                 │
+│  Wall Time:                  4s                                              │
+│                                                                              │
+│  Use /model to view model quota information                                  │
+╰──────────────────────────────────────────────────────────────────────────────╯

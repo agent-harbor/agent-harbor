@@ -448,19 +448,12 @@ impl AgentExecutor for GooseAgent {
     }
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {e}"
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -628,6 +621,14 @@ impl AgentExecutor for GooseAgent {
         }
 
         debug!("Goose command prepared successfully");
+        // Agent Notification Channel M6: the turn-boundary hooks TUI injection
+        // relies on, when `ah agent start` armed it for this session.
+        config
+            .apply_turn_hooks(
+                crate::notification_capability::TurnHookFormat::Goose,
+                &mut cmd,
+            )
+            .await?;
         Ok(cmd)
     }
 
@@ -752,9 +753,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
@@ -793,12 +796,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_parse_version() {
         let version = GooseAgent::parse_version("goose 1.23.2").unwrap();
         assert_eq!(version.version, "1.23.2");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_splits_openai_base_url_for_goose_env() {
         let endpoint = GooseAgent::split_openai_endpoint("http://127.0.0.1:12345/v1").unwrap();
         assert_eq!(endpoint.host, "http://127.0.0.1:12345");
@@ -849,6 +854,7 @@ mod tests {
     /// goose runs with, beside the store's other sessions, and runs `goose
     /// run --resume` without `--no-session`, which goose refuses with it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_resumed_launch_carries_the_seeded_session_and_persists_it() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -895,6 +901,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_prepare_launch_openai_noninteractive_flags_and_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -954,6 +961,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_api_key_preserves_operator_key_in_goose_environment() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -977,6 +985,7 @@ mod tests {
     /// those inherited host values could bypass an isolated `HOME` and mutate
     /// the developer's real `sessions.db`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_prepare_launch_isolates_every_state_root() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1030,6 +1039,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_prepare_launch_interactive_prompt_uses_tui_session_flags() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1052,6 +1062,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_prepare_launch_accepts_openai_host_and_base_path_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1090,6 +1101,7 @@ mod tests {
     /// --resume --session-id <id>`, the session forker's resume arguments)
     /// keeps the session store: goose refuses `--resume` with `--no-session`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_noninteractive_resume_omits_no_session() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -1108,6 +1120,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_goose_prepare_launch_rejects_noninteractive_without_prompt() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();

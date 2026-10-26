@@ -8,13 +8,41 @@ OpenCode stores session data for conversation resumption. The format is less doc
 
 ## Session Storage Location
 
-OpenCode uses platform-specific configuration directories:
+OpenCode keeps its sessions in its data directory, which follows the XDG base
+directories on **every** platform, Windows and macOS included (verified in the
+embedded bundles of the released binaries 1.14.51 to 1.18.31, and in the
+current source,
+[`packages/util/src/global-roots.ts`](https://github.com/anomalyco/opencode/blob/dev/packages/util/src/global-roots.ts),
+formerly `packages/opencode/src/global/index.ts` with the
+[`xdg-basedir`](https://github.com/sindresorhus/xdg-basedir/blob/main/index.js)
+package):
 
-| Platform | Location                                            |
-| -------- | --------------------------------------------------- |
-| Linux    | `~/.config/opencode/` or `~/.local/share/opencode/` |
-| macOS    | `~/Library/Application Support/opencode/`           |
-| Windows  | `%APPDATA%\opencode\` or `%LOCALAPPDATA%\opencode\` |
+```ts
+const data = process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
+// data dir: path.join(data, "opencode"); config: $XDG_CONFIG_HOME/opencode, …
+```
+
+| Directory | Location (all platforms)                                                       |
+| --------- | ------------------------------------------------------------------------------ |
+| Data      | `$XDG_DATA_HOME/opencode/` (default `~/.local/share/opencode/`)                |
+| Config    | `$XDG_CONFIG_HOME/opencode/` (default `~/.config/opencode/`)                   |
+| State     | `$XDG_STATE_HOME/opencode/` (default `~/.local/state/opencode/`)               |
+| Cache     | `$XDG_CACHE_HOME/opencode/` (default `~/.cache/opencode/`; `bin/` lives there) |
+
+An empty `XDG_DATA_HOME` counts as unset; a relative one is joined to
+OpenCode's working directory. There is no `~/Library/Application Support` or
+`%APPDATA%` default. On Windows `XDG_DATA_HOME` is commonly set to
+`%LOCALAPPDATA%` (eli-pc sets `XDG_DATA_HOME` and `XDG_CACHE_HOME` to
+`%LOCALAPPDATA%` and `XDG_CONFIG_HOME` to `%APPDATA%`), which puts the store at
+`%LOCALAPPDATA%\opencode\`; Agent Harbor's readers therefore read that
+directory on Windows as well as `$XDG_DATA_HOME/opencode` and
+`~/.local/share/opencode` (`opencode_data_dir_candidates` in
+`crates/ah-core/src/agent_paths.rs`).
+
+The data directory holds `opencode.db` (or `opencode-<channel>.db` for builds
+of a channel other than `latest`/`beta`/`prod`, unless
+`OPENCODE_DISABLE_CHANNEL_DB` is set; `OPENCODE_DB` names the file outright),
+the pre-SQLite `storage/` tree, `snapshot/`, `repos/`, `log/` and `auth.json`.
 
 ## Log Files
 
@@ -162,6 +190,177 @@ interface SessionMetadata {
   model?: string;
 }
 ```
+
+### Tool parts
+
+The interface above predates OpenCode's current storage. OpenCode 1.1.x
+writes one JSON file per message part (`storage/part/<messageID>/prt_*.json`),
+and current OpenCode keeps the same part JSON in the `data` column of the
+`part` table of `opencode.db`. A tool call is one part of `type: "tool"`
+that OpenCode rewrites in place as the call runs
+([`message-v2.ts`](https://github.com/sst/opencode/blob/dev/packages/opencode/src/session/message-v2.ts)):
+
+```json
+{
+  "type": "tool",
+  "tool": "bash",
+  "callID": "call_…",
+  "state": {
+    "status": "completed",
+    "input": { "command": "ls" },
+    "output": "…",
+    "title": "",
+    "metadata": {},
+    "time": { "start": 0, "end": 0 }
+  }
+}
+```
+
+`state.status` moves from `pending` to `running` and then to `completed` or
+`error`. Every state keeps `input`; only `completed` has `output`, and
+`error` holds the failure message in `error` instead (`ToolStateError`:
+`status`, `input`, `error`, optional `metadata`, `time.start` and
+`time.end`):
+
+```json
+{
+  "type": "tool",
+  "tool": "bash",
+  "callID": "call_…",
+  "state": {
+    "status": "error",
+    "input": { "command": "false" },
+    "error": "…",
+    "time": { "start": 0, "end": 0 }
+  }
+}
+```
+
+The result of a failed call is that `error` message, marked failed
+(`ToolResult.is_error`, which an AHR tool result carries as its failed
+status). Both readers read it there since FSA2 round C2; before, they read
+only `output`, so a failed call converted with an empty result. A failed
+part that has an `output` and no `error` keeps the `output`: Agent
+Harbor's OpenCode writer wrote failed calls that way before round C2,
+which is not OpenCode's shape. The writer now writes a failed call as
+OpenCode does, with the message in `error` and no `output`.
+
+Agent Harbor's reader (`session_watchers/opencode.rs`), for both layouts,
+emits the call (`ToolUse`) when the part runs and the result (`ToolResult`)
+when it completes or fails, once each, and both when it first sees the part
+already finished, which a one-shot read always does. Both carry the
+part's `callID` as their tool ID, so the conversion pairs them. Until FSA2
+round C the reader named the result `<tool>:<callID>`, so no result paired
+with its call and every tool output was lost from a conversion; the import
+audit reported them as `orphan-tool-result` (80 on one host), and a round
+trip through Agent Harbor's own OpenCode writer reproduced it. The 1.1.x
+watcher also remembered a part as seen once its call was emitted, so a live
+watcher never delivered the result of a call it had seen running.
+
+### File parts
+
+A prompt's attachment is a part of `type: "file"` (`MessageV2.FilePart` in
+[`message-v2.ts`](https://github.com/sst/opencode/blob/v1.0.105/packages/opencode/src/session/message-v2.ts)):
+`mime`, an optional `filename`, a `url`, and, for an `@` mention, a `source`
+of `{type: "file", path, text: {value, start, end}}` or a `symbol` source
+(`path`, `range`, `name`, `kind`, `text`):
+
+```json
+{
+  "type": "file",
+  "mime": "text/plain",
+  "filename": "README",
+  "url": "file:///work/project/README",
+  "source": {
+    "type": "file",
+    "path": "/work/project/README",
+    "text": { "value": "@README", "start": 8, "end": 15 }
+  }
+}
+```
+
+The attachment's content is not in the part. When the prompt is sent,
+OpenCode expands a `file:` text file or directory into `synthetic` text
+parts written beside the file part: "Called the Read tool with the
+following input: {…}" and the tool's output (`SessionPrompt.prompt` in
+[`prompt.ts`](https://github.com/sst/opencode/blob/v1.0.105/packages/opencode/src/session/prompt.ts));
+those convert as the prompt's text. An image or a PDF keeps its bytes in the
+part, as a `data:<mime>;base64,…` `url`.
+
+Both readers convert a file part to a message of its message's role whose
+text is a reference to the attachment, `[attached file: <filename>, <mime>,
+<path>]`; the path is `source.path`, else the `file:` URL's path, and a
+`data:` URL becomes `inline data`, so an attachment's bytes never reach the
+AHR text or the index (the raw part keeps them). Until FSA2m both readers
+made it an `Unknown` entry: the fleet audit reported one on m4 (OpenCode
+1.0.105, `source.type=file type=file`).
+
+## Storage Migration: JSON Storage and SQLite Stores
+
+Since 1.1 OpenCode keeps its data under `~/.local/share/opencode`
+(`$XDG_DATA_HOME/opencode`) in two generations of storage, and a data
+directory often holds both.
+
+**Legacy JSON storage (before 1.2).** `storage/session/<projectID>/<id>.json`
+(session metadata), `storage/message/<sessionID>/<messageID>.json` and
+`storage/part/<messageID>/<partID>.json`, plus `project/`, `todo/`,
+`permission/`, `session_share/` and `session_diff/`. A session whose
+`storage/message/<id>/` directory is missing or holds no file has no messages:
+it is empty, the same as a store row with no `message` rows.
+
+**SQLite stores (1.2 and later).** One store per release channel:
+`opencode.db` for the `latest`, `beta` and `prod` channels (in current
+sources also `dev` and `next`), and whenever `OPENCODE_DISABLE_CHANNEL_DB` is
+set, and
+`opencode-<channel>.db` otherwise, the channel sanitized to `[A-Za-z0-9._-]`
+(`opencode-stable.db`, `opencode-local.db`, …); `OPENCODE_DB` overrides the
+name ([`Database.path()`, v1.17.9](https://github.com/sst/opencode/blob/v1.17.9/packages/core/src/database/database.ts),
+[`databasePath()`, current](https://github.com/sst/opencode/blob/dev/packages/cli/src/database-path.ts)).
+Current sources also stage a v2 schema in `opencode-next.db`
+(`packages/core/src/database/v1-migration.bun.ts`). The `session` table
+carries the JSON fields as columns (`directory`, `version`, `time_updated`, …);
+`message` and `part` rows hold the JSON documents in `data`.
+
+**The migration.** 1.2.0 ran
+[`JsonMigration.run`](https://github.com/sst/opencode/blob/v1.2.0/packages/opencode/src/storage/json-migration.ts)
+once, when the store did not exist yet
+([`index.ts`](https://github.com/sst/opencode/blob/v1.2.0/packages/opencode/src/index.ts)).
+It copies every project, session, message and part of the JSON storage into
+the store with `INSERT … ON CONFLICT DO NOTHING`, skips a session whose
+project file is missing ("orphaned sessions"), and **leaves the JSON storage
+in place**. From then on OpenCode reads and writes only the store; the JSON
+copy is a snapshot. A build older than 1.2 started again afterwards still
+writes JSON, and its additions never reach the store. A machine that ran
+builds of two channels has two stores, each migrated from the same JSON
+storage.
+
+**One session, several copies: which is authoritative.** Agent Harbor keys
+OpenCode sessions by their id across every store and JSON session file of a
+data directory and reads one copy per session
+(`OpenCodeSessionIndex` in
+`crates/ah-agents/src/session_watchers/opencode_index.rs`, used by
+`ah session-file audit`, `ah session-file list`/`convert`, and, from FSA3, the import).
+The copy kept is, in order: one whose metadata could be read; the later
+`time_updated` (the migration copies it verbatim, so only a copy written to
+afterwards is newer; a message count cannot decide this, because a revert,
+[`SessionRevert.cleanup`](https://github.com/sst/opencode/blob/v1.2.0/packages/opencode/src/session/revert.ts),
+deletes store messages and bumps `time_updated`); for copies updated at the
+same time, the one with more messages (the migration skips a message file it
+cannot parse); a store row over a JSON file (the copy OpenCode uses after the
+migration, with columns the JSON storage never had); the lower path. A session only the JSON storage holds (an orphaned
+project, or no build since 1.2) and a session only a store holds are both
+kept. The other copies are counted (the audit's `duplicate-copy`), never read
+a second time.
+
+**Observed (October 2026, FSA2m audit, structure only).** m4: 8717 JSON
+sessions, all 8717 also in `opencode-stable.db`, which holds 64 more; m1: 296
+JSON sessions, all also in its `opencode-stable.db` (9 more); m3: no JSON
+storage, `opencode-stable.db` (66) and `opencode.db` (1) with no session in
+common. On m4 and m1 every shared session had the same message count, part
+count and `time_updated` in both copies, and the 616 (m4) and 13 (m1) JSON
+sessions without messages were store rows without messages too. Session
+`version` values in the JSON storage range from 0.15 to 1.1.x; for every
+shared session the store's `version` column holds the same value.
 
 ## Agent Harbor Integration
 

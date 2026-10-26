@@ -114,13 +114,14 @@ use ah_local_db::{
 use ah_rest_api_contract::workflow::{
     BudgetShortfall, ContractError, ContractErrorCode, CreateOperationRequest,
     CreateOperationResponse, DeliverWaitEventRequest, DeliverWaitEventResponse,
-    IntegrationOperationRequest, MAX_WAIT_EVENT_PAYLOAD_BYTES, OperationCaller,
-    OperationDisposition, OperationEventKind, OperationEventList, OperationKind, OperationList,
-    OperationReceiptKind, OperationRecord, OperationStatus, PinnedExecution,
-    ReconcileOperationRequest, ScriptOperationRequest, SessionOperationRequest, UnmetRequirement,
-    WaitEventList, WaitEventRecord, WaitOperationRequest, WaitUntil, WorkflowOperationRequest,
-    canonical_json, is_operation_id, negotiate_operations_version, operation_id,
-    peek_operation_header, validate_identifier,
+    IntegrationOperationRequest, MAX_DESCRIPTION_CHARS, MAX_QUESTION_CHARS,
+    MAX_WAIT_EVENT_PAYLOAD_BYTES, MAX_WAIT_TIMEOUT_SECONDS, OperationCaller, OperationDisposition,
+    OperationEventKind, OperationEventList, OperationKind, OperationList, OperationReceiptKind,
+    OperationRecord, OperationStatus, PinnedExecution, ReconcileOperationRequest,
+    ScriptOperationRequest, SessionOperationRequest, UnmetRequirement, WaitEventList,
+    WaitEventRecord, WaitOperationRequest, WaitUntil, WorkflowOperationRequest, canonical_json,
+    is_operation_id, negotiate_operations_version, operation_id, peek_operation_header,
+    validate_identifier, validate_registered_name,
 };
 use ah_rest_api_contract::{Session, SessionEvent, SessionStatus};
 use axum::{
@@ -153,19 +154,49 @@ use crate::task_operations::{
     settle_operation_wait, settle_validated, time_out_wait, wait_expiry,
 };
 
-/// Whether this server can run EXECUTION sessions (scripts and registered
-/// workflow commands): it has a local executor that claims queued sessions,
-/// and its deployment lets that executor run tenant sessions
+/// Whether this server's OWN executor runs EXECUTION sessions (scripts and
+/// registered workflow commands): it has a local executor that claims queued
+/// sessions, and its deployment lets that executor run tenant sessions
 /// ([`crate::hosted_placement::local_execution_allowed`]). A hosted
 /// deployment runs every session on one of the organization's own executors,
 /// never on the server (`specs/Hosted-Tenant-Isolation.md`, "Hosted session
-/// placement"), and the executor protocol can only ask an executor to run an
-/// agent (`ExecuteAgent`), not an operation's pinned program, so it does not
-/// offer these kinds
-/// (`issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org`).
+/// placement"); see [`executes_operation_programs`].
 fn executes_locally(state: &AppState) -> bool {
     state.task_controller.is_some()
         && crate::hosted_placement::local_execution_allowed(&state.config)
+}
+
+/// Whether `task_id`'s execution sessions can run anywhere: on this server's
+/// own executor, or — on a hosted deployment that places sessions on the
+/// organization's executors — while placement can reach an executor of the
+/// task's fleet (its team, its owner's admitted executors, its `requires`)
+/// that advertises `operations.program` (`specs/Graph-Workflows.md`,
+/// "Operation executions on an organization's executor"). An executor that
+/// does not advertise it is never handed an execution, so a fleet of such
+/// executors offers neither kind.
+async fn executes_operation_programs(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> Result<bool, ServerError> {
+    if executes_locally(state) {
+        return Ok(true);
+    }
+    if crate::hosted_placement::session_execution(&state.config)
+        != crate::hosted_placement::SessionExecution::OrgExecutor
+    {
+        return Ok(false);
+    }
+    let fleet = crate::handlers::sdk::hosted_task_fleet(state, tenant_ctx, task_id).await?;
+    let required = crate::placement::effective_requirements(
+        &fleet.task_requires,
+        &[crate::hosted_placement::operation_program_requirement(None)],
+    );
+    Ok(
+        crate::hosted_placement::choose_executor(state, tenant_ctx, &fleet.query(&required))
+            .await?
+            .is_ok(),
+    )
 }
 
 /// Whether this server performs `integration` operations: only a server
@@ -185,18 +216,24 @@ fn performs_integrations(state: &AppState) -> bool {
     state.config.deployment_mode != crate::config::DeploymentMode::MultiTenant
 }
 
-/// The operation kinds this server can execute, advertised by `GET /sdk` as
-/// `contracts.operations.kinds`. Every other kind of the contract vocabulary is
-/// refused before anything is recorded.
+/// The operation kinds this server's DEPLOYMENT can execute at all,
+/// whatever executors are connected right now: `script` and `workflow` where
+/// its own executor runs executions or a hosted deployment places sessions on
+/// the organization's executors, `integration` on single-operator servers
+/// ([`performs_integrations`]), and always `session` and `wait`.
+/// `observation` is part of the contract vocabulary but executed by no server
+/// yet (custom observation workflows arrive with trigger bindings).
 ///
-/// `script` and `workflow` need a local executor ([`executes_locally`]); a
-/// read-only replay server, or a hosted deployment, does not advertise them. `integration` is offered only by single-operator servers
-/// ([`performs_integrations`]). `observation` is part of the contract
-/// vocabulary but executed by no server yet (custom observation workflows
-/// arrive with trigger bindings).
-pub(crate) fn executable_kinds(state: &AppState) -> Vec<OperationKind> {
+/// A create request of any other kind is refused before its key is even
+/// looked up: no record of it can exist. A kind in this list may still be
+/// unavailable for a NEW record ([`executable_kinds`]), but a retry of a
+/// recorded one is answered from its record (see [`create_operation`]).
+fn deployment_kinds(state: &AppState) -> Vec<OperationKind> {
     let mut kinds = vec![OperationKind::Session];
-    if executes_locally(state) {
+    if executes_locally(state)
+        || crate::hosted_placement::session_execution(&state.config)
+            == crate::hosted_placement::SessionExecution::OrgExecutor
+    {
         kinds.extend([OperationKind::Script, OperationKind::Workflow]);
     }
     if performs_integrations(state) {
@@ -204,6 +241,44 @@ pub(crate) fn executable_kinds(state: &AppState) -> Vec<OperationKind> {
     }
     kinds.push(OperationKind::Wait);
     kinds
+}
+
+/// The operation kinds this server can execute for `task_id` now, advertised
+/// by `GET /sdk` as `contracts.operations.kinds`. A new operation of any
+/// other kind is refused before anything is recorded.
+///
+/// These are the [`deployment_kinds`], less `script` and `workflow` while no
+/// executor that runs operation programs can be reached
+/// ([`executes_operation_programs`]): a read-only replay server never offers
+/// them, and a hosted deployment only while the task's fleet can be placed on
+/// such an executor.
+pub(crate) async fn executable_kinds(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> Result<Vec<OperationKind>, ServerError> {
+    let mut kinds = deployment_kinds(state);
+    if kinds.contains(&OperationKind::Script)
+        && !executes_operation_programs(state, tenant_ctx, task_id).await?
+    {
+        kinds.retain(|kind| !is_execution_kind(*kind));
+    }
+    Ok(kinds)
+}
+
+/// The refusal of an operation of `kind`, which this server cannot execute
+/// (for this task, now): `unsupported_operation_kind`, naming the kinds it
+/// can.
+fn unsupported_kind(kind: OperationKind, executable: &[OperationKind]) -> ContractError {
+    ContractError::new(
+        ContractErrorCode::UnsupportedOperationKind,
+        format!(
+            "this server cannot execute '{kind}' operations; check contracts.operations.kinds in \
+             GET /sdk before submitting one"
+        ),
+    )
+    .with_field("kind")
+    .with_supported(executable.iter().map(|kind| kind.as_str().to_string()).collect())
 }
 
 /// The roles that may create, cancel, resume or reconcile operations and
@@ -233,8 +308,6 @@ const MAX_OPERATION_WAIT_DEPTH: usize = 8;
 /// driver.
 const MAX_HOLDER_ROUNDS: usize = 8;
 
-/// The longest human-response question accepted.
-const MAX_QUESTION_CHARS: usize = 4000;
 /// The most options a human-response wait may offer.
 const MAX_WAIT_OPTIONS: usize = 20;
 /// The most arguments a workflow operation may append.
@@ -243,10 +316,6 @@ const MAX_WORKFLOW_ARGS: usize = 64;
 const MAX_WORKFLOW_ARG_BYTES: usize = 4096;
 /// The longest execution timeout an operation may ask for (one day).
 const MAX_EXECUTION_TIMEOUT_SECONDS: u64 = 24 * 60 * 60;
-/// The longest timeout a wait may ask for (a year).
-const MAX_WAIT_TIMEOUT_SECONDS: u64 = 366 * 24 * 60 * 60;
-/// The longest description of a script operation.
-const MAX_DESCRIPTION_CHARS: usize = 2000;
 /// What an HTTP effect keeps of its claim's lease as a margin: the request is
 /// abandoned that long before the lease lapses, so a replica taking the claim
 /// over never overlaps a request still in flight.
@@ -2627,16 +2696,7 @@ fn parse_request(
 ) -> Result<CreateOperationRequest, ContractError> {
     let header = peek_operation_header(&body)?;
     if !executable.contains(&header.kind) {
-        return Err(ContractError::new(
-            ContractErrorCode::UnsupportedOperationKind,
-            format!(
-                "this server cannot execute '{}' operations; check contracts.operations.kinds in \
-                 GET /sdk before submitting one",
-                header.kind
-            ),
-        )
-        .with_field("kind")
-        .with_supported(executable.iter().map(|kind| kind.as_str().to_string()).collect()));
+        return Err(unsupported_kind(header.kind, executable));
     }
     // The infrastructure envelope is checked on the RAW body, before typed
     // parsing, for the same reason the task graph does: the refusal has to say
@@ -2805,21 +2865,6 @@ fn validate_script_shape(request: &ScriptOperationRequest) -> Result<(), Contrac
     validate_timeout(request.timeout_seconds)
 }
 
-/// A registered command or action name, in the registry's alphabet.
-fn validate_registered_name(field: &str, name: &str) -> Result<(), ContractError> {
-    let valid_start = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
-    let valid_rest =
-        name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if name.len() > 100 || !valid_start || !valid_rest {
-        return Err(ContractError::new(
-            ContractErrorCode::InvalidOperation,
-            format!("{field} must be a registered name: 1..=100 characters of [A-Za-z0-9._-]"),
-        )
-        .with_field(field));
-    }
-    Ok(())
-}
-
 fn validate_workflow_shape(request: &WorkflowOperationRequest) -> Result<(), ContractError> {
     validate_registered_name("command", &request.command)?;
     if request.args.len() > MAX_WORKFLOW_ARGS
@@ -2981,10 +3026,16 @@ fn validate_session_against_task(
 /// naming nothing registered is `not_registered`, an input the registration's
 /// own contract refuses is `input_schema_violation` — so nothing is recorded
 /// for work that could never run.
-fn pin_execution(
+///
+/// A registered workflow command resolves where it will run: in this server's
+/// configuration when its own executor runs executions, and on a hosted
+/// deployment among the organization's executors ([`pin_hosted_workflow`]).
+async fn pin_execution(
     state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
     request: &CreateOperationRequest,
-) -> Result<Option<PinnedExecution>, ContractError> {
+) -> OpResult<Option<PinnedExecution>> {
     let registry = &state.config.operations;
     Ok(match request {
         CreateOperationRequest::Script(script) => Some(PinnedExecution {
@@ -2994,6 +3045,9 @@ fn pin_execution(
             idempotent: script.idempotent,
             output_schema: None,
         }),
+        CreateOperationRequest::Workflow(workflow) if !executes_locally(state) => {
+            Some(pin_hosted_workflow(state, tenant_ctx, task_id, workflow).await?)
+        }
         CreateOperationRequest::Workflow(workflow) => {
             let command = registry.workflow_command(&workflow.command)?;
             if let Some(schema) = command.input_schema.as_ref() {
@@ -3010,6 +3064,77 @@ fn pin_execution(
         }
         CreateOperationRequest::Session(_) | CreateOperationRequest::Wait(_) => None,
     })
+}
+
+/// Pin a `workflow` operation's command among the organization's executors
+/// (`specs/Graph-Workflows.md`, "Operation executions on an organization's
+/// executor"): the executors of the task's fleet register their own commands
+/// and advertise them with their programs' digests, and the operation pins
+/// the digest the task's own executor advertises — else the first other
+/// executor of the fleet that registers the command and could be placed the
+/// execution (it satisfies the task's requirements). A command none of them
+/// registers is `not_registered`, naming the commands they do register.
+///
+/// The server's own `[operations.workflow-commands]` is not consulted: its
+/// programs would be files on the server and its registry the operator's, and
+/// a hosted deployment refuses to start with one.
+async fn pin_hosted_workflow(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    workflow: &ah_rest_api_contract::workflow::WorkflowOperationRequest,
+) -> OpResult<PinnedExecution> {
+    let fleet = crate::handlers::sdk::hosted_task_fleet(state, tenant_ctx, task_id).await?;
+    let programs = crate::hosted_placement::advertised_operation_programs(
+        state,
+        tenant_ctx,
+        &fleet.query(&[]),
+    )
+    .await?;
+    let mut registered = std::collections::BTreeSet::new();
+    for (executor_id, feature) in programs {
+        let commands = crate::hosted_placement::advertised_workflow_commands(&feature);
+        registered.extend(commands.keys().cloned());
+        let Some(command) = commands.get(&workflow.command) else {
+            continue;
+        };
+        let pin = ah_executor_control_proto::workflow_pin(&workflow.command, &command.digest);
+        let required = crate::placement::effective_requirements(
+            &fleet.task_requires,
+            &[crate::hosted_placement::operation_program_requirement(
+                Some(&pin),
+            )],
+        );
+        let query = crate::hosted_placement::PlacementQuery {
+            required_executor: Some(&executor_id),
+            ..fleet.query(&required)
+        };
+        if crate::hosted_placement::choose_executor(state, tenant_ctx, &query)
+            .await?
+            .is_err()
+        {
+            continue;
+        }
+        if let Some(schema) = command.input_schema.as_ref() {
+            validate_input(schema, workflow.input.as_ref())?;
+        }
+        return Ok(crate::operation_registry::pin_advertised(
+            &workflow.command,
+            command,
+        ));
+    }
+    Err(ContractError::new(
+        ContractErrorCode::NotRegistered,
+        format!(
+            "no executor of this task's fleet registers a workflow command named '{}'; an \
+             organization registers workflow commands in its executors' own configuration \
+             (the enrollment's operations-config)",
+            workflow.command
+        ),
+    )
+    .with_field("command")
+    .with_supported(registered.into_iter().collect())
+    .into())
 }
 
 // ---------------------------------------------------------------------------
@@ -3096,13 +3221,24 @@ pub async fn create_operation(
 ) -> Result<Response, OperationFailure> {
     ensure_sdk_task(&sdk, &task_id)?;
     require_mutating_role(&sdk, "startOperation")?;
-    let request = parse_request(body, &executable_kinds(&state))?;
+    // A kind this deployment can never execute has no record to replay, so it
+    // is refused at once.
+    let request = parse_request(body, &deployment_kinds(&state))?;
     let normalized = normalize_request(&request)?;
     let id = operation_id(&task_id, request.scope(), request.key());
 
     let ctx = OperationContext::new(&state, &tenant_ctx, &task_id).await?;
     if let Some(existing) = ctx.store.load(&id).await? {
         return replay(&ctx, existing, request.key(), normalized.digest).await;
+    }
+    // Whether an execution can be placed right now depends on which of the
+    // organization's executors are connected, so it is decided only for a
+    // NEW record: a retry of a recorded operation (above) is answered from
+    // its record even while no capable executor is connected, as the
+    // idempotency contract requires.
+    let executable = executable_kinds(&state, &tenant_ctx, &task_id).await?;
+    if !executable.contains(&request.kind()) {
+        return Err(unsupported_kind(request.kind(), &executable).into());
     }
 
     let snapshot = ctx.snapshot().await?;
@@ -3124,7 +3260,7 @@ pub async fn create_operation(
         }
         _ => {}
     }
-    let pinned = pin_execution(&state, &request)?;
+    let pinned = pin_execution(&state, &tenant_ctx, &task_id, &request).await?;
 
     let created_at = now();
     let mut stored = StoredOperation {

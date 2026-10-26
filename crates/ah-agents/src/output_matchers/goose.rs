@@ -313,6 +313,7 @@ mod tests {
 
     /// Verifies tool start detection with Goose developer tool patterns.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_output_matcher_developer_tools() {
         let matcher = GooseOutputMatcher::new();
 
@@ -366,6 +367,7 @@ mod tests {
 
     /// Verifies tool end detection with Goose patterns.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_output_matcher_tool_end() {
         let matcher = GooseOutputMatcher::new();
 
@@ -385,6 +387,7 @@ mod tests {
 
     /// Verifies indicator position finding with terminal state.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_output_matcher_indicator_position() {
         let matcher = GooseOutputMatcher::new();
         let mut terminal = TerminalState::new(24, 80);
@@ -407,6 +410,7 @@ mod tests {
 
     /// Verifies is_developer_tool_line helper.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_is_developer_tool_line() {
         assert!(GooseOutputMatcher::is_developer_tool_line(
             "developer__shell: ls"
@@ -425,6 +429,7 @@ mod tests {
 
     /// Verifies get_tool_suffix helper.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_get_tool_suffix() {
         assert_eq!(
             GooseOutputMatcher::get_tool_suffix("developer__shell"),
@@ -440,6 +445,7 @@ mod tests {
 
     /// Verifies agent type is correctly returned.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_output_matcher_agent_type() {
         let matcher = GooseOutputMatcher::new();
         assert_eq!(matcher.agent_type(), AgentType::Goose);
@@ -451,6 +457,7 @@ mod tests {
 
     /// Verifies agent message detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_is_agent_message() {
         let matcher = GooseOutputMatcher::new();
 
@@ -478,6 +485,7 @@ mod tests {
 
     /// Verifies message content extraction.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_extract_message_content() {
         let matcher = GooseOutputMatcher::new();
 
@@ -504,6 +512,7 @@ mod tests {
 
     /// Verifies tool output detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_is_tool_output() {
         let matcher = GooseOutputMatcher::new();
 
@@ -529,6 +538,7 @@ mod tests {
 
     /// Verifies message detection with ANSI codes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_message_detection_with_ansi() {
         let matcher = GooseOutputMatcher::new();
 
@@ -541,6 +551,7 @@ mod tests {
 
     /// Test message detection with unicode.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_message_detection_unicode() {
         let matcher = GooseOutputMatcher::new();
 
@@ -553,6 +564,7 @@ mod tests {
 
     /// Test the is_message_line helper.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_is_message_line() {
         // Text with spaces is a message
         assert!(GooseOutputMatcher::is_message_line("This is a message"));
@@ -566,6 +578,7 @@ mod tests {
 
     /// Test extract_message helper.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_extract_message() {
         assert_eq!(
             GooseOutputMatcher::extract_message("Hello world"),

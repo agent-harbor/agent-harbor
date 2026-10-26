@@ -6,10 +6,13 @@
 //! This crate provides persistent storage for tasks, sessions, agent recordings,
 //! and other local state using SQLite as the backing database.
 
+pub mod account_limit_changes;
+pub mod account_limits;
 pub mod active_team;
 pub mod admission;
 pub mod binding_budgets;
 pub mod branch_workspaces;
+pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod command_journal;
@@ -34,10 +37,13 @@ pub mod executor_gateways;
 pub mod executor_policy;
 pub mod executor_team_authorizations;
 pub mod fork_sessions;
+pub mod history;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;
+pub mod imported_sessions;
 pub mod inbound_email_nonces;
+pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod llm_proxy;
@@ -65,6 +71,7 @@ pub mod session_suggestions;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
+pub mod sqlcipher;
 pub mod starting_point_selection;
 pub mod task_operations;
 pub mod task_wait_events;
@@ -105,6 +112,12 @@ pub enum Error {
     /// write changed nothing; callers map it to a conflict, not a failure.
     #[error("Conflict: {0}")]
     Conflict(String),
+
+    /// SDS7: the session's data-source governing set refuses the write (a
+    /// data-source read or an account binding outside a source's allowed
+    /// set; `disjoint-data-source-policy`). Nothing was written.
+    #[error("{0}")]
+    DataSourcePolicy(ah_domain_types::DisjointDataSourcePolicy),
 }
 
 impl Error {
@@ -151,18 +164,48 @@ pub use enrollment::{
 /// Replay / retry state of the provider-neutral inbound message API.
 pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
 
+/// The owners of the login mailboxes (the production login-mailbox entry
+/// point, Inbound Email M3B): the tenant-scoped owner rows whose mailbox ids
+/// key the tenant-less login tables.
+pub use inbound_login_mailbox_owners::{
+    CHANNEL_STATE_ACTIVE, CHANNEL_STATE_PENDING_VERIFICATION, ClosePendingOutcome,
+    InboundLoginMailboxOwners, LOGIN_MAILBOX_OWNERS_TABLE, LoginArrivalRow, LoginMailboxChange,
+    LoginMailboxCreateOutcome, LoginMailboxOwnerRow, NewLoginMailbox, NewPendingLogin,
+    RotatedAddress,
+};
 /// Shared login-mailbox state of the inbound email bridge: the login address
 /// registry, pending logins and the sealed login mail held for them.
 pub use inbound_login_mailboxes::{
-    HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LoginAddressRow,
-    LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome, login_token_sha256,
+    HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LOGIN_ARRIVAL_RETENTION_MS,
+    LoginAddressRow, LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome,
+    login_token_sha256,
 };
+
+/// Change notification for the account limits tables (in-process broadcast plus
+/// a watcher for other processes' writes), for the dashboard's SSE stream.
+pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeOrigin};
+/// The account limits dashboard store: usage-limit windows, their history,
+/// credential facts and collector bookkeeping
+/// (specs/Account-Limits-Dashboard.md).
+pub use account_limits::{
+    AccountLimitStore, CollectorExerciseState, CollectorStateRow, DeviceClientBinding,
+    DeviceIngestProgress, HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS,
+    HISTORY_HOURLY_RETENTION_MS, HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport,
+    LatestChange, LatestWindowRow, LimitObservationRow, PruneReport, PulledWindowRow,
+    REMERGE_CANDIDATES, RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
+};
+/// Learned prompt-cache lifetime samples: the idle gap before a session-tied
+/// request on a `learned` cache surface and whether it read the cache, from
+/// which the cache-warmth estimate fits a surface's lifetime
+/// (specs/Inbox-Prioritization.md).
+pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
 pub use llm_proxy::{
-    DeviceTokenRefusal, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
-    ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow,
+    ACCOUNT_LIMITS_WRITE_SCOPE, DeviceTokenRefusal, LlmProxyStore, NewProxyToken,
+    ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow,
+    SERVICE_TOKEN_SCOPES,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types
@@ -248,6 +291,10 @@ pub use execution_profiles::{
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
 pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
+pub use imported_sessions::{
+    IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
+    ImportedSessions, NativeFileState, NewImportedSession,
+};
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
@@ -667,13 +714,20 @@ pub use chat_history::{
     AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, BlindTokenKind,
     ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryError,
     ChatHistoryKeyHierarchy, ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole,
-    ChatSearchHit, ChatSearchQuery, ChatSessionSummary, ChatSourceCapture, ChatStorageTotals,
-    ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
+    ChatSearchHit, ChatSearchQuery, ChatSessionAccount, ChatSessionSummary, ChatSourceCapture,
+    ChatStorageTotals, ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
     EncryptedChatHistoryStore, EncryptedFtsDocEntry, EncryptedFtsSnapshotPayload, INFO_AHR_ARCHIVE,
     INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter, UpsertChatSessionRequest,
     compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,
     decrypt_and_decompress_bytes, encrypt_ahr_archive, hmac_sha256,
     load_or_provision_keychain_master_key,
+};
+/// Structured history filters and value facets (`GET /api/v1/chat-history/sessions`
+/// and `/facets`, §7.1 of `specs/Encrypted-Chat-History-Database.md`).
+pub use chat_history::{
+    ChatHistoryFacetValue, ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature,
+    ChatHistoryScopedFacetValue, ChatModelFacetCache, ChatOriginKind, ChatSessionRowDecryptor,
+    ChatStructuredSearchHit, EncryptedSessionRow,
 };
 
 /// Where the chat history master key lives and how it is loaded (OS store
@@ -681,7 +735,7 @@ pub use chat_history::{
 /// § "Key storage").
 pub use chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader, KeyStorePlatform,
-    KeyStoreSource, UnavailableKeySource,
+    KeyStoreSource, KeystoreInteraction, UnavailableKeySource,
 };
 
 #[cfg(test)]
@@ -857,6 +911,8 @@ mod integration_tests {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
+            governing_data_sources: Vec::new(),
         };
         session_store.insert(&session).await.unwrap();
 

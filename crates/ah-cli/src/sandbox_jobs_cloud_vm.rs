@@ -696,6 +696,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tags_reserved_keys_win_over_labels() {
         let tags = job_tags("dep", &spec());
         assert_eq!(tags[TAG_JOB_ID], "sbj_1");
@@ -707,6 +708,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn user_data_arms_expiry_runs_command_and_powers_off() {
         let now = chrono::DateTime::from_timestamp(1_000_000, 0).unwrap();
         let ud = render_user_data(&spec(), now).unwrap();
@@ -723,6 +725,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn user_data_rejects_unexportable_env_names() {
         let mut s = spec();
         s.request_env.insert("BAD-NAME".into(), "x".into());

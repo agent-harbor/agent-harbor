@@ -615,6 +615,7 @@ mod tests {
     ///
     /// Verification requirement: test_rollout_item_session_meta_parsing
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rollout_item_session_meta_parsing() {
         let json = sample_session_meta_json();
         let item: CodexRolloutItem =
@@ -647,6 +648,7 @@ mod tests {
     ///
     /// Verification requirement: test_rollout_item_message_parsing
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rollout_item_message_parsing() {
         let json = sample_message_json();
         let item: CodexRolloutItem = serde_json::from_str(json).expect("Failed to parse message");
@@ -671,6 +673,7 @@ mod tests {
     ///
     /// Verification requirement: test_rollout_item_local_shell_call_parsing
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rollout_item_local_shell_call_parsing() {
         let json = sample_local_shell_call_json();
         let item: CodexRolloutItem =
@@ -693,6 +696,7 @@ mod tests {
     ///
     /// Verification requirement: test_rollout_item_function_call_parsing
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rollout_item_function_call_parsing() {
         let json = sample_function_call_json();
         let item: CodexRolloutItem =
@@ -719,6 +723,7 @@ mod tests {
     ///
     /// Verification requirement: test_hook_handler_accumulates_events
     #[test]
+    #[serial_test::parallel(env)]
     fn test_hook_handler_accumulates_events() {
         let mut handler = CodexRolloutHookHandler::new();
 
@@ -788,6 +793,7 @@ mod tests {
     ///
     /// Verification requirement: test_local_shell_call_to_observed_event
     #[test]
+    #[serial_test::parallel(env)]
     fn test_local_shell_call_to_observed_event() {
         let payload = CodexLocalShellCallPayload {
             call_id: "call_test123".to_string(),
@@ -824,6 +830,7 @@ mod tests {
     ///
     /// Verification requirement: test_function_call_to_observed_event
     #[test]
+    #[serial_test::parallel(env)]
     fn test_function_call_to_observed_event() {
         let payload = CodexFunctionCallPayload {
             name: "write_file".to_string(),
@@ -856,6 +863,7 @@ mod tests {
 
     /// Test message_to_observed_event with text content.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_to_observed_event_text() {
         let payload = CodexMessagePayload {
             role: "assistant".to_string(),
@@ -880,6 +888,7 @@ mod tests {
 
     /// Test message_to_observed_event with thinking content.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_to_observed_event_thinking() {
         let payload = CodexMessagePayload {
             role: "assistant".to_string(),
@@ -904,6 +913,7 @@ mod tests {
 
     /// Test message_to_observed_event with mixed content blocks.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_to_observed_event_mixed() {
         let payload = CodexMessagePayload {
             role: "assistant".to_string(),
@@ -934,6 +944,7 @@ mod tests {
 
     /// Test local_shell_call_to_observed_event with failed status.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_local_shell_call_failed() {
         let payload = CodexLocalShellCallPayload {
             call_id: "call_fail".to_string(),
@@ -958,6 +969,7 @@ mod tests {
 
     /// Test local_shell_call_to_observed_event without cwd.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_local_shell_call_no_cwd() {
         let payload = CodexLocalShellCallPayload {
             call_id: "call_nocwd".to_string(),
@@ -982,6 +994,7 @@ mod tests {
 
     /// Test function_call with invalid JSON arguments.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_function_call_invalid_json_args() {
         let payload = CodexFunctionCallPayload {
             name: "some_tool".to_string(),
@@ -1002,6 +1015,7 @@ mod tests {
 
     /// Test handler with_session constructor.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_handler_with_session() {
         let handler = CodexRolloutHookHandler::with_session(
             "pre-init-session".to_string(),
@@ -1020,6 +1034,7 @@ mod tests {
 
     /// Test take_observed_timeline consumes the timeline.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_take_observed_timeline() {
         let mut handler = CodexRolloutHookHandler::with_session(
             "test-session".to_string(),
@@ -1037,6 +1052,7 @@ mod tests {
 
     /// Test processing event before session_meta fails.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_event_before_session_meta() {
         let mut handler = CodexRolloutHookHandler::new();
 
@@ -1049,6 +1065,7 @@ mod tests {
 
     /// Test user messages are ignored (only assistant messages are tracked).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_user_messages_ignored() {
         let mut handler = CodexRolloutHookHandler::new();
         handler.handle_rollout_item(sample_session_meta_json()).unwrap();
@@ -1067,6 +1084,7 @@ mod tests {
 
     /// Test in_progress shell calls are ignored.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_in_progress_shell_call_ignored() {
         let mut handler = CodexRolloutHookHandler::new();
         handler.handle_rollout_item(sample_session_meta_json()).unwrap();
@@ -1087,6 +1105,7 @@ mod tests {
 
     /// Test event_msg items are handled without error but not counted.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_event_msg_handled() {
         let mut handler = CodexRolloutHookHandler::new();
         handler.handle_rollout_item(sample_session_meta_json()).unwrap();
@@ -1105,6 +1124,7 @@ mod tests {
 
     /// Test parsing full rollout line with timestamp.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_rollout_line_with_timestamp() {
         let mut handler = CodexRolloutHookHandler::new();
         handler.handle_rollout_item(sample_session_meta_json()).unwrap();
@@ -1126,6 +1146,7 @@ mod tests {
 
     /// Test CodexHookError display messages.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_display() {
         let parse_err = CodexHookError::ParseError(serde_json::from_str::<()>("bad").unwrap_err());
         assert!(parse_err.to_string().contains("Failed to parse Codex rollout item"));
@@ -1139,6 +1160,7 @@ mod tests {
 
     /// Test handler Default implementation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_handler_default() {
         let handler: CodexRolloutHookHandler = Default::default();
         assert!(!handler.is_initialized());
@@ -1147,6 +1169,7 @@ mod tests {
 
     /// Test session_meta without git info.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_meta_without_git() {
         let json = r#"{
             "type": "session_meta",
@@ -1174,6 +1197,7 @@ mod tests {
 
     /// Test event ID generation format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_event_id_generation() {
         let payload = CodexFunctionCallPayload {
             name: "test".to_string(),
@@ -1194,6 +1218,7 @@ mod tests {
 
     /// Test multiple sessions in sequence (simulating process restarts).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_multiple_sessions() {
         let mut handler = CodexRolloutHookHandler::new();
 

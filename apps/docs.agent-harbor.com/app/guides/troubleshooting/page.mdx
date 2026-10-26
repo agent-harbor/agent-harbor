@@ -18,7 +18,7 @@ which ah
 echo $PATH | grep -q nix && echo "Nix in PATH" || echo "Add Nix to PATH"
 
 # Try running directly
-nix run github:agent-harbor/agent-harbor-public -- --help
+nix run github:agent-harbor/agent-harbor -- --help
 ```
 
 ### Nix Installation Fails
@@ -34,7 +34,7 @@ echo "experimental-features = nix-command flakes" >> ~/.config/nix/nix.conf
 sudo systemctl restart nix-daemon
 
 # Try again
-nix profile install github:agent-harbor/agent-harbor-public
+nix profile install github:agent-harbor/agent-harbor
 ```
 
 ## Agent Issues

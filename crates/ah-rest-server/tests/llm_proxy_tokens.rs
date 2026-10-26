@@ -99,11 +99,18 @@ fn sha256_hex(value: &str) -> String {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_on("127.0.0.1:0".parse().expect("bind addr"), false).await
+    }
+
+    /// The server on `bind_addr` with `[llm-proxy] allow-plain-http` set to
+    /// `allow_plain_http`; its URL names the bound address.
+    async fn start_on(bind_addr: std::net::SocketAddr, allow_plain_http: bool) -> Self {
         let owner_key = random_secret("owner-key");
         let alice_key = random_secret("alice-key");
         let bob_key = random_secret("bob-key");
         let config = ServerConfig {
-            bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+            bind_addr,
+            llm_proxy_allow_plain_http: allow_plain_http,
             api_key: Some(owner_key.clone()),
             api_keys: Some(HashMap::from([
                 (alice_key.clone(), "alice".to_string()),
@@ -471,6 +478,7 @@ async fn llm_proxy_introspection_requires_service_token_and_reports_revocation()
             user_id: None,
             created_at: now - 120_000,
             expires_at: Some(now - 60_000),
+            scopes: "",
         })
         .await
         .expect("insert")
@@ -1144,4 +1152,68 @@ async fn llm_proxy_user_routes_refused_without_rest_authentication() {
         .expect("count");
     assert_eq!(tokens, 0);
     harness.shutdown();
+}
+
+/// A non-loopback address of this host (the source address of a route to a
+/// documentation address; nothing is sent), or `None` when there is none.
+fn non_loopback_local_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// Decision Q29 on the server: the token-issuing routes refuse a request
+/// that arrived over plain HTTP from a non-loopback peer, with
+/// `llm_proxy_plain_http_refused`, unless `[llm-proxy] allow-plain-http` is
+/// set; a loopback peer is served, and so is a non-loopback one when allowed.
+#[tokio::test]
+async fn llm_proxy_token_issue_refused_over_plain_http_from_another_host() {
+    let mut log = TestLog::new("llm_proxy_token_issue_refused_over_plain_http_from_another_host");
+    // Positive control: a loopback peer is issued both kinds.
+    let local = Fixture::start().await;
+    local.issue_device_token(&local.owner_key, &device_id()).await;
+    local.mint_service_token().await;
+
+    let Some(ip) = non_loopback_local_ip() else {
+        log.line("no non-loopback interface: the non-loopback phases cannot run");
+        ci_skip_tracker::skip_void!("this host has no non-loopback interface address");
+    };
+    let strict = Fixture::start_on(std::net::SocketAddr::new(ip, 0), false).await;
+    assert!(
+        !strict.harness.rest_url.contains("127.0.0.1"),
+        "the requests come from a non-loopback peer"
+    );
+    let owner = format!("ApiKey {}", strict.owner_key);
+    for (path, body) in [
+        ("/device-tokens", json!({"device_id": device_id()})),
+        ("/service-tokens", json!({"name": "proxy-1"})),
+    ] {
+        let (status, text) =
+            strict.send(reqwest::Method::POST, path, Some(&owner), Some(body)).await;
+        log.line(format!("{path}: {status} {text}"));
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} is refused");
+        assert!(
+            text.contains("llm_proxy_plain_http_refused") && text.contains("allow-plain-http"),
+            "{path}: the refusal names the code and the setting: {text}"
+        );
+        assert!(
+            !text.contains("ahpx_") && !text.contains("ahps_"),
+            "no token in the refusal"
+        );
+    }
+    // Nothing was issued.
+    let (status, text) = strict.send(reqwest::Method::GET, "/tokens", Some(&owner), None).await;
+    assert_eq!(status, StatusCode::OK, "list: {text}");
+    let list: Value = serde_json::from_str(&text).expect("list JSON");
+    assert_eq!(
+        list["tokens"].as_array().map(Vec::len),
+        Some(0),
+        "nothing issued"
+    );
+
+    // With the setting, the same requests are served.
+    let lenient = Fixture::start_on(std::net::SocketAddr::new(ip, 0), true).await;
+    lenient.issue_device_token(&lenient.owner_key, &device_id()).await;
+    lenient.mint_service_token().await;
 }

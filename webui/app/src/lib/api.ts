@@ -12,7 +12,21 @@ export * from '@agent-harbor/webui-shared/api';
 
 import { createApiClient } from '@agent-harbor/webui-shared/api';
 import { resolveServerApiTarget } from './api-target';
+import { createAuthAwareFetch } from './auth-redirect';
 
-const API_BASE = typeof window !== 'undefined' ? '/api/v1' : `${resolveServerApiTarget()}/api/v1`;
+const isBrowser = typeof window !== 'undefined';
 
-export const apiClient = createApiClient(API_BASE);
+const API_BASE = isBrowser ? '/api/v1' : `${resolveServerApiTarget()}/api/v1`;
+
+/**
+ * The WebUI's single API client.
+ *
+ * In the browser its transport is wrapped by {@link createAuthAwareFetch}, so an
+ * unauthenticated response (HTTP 401) from ANY endpoint sends the viewer to the
+ * sign-in route instead of leaving each call site to remember. See
+ * `./auth-redirect` for why this belongs in the transport. On the server the
+ * plain client is used: SSR has no browser to navigate.
+ */
+export const apiClient = isBrowser
+  ? createApiClient({ baseUrl: API_BASE, fetch: createAuthAwareFetch() })
+  : createApiClient(API_BASE);

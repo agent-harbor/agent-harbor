@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::account_limits::{AccountLimitRecorder, AccountLimitWindows};
 use crate::rate_limit_wait::{
     RateLimitWaitPolicy, RateLimitWaitSettings, SessionAccountBinding, SessionAccountLedger,
     unix_now_ms,
@@ -60,6 +61,22 @@ const OVERLOAD_FIXED_WAIT_NO_HEADER: Duration = Duration::from_secs(30);
 /// the agent's client hold limit.
 const RATE_LIMIT_MAX_HOLDS_PER_REQUEST: u32 = 2;
 
+/// Internal marker on the headers of an [`Error::Provider`] that
+/// `send_provider_request_absorbing_overload` handed over at the end of its
+/// overload budget, so the credential-switching loop does not retry it
+/// again. Never sent to the agent: the error relay copies only the
+/// content type and `Retry-After`.
+const OVERLOAD_HANDOFF_MARKER: &str = "x-agent-harbor-overload-handoff";
+
+/// The per-request overload state `send_provider_request_absorbing_overload`
+/// works with: the request's one overload budget (shared with the
+/// credential-switching loop's 429/529 capacity hold) and the wait and
+/// prevented-halt accounting each absorbed overload feeds.
+struct OverloadAccounting<'a> {
+    budget: &'a mut crate::overload::OverloadRetry,
+    timing: &'a mut RequestWaitTiming,
+}
+
 /// Copy headers from a reqwest response into a lowercase-keyed string map
 /// suitable for [`ProviderResponse`]. Non-UTF-8 header values are silently
 /// dropped — the proxy uses headers only for retry-after / rate-limit
@@ -74,6 +91,32 @@ fn capture_response_headers(
         }
     }
     out
+}
+
+/// The shape of the credential a provider presents, which, with the agent,
+/// decides the limit provider of the account it serves
+/// (`ah_account_limits::limit_provider_for`; Account Limits Dashboard AL2).
+/// A browser-backend provider presents no credential to an API, so it has
+/// none.
+fn provider_credential_shape(
+    provider: &ProviderInfo,
+) -> Option<ah_account_limits::CredentialShape> {
+    use ah_account_limits::{CredentialAuth, CredentialFamily};
+    let family = if provider.name.eq_ignore_ascii_case("openrouter") {
+        CredentialFamily::OpenRouter
+    } else {
+        match provider.api_format {
+            ApiFormat::Anthropic => CredentialFamily::Anthropic,
+            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => CredentialFamily::OpenAi,
+        }
+    };
+    let auth = match provider.auth_mode {
+        AuthMode::ApiKey => CredentialAuth::ApiKey,
+        AuthMode::OAuthSubscription => CredentialAuth::OAuthSubscription,
+        AuthMode::BearerToken => CredentialAuth::BearerToken,
+        AuthMode::BrowserBackend => return None,
+    };
+    Some(ah_account_limits::CredentialShape { family, auth })
 }
 
 /// Parse `Retry-After` from a response header map. Honors the integer-seconds
@@ -140,6 +183,22 @@ pub fn overload_retry_wait(
             None
         }
         _ => None,
+    }
+}
+
+/// The endpoint (relative to the provider's `/v1` base) a request is posted
+/// to by [`LlmApiProxy::send_provider_request`].
+///
+/// Anthropic providers serve `/v1/messages`. An OpenAI-compatible provider
+/// serves the endpoint of the agent's own wire format: the request payload is
+/// passed through unconverted, so a Responses request
+/// (<https://platform.openai.com/docs/api-reference/responses/create>) goes to
+/// `/v1/responses` and a Chat Completions one to `/v1/chat/completions`.
+fn upstream_path_suffix(provider_format: ApiFormat, client_format: ApiFormat) -> &'static str {
+    match (provider_format, client_format) {
+        (ApiFormat::Anthropic, _) => "messages",
+        (ApiFormat::OpenAI | ApiFormat::OpenAIResponses, ApiFormat::OpenAIResponses) => "responses",
+        (ApiFormat::OpenAI | ApiFormat::OpenAIResponses, _) => "chat/completions",
     }
 }
 
@@ -340,26 +399,6 @@ impl DynamicCredentialSource {
             .iter()
             .position(|name| name == account_name)
             .unwrap_or(self.preferred_accounts.len())
-    }
-
-    /// The account's cached rate-limit telemetry
-    /// (`HealthTelemetry::rate_limits` in `accounts.toml`), the reset-time
-    /// fallback when a limit response carries none.
-    async fn cached_rate_limits(
-        &self,
-        account_name: &str,
-    ) -> Option<ah_credentials::RateLimitInfo> {
-        let registry = ah_credentials::AccountRegistry::new(ah_credentials::CredentialsConfig {
-            storage_path: Some(self.credentials_storage_path.clone()),
-            ..Default::default()
-        });
-        registry.load().await.ok()?;
-        registry
-            .active_accounts_for_agent(&self.agent)
-            .await
-            .into_iter()
-            .find(|account| account.name == account_name)
-            .and_then(|account| account.telemetry.rate_limits)
     }
 
     async fn load_primary_home_credential(
@@ -1530,6 +1569,83 @@ impl SessionManager {
             .is_some()
     }
 
+    /// SDS7: add the session row's data-source governing set to the proxy
+    /// session's binding, so the next switch decision only considers accounts
+    /// every source the agent has read allows. The set only grows; a session
+    /// without a binding is left alone (it is outside any Agent Harbor
+    /// session, and so has no governing set).
+    pub async fn refresh_governing_data_sources(
+        &self,
+        api_key: &str,
+        governing: Vec<ah_domain_types::DataSourceGovernance>,
+    ) {
+        let Some(config_hash) =
+            self.sessions.read().await.get(api_key).map(|session| session.config_hash)
+        else {
+            return;
+        };
+        let mut config_cache = self.config_cache.write().await;
+        let Some(binding) = config_cache
+            .get_mut(&config_hash)
+            .and_then(|(config, _)| config.account_binding.as_mut())
+        else {
+            return;
+        };
+        for governance in governing {
+            if !binding.governing_data_sources.contains(&governance) {
+                binding.governing_data_sources.push(governance);
+            }
+        }
+    }
+
+    /// SDS7: the provider's installed credential and rotation state, so a
+    /// switch the session row then refuses can be undone
+    /// ([`Self::restore_provider_credential`]).
+    pub async fn provider_credential_snapshot(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+    ) -> Option<(ProviderConfig, ProviderCredentialState)> {
+        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
+        let config_cache = self.config_cache.read().await;
+        let (config, _) = config_cache.get(&config_hash)?;
+        Some((
+            config.providers.get(provider_name)?.clone(),
+            config.credential_state.get(provider_name)?.clone(),
+        ))
+    }
+
+    /// SDS7: put back a snapshot taken by
+    /// [`Self::provider_credential_snapshot`], keeping the failure record of
+    /// the refused credential so it is not chosen again, and mark the
+    /// provider exhausted: the refusal means the session row admits no account
+    /// this proxy session was about to use, so no further switch is tried.
+    pub async fn restore_provider_credential(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+        snapshot: (ProviderConfig, ProviderCredentialState),
+    ) {
+        let Some(config_hash) =
+            self.sessions.read().await.get(api_key).map(|session| session.config_hash)
+        else {
+            return;
+        };
+        let mut config_cache = self.config_cache.write().await;
+        let Some((config, _)) = config_cache.get_mut(&config_hash) else {
+            return;
+        };
+        let (provider, mut state) = snapshot;
+        if let Some(current) = config.credential_state.get(provider_name) {
+            state
+                .failed_credential_ids
+                .extend(current.failed_credential_ids.iter().cloned());
+        }
+        state.exhausted = true;
+        config.providers.insert(provider_name.to_string(), provider);
+        config.credential_state.insert(provider_name.to_string(), state);
+    }
+
     /// Install the session's wait-out policy and Agent Harbor session binding
     /// (`RAR5`, from `/prepare-session`). Returns `false` for an unknown
     /// session.
@@ -1572,21 +1688,22 @@ impl SessionManager {
         Some(config.active_account_label(provider_name))
     }
 
-    /// The cached rate-limit telemetry of `account_name`, read through the
-    /// provider's dynamic source (`None` without one).
-    async fn cached_rate_limits(
-        &self,
-        api_key: &str,
-        provider_name: &str,
-        account_name: &str,
-    ) -> Option<ah_credentials::RateLimitInfo> {
+    /// The account whose credential the session's next request to
+    /// `provider_name` carries (`ProviderCredentialState::active_account_name`
+    /// after a switch, else the session's bound primary account), or `None`
+    /// when the launcher named no account. Unlike
+    /// [`Self::active_account_label`] it never answers the `"primary"`
+    /// placeholder, so a limit observation is never attributed to an account
+    /// nobody named (Account Limits Dashboard AL2).
+    pub async fn serving_account(&self, api_key: &str, provider_name: &str) -> Option<String> {
         let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
-        let source = {
-            let config_cache = self.config_cache.read().await;
-            let (config, _) = config_cache.get(&config_hash)?;
-            config.dynamic_credential_sources.get(provider_name)?.clone()
-        };
-        source.cached_rate_limits(account_name).await
+        let config_cache = self.config_cache.read().await;
+        let (config, _) = config_cache.get(&config_hash)?;
+        config
+            .credential_state
+            .get(provider_name)
+            .and_then(|state| state.active_account_name.clone())
+            .or_else(|| config.primary_account_name(provider_name))
     }
 
     /// Refresh dynamic credential alternates for a provider from the on-disk
@@ -2079,11 +2196,25 @@ pub struct LlmApiProxy {
     /// Like the monitor bootstraps it belongs to one session, not to the
     /// routing configuration identical sessions may share.
     session_ledgers: Arc<RwLock<HashMap<String, Arc<SessionAccountLedger>>>>,
+    /// Account Limits Dashboard AL2: each prepared session's passive recorder of
+    /// provider limit headers, keyed by the session's API key. Present only when
+    /// the session binding names the daemon database, this device and the agent
+    /// ([`AccountLimitRecorder::for_session`]).
+    limit_recorders: Arc<RwLock<HashMap<String, Arc<AccountLimitRecorder>>>>,
+    /// Account Limits Dashboard AL9: each prepared session's reader of the
+    /// account limits store, the wait-out's cached reset fallback, keyed by
+    /// the session's API key. Present whenever the session binding names the
+    /// daemon database and the agent ([`AccountLimitWindows::for_session`]),
+    /// with or without a recorder.
+    limit_windows: Arc<RwLock<HashMap<String, Arc<AccountLimitWindows>>>>,
     /// Agent Notification Channel M5: each prepared `proxy-inject` session's
     /// response notes, keyed by the session's API key (kept apart from
     /// [`SessionConfig`] for the same reason as the bootstraps: the reader
     /// cursor and the ledger belong to one session).
     note_injectors: Arc<RwLock<HashMap<String, Arc<crate::notification_injection::NoteInjector>>>>,
+    /// Provider overload absorption for OpenAI Responses traffic
+    /// ([`crate::overload`]), fixed at construction from [`ProxyConfig::overload`].
+    overload_policy: crate::overload::OverloadPolicy,
 }
 
 impl LlmApiProxy {
@@ -2136,6 +2267,7 @@ impl LlmApiProxy {
         };
 
         let browser_backend_pool = Arc::new(BrowserBackendPool::new());
+        let overload_policy = config.read().await.overload;
 
         Ok(Self {
             config,
@@ -2148,7 +2280,10 @@ impl LlmApiProxy {
             backend_router,
             monitor_bootstraps: Arc::new(RwLock::new(HashMap::new())),
             session_ledgers: Arc::new(RwLock::new(HashMap::new())),
+            limit_recorders: Arc::new(RwLock::new(HashMap::new())),
+            limit_windows: Arc::new(RwLock::new(HashMap::new())),
             note_injectors: Arc::new(RwLock::new(HashMap::new())),
+            overload_policy,
         })
     }
 
@@ -2207,6 +2342,8 @@ impl LlmApiProxy {
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
         self.monitor_bootstraps.write().await.remove(api_key);
         self.session_ledgers.write().await.remove(api_key);
+        self.limit_recorders.write().await.remove(api_key);
+        self.limit_windows.write().await.remove(api_key);
         self.note_injectors.write().await.remove(api_key);
         self.session_manager.end_session(api_key).await
     }
@@ -2220,6 +2357,10 @@ impl LlmApiProxy {
     /// A binding whose database cannot be opened is an error: a session whose
     /// account switches could not be persisted would silently drift from its
     /// durable `associated_account`.
+    ///
+    /// It also installs the session's passive limit-header recorder
+    /// (Account Limits Dashboard AL2), which opens that database lazily and
+    /// never fails the session: a recorder that cannot write only logs.
     pub async fn configure_session_rate_limits(
         &self,
         api_key: &str,
@@ -2230,8 +2371,55 @@ impl LlmApiProxy {
             Some(binding) => SessionAccountLedger::open(binding).await?,
             None => None,
         };
+        let recorder = AccountLimitRecorder::for_session(binding.as_ref(), settings.agent);
+        // AL26: the recorder of a prepared session reports breakage over the
+        // daemon's outbox route when the launcher handed the coordinates,
+        // which it does only while the consent gate is on (AL22's capture
+        // wrapper rule; this process runs outside every sandbox). The
+        // reporter stops when the launch's token is revoked, and its poster
+        // ends with the recorder.
+        let recorder = recorder.map(|recorder| {
+            match binding
+                .as_ref()
+                .and_then(|binding| binding.breakage_outbox.as_ref())
+                .and_then(crate::breakage_outbox::BreakageOutboxCoordinates::reporter)
+            {
+                Some(reporter) => recorder.with_breakage(reporter),
+                None => recorder,
+            }
+        });
+        let windows = AccountLimitWindows::for_session(binding.as_ref(), settings.agent);
         self.install_session_rate_limits(api_key, settings.policy(), binding, ledger)
-            .await
+            .await?;
+        self.install_account_limit_recorder(api_key, recorder).await;
+        let mut readers = self.limit_windows.write().await;
+        match windows {
+            Some(windows) => {
+                readers.insert(api_key.to_string(), Arc::new(windows));
+            }
+            None => {
+                readers.remove(api_key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Install (or, with `None`, remove) the passive limit-header recorder of
+    /// the session whose API key is `api_key` (Account Limits Dashboard AL2).
+    pub async fn install_account_limit_recorder(
+        &self,
+        api_key: &str,
+        recorder: Option<AccountLimitRecorder>,
+    ) {
+        let mut recorders = self.limit_recorders.write().await;
+        match recorder {
+            Some(recorder) => {
+                recorders.insert(api_key.to_string(), Arc::new(recorder));
+            }
+            None => {
+                recorders.remove(api_key);
+            }
+        }
     }
 
     /// [`Self::configure_session_rate_limits`] with an explicit policy and an
@@ -2626,6 +2814,7 @@ impl LlmApiProxy {
                         api_key.as_deref(),
                         &provider,
                         converted_request,
+                        request.client_format,
                         &mut wait_timing,
                     )
                     .await
@@ -2649,7 +2838,18 @@ impl LlmApiProxy {
                 }
             } else {
                 (
-                    self.send_provider_request(&provider, converted_request).await?,
+                    self.send_provider_request_absorbing_overload(
+                        api_key.as_deref(),
+                        None,
+                        &provider,
+                        converted_request,
+                        request.client_format,
+                        OverloadAccounting {
+                            budget: &mut crate::overload::OverloadRetry::new(self.overload_policy),
+                            timing: &mut wait_timing,
+                        },
+                    )
+                    .await?,
                     None,
                 )
             };
@@ -2664,6 +2864,7 @@ impl LlmApiProxy {
         // Stamp the serving account onto the response so the capture layer can
         // emit it on the `LlmApiCallData` (Platform-Analytics PM1).
         final_response.serving_credential_account = serving_credential_account;
+        final_response.rate_limit_absorbed = wait_timing.prevented_halts.rate_limit_absorbed;
 
         Ok(final_response)
     }
@@ -2993,11 +3194,18 @@ impl LlmApiProxy {
             .await
     }
 
-    /// Send request to the provider
+    /// Send request to the provider.
+    ///
+    /// `client_format` is the wire format the agent spoke. The payload is
+    /// forwarded unchanged ([`Self::convert_request_for_provider`]), so an
+    /// OpenAI Responses request must reach the provider's `/responses`
+    /// endpoint: posted at `/chat/completions` it is not a Chat Completions
+    /// request and the provider rejects it.
     async fn send_provider_request(
         &self,
         provider: &ProviderInfo,
         request: serde_json::Value,
+        client_format: ApiFormat,
     ) -> Result<ProviderResponse> {
         // Handle browser backend mode
         if provider.auth_mode == AuthMode::BrowserBackend {
@@ -3021,10 +3229,7 @@ impl LlmApiProxy {
         // (e.g., a test mock) would be POSTed at the wrong path and the
         // mock would auto-detect format from the URL as OpenAI — the
         // response shape comes back unparseable to the agent.
-        let path_suffix = match provider.api_format {
-            ApiFormat::Anthropic => "messages",
-            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => "chat/completions",
-        };
+        let path_suffix = upstream_path_suffix(provider.api_format, client_format);
         let url = if provider.base_url.contains("/v1") || provider.base_url.ends_with('/') {
             format!(
                 "{}{}",
@@ -3097,6 +3302,277 @@ impl LlmApiProxy {
         })
     }
 
+    /// [`Self::send_provider_request_recorded`], absorbing provider overloads
+    /// of OpenAI Responses traffic (`specs/Halt-Discovery.md` § "Provider
+    /// overload absorption", HD-AREQ1).
+    ///
+    /// - A `503` naming `server_is_overloaded` is retried with exponential
+    ///   backoff within the [`crate::overload::OverloadPolicy`] budget.
+    ///   `accounting.budget` is the request's one overload budget: the caller creates it
+    ///   once per proxied request and the credential-switching loop's
+    ///   429/529 overload hold charges its waits to the same tracker, so the
+    ///   two never add up to more than one budget for a request.
+    /// - The answer is buffered whole on this path, so the stream hold-back
+    ///   is applied to the buffered stream: an overload `response.failed`
+    ///   before any output event is retried like the `503`, one after output
+    ///   is rewritten to carry a retry delay so the agent re-sends.
+    /// - When the budget runs out, the overload is returned with a
+    ///   `Retry-After`, so the agent's own bounded retries still apply.
+    ///
+    /// Every other answer — the non-transient classes included — is returned
+    /// exactly as the provider sent it. Each transparent retry and each
+    /// rewrite is counted in `accounting.timing` as an absorbed overload (a prevented
+    /// halt); a hand-off is not, since the overload then reaches the agent.
+    async fn send_provider_request_absorbing_overload(
+        &self,
+        api_key: Option<&str>,
+        sending_account: Option<&str>,
+        provider: &ProviderInfo,
+        request: serde_json::Value,
+        client_format: ApiFormat,
+        accounting: OverloadAccounting<'_>,
+    ) -> Result<ProviderResponse> {
+        let OverloadAccounting {
+            budget: retry,
+            timing,
+        } = accounting;
+        use crate::overload::{BufferedStreamVerdict, inspect_buffered_stream};
+
+        if client_format != ApiFormat::OpenAIResponses {
+            return self
+                .send_provider_request_recorded(
+                    api_key,
+                    sending_account,
+                    provider,
+                    request,
+                    client_format,
+                )
+                .await;
+        }
+        let policy = self.overload_policy;
+        loop {
+            let result = self
+                .send_provider_request_recorded(
+                    api_key,
+                    sending_account,
+                    provider,
+                    request.clone(),
+                    client_format,
+                )
+                .await;
+            let wait = match result {
+                Err(Error::Provider {
+                    provider: provider_name,
+                    status,
+                    message,
+                    retry_after,
+                    mut headers,
+                }) if crate::overload::is_overload_error_response(status, message.as_bytes()) => {
+                    match retry.next_wait() {
+                        Some(wait) => wait,
+                        None => {
+                            // Hand the overload to the agent with a delay
+                            // (keeping one the provider supplied).
+                            let retry_after = retry_after
+                                .filter(|delay| !delay.is_zero())
+                                .unwrap_or(Duration::from_secs(retry.handoff_retry_after_secs()));
+                            let retry_after_secs = retry_after.as_secs().max(1);
+                            headers.insert("retry-after".to_string(), retry_after_secs.to_string());
+                            headers.insert(OVERLOAD_HANDOFF_MARKER.to_string(), "1".to_string());
+                            // As a retryable server error, so the agent's own
+                            // retries apply ([`crate::overload::RETRYABLE_HANDOFF_CODE`]).
+                            let message = crate::overload::retryable_overload_error_body(
+                                message.as_bytes(),
+                                retry_after_secs,
+                            )
+                            .and_then(|body| String::from_utf8(body).ok())
+                            .unwrap_or(message);
+                            warn!(
+                                provider = %provider_name,
+                                attempts = retry.attempts(),
+                                waited_ms = retry.waited().as_millis(),
+                                retry_after_secs = retry_after.as_secs(),
+                                "Overload retry budget exhausted; handing the overload to the agent with Retry-After"
+                            );
+                            return Err(Error::Provider {
+                                provider: provider_name,
+                                status,
+                                message,
+                                retry_after: Some(retry_after),
+                                headers,
+                            });
+                        }
+                    }
+                }
+                Ok(mut response) if response.sse_data.is_some() => {
+                    let sse = response.sse_data.take().unwrap_or_default();
+                    let retry_after_secs = retry.handoff_retry_after_secs();
+                    let verdict = inspect_buffered_stream(
+                        &sse,
+                        policy.hold_back_bytes,
+                        retry_after_secs,
+                        true,
+                    );
+                    let wait = match verdict {
+                        BufferedStreamVerdict::RetryBeforeOutput => retry.next_wait(),
+                        BufferedStreamVerdict::Relay { .. } => None,
+                    };
+                    if let Some(wait) = wait {
+                        wait
+                    } else {
+                        // Relay the stream: rewritten after output (an absorbed
+                        // overload the agent now retries itself), or rewritten
+                        // as the hand-off once the budget is spent.
+                        let handoff = matches!(verdict, BufferedStreamVerdict::RetryBeforeOutput);
+                        let BufferedStreamVerdict::Relay { sse, rewritten } =
+                            inspect_buffered_stream(
+                                &sse,
+                                policy.hold_back_bytes,
+                                retry_after_secs,
+                                false,
+                            )
+                        else {
+                            unreachable!("a stream inspected without retry is always relayed");
+                        };
+                        if rewritten > 0 {
+                            if handoff {
+                                warn!(
+                                    provider = %provider.name,
+                                    attempts = retry.attempts(),
+                                    retry_after_secs,
+                                    "Overload retry budget exhausted; handing the stream's overload to the agent with a retry delay"
+                                );
+                                // The overload reaches the agent, so the
+                                // retries before it prevented no halt (the
+                                // metric counts a throttle "retried
+                                // transparently until success",
+                                // `specs/Prevented-Halts-Metric.md`).
+                                timing.prevented_halts.rate_limit_absorbed = None;
+                            } else {
+                                warn!(
+                                    provider = %provider.name,
+                                    retry_after_secs,
+                                    "Overload after output; rewrote response.failed with a retry delay so the agent re-sends"
+                                );
+                                timing.add_rate_limit_absorb_attempt(0);
+                            }
+                        }
+                        response.sse_data = Some(sse);
+                        return Ok(response);
+                    }
+                }
+                other => return other,
+            };
+            warn!(
+                provider = %provider.name,
+                attempt = retry.attempts(),
+                wait_ms = wait.as_millis(),
+                cumulative_wait_ms = retry.waited().as_millis(),
+                "Provider overloaded (server_is_overloaded); holding the request and retrying"
+            );
+            timing.add_rate_limit_wait(wait);
+            timing.add_rate_limit_absorb_attempt(wait.as_millis() as u64);
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// [`Self::send_provider_request`], recording the limit headers of the
+    /// response, successful or not, for the account whose credential the
+    /// request carried (Account Limits Dashboard AL2, spec § Rank 1).
+    ///
+    /// `sending_account` is that account when the caller tracks it: the
+    /// credential-switching loop knows which account `provider`'s headers
+    /// carry (it installed them), so its attribution cannot be moved by a
+    /// switch that another request of the same session makes meanwhile.
+    /// Otherwise (or for the `"primary"` placeholder) the session's serving
+    /// account is read, before the request is sent, so a failover that
+    /// completes while it is in flight cannot re-attribute its headers. The
+    /// recording never changes the result.
+    async fn send_provider_request_recorded(
+        &self,
+        api_key: Option<&str>,
+        sending_account: Option<&str>,
+        provider: &ProviderInfo,
+        request: serde_json::Value,
+        client_format: ApiFormat,
+    ) -> Result<ProviderResponse> {
+        let recording = match api_key {
+            Some(api_key) => self.limit_recording(api_key, sending_account, &provider.name).await,
+            None => None,
+        };
+        let result = self.send_provider_request(provider, request, client_format).await;
+        if let Some((recorder, account)) = recording {
+            let headers = match &result {
+                Ok(response) => Some(&response.headers),
+                // A refused credential records nothing (AL-INVALID-FIX).
+                Err(Error::Provider {
+                    status, headers, ..
+                }) if !crate::account_limits::response_refuses_credential(*status) => Some(headers),
+                Err(_) => None,
+            };
+            if let Some(headers) = headers {
+                recorder.record_response(&account, provider_credential_shape(provider), headers);
+            }
+        }
+        result
+    }
+
+    /// The reset fallback for a limit response of `provider_name` that names
+    /// no reset time, for the account `sending_account` names (the session's
+    /// serving account for the `"primary"` placeholder): the spent window of
+    /// the account limits store of the session's daemon database, at `now_ms`
+    /// (milestone AL9; [`AccountLimitWindows::exhausted_window`]). A session
+    /// whose binding names no database has no fallback.
+    async fn cached_rate_limits(
+        &self,
+        api_key: &str,
+        sending_account: &str,
+        provider_name: &str,
+        now_ms: u64,
+    ) -> Option<ah_credentials::RateLimitInfo> {
+        let windows = self.limit_windows.read().await.get(api_key).cloned()?;
+        let account =
+            self.attributed_account(api_key, Some(sending_account), provider_name).await?;
+        windows
+            .exhausted_window(&account, i64::try_from(now_ms).unwrap_or(i64::MAX))
+            .await
+    }
+
+    /// The limit recorder a prepared session's responses are recorded with
+    /// (Account Limits Dashboard AL2, AL26), when it has one: what the
+    /// response path uses, for diagnostics and tests.
+    pub async fn session_limit_recorder(&self, api_key: &str) -> Option<Arc<AccountLimitRecorder>> {
+        self.limit_recorders.read().await.get(api_key).cloned()
+    }
+
+    /// The session's limit-header recorder and the account its next request
+    /// to `provider_name` is attributed to, when it has both.
+    async fn limit_recording(
+        &self,
+        api_key: &str,
+        sending_account: Option<&str>,
+        provider_name: &str,
+    ) -> Option<(Arc<AccountLimitRecorder>, String)> {
+        let recorder = self.limit_recorders.read().await.get(api_key).cloned()?;
+        let account = self.attributed_account(api_key, sending_account, provider_name).await?;
+        Some((recorder, account))
+    }
+
+    /// The account a request of the session to `provider_name` is attributed
+    /// to: `sending_account` when it names one, else (for `None` or the
+    /// `"primary"` placeholder) the session's serving account.
+    async fn attributed_account(
+        &self,
+        api_key: &str,
+        sending_account: Option<&str>,
+        provider_name: &str,
+    ) -> Option<String> {
+        match sending_account.filter(|account| *account != "primary") {
+            Some(account) => Some(account.to_string()),
+            None => self.session_manager.serving_account(api_key, provider_name).await,
+        }
+    }
+
     /// Send the request, transparently switching credentials on account/quota
     /// faults. Returns the response paired with the credentials account that
     /// ACTUALLY served the successful response (Platform-Analytics PM1) — this
@@ -3116,10 +3592,25 @@ impl LlmApiProxy {
         api_key: Option<&str>,
         provider: &ProviderInfo,
         request: serde_json::Value,
+        client_format: ApiFormat,
         timing: &mut RequestWaitTiming,
     ) -> Result<(ProviderResponse, Option<String>)> {
         let Some(api_key) = api_key else {
-            return Ok((self.send_provider_request(provider, request).await?, None));
+            return Ok((
+                self.send_provider_request_absorbing_overload(
+                    None,
+                    None,
+                    provider,
+                    request,
+                    client_format,
+                    OverloadAccounting {
+                        budget: &mut crate::overload::OverloadRetry::new(self.overload_policy),
+                        timing,
+                    },
+                )
+                .await?,
+                None,
+            ));
         };
 
         let mut active_provider = provider.clone();
@@ -3133,7 +3624,13 @@ impl LlmApiProxy {
         let ledger = self.session_ledgers.read().await.get(api_key).cloned();
         let mut transient_retries = 0;
         let mut overload_attempts: u32 = 0;
-        let mut total_overload_wait = Duration::ZERO;
+        // The request's one overload budget, shared by the `server_is_overloaded`
+        // absorption (`send_provider_request_absorbing_overload`) and the
+        // 429/529 capacity hold below: each charges its waits here, so a
+        // request whose overloads alternate between the two shapes is still
+        // held for at most one budget (`specs/Halt-Discovery.md` § "Provider
+        // overload absorption").
+        let mut overload_retry = crate::overload::OverloadRetry::new(self.overload_policy);
         // RAR5: an in-flight hold in progress (the account it waits on), and
         // the hold time this request has already spent.
         let mut holding_on: Option<String> = None;
@@ -3141,7 +3638,20 @@ impl LlmApiProxy {
         let mut holds: u32 = 0;
 
         loop {
-            let error = match self.send_provider_request(&active_provider, request.clone()).await {
+            let error = match self
+                .send_provider_request_absorbing_overload(
+                    Some(api_key),
+                    Some(&active_account),
+                    &active_provider,
+                    request.clone(),
+                    client_format,
+                    OverloadAccounting {
+                        budget: &mut overload_retry,
+                        timing: &mut *timing,
+                    },
+                )
+                .await
+            {
                 // The account currently active is the one that served this
                 // successful response (including after any prior switch below).
                 Ok(response) => {
@@ -3169,6 +3679,25 @@ impl LlmApiProxy {
                 return Err(error);
             };
 
+            // An OpenAI `server_is_overloaded` 503 that reaches this point
+            // has already been retried to the end of the overload budget by
+            // `send_provider_request_absorbing_overload`, which handed it over
+            // for the agent (marked, and recoded as a retryable error).
+            // Retrying it again here (the overload and transient-error paths
+            // below) would multiply that budget, and no other account can
+            // serve a provider-side capacity problem.
+            if headers.contains_key(OVERLOAD_HANDOFF_MARKER)
+                || crate::overload::is_overload_error_response(status, message.as_bytes())
+            {
+                return Err(Error::Provider {
+                    provider: active_provider.name,
+                    status,
+                    message,
+                    retry_after,
+                    headers,
+                });
+            }
+
             let account_label = self
                 .session_manager
                 .active_account_label(api_key, &active_provider.name)
@@ -3176,8 +3705,7 @@ impl LlmApiProxy {
                 .unwrap_or_else(|| active_account.clone());
             let now_ms = unix_now_ms();
             let cached_limits = self
-                .session_manager
-                .cached_rate_limits(api_key, &active_provider.name, &account_label)
+                .cached_rate_limits(api_key, &active_account, &active_provider.name, now_ms)
                 .await;
             let fault = ah_credentials::classify_upstream_fault(
                 status,
@@ -3205,15 +3733,16 @@ impl LlmApiProxy {
             if let Some(suggested) = overload_wait {
                 overload_attempts += 1;
                 let wait = suggested.min(OVERLOAD_RETRY_BUDGET);
-                let prospective_total = total_overload_wait.saturating_add(wait);
+                let prospective_total = overload_retry.waited().saturating_add(wait);
                 if overload_attempts > OVERLOAD_RETRY_MAX_ATTEMPTS
                     || prospective_total > OVERLOAD_RETRY_BUDGET
+                    || !overload_retry.charge_hold(wait)
                 {
                     warn!(
                         provider = %active_provider.name,
                         status,
                         attempts = overload_attempts,
-                        total_wait_ms = total_overload_wait.as_millis(),
+                        total_wait_ms = overload_retry.waited().as_millis(),
                         prospective_wait_ms = wait.as_millis(),
                         "Overload retry budget exhausted; surfacing upstream error"
                     );
@@ -3225,13 +3754,12 @@ impl LlmApiProxy {
                         headers,
                     });
                 }
-                total_overload_wait = prospective_total;
                 warn!(
                     provider = %active_provider.name,
                     status,
                     attempt = overload_attempts,
                     wait_ms = wait.as_millis(),
-                    cumulative_wait_ms = total_overload_wait.as_millis(),
+                    cumulative_wait_ms = overload_retry.waited().as_millis(),
                     "Honoring upstream capacity throttle; holding request open"
                 );
                 // Structured proxy-wait capture: this held-open interval is
@@ -3294,6 +3822,30 @@ impl LlmApiProxy {
                     error = %error,
                     "Failed to refresh dynamic credentials before switching; falling back to cached alternates"
                 );
+            }
+            // SDS7: a data source the agent read since launch narrows which
+            // accounts may receive this session's requests. Read the session
+            // row's governing set now, so the decision below only sees
+            // alternates every such source allows. When it cannot be read,
+            // no switch to another account is made (below): the binding's
+            // copy may predate a read, so it cannot vouch for an alternate.
+            let mut governing_set_unread = false;
+            if let Some(ledger) = ledger.as_deref() {
+                match ledger.governing_data_sources().await {
+                    Ok(governing) => {
+                        self.session_manager
+                            .refresh_governing_data_sources(api_key, governing)
+                            .await;
+                    }
+                    Err(error) => {
+                        governing_set_unread = true;
+                        warn!(
+                            error = %format!("{error:#}"),
+                            "Could not read the session's data-source governing set before \
+                             switching; no switch to another account will be made"
+                        );
+                    }
+                }
             }
 
             // Step 1 of the decision rule: when the agent refreshed the
@@ -3472,6 +4024,10 @@ impl LlmApiProxy {
             } else {
                 SameAccount::TryFirst
             };
+            let before_switch = self
+                .session_manager
+                .provider_credential_snapshot(api_key, &active_provider.name)
+                .await;
             let switch_result = self
                 .session_manager
                 .switch_to_next_permitted_credential(api_key, &active_provider.name, same_account)
@@ -3502,20 +4058,65 @@ impl LlmApiProxy {
             // of the same account is not a re-binding).
             if credential.account_name != account_label {
                 if let Some(ledger) = ledger.as_deref() {
-                    if let Err(error) = ledger
-                        .record_switch(
-                            &credential.account_name,
-                            Some(&provider_label),
-                            reason,
-                            unix_now_ms(),
+                    // SDS7: the session row is the authority on the governing
+                    // set, so a switch it did not accept is not made. It
+                    // refuses an account outside a source the agent read
+                    // (`disjoint-data-source-policy`); a set that could not be
+                    // read above, or a write that failed, leaves the account
+                    // unchecked, which is refused the same way. Either way the
+                    // previous credential is put back and the request fails
+                    // closed: it must not reach an account the row has not
+                    // vouched for.
+                    let refusal = if governing_set_unread {
+                        Some(
+                            "the session's data-source governing set could not be read".to_string(),
                         )
-                        .await
-                    {
+                    } else {
+                        match ledger
+                            .record_switch(
+                                &credential.account_name,
+                                Some(&provider_label),
+                                reason,
+                                unix_now_ms(),
+                            )
+                            .await
+                        {
+                            Ok(_) => None,
+                            Err(error)
+                                if crate::rate_limit_wait::is_data_source_policy_refusal(
+                                    &error,
+                                ) =>
+                            {
+                                Some(error.to_string())
+                            }
+                            Err(error) => Some(format!(
+                                "the switch could not be recorded on the session row, so its \
+                                 data-source governing set could not check it: {error:#}"
+                            )),
+                        }
+                    };
+                    if let Some(why) = refusal {
+                        if let Some(snapshot) = before_switch {
+                            self.session_manager
+                                .restore_provider_credential(
+                                    api_key,
+                                    &active_provider.name,
+                                    snapshot,
+                                )
+                                .await;
+                        }
                         warn!(
-                            error = %format!("{error:#}"),
                             to_account = %credential.account_name,
-                            "Could not persist the session's new associated_account"
+                            reason = %why,
+                            "Not switching the session to another account"
                         );
+                        return Err(Error::CredentialsExhausted {
+                            provider: active_provider.name,
+                            message: format!(
+                                "HTTP {status} credential fault and no alternate account is \
+                                 permitted: {why}"
+                            ),
+                        });
                     }
                 }
             }
@@ -4105,6 +4706,11 @@ pub struct ProxyResponse {
     /// [`Self::provider_sse_data`] instead, so a note is never reported as
     /// something the model produced.
     pub provider_original: Option<Box<ProviderOriginalResponse>>,
+    /// The provider overloads the proxy absorbed while serving this request
+    /// (`specs/Halt-Discovery.md` § "Provider overload absorption"), `None`
+    /// when there were none. The transport handler turns it into the
+    /// prevented-halt notification the recorder writes to the AHR file.
+    pub rate_limit_absorbed: Option<RateLimitAbsorbed>,
 }
 
 /// The provider's own response beside a noted one
@@ -4135,6 +4741,7 @@ impl ProxyResponse {
             sse_data,
             serving_credential_account: None,
             provider_original: None,
+            rate_limit_absorbed: None,
         }
     }
 
@@ -4610,6 +5217,173 @@ mod tests {
         assert_eq!(
             ids,
             vec![ah_domain_types::model_defaults::provider_model("xai")]
+        );
+    }
+
+    /// AL9 verification: a 429 that names no reset time falls back to the
+    /// account limits store of the session's daemon database, and takes the
+    /// reset of the window that is spent: with `rolling_5h` limited (reset in
+    /// 20 m) and `weekly` ok (reset in 5 d), the wait-out sees 20 m. The
+    /// fallback needs only the database, not a recorder, so a session whose
+    /// launch resolved no device id (or has no daemon session row) keeps it.
+    /// The store is a real SQLite daemon database written through the store's
+    /// own API; the session is a real prepared proxy session.
+    #[tokio::test]
+    async fn test_cached_reset_fallback_uses_the_exhausted_window() {
+        use crate::account_limits::{AccountLimitRecorder, DaemonDatabaseSink};
+        use ah_credentials::account_limits::{LimitSource, WindowKind, rate_limit_observation};
+        use ah_credentials::{RateLimitInfo, UpstreamFault, classify_upstream_fault};
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let database_path = temp.path().join("daemon.sqlite");
+        let now_ms = crate::rate_limit_wait::unix_now_ms();
+        let at = |offset_ms: u64| {
+            chrono::DateTime::<chrono::Utc>::from_timestamp_millis((now_ms + offset_ms) as i64)
+        };
+        let account = ah_credentials::Account::new("work-a".to_string(), AgentSoftware::Claude);
+        let observed_at = at(0).expect("now");
+        let five_hour_spent = RateLimitInfo {
+            requests_used: Some(50),
+            requests_limit: Some(50),
+            requests_remaining: Some(0),
+            reset_at: at(20 * 60_000),
+            window_seconds: Some(18_000),
+            observed_at,
+            ..RateLimitInfo::default()
+        };
+        let weekly_ok = RateLimitInfo {
+            requests_used: Some(40),
+            requests_limit: Some(100),
+            requests_remaining: Some(60),
+            reset_at: at(5 * 24 * 3_600_000),
+            window_seconds: Some(604_800),
+            observed_at,
+            ..RateLimitInfo::default()
+        };
+        {
+            let database = ah_local_db::Database::open_sqlite_path(
+                &database_path,
+                &ah_local_db::PoolConfig::default(),
+            )
+            .await
+            .expect("daemon database");
+            let store = ah_local_db::AccountLimitStore::new(database.pool());
+            for (kind, reading) in [
+                (WindowKind::Rolling5h, &five_hour_spent),
+                (WindowKind::Weekly, &weekly_ok),
+            ] {
+                let observation = rate_limit_observation(
+                    &account,
+                    kind,
+                    "",
+                    reading,
+                    LimitSource::ProxyHeader,
+                    "dev-al9-proxy",
+                );
+                store
+                    .record_observation(
+                        ah_local_db::DEFAULT_TENANT_ID,
+                        &observation,
+                        None,
+                        now_ms as i64,
+                    )
+                    .await
+                    .expect("record a window");
+            }
+            database.close().await;
+        }
+
+        let (proxy, api_key) = proxy_with_switching_session_for_provider(
+            "http://127.0.0.1:9".to_string(),
+            "anthropic".to_string(),
+            AuthMode::OAuthSubscription,
+        )
+        .await;
+        // Without a store the session has no fallback.
+        assert_eq!(
+            proxy.cached_rate_limits(&api_key, "work-a", "anthropic", now_ms).await,
+            None
+        );
+        // The binding a launch without a daemon session row sends: the daemon
+        // database, but no session and no device id. Nothing is recorded (no
+        // recorder), yet the fallback reads the store.
+        proxy
+            .configure_session_rate_limits(
+                &api_key,
+                &RateLimitWaitSettings {
+                    wait_out_session_limit_up_to_secs: Some(15 * 60),
+                    agent: Some(AgentSoftware::Claude),
+                },
+                Some(SessionAccountBinding {
+                    database: Some(database_path.clone()),
+                    associated_account: Some("work-a".to_string()),
+                    provider: Some("anthropic".to_string()),
+                    ..SessionAccountBinding::default()
+                }),
+            )
+            .await
+            .expect("configure the session");
+        assert!(
+            proxy.limit_recorders.read().await.get(&api_key).is_none(),
+            "no device id, so nothing is recorded"
+        );
+
+        let cached = proxy
+            .cached_rate_limits(&api_key, "work-a", "anthropic", now_ms)
+            .await
+            .expect("the spent 5-hour window");
+        assert_eq!(cached.reset_at, five_hour_spent.reset_at);
+        assert_eq!(cached.window_seconds, Some(18_000));
+
+        // A bare 429 (no reset header, no body reset, no Retry-After).
+        let fault = classify_upstream_fault(429, &HashMap::new(), "{}", now_ms, Some(&cached));
+        let UpstreamFault::TimeBoundedLimit(reset) = fault else {
+            panic!("expected a time-bounded limit, got {fault:?}");
+        };
+        assert_eq!(reset.reset_at_ms, now_ms + 20 * 60_000);
+        assert_eq!(reset.source, ah_credentials::ResetSource::CachedTelemetry);
+
+        // Another account's windows are not this account's.
+        assert_eq!(
+            proxy.cached_rate_limits(&api_key, "work-b", "anthropic", now_ms).await,
+            None
+        );
+        // Once the 5-hour reset has passed, nothing is held any more: the ok
+        // weekly window's far reset is never taken for the spent window's.
+        assert_eq!(
+            proxy
+                .cached_rate_limits(&api_key, "work-a", "anthropic", now_ms + 21 * 60_000)
+                .await,
+            None
+        );
+
+        // A session that also records (device id resolved) reads the same
+        // store through the same reader.
+        proxy
+            .install_account_limit_recorder(
+                &api_key,
+                Some(AccountLimitRecorder::new(
+                    Arc::new(DaemonDatabaseSink::new(
+                        database_path,
+                        ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                    )),
+                    AgentSoftware::Claude,
+                    "dev-al9-proxy".to_string(),
+                )),
+            )
+            .await;
+        assert_eq!(
+            proxy
+                .cached_rate_limits(&api_key, "work-a", "anthropic", now_ms)
+                .await
+                .and_then(|cached| cached.reset_at),
+            five_hour_spent.reset_at
+        );
+        // Ending the session drops its reader.
+        proxy.end_session(&api_key).await.expect("end the session");
+        assert_eq!(
+            proxy.cached_rate_limits(&api_key, "work-a", "anthropic", now_ms).await,
+            None
         );
     }
 
@@ -5668,6 +6442,411 @@ mod tests {
         });
 
         (format!("http://{}/v1", address), seen_authorizations)
+    }
+
+    // ========================================================================
+    // Provider overload absorption (specs/Halt-Discovery.md § "Provider
+    // overload absorption"); Codex itself drives the same behaviour end to end
+    // in tests/codex_overload_absorption.rs.
+    // ========================================================================
+
+    /// One scripted upstream answer: status, content type, body.
+    type ScriptedAnswer = (u16, &'static str, String);
+
+    const OVERLOAD_503_BODY: &str =
+        r#"{"error":{"type":"server_error","code":"server_is_overloaded","message":"busy"}}"#;
+
+    fn responses_sse(events: &[serde_json::Value]) -> String {
+        events
+            .iter()
+            .map(|event| {
+                format!(
+                    "event: {}\ndata: {event}\n\n",
+                    event["type"].as_str().unwrap()
+                )
+            })
+            .collect()
+    }
+
+    fn sse_created() -> serde_json::Value {
+        serde_json::json!({"type": "response.created", "response": {"id": "r", "status": "in_progress"}})
+    }
+
+    fn sse_delta() -> serde_json::Value {
+        serde_json::json!({"type": "response.output_text.delta", "delta": "partial"})
+    }
+
+    fn sse_completed() -> serde_json::Value {
+        serde_json::json!({"type": "response.completed", "response": {"id": "r", "status": "completed"}})
+    }
+
+    fn sse_overload_failed() -> serde_json::Value {
+        serde_json::json!({"type": "response.failed", "response": {"id": "r", "status": "failed",
+            "error": {"code": "server_is_overloaded", "message": "busy"}}})
+    }
+
+    /// An upstream that serves `/v1/responses` with `answers` in order (the
+    /// last one repeats) and records the path of every request it receives,
+    /// `/v1/chat/completions` included, so a misrouted request is visible.
+    /// A `529` answer carries `Retry-After: 1`, the capacity throttle the
+    /// credential-switching loop's overload hold honours.
+    async fn spawn_responses_provider(
+        answers: Vec<ScriptedAnswer>,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::http::{StatusCode, Uri, header};
+        use axum::response::IntoResponse;
+
+        let seen_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler_paths = seen_paths.clone();
+        let answers = std::sync::Arc::new(answers);
+        let app = axum::Router::new().fallback(move |uri: Uri| {
+            let handler_paths = handler_paths.clone();
+            let answers = answers.clone();
+            async move {
+                let index = {
+                    let mut paths = handler_paths.lock().unwrap();
+                    paths.push(uri.path().to_string());
+                    paths.len() - 1
+                };
+                if uri.path() != "/v1/responses" {
+                    return (StatusCode::NOT_FOUND, "no such endpoint").into_response();
+                }
+                let (status, content_type, body) = answers[index.min(answers.len() - 1)].clone();
+                let mut response = (
+                    StatusCode::from_u16(status).unwrap(),
+                    [(header::CONTENT_TYPE, content_type)],
+                    body,
+                )
+                    .into_response();
+                if status == 529 {
+                    response
+                        .headers_mut()
+                        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+                }
+                response
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}/v1"), seen_paths)
+    }
+
+    /// A proxy whose session routes `gpt*` to `base_url` with one credential.
+    async fn proxy_for_responses(
+        base_url: String,
+        auto_switch: bool,
+        overload: crate::overload::OverloadPolicy,
+    ) -> (LlmApiProxy, String) {
+        let config = ProxyConfig {
+            overload,
+            ..ProxyConfig::default()
+        };
+        let proxy = LlmApiProxy::new(config).await.unwrap();
+        let session_api_key = "sk-session-overload-test".to_string();
+        proxy
+            .prepare_session_extended(
+                session_api_key.clone(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "openai".to_string(),
+                        base_url,
+                        headers: HashMap::from([(
+                            "authorization".to_string(),
+                            "Bearer primary-token".to_string(),
+                        )]),
+                        auth_mode: AuthMode::ApiKey,
+                        browser_backend: None,
+                    },
+                    alternate_credentials: Vec::new(),
+                    dynamic_credential_source: None,
+                }],
+                vec![ModelMapping {
+                    source_pattern: "gpt".to_string(),
+                    provider: "openai".to_string(),
+                    model: "gpt-4o".to_string(),
+                }],
+                "openai".to_string(),
+                auto_switch,
+            )
+            .await
+            .unwrap();
+        (proxy, session_api_key)
+    }
+
+    fn responses_request(session_api_key: &str) -> ProxyRequest {
+        ProxyRequest {
+            client_format: ApiFormat::OpenAIResponses,
+            mode: ProxyMode::Live,
+            payload: serde_json::json!({"model": "gpt-4o", "input": "hello", "stream": true}),
+            headers: HashMap::from([(
+                "authorization".to_string(),
+                format!("Bearer {session_api_key}"),
+            )]),
+            request_id: "overload-test".to_string(),
+            streaming: true,
+        }
+    }
+
+    fn fast_overload_policy() -> crate::overload::OverloadPolicy {
+        crate::overload::OverloadPolicy::with_overrides(None, Some(5))
+    }
+
+    /// Regression: an OpenAI Responses request through an API-key provider is
+    /// sent to the provider's `/v1/responses`. `send_provider_request` used to
+    /// pick the path from the provider's format alone and post the Responses
+    /// payload to `/v1/chat/completions`, where no Responses endpoint lives.
+    #[tokio::test]
+    async fn responses_request_is_sent_to_the_responses_endpoint() {
+        let ok = responses_sse(&[sse_created(), sse_delta(), sse_completed()]);
+        let (base_url, seen) =
+            spawn_responses_provider(vec![(200, "text/event-stream", ok.clone())]).await;
+        for auto_switch in [false, true] {
+            seen.lock().unwrap().clear();
+            let (proxy, key) =
+                proxy_for_responses(base_url.clone(), auto_switch, fast_overload_policy()).await;
+            let response = proxy.proxy_request(responses_request(&key)).await.unwrap();
+            assert_eq!(*seen.lock().unwrap(), vec!["/v1/responses".to_string()]);
+            assert_eq!(response.sse_data.as_deref(), Some(ok.as_str()));
+        }
+        assert_eq!(
+            upstream_path_suffix(ApiFormat::OpenAI, ApiFormat::OpenAI),
+            "chat/completions"
+        );
+        assert_eq!(
+            upstream_path_suffix(ApiFormat::Anthropic, ApiFormat::OpenAIResponses),
+            "messages"
+        );
+    }
+
+    /// A `503 server_is_overloaded` without `Retry-After` is retried with
+    /// backoff (with or without credential switching) and counted as one
+    /// absorbed episode of two attempts.
+    #[tokio::test]
+    async fn overload_503_without_retry_after_is_absorbed() {
+        let ok = responses_sse(&[sse_created(), sse_delta(), sse_completed()]);
+        for auto_switch in [false, true] {
+            let (base_url, seen) = spawn_responses_provider(vec![
+                (503, "application/json", OVERLOAD_503_BODY.to_string()),
+                (503, "application/json", OVERLOAD_503_BODY.to_string()),
+                (200, "text/event-stream", ok.clone()),
+            ])
+            .await;
+            let (proxy, key) =
+                proxy_for_responses(base_url, auto_switch, fast_overload_policy()).await;
+            let response = proxy.proxy_request(responses_request(&key)).await.unwrap();
+            assert_eq!(response.sse_data.as_deref(), Some(ok.as_str()));
+            assert_eq!(seen.lock().unwrap().len(), 3, "auto_switch={auto_switch}");
+            let absorbed = response.rate_limit_absorbed.expect("absorbed episode");
+            assert_eq!(absorbed.attempts, 2, "auto_switch={auto_switch}");
+        }
+    }
+
+    /// The hold-back on the buffered path: an overload `response.failed`
+    /// before output is retried; one after output is relayed as a retryable
+    /// failure carrying a retry delay.
+    #[tokio::test]
+    async fn overload_failed_event_retried_before_output_rewritten_after() {
+        let ok = responses_sse(&[sse_created(), sse_delta(), sse_completed()]);
+        let (base_url, seen) = spawn_responses_provider(vec![
+            (
+                200,
+                "text/event-stream",
+                responses_sse(&[sse_created(), sse_overload_failed()]),
+            ),
+            (200, "text/event-stream", ok.clone()),
+        ])
+        .await;
+        let (proxy, key) = proxy_for_responses(base_url, false, fast_overload_policy()).await;
+        let response = proxy.proxy_request(responses_request(&key)).await.unwrap();
+        assert_eq!(response.sse_data.as_deref(), Some(ok.as_str()));
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert_eq!(
+            response.rate_limit_absorbed.map(|episode| episode.attempts),
+            Some(1)
+        );
+
+        let after = responses_sse(&[sse_created(), sse_delta(), sse_overload_failed()]);
+        let (base_url, seen) =
+            spawn_responses_provider(vec![(200, "text/event-stream", after)]).await;
+        let (proxy, key) = proxy_for_responses(base_url, false, fast_overload_policy()).await;
+        let response = proxy.proxy_request(responses_request(&key)).await.unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "output was already produced: no retry"
+        );
+        let sse = response.sse_data.clone().unwrap();
+        let failed: serde_json::Value = serde_json::from_str(
+            sse.split("\n\n")
+                .find(|event| event.contains("response.failed"))
+                .and_then(|event| event.lines().find_map(|line| line.strip_prefix("data: ")))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            failed["response"]["error"]["code"],
+            crate::overload::RETRYABLE_HANDOFF_CODE
+        );
+        assert_eq!(failed["response"]["error"]["headers"]["retry-after"], "1");
+        assert_eq!(
+            response.rate_limit_absorbed.map(|episode| episode.attempts),
+            Some(1)
+        );
+    }
+
+    /// With the budget spent, the overload is returned as a retryable `503`
+    /// with `Retry-After`, after exactly one upstream request, and nothing is
+    /// counted as absorbed.
+    #[tokio::test]
+    async fn overload_budget_exhaustion_hands_off_with_retry_after() {
+        let (base_url, seen) = spawn_responses_provider(vec![(
+            503,
+            "application/json",
+            OVERLOAD_503_BODY.to_string(),
+        )])
+        .await;
+        let policy = crate::overload::OverloadPolicy::with_overrides(Some(0), Some(5));
+        for auto_switch in [false, true] {
+            seen.lock().unwrap().clear();
+            let (proxy, key) = proxy_for_responses(base_url.clone(), auto_switch, policy).await;
+            let error = proxy.proxy_request(responses_request(&key)).await.unwrap_err();
+            let Error::Provider {
+                status,
+                message,
+                retry_after,
+                headers,
+                ..
+            } = error
+            else {
+                panic!("expected the provider error, got {error:?}");
+            };
+            assert_eq!(status, 503);
+            assert_eq!(retry_after, Some(Duration::from_secs(1)));
+            assert_eq!(headers.get("retry-after").map(String::as_str), Some("1"));
+            let body: serde_json::Value = serde_json::from_str(&message).unwrap();
+            assert_eq!(
+                body["error"]["code"],
+                crate::overload::RETRYABLE_HANDOFF_CODE
+            );
+            assert_eq!(seen.lock().unwrap().len(), 1, "auto_switch={auto_switch}");
+        }
+    }
+
+    /// The non-transient classes are returned exactly as the provider sent
+    /// them, after one upstream request.
+    #[tokio::test]
+    async fn non_transient_classes_are_never_retried() {
+        let classes = [
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","code":"context_length_exceeded"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"type":"insufficient_quota","code":"insufficient_quota"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"type":"billing_error","code":"credit_balance_exhausted"}}"#,
+            ),
+            (
+                429,
+                r#"{"error":{"code":"organization_spend_limit_exceeded"}}"#,
+            ),
+            (429, r#"{"error":{"code":"project_spend_limit_exceeded"}}"#),
+            (429, r#"{"error":{"type":"usage_not_included"}}"#),
+            (429, r#"{"error":{"type":"usage_limit_reached"}}"#),
+            (400, r#"{"error":{"code":"cyber_policy"}}"#),
+            (400, r#"{"error":{"code":"bio_policy"}}"#),
+            (400, r#"{"error":{"code":"misalignment_policy_violation"}}"#),
+            (
+                400,
+                r#"{"error":{"type":"invalid_request_error","code":"invalid_request"}}"#,
+            ),
+        ];
+        for (expected_status, body) in classes {
+            let (base_url, seen) = spawn_responses_provider(vec![(
+                expected_status,
+                "application/json",
+                body.to_string(),
+            )])
+            .await;
+            let (proxy, key) = proxy_for_responses(base_url, false, fast_overload_policy()).await;
+            let error = proxy.proxy_request(responses_request(&key)).await.unwrap_err();
+            let Error::Provider {
+                status, message, ..
+            } = error
+            else {
+                panic!("{body}: expected the provider error, got {error:?}");
+            };
+            assert_eq!((status, message.as_str()), (expected_status, body));
+            assert_eq!(seen.lock().unwrap().len(), 1, "{body} must not be retried");
+        }
+    }
+
+    /// One request has one overload budget (`specs/Halt-Discovery.md` §
+    /// "Provider overload absorption": "within the existing overload-hold
+    /// budget"): the `server_is_overloaded` absorption and the
+    /// credential-switching loop's 429/529 capacity hold charge the same
+    /// tracker. Here the budget (1.5 s) covers the two short 503 backoffs and
+    /// one 1 s capacity hold but not a second one, so the second 529 is
+    /// surfaced after four requests. With a budget per mechanism, the second
+    /// hold would have been granted and the fifth request would have succeeded.
+    #[tokio::test]
+    async fn overload_absorption_and_capacity_hold_share_one_budget() {
+        let ok = responses_sse(&[sse_created(), sse_delta(), sse_completed()]);
+        let capacity = r#"{"error":{"type":"overloaded_error","message":"capacity"}}"#;
+        let (base_url, seen) = spawn_responses_provider(vec![
+            (503, "application/json", OVERLOAD_503_BODY.to_string()),
+            (529, "application/json", capacity.to_string()),
+            (503, "application/json", OVERLOAD_503_BODY.to_string()),
+            (529, "application/json", capacity.to_string()),
+            (200, "text/event-stream", ok),
+        ])
+        .await;
+        let policy = crate::overload::OverloadPolicy::with_overrides(Some(1_500), Some(5));
+        let (proxy, key) = proxy_for_responses(base_url, true, policy).await;
+        let started = std::time::Instant::now();
+        let error = proxy.proxy_request(responses_request(&key)).await.unwrap_err();
+        let Error::Provider { status, .. } = error else {
+            panic!("expected the provider error, got {error:?}");
+        };
+        assert_eq!(status, 529, "the second capacity hold is past the budget");
+        assert_eq!(seen.lock().unwrap().len(), 4);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "held for one budget only: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A stream overload handed to the agent after the budget is spent is
+    /// not a prevented halt, even though the proxy retried it before: the
+    /// overload reached the agent, so no `rate_limit_absorbed` episode is
+    /// published (`specs/Halt-Discovery.md` § "Count it").
+    #[tokio::test]
+    async fn stream_overload_handed_off_after_retries_is_not_counted() {
+        let failed = responses_sse(&[sse_created(), sse_overload_failed()]);
+        let (base_url, seen) =
+            spawn_responses_provider(vec![(200, "text/event-stream", failed)]).await;
+        // Backoffs of 5, 10 and 20 ms: two fit in the 20 ms budget.
+        let policy = crate::overload::OverloadPolicy::with_overrides(Some(20), Some(5));
+        let (proxy, key) = proxy_for_responses(base_url, false, policy).await;
+        let response = proxy.proxy_request(responses_request(&key)).await.unwrap();
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "two retries, then the hand-off"
+        );
+        let sse = response.sse_data.clone().unwrap();
+        assert!(
+            sse.contains(crate::overload::RETRYABLE_HANDOFF_CODE),
+            "handed over as a retryable error: {sse}"
+        );
+        assert_eq!(response.rate_limit_absorbed, None);
     }
 
     /// Integration test for the new overload-retry path. The mock upstream

@@ -97,7 +97,7 @@ pub struct ExecutorHealthEntry {
 }
 
 /// The per-credential health view returned by `GET /api/v1/credentials`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CredentialHealthView {
     /// Stable credential id (opaque; safe to place in a URL path).
     pub id: String,
@@ -112,6 +112,36 @@ pub struct CredentialHealthView {
     pub shared: bool,
     /// Per-executor lineage health (one entry for a shared kind).
     pub executors: Vec<ExecutorHealthEntry>,
+    /// The account's usage-limit state, as the account limits dashboard shows
+    /// it (`specs/Account-Limits-Dashboard.md` § REST API, milestone AL7).
+    /// Present only from a provider that knows the dashboard's accounts (the
+    /// registry-backed provider); absent from the in-memory test double.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits_summary: Option<LimitsSummary>,
+}
+
+/// An account's usage-limit state in one line: its availability and the
+/// window that constrains it most. The full state is the account's card on
+/// the dashboard, `/portal/account-limits#<account_id>`.
+///
+/// Built from the same rendering as `GET /api/v1/account-limits` (freshness
+/// and availability at the response time), so the two never disagree. Like
+/// that route it carries no secret: usage shares, reset times, labels and
+/// fixed-vocabulary provenance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LimitsSummary {
+    /// The dashboard's account id, `<agent>:<name>` (the card's anchor).
+    pub account_id: String,
+    /// Whether the account can be used now, and if not, when.
+    pub availability: ah_rest_api_contract::AccountAvailability,
+    /// The window that constrains the account most: a limited window (the
+    /// one whose reset is latest, or one with no known reset), else the one
+    /// with the highest used share. `None` when the account has no window
+    /// with a share or a limit (none observed, or only a credits balance).
+    pub worst_window: Option<ah_rest_api_contract::AccountLimitWindow>,
+    /// The provider exposes no usage limits to read (an API key of a provider
+    /// with no limit source), so an empty summary is not a missing reading.
+    pub no_limit_source: bool,
 }
 
 /// A 2FA factor as rendered to a client — metadata ONLY. A seed, secret key, or
@@ -263,22 +293,6 @@ pub trait CredentialsProvider: Send + Sync {
     /// provider has no reset.
     async fn reset(&self, owner: &CredentialOwner, id: &str)
     -> Result<ResetOutcome, ProviderError>;
-
-    /// Enroll or update a credential record from a completed interactive login
-    /// request and its hard-credential enrollment intent.
-    async fn enroll_from_login(
-        &self,
-        owner: &CredentialOwner,
-        provider: &str,
-        profile_path: &str,
-        factors: Vec<(String, String)>,
-        mint_token: bool,
-    ) -> Result<CredentialHealthView, ProviderError> {
-        let _ = (owner, provider, profile_path, factors, mint_token);
-        Err(ProviderError::Unsupported(
-            "login enrollment is not supported by this credentials provider".to_string(),
-        ))
-    }
 }
 
 // ============================================================================
@@ -367,6 +381,7 @@ impl CredentialRecord {
             kind: self.kind,
             shared: self.kind.is_shared(),
             executors: self.lineages.iter().map(|l| l.to_entry(self.kind, now)).collect(),
+            limits_summary: None,
         }
     }
 }
@@ -862,97 +877,6 @@ impl CredentialsProvider for InMemoryCredentialsProvider {
                 reset: true,
             }
         })
-    }
-
-    async fn enroll_from_login(
-        &self,
-        owner: &CredentialOwner,
-        provider: &str,
-        profile_path: &str,
-        factors: Vec<(String, String)>,
-        mint_token: bool,
-    ) -> Result<CredentialHealthView, ProviderError> {
-        let now = Utc::now();
-        let canonical = match provider.trim().to_ascii_lowercase().as_str() {
-            "chatgpt" | "openai" | "codex" => "chatgpt",
-            "claude" | "anthropic" => "claude",
-            "gemini" | "google" => "gemini",
-            "cursor" => "cursor",
-            "grok" | "xai" => "grok",
-            _ => "claude",
-        };
-        let agent = match canonical {
-            "chatgpt" => AgentSoftware::Codex,
-            "claude" => AgentSoftware::Claude,
-            "gemini" => AgentSoftware::Gemini,
-            "cursor" => AgentSoftware::Cursor,
-            "grok" => AgentSoftware::Grok,
-            _ => AgentSoftware::Claude,
-        };
-        let kind = if mint_token {
-            CredentialKind::LongLivedIssuedToken
-        } else if !factors.is_empty() {
-            CredentialKind::RotatingToken
-        } else {
-            CredentialKind::BrowserSession
-        };
-        let cred_id = format!("cred-{canonical}-enrolled");
-        let account = profile_path
-            .rsplit(['/', '\\'])
-            .find(|s| !s.is_empty())
-            .map(|s| format!("{s}-enrolled"))
-            .unwrap_or_else(|| format!("{canonical}-enrolled"));
-        let factor_views: Vec<FactorView> = factors
-            .into_iter()
-            .enumerate()
-            .map(|(idx, (fkind, autonomy))| FactorView {
-                id: format!("factor-{canonical}-{}", idx + 1),
-                kind: fkind,
-                autonomy,
-                created_at: now,
-            })
-            .collect();
-        let lineage = Lineage {
-            executor: if kind.is_shared() {
-                None
-            } else {
-                Some("local".to_string())
-            },
-            expires_at: Some(now + Duration::minutes(15)),
-            reactive_unauthorized: true,
-            mint_count: Some(0),
-            last_refresh: None,
-            rotation_policy: None,
-            state: LineageState::Healthy,
-        };
-
-        let mut records = self.records.lock().expect("credentials lock");
-        if let Some(existing) = records.iter_mut().find(|r| r.id == cred_id && &r.owner == owner) {
-            existing.account = account;
-            existing.agent = agent;
-            existing.kind = kind;
-            existing.lineages = vec![lineage];
-            existing.factors = factor_views;
-            existing.reset_supported = canonical == "chatgpt";
-            return Ok(existing.to_view(now));
-        }
-
-        let record = CredentialRecord {
-            owner: owner.clone(),
-            id: cred_id,
-            account,
-            agent,
-            kind,
-            lineages: vec![lineage],
-            factors: factor_views,
-            browser_session: None,
-            login_base_url: None,
-            reset_supported: canonical == "chatgpt",
-            secret: format!("enrolled-hard-seed-{}", uuid::Uuid::now_v7()),
-        };
-        let view = record.to_view(now);
-        records.push(record);
-        Ok(view)
     }
 }
 

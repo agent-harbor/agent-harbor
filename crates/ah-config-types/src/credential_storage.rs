@@ -380,11 +380,50 @@ pub struct CredentialsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switching: Option<crate::llm_policy::CredentialSwitchingConfig>,
 
+    /// `[credentials.selection]`: the per-account concurrency cap of the
+    /// scored account selection; see
+    /// [`crate::llm_policy::CredentialSelectionConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::llm_policy::CredentialSelectionConfig>,
+
+    /// `[credentials.account-limits]`: the device daemon's account limits
+    /// refresh scheduler (`specs/Account-Limits-Dashboard.md` § Refresh
+    /// scheduler); see [`crate::account_limits::AccountLimitsConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_limits: Option<crate::account_limits::AccountLimitsConfig>,
+
+    /// `[credentials.usage-refresh]`: the browser usage refresh, whose keys are
+    /// read as aliases of `[credentials.account-limits]` keys; see
+    /// [`crate::account_limits::UsageRefreshAliasConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_refresh: Option<crate::account_limits::UsageRefreshAliasConfig>,
+
     /// `[credentials.codex]`: policy for stored Codex (ChatGPT login) accounts.
     ///
     /// Key: `credentials.codex.form-automation`. See [`CodexCredentialsConfig`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex: Option<CodexCredentialsConfig>,
+
+    /// `[credentials.entitlement]`: the entitlement gate of account selection
+    /// (`specs/Credentials-Management.md` § Entitlement gating). See
+    /// [`EntitlementCredentialsConfig`].
+    ///
+    /// Key: `credentials.entitlement.mode`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entitlement: Option<EntitlementCredentialsConfig>,
+}
+
+/// `[credentials.entitlement]`: whether selection checks each account's plan before
+/// scoring. `mode` is `off`, `advise` (the default) or `enforce`.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct EntitlementCredentialsConfig {
+    /// `off`, `advise` or `enforce`. Unset means `advise`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// `[credentials.codex]`: Codex-specific credential policy (`specs/Codex-OAuth-Refresh.md`).

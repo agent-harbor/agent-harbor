@@ -21,6 +21,7 @@ use crate::viewer::{
     ViewerConfig, build_session_viewer_view_model, handle_mouse_click_for_view,
     launch_task_from_instruction, render_view_frame, update_row_metadata_with_autofollow,
 };
+use ah_agents::request_capture::{self, REQUEST_CAPTURE_ENV, RequestCaptureSetting};
 use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
 use ah_core::task_manager::SessionEvent as CoreSessionEvent;
 use ah_core::task_manager_ipc::{IpcListener, connect as ipc_connect};
@@ -277,6 +278,219 @@ fn agent_start_args_have_request_capture_target(args: &[String]) -> bool {
     )
 }
 
+/// The `ah` direct launchers whose agent's traffic the transparent request
+/// capture wraps (the agents of [`agent_start_args_have_request_capture_target`]).
+const CAPTURE_LAUNCHER_SUBCOMMANDS: &[&str] = &[
+    "claude",
+    "codex",
+    "cursor",
+    "cursor-cli",
+    "gemini",
+    "opencode",
+    "qwen",
+    "goose",
+];
+
+/// Whether the recorded command is a direct launcher of such an agent,
+/// `ah <agent> ...`: how the REST server's executor and a task manager start a
+/// native agent under the recorder (`ah agent record -- ah claude --no-record
+/// ...`). The launch runs `ah agent start` in process, whose capture wrapper
+/// binds the notification socket the recorder exports as
+/// `AH_NOTIFICATION_SOCKET`; without one the captured requests reach no
+/// listener and the session gets no `LlmRequest` events
+/// (`specs/LLM-Request-Capture.md`; the prompt-cache warmth estimate of
+/// `specs/Inbox-Prioritization.md` reads them).
+fn command_is_ah_capture_launcher(command: &str, args: &[String]) -> bool {
+    let program = Path::new(command).file_name().and_then(OsStr::to_str).unwrap_or(command);
+    matches!(
+        program,
+        "ah" | "ah.exe" | "agent-harbor" | "agent-harbor.exe"
+    ) && args
+        .first()
+        .is_some_and(|subcommand| CAPTURE_LAUNCHER_SUBCOMMANDS.contains(&subcommand.as_str()))
+}
+
+/// The notification socket the recorded command's LLM request capture
+/// reports on (`specs/LLM-Request-Capture.md`), and the scope that owns a
+/// socket the recorder allocated for it: `--notification-socket`, else an
+/// inherited `AH_NOTIFICATION_SOCKET`, else one of its own when the command
+/// is a launch the capture wraps and capture is not disabled. `None` with
+/// monitoring off. The recorder exports it to the command as
+/// `AH_NOTIFICATION_SOCKET`, where the capture wrapper binds it, and listens
+/// on it for the captured requests.
+fn recorder_notification_socket(
+    args: &RecordArgs,
+) -> Result<(
+    Option<String>,
+    Option<ah_core::task_manager_wire::ScopedSocketPath>,
+)> {
+    if args.no_monitoring {
+        return Ok((None, None));
+    }
+    if let Some(socket) = args
+        .notification_socket
+        .clone()
+        .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok())
+    {
+        return Ok((Some(socket), None));
+    }
+    let capture_wraps_the_command = RequestCaptureSetting::from_env(request_capture::process_env)
+        != RequestCaptureSetting::Disabled
+        && !request_capture::request_capture_nested(request_capture::process_env)
+        && ((command_is_ah_agent_start(&args.command, &args.args)
+            && agent_start_args_have_request_capture_target(&args.args))
+            || command_is_ah_capture_launcher(&args.command, &args.args))
+        && !agent_start_args_disable_monitoring(&args.args)
+        && request_capture_wrapper_prereqs_available();
+    if !capture_wraps_the_command {
+        return Ok((None, None));
+    }
+    let scope = allocate_scoped_recorder_socket("notify-", "events.sock")
+        .context("Failed to allocate notification socket endpoint")?;
+    let path = scope.path().to_string_lossy().into_owned();
+    Ok((Some(path), Some(scope)))
+}
+
+/// How long [`forward_captured_llm_requests`] keeps reading the notification
+/// socket once the recorder has stopped its producers: the requests the
+/// capture wrote before the agent exited are already buffered and arrive at
+/// once, so the drain ends after the socket has been quiet this long (or the
+/// capture closes it).
+const CAPTURED_REQUEST_DRAIN_IDLE: Duration = Duration::from_millis(200);
+
+/// Forward the captured LLM requests the capture reports on `socket_path` as
+/// `LlmRequest` session events of `session_id`, into the passthrough
+/// recording and the session's event sink (the REST task-manager socket),
+/// until the recorder stops its producers (`stop`). The requests still
+/// buffered on the socket when it does are forwarded before this returns:
+/// the last request of a turn is the prompt-cache warmth anchor
+/// (`specs/Inbox-Prioritization.md` § "Anchor"), so losing it would date the
+/// session's cache by an earlier request. The foreground recorder does the
+/// same in its notification listener.
+async fn forward_captured_llm_requests(
+    socket_path: String,
+    session_id: Option<String>,
+    feed: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    sink: Option<mpsc::Sender<SessionEvent>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut client = None;
+    for attempt in 0..NOTIFICATION_SOCKET_CONNECT_RETRIES {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match ah_core::expected_events_client::ExpectedEventsClient::connect(Path::new(
+            &socket_path,
+        ))
+        .await
+        {
+            Ok(connected) => {
+                info!(%socket_path, attempt, "Connected to LLM proxy notification socket");
+                client = Some(connected);
+                break;
+            }
+            Err(error) => {
+                if attempt + 1 < NOTIFICATION_SOCKET_CONNECT_RETRIES {
+                    tokio::time::sleep(NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL).await;
+                } else {
+                    // No capture proxy bound it: the launch runs uncaptured.
+                    debug!(%error, "No LLM proxy on the notification socket");
+                }
+            }
+        }
+    }
+    let Some(client) = client else {
+        return;
+    };
+    // One read is in flight at a time, and it survives the ticks that poll
+    // `stop`: `recv_request` is not cancel-safe (dropping it part-way through
+    // a frame loses the bytes it consumed and desynchronises the
+    // length-prefixed stream), so the read owns the client and hands it back
+    // with what it read.
+    let mut pending = Box::pin(read_captured_request(client));
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            // Drain what the capture already wrote, as the anti-halting
+            // forwarder drains its channel, before the session's terminal
+            // status follows.
+            while let Ok((client, request)) =
+                tokio::time::timeout(CAPTURED_REQUEST_DRAIN_IDLE, &mut pending).await
+            {
+                if forward_captured_request(request, session_id.as_deref(), &feed, sink.as_ref())
+                    .await
+                    .is_break()
+                {
+                    return;
+                }
+                pending.set(read_captured_request(client));
+            }
+            return;
+        }
+        tokio::select! {
+            (client, request) = &mut pending => {
+                if forward_captured_request(request, session_id.as_deref(), &feed, sink.as_ref())
+                    .await
+                    .is_break()
+                {
+                    return;
+                }
+                pending.set(read_captured_request(client));
+            }
+            // Wakes the loop to look at `stop`.
+            _ = tick.tick() => {}
+        }
+    }
+}
+
+/// The next request on the notification socket, with the client that read it.
+async fn read_captured_request(
+    mut client: ah_core::expected_events_client::ExpectedEventsClient,
+) -> (
+    ah_core::expected_events_client::ExpectedEventsClient,
+    Result<
+        ah_core::expected_events_client::ExpectedEventRequest,
+        ah_core::expected_events_client::ExpectedEventsClientError,
+    >,
+) {
+    let request = client.recv_request().await;
+    (client, request)
+}
+
+/// Forward one read of [`forward_captured_llm_requests`]; `Break` when the
+/// socket or the event feed is gone and forwarding ends.
+async fn forward_captured_request(
+    request: Result<
+        ah_core::expected_events_client::ExpectedEventRequest,
+        ah_core::expected_events_client::ExpectedEventsClientError,
+    >,
+    session_id: Option<&str>,
+    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    sink: Option<&mpsc::Sender<SessionEvent>>,
+) -> std::ops::ControlFlow<()> {
+    match request {
+        Ok(ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(data)) => {
+            let event = session_event_from_llm_api_call(data, session_id);
+            let tag = ah_recorder::format::session_event_kind_tag(&event);
+            if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await {
+                warn!(%error, "Failed to record a captured LLM request");
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+        // Expected tool events and the rest belong to the snapshot
+        // machinery, which the passthrough recorder does not run.
+        Ok(_) => std::ops::ControlFlow::Continue(()),
+        Err(ah_core::expected_events_client::ExpectedEventsClientError::ConnectionClosed) => {
+            std::ops::ControlFlow::Break(())
+        }
+        Err(error) => {
+            warn!(%error, "Error receiving from the notification socket");
+            std::ops::ControlFlow::Break(())
+        }
+    }
+}
+
 fn agent_start_args_disable_monitoring(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--no-monitoring")
 }
@@ -525,6 +739,14 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
             }
         }
     }
+    // Remote LLM proxy (decision Q15): the proxy's origin and the capture
+    // session its log files this session's requests under.
+    if let Some(llm_proxy) = args.llm_proxy.as_deref().and_then(RecordedLlmProxy::parse) {
+        payload["llm_proxy"] = serde_json::json!({
+            "url": llm_proxy.url,
+            "capture_session_id": llm_proxy.capture_session_id,
+        });
+    }
     Some(SessionEvent::Orchestration(
         ah_rest_api_contract::types::SessionOrchestrationEvent {
             kind: b"session_metadata".to_vec(),
@@ -611,8 +833,10 @@ fn prepare_native_session_lease(
     agent_type: &ah_core::observed_events::AgentType,
     env: &[(String, String)],
     workspace: &std::path::Path,
+    resumed: Option<&std::path::Path>,
 ) -> Result<Option<ah_agents::NativeSessionWatchPlan>> {
-    match ah_agents::prepare_recorder_session_watcher(agent_type, env, workspace) {
+    match ah_agents::prepare_recorder_session_watcher_resuming(agent_type, env, workspace, resumed)
+    {
         Ok(plan) => Ok(Some(plan)),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
             tracing::warn!(
@@ -1147,9 +1371,10 @@ async fn feed_direct_session_file_event(
 #[cfg(test)]
 mod session_metadata_tests {
     use super::{
-        CliGutterPosition, RecordArgs, SessionEvent, detected_recording_terminal_dimensions,
-        explicit_recording_terminal_dimensions, recorder_status_event, session_metadata_event,
-        terminal_status_for_exit_success, validate_runtime_pty_event,
+        CliGutterPosition, RecordArgs, RecordedLlmProxy, SessionEvent,
+        detected_recording_terminal_dimensions, explicit_recording_terminal_dimensions,
+        recorder_status_event, session_metadata_event, terminal_status_for_exit_success,
+        validate_runtime_pty_event,
     };
     use ah_recorder::PtyEvent;
     use ah_rest_api_contract::types::SessionStatus;
@@ -1191,12 +1416,15 @@ mod session_metadata_tests {
             session_id: None,
             agent_software: None,
             agent_model: None,
+            follow_native_session: None,
             process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
             remote_starting_point: None,
+            llm_proxy: None,
             rows: None,
             headless: false,
+            non_interactive: false,
             overlay_key: 2,
             gutter: CliGutterPosition::Left,
             line_numbers: false,
@@ -1204,6 +1432,7 @@ mod session_metadata_tests {
             hooks_available: false,
             no_monitoring: false,
             task_manager_socket: None,
+            daemon_unreachable_after: None,
             passthrough: false,
             cmd: None,
             session_socket: None,
@@ -1214,6 +1443,11 @@ mod session_metadata_tests {
             initial_input_delay_ms: 750,
             initial_input_submit_delay_ms: 500,
             native_tui_auto_answer: false,
+            session_state_dir: None,
+            agent_home: None,
+            auto_answer: None,
+            safety_prompt_notifier: None,
+            one_shot_agent: None,
         }
     }
 
@@ -1409,6 +1643,112 @@ mod session_metadata_tests {
             payload["agent"].is_object(),
             "payload must still carry agent: {payload}"
         );
+    }
+
+    /// Remote LLM Proxy M5 (decision Q15): `AH_RECORD_LLM_PROXY` becomes
+    /// `session_metadata.llm_proxy` with exactly the url and the capture
+    /// session id; without it (or with a malformed or token-bearing value)
+    /// the field is absent.
+    #[test]
+    fn session_metadata_event_emits_llm_proxy_when_set() {
+        let log = write_test_log(
+            "session-metadata-llm-proxy",
+            "verifies session metadata records the remote LLM proxy url and capture session id, \
+             and nothing else, only when AH_RECORD_LLM_PROXY is set\n",
+        );
+        let payload_of = |args: &RecordArgs| -> serde_json::Value {
+            let event = session_metadata_event(args).expect("metadata event must be emitted");
+            let SessionEvent::Orchestration(orchestration) = event else {
+                panic!(
+                    "expected an Orchestration event; {}",
+                    log_failure_hint(&log)
+                );
+            };
+            serde_json::from_slice(&orchestration.payload.expect("payload")).expect("JSON payload")
+        };
+        let mut args = minimal_record_args();
+        args.agent_software = Some("claude".to_string());
+
+        // Unset: no field (negative control).
+        let payload = payload_of(&args);
+        assert!(
+            payload.get("llm_proxy").is_none(),
+            "no llm_proxy without the variable: {payload}; {}",
+            log_failure_hint(&log)
+        );
+
+        // Set: exactly the two values.
+        let recorded = RecordedLlmProxy {
+            url: "https://proxy.example.com:18443".to_string(),
+            capture_session_id: "0190f1d2-3a4b-7c5d-8e6f-0123456789ab".to_string(),
+            placeholder: None,
+        };
+        args.llm_proxy = Some(recorded.to_env_value());
+        let payload = payload_of(&args);
+        assert_eq!(
+            payload["llm_proxy"],
+            serde_json::json!({
+                "url": "https://proxy.example.com:18443",
+                "capture_session_id": "0190f1d2-3a4b-7c5d-8e6f-0123456789ab",
+            }),
+            "llm_proxy carries the url and the capture session id: {payload}; {}",
+            log_failure_hint(&log)
+        );
+
+        // A held login's placeholder descriptor travels to the inner launch
+        // (it round-trips through the variable) but is not recorded.
+        let held = RecordedLlmProxy {
+            placeholder: Some(
+                serde_json::json!({ "shape": "grok-oidc", "issuer": "https://auth.x.ai", "client_id": "c" }),
+            ),
+            ..recorded.clone()
+        };
+        assert_eq!(
+            RecordedLlmProxy::parse(&held.to_env_value()).as_ref(),
+            Some(&held),
+            "the placeholder descriptor round-trips; {}",
+            log_failure_hint(&log)
+        );
+        args.llm_proxy = Some(held.to_env_value());
+        let payload = payload_of(&args);
+        assert!(
+            payload["llm_proxy"].get("placeholder").is_none()
+                && !payload.to_string().contains("grok-oidc"),
+            "the placeholder is not recorded: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        // A placeholder that is not a small object is refused whole.
+        let oversized = format!(
+            r#"{{"url":"https://proxy.example.com","capture_session_id":"abc","placeholder":{{"shape":"{}"}}}}"#,
+            "x".repeat(2048)
+        );
+        for bad in [
+            r#"{"url":"https://proxy.example.com","capture_session_id":"abc","placeholder":"x"}"#,
+            oversized.as_str(),
+        ] {
+            assert!(
+                RecordedLlmProxy::parse(bad).is_none(),
+                "a malformed placeholder is refused; {}",
+                log_failure_hint(&log)
+            );
+        }
+
+        // A value carrying anything else (a token) is refused whole, and a
+        // malformed one is ignored: neither is recorded.
+        for bad in [
+            r#"{"url":"https://proxy.example.com","capture_session_id":"abc","token":"ahpx_fake"}"#,
+            r#"{"url":"http://proxy.example.com","capture_session_id":"abc"}"#,
+            r#"{"url":"https://proxy.example.com","capture_session_id":"a:b"}"#,
+            "not json",
+        ] {
+            args.llm_proxy = Some(bad.to_string());
+            let payload = payload_of(&args);
+            assert!(
+                payload.get("llm_proxy").is_none() && !payload.to_string().contains("ahpx_fake"),
+                "{bad} must not be recorded: {payload}; {}",
+                log_failure_hint(&log)
+            );
+        }
     }
 
     #[test]
@@ -1904,31 +2244,32 @@ fn should_recover_request_capture_artifacts(
             || out_dir.is_some_and(|path| path.join("captures.ndjson").is_file() || path.is_dir()))
 }
 
-fn request_capture_enabled_value(value: &str) -> bool {
-    matches!(
-        value.trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on" | "required"
-    )
-}
-
 fn env_var_value<'a>(env_vars: &'a [(String, String)], key: &str) -> Option<&'a str> {
     env_vars.iter().find_map(|(env_key, value)| {
         (env_key == key && !value.trim().is_empty()).then_some(value.as_str())
     })
 }
 
-fn request_capture_enabled_from_env_vars(env_vars: &[(String, String)]) -> bool {
-    env_var_value(env_vars, "AH_REQUEST_CAPTURE")
-        .map(request_capture_enabled_value)
-        .unwrap_or(false)
+/// Whether the recorded child's environment *requires* transparent capture
+/// (`AH_REQUEST_CAPTURE=1`/`required`, see
+/// [`ah_agents::request_capture::RequestCaptureSetting`]).
+fn request_capture_required_in_env_vars(env_vars: &[(String, String)]) -> bool {
+    RequestCaptureSetting::from_value(env_var_value(env_vars, REQUEST_CAPTURE_ENV))
+        == RequestCaptureSetting::Required
 }
 
+/// Whether the recording was told that capture is required, by the recorder's
+/// own environment or the recorded child's.
+///
+/// This is deliberately the explicit requirement, not the default: it forces
+/// the command-trace shim into the recorded command and makes the recorder
+/// wait for capture artifacts even when none appeared. A default capture
+/// wrapper injects its own shim, and its artifacts are recovered from the
+/// output directory it creates (`should_recover_request_capture_artifacts`),
+/// so a default launch that captured nothing does not wait for them.
 fn transparent_request_capture_active_from_env(env_vars: &[(String, String)]) -> bool {
-    env::var("AH_REQUEST_CAPTURE")
-        .ok()
-        .map(|value| request_capture_enabled_value(&value))
-        .unwrap_or(false)
-        || request_capture_enabled_from_env_vars(env_vars)
+    RequestCaptureSetting::from_env(request_capture::process_env) == RequestCaptureSetting::Required
+        || request_capture_required_in_env_vars(env_vars)
 }
 
 fn request_capture_out_dir_from_env_vars(env_vars: &[(String, String)]) -> Option<PathBuf> {
@@ -2040,6 +2381,40 @@ impl SecretShieldingPosture {
     }
 }
 
+/// The session-end monitoring capability, when it must supersede the one the
+/// recorder wrote at start; `None` when the start event still holds.
+///
+/// `claimed_capture` is what the start event claimed (a notification socket
+/// was handed to the session). `capture_observed` is the evidence: the
+/// recorder connected to that socket, which only a capture proxy binds, or at
+/// least one LLM request event was recorded. A claim without evidence means
+/// no capture wrapper ran: the proxy or its redirect shim was missing, or the
+/// agent has no production capture route (amp). The superseding profile then
+/// reports no request capture and, since no proxy was in the traffic path,
+/// shielding `off`. With capture attached, a runtime shielding degrade turns
+/// a `full` posture into `degraded`.
+///
+/// Returns `(capture_attached, secret_shielding)` for
+/// [`monitoring_capabilities_value`]. See `specs/LLM-Request-Capture.md`
+/// §"Monitoring Capability Model".
+fn superseding_monitoring_capability(
+    claimed_capture: bool,
+    capture_observed: bool,
+    initial_shielding: SecretShieldingPosture,
+    shielding_degraded: bool,
+) -> Option<(bool, SecretShieldingPosture)> {
+    let capture_attached = claimed_capture && capture_observed;
+    let shielding = if !capture_attached {
+        SecretShieldingPosture::Off
+    } else if initial_shielding == SecretShieldingPosture::Full && shielding_degraded {
+        SecretShieldingPosture::Degraded
+    } else {
+        initial_shielding
+    };
+    (capture_attached != claimed_capture || shielding != initial_shielding)
+        .then_some((capture_attached, shielding))
+}
+
 /// Compute the *initial* (session-start) shielding posture from configuration.
 ///
 /// `off` when monitoring is disabled, the proxy is not in path, shielding is
@@ -2122,6 +2497,36 @@ fn session_event_from_shielding(
     })
 }
 
+/// The `LlmRequest` timestamp of a captured call, in seconds: when the
+/// request STARTED, where the capture measured it, else when its response was
+/// received. A provider refreshes a cached prefix when it processes the
+/// prompt, so the prompt-cache warmth estimate anchors its lifetime at the
+/// request's start (`specs/Inbox-Prioritization.md` § "Anchor"); the
+/// response's arrival is later by the whole generation time.
+fn llm_request_timestamp_secs(data: &ah_core::expected_events_client::LlmApiCallData) -> u64 {
+    let at_ns = if data.request_started_at_ns > 0 {
+        data.request_started_at_ns
+    } else {
+        data.received_at_ns
+    };
+    at_ns / 1_000_000_000
+}
+
+/// The AHR `ProxyRateLimitAbsorbed` prevented-halt event for one request
+/// whose provider overload the proxy absorbed (`specs/Halt-Discovery.md` §
+/// "Provider overload absorption"; `specs/Prevented-Halts-Metric.md`,
+/// "Rate-limit absorbed").
+fn session_event_from_rate_limit_absorbed(
+    data: &ah_core::expected_events_client::RateLimitAbsorbedData,
+) -> SessionEvent {
+    SessionEvent::proxy_rate_limit_absorbed(
+        String::from_utf8_lossy(&data.upstream_request_id).into_owned(),
+        data.attempts,
+        data.cumulative_wait_ms,
+        data.received_at_ns / 1_000_000_000,
+    )
+}
+
 /// The AHR `LlmRequest` for one captured LLM API call.
 ///
 /// `recorder_session_id` is the session this recorder is recording. EP14
@@ -2134,6 +2539,7 @@ fn session_event_from_llm_api_call(
     recorder_session_id: Option<&str>,
 ) -> SessionEvent {
     let usage = token_usage_from_llm_api_call(&data);
+    let timestamp = llm_request_timestamp_secs(&data);
     let non_empty = |bytes: &[u8]| (!bytes.is_empty()).then(|| bytes.to_vec());
     let session_id = non_empty(&data.session_id)
         .or_else(|| recorder_session_id.map(|id| id.as_bytes().to_vec()));
@@ -2153,7 +2559,7 @@ fn session_event_from_llm_api_call(
         // None (unattributed).
         serving_credential_account: non_empty(&data.serving_credential_account),
         is_session_tied,
-        timestamp: data.received_at_ns / 1_000_000_000,
+        timestamp,
         capture: Some(std::sync::Arc::new(
             ah_rest_api_contract::types::SessionLlmRequestCapture {
                 session_id,
@@ -2168,6 +2574,29 @@ fn session_event_from_llm_api_call(
 #[cfg(test)]
 mod request_capture_record_tests {
     use super::*;
+
+    /// HD-AREQ1: the proxy's absorbed-overload notification becomes the AHR
+    /// `ProxyRateLimitAbsorbed` event the prevented-halts metric counts, with
+    /// the request id it dedups on and the episode's attempts and wait.
+    #[test]
+    fn rate_limit_absorbed_notification_becomes_prevented_halt_event() {
+        let data = ah_core::expected_events_client::RateLimitAbsorbedData {
+            session_id: b"sess".to_vec(),
+            upstream_request_id: b"req-7".to_vec(),
+            attempts: 2,
+            cumulative_wait_ms: 3_000,
+            received_at_ns: 42_000_000_000,
+        };
+        match session_event_from_rate_limit_absorbed(&data) {
+            SessionEvent::ProxyRateLimitAbsorbed(event) => {
+                assert_eq!(event.upstream_request_id, b"req-7");
+                assert_eq!(event.attempts, 2);
+                assert_eq!(event.cumulative_wait_ms, 3_000);
+                assert_eq!(event.timestamp, 42);
+            }
+            other => panic!("expected ProxyRateLimitAbsorbed, got {other:?}"),
+        }
+    }
 
     /// EP16: the recorder's reconstruction labels remote compactions as the
     /// proxy does.
@@ -2214,6 +2643,122 @@ mod request_capture_record_tests {
             serving_credential_account: b"primary".to_vec(),
             ..Default::default()
         }
+    }
+
+    /// The event is stamped with the request's start, the prompt-cache
+    /// warmth anchor, and with the response's arrival only when the capture
+    /// measured no start.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Inbox-Prioritization.md#anchor
+    #[test]
+    fn llm_request_timestamp_is_the_request_start() {
+        let mut data = llm_call(serde_json::json!({"input_tokens": 10, "output_tokens": 1}));
+        data.request_started_at_ns = 1_800_000_000_400_000_000;
+        data.received_at_ns = 1_800_000_090_000_000_000;
+        let SessionEvent::LlmRequest(event) = session_event_from_llm_api_call(data.clone(), None)
+        else {
+            panic!("expected an LlmRequest event");
+        };
+        assert_eq!(event.timestamp, 1_800_000_000);
+        data.request_started_at_ns = 0;
+        let SessionEvent::LlmRequest(event) = session_event_from_llm_api_call(data, None) else {
+            panic!("expected an LlmRequest event");
+        };
+        assert_eq!(event.timestamp, 1_800_000_090);
+    }
+
+    /// The captured requests still buffered on the notification socket when
+    /// the recorder signals stop all reach the recording and the session, in
+    /// order: the last request of a turn is the prompt-cache warmth anchor.
+    /// The recording feed (capacity 1, unread until stop is set) holds the
+    /// forwarder on the second request, so the later ones are provably unread
+    /// when stop is signalled. A real IPC socket carries real frames, and the
+    /// forwarder's channels are the real ones; nothing is mocked.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Inbox-Prioritization.md#anchor
+    #[tokio::test]
+    async fn captured_requests_buffered_at_stop_are_all_forwarded() {
+        use ssz::Encode as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        const REQUESTS: usize = 4;
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let model_of = |event: SessionEvent| match event {
+            SessionEvent::LlmRequest(event) => String::from_utf8(event.model).expect("utf-8 model"),
+            other => panic!("expected an LlmRequest event, got {other:?}"),
+        };
+
+        let scope =
+            allocate_scoped_recorder_socket("notify-drain-", "events.sock").expect("socket path");
+        let mut listener =
+            ah_ipc::IpcListener::bind(scope.path()).expect("bind the notification socket");
+        let (feed_tx, mut feed_rx) = mpsc::channel(1);
+        let (sink_tx, mut sink_rx) = mpsc::channel(REQUESTS);
+        let stop = Arc::new(AtomicBool::new(false));
+        let forwarder = tokio::spawn(forward_captured_llm_requests(
+            scope.path().to_string_lossy().into_owned(),
+            Some("drain-session".to_string()),
+            feed_tx,
+            Some(sink_tx),
+            Arc::clone(&stop),
+        ));
+        let mut capture = tokio::time::timeout(PATIENCE, listener.accept())
+            .await
+            .expect("the forwarder connects")
+            .expect("accept the forwarder");
+        for index in 0..REQUESTS {
+            let mut data = llm_call(serde_json::json!({"input_tokens": 10, "output_tokens": 1}));
+            data.model = format!("model-{index}").into_bytes();
+            let frame = ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(data)
+                .as_ssz_bytes();
+            let length = u32::try_from(frame.len()).expect("frame length");
+            capture.write_all(&length.to_le_bytes()).await.expect("write frame length");
+            capture.write_all(&frame).await.expect("write frame");
+        }
+        capture.flush().await.expect("flush frames");
+
+        // The first request fills the feed; the forwarder now waits on it,
+        // with the rest unread on the socket.
+        let first = tokio::time::timeout(PATIENCE, sink_rx.recv())
+            .await
+            .expect("the first request is forwarded")
+            .expect("the sink is open");
+        stop.store(true, Ordering::SeqCst);
+
+        // The capture keeps the socket open, as a capture proxy does when its
+        // agent has just exited; the forwarder ends by itself.
+        let feed_reader = tokio::spawn(async move {
+            let mut recorded = 0;
+            while feed_rx.recv().await.is_some() {
+                recorded += 1;
+            }
+            recorded
+        });
+        let mut models = vec![model_of(first)];
+        while let Some(event) = tokio::time::timeout(PATIENCE, sink_rx.recv())
+            .await
+            .expect("the forwarder finishes")
+        {
+            models.push(model_of(event));
+        }
+        tokio::time::timeout(PATIENCE, forwarder)
+            .await
+            .expect("the forwarder returns")
+            .expect("the forwarder does not panic");
+
+        let expected: Vec<String> = (0..REQUESTS).map(|index| format!("model-{index}")).collect();
+        assert_eq!(
+            models, expected,
+            "every buffered request reaches the session"
+        );
+        assert_eq!(
+            feed_reader.await.expect("feed reader"),
+            REQUESTS,
+            "every buffered request reaches the recording"
+        );
+        drop(capture);
     }
 
     /// EP14: a capture that names no session is attributed to the session the
@@ -2387,6 +2932,70 @@ mod request_capture_record_tests {
             initial_secret_shielding_posture(false, false),
             SecretShieldingPosture::Off
         );
+    }
+
+    /// HL3: the session-end capability supersedes the start event exactly when
+    /// the evidence contradicts it. A capture claim with no attached proxy and
+    /// no captured request becomes the degraded profile with shielding off; a
+    /// claim that held stays as written, unless the proxy reported a shielding
+    /// degrade. A session that never claimed capture is never upgraded.
+    #[test]
+    fn superseding_monitoring_capability_reports_capture_only_with_evidence() {
+        use SecretShieldingPosture::{Degraded, Full, Off};
+
+        // Claimed, never attached: degraded, and shielding cannot be on
+        // without the proxy in the traffic path.
+        for initial in [Full, Degraded, Off] {
+            assert_eq!(
+                superseding_monitoring_capability(true, false, initial, false),
+                Some((false, Off)),
+                "initial shielding {initial:?}"
+            );
+            // A degrade flag is meaningless without the proxy; still off.
+            assert_eq!(
+                superseding_monitoring_capability(true, false, initial, true),
+                Some((false, Off)),
+                "initial shielding {initial:?} with a stray degrade flag"
+            );
+        }
+
+        // Claimed and attached: the start event holds...
+        assert_eq!(
+            superseding_monitoring_capability(true, true, Full, false),
+            None
+        );
+        assert_eq!(
+            superseding_monitoring_capability(true, true, Off, false),
+            None
+        );
+        assert_eq!(
+            superseding_monitoring_capability(true, true, Degraded, true),
+            None
+        );
+        // ...except for a runtime shielding degrade.
+        assert_eq!(
+            superseding_monitoring_capability(true, true, Full, true),
+            Some((true, Degraded))
+        );
+
+        // Never claimed (no socket, or `--no-monitoring`): nothing to correct,
+        // and evidence never upgrades the start event.
+        for observed in [false, true] {
+            assert_eq!(
+                superseding_monitoring_capability(false, observed, Off, false),
+                None
+            );
+        }
+
+        // The superseding profile is the degraded one.
+        let (capture, shielding) =
+            superseding_monitoring_capability(true, false, Full, false).unwrap();
+        let degraded = monitoring_capabilities_value(false, capture, shielding, false);
+        assert_eq!(degraded["enabled"], true);
+        assert_eq!(degraded["llm_request_capture"], false);
+        assert_eq!(degraded["event_fusion"], "degraded");
+        assert_eq!(degraded["transport"], "command-trace/session-hooks");
+        assert_eq!(degraded["secret_shielding"], "off");
     }
 
     /// M4: the three shielding events carry name/source, counts, direction, and
@@ -2633,15 +3242,20 @@ mod request_capture_record_tests {
 
     #[test]
     fn transparent_request_capture_active_reads_recorded_child_environment() {
-        assert!(request_capture_enabled_value("required"));
-        assert!(request_capture_enabled_from_env_vars(&[(
+        assert!(request_capture_required_in_env_vars(&[(
+            "AH_REQUEST_CAPTURE".to_string(),
+            "required".to_string()
+        )]));
+        assert!(request_capture_required_in_env_vars(&[(
             "AH_REQUEST_CAPTURE".to_string(),
             "1".to_string()
         )]));
-        assert!(!request_capture_enabled_from_env_vars(&[(
+        assert!(!request_capture_required_in_env_vars(&[(
             "AH_REQUEST_CAPTURE".to_string(),
             "0".to_string()
         )]));
+        // The default (unset) is not a requirement.
+        assert!(!request_capture_required_in_env_vars(&[]));
         assert_eq!(
             request_capture_out_dir_from_env_vars(&[(
                 "AH_REQUEST_CAPTURE_OUT_DIR".to_string(),
@@ -2712,6 +3326,44 @@ mod request_capture_record_tests {
         assert_eq!(event.model, b"gemini-2.5-flash");
         assert_eq!(event.message_count, 1);
         assert!(event.usage.is_some());
+    }
+
+    /// A recorded direct launcher of a capturable agent (the REST executor's
+    /// `ah claude --no-record ...`) gets the recorder's notification socket
+    /// too; other commands and launchers do not.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/LLM-Request-Capture.md
+    #[test]
+    fn recorder_auto_socket_covers_direct_capture_launchers() {
+        let args = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+        assert!(command_is_ah_capture_launcher(
+            "/home/u/.cache/ah/target/debug/ah",
+            &args(&[
+                "claude",
+                "--no-record",
+                "--model",
+                "claude-sonnet-4-5",
+                "hi"
+            ])
+        ));
+        assert!(command_is_ah_capture_launcher(
+            "ah",
+            &args(&["codex", "--no-record"])
+        ));
+        assert!(!command_is_ah_capture_launcher(
+            "ah",
+            &args(&["session", "list"])
+        ));
+        assert!(!command_is_ah_capture_launcher(
+            "ah",
+            &args(&["agent", "start"])
+        ));
+        assert!(!command_is_ah_capture_launcher(
+            "claude",
+            &args(&["--no-record"])
+        ));
+        assert!(!command_is_ah_capture_launcher("ah", &[]));
     }
 
     #[test]
@@ -3045,6 +3697,30 @@ fn resolve_esc_action(
     }
 }
 
+/// Whether this recording is non-interactive, logged once with the reason.
+///
+/// The decision belongs here rather than inside the recorder: this is the
+/// layer that knows the launch (`--non-interactive`, carried from the
+/// launcher's own flag) and the ambient environment the `ah agent record`
+/// process was started in. `ah_recorder::non_interactive` then applies the
+/// prompt-suppressing defaults to the spawn without re-deciding anything
+/// (`specs/Agent-Anti-Halting.md` § "Proactive Non-Interactive Defaults").
+fn recorded_session_non_interactive(explicit: bool) -> bool {
+    match ah_recorder::non_interactive::recorded_session_is_non_interactive(explicit) {
+        Some(reason) => {
+            info!(
+                component = "ah-tui",
+                operation = "non_interactive_defaults",
+                reason = %reason,
+                "this recording is unattended; the recorded command and everything it runs get \
+                 the proactive non-interactive defaults for the variables the caller did not set"
+            );
+            true
+        }
+        None => false,
+    }
+}
+
 /// Record an agent session with PTY capture
 #[derive(Parser, Debug, Clone)]
 pub struct RecordArgs {
@@ -3099,6 +3775,23 @@ pub struct RecordArgs {
     #[arg(long = "agent-model", value_name = "MODEL", hide = true)]
     pub agent_model: Option<String>,
 
+    /// The native transcript of the session the recorded agent resumes, which
+    /// the launcher installed before starting it (`ah session resume
+    /// --agent`, `ah session resume-ahr`). The recorder follows this one file
+    /// from its length at launch, so the resumed agent's new turns become
+    /// conversation events and its history is not recorded again; every other
+    /// transcript that existed before the launch stays ignored
+    /// (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant").
+    /// Needs `--agent-software` (Claude Code or Codex). Hidden: plumbing
+    /// between a launcher and the recorder.
+    #[arg(
+        long = "follow-native-session",
+        value_name = "PATH",
+        hide = true,
+        requires = "agent_software"
+    )]
+    pub follow_native_session: Option<PathBuf>,
+
     /// How a stalled command is delivered to the agent: `auto` (the agent's
     /// capability record decides), `monitor` (on the session's notification
     /// queue, with backoff reminders) or `auto_background`. Overrides
@@ -3121,6 +3814,23 @@ pub struct RecordArgs {
     /// Press the overlay key (default: F2) to toggle a scrollback/search overlay.
     #[arg(long)]
     pub headless: bool,
+
+    /// This recording is unattended: the agent takes one turn and exits, and
+    /// no person is at the other end of its terminal.
+    ///
+    /// Set by the launcher from its own `--non-interactive`
+    /// (`ah agent start --non-interactive`, which is how the REST executor
+    /// runs every task). It turns on the proactive non-interactive defaults
+    /// of `specs/Agent-Anti-Halting.md` § "Proactive Non-Interactive
+    /// Defaults": the prompt-suppressing environment every command the
+    /// recording runs inherits, and the recorded command's own
+    /// prompt-suppressing flags — never over a value or flag the caller
+    /// wrote. Hidden, because it is plumbing between the launcher and the
+    /// recorder rather than something a person types; `--headless` is a
+    /// different question (whether the live viewer draws) and does not imply
+    /// it.
+    #[arg(long = "non-interactive", hide = true)]
+    pub non_interactive: bool,
 
     /// Function key number (1-12) that toggles the overlay in headless mode.
     ///
@@ -3158,6 +3868,17 @@ pub struct RecordArgs {
     /// Path to the task manager socket for event streaming and coordination
     #[arg(long, value_name = "PATH")]
     pub task_manager_socket: Option<String>,
+
+    /// How long an attempt to start the local daemon took that already failed
+    /// in this process — set by an in-process caller, never a flag.
+    ///
+    /// A recorded foreground launch starts the daemon before it registers its
+    /// session row; when that fails, this recorder's daemon client starts
+    /// inside the failure's backoff window instead of repeating the same
+    /// discovery before the first event
+    /// (`ah_server::recorder::DaemonSessionClient::defer_discovery_after_failure`).
+    #[arg(skip)]
+    pub daemon_unreachable_after: Option<std::time::Duration>,
 
     /// Enable passthrough mode (shim-launched); exposes session socket for followers
     #[arg(long, default_value_t = false)]
@@ -3281,6 +4002,171 @@ pub struct RecordArgs {
         env = "AH_RECORD_REMOTE_STARTING_POINT"
     )]
     pub remote_starting_point: Option<String>,
+
+    /// Where this session's safety measurements and decisions live: the
+    /// enforcement self-test's verdict, the filesystem-sandbox probe's
+    /// verdict, and the log of every safety-prompt decision
+    /// (`specs/Agent-Safety-Prompts.md`).
+    ///
+    /// The recorder exports it to the recorded child as
+    /// `AH_SESSION_STATE_DIR`, because the party that *builds* the sandbox is
+    /// the agent launcher one level down and it is the only one that can
+    /// measure the sandbox from inside it. Unset means the recorder picks a
+    /// directory under the session's recording.
+    #[arg(
+        long = "session-state-dir",
+        value_name = "DIR",
+        hide = true,
+        env = "AH_SESSION_STATE_DIR"
+    )]
+    pub session_state_dir: Option<String>,
+
+    /// The resolved `--auto-answer` category set for this session.
+    ///
+    /// The recorder needs the set, not only the native-TUI auto-answer
+    /// boolean, because `safety-prompts` is a category of its own that `all`
+    /// deliberately does not include: answering a third-party agent's
+    /// destructive-command confirmation is gated separately
+    /// (`specs/Agent-Safety-Prompts.md` § "Auto-accepting safety prompts").
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET",
+        hide = true,
+        env = "AH_AUTO_ANSWER"
+    )]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
+    /// The HOME the agent will really be presented, as the LAUNCHER resolved
+    /// it (milestone S4 of `specs/Agent-Safety-Prompts.md`).
+    ///
+    /// The recorder cannot see it otherwise, and that matters for exactly one
+    /// reason: a launcher that provisions an isolated home *inside* its own
+    /// launch (`AgentLaunchConfig::uses_isolated_home`) presents a home the
+    /// recorded child's `--env HOME=...` does not name, so the session's
+    /// removal policy would protect the recorder's home instead of the
+    /// agent's. The agent's home would then be covered only by the
+    /// writable-root rule — a removal outside every writable root is denied —
+    /// rather than as a critical path with its own criticality, which is what
+    /// the spec's `Criticality::Home` is for.
+    ///
+    /// It is the launcher's *resolved* path, not a flag: the launcher derives
+    /// it the same way `ah agent start` does
+    /// (`AgentStartArgs::managed_agent_home_path`), one level before it spawns
+    /// the recorder. Unset means the recorder falls back to what the child's
+    /// environment names, which is the right answer whenever the launcher is
+    /// told the home with `--env HOME=...`.
+    #[arg(
+        long = "agent-home",
+        value_name = "DIR",
+        hide = true,
+        env = "AH_AGENT_HOME"
+    )]
+    pub agent_home: Option<String>,
+
+    /// The Class 1 publisher a safety prompt the gate refused is announced
+    /// through, resolved by the launcher the way `anti_halting` is.
+    ///
+    /// `None` leaves such a halt visible only in the recorder's log and in
+    /// the session UI's Input-Required card — which is why the recorder warns
+    /// loudly when it parks one without a channel.
+    #[arg(skip)]
+    pub safety_prompt_notifier: Option<crate::session_safety::SafetyPromptNotifierHandle>,
+
+    /// The agent of a one-shot launch, whose output the recorder watches
+    /// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast",
+    /// [`ah_agents::one_shot::OneShotOutputWatch`]). When the agent prints
+    /// its login prompt the recorder stops it and fails with a message saying
+    /// how to log in; when it prints nothing for a long time the recorder
+    /// stops it the same way if its one-shot mode streams its output
+    /// (OpenCode), and otherwise says so once. `None` (every interactive
+    /// launch) watches nothing.
+    #[arg(skip)]
+    pub one_shot_agent: Option<ah_domain_types::AgentSoftware>,
+
+    /// The remote LLM proxy the recorded launch routes through, as the JSON
+    /// object [`RecordedLlmProxy`] (`{"url", "capture_session_id"}`), recorded
+    /// as `session_metadata.llm_proxy` so the remote proxy's capture log can
+    /// be correlated with this recording (`specs/Remote-LLM-Proxy-Launch.md` § Client
+    /// side, step 4; decision Q15 of the Remote LLM Proxy milestones).
+    ///
+    /// Read from [`RECORD_LLM_PROXY_ENV`] only: it is deliberately not a
+    /// command-line option. It never carries the device token.
+    #[arg(skip = std::env::var(RECORD_LLM_PROXY_ENV).ok())]
+    pub llm_proxy: Option<String>,
+}
+
+/// The environment variable a launcher hands the recorder the remote LLM
+/// proxy's session metadata in ([`RecordArgs::llm_proxy`]).
+pub const RECORD_LLM_PROXY_ENV: &str = "AH_RECORD_LLM_PROXY";
+
+/// `session_metadata.llm_proxy`: which remote LLM proxy a recorded launch
+/// went through and the capture session its requests are logged under. Both
+/// are non-secret; the proxy binds the capture session to the device token,
+/// which is never recorded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedLlmProxy {
+    /// The proxy's `https://` origin.
+    pub url: String,
+    /// The capture session id the proxy issued.
+    pub capture_session_id: String,
+    /// For an account whose login the proxy holds, the capture session's
+    /// non-secret `placeholder` descriptor (`specs/Remote-LLM-Proxy-Placeholder-Logins.md`
+    /// § What the device's agent sees), handed to the inner launch, which
+    /// writes the agent's placeholder login from it. Not recorded in the
+    /// session metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placeholder: Option<serde_json::Value>,
+}
+
+impl RecordedLlmProxy {
+    /// Parse and validate the [`RECORD_LLM_PROXY_ENV`] value: the two fields
+    /// (and an optional `placeholder` object of at most 1 KiB), an `https://`
+    /// URL without whitespace, and a capture session id of 1-128 letters,
+    /// digits, `-`, `_` and `.`. `None` (with a warning that
+    /// does not echo the value) for anything else, so a malformed value is
+    /// never recorded.
+    pub fn parse(value: &str) -> Option<Self> {
+        let parsed: Self = match serde_json::from_str(value) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                warn!("Ignoring {RECORD_LLM_PROXY_ENV}: not a {{url, capture_session_id}} object");
+                return None;
+            }
+        };
+        let url_ok = parsed.url.starts_with("https://")
+            && parsed.url.len() <= 2048
+            && !parsed.url.chars().any(|c| c.is_whitespace() || c.is_control());
+        let id_ok = !parsed.capture_session_id.is_empty()
+            && parsed.capture_session_id.len() <= 128
+            && parsed
+                .capture_session_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        let placeholder_ok = parsed.placeholder.as_ref().is_none_or(|placeholder| {
+            placeholder.is_object() && placeholder.to_string().len() <= 1024
+        });
+        if url_ok && id_ok && placeholder_ok {
+            Some(parsed)
+        } else {
+            warn!(
+                "Ignoring {RECORD_LLM_PROXY_ENV}: invalid url, capture session id or placeholder"
+            );
+            None
+        }
+    }
+
+    /// The [`RECORD_LLM_PROXY_ENV`] value for this record.
+    pub fn to_env_value(&self) -> String {
+        let mut value =
+            serde_json::json!({ "url": self.url, "capture_session_id": self.capture_session_id });
+        if let Some(placeholder) = &self.placeholder {
+            value["placeholder"] = placeholder.clone();
+        }
+        value.to_string()
+    }
 }
 
 /// Extract branch points from a recorded session
@@ -3358,17 +4244,48 @@ fn daemon_control_socket_path_for_recording() -> PathBuf {
         .unwrap_or_else(ah_server::paths::default_control_socket_path)
 }
 
-fn open_daemon_session_client(session_id: &str) -> ah_server::recorder::DaemonSessionClient {
+/// The daemon discovery a recorder that reports to the local daemon runs
+/// ([`ah_server::recorder::DaemonSessionClient`]): its PID file, control
+/// socket and the `daemon serve` command it starts one with, accepting any
+/// daemon payload that is running (a recorder never replaces a daemon).
+///
+/// For a command the recorder records that must reach the same daemon
+/// before the recorder's first event does — `ah agent start` registering the
+/// session row it runs in — without racing the recorder's own start: both
+/// discoveries take the same per-PID-file spawn lock, so one starts the daemon
+/// and the other joins it.
+#[must_use]
+pub fn recording_daemon_ensure_options() -> ah_server::client::EnsureDaemonOptions {
+    let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
+    ah_server::client::EnsureDaemonOptions {
+        pid_file_path: daemon_pid_file_path_for_recording(),
+        control_sock_path: daemon_control_socket_path_for_recording(),
+        spawn_args,
+        spawn_env,
+        expected_version: None,
+        version_match: ah_server::client::PayloadVersionMatch::Exact,
+        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+    }
+}
+
+fn open_daemon_session_client(
+    session_id: &str,
+    daemon_unreachable_after: Option<std::time::Duration>,
+) -> ah_server::recorder::DaemonSessionClient {
     let pid_file_path = daemon_pid_file_path_for_recording();
     let control_sock_path = daemon_control_socket_path_for_recording();
     let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
-    ah_server::recorder::DaemonSessionClient::open(
+    let mut client = ah_server::recorder::DaemonSessionClient::open(
         session_id.to_string(),
         pid_file_path,
         control_sock_path,
         spawn_args,
         spawn_env,
-    )
+    );
+    if let Some(cost) = daemon_unreachable_after {
+        client.defer_discovery_after_failure(cost);
+    }
+    client
 }
 
 async fn send_daemon_session_event_best_effort(
@@ -3398,17 +4315,28 @@ struct PassthroughSessionEventForwarder {
 const PASSTHROUGH_EVENT_FORWARDER_CAPACITY: usize = 512;
 
 impl PassthroughSessionEventForwarder {
-    async fn start(task_manager_socket: &str, session_id: &str) -> Result<Self> {
+    async fn start(
+        task_manager_socket: &str,
+        session_id: &str,
+        daemon_unreachable_after: Option<std::time::Duration>,
+    ) -> Result<Self> {
         let prefer_direct = std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
             .ok()
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-        Self::start_with_mode(task_manager_socket, session_id, prefer_direct).await
+        Self::start_with_mode(
+            task_manager_socket,
+            session_id,
+            prefer_direct,
+            daemon_unreachable_after,
+        )
+        .await
     }
 
     async fn start_with_mode(
         task_manager_socket: &str,
         session_id: &str,
         prefer_direct: bool,
+        daemon_unreachable_after: Option<std::time::Duration>,
     ) -> Result<Self> {
         let (sender, mut receiver) =
             mpsc::channel::<SessionEvent>(PASSTHROUGH_EVENT_FORWARDER_CAPACITY);
@@ -3450,7 +4378,7 @@ impl PassthroughSessionEventForwarder {
                 }
             })
         } else {
-            let mut client = open_daemon_session_client(session_id);
+            let mut client = open_daemon_session_client(session_id, daemon_unreachable_after);
             let session_id = session_id.to_owned();
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
@@ -3776,6 +4704,66 @@ fn build_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
         payload.extend_from_slice(b"\x1b[201~");
     }
     payload
+}
+
+/// Write input the operator (or anyone but Agent Harbor's TUI injector) sent
+/// to the agent's PTY, through TUI injection's composer model (Agent
+/// Notification Channel M6): every byte is observed, so the injector never
+/// types into a composition, and input that arrives while an injected notice
+/// waits for its submit key is held and written right after it.
+fn write_operator_input(
+    session: &mut RecordingSession,
+    tui_injection: &mut crate::notification_inject::TuiInjectionHost,
+    bytes: &[u8],
+) {
+    if let Some(bytes) = tui_injection.operator_input(bytes, std::time::Instant::now()) {
+        let _ = session.write_input(bytes);
+    }
+}
+
+/// What the TUI injection gate reads off the agent's terminal: bracketed-paste
+/// mode, and whether a question or approval is on its screen right now.
+fn tui_injection_screen_facts(
+    session: &RecordingSession,
+    question_pipe: Option<&crate::native_tui_question_pipe::RecorderQuestionPipe>,
+) -> crate::notification_inject::ScreenFacts {
+    crate::notification_inject::ScreenFacts {
+        bracketed_paste: session.term_features().bracketed_paste_2004,
+        question_on_screen: question_pipe.is_some_and(|pipe| pipe.question_on_screen()),
+    }
+}
+
+/// The session socket this recording binds: the one it was asked for, unless
+/// another live recorder already serves that path, in which case a private
+/// path of its own (whose owner is returned and must outlive the socket).
+///
+/// The command-trace shim's passthrough rewrite records an agent's command in
+/// a nested `ah agent record --passthrough --session-socket <S>`, where `S` is
+/// whatever `AH_CMDTRACE_SESSION_SOCKET` names — the **enclosing** recorder's
+/// own session socket, which it exports to its children. Binding `S` replaced
+/// the enclosing recorder's listener and removing it on exit took its
+/// followers away for good (`issues/2026-10-17-an-agents-first-exec-under-a-session-socket-recording-clobbers-the-recorder.org`).
+fn claim_session_socket(
+    requested: Option<String>,
+) -> Result<(
+    Option<String>,
+    Option<ah_core::task_manager_wire::ScopedSocketPath>,
+)> {
+    let Some(requested) = requested else {
+        return Ok((None, None));
+    };
+    if !ah_recorder::passthrough_recorder::session_socket_is_served(Path::new(&requested)) {
+        return Ok((Some(requested), None));
+    }
+    let scoped = allocate_scoped_recorder_socket("ses-", "session.sock")?;
+    let own = scoped.path().to_string_lossy().into_owned();
+    warn!(
+        requested = %requested,
+        own = %own,
+        "the requested session socket is served by another live recorder (this recording is \
+         nested in it); binding a session socket of its own instead"
+    );
+    Ok((Some(own), Some(scoped)))
 }
 
 fn decode_initial_input(text: &str) -> Vec<u8> {
@@ -4599,6 +5587,35 @@ fn scan_dir_for_shim_lib(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The `--auto-answer` set named in `AH_AUTO_ANSWER`, for a launcher that
+/// builds [`RecordArgs`] as a struct literal rather than through clap.
+///
+/// This is the **env layer only**, not the resolved value: the CLI flag folds
+/// into the merged configuration document rather than into the environment
+/// (`ah_cli::config`'s `reconcile_auto_answer_key`), so a caller that has its
+/// own flag must prefer it and fall back to this — which is what
+/// `ah_cli::agent_launchers` does, in that order, so the precedence chain
+/// (CLI > env) is preserved. An unparseable entry is dropped with a warning
+/// rather than failing the launch: a misspelled category must not be able to
+/// turn a recording into an error, and dropping it can only make Agent Harbor
+/// answer *less*.
+pub fn auto_answer_from_env() -> Option<Vec<ah_domain_types::AutoAnswerCategory>> {
+    let raw = env::var("AH_AUTO_ANSWER").ok()?;
+    let categories: Vec<ah_domain_types::AutoAnswerCategory> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| match entry.parse() {
+            Ok(category) => Some(category),
+            Err(e) => {
+                warn!("ignoring an AH_AUTO_ANSWER entry: {e}");
+                None
+            }
+        })
+        .collect();
+    Some(categories)
+}
+
 /// Merge a shim path into an existing preload env variable, avoiding duplicates.
 /// The environment that loads the command-trace shim into a recorded
 /// command's processes and points it at the bridge at `socket_path`:
@@ -4750,6 +5767,14 @@ async fn setup_session_socket(
     resize_tx: mpsc::UnboundedSender<(u16, u16)>,
     answer_tx: mpsc::UnboundedSender<Vec<u8>>,
 ) -> Result<(SessionSocket, SessionSocketServer)> {
+    // Never take over a socket another live recorder serves (see
+    // `claim_session_socket`); a socket file nobody serves is a leftover.
+    if ah_recorder::passthrough_recorder::session_socket_is_served(path) {
+        anyhow::bail!(
+            "the session socket {} is served by another live recorder; refusing to take it over",
+            path.display()
+        );
+    }
     if path.exists() {
         let _ = std::fs::remove_file(path);
     }
@@ -5085,6 +6110,92 @@ fn pty_spawn_runs(
     false
 }
 
+/// The session's `auto_background` takeover transport (Agent Notification
+/// Channel M11 phase 2b, `ah-command-relay`): its socket, and the scoped
+/// directory the socket lives in, which must outlive it.
+struct TakeoverTransport {
+    #[cfg(unix)]
+    transport: Arc<ah_agents::RelayTakeover>,
+    #[cfg(unix)]
+    _socket: ah_core::task_manager_wire::ScopedSocketPath,
+}
+
+impl TakeoverTransport {
+    /// The variables that run the agent's commands under the relay (added to
+    /// the agent's environment with the shim's).
+    fn agent_environment(&self) -> Vec<(String, String)> {
+        #[cfg(unix)]
+        {
+            self.transport.agent_environment()
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
+    }
+}
+
+/// Install the takeover transport in `setup` when its session's hung commands
+/// can be taken over ([`ah_agents::LiveAntiHaltingSetup::takeover_interposition`]):
+/// a takeover socket in a scoped recorder directory, and the relay binary
+/// beside this executable. Without either, in-band conclusions are delivered
+/// on the session's queue.
+fn with_takeover_transport(
+    setup: ah_agents::LiveAntiHaltingSetup,
+) -> (ah_agents::LiveAntiHaltingSetup, Option<TakeoverTransport>) {
+    let harness = match setup.takeover_interposition() {
+        Ok(harness) => harness,
+        Err(reason) => {
+            debug!(%reason, "No auto_background takeover transport for this session");
+            return (setup, None);
+        }
+    };
+    #[cfg(unix)]
+    {
+        let Some(relay) = ah_agents::find_relay_binary() else {
+            warn!(
+                harness,
+                "The ah-command-relay binary is not installed beside ah; hung foreground commands \
+                 of this session are delivered on its queue instead of being taken over"
+            );
+            return (setup, None);
+        };
+        let socket = match allocate_scoped_recorder_socket("takeover-", "takeover.sock") {
+            Ok(socket) => socket,
+            Err(error) => {
+                warn!(%error, "No takeover socket; hung commands are delivered on the queue");
+                return (setup, None);
+            }
+        };
+        match ah_agents::RelayTakeover::bind(socket.path(), relay) {
+            Ok(transport) => {
+                let transport = Arc::new(transport);
+                info!(
+                    harness,
+                    socket = %socket.path().display(),
+                    "Hung foreground commands of this session can be taken over (auto_background)"
+                );
+                (
+                    setup.with_takeover(transport.clone()),
+                    Some(TakeoverTransport {
+                        transport,
+                        _socket: socket,
+                    }),
+                )
+            }
+            Err(error) => {
+                warn!(%error, "Could not bind the takeover socket; hung commands are delivered on the queue");
+                (setup, None)
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = harness;
+        (setup, None)
+    }
+}
+
 async fn start_passthrough_anti_halting(
     setup: ah_agents::LiveAntiHaltingSetup,
     events: mpsc::UnboundedSender<SessionEvent>,
@@ -5092,6 +6203,7 @@ async fn start_passthrough_anti_halting(
 ) -> Option<(
     ah_core::task_manager_wire::ScopedSocketPath,
     CommandTraceBridge,
+    Option<TakeoverTransport>,
 )> {
     let socket = match allocate_scoped_recorder_socket("trace-", "cmdtrace.sock") {
         Ok(socket) => socket,
@@ -5100,6 +6212,7 @@ async fn start_passthrough_anti_halting(
             return None;
         }
     };
+    let (setup, takeover) = with_takeover_transport(setup);
     let mut config = CommandTraceBridgeConfig::new(socket.path())
         .with_anti_halting(setup.with_session_events(events).with_agent_host(std::process::id()));
     // A bridge the launcher set up for the session (the REST executor's, with
@@ -5113,11 +6226,14 @@ async fn start_passthrough_anti_halting(
     match CommandTraceBridge::start(config, trace_events).await {
         Ok(bridge) => {
             env_vars.extend(command_trace_shim_env_vars(socket.path()));
+            if let Some(takeover) = &takeover {
+                env_vars.extend(takeover.agent_environment());
+            }
             info!(
                 socket_path = %socket.path().display(),
                 "Command trace bridge started for the live anti-halting monitor"
             );
-            Some((socket, bridge))
+            Some((socket, bridge, takeover))
         }
         Err(error) => {
             warn!(%error, "Failed to start the command trace bridge; commands are not monitored for stalls");
@@ -5174,7 +6290,10 @@ async fn forward_passthrough_session_event(
     Ok(())
 }
 
-pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
+pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
+    // A nested recording never takes over its enclosing recorder's socket.
+    let (session_socket, _own_session_socket) = claim_session_socket(args.session_socket.take())?;
+    args.session_socket = session_socket;
     info!(
         "Using PassthroughRecorder API for headless passthrough recording, task_manager_socket={:?}, session_id={:?}",
         args.task_manager_socket, args.session_id
@@ -5214,10 +6333,28 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             "AH_TASK_MANAGER_SOCKET".to_string(),
             task_manager_socket.clone(),
         ));
-        if let Some(ref session_id) = args.session_id {
-            env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
-        }
     }
+    // Every process of a session carries its id, whatever launched the
+    // recording. It is what `ah agent monitor`, `ah agent list-background`
+    // and the rest resolve the session from without a flag, and it is the
+    // tag the crash-recovery sweep matches in a process's **kernel**
+    // environment when a descendant has double-forked away from every other
+    // link back to its session (`specs/Agent-Anti-Halting.md` § "Cleanup
+    // Safety Guarantees" item 3). It used to be exported only for a
+    // REST-owned session, which has a task-manager socket; a standalone
+    // `ah agent record` exported none, so neither the commands nor the sweep
+    // could see its session.
+    if let Some(ref session_id) = args.session_id {
+        env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
+    }
+    // The captured LLM requests reach the session as `LlmRequest` events
+    // through this socket (forwarded below, once the event feed exists).
+    let (passthrough_notification_socket, _passthrough_notification_scope) =
+        recorder_notification_socket(&args)?;
+    if let Some(socket) = &passthrough_notification_socket {
+        env_vars.push(("AH_NOTIFICATION_SOCKET".to_string(), socket.clone()));
+    }
+    let llm_request_session_id = args.session_id.clone();
 
     // REST-owned sessions request direct delivery to the REST task-manager
     // socket. Standalone recordings retain daemon reconnect-with-resume. Both
@@ -5228,6 +6365,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             PassthroughSessionEventForwarder::start(
                 socket,
                 args.session_id.as_deref().unwrap_or("unknown"),
+                args.daemon_unreachable_after,
             )
             .await?,
         ),
@@ -5329,6 +6467,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             agent_type,
             &watcher_env,
             &expected_native_session_workspace(args.repo.as_deref())?,
+            args.follow_native_session.as_deref(),
         )?,
         None => None,
     };
@@ -5394,7 +6533,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     };
     let anti_halting_input = anti_halting_bridge
         .as_ref()
-        .and_then(|(_, bridge)| bridge.anti_halting())
+        .and_then(|(_, bridge, _)| bridge.anti_halting())
         .map(ah_agents::LiveAntiHalting::input);
 
     let passthrough_session_id = args.session_id.clone();
@@ -5435,6 +6574,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         brotli_q: args.brotli_q,
         output_buffer: Some(std::sync::Arc::clone(&failure_capture)),
         link_resolver_root,
+        non_interactive: recorded_session_non_interactive(args.non_interactive),
         ..Default::default()
     };
 
@@ -5514,6 +6654,15 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     // recorder's fusion buffer. The remote path never enters this branch.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let feed_tx = recorder.session_event_feed_sender_with_source_stop(session_watcher_stop.clone());
+    let llm_request_forwarder = passthrough_notification_socket.map(|socket| {
+        tokio::spawn(forward_captured_llm_requests(
+            socket,
+            llm_request_session_id,
+            feed_tx.clone(),
+            event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
+            session_watcher_stop.clone(),
+        ))
+    });
     let hook_feed = feed_tx.clone();
     let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
     let hook_stop = session_watcher_stop.clone();
@@ -5540,6 +6689,15 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                     Some(ah_recorder::ipc::IpcCommand::Snapshot { response_tx, .. }) => {
                         let _ = response_tx.send(ah_recorder::ipc::Response::error("Snapshot requests use the passthrough snapshot channel".into()));
                     }
+                    Some(ah_recorder::ipc::IpcCommand::TuiInjection { response_tx, .. }) => {
+                        // The passthrough backend forwards input it does not
+                        // own a composition model for, so it hosts no TUI
+                        // injector; the session's events stay queued.
+                        crate::notification_inject::log_unhosted_decision("passthrough");
+                        let _ = response_tx.send(ah_recorder::ipc::Response::error(
+                            "the passthrough recorder hosts no TUI injection; queued events stay queued".into(),
+                        ));
+                    }
                     Some(ah_recorder::ipc::IpcCommand::Shutdown) | None => break,
                 }
             }
@@ -5564,6 +6722,10 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                 let anti_halting_input = anti_halting_input.clone();
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     let mut agent_file_writes = ah_agents::AgentFileWrites::default();
+                    // M12: the agent's own tool calls, file reads and the
+                    // human's turns — the session's loop and thinking-stall
+                    // detectors' input.
+                    let mut agent_activity = ah_agents::AgentActivityReader::default();
                     // M11: the watched agent's own wording for a command it
                     // left running in the background, read in its results only.
                     let mut background_launches =
@@ -5603,6 +6765,13 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                             background_launches.observe(&ev.entry_type),
                         ) {
                             input.record_background_launch(launch);
+                        }
+                        // M12: the agent's tool calls, reads and the human's
+                        // turns feed the session's behavioural detectors.
+                        if let Some(input) = anti_halting_input.as_ref() {
+                            for activity in agent_activity.observe(&ev.entry_type) {
+                                input.record_agent_activity(activity);
+                            }
                         }
                         if let Some(event) =
                             settle.as_mut().and_then(|s| s.observe(&ev, std::time::Instant::now()))
@@ -5750,10 +6919,16 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
 
     // Session end for the live Anti-Halting Monitor: every monitored command
     // stops and each standing stall notification is retracted.
-    if let Some((_socket_scope, bridge)) = anti_halting_bridge {
+    // The monitor's shutdown terminates the commands it took over; their
+    // takeover transport goes after it.
+    if let Some((_socket_scope, bridge, _takeover)) = anti_halting_bridge {
         bridge.shutdown().await;
     }
     if let Some(forwarder) = anti_halting_forwarder {
+        let _ = tokio::time::timeout(Duration::from_secs(5), forwarder).await;
+    }
+    // Every captured request reaches the session before its terminal status.
+    if let Some(forwarder) = llm_request_forwarder {
         let _ = tokio::time::timeout(Duration::from_secs(5), forwarder).await;
     }
 
@@ -6053,10 +7228,13 @@ enum PendingState {
 }
 
 /// Execute the record command
-pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
+pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> {
     // Reject programmatically constructed invalid arguments before trace files,
     // manifests, terminal setup, sockets, or child processes are touched.
     let explicit_dimensions = explicit_recording_terminal_dimensions(args.cols, args.rows)?;
+    // A nested recording never takes over its enclosing recorder's socket.
+    let (session_socket, _own_session_socket) = claim_session_socket(args.session_socket.take())?;
+    args.session_socket = session_socket;
 
     // Debug: verify trace log env var is visible in the recorder process
     if let Ok(trace_path) = env::var("AH_SNAPSHOT_TRACE_LOG") {
@@ -6224,6 +7402,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         cols: pty_cols,
         rows: pty_rows,
         env_vars,
+        // M12: the proactive non-interactive defaults, applied by the
+        // recorder at spawn. The decision is made here, once, because this
+        // is the layer that knows the launch, and it is logged with the
+        // reason it was reached.
+        non_interactive: recorded_session_non_interactive(args.non_interactive),
         ..Default::default()
     };
     apply_recorded_child_logging_defaults(&mut pty_config.env_vars);
@@ -6278,35 +7461,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Expected-event notification settings are needed before command-trace
     // setup so the recorder can avoid injecting the shim when protocol
     // ToolResult or terminal-marker snapshots are the configured mechanism.
-    let mut notification_socket_scope = None;
-    let auto_notification_socket_path = if !args.no_monitoring
-        && env::var("AH_REQUEST_CAPTURE").ok().as_deref() != Some("0")
-        && env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() != Some("1")
-        && args.notification_socket.is_none()
-        && env::var_os("AH_NOTIFICATION_SOCKET").is_none()
-        && command_is_ah_agent_start(&args.command, &args.args)
-        && agent_start_args_have_request_capture_target(&args.args)
-        && !agent_start_args_disable_monitoring(&args.args)
-        && request_capture_wrapper_prereqs_available()
-    {
-        let scope = allocate_scoped_recorder_socket("notify-", "events.sock")
-            .context("Failed to allocate notification socket endpoint")?;
-        let path = scope.path().to_string_lossy().into_owned();
-        notification_socket_scope = Some(scope);
-        Some(path)
-    } else {
-        None
-    };
-    let _notification_socket_scope = notification_socket_scope;
-
-    let notification_socket_path = if args.no_monitoring {
-        None
-    } else {
-        args.notification_socket
-            .clone()
-            .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok())
-            .or(auto_notification_socket_path)
-    };
+    let (notification_socket_path, _notification_socket_scope) =
+        recorder_notification_socket(&args)?;
     let has_notification_socket = notification_socket_path.is_some();
     if let Some(socket_path) = notification_socket_path.as_ref() {
         pty_config.env_vars.push(("AH_NOTIFICATION_SOCKET".into(), socket_path.clone()));
@@ -6392,6 +7548,18 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             })
             .unwrap_or(gemini_command && !gemini_headless_mode);
 
+    // The session's workspace: the removal policy's anchor (its root is
+    // critical, and so is every ancestor of it) and the only writable root
+    // the recorder can name without being told. Resolved here rather than
+    // where it was first needed because the policy is built before the
+    // bridge, which is before the agent can run a single command.
+    let workspace_root = args
+        .repo
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|path| path.canonicalize().ok());
+
     // ── Command Trace Bridge for shim-triggered snapshots ──────────────
     //
     // Start a CommandTraceServer so the interpose shim (LD_PRELOAD /
@@ -6413,18 +7581,60 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // false` makes the bridge start none (`LiveAntiHalting::start`). Its
     // `AntiHaltingResumeConfirmed` events come back here to be recorded with
     // the session (AHR + daemon), like every other session event.
-    let (anti_halting_setup, mut anti_halting_events_rx) =
+    let (anti_halting_setup, mut anti_halting_events_rx, takeover_transport) =
         match args.anti_halting.clone().filter(|_| !args.no_monitoring) {
             Some(setup) => {
                 let (events_tx, events_rx) = mpsc::unbounded_channel::<SessionEvent>();
+                // M11 phase 2b: hung foreground commands can be taken over.
+                let (setup, takeover) = with_takeover_transport(*setup);
                 (
                     Some(setup.with_session_events(events_tx).with_agent_host(std::process::id())),
                     Some(events_rx),
+                    takeover,
                 )
             }
-            None => (None, None),
+            None => (None, None, None),
         };
+    // ── The session's exec-time veto (milestone S3) ────────────────────
+    //
+    // The bridge the shim reports to is also the authority the shim ASKS
+    // before it execs a destructive-class command, and it answers from this
+    // session's removal policy. Without a policy attached the server still
+    // answers an `ExecCheck` — with a denial — so arming the veto and
+    // attaching the policy have to happen together, which is why both are
+    // decided here, before the bridge starts and long before the agent can
+    // run anything. @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+    //
+    // The headless surface's transport is allocated here too, with the same
+    // allocator and the same `sun_path` budget as the session's other
+    // endpoints. It is only a PATH at this point: nothing listens on it until
+    // the enforcement self-test has run, because the gate the host-side server
+    // answers under has to carry that measurement
+    // (`SessionSafety::serve_headless_gate`). The owner must outlive the
+    // server, which is why it is bound to a name here rather than inlined.
+    let safety_prompt_socket_scope =
+        match allocate_scoped_recorder_socket("safety-", "safety-prompt.sock") {
+            Ok(scope) => Some(scope),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not allocate this session's safety-prompt endpoint; a headless agent \
+                     gets no permission-prompt host and its safety prompts are denied rather \
+                     than answered"
+                );
+                None
+            }
+        };
+    let mut session_safety = crate::session_safety::SessionSafety::prepare_with_headless_socket(
+        &args,
+        workspace_root.as_deref(),
+        &cmdtrace_socket_path,
+        safety_prompt_socket_scope.as_ref().map(|scope| scope.path()),
+    );
     let mut cmdtrace_bridge_config = CommandTraceBridgeConfig::new(cmdtrace_socket_path.clone());
+    if let Some(policy) = session_safety.as_ref().map(|safety| safety.policy.clone()) {
+        cmdtrace_bridge_config = cmdtrace_bridge_config.with_exec_policy(policy);
+    }
     if let Some(setup) = anti_halting_setup {
         cmdtrace_bridge_config = cmdtrace_bridge_config.with_anti_halting(setup);
     }
@@ -6513,6 +7723,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     }
     if inject_command_trace_shim {
         pty_config.env_vars.extend(command_trace_shim_env_vars(&cmdtrace_socket_path));
+        // The shim runs the agent's commands under the takeover relay.
+        if let Some(takeover) = takeover_transport.as_ref().filter(|_| monitor_wants_shim) {
+            pty_config.env_vars.extend(takeover.agent_environment());
+        }
     } else if args.hooks_available {
         debug!("Native snapshot hooks available; command trace shim injection skipped");
     } else {
@@ -6521,6 +7735,39 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             terminal_marker_snapshots = uses_terminal_marker_snapshots,
             "Command trace shim injection skipped; another snapshot mechanism is active"
         );
+    }
+
+    // ── The session's safety measurements (milestone S3) ───────────────
+    //
+    // The child environment is final here: the shim's preload, the bridge
+    // socket and the veto switch are all in it, and the agent has not been
+    // spawned yet. That is the one moment the enforcement self-test can
+    // measure what it has to measure — whether a destructive-class command
+    // leaving the agent's own shell is really refused — before the first
+    // safety prompt can arrive.
+    //
+    // A canary that is not refused leaves the session without a positive
+    // record, and the gate then parks every safety prompt. Nothing here can
+    // make answering *more* likely; it can only establish that it is
+    // defensible.
+    if let Some(safety) = session_safety.as_mut() {
+        if inject_command_trace_shim {
+            pty_config.env_vars.extend(safety.child_env());
+            safety.run_self_test(&pty_config.env_vars);
+            // After the self-test, never before: the host-side gate answers
+            // under the gate this process built, and that gate carries the
+            // verdict measured just now rather than reading it back off a
+            // directory (specs/Agent-Safety-Prompts.md § "Who may write the
+            // evidence").
+            safety.serve_headless_gate();
+        } else {
+            warn!(
+                session_id = ?args.session_id,
+                "this session asked for the exec-time veto, but the command-trace shim is not \
+                 injected into the recorded command, so the veto cannot see its execs; no \
+                 safety prompt will be answered"
+            );
+        }
     }
 
     // Forward CommandEnd events from the bridge to the main event loop via
@@ -6580,9 +7827,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         pty_config
             .env_vars
             .push(("AH_TASK_MANAGER_SOCKET".into(), task_manager_socket.clone()));
-        if let Some(session_id) = args.session_id.as_ref() {
-            pty_config.env_vars.push(("AH_SESSION_ID".into(), session_id.clone()));
-        }
+    }
+    // See the passthrough path above: the session tag is exported whatever
+    // launched the recording.
+    if let Some(session_id) = args.session_id.as_ref() {
+        pty_config.env_vars.push(("AH_SESSION_ID".into(), session_id.clone()));
     }
 
     // M13b: SessionEvent traffic routes through a DaemonSessionClient
@@ -6596,6 +7845,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let session_id = args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
         Some(DaemonEventForwarder::new(open_daemon_session_client(
             &session_id,
+            args.daemon_unreachable_after,
         )))
     } else {
         None
@@ -6652,13 +7902,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // first IPC snapshot arrives from a hook.
     let hooks_active = Arc::new(std::sync::atomic::AtomicBool::new(args.hooks_available));
     let hooks_active_for_shim = hooks_active.clone();
-    let workspace_root = args
-        .repo
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .and_then(|path| path.canonicalize().ok());
-
     // ── Expected events from LLM proxy (for deterministic shim snapshots) ──
     //
     // When a notification socket is configured, the recorder connects to the
@@ -6689,6 +7932,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // unscannable forward) or a strict-mode block, so the session-end capability
     // event can downgrade `secret_shielding` from `full` to `degraded`.
     let secret_shielding_degraded = Arc::new(AtomicBool::new(false));
+    // Set once the listener connects to the notification socket. Only a
+    // capture proxy (`llm-api-proxy`) binds that socket, so a connection is
+    // the evidence that a capture wrapper really runs around the agent: the
+    // launcher hands out the socket whenever monitoring is on, before anyone
+    // knows whether a wrapper can be built. See
+    // `superseding_monitoring_capability`.
+    let notification_capture_attached = Arc::new(AtomicBool::new(false));
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
@@ -6700,6 +7950,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let llm_request_session_id = args.session_id.clone();
         let question_content_tx = question_content_tx.clone();
         let secret_shielding_degraded = secret_shielding_degraded.clone();
+        let notification_capture_attached = notification_capture_attached.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
         let defer_tool_results_to_gemini_tui_boundaries =
@@ -6719,6 +7970,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             attempt,
                             "Connected to LLM proxy notification socket"
                         );
+                        notification_capture_attached.store(true, Ordering::SeqCst);
                         client = Some(c);
                         break;
                     }
@@ -6968,6 +8220,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 llm_request_session_id.as_deref(),
                             ));
                         }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
+                            let _ = llm_request_event_tx
+                                .send(session_event_from_rate_limit_absorbed(&data));
+                        }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::Shielding(data)) => {
                             use ah_core::expected_events_client::shielding_event_kinds as kinds;
                             // A strict-mode block or `on`-mode unscannable forward
@@ -7016,6 +8272,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 agent_type,
                 &session_watcher_env,
                 &expected_native_session_workspace(args.repo.as_deref())?,
+                args.follow_native_session.as_deref(),
             )?,
             None => None,
         };
@@ -7569,7 +8826,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     auto_answer = args.native_tui_auto_answer,
                     "native-TUI question pipe enabled for recording"
                 );
-                crate::native_tui_question_pipe::RecorderQuestionPipe::new(
+                let pipe = crate::native_tui_question_pipe::RecorderQuestionPipe::new(
                     agent,
                     session.pty_writer.clone(),
                     args.native_tui_auto_answer,
@@ -7578,7 +8835,20 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     // screen-size-adaptive) — no fixed 80x24. Re-sized below on
                     // PtyEvent::Resize.
                     ah_agents::native_tui_question::ScreenSize::new(pty_cols, pty_rows),
-                )
+                );
+                // The agent's own destructive-command confirmation is a
+                // different surface with its own gate; a session that never
+                // armed the veto gets no gate, and the pipe then parks every
+                // safety prompt instead of answering one.
+                match session_safety.as_ref() {
+                    Some(safety) => pipe.with_safety_gate(
+                        safety.gate(),
+                        args.safety_prompt_notifier
+                            .as_ref()
+                            .map(crate::session_safety::SafetyPromptNotifierHandle::notifier),
+                    ),
+                    None => pipe,
+                }
             });
     // Whether a fresh settle boundary is pending (PTY output arrived and has not
     // yet been fed to the question pipe as a settled screen). Set on every
@@ -7855,10 +9125,33 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut fusion_flush_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     fusion_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Agent Notification Channel M6: TUI injection. Armed by the launch's
+    // decision (IPC `TuiInjection`), it types the session's queued events into
+    // the agent's input at its prompt boundary; until then, and when declined,
+    // it only passes operator input through.
+    let mut tui_injection = crate::notification_inject::TuiInjectionHost::default();
+    let mut tui_offer_tick = tokio::time::interval(crate::notification_inject::OFFER_INTERVAL);
+    tui_offer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    // HL11: a one-shot launch's output watch (`args.one_shot_agent`). A login
+    // prompt stops the agent and fails the recording with a message saying how
+    // to log in; a long silence is reported once. Nobody can answer either in
+    // a one-shot launch, and the first fleet matrix measured both as waits
+    // until the caller's 300 s timeout.
+    let mut one_shot_watch = args.one_shot_agent.map(|agent| {
+        ah_agents::one_shot::OneShotOutputWatch::new(agent, std::time::Instant::now())
+    });
+    let mut one_shot_refusal: Option<String> = None;
+    let mut one_shot_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    one_shot_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
     let mut agent_file_writes = ah_agents::AgentFileWrites::default();
+    // M12: the agent's own tool calls, file reads and the human's turns —
+    // the session's loop and thinking-stall detectors' input.
+    let mut agent_activity = ah_agents::AgentActivityReader::default();
     let mut llm_request_events_written: usize = 0;
     loop {
         trace!("Main loop tick start");
@@ -7876,6 +9169,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // flush sleep follows the current block's first-record timestamp, so its
         // latency is independent of recorder startup or earlier idle periods.
         let recording_flush_deadline = session.recording_flush_deadline();
+        let tui_submit_due = tui_injection.submit_due();
         tokio::select! {
             _ = async {
                 match recording_flush_deadline {
@@ -7898,7 +9192,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             }
             _ = sigint.recv() => {
                 debug!("Received SIGINT; forwarding Ctrl+C to recorded PTY");
-                let _ = session.write_input(&[0x03]);
+                write_operator_input(&mut session, &mut tui_injection, &[0x03]);
             }
             _ = async {
                 if let Some((deadline, _)) = termination_deadline {
@@ -7990,7 +9284,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         EscAction::InterruptAgent => {
                                             // Agent is running — interrupt with Ctrl+C, stay in pane.
                                             info!("ESC pressed, sending Ctrl+C to agent");
-                                            let _ = session.write_input(&[0x03]);
+                                            write_operator_input(&mut session, &mut tui_injection, &[0x03]);
                                             exit_confirmation_armed = true;
                                             view_model.exit_confirmation_armed = true;
                                             view_model.status_bar.exit_confirmation_message = Some(
@@ -8057,7 +9351,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     ) {
                                         debug!(?key_bytes, app_cursor_mode, "Writing key input to PTY");
                                         // write_input writes directly to PTY
-                                        let _ = session.write_input(&key_bytes);
+                                        write_operator_input(&mut session, &mut tui_injection, &key_bytes);
                                     } else {
                                         debug!(
                                             key_code = ?key.code,
@@ -8147,7 +9441,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                                 is_up,
                                                 "Forwarding scroll as Page Up/Down to agent PTY (no local scrollback)"
                                             );
-                                            let _ = session.write_input(key_seq);
+                                            write_operator_input(&mut session, &mut tui_injection, key_seq);
                                         }
                                     }
                                     _ => {}
@@ -8190,7 +9484,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         "Forwarding paste to agent PTY"
                                     );
                                     view_model.refocus_on_agent_input();
-                                    let _ = session.write_input(&payload);
+                                    write_operator_input(&mut session, &mut tui_injection, &payload);
                                 }
                             }
                             Event::Resize(width, height) => {
@@ -8319,7 +9613,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             app_cursor_mode,
                                         )
                                     {
-                                        let _ = session.write_input(&key_bytes);
+                                        write_operator_input(&mut session, &mut tui_injection, &key_bytes);
                                     }
                                 }
                             }
@@ -8380,7 +9674,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     let feats = session.term_features();
                                     let payload =
                                         build_paste_payload(&text, feats.bracketed_paste_2004);
-                                    let _ = session.write_input(&payload);
+                                    write_operator_input(&mut session, &mut tui_injection, &payload);
                                 }
                                 // In overlay mode, paste is ignored (read-only view)
                             }
@@ -8403,6 +9697,40 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     input_rx = None;
                 }
             }
+            // TUI injection (Agent Notification Channel M6): while the gate is
+            // open, offer the injector a chance to deliver (the queue has no
+            // wake-up, so it is polled).
+            _ = tui_offer_tick.tick(), if tui_injection.is_armed() => {
+                let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
+                tui_injection.maybe_offer(std::time::Instant::now(), screen);
+            }
+            // TUI injection: the injector claimed a notice. It is typed only if
+            // the gate is still open now — checked and written in this one
+            // step of the loop, so no operator keystroke lands in between —
+            // and on the same InjectInput path task-manager frames take.
+            Some(event) = tui_injection.next_event() => {
+                let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
+                if let Some((paste, pending)) =
+                    tui_injection.handle_event(event, std::time::Instant::now(), screen)
+                {
+                    if let Some((view_model, viewer_config, _)) = &mut viewer_setup {
+                        view_model.refocus_on_agent_input();
+                        update_row_metadata_with_autofollow(view_model, viewer_config);
+                        needs_redraw = true;
+                    }
+                    let written = session.write_input(&paste).is_ok();
+                    tui_injection.paste_outcome(pending, written, tokio::time::Instant::now());
+                }
+            }
+            // TUI injection: the pasted notice's submit key is due.
+            _ = async {
+                match tui_submit_due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => future::pending::<()>().await,
+                }
+            } => {
+                tui_injection.submit(std::time::Instant::now(), |bytes| session.write_input(bytes).is_ok());
+            }
             // Handle injected bytes coming from task manager socket (e.g., ACP prompt injection)
             injected = tm_inject_rx.recv() => {
                 if let Some(bytes) = injected {
@@ -8412,7 +9740,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         update_row_metadata_with_autofollow(view_model, viewer_config);
                         needs_redraw = true;
                     }
-                    let _ = session.write_input(&bytes);
+                    write_operator_input(&mut session, &mut tui_injection, &bytes);
                 } else {
                     debug!("Task manager inject channel closed");
                 }
@@ -8447,7 +9775,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                     if sig == 2 {
                         // SIGINT: best-effort emulate Ctrl+C in the PTY.
-                        let _ = session.write_input(&[0x03]);
+                        write_operator_input(&mut session, &mut tui_injection, &[0x03]);
                     } else if is_non_terminating_lifecycle_signal {
                         #[cfg(unix)]
                         if let Err(e) = signal_recorded_child_process(agent_pid, sig) {
@@ -8558,8 +9886,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     ) {
                         input.record_background_launch(launch);
                     }
+                    // M12: the agent's tool calls, reads and the human's
+                    // turns feed the session's behavioural detectors.
+                    if let Some(input) = anti_halting_input.as_ref() {
+                        for activity in agent_activity.observe(&ev.entry_type) {
+                            input.record_agent_activity(activity);
+                        }
+                    }
                     if use_settle_heuristic {
                         if let Some(event) = turn_settle.observe(&ev, std::time::Instant::now()) {
+                            tui_injection.turn_started();
                             let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
                             agent_event_idx = agent_event_idx.saturating_add(1);
                             if let Err(error) = send_sse_event(&mut daemon_client, event).await {
@@ -8579,9 +9915,46 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             // FM1: periodically flush fusion items whose correlation counterpart
             // never arrived (e.g. a ToolUse with no shim snapshot for a read-only
             // tool), so they are not stranded until session end.
+            _ = one_shot_tick.tick(), if one_shot_watch.is_some() && !exited => {
+                let verdict = one_shot_watch
+                    .as_mut()
+                    .and_then(|watch| watch.silence(std::time::Instant::now()));
+                match verdict {
+                    // An agent whose one-shot mode streams its output and has
+                    // printed nothing is stuck: stop it and fail the launch
+                    // with the message, as for a login prompt.
+                    Some(ah_agents::one_shot::OneShotSilence::Stop(message)) => {
+                        if one_shot_refusal.is_none() {
+                            warn!(agent_pid = ?agent_pid, "{message}");
+                            arm_recorded_child_termination(
+                                &mut session,
+                                agent_pid,
+                                15,
+                                &mut termination_deadline,
+                            );
+                            one_shot_refusal = Some(message);
+                        }
+                    }
+                    Some(ah_agents::one_shot::OneShotSilence::Report(diagnostic)) => {
+                        warn!("{diagnostic}");
+                        // Written beside the agent's output only when no viewer
+                        // owns the terminal.
+                        // The user's notice (the "CLI user interface output"
+                        // escape hatch of `specs/Logging-Guidelines.md`).
+                        if viewer_setup.is_none() {
+                            #[allow(clippy::disallowed_methods)]
+                            {
+                                eprintln!("{diagnostic}");
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
                 if use_settle_heuristic {
                     if let Some(event) = turn_settle.settled(std::time::Instant::now()) {
+                        tui_injection.turn_ended(std::time::Instant::now());
                         let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
                         agent_event_idx = agent_event_idx.saturating_add(1);
                         if let Err(error) = send_sse_event(&mut daemon_client, event).await {
@@ -9134,6 +10507,26 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
 
+                        if let (Some(watch), PtyEvent::Data(data)) =
+                            (one_shot_watch.as_mut(), &pty_event)
+                        {
+                            if let Some(message) = watch.observe(data, std::time::Instant::now()) {
+                                if one_shot_refusal.is_none() && !exited {
+                                    warn!(
+                                        agent_pid = ?agent_pid,
+                                        "{message}; stopping the one-shot launch"
+                                    );
+                                    arm_recorded_child_termination(
+                                        &mut session,
+                                        agent_pid,
+                                        15,
+                                        &mut termination_deadline,
+                                    );
+                                    one_shot_refusal = Some(message);
+                                }
+                            }
+                        }
+
                         // Mirror PTY output to stdout only in headless mode when the overlay
                         // is NOT active. When the session viewer or overlay is rendering via
                         // ratatui, mirroring would cause double rendering. When the overlay
@@ -9237,8 +10630,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
                         let now = chrono::Utc::now().timestamp_millis() as u64;
                         let event = if awaiting_input {
+                            tui_injection.turn_ended(std::time::Instant::now());
                             SessionEvent::session_awaiting_input("claude-stop-hook", now)
                         } else {
+                            tui_injection.turn_started();
                             SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)
                         };
                         let result = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
@@ -9249,6 +10644,33 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
                             },
                             Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        };
+                        let _ = response_tx.send(response);
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::TuiInjection { decision, response_tx }) => {
+                        // The launch's TUI-injection decision (Agent
+                        // Notification Channel M6), sent by `ah agent start`
+                        // before the agent starts; one per recording. The
+                        // queue scope is this recording's own session and
+                        // environment, never anything the decision names.
+                        let accepted = tui_injection.accept(
+                            &decision,
+                            args.session_id.as_deref(),
+                            |session_id| {
+                                let database = ah_local_db::Database::default_daemon_path().ok()?;
+                                crate::notification_inject::InjectionScope::resolve(
+                                    session_id,
+                                    &database,
+                                    |name| env::var(name).ok(),
+                                )
+                            },
+                        );
+                        let response = match accepted {
+                            Ok(_) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                            Err(reason) => {
+                                warn!(component = "ah-tui", operation = "tui_inject", %reason, "refused a TUI injection decision");
+                                ah_recorder::ipc::Response::error(reason)
+                            }
                         };
                         let _ = response_tx.send(response);
                     }
@@ -9357,25 +10779,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             "Drained queued LLM request events after recorded process exit"
         );
     }
-    // If the proxy reported a runtime shielding degrade (an `on`-mode unscannable
-    // forward or a strict-mode block) during the session, re-emit the monitoring
-    // capability event with `secret_shielding: "degraded"` so the durable AHR
-    // capability summary reflects the observed posture. The listener task has
-    // been joined by the drain above, so the flag is now final.
-    if initial_shielding_posture == SecretShieldingPosture::Full
-        && secret_shielding_degraded.load(Ordering::SeqCst)
-    {
-        if let Err(error) = write_monitoring_capabilities_event(
-            &session,
-            args.session_id.as_deref(),
-            args.no_monitoring,
-            has_notification_socket,
-            SecretShieldingPosture::Degraded,
-            session_watcher_active,
-        ) {
-            warn!(%error, "Failed to write degraded shielding capability event to AHR");
-        }
-    }
+    let mut llm_request_events_recovered = 0usize;
     let explicit_request_capture_out_dir = request_capture_out_dir_from_env(&pty_config.env_vars);
     let has_explicit_request_capture_out_dir = explicit_request_capture_out_dir.is_some();
     let request_capture_out_dir =
@@ -9415,6 +10819,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             "Recovered LLM request events from request-capture artifacts after notification drain produced none"
                         );
                     }
+                    llm_request_events_recovered = reconstructed;
                 }
                 Err(error) => {
                     warn!(
@@ -9424,6 +10829,38 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     );
                 }
             }
+        }
+    }
+
+    // The capability event written at start describes what the launch asked
+    // for. Now that the listener has been joined and every LLM request event
+    // is written, supersede it when the evidence says otherwise: request
+    // capture that never attached (no capture proxy bound the notification
+    // socket and no request was captured), or a runtime shielding degrade the
+    // proxy reported (an `on`-mode unscannable forward or a strict-mode
+    // block). The last capability event in an AHR is the authoritative one.
+    if let Some((capture_attached, shielding_posture)) = superseding_monitoring_capability(
+        has_notification_socket,
+        notification_capture_attached.load(Ordering::SeqCst)
+            || llm_request_events_written.saturating_add(llm_request_events_recovered) > 0,
+        initial_shielding_posture,
+        secret_shielding_degraded.load(Ordering::SeqCst),
+    ) {
+        if !capture_attached && has_notification_socket {
+            warn!(
+                "Request capture never attached to this session; recording the degraded \
+                 monitoring capability"
+            );
+        }
+        if let Err(error) = write_monitoring_capabilities_event(
+            &session,
+            args.session_id.as_deref(),
+            args.no_monitoring,
+            capture_attached,
+            shielding_posture,
+            session_watcher_active,
+        ) {
+            warn!(%error, "Failed to write superseding monitoring capability event to AHR");
         }
     }
 
@@ -9508,6 +10945,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     if let Some(bridge) = cmdtrace_bridge.take() {
         bridge.shutdown().await;
     }
+    // The monitor's shutdown terminated the commands it took over; their
+    // takeover transport goes after it. (Off Unix the transport holds nothing,
+    // so the explicit drop only orders an empty value.)
+    #[cfg_attr(not(unix), allow(clippy::drop_non_drop))]
+    drop(takeover_transport);
     if let Some(rx) = anti_halting_events_rx.as_mut() {
         while let Ok(event) = rx.try_recv() {
             record_anti_halting_event(&session, &mut daemon_client, &mut agent_event_idx, event)
@@ -9723,6 +11165,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Drain any pending SessionEvents to the daemon before returning.
     if let Some(client) = daemon_client.take() {
         let _ = client.close().await;
+    }
+
+    // The agent was stopped at its login prompt, or after a long silence in a
+    // one-shot mode that streams its output: that, not the signal's exit
+    // status, is why the launch failed.
+    if let Some(message) = one_shot_refusal {
+        anyhow::bail!(message);
     }
 
     validate_recorded_process_exit(
@@ -12970,6 +14419,7 @@ mod passthrough_session_event_forwarder_tests {
             socket_path.to_str().expect("UTF-8 test socket path"),
             session_id,
             true,
+            None,
         )
         .await?;
         let mut stream = listener.accept().await?;
@@ -13140,6 +14590,7 @@ mod daemon_session_client_migration_tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
+            build: None,
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 
@@ -13641,11 +15092,11 @@ mod native_session_lease_tests {
         std::fs::create_dir_all(&home).expect("create home");
         let env = claude_env(&home);
 
-        let first = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+        let first = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
             .expect("the first recorder takes the lease");
         assert!(first.is_some(), "the first recorder must ingest natively");
 
-        let second = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+        let second = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
             .expect("a contended lease must not fail the launch");
         assert!(
             second.is_none(),
@@ -13655,7 +15106,7 @@ mod native_session_lease_tests {
         // Releasing the first lease lets the next recorder ingest again, so the
         // degradation is per-launch and not sticky.
         drop(first);
-        let third = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+        let third = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
             .expect("an uncontended lease is still taken");
         assert!(third.is_some());
     }
@@ -13673,7 +15124,7 @@ mod native_session_lease_tests {
         for name in ["one", "two"] {
             let workspace = temp.path().join(name);
             std::fs::create_dir_all(&workspace).expect("create workspace");
-            let plan = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+            let plan = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
                 .expect("independent workspaces do not contend");
             assert!(plan.is_some(), "{name} must ingest natively");
             plans.push(plan);

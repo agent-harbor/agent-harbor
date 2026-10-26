@@ -67,7 +67,7 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  expectedDependencyManifestFingerprint = "b2e8eb1f202570e9571baee02a77707cc998e83eafcf66cd7f83de9e7e7ffc2e";
+  expectedDependencyManifestFingerprint = "962ef2a3dd9d774d76c5aa243bedc69fea9da44e434ad1c9eb9a698773b7731d";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.
@@ -211,4 +211,8 @@ let
 in
 {
   inherit webui-csr-deps webui-csr;
+  # Shared with nix/macos-app.nix, whose Electron main/renderer build runs in
+  # the same yarn workspace offline from the same fixed-output cache. Exporting
+  # them adds no derivation and leaves the two above unchanged.
+  inherit nodejs yarn webuiBuildSrc;
 }

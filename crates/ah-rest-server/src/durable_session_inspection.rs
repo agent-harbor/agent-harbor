@@ -2451,6 +2451,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_reopens_aliases_and_enforces_tenant_scope() {
         let mut log = TestLog::new("restart-alias-tenant");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -2571,6 +2572,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_binding_checked_removal_preserves_rebound_alias() {
         let mut log = TestLog::new("binding-checked-removal");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -2694,6 +2696,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_binding_checked_reservation_skips_different_parent_binding() {
         let mut log = TestLog::new("binding-checked-reservation-skips-rebound-parent");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -2789,6 +2792,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_reservation_fences_older_in_flight_capture() {
         let mut log = TestLog::new("reservation-fences-in-flight");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -2851,6 +2855,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_reservation_fences_older_same_binding_capture() {
         let mut log = TestLog::new("reservation-fences-same-binding");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -2901,6 +2906,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_convenience_capture_reserves_before_remote_rpc() {
         let mut log = TestLog::new("convenience-reserves-before-rpc");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -2962,6 +2968,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_rebinding_final_alias_reclaims_superseded_bundle() {
         let mut log = TestLog::new("reservation-reclaims-final-alias");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -3010,6 +3017,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_failed_recapture_preserves_same_binding() {
         let mut log = TestLog::new("failed-recapture-preserves-binding");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -3055,6 +3063,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_rejects_malformed_remote_payload_atomically() {
         let mut log = TestLog::new("malformed-atomic");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -3189,6 +3198,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_rejects_oversized_file_and_aggregate_payloads() {
         let mut log = TestLog::new("oversized");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -3314,6 +3324,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn durable_inspection_preflights_stored_vector_bounds_before_deserialization() {
         let mut log = TestLog::new("stored-vector-preflight");
         let bytes = br#"{
@@ -3382,6 +3393,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_hashes_hostile_identifiers_and_rejects_hostile_paths() {
         let mut log = TestLog::new("hostile-identifiers-paths");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -3466,6 +3478,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_detects_alias_bundle_and_collision_corruption() {
         let mut log = TestLog::new("integrity-corruption");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -3588,6 +3601,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_rejects_link_and_mode_tampering() {
         let mut log = TestLog::new("link-mode-tampering");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -3680,6 +3694,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_async_load_does_not_block_runtime_worker() {
         let mut log = TestLog::new("async-load-runtime");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -3748,6 +3763,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_sweeps_crash_orphans_before_next_capture() {
         let mut log = TestLog::new("crash-orphan-sweep");
         let temp = tempfile::tempdir().expect("inspection tempdir");
@@ -3826,6 +3842,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_rejects_symlinked_store_and_lock_paths() {
         let mut log = TestLog::new("symlink-paths");
         let temp = tempfile::tempdir().expect("inspection tempdir");

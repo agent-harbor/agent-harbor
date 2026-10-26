@@ -21,8 +21,11 @@
 //!    runner records and validates). Adding a migration
 //!    appends one line and bumps the manifest's own pinned hash; a comment-only
 //!    edit to an existing file passes, while changing a statement, literal or
-//!    identifier, or deleting the file, fails here (and in the
-//!    `migrations-append-only` pre-commit hook). Versions must strictly
+//!    identifier, or deleting the file, fails here (and, for a file in the
+//!    freeze set, in the `migrations-append-only` pre-commit hook and the
+//!    promotion gate's range check, `specs/Database-Promotion-Gates.md`).
+//!    This test checks one tree for self-consistency, on every branch; the
+//!    range check compares trees and assumes it. Versions must strictly
 //!    increase in file order, so a new migration can never be numbered below an
 //!    existing one — the runner refuses to apply such a file at runtime, and
 //!    this test refuses to let it into the tree at all.
@@ -64,7 +67,7 @@ const MIGRATION_CHECKSUM_MANIFEST: &str = include_str!("fixtures/migration_check
 /// SHA-384 of `MIGRATION_CHECKSUM_MANIFEST` itself. Appending a migration
 /// changes the manifest, so this constant moves with it in the same commit,
 /// which makes every manifest change a visible, reviewable act.
-const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "c8a30727cfb8431a30b1b85b2a1dd9e67b4b3153cdd11464d4fb52a95adbf41de4da109494a38495b18e8e451cf156d9";
+const MIGRATION_CHECKSUM_MANIFEST_SHA384: &str = "0133ddc8c98725a2cfec8060786f2c2c2faa0f8bc8d83344cf2c23a473a0c5aa1c45e47a54d6468bb5ca03285e14bba1";
 
 /// Repository-relative directories whose `.sql` files the manifest must pin
 /// completely, with the versioning convention their runner expects.

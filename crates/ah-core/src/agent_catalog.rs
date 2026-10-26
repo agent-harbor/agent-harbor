@@ -627,9 +627,14 @@ impl RemoteAgentCatalog {
                     .to_string(),
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
+                    // `ah agent models --agent grok` lists the Grok Build CLI's own
+                    // model IDs, which are not the xAI provider API default
+                    // (`model_defaults::XAI`) the launcher passes to `grok -m`.
+                    // specs/CLI/server.md names both of these, grok-build first.
                     supported_models: vec![
-                        ah_domain_types::model_defaults::agent_model(AgentSoftware::Grok)
-                            .unwrap_or_else(|| "default".to_string()),
+                        ah_domain_types::model_defaults::identifiers::GROK_BUILD.to_string(),
+                        ah_domain_types::model_defaults::identifiers::GROK_COMPOSER_2_5_FAST
+                            .to_string(),
                     ],
                     supports_multi_instance: true,
                     supports_custom_settings: true,
@@ -640,8 +645,7 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::AutonomousExecution,
                     ],
                 },
-                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Grok)
-                    .unwrap_or_else(|| "default".to_string()),
+                default_model: ah_domain_types::model_defaults::identifiers::GROK_BUILD.to_string(),
                 acp_stdio_launch_command: None,
             },
             // Sourcegraph Amp Code
@@ -1398,6 +1402,7 @@ mod tests {
     /// The bridge's generic default uses the policy label; explicitly named
     /// older model families keep their own labels.
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_default_model_id_maps_to_claude_quality_default() {
         let config = LocalAgentCatalogConfig {
             executable_paths: vec![],

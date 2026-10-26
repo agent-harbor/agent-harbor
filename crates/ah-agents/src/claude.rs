@@ -4,6 +4,7 @@
 use crate::common::AgentStatus;
 /// Claude Code agent implementation
 use crate::credential_acquisition::{CredentialAcquirer, apply_login_env_overrides};
+use crate::safety_permission_prompt;
 use crate::session::{export_directory, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion, AuthMode,
@@ -20,6 +21,14 @@ use tokio::process::{Child, Command};
 use tracing::{debug, info, warn};
 
 const AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV: &str = "AH_CLAUDE_CREDENTIALS_JSON_FILE";
+
+/// The Keychain item the Claude desktop app stores its OAuth login in. It is
+/// matched by service alone, as `security find-generic-password -s` does.
+#[cfg(target_os = "macos")]
+const CLAUDE_KEYCHAIN_ENTRY: crate::os_keyring::KeyringEntry = crate::os_keyring::KeyringEntry {
+    service: "Claude Code-credentials",
+    account: None,
+};
 
 /// Credential paths for Claude Code and claude-code-acp.
 /// These paths are relative to the HOME directory.
@@ -68,6 +77,10 @@ pub fn claude_project_key(repo_dir: &Path) -> String {
 ///
 /// Checks that the JSON contains a `claudeAiOauth.accessToken` string field with
 /// a non-empty value — the minimum signature for a valid OAuth credential file.
+///
+/// Every caller is macOS- or Linux-only; ungated, `-D warnings` failed the
+/// Windows build on it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(json_str)
         .ok()
@@ -77,6 +90,27 @@ fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
         })
         .map(|token| !token.trim().is_empty())
         .unwrap_or(false)
+}
+
+/// Claude Code's secure-storage directory variable: where it keeps
+/// `.credentials.json` (and, on macOS, which Keychain item it tries first).
+pub const CLAUDE_SECURE_STORAGE_DIR_ENV: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
+
+/// Whether the launch itself names Claude Code's login store
+/// ([`CLAUDE_SECURE_STORAGE_DIR_ENV`] in `config.env_vars`) and that store
+/// holds a `claudeAiOauth` login: the remote LLM proxy's placeholder login
+/// (`specs/Remote-LLM-Proxy-Coverage.md` G2, decision Q40), written for the
+/// session before the launch is prepared.
+fn launch_names_a_login_store(config: &AgentLaunchConfig) -> bool {
+    config
+        .env_vars
+        .iter()
+        .rev()
+        .find(|(key, _)| key == CLAUDE_SECURE_STORAGE_DIR_ENV)
+        .filter(|(_, dir)| !dir.trim().is_empty())
+        .and_then(|(_, dir)| std::fs::read(Path::new(dir).join(".credentials.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|login| login.get("claudeAiOauth").is_some_and(serde_json::Value::is_object))
 }
 
 async fn home_has_native_claude_config(home: &Path) -> bool {
@@ -104,36 +138,13 @@ async fn home_has_native_claude_config(home: &Path) -> bool {
 // (otherwise it is dead code on macOS and `-D warnings` fails the crate).
 #[cfg(all(target_os = "macos", test))]
 async fn retrieve_macos_keychain_credentials_json() -> Option<String> {
-    let mut cmd = Command::new("/usr/bin/security");
-    cmd.args([
-        "find-generic-password",
-        "-s",
-        "Claude Code-credentials",
-        "-w",
-    ]);
-    if let Some(real_home) = ah_core::resolve_real_user_home() {
-        cmd.env("HOME", real_home);
-    }
-    for key in [
-        "DYLD_INSERT_LIBRARIES",
-        "LD_PRELOAD",
-        "AH_CMDTRACE_CONNECT_REDIRECTS",
-        "AH_NODE_CONNECT_REDIRECTS",
-        "AH_CMDTRACE_CONNECT_REDIRECT_DEBUG",
-        "AH_NODE_CONNECT_REDIRECT_DEBUG",
-        "AH_CMDTRACE_CONNECT_REDIRECT_LOG",
-        "AH_NODE_CONNECT_REDIRECT_LOG",
-    ] {
-        cmd.env_remove(key);
-    }
-
-    let output = cmd.output().await.ok()?;
-
-    if !output.status.success() {
+    use crate::os_keyring::{KeyringLookup, KeyringReader as _, SecurityCli};
+    let KeyringLookup::Found(secret) =
+        SecurityCli::system().read_secret(&CLAUDE_KEYCHAIN_ENTRY).await
+    else {
         return None;
-    }
-
-    let json_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    };
+    let json_str = secret.expose().trim().to_string();
     is_valid_oauth_credentials_json(&json_str).then_some(json_str)
 }
 
@@ -590,37 +601,24 @@ impl ClaudeAgent {
 
             // On macOS, fall back to Keychain for compatibility with the Electron desktop app.
             // The Claude Code CLI uses file-based storage, but the desktop app uses Keychain.
-            // Tests can set AH_DISABLE_KEYCHAIN_FALLBACK=1 to skip this fallback, since the
+            // `SystemKeyring` reads nothing when AH_DISABLE_KEYCHAIN_FALLBACK is set
+            // (`os_keyring::DISABLE_OS_KEYRING_ENV`): tests set it, because the
             // Keychain is system-wide and cannot be isolated with a temp home_dir.
             #[cfg(target_os = "macos")]
             {
-                if std::env::var("AH_DISABLE_KEYCHAIN_FALLBACK").is_ok() {
-                    debug!("Keychain fallback disabled via AH_DISABLE_KEYCHAIN_FALLBACK");
-                } else {
-                    debug!("No file-based credentials found, trying macOS Keychain fallback");
-                    match Command::new("security")
-                        .args([
-                            "find-generic-password",
-                            "-s",
-                            "Claude Code-credentials",
-                            "-w",
-                        ])
-                        .output()
-                        .await
-                    {
-                        Ok(output) => {
-                            if output.status.success() {
-                                let json_str =
-                                    String::from_utf8_lossy(&output.stdout).trim().to_string();
-                                if is_valid_oauth_credentials_json(&json_str) {
-                                    debug!("Retrieved credentials from macOS Keychain");
-                                    return Ok(Some(json_str));
-                                }
-                            }
+                use crate::os_keyring::{KeyringLookup, KeyringReader as _, SystemKeyring};
+                debug!("No file-based credentials found, trying macOS Keychain fallback");
+                match SystemKeyring.read_secret(&CLAUDE_KEYCHAIN_ENTRY).await {
+                    KeyringLookup::Found(secret) => {
+                        let json_str = secret.expose().trim().to_string();
+                        if is_valid_oauth_credentials_json(&json_str) {
+                            debug!("Retrieved credentials from macOS Keychain");
+                            return Ok(Some(json_str));
                         }
-                        Err(e) => {
-                            debug!("Keychain fallback failed: {}", e);
-                        }
+                    }
+                    KeyringLookup::NotFound => {}
+                    KeyringLookup::Unavailable(reason) => {
+                        debug!("Keychain fallback unavailable: {reason}");
                     }
                 }
             }
@@ -924,20 +922,12 @@ impl AgentExecutor for ClaudeAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Claude Code version");
 
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {}",
-                        e
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1067,6 +1057,19 @@ impl AgentExecutor for ClaudeAgent {
                 rule,
             );
         }
+        // A remote-mode launch on a login the proxy holds (decision Q44):
+        // Claude Code prefers an `apiKeyHelper` to its stored claude.ai login
+        // (2.1.300 drops the stored login whenever a helper is configured),
+        // so a helper in the user's, the project's or the local settings
+        // would take the session off the placeholder login. The flag
+        // settings outrank those three and Claude Code treats an empty
+        // helper as none, so an empty one here unsets theirs for this
+        // process only. A managed (policy) helper still wins; the proxy
+        // replaces whatever credential it produces.
+        if config.credential_helpers_disabled {
+            process_settings.get_or_insert_with(|| serde_json::json!({}))["apiKeyHelper"] =
+                serde_json::json!("");
+        }
         if let Some(settings) = &process_settings {
             session_only_settings = Some(serde_json::to_string_pretty(settings).map_err(|e| {
                 AgentError::ConfigCreationFailed(format!(
@@ -1166,8 +1169,25 @@ impl AgentExecutor for ClaudeAgent {
         // `config.api_key.is_none()`, and its token always comes from the
         // projected OAuth credentials, the helper was never handed an API key at
         // all; it could not have worked for any credential AH projects.
-        if config.api_key.is_none() && !has_auth_env_override {
+        //
+        // A projection named in this launch's own environment is the stored
+        // account `ah agent start` selected, and a selected account outranks a
+        // credential the caller merely has exported
+        // (`specs/Credentials-Management.md` § "Credential Precedence for
+        // Proxied Agent Sessions"): every other spelling is removed so
+        // Claude Code cannot prefer it. One named only in the inherited
+        // process environment keeps the operator-input precedence.
+        let selected_account_projection = config.env_vars.iter().any(|(key, value)| {
+            key == AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV && !value.trim().is_empty()
+        });
+        if config.api_key.is_none() && (selected_account_projection || !has_auth_env_override) {
             if let Some(token) = projected_claude_auth_token(&config).await? {
+                if selected_account_projection {
+                    let role = crate::llm_credentials::CLAUDE_API_KEY_ROLE;
+                    for name in role.vars.iter().chain(role.equivalents) {
+                        cmd.env_remove(name);
+                    }
+                }
                 cmd.env("ANTHROPIC_AUTH_TOKEN", token);
                 has_auth_env_override = true;
             }
@@ -1178,7 +1198,12 @@ impl AgentExecutor for ClaudeAgent {
         // token (never the developer's interactive `~/.claude` login — see
         // `prepare_session_claude_home`). A setup token is long-lived and
         // independent, so the agent cannot rotate the developer out.
-        if config.api_key.is_none() && !has_auth_env_override {
+        //
+        // Only the managed home: a host-home launch runs Claude Code with the
+        // caller's own login, as it would run without Agent Harbor, unless an
+        // account was selected for it (`specs/Credentials-Management.md`
+        // § "Stored accounts with the host HOME").
+        if using_custom_home && config.api_key.is_none() && !has_auth_env_override {
             if let Some(token) = stored_claude_setup_token() {
                 cmd.env("CLAUDE_CODE_OAUTH_TOKEN", token);
                 has_auth_env_override = true;
@@ -1191,6 +1216,7 @@ impl AgentExecutor for ClaudeAgent {
         if config.api_key.is_none()
             && !config.interactive
             && !has_auth_env_override
+            && !launch_names_a_login_store(&config)
             && !home_has_native_claude_config(&config.home_dir).await
             && self.retrieve_credentials(Some(&config.home_dir)).await?.is_none()
         {
@@ -1226,7 +1252,12 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
-        if config.unrestricted {
+        if config.unrestricted
+            && !crate::passthrough_args::contains_option(
+                &config.passthrough_args,
+                &crate::passthrough_args::DANGEROUSLY_SKIP_PERMISSIONS,
+            )
+        {
             // For interactive mode with unrestricted flag, bypass permission prompts.
             //
             // Note: we used to also set `CLAUDE_CODE_BUBBLEWRAP=1` here to opt out
@@ -1257,6 +1288,25 @@ impl AgentExecutor for ClaudeAgent {
         {
             cmd.arg("--session-id");
             cmd.arg(conversation_id);
+
+            // Claude Code refuses `--session-id` together with a passthrough
+            // `--resume`/`--continue` unless `--fork-session` is also given
+            // ("--session-id can only be used with --continue or --resume if
+            // --fork-session is also specified"). When the operator resumes or
+            // continues through the passthrough, the pinned `--session-id`
+            // becomes the id of the *forked* session, so fork rather than let
+            // the launch abort: Claude Code adopts `conversation_id` as the new
+            // session's id and the LLM proxy's `X-Claude-Code-Session-Id`
+            // correlation is preserved. Skip it if the operator already passed
+            // `--fork-session`.
+            if crate::passthrough_args::claude_resumes_or_continues(&config.passthrough_args)
+                && !crate::passthrough_args::contains_option(
+                    &config.passthrough_args,
+                    &crate::passthrough_args::CLAUDE_FORK_SESSION,
+                )
+            {
+                cmd.arg("--fork-session");
+            }
         }
 
         // The dedicated system-prompt channel
@@ -1323,27 +1373,97 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
+        // Milestone S4 of specs/Agent-Safety-Prompts.md: the HEADLESS half of
+        // the safety-prompt gate.
+        //
+        // A `--print` session has no screen, so a destructive-command
+        // confirmation that survives bypass mode goes to the
+        // permission-prompt host (`--permission-prompt-tool`) and is denied
+        // when there is none. The host cannot be a server inside the sandbox:
+        // the spec's § "The headless surface cannot be a server inside the
+        // sandbox" works out that a stdio server Claude Code spawns is a child
+        // of the agent, and the gate's evidence lives at a path that agent
+        // must never learn. So what is wired here is the *relay* — a byte pump
+        // with no authority — pointed at the host-side gate's socket.
+        //
+        // Three conditions, all of them necessary and none of them this
+        // function's to decide:
+        //
+        // - the session is headless. An interactive session's host is the
+        //   recorder's native-TUI driver, and naming a permission-prompt tool
+        //   there would put a second host on the same question.
+        // - the session named a host-side gate (`AH_SAFETY_PROMPT_SOCKET`).
+        //   The party that holds the evidence is the one that starts that
+        //   gate; a launch that was given no socket has no host, and Claude
+        //   Code denies rather than parks, which is the safe direction.
+        // - the relay binary is findable. If it is not, the launch gets no
+        //   host for the same reason, and says so in the log.
+        let mut mcp_servers = config.mcp_servers.clone();
+        let mut relay_socket = None;
+        if uses_print_mode {
+            if let Some(socket) = config
+                .env_vars
+                .iter()
+                .find(|(key, _)| key == safety_permission_prompt::PERMISSION_PROMPT_SOCKET_ENV)
+                .map(|(_, value)| value.clone())
+                .or_else(|| {
+                    std::env::var(safety_permission_prompt::PERMISSION_PROMPT_SOCKET_ENV).ok()
+                })
+                .filter(|value| !value.trim().is_empty())
+            {
+                let configured_relay = config
+                    .env_vars
+                    .iter()
+                    .find(|(key, _)| {
+                        key == safety_permission_prompt::PERMISSION_PROMPT_RELAY_BIN_ENV
+                    })
+                    .map(|(_, value)| value.clone());
+                match safety_permission_prompt::permission_prompt_relay_binary_with(
+                    configured_relay.as_deref(),
+                ) {
+                    Ok(relay) => {
+                        mcp_servers.push(
+                            safety_permission_prompt::permission_prompt_relay_mcp_server(
+                                &relay, &socket,
+                            ),
+                        );
+                        cmd.arg("--permission-prompt-tool");
+                        cmd.arg(safety_permission_prompt::PERMISSION_PROMPT_TOOL_REFERENCE);
+                        relay_socket = Some(socket);
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            %reason,
+                            "Claude Code: headless session gets NO permission-prompt host, so a \
+                             surviving safety prompt will be denied rather than answered"
+                        );
+                    }
+                }
+            }
+        }
+
         // Configure MCP servers if specified
-        if !config.mcp_servers.is_empty() {
+        if !mcp_servers.is_empty() {
             let mcp_config_path = config.home_dir.join("mcp-config.json");
 
-            crate::mcp_config::write_mcp_config_file(&config.mcp_servers, &mcp_config_path)
-                .map_err(|e| {
-                    AgentError::ConfigCreationFailed(format!("Failed to write MCP config: {}", e))
-                })?;
+            crate::mcp_config::write_mcp_config_file(&mcp_servers, &mcp_config_path).map_err(
+                |e| AgentError::ConfigCreationFailed(format!("Failed to write MCP config: {}", e)),
+            )?;
 
             cmd.arg("--mcp-config");
             cmd.arg(&mcp_config_path);
 
             info!(
-                "Claude Code: Using MCP config with {} server{} at {:?}",
-                config.mcp_servers.len(),
-                if config.mcp_servers.len() == 1 {
-                    ""
-                } else {
-                    "s"
-                },
-                mcp_config_path
+                "Claude Code: Using MCP config with {} server{} at {:?}{}",
+                mcp_servers.len(),
+                if mcp_servers.len() == 1 { "" } else { "s" },
+                mcp_config_path,
+                match &relay_socket {
+                    Some(socket) => format!(
+                        " (including the safety-prompt relay to the host-side gate at {socket})"
+                    ),
+                    None => String::new(),
+                }
             );
         }
 
@@ -1777,6 +1897,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_hooks_signal_stop_and_prompt_resume() {
         let log_path = std::env::temp_dir().join(format!(
             "claude_hooks_signal_stop_and_prompt_resume-{}.log",
@@ -1810,6 +1931,7 @@ mod tests {
     /// "re-authenticate three accounts interactively", and the latter hits the
     /// same rate limit again.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_credential_preflight_error_keeps_the_underlying_reason() {
         let error = claude_credential_preflight_error("Claude OAuth refresh failed with HTTP 429");
         let message = error.to_string();
@@ -1829,6 +1951,7 @@ mod tests {
 
     /// A genuinely bad credential still gets the re-authenticate advice.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_non_rate_limited_preflight_failure_advises_reauthentication() {
         let error = claude_credential_preflight_error("refresh token rejected (HTTP 400)");
         let message = error.to_string();
@@ -1853,6 +1976,7 @@ mod tests {
     /// stopped being reported here, a rate-limited refresh would silently be
     /// described as a dead credential again.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_rate_limited_oauth_refresh_is_reported_as_rate_limited() {
         let dir = tempfile::tempdir().expect("temp dir");
         let cred_path = dir.path().join("credentials.json");
@@ -1885,6 +2009,7 @@ mod tests {
     /// `C:/Users/...`, never `C:\Users\...` and never the `\\?\C:\...`
     /// verbatim form that `std::fs::canonicalize` returns there.
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_project_key_uses_the_spelling_claude_code_persists() {
         let temp = tempfile::TempDir::new().expect("workspace");
         let key = claude_project_key(temp.path());
@@ -1909,6 +2034,7 @@ mod tests {
 
     /// Verifies version parsing from "claude version X.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version() {
         let output = "claude version 2.0.15";
         let result = ClaudeAgent::parse_version(output);
@@ -1919,6 +2045,7 @@ mod tests {
 
     /// Verifies version parsing from bare version number string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_simple() {
         let output = "2.0.15";
         let result = ClaudeAgent::parse_version(output);
@@ -1929,6 +2056,7 @@ mod tests {
 
     /// Verifies agent name returns "claude".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_name() {
         let agent = ClaudeAgent::new();
         assert_eq!(agent.name(), "claude");
@@ -1936,6 +2064,7 @@ mod tests {
 
     /// Verifies config directory is ~/.claude under home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_config_dir() {
         let agent = ClaudeAgent::new();
         let home = PathBuf::from("/home/user");
@@ -1945,6 +2074,7 @@ mod tests {
 
     /// Verifies OAuth credentials JSON deserialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_oauth_credentials() {
         let json_str = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test-token","refreshToken":"refresh-token","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
 
@@ -1957,6 +2087,7 @@ mod tests {
 
     /// Verifies parsing of real Claude credentials format with full tokens.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_real_claude_credentials() {
         // Test with the real format from the user's example
         let json_str = r#"{"claudeAiOauth":{"accessToken":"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","refreshToken":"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","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
@@ -1970,6 +2101,7 @@ mod tests {
 
     /// Verifies credentials retrieval from ~/.claude/.credentials.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_primary_location() {
         use tempfile::TempDir;
@@ -1995,6 +2127,7 @@ mod tests {
 
     /// Verifies credentials retrieval from ~/.claude.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_claude_json_location() {
         use tempfile::TempDir;
@@ -2016,6 +2149,7 @@ mod tests {
 
     /// Verifies credentials retrieval from ~/.config/claude.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_config_location() {
         use tempfile::TempDir;
@@ -2041,6 +2175,7 @@ mod tests {
 
     /// Verifies ~/.claude takes precedence over ~/.config/claude for credentials.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_prefers_primary() {
         use tempfile::TempDir;
@@ -2072,6 +2207,7 @@ mod tests {
 
     /// Verifies ~/.claude.json takes precedence over legacy credential file locations.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_prefers_claude_json() {
         use tempfile::TempDir;
@@ -2099,6 +2235,7 @@ mod tests {
 
     /// Verifies onboarding-style ~/.claude.json is ignored unless it contains OAuth credentials.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_ignores_non_credential_claude_json() {
         use tempfile::TempDir;
@@ -2126,6 +2263,7 @@ mod tests {
 
     /// Verifies None returned when no credentials files exist.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_missing() {
         use crate::test_support::EnvVarGuard;
@@ -2147,6 +2285,7 @@ mod tests {
 
     /// Verifies credential_paths includes all supported Claude credential locations.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_paths() {
         let agent = ClaudeAgent::new();
         let paths = agent.credential_paths();
@@ -2159,6 +2298,7 @@ mod tests {
 
     /// Verifies prepare_launch fails with helpful error when no credentials exist.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_fails_without_credentials() {
         use crate::test_support::EnvVarGuard;
@@ -2213,9 +2353,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         // This should fail because no credentials are available
@@ -2236,6 +2378,7 @@ mod tests {
     /// pass those prompts through stdin, not argv, so local process observers
     /// cannot read the full prompt via `/proc/<pid>/cmdline` or `ps`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_uses_stdin_file_for_print_mode_prompt() {
         use tempfile::TempDir;
@@ -2278,9 +2421,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2332,49 +2477,224 @@ mod tests {
         }
     }
 
+    /// Milestone S4 of `specs/Agent-Safety-Prompts.md`: a **headless** launch
+    /// that was given a host-side safety-prompt gate is wired to it, and the
+    /// thing it is wired to is the authority-free relay.
+    ///
+    /// Four things have to be in the argv and the config together, and all
+    /// four are what the spec's § "The headless surface cannot be a server
+    /// inside the sandbox" requires:
+    ///
+    /// - `--permission-prompt-tool mcp__ah-safety__permission_prompt`, the
+    ///   name Claude Code resolves against its connected MCP tools and exits
+    ///   rather than falls back on if it cannot find;
+    /// - an `--mcp-config` whose `ah-safety` server is the **relay** binary,
+    ///   not the gate — the gate runs on the host;
+    /// - the relay's environment carrying the socket and nothing else, so no
+    ///   input of the gate reaches a process inside the sandbox;
+    /// - and the session's own `--mcp-config` servers still there, because
+    ///   this must add a host rather than replace a configuration.
     #[tokio::test(flavor = "current_thread")]
-    async fn test_prepare_launch_does_not_log_prompt_content() {
-        use std::io;
-        use std::sync::{Arc, Mutex};
+    #[serial_test::parallel(env)]
+    async fn a_headless_launch_is_wired_to_the_host_side_safety_prompt_gate() {
+        use crate::safety_permission_prompt as spp;
         use tempfile::TempDir;
-        use tracing_subscriber::fmt::MakeWriter;
 
-        #[derive(Clone, Default)]
-        struct SharedLog(Arc<Mutex<Vec<u8>>>);
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let claude_dir = temp_home.path().join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
+        tokio::fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#,
+        )
+        .await
+        .unwrap();
 
-        struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+        // Any existing file stands in for the relay binary: what is under test
+        // is the wiring, and `permission_prompt_relay_binary_with` only asks
+        // whether the override names a file. Stating it through `env_vars`
+        // rather than through this process's environment keeps the test free
+        // of process-global state.
+        let relay = temp_work.path().join("relay-stand-in");
+        tokio::fs::write(&relay, b"").await.unwrap();
+        let socket = temp_work.path().join("safety-prompt.sock");
 
-        impl<'a> MakeWriter<'a> for SharedLog {
-            type Writer = SharedLogWriter;
+        let mut config = headless_launch_config(temp_home.path(), temp_work.path());
+        config.env_vars = vec![
+            (
+                spp::PERMISSION_PROMPT_SOCKET_ENV.to_string(),
+                socket.display().to_string(),
+            ),
+            (
+                spp::PERMISSION_PROMPT_RELAY_BIN_ENV.to_string(),
+                relay.display().to_string(),
+            ),
+        ];
+        config.mcp_servers = vec![ah_domain_types::McpServerConfig {
+            name: "the-session-own-server".to_string(),
+            transport_type: ah_domain_types::McpTransportType::Stdio,
+            command: Some("true".to_string()),
+            args: None,
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        }];
 
-            fn make_writer(&'a self) -> Self::Writer {
-                SharedLogWriter(Arc::clone(&self.0))
-            }
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+
+        let flag = args
+            .iter()
+            .position(|arg| arg == "--permission-prompt-tool")
+            .unwrap_or_else(|| panic!("no --permission-prompt-tool in {args:?}"));
+        assert_eq!(
+            args.get(flag + 1).map(String::as_str),
+            Some(spp::PERMISSION_PROMPT_TOOL_REFERENCE),
+            "the flag must name the tool exactly, because Claude Code EXITS on a name it \
+             cannot resolve rather than falling back: {args:?}"
+        );
+
+        let config_flag = args
+            .iter()
+            .position(|arg| arg == "--mcp-config")
+            .unwrap_or_else(|| panic!("no --mcp-config in {args:?}"));
+        let document: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(args.get(config_flag + 1).expect("the config path"))
+                .expect("read the MCP config"),
+        )
+        .expect("parse the MCP config");
+        let servers = document
+            .get("mcpServers")
+            .and_then(serde_json::Value::as_object)
+            .expect("mcpServers");
+        assert!(
+            servers.contains_key("the-session-own-server"),
+            "the session's own MCP servers must survive: {document:#}"
+        );
+        let entry = servers.get(spp::PERMISSION_PROMPT_SERVER_NAME).unwrap_or_else(|| {
+            panic!(
+                "no `{}` server: {document:#}",
+                spp::PERMISSION_PROMPT_SERVER_NAME
+            )
+        });
+        assert_eq!(
+            entry.get("command").and_then(serde_json::Value::as_str),
+            Some(relay.display().to_string().as_str()),
+            "the thing Claude Code spawns must be the RELAY; the gate runs on the host, \
+             because the evidence it reads is at a path the agent must never learn: {entry:#}"
+        );
+        let env = entry.get("env").and_then(serde_json::Value::as_object).expect("env");
+        assert_eq!(
+            env.get(spp::PERMISSION_PROMPT_SOCKET_ENV).and_then(serde_json::Value::as_str),
+            Some(socket.display().to_string().as_str())
+        );
+        assert_eq!(
+            env.len(),
+            1,
+            "the relay is told where to ask and NOTHING else; anything more would be an input \
+             of the gate inside the sandbox: {env:#?}"
+        );
+        for forbidden in [
+            spp::SESSION_STATE_DIR_ENV,
+            spp::SESSION_ID_ENV,
+            spp::AUTO_ANSWER_ENV,
+            spp::TRACE_SOCKET_ENV,
+        ] {
+            assert!(
+                !env.contains_key(forbidden),
+                "{forbidden} is one of the gate's own inputs and must never be handed to the \
+                 in-sandbox relay"
+            );
         }
+    }
 
-        impl io::Write for SharedLogWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
+    /// The same launch without a socket gets no permission-prompt host at all.
+    ///
+    /// This is the control for the test above and the shipped default: a
+    /// session that was not given a host-side gate must not name a
+    /// permission-prompt tool, because Claude Code resolves that name against
+    /// its connected MCP tools and **exits** when it cannot
+    /// (`"Error: MCP tool … (passed via --permission-prompt-tool) not
+    /// found"`). A launch that named a tool it had not configured would turn
+    /// every headless session into a failed one.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
+    async fn a_headless_launch_with_no_host_side_gate_names_no_permission_prompt_tool() {
+        use tempfile::TempDir;
 
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let claude_dir = temp_home.path().join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
+        tokio::fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#,
+        )
+        .await
+        .unwrap();
+
+        let config = headless_launch_config(temp_home.path(), temp_work.path());
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(
+            !args.iter().any(|arg| arg == "--permission-prompt-tool"),
+            "a session with no host-side gate must not name a tool Claude Code would exit \
+             over: {args:?}"
+        );
+    }
+
+    /// A headless `AgentLaunchConfig` with nothing of the safety path set.
+    fn headless_launch_config(home: &std::path::Path, work: &std::path::Path) -> AgentLaunchConfig {
+        AgentLaunchConfig {
+            home_dir: home.to_path_buf(),
+            working_dir: work.to_path_buf(),
+            prompt: None,
+            api_key: None,
+            api_key_is_placeholder: false,
+            api_server: None,
+            model: None,
+            interactive: false,
+            unrestricted: true,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: ah_domain_types::AgentOutputConfig::default(),
+            task_manager_socket: None,
+            skill_files: vec![],
+            system_prompt: None,
+            compaction: None,
+            notification_hook: None,
+            turn_hooks: None,
+            monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
+    }
 
-        let logs = SharedLog::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(logs.clone())
-            .without_time()
-            // Disable ANSI styling: otherwise the captured buffer interleaves
-            // escape codes (`\x1b[3mprompt_present\x1b[0m\x1b[2m=\x1b[0mtrue`)
-            // and the literal `prompt_present=true` substring check never
-            // matches the formatted field.
-            .with_ansi(false)
-            .finish();
-        let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
+    async fn test_prepare_launch_does_not_log_prompt_content() {
+        use tempfile::TempDir;
+
+        // Unstyled, so the literal `prompt_present=true` check matches the
+        // formatted field.
+        let logs = crate::test_support::CapturedLogs::start(tracing::Level::INFO);
 
         let agent = ClaudeAgent {
             binary_path: "true".to_string(),
@@ -2408,14 +2728,16 @@ mod tests {
                 system_prompt: None,
                 compaction: None,
                 notification_hook: None,
+                turn_hooks: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
+                credential_helpers_disabled: false,
             })
             .await
             .unwrap();
 
-        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let output = logs.contents();
         assert!(
             !output.contains("sk-ant-api03-SUPERSECRET"),
             "Claude launch logs must not expose secret-looking prompt content: {output}"
@@ -2477,6 +2799,7 @@ mod tests {
     /// after Claude consumes it, avoiding durable prompt residue in the
     /// isolated home directory.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prompt_stdin_wrapper_feeds_prompt_and_cleans_file() {
         use tempfile::TempDir;
@@ -2521,6 +2844,7 @@ mod tests {
     /// capture on Windows never observed an inference request at all. The marker
     /// env asserted here is what lets `run_prepared_command_and_exit` restore it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(windows)]
     async fn test_prompt_stdin_wrapper_advertises_prompt_file_for_relaunch() {
         use tempfile::TempDir;
@@ -2544,6 +2868,7 @@ mod tests {
 
     /// Verifies prepare_launch does not inject CLAUDE_CODE_OAUTH_TOKEN from OAuth credentials.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_does_not_inject_oauth_token_env() {
         use crate::test_support::EnvVarGuard;
@@ -2587,9 +2912,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2656,9 +2983,11 @@ mod tests {
                 system_prompt: None,
                 compaction: None,
                 notification_hook: None,
+                turn_hooks: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
+                credential_helpers_disabled: false,
             };
             let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2697,6 +3026,7 @@ mod tests {
     /// the hint is no longer needed. This test guards against regressing the
     /// sandbox change by accidentally re-introducing the env var.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_unrestricted_does_not_inject_bubblewrap_env() {
         use crate::test_support::EnvVarGuard;
@@ -2740,9 +3070,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2772,6 +3104,7 @@ mod tests {
     /// Verifies that the bubblewrap hint is NOT injected when `unrestricted=false`,
     /// since the dangerous flag is not being added.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_restricted_does_not_set_bubblewrap_env() {
         use crate::test_support::EnvVarGuard;
@@ -2814,9 +3147,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2838,7 +3173,7 @@ mod tests {
     /// HOME — doing so let an agent's OAuth refresh rotate the developer's
     /// single-use refresh token and log them out. See fix/managed-home-own-setup-token.
     #[tokio::test]
-    #[serial_test::serial(home_env)]
+    #[serial_test::serial(env)]
     async fn prepare_session_home_never_projects_the_developers_credentials() {
         use crate::test_support::EnvVarGuard;
         let real = tempfile::TempDir::new().unwrap();
@@ -2922,9 +3257,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -2967,9 +3304,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
@@ -3191,6 +3530,60 @@ mod tests {
         }
     }
 
+    /// Decision Q44: a launch on a login the remote LLM proxy holds passes an
+    /// empty `apiKeyHelper` for this process only, so a helper of the
+    /// user's, the project's or the local settings cannot take Claude Code
+    /// off its placeholder login; nothing is written to a settings file, and
+    /// an ordinary launch passes no helper setting.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_disables_api_key_helpers_for_a_held_login() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let settings_arg = |cmd: &tokio::process::Command| -> Option<serde_json::Value> {
+            let args: Vec<String> =
+                cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let at = args.iter().position(|a| a == "--settings")?;
+            Some(serde_json::from_str(&args[at + 1]).unwrap())
+        };
+
+        let mut config = AgentLaunchConfig::new(session_home.path())
+            .credential_helpers_disabled(true)
+            .copy_credentials(false);
+        config.working_dir = work.path().to_path_buf();
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let settings = settings_arg(&cmd).expect("--settings");
+        assert_eq!(
+            settings["apiKeyHelper"],
+            serde_json::json!(""),
+            "{settings}"
+        );
+        assert!(
+            !session_home.path().join(".claude/settings.json").exists(),
+            "the helper override is never written to a settings file"
+        );
+
+        let mut config = AgentLaunchConfig::new(session_home.path()).copy_credentials(false);
+        config.working_dir = work.path().to_path_buf();
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        assert!(
+            settings_arg(&cmd).is_none_or(|settings| settings.get("apiKeyHelper").is_none()),
+            "an ordinary launch leaves the helper settings alone"
+        );
+    }
+
     /// EP16: an isolated-HOME launch writes the compaction hooks into the
     /// session HOME's settings file, with no snapshot hook needed.
     #[tokio::test]
@@ -3362,6 +3755,43 @@ mod tests {
         assert_exactly_the_rule(&settings, "host HOME");
         assert!(settings["hooks"]["PostToolUse"].is_array(), "{settings}");
         assert_pinned(&args, "host HOME");
+        assert!(
+            !args.iter().any(|a| a == "--fork-session"),
+            "host HOME: no passthrough resume, so no --fork-session: {args:?}"
+        );
+
+        // A passthrough `--resume` alongside the pinned `--session-id`: the
+        // launcher adds `--fork-session` so Claude Code accepts the
+        // combination (and adopts the pinned id as the forked session's id)
+        // instead of aborting with "--session-id can only be used with
+        // --continue or --resume if --fork-session is also specified".
+        let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
+        config.monitor_bootstrap = Some(launch.clone());
+        config.passthrough_args = vec!["--resume".into(), conversation.into()];
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = args_of(&cmd);
+        assert_pinned(&args, "resume + pinned id");
+        assert_eq!(
+            args.iter().filter(|a| *a == "--fork-session").count(),
+            1,
+            "resume + pinned id: exactly one --fork-session: {args:?}"
+        );
+
+        // The operator already passed `--fork-session`: it is not duplicated.
+        let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
+        config.monitor_bootstrap = Some(launch.clone());
+        config.passthrough_args = vec![
+            "--resume".into(),
+            conversation.into(),
+            "--fork-session".into(),
+        ];
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = args_of(&cmd);
+        assert_eq!(
+            args.iter().filter(|a| *a == "--fork-session").count(),
+            1,
+            "operator-supplied --fork-session is not duplicated: {args:?}"
+        );
 
         // Not armed: no rule anywhere, no pinned conversation.
         let plain_home = TempDir::new().unwrap();
@@ -3377,6 +3807,7 @@ mod tests {
     }
 
     /// Verifies status reports unavailable when Claude CLI is not found.
+    #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_get_claude_status_agent_not_found() {
         use crate::test_support::EnvVarGuard;
@@ -3403,6 +3834,7 @@ mod tests {
 
     /// Verifies status handles version detection timeout gracefully.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_claude_status_timeout() {
         use std::time::Duration;
         use tokio::time::sleep;
@@ -3466,6 +3898,7 @@ mod tests {
 
     /// Verifies ANTHROPIC_API_KEY detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_anthropic_api_key() {
         // Mock agent that simulates ANTHROPIC_API_KEY environment variable
         struct TestClaudeAgent;
@@ -3485,6 +3918,7 @@ mod tests {
 
     /// Verifies ANTHROPIC_API_KEY_FILE detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_anthropic_api_key_file() {
         // Mock agent that simulates ANTHROPIC_API_KEY_FILE environment variable
         struct TestClaudeAgent;
@@ -3504,6 +3938,7 @@ mod tests {
 
     /// Verifies Claude OAuth credentials detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_claude_oauth() {
         use std::fs;
         use tempfile::TempDir;
@@ -3540,6 +3975,7 @@ mod tests {
 
     /// Verifies "Unknown" returned when no auth methods available.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_unknown() {
         // Mock agent that simulates no authentication methods available
         struct TestClaudeAgent;
@@ -3559,6 +3995,7 @@ mod tests {
 
     /// Verifies ANTHROPIC_API_KEY detected as auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_anthropic_api_key() {
         // Mock agent that simulates ANTHROPIC_API_KEY environment variable
         struct TestClaudeAgent;
@@ -3578,6 +4015,7 @@ mod tests {
 
     /// Verifies ANTHROPIC_API_KEY_FILE path detected as auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_anthropic_api_key_file() {
         // Mock agent that simulates ANTHROPIC_API_KEY_FILE environment variable
         struct TestClaudeAgent;
@@ -3601,6 +4039,7 @@ mod tests {
     /// Verifies credentials file path detected as OAuth auth source.
     /// Both macOS and Linux use file-based credential storage for Claude Code CLI.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_claude_oauth_file() {
         use std::fs;
         use tempfile::TempDir;
@@ -3654,6 +4093,7 @@ mod tests {
 
     /// Verifies "Unknown" returned when no auth sources available.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_unknown() {
         // Mock agent that simulates no authentication sources available
         struct TestClaudeAgent;
@@ -3673,6 +4113,7 @@ mod tests {
 
     /// Verifies successful status with version and authentication details.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_claude_status_successful_with_auth() {
         // Create a test agent that mocks successful version detection and authentication
         struct TestClaudeAgent {}
@@ -3765,6 +4206,7 @@ mod tests {
 
     /// Verifies status shows available but not authenticated without API key.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_claude_status_no_auth() {
         struct TestClaudeAgentNoAuth;
 
@@ -3839,6 +4281,7 @@ mod tests {
 
     /// Verifies status reports authentication check failure in error field.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_claude_status_authentication_error() {
         struct TestClaudeAgentAuthError;
 
@@ -3918,6 +4361,7 @@ mod tests {
 
     /// Verifies MCP HTTP server config written to mcp-config.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_http_server() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -3965,9 +4409,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -3996,6 +4442,7 @@ mod tests {
 
     /// Verifies MCP SSE server config written to mcp-config.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_sse_server() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4043,9 +4490,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4063,6 +4512,7 @@ mod tests {
 
     /// Verifies MCP stdio server config written to mcp-config.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_stdio_server() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4110,9 +4560,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4131,6 +4583,7 @@ mod tests {
 
     /// Verifies MCP server environment variables included in config.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_env_vars() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4186,9 +4639,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4208,6 +4663,7 @@ mod tests {
 
     /// Verifies multiple MCP servers of different types in config.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_multiple_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
         use crate::mcp_config::McpTransportType;
@@ -4279,9 +4735,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4303,6 +4761,7 @@ mod tests {
 
     /// Verifies no MCP config file created when no servers configured.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_without_mcp_servers() {
         use tempfile::TempDir;
 
@@ -4336,9 +4795,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4364,6 +4825,7 @@ mod tests {
     /// tools that can change files and must NOT match read-only tools like
     /// Read, Grep, Glob, WebFetch, etc.
     #[test]
+    #[serial_test::parallel(env)]
     fn hook_matcher_only_matches_file_modifying_tools() {
         let pattern = regex::Regex::new(r"^(Bash|Write|Edit|NotebookEdit|MultiEdit)$").unwrap();
 
@@ -4408,6 +4870,7 @@ mod tests {
     /// macOS Claude Code can use native account state from `.claude.json`
     /// without a separate `.claude/.credentials.json` OAuth file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "macos")]
     async fn test_native_claude_config_detects_oauth_account_state() {
         use tempfile::TempDir;
@@ -4426,6 +4889,7 @@ mod tests {
     /// Onboarding-skip configuration is not authentication and must not block
     /// Keychain credential materialization into an isolated session HOME.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "macos")]
     async fn test_onboarding_config_is_not_native_claude_auth() {
         use tempfile::TempDir;
@@ -4513,9 +4977,11 @@ mod tests {
                 system_prompt: None,
                 compaction: None,
                 notification_hook: None,
+                turn_hooks: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
+                credential_helpers_disabled: false,
             })
             .await
             .expect("prepare_launch");
@@ -4564,6 +5030,7 @@ mod tests {
 
     /// writing through to the real HOME credential file.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(target_os = "macos")]
     async fn test_projected_keychain_credentials_replace_session_symlink_only() {
         use std::os::unix::fs::symlink;
@@ -4714,6 +5181,7 @@ mod tests {
 
     /// Verifies that an expired token triggers a refresh attempt.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_refresh_detects_expired_token() {
         use tempfile::TempDir;
 
@@ -4752,6 +5220,7 @@ mod tests {
 
     /// Verifies that a valid (non-expired) token skips the refresh entirely.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_refresh_skips_valid_token() {
         use tempfile::TempDir;
 
@@ -4784,6 +5253,7 @@ mod tests {
     /// Verifies that after a successful refresh the credential file contains
     /// the new access token, refresh token, and a future expiresAt.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_refresh_writes_updated_credentials() {
         use tempfile::TempDir;
 
@@ -4831,6 +5301,7 @@ mod tests {
 
     /// Verifies that `subscriptionType` and `rateLimitTier` survive a refresh cycle.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_refresh_preserves_subscription_type() {
         use tempfile::TempDir;
 
@@ -4883,6 +5354,7 @@ mod tests {
     /// Verifies that a network / HTTP error during refresh does NOT panic and
     /// returns an Err that the caller can log-and-continue.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_refresh_handles_network_error_gracefully() {
         use tempfile::TempDir;
 
@@ -4924,6 +5396,7 @@ mod tests {
     /// https://www.rfc-editor.org/rfc/rfc9110#section-15.4.8
     /// https://www.rfc-editor.org/rfc/rfc9110#section-15.4.9
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn oauth_refresh_does_not_forward_body_across_redirects() {
         use std::io::Write as _;
         use tokio::io::AsyncWriteExt as _;
@@ -5058,6 +5531,7 @@ mod tests {
 
     /// Verifies CredentialInfo returns OAuthSubscription for OAuth token prefix.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_info_oauth_token_detection() {
         // OAuth tokens have sk-ant-oat01- prefix
         let oauth_token = "sk-ant-oat01-abcdef123456";
@@ -5070,6 +5544,7 @@ mod tests {
 
     /// Verifies CredentialInfo creation with API key mode.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_info_api_key_mode() {
         let cred = CredentialInfo::api_key("sk-ant-api03-test-key");
         assert_eq!(cred.token, "sk-ant-api03-test-key");
@@ -5079,6 +5554,7 @@ mod tests {
 
     /// Verifies CredentialInfo creation with OAuth subscription mode.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_info_oauth_subscription_mode() {
         let cred = CredentialInfo::oauth_subscription("sk-ant-oat01-test-token");
         assert_eq!(cred.token, "sk-ant-oat01-test-token");
@@ -5088,6 +5564,7 @@ mod tests {
 
     /// Verifies CredentialInfo creation with provider-native bearer mode.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_info_bearer_token_mode() {
         let cred = CredentialInfo::bearer_token("cursor-or-copilot-token");
         assert_eq!(cred.token, "cursor-or-copilot-token");
@@ -5097,6 +5574,7 @@ mod tests {
 
     /// Verifies AuthMode serialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_auth_mode_serialization() {
         let api_key_mode = AuthMode::ApiKey;
         let oauth_mode = AuthMode::OAuthSubscription;
@@ -5119,5 +5597,31 @@ mod tests {
         assert_eq!(deserialized_api_key, AuthMode::ApiKey);
         assert_eq!(deserialized_oauth, AuthMode::OAuthSubscription);
         assert_eq!(deserialized_bearer, AuthMode::BearerToken);
+    }
+    /// G2 (Q40): a launch that names Claude Code's secure-storage directory
+    /// holding a `claudeAiOauth` login (the remote proxy's placeholder)
+    /// counts as authenticated for the non-interactive preflight; an empty
+    /// value, a missing file or a file without that login does not.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_launch_named_login_store_counts_as_authentication() {
+        let home = tempfile::tempdir().expect("home");
+        let store = tempfile::tempdir().expect("store");
+        let dir = store.path().to_string_lossy().into_owned();
+        let mut config = headless_launch_config(home.path(), home.path());
+        assert!(!launch_names_a_login_store(&config));
+        config.env_vars.push((CLAUDE_SECURE_STORAGE_DIR_ENV.into(), dir.clone()));
+        assert!(!launch_names_a_login_store(&config), "no file yet");
+        let file = store.path().join(".credentials.json");
+        std::fs::write(&file, r#"{"mcpOAuth":{}}"#).expect("write");
+        assert!(!launch_names_a_login_store(&config), "no claude.ai login");
+        std::fs::write(
+            &file,
+            r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"ah-proxy-managed"}}"#,
+        )
+        .expect("write");
+        assert!(launch_names_a_login_store(&config));
+        config.env_vars.push((CLAUDE_SECURE_STORAGE_DIR_ENV.into(), "  ".into()));
+        assert!(!launch_names_a_login_store(&config), "the last value wins");
     }
 }

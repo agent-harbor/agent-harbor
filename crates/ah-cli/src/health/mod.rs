@@ -12,6 +12,8 @@ mod credentials;
 mod environment;
 mod formatters;
 mod fs_snapshot;
+mod local_state;
+pub mod proxy_trust;
 mod self_test;
 pub mod starting_points;
 pub(crate) mod terminal;
@@ -124,6 +126,28 @@ pub struct HealthArgs {
         help = "Report configured devcontainer cache mounts + sizes"
     )]
     pub(crate) caches: bool,
+
+    /// Also check the CA of the `llm-api-proxy serve-remote --state-dir` DIR
+    /// on this host (the **Proxy trust** section; RLP-AREQ4).
+    #[arg(
+        long = "proxy-state-dir",
+        value_name = "DIR",
+        help = "Also check the CA of the `llm-api-proxy serve-remote --state-dir` DIR on this host"
+    )]
+    pub(crate) proxy_state_dir: Option<PathBuf>,
+
+    /// A health subcommand.
+    #[command(subcommand)]
+    pub(crate) command: Option<HealthCommand>,
+}
+
+/// `ah health` subcommands.
+#[derive(clap::Subcommand, Debug)]
+pub enum HealthCommand {
+    /// Install or repair the trust of Agent Harbor's proxy CAs and the
+    /// custody of their private keys, explaining each change and asking
+    /// before making it (`specs/CLI/repo.md` § ah health fix-proxy-trust).
+    FixProxyTrust(proxy_trust::FixProxyTrustArgs),
 }
 
 impl HealthArgs {
@@ -134,6 +158,15 @@ impl HealthArgs {
     /// of running the auto-detection scoring algorithm. When `None` or `Auto`, auto-detection
     /// is used (the default).
     pub async fn run(self, fs_snapshots: Option<FsSnapshotsType>) -> anyhow::Result<()> {
+        // `ah health fix-proxy-trust` (RLP-AREQ4).
+        if let Some(HealthCommand::FixProxyTrust(args)) = self.command {
+            let code = proxy_trust::run_fix_proxy_trust(args).await?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            return Ok(());
+        }
+
         // Handle the fast FUSE-preflight-only path (used by the test runner to
         // gate FUSE-dependent tests). Short-circuit before the heavier full
         // health collection.
@@ -209,6 +242,16 @@ impl HealthArgs {
             ))
         };
 
+        // Local state (DBISO-M7): the embedded head version and set digest of
+        // every migration root. Constants of this binary; opens no store.
+        let local_state = local_state::collect();
+
+        // Proxy trust (RLP-AREQ4): reported, never fatal to the exit status.
+        let proxy_trust_checks = proxy_trust::collect_for_health(self.proxy_state_dir.clone());
+        if let Err(error) = &proxy_trust_checks {
+            warn!(error = %error, "the proxy trust checks could not run");
+        }
+
         // Determine credential display and exit behavior based on check level
         let (show_credentials, exit_on_auth_failures) = match self.check_agent_credentials {
             AgentCredentialCheck::Skip => (false, false),
@@ -259,6 +302,17 @@ impl HealthArgs {
                         serde_json::to_value(doctor_health).unwrap_or_default(),
                     );
                 }
+                map.insert(
+                    "local_state".to_string(),
+                    serde_json::to_value(&local_state).unwrap_or_default(),
+                );
+                map.insert(
+                    "proxy_trust".to_string(),
+                    match &proxy_trust_checks {
+                        Ok(checks) => serde_json::to_value(checks).unwrap_or_default(),
+                        Err(error) => serde_json::json!({ "error": error.to_string() }),
+                    },
+                );
             }
             println!("{}", serde_json::to_string_pretty(&report)?);
         } else {
@@ -295,6 +349,11 @@ impl HealthArgs {
                 }
             }
             print!("{}", environment::format_human(&environment_caps));
+            print!("{}", local_state::format_human(&local_state));
+            match &proxy_trust_checks {
+                Ok(checks) => print!("{}", proxy_trust::format_human(checks)),
+                Err(error) => println!("\nProxy trust: could not be checked: {error}"),
+            }
             if let Some(doctor_health) = &browser_doctor_health {
                 print!(
                     "{}",

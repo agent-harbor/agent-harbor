@@ -504,6 +504,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_hooks_pair_into_a_manual_record_with_instructions() {
         let capability =
             compaction_capability(&AgentType::ClaudeCode, CompactionProvider::Anthropic);
@@ -528,6 +529,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_records_carry_launch_instructions_only_when_local() {
         let local = compaction_capability(
             &AgentType::Codex,
@@ -561,6 +563,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_auto_checks_without_an_end_are_dropped() {
         let capability = compaction_capability(&AgentType::Gemini, CompactionProvider::Gemini);
         let mut observer = CompactionObserver::new(&capability, Some("ignored".to_string()));
@@ -592,6 +595,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hook_lines_take_the_hooks_own_time() {
         let line = "2026-10-13T01:00:07.250000000Z\t{\"hook_event_name\":\"PreCompact\",\"trigger\":\"auto\",\"custom_instructions\":null}\n";
         let signal = signal_from_hook_line(line, t(30)).unwrap();
@@ -616,6 +620,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tailer_reads_appended_lines_and_keeps_a_partial_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hooks.log");
@@ -637,6 +642,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn screen_scanner_finds_each_notice_once_across_chunks() {
         let mut scanner = ScreenSignalScanner::new();
         assert!(scanner.feed(b"\x1b[38;2;1;2;3m\xe2\x9c\xa6 Chat history comp").is_empty());
@@ -661,6 +667,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn context_tokens_come_from_the_requests_around_the_compaction() {
         let usage = |input: u64, cached: Option<u64>| TokenUsage {
             input_tokens: Some(input),
@@ -708,6 +715,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn compaction_requests_are_recognised_per_agent() {
         let claude = json!({"messages": [
             {"role": "user", "content": "TURN-1"},

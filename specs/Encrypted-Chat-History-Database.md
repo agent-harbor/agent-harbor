@@ -2,19 +2,24 @@
 
 **Status:** Draft / Foundational Implementation  
 **Primary Crates:** `ah-local-db` (`chat_history`), `ah-config-types` (`ask`), `ah-vault-crypto`, `ah-vault`, `ah-rest-server` (`handlers::chat_history`), `ah-cli` (`ask`, `threads`, `cloud_coding`)  
-**Related Specs:** [`Federated-Session-Search.md`](./Federated-Session-Search.md), [`Semantic-Index.md`](./Semantic-Index.md), [`ah-agent-record.md`](./ah-agent-record.md), [`WebUI-PRD.md`](./WebUI-PRD.md), [`Slint-Tier1-Launcher-PRD.md`](./Slint-Tier1-Launcher-PRD.md), [`Sensitive-Data-Sources.md`](./Sensitive-Data-Sources.md) (who may read this data)
+**Related Specs:** [`Federated-Session-Search.md`](./Federated-Session-Search.md), [`Semantic-Index.md`](./Semantic-Index.md), [`ah-agent-record.md`](./ah-agent-record.md), [`WebUI-PRD.md`](./WebUI-PRD.md), [`Slint-Tier1-Launcher-PRD.md`](./Slint-Tier1-Launcher-PRD.md), [`Sensitive-Data-Sources.md`](./Sensitive-Data-Sources.md) (who may read this data), [`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) (native sessions imported into the server are indexed here as coding sessions)
 
 ## Implementation Status
 
-| Component                                                      | Status | Notes                                                                                                                                    |
-| -------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Per-row zstd + AEAD payloads, HKDF key hierarchy               | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                 |
-| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                    |
-| Master key in the OS Keychain                                  | ✓      | OS store first, no fallback key (SDS1); see [Key storage](#key-storage)                                                                  |
-| `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                              |
-| Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
-| Page-level database encryption, lockable history key           | ☐      | [Planned Changes](#planned-changes)                                                                                                      |
-| History sidebar filter language                                | ⚠     | Query parser only (`webui/shared/src/lib/history-query.ts`, HSF1); REST filters and the sidebar UI are planned (HSF2, HSF3)              |
+| Component                                                                | Status | Notes                                                                                                                                                                                               |
+| ------------------------------------------------------------------------ | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Per-row zstd + AEAD payloads, HKDF key hierarchy                         | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                                                                            |
+| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot           | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                                                                               |
+| Master key in the OS Keychain                                            | ✓      | OS store first, no fallback key (SDS1); bounded keystore waits ([Keystore prompts](#keystore-prompts-and-updates))                                                                                  |
+| `.ahr` `AHRE` envelope                                                   | ⚠     | Library functions only; the recorder does not call them yet                                                                                                                                         |
+| Backfill sweep outcomes and stale-session report (§6.5)                  | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                      |
+| Paced, resumable reads; fallback reported `partial` (§6.6)               | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                   |
+| History export/import between devices (`AHH1` bundle)                    | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4) |
+| Backfill CLI, REST endpoints, WebUI history view                         | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                            |
+| Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                 |
+| History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                            |
+| Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                      |
+| Accounts keyed by the provider's account id, email as a label            | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) §4.1 (HBR8); bundle format 2 (below); the operator's stores by a one-time migration (pending)                                            |
 
 ## Known Defects
 
@@ -51,6 +56,7 @@ Agent Harbor unifies **coding sessions** (`.ahr` terminal/event recordings and s
    - Supervised Agent Harbor coding tasks and `.ahr` session recordings (`events.ahr` / `recording.ahr`).
    - `.ahr` files are already Brotli-compressed block streams (`AHRC` magic) and are additionally **sealed at rest in an `AHRE` v1 key-committing AEAD envelope** under a domain-separated subkey (`K_ahr` → per-session `K_ahr_dek`), with transparent read-path passthrough for legacy unencrypted `AHRC` files.
    - Normalized prompts, assistant turns, and command/event summaries extracted from coding sessions are indexed into the exact same encrypted `chat_sessions` + `chat_blind_index` tables with `session_kind = "coding"`.
+   - ☐ Native agent sessions imported into a server ([`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md), planned in FSA5) are recorded sessions there and are indexed the same way, as coding sessions, from their `events.ahr` when the upload is finalized. Their full content is indexed, tool calls and bounded tool output included. FSA5 also gives these tables a tenant column, created by migrations in both database dialects, so that a multi-tenant server keeps each tenant's sessions apart (Fleet-Session-Archive.md §4, "Tenancy and dialect").
 2. **Human-facing interactive chat surfaces (`session_kind = "chat"`, `origin_kind = "human"`):**
    - Native Slint UI (`ah-slint-ui` / desktop launcher chat window)
    - Terminal UI dashboard (`ah-tui`)
@@ -162,6 +168,188 @@ key-storage = "file"   # "os-store" (default) or "file"; "file" is honoured on L
 
 The daemon reads it at startup (`ServerConfig::chat_history_key_storage`), and
 the `ah chat-history` commands read it on each run.
+
+##### Keystore prompts and updates
+
+Recorded in
+[issues/2026-10-22-a-keychain-prompt-after-an-update-blocks-the-chat-history-key-loader-indefinitely.org](../issues/2026-10-22-a-keychain-prompt-after-an-update-blocks-the-chat-history-key-loader-indefinitely.org).
+
+**Why an update prompts.** On macOS the key is a generic password in the
+login Keychain, written through the legacy file-keychain API
+(`apple-native-keyring-store`'s `keychain` store; the Data Protection keychain
+needs a provisioning profile that no ad-hoc-signed binary has). The item's
+access list trusts the application that created it, recorded by its
+designated requirement. A Developer ID build's requirement names its team, so
+every later release matches and is not asked. An ad-hoc-signed build (every
+Nix build: the standalone `ah` and the app's bundled daemon) has no team, and
+its designated requirement is its cdhash. Every rebuild, and so every pin
+bump, is a new application to the Keychain, whatever its path, and macOS asks
+the user again.
+
+**No wait is unbounded.** `ChatHistoryMasterKeyLoader` calls the store on a
+worker thread (`ah_vault::keystore_prompt::PendingKeystoreCall`) and waits a
+bounded time. The caller decides whether the store may ask the user:
+
+| Caller                                                    | May the store ask?                                                                 | Bound       |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------- | ----------- |
+| `ah` command whose standard input and error are terminals | Yes: a person typed the command and can answer the dialog                          | 120 seconds |
+| Any other `ah` command                                    | No: scripts, pipelines, schedulers, agents' tool calls, GUI-spawned commands       | 10 seconds  |
+| The daemon (`ah-rest-server`)                             | Yes: it runs in the user's login session and serves the GUI, whose user can answer | 120 seconds |
+
+- When the store may not ask, the loader turns the Keychain's user interface
+  off for the call (`SecKeychainSetUserInteractionAllowed(false)`, reference
+  counted so that concurrent calls do not turn it back on early). No dialog
+  can then appear for that read. With the switch off, the legacy keychain
+  sends the read with null item credentials instead of the "prompt"
+  credentials (`Globals::itemCredentials` in Apple's
+  [`libsecurity_keychain`](https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/Globals.cpp),
+  reached from `SecKeychainFindGenericPassword` through
+  `ItemImpl::getContent`). `securityd` asks `SecurityAgent` only while it
+  validates the access list's keychain-prompt subject against a prompt
+  sample
+  ([`KeychainPromptAclSubject::validate`](https://github.com/apple-oss-distributions/securityd/blob/main/src/acl_keychain.cpp)).
+  Without the sample the access list does not match and the read fails at
+  once with `errSecAuthFailed` (-25293). That status is therefore the
+  ordinary answer to an unapproved build that may not ask. It is not
+  evidence that anybody chose "Deny", and no dialog was queued.
+  `errSecInteractionNotAllowed` (-25308) is the answer of a session without a
+  window server (SSH) and of a locked keychain, which would otherwise ask for
+  the login password. The 10-second bound covers a store that waits anyway,
+  such as a locked Secret Service collection or a `securityd` that does not
+  answer.
+- A refusal (`errSecInteractionNotAllowed`, `errSecAuthFailed`,
+  `errSecUserCanceled`) is reported as `KeyUnavailable`. The message names the
+  entry and the remedy: run `ah chat-history status` in a terminal and choose
+  "Always Allow". It is never treated as a missing key: no new key is
+  provisioned and no key file is used, because either would split the history.
+- The message says "denied" only on evidence that a person refused: an
+  `errSecAuthFailed` or `errSecUserCanceled` that follows a dialog the caller
+  let the store show (`KeystoreRefusal::is_explicit_denial`). For a caller
+  that may not ask, every refusal is reported as "did not grant this build of
+  ah access … no one has approved this build yet, the keychain is locked, or
+  the request was refused … so no dialog was shown". For a caller that may ask
+  but gets `errSecInteractionNotAllowed`, the message says the Keychain could
+  not ask in this session or is locked. A timeout never says "denied" either.
+- `EncryptedChatHistoryStore::open_default_daemon` loads the key before it
+  opens the daemon database. Opening the database can wait on other
+  processes: the migration lock, SQLite's 60-second busy timeout while the
+  daemon writes, and the first-open migrations of a new build. A caller whose
+  key is not released learns it within the key loader's bound, not after
+  those waits. Both steps log their duration at debug level
+  (`ah --log-level debug chat-history status`).
+- The store call runs on a plain detached thread, not on the async runtime's
+  blocking pool. `ah` drops its tokio runtime before it exits, and that drop
+  waits for every blocking task. Only the bounded wait runs on the pool, so
+  neither the command nor its exit waits for a stuck Keychain call.
+- A wait that reaches its bound is reported the same way. The store call
+  keeps running, because a blocked Security-framework call cannot be
+  cancelled. Later loads through the same loader wait on that call rather
+  than raising a second dialog. The daemon's loader is shared by every
+  request. An answer that arrives after the bound is handed to the next load.
+  A finished call that failed is not reused, so the next load asks the store
+  again.
+- The daemon's history endpoints answer `503 history-unavailable` with that
+  reason (§7.1) instead of holding the request.
+
+**Field report: a refusal that took 51 seconds.** On a Mac with a desktop
+session, the first non-interactive `ah chat-history status` of a newly
+built, never-approved `ah` (standard input from `/dev/null`, standard error
+a pipe) took 51 seconds. It reported the denial wording that this section
+has since replaced. The next two identical runs took 0.1 seconds each. An
+older `ah` had a Keychain dialog open at the time. Analysis:
+
+- The refusal was `errSecAuthFailed` with no dialog, as described above.
+  That accounts for the 0.1-second runs and for the wrong word "denied".
+  Since no prompt sample reaches `securityd`, the read does not wait for
+  `SecurityAgent`, so the other program's open dialog cannot hold it in a
+  queue.
+- The 51 seconds were not spent in the bounded key load. The loader's wait
+  ends after 10 seconds whatever the store does. Had the read still been
+  blocked then, the command would have reported "did not answer within 10
+  seconds", not a refusal. The refusal message shows that the read finished,
+  and finished with `errSecAuthFailed`. The time was spent outside the
+  loader, and only on the first run of the new build. The candidates, in
+  order of likelihood: the system's first-launch assessment of a new,
+  large, ad-hoc-signed executable (a malware scan of the binary before it
+  runs, unless the terminal has the "Developer Tools" permission), the
+  database open (first-open migrations of a new build, the migration lock,
+  or the busy timeout while the daemon writes), and process start-up before
+  the command runs. The key-first order and the debug timings above
+  separate these on the next occurrence. The re-check recipe is in the issue
+  file.
+
+**Decision: the item stays bound to the approved builds.** Six alternatives
+were weighed against the goal of stopping the prompt at a pin bump:
+
+1. _Route the CLI through the daemon_ (SDS8 for reads, SDS22 for key custody
+   by the daemon). This removes the CLI's own prompt but not the update
+   prompt: at a pin bump the daemon is rebuilt too, and it is just as new to
+   the Keychain. It reduces the prompts to one per update, answered in the GUI
+   session. It is the planned direction and is not implemented here; its
+   reads arrive with SDS8.
+2. _An access list that trusts any application_ (`SecAccessCreate` with a
+   decrypt entry that has no trusted-application list). No prompt ever, but
+   then any process of the user reads the key silently, for example with
+   `security find-generic-password -w`. That is the exposure of the Linux key
+   file, which SDS1 rules out on macOS, and it fails KC-AREQ1
+   ([Sensitive-Store-Key-Custody.md](./Sensitive-Store-Key-Custody.md)).
+   Rejected.
+3. _A key file_, readable by every process of the user. Rejected for the same
+   reason: macOS keeps the key in the OS store only.
+4. _Trust carried over from the previous build_, with the old daemon vouching
+   for the new CLI. The old binary cannot know the new one's cdhash, and
+   trusting a `/nix/store` location admits any code that a local user adds
+   there (the reasoning in
+   [Sensitive-Data-Sources.md § Same-build CLI](./Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)).
+   Rejected.
+5. _A stable signing identity._ A Developer ID build with the hardened
+   runtime, whose designated requirement names the team, is the only identity
+   that survives an update and still makes every other binary prompt. Release
+   builds already have it. A Nix build cannot, because no signing key is
+   available to a sandboxed build
+   ([Packaging.md § Same-build CLI](./Packaging.md#same-build-cli)).
+6. _A local signing identity applied outside the Nix build._ An install or
+   activation step (home-manager, nix-darwin, the app installer) creates a
+   self-signed code-signing certificate once, keeps its private key in the
+   user's login Keychain, and re-signs a copy of each new build with it. The
+   copy cannot stay in the read-only store, so it lives outside `/nix/store`.
+   Its designated requirement then names the certificate
+   (`certificate leaf = H"…"`), which stays the same across updates, so the
+   history item would not prompt again. It was weighed against the threat model and not adopted:
+   - The signing key becomes the thing to protect. The activation step can
+     run unattended at every update only if `codesign` may use the key
+     without asking. Then any same-user process can sign its own binary with
+     the identity and read the history key silently, which fails KC-AREQ1.
+     If `codesign` must ask each time, the prompt moves to activation time
+     rather than going away, and a user who chooses "Always Allow" for
+     `/usr/bin/codesign` (a stable system binary) opens the same hole for
+     good.
+   - The cdhash changes when the copy is re-signed, so the same-build CLI
+     record that the app computes at build time
+     ([Packaging.md § Same-build CLI](./Packaging.md#same-build-cli)) no
+     longer matches. The record, and the daemon's check of it, would have to
+     move to the activation step too.
+   - What it would gain is real: a real identity can carry the hardened
+     runtime, which closes the `DYLD_INSERT_LIBRARIES` weakness described
+     below. That gain needs library validation to be relaxed for the
+     ad-hoc-signed `/nix/store` libraries the binary loads.
+
+   It stays an option for a later milestone, acceptable only with a signing
+   key that cannot be used without a confirmation the user sees on every use
+   (for example a hardware token that needs a touch or a PIN for each
+   signature, so `codesign` cannot be pre-approved), and only once the
+   same-build CLI record is produced by the same step.
+
+So an ad-hoc-signed install asks once per update for each of its binaries
+that reads the key: the standalone `ah` and the app's daemon. That cost is
+accepted, in exchange for keeping other same-user binaries behind a visible
+prompt. What this section changes is that the prompt never blocks a caller
+indefinitely, and that a caller that cannot ask fails at once with the
+remedy. An ad-hoc pair also has a known weakness that the access list does
+not cover: neither binary has the hardened runtime, so a same-user process
+can inject code into either one (`DYLD_INSERT_LIBRARIES`) and run under an
+approved identity
+([Sensitive-Data-Sources.md § Same-build CLI](./Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)).
 
 2. **Database-Instance Salt (`db_salt`):**
    - A 32-byte random salt generated once when the SQLite chat history tables are initialized and stored in `chat_history_meta (key = 'db_salt')`.
@@ -281,6 +469,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_provider_conv
 
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_origin_updated
     ON chat_sessions (origin_kind, updated_at DESC);
+
+-- HBR8 (Chat-History-Sync-State.md §4.1 and §4.2): `account_key`
+-- ('id:<provider account id>') is appended to chat_sessions by an
+-- ALTER TABLE guard, `account_email` becomes the account's label,
+-- idx_chat_sessions_provider_conv above is removed, and
+-- idx_chat_sessions_account_conv indexes
+-- (provider, account_key, provider_conversation_id), not unique.
 
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_kind_updated
     ON chat_sessions (session_kind, updated_at DESC);
@@ -544,6 +739,9 @@ backfill-history = false
 backfill-interval-secs = 900
 # Optional maximum number of historical conversations to fetch per sync batch (default: 50).
 backfill-batch-limit = 50
+# Least time in milliseconds between two requests a backfill sends to a
+# provider (default: 2000; 0 turns it off; at most 600000). See §6.6.
+backfill-request-spacing-ms = 2000
 ```
 
 In `crates/ah-config-types/src/ask.rs`:
@@ -551,6 +749,7 @@ In `crates/ah-config-types/src/ask.rs`:
 - `AskConfig::backfill_history: Option<bool>` with `AskConfig::backfill_history_enabled(&self) -> bool` returning `self.backfill_history.unwrap_or(false)`.
 - `AskConfig::backfill_interval_secs: Option<u64>` (`DEFAULT_BACKFILL_INTERVAL_SECS = 900`).
 - `AskConfig::backfill_batch_limit: Option<usize>` (`DEFAULT_BACKFILL_BATCH_LIMIT = 50`).
+- `AskConfig::backfill_request_spacing_ms: Option<u64>` (`DEFAULT_BACKFILL_REQUEST_SPACING_MS = 2000`); `backfill_request_spacing_ms_or_default(flag)` applies `--request-spacing-ms` over it and rejects values above 600 000.
 
 ### 6.2 Reuse of Existing Provider Automation (`listThreads` & `getThread`)
 
@@ -613,19 +812,465 @@ bearer token is read in the page and never leaves it):
 | Grok     | `/rest/app-chat/conversations`                              | `…/response-node?includeThreads=true` then `…/load-responses`; the newest branch         |
 | Gemini   | sidebar merged with the `MaZiqc` RPC                        | the `hNvQHb` RPC; the rendered page when it yields nothing                               |
 
-Requests run in batches of 12 with 3 in flight and are retried with
-exponential backoff that honours `Retry-After`: ChatGPT answers bursts with
-HTTP 429. When a listing endpoint returns nothing, the provider's sidebar and
-rendered pages are scraped instead (without a source capture). Each returned
+Requests run one at a time, spaced, and are retried with exponential backoff
+that honours `Retry-After`; a throttled account stops the sweep (§6.6):
+ChatGPT answers bursts with HTTP 429 and then 403. When a listing endpoint
+fails for another reason on a signed-in page, the provider's sidebar and
+rendered pages are scraped instead (without a source capture), and the sweep
+is `partial` (§6.6). Each returned
 thread carries its turns as in §3.4 (with `index`, `timestamp`, `turnId`,
 `model` and `citations`), the conversation `model`, the whole conversation as
 `## User` / `## Assistant` Markdown (`markdown`), and its `source` capture.
-`ah chat-history backfill --force` re-extracts conversations already stored,
-replacing their turns and source captures.
+`ah chat-history backfill --force` re-extracts conversations already
+captured, replacing their turns and source captures; without it a sweep skips
+every conversation with a stored source capture (§6.6 "Resuming").
 The CLI requests a sweep in chunks of 50 conversations, storing each chunk
 before requesting the next (and skipping what earlier chunks returned): a
 rate-limited account can take hours, and one long RPC would lose all of it
 to its timeout. `--limit` caps the sweep, `--timeout` each chunk.
+`--browser-profile all` sweeps every directory under the profiles base dir
+whose name passes the profile-name grammar
+([Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md)). Every
+other directory is named with its reason: on stderr as the run starts, and
+under `skippedProfiles` (`[{ profileName, reason }]`) in `--json` output. Once
+the valid profiles have been swept and the report printed, the command exits
+non-zero, naming each skipped directory, as `ah credentials push` does for the
+profiles it cannot push.
+
+### 6.5 Sweep Outcomes and Stale Sessions
+
+Every `(provider, profile)` sweep of `ah chat-history backfill` ends with
+exactly one **outcome**. A sweep that could not read the account never ends
+as `ok` with zero conversations; an empty account and a signed-out page are
+different outcomes.
+
+| `outcome`           | Meaning                                                                                                                                                                                                                                 |
+| ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ok`                | The listing answered and every listed conversation that was not skipped was read (zero is a valid count: a signed-in account with no conversations)                                                                                     |
+| `not-authenticated` | The profile is not signed in to the provider. Carries `staleness` (below)                                                                                                                                                               |
+| `throttled`         | Some reads were refused by the provider's rate limiting (HTTP 429, or 403 after a 429 in the same sweep), or a throttle stop ended the sweep (§6.6: `deferredCount`, `retryNotBefore`); `failedCount` counts the conversations not read |
+| `partial`           | The listing answered, but `failedCount` listed conversations could not be read for another reason, or page-scraped conversations were stored (`scrapedCount`), or the conversations were listed from the page (§6.6)                    |
+| `error`             | The sweep failed for another reason (the automation host failed, the listing failed while the login check still saw a signed-in page, the store write failed)                                                                           |
+| `no-cookies`        | Not attempted: in a multi-profile sweep the profile holds no cookies for the provider at all, so no browser is started                                                                                                                  |
+
+**Login check after the listing.** The automation host checks the login
+before listing (`requireAuthenticated`), and checks it **again whenever the
+listing fails or comes back empty**: a provider can serve a usable but
+signed-out page (Gemini does), whose sidebar and listing are empty. When the
+re-check sees a signed-out page, the sweep is `not-authenticated`; when the
+listing failed and the page still looks signed in, it is `error`; only a
+listing that answered "no conversations" on a page the re-check confirms as
+signed in is `ok` with zero. A listing error is never turned into an empty
+list. Gemini's listing tells a `MaZiqc` request that answered with no rows
+apart from one that got no answer (no XSRF token, an HTTP error, no
+`wrb.fr` envelope for `MaZiqc`).
+
+Each provider's login check (`verifyLogin`) reports `authenticated` only on
+a signed-in page and `not_authenticated` on a signed-out one, checking
+signed-out markers (a sign-in link or button) before signed-in ones. For
+Gemini, `accounts.google.com` is signed out, any other Google host (for
+example a consent interstitial) is `unknown`, and a Gemini page is signed in
+only when it carries an account control whose `aria-label` names the account
+(`Google Account: <name>`, on any element) and no sign-in control.
+
+**Wire contract.** A sign-in failure reaches the CLI as the JSON-RPC error
+code `-32003` (`AuthenticationFailed`); the CLI decides the outcome from the
+code, not from the message text. A listing failure is `-32603` with the
+listing's error in the message. The `backfillThreads` result additionally
+carries `failures` (`[{ id, status, error? }]`), one entry per listed
+conversation the chunk could not read (`status` is the HTTP status, 0 when
+the request never completed), and `throttledCount`. Later chunks skip the
+conversations earlier chunks failed to read, so one sweep reads each
+conversation at most once; a conversation that fails in one chunk and is read
+in a later one is not counted as failed.
+
+#### Reasons
+
+> **Status:** ✓ Implemented (HBR7, 2026-10-23). Consumed by `ah
+chat-history status` ([Chat-History-Sync-State.md](Chat-History-Sync-State.md)
+> §7.1).
+
+Every outcome other than `ok` also carries a **reason**: a stable code that
+says why, so that a report can group sweeps by cause and name one remedy
+per cause without showing the error text. The CLI decides the reason from
+where the failure arose and from the RPC error code, never by matching
+message text.
+
+| `reason`                 | Outcome             | Decided by                                                                                                                                                               | Data          |
+| ------------------------ | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------- |
+| `signed-out`             | `not-authenticated` | RPC `-32003`                                                                                                                                                             |               |
+| `no-cookies`             | `no-cookies`        | the profile holds no cookies for the provider                                                                                                                            |               |
+| `throttled`              | `throttled`         | a throttle stop, throttled reads, or an open window (§6.6), including RPC `-32007` with `account-id-request-throttled` (Chat-History-Sync-State.md §4.1.1)               | `until`       |
+| `incomplete`             | `partial`           | failed reads, deferred reads, scraped conversations or a page listing (the `partial` row above)                                                                          |               |
+| `browser-unreachable`    | `error`             | the CLI could not start the automation host, the host did not report ready in time, or exited; or the host answered `-32006` (below)                                     | `timeoutSecs` |
+| `timed-out`              | `error`             | a request to the host was not answered within the CLI's `--timeout`                                                                                                      | `timeoutSecs` |
+| `listing-failed`         | `error`             | RPC `-32603` from a listing on a page the re-check sees as signed in (§6.5 "Login check after the listing")                                                              |               |
+| `account-id-unavailable` | `error`             | RPC `-32007` (but `throttled` above): the session gave no valid provider account id (Chat-History-Sync-State.md §4.1.1, §4.1.2). HBR8; replaces HBR7's `account-unknown` | `check`       |
+| `account-changed`        | `error`             | a result reported another account id than the sweep started with (Chat-History-Sync-State.md §4.1.1). HBR8                                                               |               |
+| `store-error`            | `error`             | a store read or write failed, including a sweep state not recorded (§6.6)                                                                                                |               |
+| `host-error`             | `error`             | any other failure                                                                                                                                                        |               |
+
+The automation host answers **`-32006` (`BrowserUnavailable`)** when it
+cannot launch the profile's browser, attach to it, or load the
+provider's page within its timeout, with `data: {"stage": "launch" |
+"attach" | "page-load", "timeoutMs"}`; `timeoutSecs` is `timeoutMs`
+rounded up. It is the next free code of the host's `JsonRpcErrorCode` (`automation-rpc.ts`; `-32005` is `StreamingError`), and
+**`-32007` (`AccountIdUnavailable`, HBR8)** the one after it, with
+`data: {"check"}` naming the failed check of Chat-History-Sync-State.md
+§4.1.2; the `-32006` of Agent-Messaging-and-Presence-Adapters.md §14.2 belongs to another protocol. The CLI's own
+start-up, ready and call timeouts are told apart by the type of the error
+its RPC client returns, not by its message.
+
+Each `backfill --json` sweep entry gains `reason` (null for `ok`) and
+`timeoutSecs` (null when not applicable); the text line of a sweep names
+the reason in place of the first line of the error. The `error` field is
+unchanged. The newest reason of each `(provider, profile)` is recorded
+with its outcome (Chat-History-Sync-State.md §7.1).
+
+**Report.** `--json` prints one object whose `sweeps` array has an entry per
+sweep, printed even when a single-profile sweep fails:
+
+```json
+{
+  "provider": "gemini",
+  "profileName": "dana.example@example.test",
+  "accountEmail": null,
+  "outcome": "not-authenticated",
+  "status": "not-authenticated",
+  "discoveredCount": 0,
+  "syncedCount": 0,
+  "skippedExistingCount": 0,
+  "failedCount": 0,
+  "throttledCount": 0,
+  "deferredCount": 0,
+  "scrapedCount": 0,
+  "keptCapturedCount": 0,
+  "listingSource": null,
+  "retryNotBefore": null,
+  "error": "Not authenticated with gemini …",
+  "errorCode": -32003,
+  "staleness": {
+    "state": "stale",
+    "profile": "dana.example@example.test",
+    "profileNewestSessionCookieAt": "2026-10-18T09:00:00Z",
+    "newerCopies": [
+      {
+        "copy": "source-browser",
+        "newestSessionCookieAt": "2026-10-19T08:10:00Z",
+        "refreshCommand": "ah browser-profiles import-cookies --profile dana.example@example.test --from \"Google Chrome:Default\""
+      }
+    ],
+    "notes": []
+  }
+}
+```
+
+`status` repeats `outcome` for readers of the earlier report. Text mode
+prints one line per sweep after the totals (`gemini/<profile>:
+not-authenticated (discovered=0 synced=0 failed=0 deferred=0 scraped=0) - session is stale for
+profile '<profile>': …; refresh with: …`). A
+single-profile, single-provider run exits non-zero after printing the report
+when its outcome is `not-authenticated` or `error`; a multi-profile sweep
+reports every outcome and fails only for skipped profile directories (§6.4).
+
+**Stale sessions.** A copied session goes stale when the browser it came from
+rotates its session cookies (Google rotates `__Secure-1PSIDTS` while the
+browser is in use), or when another device refreshed the profile and pushed
+it. For a `not-authenticated` sweep the CLI compares the managed profile's
+newest **session cookie** (the provider's sign-in cookies: ChatGPT's
+`__Secure-next-auth.session-token*`, Claude's `sessionKey`, Google's
+`SID`/`HSID`/`SSID`/`APISID`/`SAPISID`/`__Secure-1PSID`/`__Secure-3PSID`/`__Secure-1PSIDTS`/`__Secure-3PSIDTS`,
+Grok's and X's `sso`/`sso-rw`/`auth_token`) creation time with two other
+copies of the same session. A rotated cookie is set anew, so a newer creation
+time means a newer session.
+
+- **The vault's latest push.** The relay keeps object versions, not times, so
+  the CLI fetches the profile's `acct_…_browser-profile` object from the vault
+  relay (`--vault-server <NAME|URL>`, default: the server `ah credentials
+push` uses), opens it with the unlocked vault (non-interactively:
+  `AH_VAULT_PASSPHRASE`, the passphrase file or the OS keystore) and reads
+  its cookies' creation times. When the relay cannot be reached, the copy this
+  device last synced is used and a note says so. Refresh:
+  `ah credentials pull`.
+- **The source browser.** `ah browser-profiles import-cookies` records where
+  the cookies came from as `sourceBrowserProfile` in the profile's
+  `metadata.json` ([Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md)).
+  On the device that recorded it, the CLI reads the source browser's cookie
+  database read-only, without decrypting any value (creation times are not
+  encrypted). Refresh: `ah browser-profiles import-cookies --profile <name>
+--from "<browser>:<profile>"`. On another device, a note names the device
+  to refresh on (then `ah credentials push` there and `ah credentials pull`
+  here).
+
+`staleness.state` is `stale` when either copy holds a newer session cookie
+than the managed profile (each is listed in `newerCopies` with its refresh
+command), `current` when at least one copy was compared and neither is newer
+(the account itself is signed out and needs a new login), and `unknown` when
+neither could be compared. The check is best effort: an unreachable or locked
+vault, a missing provenance record or an unreadable cookie database adds a
+note (`notes`) and never fails the run.
+
+### 6.6 Paced, Resumable Reads and Reported Fallbacks
+
+> **Status: ✓ Implemented (HBR3).** The queue is `pageFetchTexts` /
+> `PacedQueue` in `electron-app/src/main/browser-automation/chat-history/`
+> (`page-fetch.ts`, `backfill.ts`); the resume, the throttle window and the
+> outcomes are in `crates/ah-cli/src/chat_history_cmd.rs`; the store reads
+> and writes are `captured_conversation_ids`, `get_backfill_sweep_state` and
+> `record_backfill_sweep_outcome` in `crates/ah-local-db/src/chat_history.rs`.
+> This section replaces §6.4's sentence on batching and adds to the
+> `throttled` and `partial` rows of §6.5. Milestone: HBR3 in
+> [milestones/2026-10-18-History-Backfill-Robustness.milestones.org](../milestones/2026-10-18-History-Backfill-Robustness.milestones.org).
+
+A throttled account must be read more slowly, not harder. A sweep that
+reads less than a full capture must also say so. ChatGPT answered bursts of
+detail reads with 429 and then 403. After that the backfill scraped the
+newest ~50 conversations from the page and reported `ok`.
+
+#### Pacing
+
+Every request a `backfillThreads` call sends to the provider's endpoints
+goes through one queue: listing pages and conversation reads alike. The
+queue sends **one request at a time**, and two requests start at least the
+**spacing** apart. The CLI's chunks run one after the other, each in a new
+host, so the gap between two chunks is longer than the spacing anyway; what
+crosses from one chunk to the next is only `throttledEarlier` (below).
+Sweeps run one after the other too, so two profiles signed in to the same
+account are never read at once. Work outside the endpoints is spaced the
+same way, but not retried by the queue: opening a page to scrape it, and
+each Gemini conversation (its `hNvQHb` reads start at least the spacing
+after the previous conversation's, and a conversation they cannot read is
+read from the rendered page instead).
+
+| Setting                    | Flag / config key                                                 | Default | Meaning                                                                                       |
+| -------------------------- | ----------------------------------------------------------------- | ------- | --------------------------------------------------------------------------------------------- |
+| Spacing                    | `--request-spacing-ms <MS>` / `[ask] backfill-request-spacing-ms` | `2000`  | Least time between the starts of two requests, plus a random 0 to 50 % (2.0–3.0 s by default) |
+| Backoff base               | fixed                                                             | 2 s     | Wait before the first retry                                                                   |
+| Backoff cap                | fixed                                                             | 120 s   | Longest computed wait                                                                         |
+| Attempts per request       | fixed                                                             | 6       | The first attempt and five retries                                                            |
+| `Retry-After` ceiling      | fixed                                                             | 900 s   | Longest `Retry-After` slept inside a sweep                                                    |
+| Throttle window, no header | fixed                                                             | 900 s   | `retryNotBefore` after a throttle stop without `Retry-After`                                  |
+
+The flag overrides the config key ([Configuration.md](Configuration.md#ask-section)).
+`0` turns the spacing off, which tests use; values above 600 000 are
+rejected, by the CLI and by the host (`requestSpacingMs`).
+
+**Retries.** A 429, a 5xx or a request that never completed (status 0) is
+retried. Before attempt _n_ + 1 the queue waits
+`max(Retry-After, min(120 s, 2 s × 2^(n−1)))`, plus a random 0 to 1 s.
+`Retry-After` (delta-seconds or an HTTP-date,
+[RFC 9110 §10.2.3](https://www.rfc-editor.org/rfc/rfc9110#field.retry-after))
+is honoured exactly: no request goes out before it expires. The whole queue
+waits, not only the refused request. A 403 that does not follow a 429, a
+404 and any other 4xx are final. They are recorded as failures without a
+retry, and the sweep goes on.
+
+**Throttle stop.** The call stops reading the account, as `throttled`,
+when any of these happens:
+
+1. a request is still answered 429 on its last attempt;
+2. a `Retry-After` exceeds the 900 s ceiling;
+3. a 403 arrives after the sweep has seen a 429. The 429 may have come in
+   an earlier chunk; the CLI then sends `throttledEarlier: true`;
+4. the wait before retrying a 429 (its backoff, then the spacing) would end
+   after the call's time budget (below). The stop's `retryAfterSecs` is
+   then the backoff.
+
+After a stop, no further request goes to the provider in that call, and
+the CLI asks for no further chunks. The refused conversation is a throttled
+failure. Every listed conversation (not skipped) that was not attempted is
+**deferred** to the next run; it is not a failure. `retryNotBefore` is the
+time the `Retry-After` ends, or the stop time plus 900 s without one; it
+is never recorded more than 366 days ahead, whatever the header says. A 5xx
+or status-0 request that runs out of attempts is an ordinary failure, and
+the sweep goes on.
+
+**Time budget.** A call must answer before the CLI's `--timeout` for it
+(each chunk is one call), or everything the chunk read is lost. The host
+therefore gives the queue a deadline: the call's start plus its timeout,
+less a reserve of a third of the timeout, at most 45 s (one request's own
+30 s timeout and the reply). No wait that would end after the deadline is
+started. A retry of a 429 that does not fit is a throttle stop (item 4
+above). Anything else that does not fit ends the call early without a
+stop: the rest is `deferred`, and the CLI goes on with the next chunk if
+this one read anything. A sweep that ends with conversations deferred this
+way is `partial`.
+
+A listing request is paced and retried the same way. If a throttle stop
+happens while listing, the sweep ends `throttled` with what the listing
+found so far (all of it deferred), and the page is **not** scraped.
+
+#### Resuming
+
+A throttled sweep continues on a later run without reading again what it
+already captured.
+
+- **What is stored.** The progress is the store itself: every conversation
+  committed with a source capture (§3.4). Each chunk is committed before the
+  next is requested, so a stopped or killed sweep keeps every chunk it
+  stored. Three columns are added to `chat_backfill_cursors`
+  (`(provider, profile_name)`), with the same idempotent migration guard as
+  the other added columns, and read and written as a `BackfillSweepState`
+  of their own. `BackfillCursor`, its queries and the REST `cursors`
+  response do not change.
+  - `throttled_until` (RFC 3339): the `retryNotBefore` of the last throttle
+    stop. A sweep that ends `ok` or `partial` clears it; one that ends
+    `error` or `not-authenticated` leaves it as it was.
+  - `last_outcome`: the last sweep's outcome (§6.5).
+  - `deferred_count`: the listed conversations the last sweep left unread.
+
+  The CLI writes them when the sweep's report entry is made; a failed write
+  makes the sweep `error` (below). A sweep that
+  never started (`no-cookies`, or the throttle window below) leaves them
+  unchanged.
+
+- **Why not a listing position.** The listing is ordered by last activity,
+  and its order changes whenever the user keeps chatting. An offset or a
+  "last conversation read" id would skip or repeat conversations. The set of
+  captured conversations is exact.
+- **What a resumed sweep skips.** It skips every listed conversation of
+  that provider that already has a stored source capture, in any profile.
+  The skip set is per provider, not per profile, as it was before: the
+  managed profiles carry the same accounts, so skipping per profile would
+  only read the same conversations again for a second profile, which then
+  never gets rows of its own. The CLI reads the ids from the store without
+  decrypting anything (`provider_conversation_id` where
+  `encrypted_source_blob` is not null), with no row limit. If that read
+  fails the sweep is `error`; it never falls back to an empty skip set. A
+  **page-scraped row (no source capture) is not skipped**: the conversation
+  is read through the endpoint again, and the captured copy replaces the
+  scraped one. Conversations are read in listing order, most recently
+  active first.
+- **Every chunk lists again.** Each chunk is a new host, which lists the
+  whole account before reading; a later chunk does not reuse the first
+  chunk's listing. Pacing bounds the extra listing traffic, and the wire
+  contract stays one self-contained request per chunk.
+- **Throttle window.** A sweep whose `throttled_until` is still in the
+  future is not started. It is reported `throttled` with `retryNotBefore`
+  (the stored `throttled_until`) and the stored `deferredCount`, and no
+  browser is started. `--ignore-throttle` starts it anyway.
+- **An unreadable sweep state fails closed.** If the `BackfillSweepState`
+  cannot be read, the window cannot be checked, and it is never taken to be
+  closed. The sweep is `error`, its `error` naming the failed read, and no
+  browser is started; the stored state stays as it is. `--ignore-throttle`
+  starts the sweep anyway, since the user has opted out of the window, and
+  prints a warning naming the failed read on stderr (in `--json` mode too).
+  Such a sweep does not overwrite the state with a guess: one that ends
+  `error` or `not-authenticated`, which would keep the old window, records
+  nothing; one that ends otherwise records its own state, which does not
+  depend on the old one.
+- **A sweep state not recorded fails closed.** If the store fails to
+  record a sweep's `BackfillSweepState`, the sweep is `error`, as a failed
+  store write is (§6.5): a throttle stop whose window is not stored would
+  let the next run read the account again at once. Its `error` starts with
+  the outcome it would have had and names the failed write and its cause.
+  A throttled sweep's `error` reads
+  `throttled, but the throttle window could not be recorded: <cause>`.
+  Another outcome's reads
+  `<outcome>, but the backfill sweep state could not be recorded: <cause>`,
+  followed by the sweep's own error, if it had one.
+  The rest of the entry is reported as the sweep ended: its counts, the
+  `retryNotBefore` of the stop, and a signed-out profile's `staleness`. The
+  report is still printed, and a single-profile run fails as for any
+  `error`. The stored state is whatever it was before the write.
+- **`--force`** sends an empty skip set, so every listed conversation is
+  read again and its turns and source capture are replaced. It is still
+  paced. It never stores a page-scraped copy over a captured row (§3.4), and
+  it does not override the throttle window.
+- **Replaced (HBR6).** [Chat-History-Sync-State.md](./Chat-History-Sync-State.md)
+  replaces these resume rules with a per-conversation sync state
+  keyed by provider, account and conversation id: each run lists once,
+  stops early where the provider's listing allows it (an unchanged page
+  below the last clean listing's watermark), re-reads only conversations
+  whose update time changed, and merges the duplicate rows that
+  profile-keyed session ids created.
+- **Known limitations.** A conversation the user continued after it was
+  captured stays skipped, with its old turns, until `--force`; comparing the
+  listing's update time with the stored one would re-read only those, and
+  is not done. A Gemini conversation whose `hNvQHb` read yields nothing is
+  stored from the rendered page without a capture, so it is read again on
+  every run; that is accepted.
+
+#### Page-scraped fallback is `partial`
+
+The page is scraped only when both of these hold: the listing endpoint
+failed for a reason other than throttling (or the time budget), and §6.5's
+login re-check confirms a signed-in page. A listing that answered with no
+conversations is never scraped (it is settled by §6.5). A scraped
+conversation has no source capture, and ChatGPT's sidebar shows only its
+newest ~50 conversations, so `discoveredCount` is then a lower bound. Gemini
+conversations read from the rendered page because `hNvQHb` yielded nothing
+are scraped conversations too. `listingSource` is `page` for a scraped
+listing, and for any provider without an endpoint path (it lists from the
+page only); Gemini's merged sidebar and `MaZiqc` listing is `api`.
+
+A sweep that stored any scraped conversation, or listed from the page, ends
+`partial`. A stronger outcome takes precedence, in this order: `error`,
+`not-authenticated`, `throttled`, `partial`, `ok`. The count of scraped
+conversations is reported. A scraped copy is never stored over a row that
+has a source capture (the existing guard). It is counted in
+`keptCapturedCount` and not in `syncedCount`. The guard fails closed: if the
+store cannot tell whether the row has a capture, the scraped copy is not
+stored and the sweep ends `error`, as a failed store write does (§6.5), its
+`error` naming the session and the failed check. Chunks stored before it
+stay stored, and no further chunk is requested.
+
+#### ChatGPT account context
+
+ChatGPT scopes a conversation to an account: the personal account or a
+Team/Enterprise workspace. The scope travels in the `ChatGPT-Account-Id`
+header, and a read under another account answers 404. So every
+conversation is read under exactly the account context in which the
+listing returned it:
+
+- The listing names its contexts explicitly. First comes the `_account`
+  cookie's account, then every account of
+  `/backend-api/accounts/check/v4-2023-04-27`. A listing without the header
+  runs only when no account could be resolved; it then counts as the
+  `default` context. (Before HBR3 the header-less listing ran first and
+  claimed every id of the session's default context for "no header", and a
+  header-less read can resolve to another account than a header-less
+  listing: the diagnosis of a profile whose reads all answered 404, to be
+  confirmed on that profile in HBR5.)
+- An id that several contexts list belongs to the first explicit one. A
+  detail read sends that context's header. Only on a 404 is it retried once
+  under each other context that listed the same id.
+- Each failure carries `accountContext` (the account id, or `default`), and
+  a read thread's `workspaceId` is the context that read it. Per context,
+  the host logs how many conversations the listing returned and how many
+  reads answered 404. It logs counts only, never conversation or account
+  ids: a context is named `cookie account`, `account <n>` or `default`.
+- If no bearer token can be read from `/api/auth/session`, no other request
+  is sent: every request of the call fails with status 0 and
+  `no session token`, the listing counts as failed, and §6.5's login re-check
+  decides. Requests are never sent without the token. The token is cached
+  inside the page for five minutes, so a call does not read the session
+  once per request; it never leaves the page.
+
+#### Wire contract and report additions
+
+| Where                     | Field                       | Meaning                                                                             |
+| ------------------------- | --------------------------- | ----------------------------------------------------------------------------------- |
+| `backfillThreads` request | `requestSpacingMs`          | The spacing above (an integer from 0 to 600 000; default 2000)                      |
+| `backfillThreads` request | `throttledEarlier`          | A previous chunk of this sweep saw a 429, so a 403 is a throttle stop               |
+| `backfillThreads` result  | `throttleStop`              | `{ status, retryAfterSecs? }` when the chunk stopped as throttled                   |
+| `backfillThreads` result  | `deferred`                  | Ids listed (not skipped) but not attempted after a throttle stop or the time budget |
+| `backfillThreads` result  | `listingSource`             | `api` or `page`                                                                     |
+| `backfillThreads` result  | `failures[].accountContext` | ChatGPT only: the context the read used                                             |
+| `--json` sweep entry      | `deferredCount`             | Listed conversations left for the next run                                          |
+| `--json` sweep entry      | `scrapedCount`              | Page-scraped conversations stored                                                   |
+| `--json` sweep entry      | `keptCapturedCount`         | Page-scraped copies not stored over a captured row                                  |
+| `--json` sweep entry      | `listingSource`             | `api` or `page` (`null` when no chunk answered)                                     |
+| `--json` sweep entry      | `retryNotBefore`            | For `throttled`: the earliest time to sweep the account again (`null` otherwise)    |
+
+Every new field is optional on the wire: a host or CLI that predates HBR3
+reads and writes the earlier contract. Text mode adds `deferred=` and
+`scraped=` to the sweep line. A throttled line ends
+`- throttled; retry after <retryNotBefore>`. `throttled` and `partial` still
+do not fail a single-profile run (§6.5). An `error` entry whose throttle
+window could not be recorded keeps its `retryNotBefore`, and its text line
+ends with the `error` (the first line of it), not with the retry time
+("A sweep state not recorded fails closed" above).
 
 ---
 
@@ -640,11 +1285,34 @@ to its timeout. `--limit` caps the sweep, `--timeout` each chunk.
   `https://docs.example.com/errors/history-unavailable` and the reason in
   `detail`; there is no fallback key.
 
-- **`GET /api/v1/chat-history/sessions?kind=all|coding|chat&q=<keywords>&provider=<p>&limit=100`:**
-  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`).
-  - When `q` is non-empty, executes `EncryptedChatHistoryStore::search_unified(q, kind_filter, origin_filter, provider, limit)` using the HMAC-SHA-256 blind index (`chat_blind_index`) + BM25 post-decryption ranker (and merges matching active coding tasks/sessions from `SessionStore` / `TaskStore` when `kind` includes `coding`).
-  - When `q` is empty, returns the most recent sessions matching `kind` (`All`, `Coding`, or `Chat`) via `EncryptedChatHistoryStore::list_sessions(kind_filter, origin_filter, provider, limit)`.
+- **`GET /api/v1/chat-history/sessions?q=&kind=&provider=&not_provider=&account=&profile=&origin=&model=&after=&before=&has=&limit=`:**
+  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`), after indexing live coding sessions from `SessionStore` when the result can contain coding sessions. That indexing (`sync_live_coding_sessions`) looks only at the first 100 sessions the store lists, indexes those of them not yet indexed (the task prompt and at most 64 events of each, user input and thoughts only), and never refreshes a session it indexed. ☐ [`Fleet-Session-Archive.md`](./Fleet-Session-Archive.md) §4 (FSA5) replaces it with indexing at finalize, and on append for live sessions.
+  - Parameters (implementation: `crates/ah-rest-server/src/handlers/chat_history/filters.rs` and `crates/ah-local-db/src/chat_history/structured.rs`). They are exactly what `historyQueryToRestParams` in `webui/shared/src/lib/history-query.ts` emits. A list parameter takes comma-separated alternatives (OR); different parameters combine with AND; an absent or empty parameter does not filter:
+
+    | Parameter      | Values                                                                             | Matches                                                                                            |
+    | -------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+    | `q`            | free text                                                                          | blind index + BM25 (§4); results are ranked instead of newest-first                                |
+    | `kind`         | `all`, `coding`, `chat` (legacy `both`, `code`, `tasks`, `chats`, `conversations`) | `session_kind`; `all`, or both kinds, does not filter                                              |
+    | `provider`     | list of provider or agent names                                                    | `provider`, full value, ASCII case-insensitive                                                     |
+    | `not_provider` | list of provider or agent names                                                    | excludes those `provider` values                                                                   |
+    | `account`      | list of account emails or handles                                                  | `account_email`, full value, ASCII case-insensitive; rows without one never match                  |
+    | `profile`      | list of browser profile names                                                      | `profile_name`, full value, ASCII case-insensitive                                                 |
+    | `origin`       | `human`, `agent_ask`, `all` (legacy `human_only`, `agent_ask_only`)                | `origin_kind`, for every kind (coding sessions are `human`)                                        |
+    | `model`        | list of model id prefixes                                                          | start of the model in the decrypted summary, ASCII case-insensitive                                |
+    | `after`        | one RFC 3339 instant (any offset)                                                  | `updated_at >=` the instant                                                                        |
+    | `before`       | one RFC 3339 instant (any offset)                                                  | `updated_at <` the instant                                                                         |
+    | `has`          | `citations`, `attachments`                                                         | a turn with `citations`; a turn with an `*Attachment: …*` line or a citation of kind `file` (§3.4) |
+    | `limit`        | integer, default 100                                                               | clamped to 1–500                                                                                   |
+
+  - `kind`, `provider`, `not_provider`, `account`, `profile`, `origin`, `after` and `before` are SQL predicates over the plaintext routing columns, applied before any row is decrypted (for `q`, to the blind-index candidates). `model` and `has` are evaluated after decryption, on the surviving rows only; without `q`, rows are fetched in pages until `limit` sessions pass.
+  - **`kind=chat` without `origin` still means human chats only**, as before the structured filters, so existing callers and §5's "agent consultations hidden from the chat view by default" keep working. An explicit `origin` (including `origin=all` or `origin=human,agent_ask`) replaces that default. With no `kind`, or `kind=all`, there is no origin default.
+  - An invalid value (an unknown enumerated value, an empty alternative such as `provider=claude,`, a value with control characters or over 256 characters, more than 64 alternatives, an `after`/`before` that is not RFC 3339, a non-numeric `limit`) returns `400` with a problem-details body whose `detail` names the parameter: ``invalid value for parameter `origin`: "ask" is not one of human, agent_ask, all``. The client sends `origin=agent_ask` for `origin:ask`.
   - Each returned item includes `session_id`, `session_kind` (`"coding"` | `"chat"`), `provider`, `profile_name`, `account_email`, `title`, `preview_snippet`, `model`, `turn_count`, `created_at`, `updated_at`, `task_id`, and `origin`.
+
+- **`GET /api/v1/chat-history/facets`:**
+  - Returns `{ providers: [{value, count}], accounts: [{value, provider, count}], profiles: [{value, provider, count}], models: [{value, count}] }`, every list ordered by descending count and then by value. It carries no titles, snippets or turn content.
+  - Providers, accounts and profiles are `GROUP BY` queries over the routing columns. Accounts skip rows without `account_email`, and profiles count chat sessions only, because coding sessions carry the synthetic `profile_name` `coding`, which is not a browser profile. Models are counted from the decrypted summaries only (never the payloads), kept in daemon memory (`ChatModelFacetCache`) and recomputed after any session write. The cache key is the store's identity plus a SHA-256 fingerprint, over every row in `session_id` order, of the columns the model facet is derived from: `session_id`, `content_hash` (the payload HMAC, which covers the model), and the summary's AAD inputs `provider`, `origin_kind` and `schema_version`. Inserts, updates and deletes from any process, including `ah chat-history backfill` writing within the same millisecond, therefore invalidate it; checking the key reads those narrow columns, never a blob.
+  - Like every other endpoint, it opens the store with the master key from `AppState::chat_history_keys` and answers `503` `history-unavailable` when that key cannot be loaded; neither the routing-column counts nor the cached models are served without it.
 - **`GET /api/v1/chat-history/sessions/{id}`:**
   - Opens and decrypts the full `DecryptedChatSession` for `id` (`session_id`, `session_kind`, `provider`, `profile_name`, `account_email`, `provider_conversation_id`, `origin`, `summary`, `payload.turns`, `created_at`, `updated_at`, `turn_count`).
   - Each turn is `{ turnIndex, role, content, timestamp?, createdAt?, model?, citations? }`, with `content` and `citations` as specified in §3.4. The source capture is not returned.
@@ -652,14 +1320,14 @@ to its timeout. `--limit` caps the sweep, `--timeout` each chunk.
 ### 7.2 WebUI Unified Sidebar & Conversation History Viewer (`webui/app/src/routes/(app)/tasks/[id].tsx`)
 
 - **Unified Left Sidebar (`taskList`):**
-  - Displays a segmented filter toggle (**`All` | `Coding` | `Chat`**) and a live keyword search input (`Search sessions...`) backed by `GET /api/v1/chat-history/sessions`. Planned: the toggle is replaced by the filter language and advanced-search panel in § "Filter language and advanced search in the history sidebar".
-  - Renders both coding tasks/sessions and synced/interactive chat sessions in a single chronological/BM25-ranked list, badging chat entries with their provider (`ChatGPT`, `Claude`, `Gemini`, `Grok`) and account (`account_email` or `profile_name`).
+  - Displays one search box (`HistorySearch`, `webui/shared/src/components/task-details/HistorySearch.tsx`) that takes the filter language of § "Filter language and advanced search in the history sidebar": recognized filters render as token chips, a popup completes keys and values (from `GET /api/v1/chat-history/facets`), and a button at its end opens the advanced-search panel (`HistoryAdvancedSearchPanel.tsx`), which edits the same text. The debounced query is sent to `GET /api/v1/chat-history/sessions` as its structured parameters and mirrored in the route's `?q=`. There is no kind toggle: with no query the list holds both coding and chat sessions. The current task's own coding sessions, which the sidebar lists without the server, are filtered locally by `historyQueryAdmitsLocalCodingSession` (`webui/shared/src/lib/history-query-edit.ts`).
+  - Renders both coding tasks/sessions and synced/interactive chat sessions in a single chronological/BM25-ranked list, badging chat entries with their provider (`ChatGPT`, `Claude`, `Gemini`, `Grok`) and account (`account_email` or `profile_name`). Clicking the provider or account tag adds `provider:` or `account:` to the query (`profile:` when the tag shows a profile).
 - **Task Details as Conversation History Viewer:**
   - Selecting a chat session in the sidebar navigates to `/tasks/{session_id}` and renders the **Conversation History** view inside `TaskDetailsShell`, displaying the conversation title, provider badge, authenticated account/profile, model, turn count, timestamps, and the full multi-turn Markdown transcript.
 
 ## Planned Changes
 
-<!-- cspell:ignore sqlcipher -->
+<!-- cspell:ignore sqlcipher contentless unhex DBCONFIG cpan -->
 
 ### Why not encrypt the trigrams themselves
 
@@ -700,13 +1368,400 @@ encryption that hides its structure. That means encrypting the database pages.
   test suite on all three platforms with the swapped engine before the switch
   is committed. If it fails, the fallback is SQLite3 Multiple Ciphers: MIT
   license, no OpenSSL, a SQLCipher-compatible scheme, linked through
-  `LIBSQLITE3_SYS_USE_PKG_CONFIG` or a patched `libsqlite3-sys`.
+  `LIBSQLITE3_SYS_USE_PKG_CONFIG` or a patched `libsqlite3-sys`. The spike's
+  results and the decision are in
+  [SDS2 spike results](#sds2-spike-results-sqlcipher-compatibility).
 - Under sqlx, `PRAGMA key` must be the first statement of every connection. For
   the runtime `AnyPool` that means the first statement in `after_connect`.
   Keys are passed raw (`x'…'`) to skip PBKDF2 on every open.
+  `crates/ah-local-db/src/sqlcipher.rs` holds the helpers:
+  `keyed_sqlite_connect_options` for SQLx pools built from
+  `SqliteConnectOptions` (the migration pool), and `key_connection` for the
+  `AnyPool` hook. `key_connection` fails closed: it refuses a connection whose
+  engine does not answer `PRAGMA cipher_version` (plain SQLite ignores
+  `PRAGMA key` and would write plaintext), and reads the schema so a wrong key
+  fails at connect time.
 - Migration: existing chat rows are decrypted with the current key hierarchy
   and copied into `history.sqlite`. The old tables are then dropped and
   `VACUUM`ed.
+- **The seam SDS3 replaces (since SDS8).** Agents and the CLI read history
+  only through `ah_local_db::history::HistoryStore` (the conversation model of
+  [Sensitive-Data-Sources.md § History conversation model and delivery as implemented (SDS8)](Sensitive-Data-Sources.md#history-conversation-model-and-delivery-as-implemented-sds8)).
+  Its implementation today, `EncryptedHistoryStore`, narrows a search with the
+  blind index above and verifies it with FTS5 over an in-memory index built
+  per query, and keeps per-source sync cursors in `history_sync_cursors`.
+  SDS3 provides a `HistoryStore` over `history.sqlite` whose on-disk FTS5
+  indexes replace both; the query compiler (`history::query`, FTS5 string
+  literals joined by `AND`, prefixes, `unicode61` and `trigram` tables),
+  the model and every caller are unchanged. The cursor table moves with the
+  history into `history.sqlite`.
+
+#### SDS2 spike results (SQLCipher compatibility)
+
+Run on 2026-10-20. **Linux: verified** with `just test-sqlcipher-compat`
+(10 of 10 tests passed). **macOS and Windows: pending.** They run through
+the macOS and Windows CI jobs of a pull request against `dev`
+(`just test-sqlcipher-compat`, wired into `ci.yml`). Windows CI installs its
+native perl with a pinned action (see "Build consequences" below).
+
+**Decision: SQLCipher**, as specified above. It is final for Linux. It becomes
+final for macOS and Windows when their CI runs pass `just test-sqlcipher-compat`
+and build the workspace. The fallback to SQLite3 Multiple Ciphers applies to a
+platform where either fails for a reason other than runner provisioning, or
+where its crypto provider cannot be built (CommonCrypto on macOS, the vendored
+OpenSSL on Windows).
+
+What is linked: `libsqlite3-sys` 0.28 (the version the workspace's sqlx 0.8.0
+and rusqlite 0.31 pin) bundles SQLCipher **4.5.3 community** on SQLite
+**3.39.4**. The features are declared in `crates/ah-local-db/Cargo.toml` as
+target-specific dependencies, so every build that includes `ah-local-db` links
+SQLCipher. A `cargo -p` build of a crate that does not depend on `ah-local-db`
+still links the plain bundled SQLite 3.45.0. That is safe, because only
+`ah-local-db` opens keyed databases, and `key_connection` refuses a plain
+engine.
+
+What was proven on Linux (`crates/ah-local-db/tests/sqlcipher_compat.rs`, no
+mocks, real files):
+
+- FTS5 with `unicode61` (word) and `trigram` (substring, also through `LIKE`)
+  works on a keyed WAL database. `bm25()` honours per-column weights: swapping
+  the title and body weights swaps the order of a title hit and a body hit.
+- No plaintext on disk. A unique sentinel phrase and its indexed word appear in
+  none of the main, `-wal` and `-shm` files. The files are scanned three
+  times: while the pages are only in the WAL (auto-checkpoint off), after a
+  checkpoint, and after close. The main file has no plaintext `SQLite format 3`
+  header. The same scenario on an unkeyed database finds the sentinel in the
+  WAL and the main file (the negative control). Removing the key from
+  `keyed_sqlite_connect_options` makes the test fail (falsifying mutation,
+  2026-10-20).
+- `PRAGMA key` first in the migration pool: the full daemon migration set (31
+  migrations) applies through a keyed `SqlitePool` with the production
+  migration pragmas. The file then holds no readable schema text, and every
+  migration is recorded in the ledger. SQLx sends a `key` pragma before every
+  other pragma it is configured with.
+- `PRAGMA key` in the runtime `AnyPool`: keying in `after_connect`, followed by
+  the runtime pragmas, works on every physical connection of the pool. The
+  only statement SQLx runs before the hook is `PRAGMA foreign_keys = ON`, which
+  does not read the file. The same pool without the hook gets "file is not a
+  database".
+- Unkeyed connections are plain SQLite: a Chromium-style cookie database
+  written and reopened read-only through rusqlite keeps its plaintext header
+  and rows, and an unkeyed SQLx pool reads it. The 10 SQLite-using crates
+  (`ah-local-db`, `ah-db-migrations`, `ah-browser-detect`,
+  `agent-browser-profiles-utils`, `ah-domain-types`,
+  `browser-credentials-migration`, `ah-semantic-index`,
+  `ah-scheduled-tasks-runtime`, `ah-execution-profiles`,
+  `ah-notification-routing`) fail exactly the tests they fail on plain SQLite.
+  All but two of those tests need the ephemeral Postgres that this run had
+  no access to. The two others are `ah-notification-routing` tests that fail
+  the same way on plain SQLite at `origin/agents`, so they predate SDS2.
+  The complete workspace compiles with the engine.
+- A wrong key, or no key, fails with "file is not a database". Keying a
+  plaintext database also fails that way. A plaintext database therefore has
+  to be converted, and `sqlcipher_export` into an attached keyed database does
+  it. That is the SDS3 path for `daemon.sqlite`.
+- Opening with a passphrase costs about 100 ms (PBKDF2, 256,000 iterations).
+  Opening with a raw key costs 0.17 ms, which confirms the raw-key decision.
+
+Benchmark (`just bench-sqlite-engines`, `crates/ah-sqlite-engine-bench`;
+Linux x86-64, 32 cores, release build). The corpus is 10,000
+conversations of 6 turns (60,000 turns of 30–80 generated words), stored
+in the SDS3 layout: a `turns` table with two external-content FTS5 indexes.
+Inserts run in transactions of 100 conversations, WAL, `synchronous = FULL`.
+Each query type runs 200 times with `LIMIT 20`, ranked by `bm25(10, 1)`.
+Open is open + key + schema read, the median of 50 opens.
+
+| Engine                   | Mode    | Insert 10k (s) | Word query p50 / p95 (ms) | Substring query p50 / p95 (ms) | Open p50 (ms) | File (MiB) |
+| ------------------------ | ------- | -------------- | ------------------------- | ------------------------------ | ------------- | ---------- |
+| SQLite 3.45.0 (current)  | unkeyed | 9.11           | 0.96 / 3.04               | 7.10 / 20.00                   | 0.12          | 156.6      |
+| SQLCipher 4.5.3 (3.39.4) | unkeyed | 9.39           | 1.07 / 3.05               | 7.40 / 21.11                   | 0.10          | 155.6      |
+| SQLCipher 4.5.3 (3.39.4) | keyed   | 13.66          | 2.05 / 3.49               | 14.24 / 28.81                  | 0.17          | 171.3      |
+
+The engine downgrade costs nothing measurable. Encryption costs about 50% on
+inserts (1.4 ms per conversation), roughly doubles median query latency (still
+2 ms for words and 14 ms for substrings over 60,000 turns), and adds 9% to the
+file size: each 4 KiB page reserves 80 bytes for its IV and HMAC-SHA512, and
+the extra page splits that causes. Every figure is well inside interactive
+budgets. The page cache size (`PRAGMA cache_size`) is the first tuning knob
+for SDS3, because the query overhead is decryption on cache misses.
+
+Constraints this places on SDS3 and later work:
+
+- SQL must stay within SQLite **3.39.4** while the workspace is on
+  `libsqlite3-sys` 0.28. That rules out FTS5 `contentless_delete` (3.43),
+  `trigram` `remove_diacritics` (3.45), `jsonb` (3.45), `concat`/`string_agg`
+  (3.44) and `unhex` (3.41). FTS indexes are therefore external-content tables
+  over the turns table, kept in step with explicit inserts and `'delete'`
+  commands. Moving to a newer SQLCipher needs a newer `libsqlite3-sys`, which
+  is blocked by the same `rookie`/sqlx 0.8.0 pin described in the workspace
+  `Cargo.toml`.
+- **Security fixes are lost with the downgrade, and the cookie importer is
+  the exposed path.** Feature unification gives every binary that links
+  `ah-local-db` (the CLI and the daemon among them) SQLite 3.39.4 (September 2022) instead of 3.45.0 (January 2024). Both are well behind current SQLite.
+  Evaluated against the [SQLite CVE list](https://www.sqlite.org/cves.html)
+  (re-check it when this is revisited):
+  - The engine CVEs fixed in that window need either attacker-controlled SQL
+    or an extension that is not compiled in. CVE-2025-7458 (3.39.2–3.41.1,
+    `ORDER BY` integer overflow) affects 3.39.4 and not 3.45.0.
+    CVE-2025-6965 (before 3.50.2) affects both. CVE-2025-29087 (`concat_ws`,
+    3.44–3.49.0) affects only 3.45.0. CVE-2023-7104 is in the session
+    extension, which `rusqlite`'s `bundled-full` does not enable.
+    CVE-2022-46908 is in the CLI shell. Agent Harbor runs only fixed SQL
+    with bound parameters, so none of these is reachable today. A future
+    query that splices user text into SQL would make them reachable.
+  - The real exposure is a **malformed foreign database file**. The cookie
+    readers (`agent-browser-profiles-utils` `cookie_check`,
+    `browser-credentials-migration`, `ah-browser-detect`, and `rookie`) open
+    browser databases that same-user malware can write, and that attacker is
+    in scope (§2.1). SQLite fixes defects in parsing corrupt b-trees and
+    records in nearly every release, mostly without CVEs. The downgrade
+    gives up about 16 months of those fixes. The SQLite
+    [security guidance](https://www.sqlite.org/security.html) for untrusted
+    database files therefore applies to every such open, whatever the engine
+    version: read-only, `PRAGMA trusted_schema = OFF`,
+    `PRAGMA cell_size_check = ON`, `SQLITE_DBCONFIG_DEFENSIVE`, and ideally
+    `PRAGMA quick_check` before any query.
+  - Decision: the downgrade is accepted for SDS2 and SDS3, on two
+    conditions. First, the foreign-database opens adopt the hardening above
+    before SDS3 lands. Second, no foreign database is opened in a process
+    that holds the unlocked history key, so a memory-corruption bug in the
+    importer cannot reach the key. Moving to SQLCipher 4.6 or later
+    (SQLite 3.46+) is tracked as follow-up work. It is unblocked by the same
+    `libsqlite3-sys` bump as the previous item.
+  - First condition, implemented 2026-10-20 (verified on Linux). Every
+    read of a foreign database goes through `open_foreign_sqlite` in
+    `crates/ah-foreign-sqlite`. The function opens the file read-only, or
+    with `immutable=1` when the caller asks for it. It sets
+    `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema = OFF`,
+    `cell_size_check = ON` and `mmap_size = 0`, and disables `ATTACH`
+    (`SQLITE_LIMIT_ATTACHED = 0`). It reads every setting back and runs
+    `PRAGMA quick_check` before it returns the connection. The crate is
+    separate from `ah-local-db`, so the cookie readers do not pull in SQLx,
+    the vault or the key store. These opens use it:
+    - browser cookie stores: `cookie_check`, the `ah-browser-detect` Linux
+      classifier, the Chromium and Firefox readers of
+      `browser-credentials-migration`, and the importer's source-store
+      validation in `ah-cli`;
+    - third-party agent stores: Cursor's `state.vscdb`, agy's conversation
+      database, the OpenCode and Goose session readers and watchers, the
+      recorder's session discovery, and the source stores of resumed
+      sessions;
+    - third-party documentation: the SQLite index of a downloaded Dash or
+      Zeal docset, read by `ah-semantic-index`.
+
+    Pollers reopen a store every 50 ms, so the session watchers and the
+    recorder's discovery skip the whole-file scan
+    (`IntegrityScan::PerPageChecksOnly`). `cell_size_check` still checks
+    each page as it is read, and every other setting applies. `rookie`
+    opens its file itself (`mode=ro&immutable=1`, no other setting). The
+    importer therefore hands it only a `PrivateSnapshot`: a copy of the
+    store in a fresh 0700 directory. Before rookie reads the copy, the copy
+    passes the hardened open and `quick_check`, and its `cookies` table
+    must be a plain table, not a view or a virtual table, that can be read
+    under `trusted_schema = OFF`. A
+    writer of the original cannot swap the file between that check and
+    rookie's read. Rookie's own connection is still unhardened. Same-user
+    malware could rewrite the private copy in that window, but it would
+    have to win a race against a randomly named directory. Routing rookie's
+    Chromium decryption through the crate's own reader would remove this
+    gap. That is follow-up work.
+
+    Read-write opens, implemented 2026-10-20 (verified on Linux). Some
+    opens write into a store Agent Harbor did not create, so they cannot
+    be read-only. They go through `open_foreign_sqlite_read_write` in the
+    same crate, which shares the read-only open's code. It sets the same
+    settings, including the blocked `ATTACH`, and reads them back. It
+    checks that the connection really is writable, and it always runs
+    `quick_check` before it returns, so nothing is written into a file
+    that fails the scan. It observes the isolation tripwire like a
+    read-only open. It never creates a missing file. It honours the
+    store's locks and `-wal` file, so it writes consistently into a store
+    that a running agent keeps in WAL mode, and an optional busy timeout
+    waits out that agent's lock. `trusted_schema = OFF` matters most on
+    this path, because a write fires the file's triggers. A planted
+    trigger that calls a function that is not innocuous is refused, while
+    the built-in functions of ordinary agent triggers still run. These
+    sites use it:
+    - the carried Goose session import (`carry_goose_session`) writes into
+      the `sessions.db` that goose runs with. The import used to `ATTACH`
+      the seed; it now reads the seed's rows through the hardened
+      read-only open and inserts them with bound parameters;
+    - the OpenCode session writer, when it rebuilds a trimmed or extended
+      session from a stored `opencode.db` that serves as its schema
+      template;
+    - the Cursor credential copy, which writes `cursorAuth/*` rows into the
+      `state.vscdb` in the agent's home;
+    - the Chromium cookie writer of `browser-credentials-migration`, which
+      writes into a browser profile's `Cookies` store. The grep audit for
+      other read-write opens found this site; every other read-write open
+      in the workspace is of a database Agent Harbor creates.
+
+    The Goose and OpenCode session writers also read a stored database
+    back. They opened that copy read-write, and now open it read-only and
+    immutable through `open_foreign_sqlite`, because the staged copy is
+    private and nothing else writes it.
+
+    The cost of `quick_check` on a large store was measured for the Cursor
+    credential lookup, which reads a few `cursorAuth/*` rows from
+    `ItemTable` of a `state.vscdb` that a long-used Cursor profile grows to
+    hundreds of megabytes, almost all of it chat state in `cursorDiskKV`.
+    `crates/ah-foreign-sqlite/examples/quick_check_cost.rs` builds a
+    synthetic 202 MB store of that shape and times the lookup in a release
+    build (SQLite 3.39.4 / SQLCipher 4.5.3, Linux, NVMe, 2026-10-20, two
+    runs of five). With the whole-file scan the lookup takes 76–80 ms. With
+    the scan bounded to `ItemTable` it takes about 0.09 ms, and with no
+    scan about 0.05 ms. The whole-file figure is a warm read. The host's
+    ZFS cache ignores the request to drop the file from memory, so a cold
+    read could not be measured without root. A cold read of the whole file
+    on a slower disk costs a full 200 MB read. The scan grows with the
+    file, and the lookup runs on every Cursor launch and status check, so
+    the lookup now uses a bounded scan, `IntegrityScan::QuickCheckTables`.
+    It runs `PRAGMA quick_check('sqlite_master')` and then
+    `PRAGMA quick_check('ItemTable')` (SQLite 3.33+). The second verifies
+    every page of the table's b-tree, its indexes and its overflow chains.
+    It does not check the schema b-tree or the free-page list: SQLite's
+    partial check covers the free-page list only when root page 1 is among
+    its roots. Every statement on the connection parses the schema, so the
+    first check covers it, and with it the free-page list. The scan then
+    requires `ItemTable` to be a plain table that can be read under
+    `trusted_schema = OFF`. The security property holds for this reader:
+    every page its connection parses has been checked before the caller's
+    first query, and no other page of the file is read. As with the
+    whole-file scan, SQLite parses the schema to compile the first pragma,
+    before any check has run; `cell_size_check` covers that parse. A view
+    or a virtual table under the checked name would make the bounded scan
+    check nothing, so it is refused. An empty table list falls back to the
+    whole-file scan. Re-measured with the schema check included (same
+    host, five runs), the bounded lookup takes 0.096 ms warm and 0.091 ms
+    with the file evicted, against 73 ms for the whole-file scan. The
+    tests `test_bounded_quick_check_verifies_the_named_tables_only`,
+    `test_bounded_quick_check_refuses_masquerade_and_non_database` and
+    `test_bounded_quick_check_checks_the_schema_table` cover it. A corrupt
+    page in another table is not read, a corrupt page in the named table
+    is refused, a schema b-tree whose keys are out of order is refused
+    (it still loads and reads without a scan), and a view, a virtual table
+    or a non-database file is refused. The Cursor test refuses an
+    `ItemTable` that is a view.
+    The read-write opens keep the whole-file scan, because a write can
+    touch any page.
+
+    The read-only tests are in
+    `crates/ah-foreign-sqlite/tests/hardened_open.rs`. A valid fixture
+    opens with every setting in effect. The connection can write no row,
+    no schema and no attached file. A planted view that calls
+    `sqlcipher_export()` is refused, while an unhardened control runs it. A
+    file with one corrupt page fails `quick_check`, and a polling open
+    turns the same page into a query error. A non-database file is
+    rejected. A view or a virtual table that poses as the `cookies` table
+    cannot be snapshotted. The browser cookie sites, the rookie snapshot
+    gate, Cursor, the OpenCode session selection and the docset import
+    also have regression tests in which a non-database store is refused.
+    The OpenCode polling read has one in which a planted `session` view
+    that calls `sqlcipher_export()` is refused, with an unhardened control.
+    The Goose watcher, the recorder's
+    discovery, agy and the resumed-session sources are covered only by
+    their existing tests on valid stores.
+
+    The read-write tests are in
+    `crates/ah-foreign-sqlite/tests/hardened_write_open.rs`. A valid
+    store opens with every setting in effect, is writable, and takes the
+    write, and its own trigger, which uses only built-in functions, still
+    fires. The write also lands in a store whose owner holds it open in WAL
+    mode with frames not yet checkpointed, and the owner's connection sees
+    it. A planted trigger that calls `sqlcipher_export()` is refused on the
+    insert that would fire it. An unhardened control fires the same trigger
+    and exports the whole store into an attached file. `ATTACH` is refused.
+    A store with one corrupt page is refused before any write, and it is
+    left byte for byte unchanged with no journal beside it. An unhardened
+    control writes into the same file. A missing file is not created, and
+    a file the process cannot write is refused. The isolation tests cover
+    the read-write open in both directions. Each routed site has a
+    regression test that fails when the site goes back to a plain open:
+    `goose_carry_writes_the_store_through_hardened_open` and
+    `goose_session_is_imported_into_a_store_in_wal_use` (carried Goose
+    import), `test_trim_uses_hardened_opens_for_the_stored_database`
+    (OpenCode writer),
+    `test_trim_and_inject_read_the_stored_database_through_hardened_open`
+    (Goose writer),
+    `test_populate_database_with_credentials_uses_hardened_read_write_open`
+    (Cursor) and
+    `test_write_cookies_refuses_planted_unsafe_trigger_through_hardened_open`
+    (Chromium writer). The planted-trigger tests first check that the
+    engine is SQLCipher. On plain SQLite `sqlcipher_export` does not exist,
+    so a plain open would fail with the same error and the test could not
+    tell the two opens apart.
+
+  - Second condition, enforced by a tripwire (verified on Linux). The
+    rule is a property of a process, so `ah_foreign_sqlite::isolation`
+    keeps two process-global flags that are never reset.
+    `keyed_sqlite_connect_options` and `key_connection` declare the process
+    the holder of the history key. Every later foreign open in that process
+    fails with `KeyHolderProcess`. A process that has already opened a
+    foreign database cannot key a history connection: both helpers refuse
+    before the key reaches SQLite. Today no production process keys a
+    history connection, so the condition holds trivially.
+
+    The tripwire turns a violation into an error. It does not isolate the
+    processes. SDS3 must host the history store in a process that runs none
+    of the foreign readers above. Those readers run in the `ah` CLI, in the
+    recorder (`ah agent record` and `ah session-file`) and in the in-VM
+    local services. If the history store's process also discovers or
+    ingests agent sessions, those reads move to a child process. SDS3 must
+    also call `declare_history_key_holder` when it unwraps the key, not
+    only when it keys a connection. Two later milestones would put a foreign
+    read next to the key if they ran in the history store's process. SDS11
+    backfills from browser profiles, and SDS12 reads coding sessions from
+    agent stores. Their foreign reads run in a child process, or in a
+    process that writes only to the SDS4 sealed spool, which needs the
+    recipient's public key and not the history key.
+
+- Keyed SQLx options must disable statement logging. SQLx logs the text of
+  every statement (target `sqlx::query`), and the `PRAGMA key` text contains
+  the key. `keyed_sqlite_connect_options` turns logging off, and so does
+  `keyed_any_connect_options` for an `AnyPool` that keys in `after_connect`.
+  An `AnyPool` that uses `key_connection` must be built from
+  `keyed_any_connect_options`, because `key_connection` cannot see the
+  logging settings of the connection it is handed.
+  `test_sqlcipher_key_never_reaches_statement_logs` captures every tracing
+  event of both pool shapes and finds no key. Its control pool does log
+  statements, and there the key shows up. Removing
+  `disable_statement_logging()` from either helper makes the test fail
+  (falsifying mutations, 2026-10-20).
+- Build consequences. On Linux and Windows the build compiles OpenSSL from
+  source (`openssl-src`), so it needs perl. The Nix dev shell has it. The Nix
+  package builds get it through `nix/workspace-rust-platform.nix`. Windows
+  needs a native Windows perl (Strawberry Perl), because OpenSSL's MSVC
+  `Configure` refuses the MSYS perl that Git for Windows provides. In CI,
+  the composite action `.github/actions/setup-strawberry-perl` installs a
+  pinned Strawberry Perl portable zip and checks its SHA-256. It exports
+  `OPENSSL_SRC_PERL`, and `scripts/select-native-windows-perl-ci.ps1` then
+  verifies that perl is native. The runner images carry no perl. Every
+  Windows job that compiles `ah-local-db` runs the action:
+  `build-electron-windows`, `test-rust-windows`, and release
+  `build-windows-x64` and `build-windows-arm64`. Strawberry publishes no arm64
+  build, so arm64 runs the x64 perl under Windows 11's x64 emulation. That
+  works because perl only runs OpenSSL's `Configure`; the arm64 MSVC
+  toolchain does the compiling. The same requirement applies to **Windows
+  developers**. Every Cargo build of the workspace on Windows (`just`
+  recipes, `cargo build`, `cargo test`) fails without a native perl, and the
+  Reprobuild dev environment (`repro.nim`) does not provision one yet. Until
+  it does, a Windows developer installs Strawberry Perl and sets
+  `OPENSSL_SRC_PERL` to its `perl.exe` (or puts it ahead of Git's perl on
+  `PATH`). **The long-term fix is in Reprobuild's stdlib `perl` package**
+  (`repro_dsl_stdlib/packages/perl.nim`). Its only `tarball` realization is
+  the cpan source tree, whose executable is `Configure`, so this repository's
+  `defaultToolProvisioning "tarball"` cannot get a perl from it. A Windows
+  download realization of the Strawberry portable zip there would let
+  `repro.nim` declare `perl` for CI and developers alike and retire the
+  action. That defect is recorded in `reprobuild-specs/issues/`
+  (`2026-10-20-stdlib-perl-tarball-realization-is-a-source-tree-not-a-perl.md`).
+  Enabling
+  `openssl-sys/vendored` also moves the Linux `native-tls` users (the
+  `fastembed` model download) onto the same static OpenSSL. On macOS, setting
+  `OPENSSL_DIR` (or both `OPENSSL_LIB_DIR` and `OPENSSL_INCLUDE_DIR`) at build
+  time silently replaces CommonCrypto with a dynamically linked OpenSSL. The
+  provider assertion in `test_sqlcipher_engine_reports_platform_crypto_provider`
+  catches that.
 
 ### ☐ Encrypting `daemon.sqlite` (SDS3)
 
@@ -728,7 +1783,9 @@ Windows, Linux file storage and the removal of the fallback key are delivered
   through the trusted-application ACL. Any other same-user binary that asks
   triggers a visible prompt. Dev builds are re-signed on every build, so they
   use separate `-dev` items rather than training the user to click "Always
-  Allow".
+  Allow". An ad-hoc-signed install (a Nix build) is asked once per update for
+  the same reason; that is accepted, and bounded
+  ([Keystore prompts and updates](#keystore-prompts-and-updates)).
 
 ### Lockable history key
 
@@ -756,7 +1813,21 @@ continue while history is locked.
 File size, page count, WAL growth and write timing remain observable. They
 reveal how much history exists and when it changes, not what it says.
 
-### ☐ Filter language and advanced search in the history sidebar
+### ✓ Filter language and advanced search in the history sidebar
+
+> **Implementation status (2026-10-20):** implemented by milestones HSF1–HSF3
+> of `milestones/2026-10-18-History-Sidebar-Filters.milestones.org`: the
+> parser and the structured query edits (`webui/shared/src/lib/history-query.ts`,
+> `history-query-edit.ts`), completion (`history-completion.ts`), the REST
+> filters and facets of §7.1, and the sidebar components of §7.2. Browser
+> tests: `webui/e2e-tests/tests/history-sidebar-filters.spec.ts`. Esc in the
+> completion popup only closes it; the task page's own Esc shortcut (back to
+> the dashboard) does not also fire. The browser tests stub the history
+> endpoints and assert the exact parameters the sidebar sends; the server's
+> filtering is covered by the HSF2 tests against a real store. The full
+> `ah-rest-server` and `ah-local-db` package suites ran on 2026-10-20 with
+> AgentHarborFS snapshots and an ephemeral Postgres; the only failures were
+> pre-existing ones outside chat history (recorded in the milestone).
 
 The sidebar's `All | Coding | Chat` toggle filters on one dimension only.
 Browsing the history of a single account or provider needs filters on the
@@ -862,6 +1933,28 @@ Filters on plaintext routing columns (`kind`, `provider`, `account`,
 decryption. `model` and `has` are evaluated after decryption, on the rows
 that survive the other filters.
 
+The server (HSF2, §7.1) settles what the rules above leave open:
+
+- **`kind:chat` alone hides agent consultations.** The API kept its
+  existing default that `kind=chat` without `origin` lists human chats
+  only (§5), for backward compatibility. So the query `kind:chat` shows
+  human chats, and `kind:chat origin:human,ask` shows all chats. A query
+  without `kind:` is not affected.
+- **`origin` applies to coding sessions too.** It matches `origin_kind` on
+  every row; coding sessions are stored as `human`, so `origin:ask`
+  excludes them. (The pre-HSF2 code ignored `origin` for coding sessions.)
+- **Case.** Case-insensitive matching of `provider`, `account`, `profile`
+  and the `model` prefix folds ASCII letters only (SQLite's `LOWER`).
+  `model` is case-insensitive although the parser keeps its spelling.
+- **`has:attachments`** means a turn with an `*Attachment: …*` line (the
+  §3.4 convention for uploaded files) or a citation of kind `file`.
+- **Strict values.** An unknown `kind`, `origin` or `has` value, an empty
+  alternative, or a date that is not RFC 3339 is a 400 naming the
+  parameter; before HSF2 an unknown `kind` silently meant `all`.
+- **Profiles are browser profiles.** The `profiles` facet counts chat
+  sessions only. Coding sessions are stored with the synthetic
+  `profile_name` `coding`, which completion does not offer.
+
 #### Value completion
 
 ```text
@@ -921,7 +2014,17 @@ view survives a reload and can be bookmarked.
   keyboard, the panel and text staying in sync both ways, tag clicks adding a
   filter, the URL round-trip, and the removed toggle.
 
-### ☐ Moving history between devices (`ah chat-history export` / `import`)
+### ✓ Moving history between devices (`ah chat-history export` / `import`)
+
+**Implementation Status:** ✓ Implemented by HBR4
+([milestones/2026-10-18-History-Backfill-Robustness.milestones.org](../milestones/2026-10-18-History-Backfill-Robustness.milestones.org)).
+The format and the import rules are in
+`crates/ah-local-db/src/chat_history/bundle.rs`, the commands in
+`crates/ah-cli/src/chat_history_bundle_cmd.rs`, the vault facades in
+`crates/ah-vault/src/vault.rs` and the signature domain in
+`crates/ah-vault-crypto/src/sign.rs`. The command syntax is in
+[CLI/chat-history.md](CLI/chat-history.md). The end-to-end tests are in
+`crates/ah-cli/tests/chat_history_bundle_e2e.rs`.
 
 Backfill needs the user's signed-in browser sessions. With managed browser
 profiles synced through the credentials vault
@@ -933,40 +2036,190 @@ device's own history key, which never leaves its OS store. So rows cannot be
 copied between databases as they are.
 
 ```text
-ah chat-history export --to-device <device> [--service …] [--browser-profile …]
-                       [--since <RFC 3339>] --output <file.ahh>
+ah chat-history export [--to-device <label>] [--service …] [--browser-profile …]
+                       [--since <RFC 3339>] [--force] --output <file.ahh>
 ah chat-history import <file.ahh> [--dry-run] [--json]
 ```
 
-- **Recipient.** `--to-device` names an enrolled device of the vault. The
-  exporter takes the device's X25519 public key from the vault's device
-  registry, verified as for any vault wrap. A device that is not enrolled
-  cannot be a recipient. Nothing is exported unsealed, and there is no
-  passphrase mode.
-- **Bundle (`.ahh`).** The magic `AHH1`, a header (format version, source
-  device id, recipient device id, creation time, session count), and then
-  the body: each session's routing columns, its decrypted summary, payload
-  and source capture, zstd-compressed, then sealed with a fresh data key.
-  The data key is wrapped to the recipient with the vault's sealed-box wrap
-  (`ah-vault-crypto::wrap`), and the whole bundle is signed with the source
-  device's Ed25519 key. The bundle is safe to move over any channel (scp,
-  the server's blob storage).
-- **Import.**
-  1. Verify the signature against the source device's registered key.
-  2. Unwrap the data key with this device's private key.
-  3. Write each session through the same upsert path as a backfill: re-seal
-     under this device's history key, re-index, and apply the same precedence
-     rules. An entry with a newer `updated_at` replaces an older one. A
-     page-scraped copy never replaces a captured one.
-  4. Report inserted, updated and skipped counts.
-     Import is idempotent.
-- **Failure.** A bundle for another recipient, an unknown or revoked source
-  device, a bad signature, or a truncated body is rejected before anything is
-  written.
-- **Not a sync protocol.** One-way and explicit, for running a backfill
-  elsewhere. Continuous multi-device history sync is not specified here.
+- **Recipient: the vault, not a device.** The data key is wrapped to the
+  vault's **identity X25519 key**, and the bundle is signed with the vault's
+  **identity Ed25519 key**
+  ([Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md#key-hierarchy),
+  item 3). Their public keys are in `vault/umk.json`; the private keys are
+  wrapped under the UMK and are opened by the normal vault unlock (whichever
+  unlock path is configured; on a headless host `AH_VAULT_PASSPHRASE`). Any
+  device unlocked into the same vault can import a bundle; a device of
+  another vault cannot. Nothing is exported unsealed, and there is no
+  export-specific passphrase or sealing.
 
-Tests: a round trip between two devices of one test vault preserves turns,
-citations and source captures. Import into a third device fails. A
-tampered byte fails verification and writes nothing. Re-importing changes
-nothing. A captured row survives the import of a page-scraped copy.
+  **Why not per-device keys.** An earlier draft wrapped the data key to the
+  recipient device's X25519 key and signed with the source device's key.
+  Within one user's vault every enrolled device holds the UMK, and the UMK
+  unwraps the identity private keys, so a key wrapped to one device is no
+  more confidential than one wrapped to the vault. Device revocation rotates
+  the UMK. Per-device wrapping would therefore add no confidentiality, and it
+  needs a device registry that devices share and trust, which does not exist
+  yet: `vault/devices.json` is local, nothing syncs it, its records are never
+  verified, and no command enrolls a second device
+  ([issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org](../issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org)).
+  What vault-level keys lose is **source attribution**: a bundle proves that
+  a device of this vault wrote it, not which one. The device labels in the
+  header are informational only.
+
+  **Revocation.** UMK rotation keeps the identity keypairs
+  (`WrappedVault::rotate_umk`), and nothing rotates the identity keys. A
+  revoked device may have kept them, so it can still produce a bundle this
+  vault accepts, and still read bundles exported after its revocation. A
+  revoked-source rejection needs identity-key rotation, which is part of the
+  same issue.
+
+- **What is exported.** Human chat sessions (`origin_kind = human`,
+  `session_kind = chat`): the conversations a backfill captures, and any
+  other human chat in the same table. `ah ask` consultations made by an agent
+  (`agent_ask`) and coding sessions are left out: their `.ahr` paths refer to
+  the device that recorded them. `--service` (a provider, a comma-separated
+  list or `all`) and `--browser-profile` (a profile name or an account email,
+  or `all`) narrow the selection, and `--since` keeps sessions whose
+  `updated_at` is at or after the given time. An export that selects no
+  session fails and writes no file. A session that cannot be decrypted fails
+  the export rather than being left out.
+- **Bundle (`.ahh`).** All integers are big-endian.
+
+  | Offset    | Length | Field                                                                        |
+  | --------- | ------ | ---------------------------------------------------------------------------- |
+  | 0         | 4      | Magic `AHH1`                                                                 |
+  | 4         | 1      | Format version, `2` (HBR8: entries carry the account key; `1` before)        |
+  | 5         | 3      | Reserved, zero                                                               |
+  | 8         | 1      | `S`, the source device label's length (at most 128)                          |
+  | 9         | `S`    | Source device label (UTF-8, no control characters): the exporter's device id |
+  | 9+S       | 1      | `R`, the recipient device label's length (at most 128)                       |
+  | 10+S      | `R`    | Recipient device label (`--to-device`, or empty)                             |
+  | 10+S+R    | 32     | The vault identity X25519 public key the data key is wrapped to              |
+  | 42+S+R    | 32     | The vault identity Ed25519 public key that signed the bundle                 |
+  | 74+S+R    | 8      | Creation time, Unix milliseconds (`i64`)                                     |
+  | 82+S+R    | 4      | `N`, the number of entries (at least 1)                                      |
+  | 86+S+R    | 2      | `W`, the wrapped key's length (32 to 1024)                                   |
+  | 88+S+R    | `W`    | The data key wrapped with `ah-vault-crypto::wrap::wrap_to_recipient`         |
+  | `H`       | 8      | `L`, the body's length (`H` = 88+S+R+W, the end of the header)               |
+  | `H`+8     | `L`    | `N` entries, each a `u32` length and a sealed entry                          |
+  | `H`+8+`L` | 64     | Ed25519 signature                                                            |
+
+  The file ends exactly after the signature. Each sealed entry is the entry
+  JSON, zstd-compressed and sealed (`AHZ1` in the key-committing `AV\x01`
+  AEAD, XChaCha20-Poly1305) under a fresh random data key, with the AAD
+  `AH/chat-history/bundle-entry/v1` ‖ SHA-256(bytes 0..`H`) ‖ `u32` index, so
+  an entry cannot be moved to another position or another bundle. The
+  signature is the vault identity Ed25519 key's (`verify_strict`) over
+  `AH/chat-history/bundle/v1` ‖ SHA-256 of every byte before it. One entry is
+  at most 64 MiB uncompressed (the store's limit), and a bundle at most 2 GiB.
+
+  The entry JSON is the session in the form the store's upsert takes:
+  `sessionId`, `provider`, `profileName`, `providerConversationId`, `origin`,
+  `cipher`, `createdAt`, `updatedAt`, `payload` (the decrypted
+  [conversation payload](#34-conversation-payload-turns-citations-and-source-captures)
+  with its turns and citations) and `source` (the source capture, or null).
+  The summary is not carried: the upsert derives it from the payload.
+
+  **Format version 2** (✓ HBR8; Chat-History-Sync-State.md §4.1).
+  The entry JSON gains `accountKey` (`id:<provider account id>`, or
+  `archived:<n>` for an archive account of the one-time migration),
+  `accountEmail` (the account's label, or null) and `accountArchived`
+  (bool). The header layout is unchanged; the version byte is `2`. There
+  is no compatibility with version 1: such a bundle carries no account key
+  and is refused (`unsupported-version`). The operator's bundles are
+  exported again after their stores are migrated
+  ([Chat-History-Account-Key-Migration.md](Chat-History-Account-Key-Migration.md)
+  §3 step 11).
+
+  `--output` is written through a `0600` temporary file in the same directory
+  and a rename. An existing file is replaced only with `--force`. The bundle
+  is safe to move over any channel (scp, the server's blob storage).
+
+- **Import.** The bundle is checked completely before the store is opened:
+  1. Size (larger than 2 GiB: `too-large`, before reading), magic
+     (`not-a-bundle`), version (`unsupported-version`), then the structure:
+     every length against the bytes that remain, the label grammar, the
+     reserved bytes, entries that tile the body and match `N`, and the exact
+     length. Since HBR8 a version other than 2 is
+     `unsupported-version`. A short file is `truncated`, any other violation `malformed`.
+  2. The wrapped-to key is this vault's identity X25519 key, else
+     `wrong-recipient`.
+  3. The signer key is this vault's identity Ed25519 key, else
+     `unknown-source`.
+  4. The signature verifies, else `bad-signature`. Only now is the vault
+     unlocked (`vault-locked` if it cannot be), so a bundle of another vault
+     is rejected without asking for a passphrase.
+  5. The data key unwraps with the identity X25519 private key, else
+     `key-unwrap-failed`.
+  6. Every entry opens under its AAD, parses, is a human chat session with
+     valid times and a capture of its own provider, and is not a second entry
+     for the same session id or provider conversation, else `bad-entry`.
+     Since HBR8 it also carries an `accountKey` of its provider's
+     shape (Chat-History-Sync-State.md §4.1.2), and `accountArchived`
+     agrees with the key's form; a second entry for the same provider
+     conversation means the same provider, account key and conversation id
+     (bare for Gemini), whatever the profile, since two accounts' sessions
+     of one conversation id are two conversations.
+
+  The first failure is reported and nothing is written. Then each entry is
+  matched to a stored session as the upsert matches it (an alias resolved,
+  then the same provider and conversation id under the account rule,
+  whatever the profile; [Chat-History-Sync-State.md](Chat-History-Sync-State.md)
+  §6.4: the account email until HBR8, the account key after it), and
+  decided, for all entries before any write:
+  1. Nothing stored: **inserted**, with the entry's account recorded in
+     `chat_accounts` when the store has none (HBR8; the store's own label
+     is kept when it has one). But when another account's session holds
+     the entry's session id (and, until HBR8, its provider, profile and
+     conversation id), the entry cannot be inserted without overwriting
+     that session: **skipped, account-conflict**.
+  2. The stored session has a source capture and the entry has none (a
+     page-scraped copy): **skipped, kept-captured**. A page-scraped copy never
+     replaces a captured one.
+  3. The same payload (the store's keyed content hash), the same source
+     capture and the same times: **skipped, unchanged**.
+  4. The entry has a source capture and the stored session has none:
+     **updated**.
+  5. The entry's `updated_at` is not later than the stored one:
+     **skipped, older**. Equal times with different content keep the local
+     session.
+  6. Otherwise **updated**.
+
+  Inserted and updated entries are written through the same upsert as a
+  backfill, which re-seals them under this device's history key and
+  re-indexes them. A skipped entry is not written at all: its sealed blobs,
+  index rows and `last_synced_at` stay as they were, so importing the same
+  bundle again leaves the store byte-identical. `--dry-run` reports the
+  decisions and writes nothing. A write that fails part-way leaves the
+  entries before it written (`write-failed` names the session and how many
+  were written); importing again completes the rest. Import reports
+  inserted, updated and skipped counts (unchanged, older, kept-captured,
+  account-conflict) and each session's decision with its skip reason. It
+  does not touch the backfill cursors; a later
+  backfill on this device skips the captured conversations it received.
+
+- **Not a sync protocol.** One-way and explicit, for running a backfill
+  elsewhere. Importing an old bundle again is harmless (its sessions are
+  unchanged or older). Continuous multi-device history sync is not specified
+  here.
+
+Tests (`crates/ah-cli/tests/chat_history_bundle_e2e.rs`, real `ah` binary,
+real vaults and stores): a round trip between two devices of one test vault
+preserves turns, citations and source captures. Import on a device of another
+vault fails before any write, as does a bundle sealed to this vault but signed
+with another vault's key. A changed byte in each field class and a truncated
+bundle fail and write nothing; a unit test flips every byte. A re-import
+changes nothing, and a captured row survives the import of a page-scraped
+copy.
+
+HBR8: the same tests with format version 2, a round trip that
+preserves each session's account key, label and archive state, and the
+refusal of a version 1 bundle
+([Chat-History-Sync-State.md](Chat-History-Sync-State.md) §9 test 30).
+
+**Review note (2026-10-25).** Accounts are keyed by the provider's account
+id by operator decision ([Chat-History-Sync-State.md](Chat-History-Sync-State.md)
+§4.1). This page gains the planned format version 2 of the bundle, the
+`account-id-unavailable` and `account-changed` reasons in place of
+`account-unknown` and `account-email-changed`, the host error `-32007`,
+and the account columns of `chat_sessions`.

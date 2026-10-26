@@ -62,7 +62,7 @@ fn binary_version_status(binary: &str, version_args: &[&str]) -> String {
     if which::which(binary).is_err() {
         return "not_available".to_string();
     }
-    match std::process::Command::new(binary).args(version_args).output() {
+    match bounded_version_output(binary, version_args) {
         Ok(output) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let trimmed = stdout.trim();
@@ -179,11 +179,49 @@ async fn check_agent_authenticated(agent_id: &str) -> bool {
     }
 }
 
+/// How long each version probe in this module may take. A native binary
+/// answers in milliseconds and a Node-based CLI in a second or two on a cold
+/// cache; past this the probe is killed, with its process group.
+const VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Run `binary args…` bounded by [`VERSION_PROBE_TIMEOUT`]
+/// ([`ah_proc_contain::bounded_output::output_within`]). A probe that does not
+/// answer is killed and logged with the binary's name.
+fn bounded_version_output(
+    binary: &str,
+    args: &[&str],
+) -> Result<std::process::Output, ah_proc_contain::bounded_output::BoundedOutputError> {
+    use ah_proc_contain::bounded_output::{BoundedOutputError, output_within};
+
+    let mut command = std::process::Command::new(binary);
+    command.args(args);
+    let result = output_within(command, VERSION_PROBE_TIMEOUT);
+    if let Err(BoundedOutputError::TimedOut(limit)) = &result {
+        tracing::warn!(
+            binary,
+            ?args,
+            timeout_secs = limit.as_secs_f64(),
+            "`{binary} {}` did not answer within {}s and was killed; its version is unknown",
+            args.join(" "),
+            limit.as_secs_f64()
+        );
+    }
+    result
+}
+
 /// Get agent version if possible.
 async fn get_agent_version(binary: &str) -> Option<String> {
     // Try common version flags
     for flag in ["--version", "-v", "version"] {
-        if let Ok(output) = tokio::process::Command::new(binary).arg(flag).output().await {
+        let probe_binary = binary.to_string();
+        let output =
+            tokio::task::spawn_blocking(move || bounded_version_output(&probe_binary, &[flag]))
+                .await;
+        // A binary that hung on one flag is not asked again with the next.
+        if let Ok(Err(ah_proc_contain::bounded_output::BoundedOutputError::TimedOut(_))) = output {
+            return None;
+        }
+        if let Ok(Ok(output)) = output {
             if output.status.success() {
                 let version_str = String::from_utf8_lossy(&output.stdout);
                 if let Some(version) = extract_version_from_output(&version_str) {
@@ -408,6 +446,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_multiplexer_status_with_version() {
         let (avail, ver) = parse_multiplexer_status("available:3.4a");
         assert!(avail);
@@ -415,6 +454,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_multiplexer_status_without_version() {
         let (avail, ver) = parse_multiplexer_status("available");
         assert!(avail);
@@ -422,12 +462,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_multiplexer_status_not_available() {
         let (avail, _) = parse_multiplexer_status("not_available");
         assert!(!avail);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_display_name_for_multiplexer() {
         assert_eq!(display_name_for_multiplexer("tmux"), "tmux");
         assert_eq!(display_name_for_multiplexer("zellij"), "Zellij");
@@ -435,6 +477,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_version_from_output() {
         assert_eq!(
             extract_version_from_output("tmux 3.3a"),

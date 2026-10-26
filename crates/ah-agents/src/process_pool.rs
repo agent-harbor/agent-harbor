@@ -285,6 +285,7 @@ mod tests {
 
     /// Verifies new pool is empty with correct idle timeout.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_pool_creation() {
         let pool: ProcessPool<String, SharedAgentProcess> =
             ProcessPool::new(Duration::from_secs(300));
@@ -295,6 +296,7 @@ mod tests {
 
     /// Verifies process insertion and retrieval by key.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_insert_and_get() {
         let pool: ProcessPool<String, SharedAgentProcess> =
             ProcessPool::new(Duration::from_secs(300));
@@ -318,6 +320,7 @@ mod tests {
 
     /// Verifies process removal returns process and updates count.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_remove() {
         let pool: ProcessPool<String, SharedAgentProcess> =
             ProcessPool::new(Duration::from_secs(300));
@@ -339,6 +342,7 @@ mod tests {
 
     /// Verifies pool can manage multiple processes with different keys.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_multiple_processes() {
         let pool: ProcessPool<String, SharedAgentProcess> =
             ProcessPool::new(Duration::from_secs(300));
@@ -358,6 +362,7 @@ mod tests {
 
     /// Verifies inserting with same key replaces the process.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_replace_process() {
         let pool: ProcessPool<String, SharedAgentProcess> =
             ProcessPool::new(Duration::from_secs(300));
@@ -381,6 +386,7 @@ mod tests {
 
     /// Verifies cloned pool shares state with original.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_clone_shares_state() {
         let pool1: ProcessPool<String, SharedAgentProcess> =
             ProcessPool::new(Duration::from_secs(300));
@@ -406,6 +412,7 @@ mod tests {
 
     /// Verifies pool works with various key types (int, tuple).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_different_key_types() {
         // Test with integer keys
         let int_pool: ProcessPool<i32, SharedAgentProcess> =

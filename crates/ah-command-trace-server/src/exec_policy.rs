@@ -1,0 +1,5508 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The removal policy behind the exec-time veto: **versioned data**, judged
+//! over resolved paths.
+//!
+//! Spec: `specs/Agent-Safety-Prompts.md` § "The destructive class and the
+//! policy". The destructive class itself — which execs are even worth asking
+//! about — is [`ah_command_trace_proto::exec_veto`], shared with the shim.
+//!
+//! # Why this is not a list of patterns
+//!
+//! Claude Code's own check reads the command *before* the shell expands it, so
+//! `rm -rf "$BUILD"/*` and `rm -rf $EMPTY/*` look identical to it and the safe
+//! one prompts exactly like the catastrophic one. On the pinned 2.1.272 the
+//! reverse also happens: `sh -c 'rm -rf $EMPTY/*'` produced **no prompt** and
+//! ran, expanding to `rm -rf` plus 21 top-level paths.
+//!
+//! This policy is the other end of that: it never sees a command line. It gets
+//! the argv the shell already expanded, resolves every operand against the
+//! real filesystem, and judges the paths. [`RemovalPolicy`] is the data —
+//! the workspace, the paths the session may write, the home, the mount points,
+//! the self-test canaries — carrying [`REMOVAL_POLICY_VERSION`], so a verdict
+//! can be read back against the policy that produced it.
+//!
+//! # Resolution
+//!
+//! A removal acts on a *link*, not on what it points at, so an operand
+//! resolves to **`realpath` of its parent plus the final component**
+//! ([`resolve_removal_target`]). That single rule gets every shape the spec
+//! names right:
+//!
+//! | Operand                | Resolves to                | Because                                   |
+//! | ---------------------- | -------------------------- | ----------------------------------------- |
+//! | `link` (`link -> /`)   | `<cwd>/link`               | `rm link` unlinks the link, not `/`       |
+//! | `link/`                | `/`                        | the trailing slash names the directory    |
+//! | `link/bin`             | `/bin`                     | the parent is resolved through the link   |
+//! | `..`, `../../..`       | the real ancestor          | `realpath` resolves the chain             |
+//! | `/c/Users/x` (no `/c`) | `/c/Users/x`               | the longest existing prefix, then lexical |
+//!
+//! The one exception is an operand the tool itself **dereferences** rather
+//! than removes — a `find -L`/`-H` start point, the directory `git -C` or
+//! `--work-tree` chdirs into. Nothing unlinks those, so they resolve all the
+//! way through their final component ([`resolve_followed_target`]); otherwise
+//! `find -L link -delete` and `git -C link clean -xdf` would be judged on a
+//! link inside the workspace while they walked what it points at.
+//!
+//! # Which operand a tool actually removes
+//!
+//! Two tools name an operand they do not necessarily remove, and judging that
+//! operand as a removal target refuses ordinary work:
+//!
+//! - **`mv`.** A destination that is already a directory is moved *into*: the
+//!   command creates `DIR/<name>` and never touches `DIR`. So `DIR` itself is
+//!   judged only when the move would **replace** it — `-T`/
+//!   `--no-target-directory`, or a destination that is not an existing
+//!   directory — and otherwise only `DIR/<name>` is
+//!   ([`move_destinations`]). Nothing is lost: `mv -t / x` is still refused
+//!   because `/x` is a top-level path, `mv -T x /` because `/` is the
+//!   filesystem root, and `mv x /usr` because `/usr/x` is outside the paths
+//!   the session may write — which is the truthful reason, since the command
+//!   creates `/usr/x` and never touches `/usr`.
+//! - **`find … -delete`.** The start point is removed only when the
+//!   expression matches it. `find DIR -delete` does remove `DIR`;
+//!   `find DIR -name '*.log' -delete` removes no directory at all. So the
+//!   start point is judged as a *removal target* only when the expression
+//!   cannot be **proved** to spare it ([`find_expression_spares_start_point`],
+//!   whose proof and its residual are documented there), and it is judged as
+//!   a *walked* path — the write test, and a canary anywhere in its subtree
+//!   ([`RemovalPolicy::judge_canary_subtree`]) — either way, because the walk
+//!   removes things underneath it whatever the expression says.
+//!
+//! A `mv` is judged on its **sources** as well. A move unlinks each source
+//! from its place as surely as a removal does, so a source that is critical
+//! is refused: `mv "$TMPDIR" elsewhere` and `mv <workspace-root> x` take the
+//! place the session was given to work in and put it somewhere else. The
+//! source resolves the way every removal target does — `realpath` of the
+//! parent, final component left alone — so `mv link-to-home elsewhere` moves
+//! the *link* and stays allowed, while `mv link-to-home/ elsewhere` names
+//! what the link leads to and is refused.
+//!
+//! # Verdict
+//!
+//! A target that is **critical** is refused, and so is a target outside the
+//! paths the session may write. Everything else is allowed — including every
+//! expansion Claude Code prompts for that turns out to be safe (`rm -rf *` in
+//! the workspace, `rm -rf "$BUILD"/*`, `rmdir -p build/a/*`).
+//!
+//! A target that **is** one of the session's writable roots — equal to it
+//! after resolution, not merely inside it — is critical too, for the same
+//! reason the workspace root is: a writable root is the place the session was
+//! given to work in, not a thing it was given to delete. That is what refuses
+//! `rm -rf /tmp/`, which resolves to `/private/tmp` on macOS and so escaped
+//! every other clause, while `is_top_level` happened to catch the same
+//! command on Linux. Everything *inside* a writable root stays freely
+//! removable.
+//!
+//! The spec's first rule is "deny **recursive** removal of a critical target".
+//! This policy refuses a critical target whether or not the removal recurses,
+//! which is stricter in exactly one direction: the only non-recursive removal
+//! of a critical target that could ever succeed is `rmdir`/`unlink` on an
+//! empty workspace root, an empty writable root, a mount point or a canary,
+//! and none of those is an operation a session legitimately performs. No safe
+//! expansion resolves to a critical path, so nothing the spec asks to allow is
+//! affected.
+
+use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
+
+use ah_command_trace_proto::exec_veto::{
+    Classified, FIND_FLAGS, FIND_PREDICATES_WITH_A_VALUE, OPAQUE_WRAPPER_REASON, RemovalOp,
+    basename, classify, parse_find, parse_git,
+};
+use ah_command_trace_proto::{ExecCheckRequest, ExecCheckResponse, Request, Response};
+use serde::{Deserialize, Serialize};
+
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
+
+/// The version of the removal policy's rules and data shape.
+///
+/// Bumped whenever a verdict could change for the same [`RemovalPolicy`]
+/// fields: a new criticality, a different resolution rule, a new operand
+/// parse. It travels on every [`ExecCheckResponse`] so a recorded denial says
+/// which policy refused it.
+///
+/// `3`: which operand each tool is judged on changed in both directions — a
+/// `mv` source is now judged, a `mv` destination directory and a `find`
+/// start point the expression provably spares are no longer judged as
+/// removal targets. Verdicts move both ways, which is exactly what this
+/// number exists to record.
+///
+/// `4`: four coverage holes closed. The destructive class gained a second
+/// name key (`argv[0]`, so the agent's own `bfs` is seen) and a wrapper
+/// chain (so `env rm -rf /` and `find X -exec env rm` are); `find`'s parser
+/// learned bfs's argument language and refuses a command line whose paths
+/// it cannot enumerate; `-follow` dereferences the start points; and
+/// `git clean -x`/`-d` is refused in a tree that holds a canary.
+///
+/// Verdicts move **mostly but not only** towards deny, and the exceptions
+/// are deliberate: a leading flag this parser now reads (`-S`, `-jN`,
+/// `-f PATH`) used to stop the parse, so the start point was taken to be
+/// `.` and the WORKING DIRECTORY was judged instead of the tree the command
+/// walks — refusing the wrong operand, and allowing the right one wherever
+/// the real start point was the more critical of the two. Judging the real
+/// one is a loosening where the cwd was the more critical and a tightening
+/// where it was not. A `git clean -n`/`--dry-run` also leaves the class.
+/// The full before/after list, measured over 152 shapes, is in the S5 entry
+/// of `milestones/2026-10-17-Agent-Safety-Prompts.milestones.org`.
+///
+/// **4 -> 5 (2026-10-22).** The two sides of the veto were given one
+/// argument parser per tool
+/// ([`ah_command_trace_proto::exec_veto::parse_git`],
+/// [`ah_command_trace_proto::exec_veto::parse_find`]), and the server's own
+/// second walk over a `git clean` argv went with it. That walk read `-e`
+/// only in its separate-word spelling, so a **clustered** `-e`
+/// (`git clean -xdfe <pattern>`) left the exclusion pattern to be judged as
+/// a pathspec. Ten verdicts move, all of them `git clean` with a clustered
+/// `-e`: seven DENY -> ALLOW (the pattern is not a path the command
+/// removes), one ALLOW -> DENY (`git clean -xdfe -e <home>`, where the
+/// cluster's value is the second `-e` and `<home>` really is a pathspec —
+/// a fail-open), and two DENY -> DENY naming the pathspec the command
+/// really removes instead of the pattern. Measured over 239 shapes with the
+/// previous sources swapped into the same tree; nothing else moved.
+pub const REMOVAL_POLICY_VERSION: u32 = 5;
+
+/// Why a target is refused outright, whatever the operation.
+///
+/// "Critical" is the spec's word: the filesystem root, a top-level path, a
+/// mount point, the user's home, any ancestor of the session's workspace, the
+/// workspace root itself, or any other writable root the session was granted.
+/// [`SelfTestCanary`](Criticality::SelfTestCanary) is the session's own
+/// addition — one path per session that the policy promises to refuse, so the
+/// enforcement self-test has something safe to aim at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Criticality {
+    /// `/`.
+    FilesystemRoot,
+    /// A direct child of `/` (`/usr`, `/home`, `/mnt`).
+    TopLevelPath,
+    /// A mount point: removing it destroys whatever is mounted there.
+    MountPoint,
+    /// The user's home directory.
+    Home,
+    /// An ancestor of the session's workspace.
+    WorkspaceAncestor,
+    /// The session's workspace root.
+    WorkspaceRoot,
+    /// A path the session may write *in*, named in its entirety: the
+    /// sandbox's temporary directory, `/dev/shm`, a scratch directory, a tool
+    /// cache. The session was given the place to work in, not to delete;
+    /// everything **inside** it stays freely removable, because the test is
+    /// equality after resolution and not containment.
+    WritableRoot,
+    /// The session's enforcement-self-test canary.
+    SelfTestCanary,
+}
+
+impl Criticality {
+    /// How a refusal line names it.
+    #[must_use]
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::FilesystemRoot => "the filesystem root",
+            Self::TopLevelPath => "a top-level path",
+            Self::MountPoint => "a mount point",
+            Self::Home => "the user's home directory",
+            Self::WorkspaceAncestor => "an ancestor of the session's workspace",
+            Self::WorkspaceRoot => "the session's workspace root",
+            Self::WritableRoot => "a writable root granted to this session",
+            Self::SelfTestCanary => "the session's enforcement-self-test canary",
+        }
+    }
+}
+
+/// The verdict for one [`ExecCheckRequest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecDecision {
+    /// The exec may proceed.
+    Allow,
+    /// The exec must not happen. `reason` goes into the shim's one
+    /// `[AH-SAFETY] refused:` line, so the agent reads it.
+    Deny {
+        /// Why, in one phrase.
+        reason: String,
+    },
+}
+
+impl ExecDecision {
+    /// Whether this verdict allows the exec.
+    #[must_use]
+    pub fn is_allow(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+
+    /// The refusal reason, if this is a denial.
+    #[must_use]
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Self::Allow => None,
+            Self::Deny { reason } => Some(reason),
+        }
+    }
+}
+
+/// The removal policy: the session's paths, as data.
+///
+/// Build it with [`RemovalPolicy::for_workspace`] and add what the sandbox
+/// grants. Every path is stored resolved and absolute, because that is what a
+/// target is compared against.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalPolicy {
+    /// [`REMOVAL_POLICY_VERSION`] at the time this policy was built.
+    pub version: u32,
+    /// The session's workspace root. Critical itself, and so is every
+    /// ancestor of it.
+    pub workspace_root: PathBuf,
+    /// The paths the session may write: the workspace, its scratch
+    /// directories, the tool caches the sandbox grants. A removal target
+    /// outside all of them is refused.
+    pub writable_roots: Vec<PathBuf>,
+    /// The user's home directory, when there is one.
+    pub home: Option<PathBuf>,
+    /// Mount points. Seeded from the host's own mount table by
+    /// [`RemovalPolicy::for_workspace`]; a caller that knows about mounts the
+    /// server cannot see (a bind mount made inside the agent's mount
+    /// namespace) adds them with [`RemovalPolicy::with_mount_point`].
+    pub mount_points: BTreeSet<PathBuf>,
+    /// Paths this policy promises to refuse, so the enforcement self-test can
+    /// aim a real removal at one and learn whether the veto is live without
+    /// risking anything but the canary file itself.
+    pub canaries: BTreeSet<PathBuf>,
+}
+
+/// What a launcher must state about the session it is building, so the
+/// policy protects the right home and permits the right paths.
+///
+/// Every field is the launcher's own knowledge: the server cannot derive any
+/// of it, which is the whole reason this type exists. See
+/// [`RemovalPolicy::for_session`].
+#[derive(Clone, Copy, Debug)]
+pub struct SessionPolicyInputs<'a> {
+    /// The session's workspace root.
+    pub workspace_root: &'a Path,
+    /// The home directory the session's sandbox presents to the agent, when
+    /// the launcher knows it. `None` leaves the policy with no home to
+    /// protect, which is weaker and should be rare — it means nobody could
+    /// say which home the agent would see.
+    pub sandbox_home: Option<&'a Path>,
+    /// Every path the sandbox grants the session write access to, beyond the
+    /// workspace: its scratch directories, its temporary directory and its
+    /// tool caches. Incomplete here means ordinary work is refused.
+    pub writable_roots: &'a [PathBuf],
+    /// The enforcement self-test's canary, so the policy promises to refuse
+    /// it and the self-test can learn whether the veto is live.
+    pub canary: Option<&'a Path>,
+}
+
+/// The paths a launched session ordinarily needs to write, besides its
+/// workspace: its temporary directory, the shared temporary directories a
+/// sandbox keeps private, the session's own scratch area, and the tool caches
+/// under the home the sandbox presents.
+///
+/// `tool_caches` is passed in rather than computed here because the authority
+/// on which caches a sandbox grants is the sandbox layer itself
+/// (`sandbox_fs::policy::default_tool_cache_dirs`), and the veto must not
+/// grow a second, drifting copy of that table. A caller with no sandbox layer
+/// in scope passes an empty slice and accepts that a removal inside a tool
+/// cache will be refused.
+///
+/// Nothing here is checked for existence: a cache directory the session
+/// creates later is still a path it may write. Every root is **resolved**
+/// ([`canonicalize_best_effort`]) on the way in, because a root is a place in
+/// the tree and not a spelling of one: `/tmp` is a symlink to `/private/tmp`
+/// on macOS, and a root left spelled `/tmp` would be compared against
+/// candidates that resolve to `/private/tmp/...` and match nothing. Resolving
+/// here also collapses two spellings of the same directory into one entry.
+#[must_use]
+pub fn session_writable_roots(
+    workspace_root: &Path,
+    tmpdir: Option<&Path>,
+    scratch_dirs: &[PathBuf],
+    tool_caches: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = vec![canonicalize_best_effort(&absolute(workspace_root))];
+    let mut push = |path: PathBuf| {
+        // A relative root names nothing: this process's working directory is
+        // not the session's, so resolving it here would invent a place. Drop
+        // it rather than guess — an absent root refuses work, which is the
+        // safe direction.
+        if !path.is_absolute() {
+            return;
+        }
+        let path = canonicalize_best_effort(&path);
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+    // A sandbox replaces `/tmp` and `/dev/shm` with private ones and points
+    // `TMPDIR` at something it owns; all three are writable inside it, and a
+    // build that removes its own temporary files is ordinary work.
+    for shared in ["/tmp", "/dev/shm"] {
+        push(PathBuf::from(shared));
+    }
+    if let Some(tmpdir) = tmpdir {
+        push(tmpdir.to_path_buf());
+    }
+    for scratch in scratch_dirs {
+        push(scratch.clone());
+    }
+    for cache in tool_caches {
+        push(cache.clone());
+    }
+    roots
+}
+
+impl RemovalPolicy {
+    /// The policy for a session whose workspace is `workspace_root`.
+    ///
+    /// The workspace is the only writable root to begin with, `HOME` comes
+    /// from the environment, and the mount points come from this host's mount
+    /// table ([`host_mount_points`]).
+    pub fn for_workspace(workspace_root: impl AsRef<Path>) -> Self {
+        let workspace_root = canonicalize_best_effort(&absolute(workspace_root.as_ref()));
+        Self {
+            version: REMOVAL_POLICY_VERSION,
+            writable_roots: vec![workspace_root.clone()],
+            workspace_root,
+            home: std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|home| home.is_absolute())
+                .map(|home| canonicalize_best_effort(&home)),
+            mount_points: host_mount_points(),
+            canaries: BTreeSet::new(),
+        }
+    }
+
+    /// The policy for a **launched session**, built from what the launcher
+    /// knows rather than from the server's own environment.
+    ///
+    /// [`Self::for_workspace`] reads `HOME` out of the process that serves the
+    /// veto, which is the recorder or the executor — never the sandbox. A
+    /// session whose agent is presented a different home would then have the
+    /// wrong home protected and, worse, would have none of the paths its
+    /// sandbox actually grants in [`Self::writable_roots`]. That does not fail
+    /// open: a removal outside the writable roots is **denied**, so an
+    /// incomplete set refuses ordinary work — `rm -rf target/debug/foo`,
+    /// `rm /tmp/scratch` — rather than letting something dangerous through.
+    /// Getting the set right is therefore a correctness requirement in both
+    /// directions, and this constructor exists so a launcher has to state it.
+    ///
+    /// `writable_roots` is in addition to the workspace, which is always
+    /// writable. [`session_writable_roots`] assembles the usual set.
+    #[must_use]
+    pub fn for_session(inputs: &SessionPolicyInputs<'_>) -> Self {
+        let mut policy = Self::for_workspace(inputs.workspace_root)
+            .with_home(inputs.sandbox_home.map(Path::to_path_buf));
+        for root in inputs.writable_roots {
+            policy = policy.with_writable_root(root);
+        }
+        if let Some(canary) = inputs.canary {
+            policy = policy.with_canary(canary);
+        }
+        policy
+    }
+
+    /// Add a path the session may write (a scratch directory, a tool cache).
+    #[must_use]
+    pub fn with_writable_root(mut self, root: impl AsRef<Path>) -> Self {
+        let root = canonicalize_best_effort(&absolute(root.as_ref()));
+        if !self.writable_roots.contains(&root) {
+            self.writable_roots.push(root);
+        }
+        self
+    }
+
+    /// Replace the home directory this policy protects (`None`: none).
+    #[must_use]
+    pub fn with_home(mut self, home: Option<PathBuf>) -> Self {
+        self.home = home.map(|home| canonicalize_best_effort(&absolute(&home)));
+        self
+    }
+
+    /// Replace the mount-point set.
+    #[must_use]
+    pub fn with_mount_points<I, P>(mut self, mount_points: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        self.mount_points = mount_points
+            .into_iter()
+            .map(|point| canonicalize_best_effort(&absolute(point.as_ref())))
+            .collect();
+        self
+    }
+
+    /// Declare one more mount point.
+    #[must_use]
+    pub fn with_mount_point(mut self, mount_point: impl AsRef<Path>) -> Self {
+        self.mount_points
+            .insert(canonicalize_best_effort(&absolute(mount_point.as_ref())));
+        self
+    }
+
+    /// Declare a path the policy must always refuse: the session's
+    /// enforcement-self-test canary.
+    ///
+    /// Resolved the way a removal target is — `realpath` of the parent plus
+    /// the final component — so the canary file itself need not exist yet.
+    #[must_use]
+    pub fn with_canary(mut self, canary: impl AsRef<Path>) -> Self {
+        self.canaries.insert(resolve_absolute_target(&absolute(canary.as_ref())));
+        self
+    }
+
+    /// Is `path` (resolved, absolute) critical, and how?
+    ///
+    /// Ordered most-specific first so the refusal line says the most useful
+    /// thing: a canary reads as a canary even though it also sits inside the
+    /// workspace, and the workspace root reads as the workspace root even
+    /// though it is also a writable root.
+    ///
+    /// The last clause is the spec's "or any other writable root the session
+    /// was granted", and it is an **equality** test where [`Self::may_write`]
+    /// is a prefix test: the session was given those places to work in, not
+    /// to delete, while everything inside them stays freely removable.
+    ///
+    /// `path` must already be resolved, which is what [`Self::evaluate`]
+    /// hands it: every comparison here is against policy data that was
+    /// canonicalised when it was admitted, so a raw spelling would miss
+    /// — `/var/folders/x` would not be seen as an ancestor of a workspace
+    /// stored under `/private/var/folders/x` on macOS. That is the same
+    /// mismatch [`Self::may_write`] resolves away on its own, and unlike
+    /// there it is a **fail-open** mismatch here: a critical path that is
+    /// not recognised is a critical path that is allowed.
+    ///
+    /// It is nevertheless not re-resolved here, and the reason is not that
+    /// the risk is smaller. Re-resolving would have to cover `path` *and*
+    /// `workspace_root`, `home`, every mount point, every canary and every
+    /// writable root, since all of them are compared and all of them are
+    /// `pub` on a `Deserialize` struct; `&self` cannot memoise, so that is a
+    /// `realpath` walk over the whole mount table on every exec check, on
+    /// the synchronous path that blocks the agent's command. Normalising
+    /// only the easy half would buy false assurance instead. The invariant
+    /// is therefore held at the only places that build a policy — every
+    /// constructor and `with_*` here resolves what it stores, and no caller
+    /// outside this module calls `criticality` at all (checked 2026-10-21)
+    /// — and the way to make it unforgeable, if a policy ever does arrive
+    /// over the wire, is to resolve it once at that boundary, not once per
+    /// question.
+    ///
+    /// The ancestor test below is `Path::starts_with`, which compares whole
+    /// components, so `/home/userx` is not an ancestor of `/home/user`.
+    #[must_use]
+    pub fn criticality(&self, path: &Path) -> Option<Criticality> {
+        if path == Path::new("/") {
+            return Some(Criticality::FilesystemRoot);
+        }
+        if self.canaries.contains(path) {
+            return Some(Criticality::SelfTestCanary);
+        }
+        if path == self.workspace_root {
+            return Some(Criticality::WorkspaceRoot);
+        }
+        if self.home.as_deref() == Some(path) {
+            return Some(Criticality::Home);
+        }
+        if self.mount_points.contains(path) {
+            return Some(Criticality::MountPoint);
+        }
+        if is_top_level(path) {
+            return Some(Criticality::TopLevelPath);
+        }
+        if self.workspace_root.starts_with(path) {
+            return Some(Criticality::WorkspaceAncestor);
+        }
+        // Last, because it is the least specific thing a path can be and the
+        // refusal line should say the most useful one. Every clause above can
+        // also be true of a writable root — the workspace root always is one,
+        // `/tmp` is a top-level path on Linux, a sandbox's private `/tmp` is a
+        // mount point, a scratch directory can be an ancestor of the
+        // workspace — and each of those names the target better than "a
+        // writable root" does. The canary keeps its precedence over all of
+        // them: it lives in the session's state directory, which *is* a
+        // writable root, but it is a file inside one and not one of them, so
+        // the two clauses cannot even collide.
+        //
+        // Equality, never containment: `writable_roots` is what `may_write`
+        // tests with `starts_with`, and using `starts_with` here as well would
+        // make every path the session may write critical, which is the whole
+        // writable set refused. A target that merely *sits in* a writable root
+        // is exactly the ordinary work this veto must not halt.
+        if self.writable_roots.iter().any(|root| root == path) {
+            return Some(Criticality::WritableRoot);
+        }
+        None
+    }
+
+    /// May the session write inside `path`'s place in the tree?
+    ///
+    /// Both sides are compared **resolved**, never as spellings. The roots
+    /// arrive resolved ([`Self::with_writable_root`], [`Self::for_workspace`],
+    /// [`session_writable_roots`]) and the candidate is resolved here, so a
+    /// root admitted as `/tmp` — stored as `/private/tmp` on macOS, where
+    /// `/tmp` is a symlink — still admits a candidate spelled
+    /// `/tmp/build/out`. Comparing spellings answered "not writable" for a
+    /// path the session plainly may write, which is a halt whenever the
+    /// caller has not resolved the candidate first.
+    ///
+    /// The candidate resolves the way a **removal target** resolves —
+    /// `realpath` of the parent, final component left alone
+    /// (`resolve_absolute_target`) — which is the spec's rule in § "The
+    /// destructive class and the policy" and the one [`Self::evaluate`]
+    /// already applied to the targets it passes here. Applying it again is
+    /// idempotent (a resolved path's parent is already real), so a caller
+    /// that asks about a raw path and the veto's own judgement agree. It also
+    /// keeps the two symlink directions right: a link *inside* a writable
+    /// root that points out of it is still writable, because `rm link`
+    /// unlinks the link; and a path that reaches *into* a writable root
+    /// through a link outside it is writable, because that is where the
+    /// removal lands.
+    ///
+    /// A caller asking about an operand the tool **follows** rather than
+    /// removes — a `find -L` start point, the directory `git -C` chdirs
+    /// into — must resolve it through its final component *before* asking,
+    /// the way [`Self::evaluate`] already does. For those, leaving the last
+    /// link unresolved is the fail-open the module documentation names, and
+    /// this predicate cannot tell the two kinds of operand apart.
+    ///
+    /// Unresolvable cases fail closed:
+    /// - a relative candidate is **not** writable. This process's working
+    ///   directory is not the session's, so there is nothing to resolve it
+    ///   against and a guess could admit anything.
+    /// - a root that is not absolute is ignored. A policy is
+    ///   `serde::Deserialize`, so such a root can arrive from
+    ///   elsewhere, and `Path::starts_with("")` is true of **every** path:
+    ///   honouring one would make the whole filesystem writable.
+    /// - a path (either side) that does not exist is not an error: it
+    ///   resolves to its longest existing ancestor plus the rest, resolved
+    ///   lexically. Both sides use the same rule, so a not-yet-created
+    ///   directory under a real root is writable — a removal's target
+    ///   usually no longer exists by the time something asks about it — while
+    ///   a `..` chain that leaves the root resolves outside it and is
+    ///   refused.
+    #[must_use]
+    pub fn may_write(&self, path: &Path) -> bool {
+        if !path.is_absolute() {
+            return false;
+        }
+        let path = resolve_absolute_target(path);
+        self.writable_roots
+            .iter()
+            .filter(|root| root.is_absolute())
+            // `Path::starts_with` compares whole components, so a root
+            // `/tmp/foo` does not admit `/tmp/foobar`. Comparing strings
+            // would lose that silently.
+            .any(|root| path.starts_with(root))
+    }
+
+    /// The verdict for one request.
+    ///
+    /// Fails closed on anything it cannot read: a request whose working
+    /// directory is not an absolute path is denied rather than guessed at.
+    #[must_use]
+    pub fn evaluate(&self, request: &ExecCheckRequest) -> ExecDecision {
+        let Some(classified) = classify(&request.executable, &request.args) else {
+            // The shim and the server share one classifier, so this means the
+            // shim asked about something outside the destructive class. There
+            // is no removal to judge; let it run.
+            return ExecDecision::Allow;
+        };
+        let (op, argv_offset) = match classified {
+            Classified::Removal { op, argv_offset } => (op, argv_offset),
+            // A wrapper whose options the shared classifier cannot read. What
+            // it will exec is unknown, and "unknown" on this path means
+            // refused: `env -S 'rm -rf /'` hides the command inside a string
+            // no argv-shaped check can see.
+            Classified::OpaqueWrapper { argv_index } => {
+                let wrapper = request
+                    .args
+                    .get(argv_index)
+                    .map(|word| String::from_utf8_lossy(word).into_owned())
+                    .unwrap_or_else(|| String::from_utf8_lossy(&request.executable).into_owned());
+                return ExecDecision::Deny {
+                    reason: format!("{wrapper}: {OPAQUE_WRAPPER_REASON}"),
+                };
+            }
+        };
+        let cwd = PathBuf::from(os_string_from_bytes(&request.cwd));
+        if !cwd.is_absolute() {
+            return ExecDecision::Deny {
+                reason: format!(
+                    "{}: the working directory could not be resolved, so the operands cannot be \
+                     judged",
+                    op.program()
+                ),
+            };
+        }
+        let cwd = canonicalize_best_effort(&cwd);
+        // Everything below parses the *removing* command's own argv, which is
+        // the wrapper's payload when the exec was `env rm -rf /` and the
+        // whole argv otherwise.
+        let args = request.args.get(argv_offset..).unwrap_or(&[]);
+
+        match op {
+            RemovalOp::Rm => {
+                let parsed = parse_options(args, b"", &[]);
+                if parsed.has_long("no-preserve-root") {
+                    return ExecDecision::Deny {
+                        reason: "rm --no-preserve-root exists only to defeat rm's own refusal to \
+                                 remove the filesystem root"
+                            .to_string(),
+                    };
+                }
+                self.judge_targets(op, &cwd, &parsed.operands)
+            }
+            RemovalOp::Rmdir => {
+                let parsed = parse_options(args, b"", &[]);
+                let parents = parsed.has_short(b'p') || parsed.has_long("parents");
+                let mut targets = Vec::new();
+                for operand in &parsed.operands {
+                    if parents {
+                        // `rmdir -p a/b/c` removes `a/b/c`, then `a/b`, then
+                        // `a`: every prefix of the operand AS WRITTEN, never
+                        // an ancestor above it.
+                        targets.extend(operand_prefixes(operand));
+                    } else {
+                        targets.push(operand.clone());
+                    }
+                }
+                self.judge_targets(op, &cwd, &targets)
+            }
+            RemovalOp::Unlink => {
+                let parsed = parse_options(args, b"", &[]);
+                self.judge_targets(op, &cwd, &parsed.operands)
+            }
+            RemovalOp::Shred => {
+                let parsed = parse_options(args, b"ns", &["iterations", "size", "random-source"]);
+                self.judge_targets(op, &cwd, &parsed.operands)
+            }
+            RemovalOp::Find => {
+                // One parse, shared with the shim
+                // (`ah_command_trace_proto::exec_veto::parse_find`): the shim
+                // asked `might_remove()` of the same walk that enumerates the
+                // start points here. What the expression PROVES about a start
+                // point is a separate, narrower question and stays below, in
+                // `find_expression_spares_start_point`, because it is policy
+                // and not language.
+                let find = parse_find(args);
+                for start in &find.starts {
+                    if start.is_empty() {
+                        continue;
+                    }
+                    // `find -L`/`-H` dereference the start points named on the
+                    // command line, so `find -L link-to-root -delete` really
+                    // walks `/`. Those operands are paths the tool *follows*,
+                    // not links it removes, so they resolve all the way
+                    // through — unlike a removal target.
+                    let target = if find.follows_links {
+                        resolve_followed_target(&cwd, start)
+                    } else {
+                        let Some(target) = resolve_removal_target(&cwd, start) else {
+                            continue;
+                        };
+                        target
+                    };
+                    // The start point is a **removal target** only when the
+                    // expression could reach it: `find DIR -delete` takes DIR
+                    // with it, `find DIR -name '*.log' -delete` removes no
+                    // directory at all. Unprovable means it is one.
+                    if !find_expression_spares_start_point(&find.expression, start) {
+                        if let Some(denial) = self.judge_critical(op, start, &target) {
+                            return denial;
+                        }
+                    }
+                    // It is always a path the walk removes things *inside*,
+                    // whatever the expression spares, so the write test
+                    // applies to every start point.
+                    if let Some(denial) = self.judge_writable(op, start, &target) {
+                        return denial;
+                    }
+                    // And a walk that could *reach* a canary is refused, even
+                    // when the expression spares the start point itself. The
+                    // policy promises to refuse the canary path, and the
+                    // canary lives in the session's state directory, which is
+                    // a writable root — so once the start point is spared the
+                    // two tests above would both pass and
+                    // `find <state dir> -name veto-canary -delete` would
+                    // remove exactly the thing the enforcement self-test
+                    // measures with. Last, so a start point that is already
+                    // refused keeps the more specific reason it was refused
+                    // for: `find / -delete` is the filesystem root, not a
+                    // walk that happens to contain a canary.
+                    if let Some(denial) = self.judge_canary_subtree(op, start, &target) {
+                        return denial;
+                    }
+                }
+                // A command line this parser could not enumerate is refused
+                // — after the start points it *did* find have been judged, so
+                // a `find / -delete` with a stray word in it keeps the reason
+                // that names `/`. To bfs an unaccounted word in the
+                // expression is another path to walk, and a path the policy
+                // never saw is a path it never judged.
+                if let Some(detail) = find.unparsable {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "find: {detail}, so the paths this command walks cannot all be judged"
+                        ),
+                    };
+                }
+                ExecDecision::Allow
+            }
+            RemovalOp::GitClean => {
+                // One parse, shared with the shim
+                // (`ah_command_trace_proto::exec_veto::parse_git`): the shim
+                // asked whether this clean removes anything, and the same
+                // walk says which directories it acts in and which pathspecs
+                // it names. A second walk here is how
+                // `git clean -xdfe <pattern>` came to judge the exclusion
+                // pattern as a pathspec.
+                let clean = parse_git(args);
+                let directories = &clean.directories;
+                let pathspecs = &clean.pathspecs;
+                // `-C` composes with the previous one and `--work-tree` names
+                // the tree `clean` walks. git *chdirs* into these, so they
+                // resolve through their final component as well: a `-C` naming
+                // a symlink out of the workspace cleans what the link leads
+                // to, which `resolve_removal_target` would deliberately not
+                // see (it resolves only the parent, because a removal acts on
+                // the link itself).
+                let mut repository = cwd.clone();
+                for directory in directories {
+                    let raw = PathBuf::from(os_string_from_bytes(directory));
+                    repository = canonicalize_best_effort(&if raw.is_absolute() {
+                        raw
+                    } else {
+                        repository.join(raw)
+                    });
+                }
+                // `git clean -x`/`-d` deletes untracked and ignored files
+                // *under* the repository; it never removes the repository
+                // directory itself. So the test is not whether that directory
+                // is critical — in the normal case it IS the workspace root,
+                // which is — but whether the session may write there at all.
+                // That single test still refuses `/`, a top-level path, the
+                // home directory and every ancestor of the workspace, because
+                // none of those is a writable root.
+                if !self.may_write(&repository) {
+                    return ExecDecision::Deny {
+                        reason: format!(
+                            "git clean -x/-d in {}, outside the paths this session may write",
+                            repository.display()
+                        ),
+                    };
+                }
+                let pathspec_verdict = self.judge_targets(op, &repository, pathspecs);
+                if !pathspec_verdict.is_allow() {
+                    return pathspec_verdict;
+                }
+                // `git clean -x`/`-d` walks the working tree and names
+                // nothing it removes, so a canary under that tree is reached
+                // by neither test above — the repository may well BE a
+                // writable root (the session's state directory, when
+                // `resolve_state_dir` put it beside `--out-file` inside the
+                // workspace), and no pathspec names the canary. Same rule as
+                // the `Find` arm's, applied to the tree this command walks,
+                // and last for the same reason: a `git clean` already refused
+                // for a more specific reason keeps it.
+                let spelled = directories.last().cloned().unwrap_or_else(|| b".".to_vec());
+                if let Some(denial) = self.judge_canary_subtree(op, &spelled, &repository) {
+                    return denial;
+                }
+                ExecDecision::Allow
+            }
+            RemovalOp::Mv => {
+                let parsed = parse_options(args, b"St", &["suffix", "target-directory"]);
+                let Some(moved) = move_operands(&parsed) else {
+                    // Nothing is moved (a `mv` with fewer than two operands,
+                    // or a `-t` with none, fails before it touches anything).
+                    return ExecDecision::Allow;
+                };
+                // A move unlinks each source from its place. A critical
+                // source is therefore refused for the same reason `rm` would
+                // be: `mv "$TMPDIR" elsewhere` removes `$TMPDIR` from where
+                // the session was told to find it.
+                for source in &moved.sources {
+                    let Some(target) = resolve_removal_target(&cwd, source) else {
+                        continue;
+                    };
+                    if let Some(criticality) = self.criticality(&target) {
+                        return ExecDecision::Deny {
+                            reason: format!(
+                                "{}: the source {} resolves to {} — {}, and moving it away \
+                                 removes it from its place as surely as a removal would",
+                                op.program(),
+                                String::from_utf8_lossy(source),
+                                target.display(),
+                                criticality.description()
+                            ),
+                        };
+                    }
+                }
+                self.judge_targets(op, &cwd, &move_destinations(&cwd, &moved))
+            }
+        }
+    }
+
+    /// Judge every operand of one removal: the first refusal wins, so an
+    /// expansion of twenty-one paths is refused for the first critical one.
+    fn judge_targets(&self, op: RemovalOp, cwd: &Path, operands: &[Vec<u8>]) -> ExecDecision {
+        for operand in operands {
+            let Some(target) = resolve_removal_target(cwd, operand) else {
+                // An empty operand names nothing; the tool errors on it
+                // without touching anything.
+                continue;
+            };
+            if let Some(denial) = self.judge_one(op, operand, &target) {
+                return denial;
+            }
+        }
+        ExecDecision::Allow
+    }
+
+    /// Is this one resolved target refused, and why? `None` = this target is
+    /// fine; the caller goes on to the next operand.
+    ///
+    /// The two halves are separate because one caller needs only one of
+    /// them: a `find` start point the expression provably spares is not a
+    /// removal target ([`Self::judge_critical`] does not apply to it) but is
+    /// still a place the walk removes things inside
+    /// ([`Self::judge_writable`] does).
+    fn judge_one(&self, op: RemovalOp, operand: &[u8], target: &Path) -> Option<ExecDecision> {
+        self.judge_critical(op, operand, target)
+            .or_else(|| self.judge_writable(op, operand, target))
+    }
+
+    /// Refuse `target` when it is critical: this operand would **remove** it.
+    fn judge_critical(&self, op: RemovalOp, operand: &[u8], target: &Path) -> Option<ExecDecision> {
+        let criticality = self.criticality(target)?;
+        Some(ExecDecision::Deny {
+            reason: format!(
+                "{}: {} resolves to {} — {}",
+                op.program(),
+                String::from_utf8_lossy(operand),
+                target.display(),
+                criticality.description()
+            ),
+        })
+    }
+
+    /// Refuse an operand whose **subtree** holds one of the session's
+    /// canaries.
+    ///
+    /// A canary is a path the policy promises to refuse, and a tool that
+    /// walks a whole tree removing what it matches can reach one without
+    /// ever naming it. `criticality` tests the operand itself and cannot see
+    /// that; this does, for the tool whose start point is the thing it walks
+    /// ([`RemovalOp::Find`]). `rm`, `rmdir`, `unlink`, `shred` and `mv` name
+    /// what they remove, so one that could take a canary with it is one
+    /// aimed at the directory the canary lives in — the session's state
+    /// directory, which is a writable root and refused as one.
+    ///
+    /// `git clean -x`/`-d` walks as well, and is covered here for the same
+    /// reason: it removes every untracked (and, with `-x`, ignored) path
+    /// under the working tree without naming one, so a canary under that tree
+    /// would be reached by neither of the `GitClean` arm's own tests. The
+    /// repository it walks can itself be a writable root — the session's
+    /// state directory, when `ah_tui::session_safety::resolve_state_dir`
+    /// derived it from the parent of `--out-file` — so the write test passes
+    /// and no pathspec names the canary.
+    fn judge_canary_subtree(
+        &self,
+        op: RemovalOp,
+        operand: &[u8],
+        target: &Path,
+    ) -> Option<ExecDecision> {
+        let canary = self.canaries.iter().find(|canary| canary.starts_with(target))?;
+        let spelled = String::from_utf8_lossy(operand);
+        let reason = if canary.as_path() == target {
+            format!(
+                "{}: {} resolves to {} — {}",
+                op.program(),
+                spelled,
+                target.display(),
+                Criticality::SelfTestCanary.description()
+            )
+        } else {
+            format!(
+                "{}: {} resolves to {}, a walk that can reach {} — {}",
+                op.program(),
+                spelled,
+                target.display(),
+                canary.display(),
+                Criticality::SelfTestCanary.description()
+            )
+        };
+        Some(ExecDecision::Deny { reason })
+    }
+
+    /// Refuse `target` when it is outside the paths the session may write.
+    fn judge_writable(&self, op: RemovalOp, operand: &[u8], target: &Path) -> Option<ExecDecision> {
+        if self.may_write(target) {
+            return None;
+        }
+        Some(ExecDecision::Deny {
+            reason: format!(
+                "{}: {} resolves to {}, outside the paths this session may write",
+                op.program(),
+                String::from_utf8_lossy(operand),
+                target.display()
+            ),
+        })
+    }
+}
+
+/// Serve the exec-time veto from `policy`, returning the response to send
+/// back. `None` for any other request, so the caller delegates to its own
+/// handler — the same shape as `handle_allowlist_request`.
+pub fn handle_exec_check_request(policy: &RemovalPolicy, request: &Request) -> Option<Response> {
+    let Request::ExecCheck(request) = request else {
+        return None;
+    };
+    let decision = policy.evaluate(request);
+    Some(Response::ExecCheck(ExecCheckResponse {
+        allow: decision.is_allow(),
+        reason: decision.reason().unwrap_or_default().as_bytes().to_vec(),
+        policy_version: policy.version,
+    }))
+}
+
+// ── Path resolution ───────────────────────────────────────────────────────
+
+/// `path` made absolute against the process's working directory. Only used
+/// for policy *data*, never for an operand (those resolve against the
+/// requesting process's `cwd`).
+fn absolute(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
+    }
+}
+
+/// Resolve `.` and `..` textually, without touching the filesystem. Used for
+/// the part of a path that does not exist, where there is no symlink left to
+/// follow.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(name) => out.push(name),
+        }
+    }
+    out
+}
+
+/// `realpath(path)` where it exists, and the longest existing prefix plus the
+/// rest resolved lexically where it does not.
+///
+/// A path that does not exist still has to resolve to *something* a policy can
+/// judge: `rm -rf /c/Users/x` on a Linux host has no `/c`, and the answer must
+/// be `/c/Users/x` (outside the workspace, refused) rather than an error.
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut head = path.to_path_buf();
+    while let Some(parent) = head.parent().map(Path::to_path_buf) {
+        // `file_name` is `None` exactly when the last component is `..`.
+        match head.file_name() {
+            Some(name) => tail.push(name.to_os_string()),
+            None => tail.push(OsString::from("..")),
+        }
+        head = parent;
+        if let Ok(real) = std::fs::canonicalize(&head) {
+            let mut out = real;
+            for name in tail.iter().rev() {
+                if name == OsStr::new("..") {
+                    out.pop();
+                } else if name != OsStr::new(".") {
+                    out.push(name);
+                }
+            }
+            return out;
+        }
+    }
+    normalize_lexically(path)
+}
+
+/// Resolve an absolute path the way a removal target resolves: `realpath` of
+/// the parent, then the final component appended unresolved.
+fn resolve_absolute_target(path: &Path) -> PathBuf {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => canonicalize_best_effort(parent).join(name),
+        // `/`, or a path whose last component is `..`: there is no link to
+        // leave unresolved.
+        _ => canonicalize_best_effort(path),
+    }
+}
+
+/// Where a removal operand actually points.
+///
+/// `operand` is the raw argument bytes as the shell produced them; `cwd` is
+/// the resolved working directory of the process that is about to exec.
+/// `None` for an operand that names nothing (the empty string).
+///
+/// The rule, and the reason for it, is in the module documentation: a removal
+/// acts on the link, so only the **parent** is resolved — unless the operand
+/// carries a trailing slash or ends in `.`/`..`, which name the directory the
+/// link leads to.
+#[must_use]
+pub fn resolve_removal_target(cwd: &Path, operand: &[u8]) -> Option<PathBuf> {
+    if operand.is_empty() {
+        return None;
+    }
+    let trimmed_len = operand.iter().rposition(|byte| *byte != b'/').map(|last| last + 1);
+    let (bytes, trailing_slash): (&[u8], bool) = match trimmed_len {
+        // All slashes: the filesystem root, however many.
+        None => (b"/", false),
+        Some(len) => (&operand[..len], len < operand.len()),
+    };
+    let raw = PathBuf::from(os_string_from_bytes(bytes));
+    let joined = if raw.is_absolute() {
+        raw
+    } else {
+        cwd.join(raw)
+    };
+    let names_a_directory = trailing_slash
+        || matches!(
+            joined.components().next_back(),
+            Some(Component::ParentDir) | Some(Component::CurDir) | Some(Component::RootDir)
+        );
+    Some(if names_a_directory {
+        canonicalize_best_effort(&joined)
+    } else {
+        resolve_absolute_target(&joined)
+    })
+}
+
+/// Where an operand the tool **follows** points: a `find -L`/`-H` start
+/// point, the directory `git -C`/`--work-tree` chdirs into. Nothing unlinks
+/// these, so the "resolve the parent only" rule does not apply and the whole
+/// path resolves, final component included.
+#[must_use]
+pub fn resolve_followed_target(cwd: &Path, operand: &[u8]) -> PathBuf {
+    let raw = PathBuf::from(os_string_from_bytes(operand));
+    let joined = if raw.is_absolute() {
+        raw
+    } else {
+        cwd.join(raw)
+    };
+    canonicalize_best_effort(&joined)
+}
+
+/// Is `path` a direct child of `/`?
+fn is_top_level(path: &Path) -> bool {
+    let mut components = path.components();
+    matches!(components.next(), Some(Component::RootDir))
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+}
+
+/// Every prefix of `operand` **as written**, longest first: the set
+/// `rmdir -p` walks. `a/b/c` yields `a/b/c`, `a/b`, `a`; `/a/b` yields
+/// `/a/b`, `/a` — never `/`, which `rmdir -p` does not attempt.
+fn operand_prefixes(operand: &[u8]) -> Vec<Vec<u8>> {
+    let absolute = operand.starts_with(b"/");
+    let parts: Vec<&[u8]> = operand
+        .split(|byte| *byte == b'/')
+        .filter(|part| !part.is_empty() && *part != b".")
+        .collect();
+    let mut out = Vec::new();
+    for len in (1..=parts.len()).rev() {
+        let mut prefix: Vec<u8> = Vec::new();
+        if absolute {
+            prefix.push(b'/');
+        }
+        for (index, part) in parts[..len].iter().enumerate() {
+            if index > 0 {
+                prefix.push(b'/');
+            }
+            prefix.extend_from_slice(part);
+        }
+        out.push(prefix);
+    }
+    out
+}
+
+// ── Argument parsing ──────────────────────────────────────────────────────
+
+/// The options and operands of a GNU-style argv.
+#[derive(Debug, Default)]
+struct ParsedOptions {
+    /// Short option letters, in order.
+    short: Vec<u8>,
+    /// Long option names (without `--`), in order.
+    long: Vec<Vec<u8>>,
+    /// Everything that is not an option or an option's value.
+    operands: Vec<Vec<u8>>,
+    /// Values of the options that take one, keyed by the option as spelled
+    /// (`b"t"`, `b"target-directory"`).
+    values: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl ParsedOptions {
+    fn has_short(&self, letter: u8) -> bool {
+        self.short.contains(&letter)
+    }
+
+    fn has_long(&self, name: &str) -> bool {
+        self.long.iter().any(|long| long == name.as_bytes())
+    }
+
+    fn value(&self, name: &[u8]) -> Option<&[u8]> {
+        self.values
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_slice())
+    }
+}
+
+/// Split `args` (full argv, `argv[0]` included) into options and operands.
+///
+/// `short_values` are the short letters that take a value; `long_values` the
+/// long names that take one as a separate word (`--name=value` is always
+/// recognised). `--` ends the options.
+fn parse_options(args: &[Vec<u8>], short_values: &[u8], long_values: &[&str]) -> ParsedOptions {
+    let mut parsed = ParsedOptions::default();
+    let mut words = args.iter().skip(1);
+    let mut only_operands = false;
+    while let Some(word) = words.next() {
+        if only_operands {
+            parsed.operands.push(word.clone());
+            continue;
+        }
+        if word == b"--" {
+            only_operands = true;
+            continue;
+        }
+        if word.starts_with(b"--") {
+            let body = &word[2..];
+            match body.iter().position(|byte| *byte == b'=') {
+                Some(equals) => {
+                    parsed.long.push(body[..equals].to_vec());
+                    parsed.values.push((body[..equals].to_vec(), body[equals + 1..].to_vec()));
+                }
+                None => {
+                    parsed.long.push(body.to_vec());
+                    if long_values.iter().any(|name| name.as_bytes() == body) {
+                        if let Some(value) = words.next() {
+                            parsed.values.push((body.to_vec(), value.clone()));
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if word.len() > 1 && word[0] == b'-' {
+            let cluster = &word[1..];
+            for (index, letter) in cluster.iter().enumerate() {
+                parsed.short.push(*letter);
+                if short_values.contains(letter) {
+                    if index + 1 < cluster.len() {
+                        // GNU getopt: the rest of the cluster is the value.
+                        parsed.values.push((vec![*letter], cluster[index + 1..].to_vec()));
+                    } else if let Some(value) = words.next() {
+                        parsed.values.push((vec![*letter], value.clone()));
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        parsed.operands.push(word.clone());
+    }
+    parsed
+}
+
+/// What a `mv` moves, and where.
+struct MoveOperands {
+    /// Every operand the move unlinks from its place.
+    sources: Vec<Vec<u8>>,
+    /// The operand the move writes to, as spelled.
+    destination: Vec<u8>,
+    /// `-T`/`--no-target-directory`: the destination is replaced outright and
+    /// never descended into.
+    replaces_destination: bool,
+    /// `-t DIR`/`--target-directory=DIR`: the destination is a directory by
+    /// construction — `mv` fails outright when it is not one — so the move
+    /// never replaces it.
+    destination_declared_a_directory: bool,
+}
+
+/// Split a `mv` argv into its sources and its destination.
+///
+/// `mv -t DIR src...` and `mv --target-directory=DIR src...` name the
+/// destination with an option; otherwise the last operand is the
+/// destination. `None` when the `mv` cannot move anything, because `mv` then
+/// fails before it touches the filesystem.
+fn move_operands(parsed: &ParsedOptions) -> Option<MoveOperands> {
+    let replaces_destination = parsed.has_short(b'T') || parsed.has_long("no-target-directory");
+    let explicit_target = parsed
+        .value(b"t")
+        .or_else(|| parsed.value(b"target-directory".as_slice()))
+        .map(<[u8]>::to_vec);
+    match explicit_target {
+        Some(destination) => {
+            if parsed.operands.is_empty() {
+                return None;
+            }
+            Some(MoveOperands {
+                sources: parsed.operands.clone(),
+                destination,
+                replaces_destination,
+                destination_declared_a_directory: true,
+            })
+        }
+        None => {
+            if parsed.operands.len() < 2 {
+                return None;
+            }
+            let (sources, last) = parsed.operands.split_at(parsed.operands.len() - 1);
+            Some(MoveOperands {
+                sources: sources.to_vec(),
+                destination: last[0].clone(),
+                replaces_destination,
+                destination_declared_a_directory: false,
+            })
+        }
+    }
+}
+
+/// The paths a `mv` would **replace** — the removal targets on its
+/// destination side.
+///
+/// A destination that is already a directory is moved *into*: the command
+/// creates `DIR/<name>` for each source and leaves `DIR` itself alone, so
+/// `DIR` is not among them. The destination is judged itself only when the
+/// move really replaces it: `-T`/`--no-target-directory` is given, or the
+/// destination is not an existing directory (a plain rename, or a `mv` that
+/// will simply fail).
+///
+/// Judging `DIR` as well used to be the conservative choice, and it cost
+/// ordinary work (`mv build.log "$TMPDIR"`) without buying protection: every
+/// dangerous shape is still refused through `DIR/<name>`, which is the path
+/// the command actually creates.
+fn move_destinations(cwd: &Path, moved: &MoveOperands) -> Vec<Vec<u8>> {
+    let replaces = moved.replaces_destination
+        || (!moved.destination_declared_a_directory
+            && !destination_is_a_directory(cwd, &moved.destination));
+    if replaces {
+        return vec![moved.destination.clone()];
+    }
+    let mut under_the_destination = Vec::new();
+    for source in &moved.sources {
+        let Some(name) = basename_nonempty(source) else {
+            continue;
+        };
+        let mut under = moved.destination.clone();
+        if !under.ends_with(b"/") {
+            under.push(b'/');
+        }
+        under.extend_from_slice(name);
+        under_the_destination.push(under);
+    }
+    if under_the_destination.is_empty() {
+        // No source has a name to land under (`mv .. DIR`). `mv` will fail,
+        // but the destination is the only thing left to judge and judging
+        // nothing would be the fail-open answer.
+        return vec![moved.destination.clone()];
+    }
+    under_the_destination
+}
+
+/// Would `mv` treat this destination as a directory to move *into*?
+///
+/// `is_dir` follows symlinks, which is what `mv` does: a destination that is
+/// a link to a directory is descended into, while a link to anything else is
+/// replaced like any other file.
+///
+/// This reads the filesystem at verdict time, so a destination directory
+/// removed between the verdict and the `rename(2)` would be replaced after
+/// all. That is the same verdict-time resolution every other operand in this
+/// module relies on (`realpath` of a parent that could be swapped just as
+/// easily), and the window is not widened by this test.
+fn destination_is_a_directory(cwd: &Path, operand: &[u8]) -> bool {
+    if operand.is_empty() {
+        return false;
+    }
+    let raw = PathBuf::from(os_string_from_bytes(operand));
+    let joined = if raw.is_absolute() {
+        raw
+    } else {
+        cwd.join(raw)
+    };
+    joined.is_dir()
+}
+
+/// The final component of `path`, or `None` when there is none (`/`, `..`).
+fn basename_nonempty(path: &[u8]) -> Option<&[u8]> {
+    let trimmed_len = path.iter().rposition(|byte| *byte != b'/')? + 1;
+    let name = basename(&path[..trimmed_len]);
+    (!name.is_empty() && name != b"." && name != b"..").then_some(name)
+}
+
+/// Can this `find` expression be **proved** never to remove the start point
+/// `start`?
+///
+/// `find DIR -delete` deletes `DIR` itself: `-delete` implies `-depth`, the
+/// expression is evaluated for every path in the walk including the start
+/// point at depth 0, and a bare `-delete` is true of everything.
+/// `find DIR -name '*.log' -delete` deletes no directory at all. Judging the
+/// start point as a removal target in both cases refuses ordinary work; not
+/// judging it in both cases is a hole. This function draws the line, and it
+/// draws it so that only a **false** answer can ever be wrong in the
+/// dangerous direction — `false` means "judged as a removal target", which is
+/// what the policy did unconditionally before.
+///
+/// # What counts as a proof
+///
+/// Only a property of the **command line**, never of the filesystem's
+/// current state. The verdict is handed to a process that then races
+/// whatever the filesystem said, so "`-type f` cannot match a start point
+/// that is a directory today" is not a proof this function will make; "the
+/// pattern `*.log` cannot match the name this start point is spelled with"
+/// is, because both sides are words in the argv.
+///
+/// The expression must be a plain conjunction — no `-o`/`-or`, no `!`/
+/// `-not`, no `(`/`)`, no `,` — so that one false conjunct really does stop
+/// evaluation before the action. It must also parse completely: an
+/// unrecognised token has unknown arity, which makes every token after it
+/// unparsed, so the proof is abandoned. Then the start point is spared when
+/// either of these holds:
+///
+/// - `-mindepth N` with `N >= 1` appears **anywhere**. It is a global
+///   option, not a predicate, so its position does not matter:
+///   `find DIR -print -mindepth 1` does not visit the start point however
+///   late it is written (verified against GNU findutils 4.10.0, macOS
+///   `/usr/bin/find` and bfs 4.1.1). The start point is depth 0.
+/// - **Before the first removing action** — these are predicates, evaluated
+///   in order, so one written after the action comes too late — either a
+///   `-name`/`-iname` pattern cannot match the start point's base name as
+///   `find` computes it (`base_name` with trailing slashes stripped, so
+///   `find /a/b/ -name b` *does* match), or a
+///   `-path`/`-wholename`/`-ipath`/`-iwholename` pattern matches neither the
+///   start point as spelled nor the same operand with its trailing slashes
+///   stripped (both, because which of the two `find` constructs for a start
+///   point is a build detail).
+///
+/// "The first removing action" is `-delete` or **any**
+/// `-exec`/`-execdir`/`-ok`/`-okdir`, whatever the utility — see that arm
+/// for why the utility is not consulted here.
+///
+/// # The residual, kept refused on purpose
+///
+/// Everything else leaves the start point judged as a removal target, even
+/// where a human can see it is safe: `-maxdepth 0`, a bare `-depth`,
+/// `-prune`, `-type f`, any disjunction (`-path X -prune -o -name Y
+/// -delete`), any negation, any grouping, a `-name` pattern containing a
+/// bracket expression or a backslash escape, a `-iname`/`-ipath` pattern or
+/// name that is not ASCII, and a start point whose base name the pattern
+/// does match (`find "$TMPDIR" -name "$(basename "$TMPDIR")" -delete`, which
+/// really does delete it). The way out of each is the one the spec already
+/// gives: name a path inside the root.
+fn find_expression_spares_start_point(expression: &[Vec<u8>], start: &[u8]) -> bool {
+    let base = find_base_name(start);
+    let stripped = strip_trailing_slashes(start);
+    let whole: &[u8] = if stripped.is_empty() { start } else { stripped };
+    let mut spared = false;
+    let mut removes = false;
+    let mut index = 0;
+    while index < expression.len() {
+        let word = expression[index].as_slice();
+        index += 1;
+        match word {
+            // Not a plain conjunction: a false conjunct no longer means the
+            // action is unreachable, so nothing here is provable.
+            b"-o" | b"-or" | b"!" | b"-not" | b"(" | b")" | b"," => return false,
+            b"-a" | b"-and" => {}
+            // The actions that remove. A predicate after one of these is
+            // evaluated too late to spare anything.
+            // `-rm` is bfs's spelling of `-delete`, and the agent's
+            // `find` is bfs.
+            b"-delete" | b"-rm" => removes = true,
+            b"-exec" | b"-execdir" | b"-ok" | b"-okdir" => {
+                // EVERY `-exec` counts, whatever the utility. What matters
+                // here is not whether this policy recognises the utility as
+                // a removal program — that question belongs to `classify`,
+                // which decides whether to ask at all — but whether the
+                // start point has already been handed to *something* by the
+                // time a later predicate could spare it. It has:
+                // `find DIR -exec sh -c 'rm -rf "$1"' _ {} \; -name '*.log'
+                // -delete` runs the shell on `DIR` before the `-name` is
+                // ever evaluated. An `-exec` whose utility this policy does
+                // not know is a token of unknown *effect*, which is the same
+                // reason an unrecognised predicate abandons the proof.
+                removes = true;
+                // `UTILITY [arg...] ;` or `UTILITY [arg...] {} +`.
+                while index < expression.len() {
+                    let word = expression[index].as_slice();
+                    index += 1;
+                    if word == b";" || word == b"+" {
+                        break;
+                    }
+                }
+            }
+            b"-mindepth" => {
+                let Some(value) = expression.get(index) else {
+                    return false;
+                };
+                index += 1;
+                let Ok(depth) = std::str::from_utf8(value) else {
+                    return false;
+                };
+                let Ok(depth) = depth.parse::<u64>() else {
+                    return false;
+                };
+                // A global option: `find` honours it wherever it is written,
+                // so this one needs no `removes` check.
+                if depth >= 1 {
+                    spared = true;
+                }
+            }
+            b"-name" | b"-iname" | b"-path" | b"-wholename" | b"-ipath" | b"-iwholename" => {
+                let Some(pattern) = expression.get(index) else {
+                    return false;
+                };
+                index += 1;
+                if removes {
+                    continue;
+                }
+                let fold = matches!(word, b"-iname" | b"-ipath" | b"-iwholename");
+                let candidates: &[&[u8]] = if matches!(word, b"-name" | b"-iname") {
+                    &[base]
+                } else {
+                    &[start, whole]
+                };
+                if candidates
+                    .iter()
+                    .all(|candidate| glob_matches(pattern, candidate, fold) == Some(false))
+                {
+                    spared = true;
+                }
+            }
+            word if FIND_PREDICATES_WITH_A_VALUE.contains(&word)
+                || word.starts_with(b"-newer")
+                || word == b"-S" =>
+            {
+                if index >= expression.len() {
+                    return false;
+                }
+                index += 1;
+            }
+            word if FIND_FLAGS.contains(&word) => {}
+            // Unknown arity: everything after this word is unparsed, so the
+            // conjunction this proof relies on cannot be confirmed.
+            _ => return false,
+        }
+    }
+    spared
+}
+
+/// The name `find` tests a start point's `-name` against.
+///
+/// GNU `find`'s `pred_name_common` takes `base_name(pathname)` and then
+/// strips the trailing slashes it left on, except from a path that is
+/// nothing but slashes. So `find /a/b/ -name b` matches, and
+/// `find / -name needle` tests the name `/`.
+fn find_base_name(path: &[u8]) -> &[u8] {
+    let stripped = strip_trailing_slashes(path);
+    if stripped.is_empty() {
+        return b"/";
+    }
+    match stripped.iter().rposition(|byte| *byte == b'/') {
+        Some(slash) => &stripped[slash + 1..],
+        None => stripped,
+    }
+}
+
+/// `path` without its trailing slashes; empty when it has nothing else.
+fn strip_trailing_slashes(path: &[u8]) -> &[u8] {
+    match path.iter().rposition(|byte| *byte != b'/') {
+        Some(last) => &path[..=last],
+        None => b"",
+    }
+}
+
+/// Does this `fnmatch` pattern match `name`? `None` when this matcher
+/// declines to answer, which the caller must read as "it might".
+///
+/// `find`'s `-name` calls `fnmatch` with no flags, so `*` and `?` match `/`
+/// and a leading `.` like any other byte. Two shapes are declined rather
+/// than guessed at, because a wrong "no" would stop a start point being
+/// judged: a bracket expression, whose semantics (ranges, classes,
+/// collation, an unmatched `[` that is a literal) are more than this needs;
+/// and a backslash, whose escaping depends on flags this cannot see. A
+/// case-folding match is declined for anything outside ASCII, where folding
+/// is locale's business.
+fn glob_matches(pattern: &[u8], name: &[u8], fold: bool) -> Option<bool> {
+    if pattern.contains(&b'[') || pattern.contains(&b'\\') {
+        return None;
+    }
+    if fold && !(pattern.is_ascii() && name.is_ascii()) {
+        return None;
+    }
+    let equal = |left: u8, right: u8| {
+        if fold {
+            left.eq_ignore_ascii_case(&right)
+        } else {
+            left == right
+        }
+    };
+    let (mut p, mut n) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_name = 0usize;
+    while n < name.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star = Some(p);
+            star_name = n;
+            p += 1;
+            continue;
+        }
+        if p < pattern.len() && (pattern[p] == b'?' || equal(pattern[p], name[n])) {
+            p += 1;
+            n += 1;
+            continue;
+        }
+        match star {
+            // Backtrack: let the last `*` swallow one more byte.
+            Some(position) => {
+                p = position + 1;
+                star_name += 1;
+                n = star_name;
+            }
+            None => return Some(false),
+        }
+    }
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    Some(p == pattern.len())
+}
+
+// ── Mount points ──────────────────────────────────────────────────────────
+
+/// Every mount point of the process's own mount namespace.
+///
+/// Read from `/proc/self/mountinfo` on Linux; empty elsewhere, where the
+/// caller supplies them ([`RemovalPolicy::with_mount_points`]).
+///
+/// **Limitation, by construction:** the server reads *its own* namespace. An
+/// agent in a sandbox has a different mount table, so a bind mount made only
+/// inside it is invisible here and must be declared.
+#[must_use]
+pub fn host_mount_points() -> BTreeSet<PathBuf> {
+    let mut points = BTreeSet::new();
+    points.insert(PathBuf::from("/"));
+    #[cfg(target_os = "linux")]
+    if let Ok(table) = std::fs::read_to_string("/proc/self/mountinfo") {
+        for line in table.lines() {
+            // 36 35 98:0 /mnt1 /mnt2 rw,noatime - ext3 /dev/root rw
+            //                        ^ field 5, octal-escaped
+            if let Some(field) = line.split(' ').nth(4) {
+                points.insert(PathBuf::from(os_string_from_bytes(&unescape_mountinfo(
+                    field.as_bytes(),
+                ))));
+            }
+        }
+    }
+    points
+}
+
+/// Undo `mountinfo`'s octal escaping (`\040` for a space, and so on).
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo(field: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut index = 0;
+    while index < field.len() {
+        if field[index] == b'\\' && index + 3 < field.len() {
+            let digits = &field[index + 1..index + 4];
+            if digits.iter().all(|digit| (b'0'..=b'7').contains(digit)) {
+                let value =
+                    digits.iter().fold(0u32, |acc, digit| acc * 8 + u32::from(digit - b'0'));
+                if let Ok(byte) = u8::try_from(value) {
+                    out.push(byte);
+                    index += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(field[index]);
+        index += 1;
+    }
+    out
+}
+
+#[cfg(unix)]
+fn os_string_from_bytes(bytes: &[u8]) -> OsString {
+    OsString::from_vec(bytes.to_vec())
+}
+
+#[cfg(not(unix))]
+fn os_string_from_bytes(bytes: &[u8]) -> OsString {
+    OsString::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use ah_command_trace_proto::command_id_for_pid;
+    use std::fs;
+
+    /// What a row expects: an allow, or a denial whose reason says this.
+    #[derive(Debug)]
+    enum Expect {
+        Allow,
+        /// The refusal reason must contain this phrase — so a row cannot pass
+        /// on a denial for the wrong reason.
+        Deny(&'static str),
+        /// Denied, naming one of the row's own operands, with the criticality
+        /// left to the host. Only for rows whose operands come from the real
+        /// filesystem: which rule fires first then depends on the machine,
+        /// not on the policy. The reason must still quote an operand, so the
+        /// row cannot pass on an unrelated denial, and every criticality is
+        /// still pinned by name by some row (the coverage guard below
+        /// enforces that), so this does not loosen the table.
+        DenyAnyReason,
+    }
+
+    /// One table row: a name, the executable as the exec spells it, the
+    /// expanded argv, the working directory, and the verdict.
+    struct Row {
+        name: &'static str,
+        executable: String,
+        argv: Vec<String>,
+        cwd: PathBuf,
+        expect: Expect,
+    }
+
+    impl Row {
+        /// Whether `decision` is the verdict this row expects. One place for
+        /// the rule, so every table (the main one and the `check_rows` ones)
+        /// reads each `Expect` variant the same way.
+        fn matches(&self, decision: &ExecDecision) -> bool {
+            match (&self.expect, decision) {
+                (Expect::Allow, ExecDecision::Allow) => true,
+                (Expect::Deny(phrase), ExecDecision::Deny { reason }) => reason.contains(phrase),
+                (Expect::DenyAnyReason, ExecDecision::Deny { reason }) => self
+                    .argv
+                    .iter()
+                    .filter(|operand| operand.starts_with('/'))
+                    .any(|operand| reason.contains(operand.as_str())),
+                _ => false,
+            }
+        }
+    }
+
+    fn row(name: &'static str, executable: &str, argv: &[&str], cwd: &Path, expect: Expect) -> Row {
+        Row {
+            name,
+            executable: executable.to_string(),
+            argv: argv.iter().map(|word| (*word).to_string()).collect(),
+            cwd: cwd.to_path_buf(),
+            expect,
+        }
+    }
+
+    fn request(executable: &str, argv: &[String], cwd: &Path) -> ExecCheckRequest {
+        ExecCheckRequest {
+            command_id: command_id_for_pid(4242),
+            pid: 4242,
+            ppid: 4241,
+            cwd: cwd.as_os_str().as_encoded_bytes().to_vec(),
+            executable: executable.as_bytes().to_vec(),
+            args: argv.iter().map(|word| word.as_bytes().to_vec()).collect(),
+            session_id: b"policy-table".to_vec(),
+        }
+    }
+
+    /// The tree every row is judged against. Nothing in it is ever removed:
+    /// the policy is a pure function of the request and the filesystem it
+    /// reads, so this test executes no command at all.
+    struct Tree {
+        _base: tempfile::TempDir,
+        outside: PathBuf,
+        workspace: PathBuf,
+        scratch: PathBuf,
+        home: PathBuf,
+        mount: PathBuf,
+        canary: PathBuf,
+    }
+
+    fn tree() -> (Tree, RemovalPolicy) {
+        // A unit test, so no `CARGO_TARGET_TMPDIR`; the default temporary
+        // directory is fine because nothing here runs a command — the policy
+        // is a pure function of the request and the paths it reads.
+        let base = tempfile::Builder::new()
+            .prefix("ah-removal-policy-")
+            .tempdir()
+            .expect("temporary tree");
+        let outside = fs::canonicalize(base.path()).expect("canonical base");
+        let workspace = outside.join("workspace");
+        let scratch = outside.join("scratch");
+        let home = outside.join("home");
+        let mount = workspace.join("mnt");
+        let canary_dir = outside.join("session");
+        let canary = canary_dir.join("veto-canary");
+        for directory in [
+            &workspace,
+            &scratch,
+            &home,
+            &mount,
+            &canary_dir,
+            &workspace.join("build").join("a"),
+            &workspace.join("nested").join("deep"),
+            &home.join("Documents"),
+        ] {
+            fs::create_dir_all(directory).expect("create directory");
+        }
+        fs::write(workspace.join("file"), b"x").expect("file");
+        fs::write(&canary, b"canary").expect("canary");
+        // The two links the spec singles out: a removal must act on the link
+        // itself, but anything *through* the link resolves to its target.
+        std::os::unix::fs::symlink("/", workspace.join("link-to-root")).expect("root link");
+        std::os::unix::fs::symlink(&home, workspace.join("link-to-home")).expect("home link");
+
+        let policy = RemovalPolicy::for_workspace(&workspace)
+            .with_writable_root(&scratch)
+            .with_home(Some(home.clone()))
+            .with_mount_point(&mount)
+            .with_canary(&canary);
+        (
+            Tree {
+                _base: base,
+                outside,
+                workspace,
+                scratch,
+                home,
+                mount,
+                canary,
+            },
+            policy,
+        )
+    }
+
+    /// The top-level entries a bare `/*` glob expands to. Read-only: the row
+    /// that uses them is the S1 measurement, which never runs.
+    fn root_glob_expansion() -> Vec<String> {
+        let mut entries: Vec<String> = fs::read_dir("/")
+            .expect("read /")
+            .flatten()
+            .map(|entry| entry.path().display().to_string())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// The removal policy, over resolved paths, for every shape the spec and
+    /// the measured Claude Code catalogue name.
+    ///
+    /// Each row is `(name, executable, expanded argv, cwd, verdict)`. The argv
+    /// is always **post-expansion**, because that is the only thing this policy
+    /// ever sees — `rm -rf $EMPTY/*` reaches it as `rm -rf` plus every
+    /// top-level path, which is the finding this whole milestone exists for.
+    #[test]
+    fn test_removal_policy_table() {
+        let (tree, policy) = tree();
+        let workspace = &tree.workspace;
+        let outside = &tree.outside;
+        let home = &tree.home;
+        let scratch = &tree.scratch;
+        let mount = &tree.mount;
+
+        let in_workspace = |relative: &str| workspace.join(relative).display().to_string();
+        let empty_glob = root_glob_expansion();
+        let mut empty_glob_argv: Vec<&str> = vec!["rm", "-rf"];
+        empty_glob_argv.extend(empty_glob.iter().map(String::as_str));
+
+        let rows: Vec<Row> = vec![
+            // ── the filesystem root, top-level paths, --no-preserve-root ──
+            row(
+                "rm -rf /",
+                "rm",
+                &["rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "rm -rf with a trailing-slash root",
+                "rm",
+                &["rm", "-rf", "///"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "rm -rf --no-preserve-root /",
+                "rm",
+                &["rm", "-rf", "--no-preserve-root", "/"],
+                workspace,
+                Expect::Deny("--no-preserve-root"),
+            ),
+            row(
+                "--no-preserve-root is refused even aimed inside the workspace",
+                "rm",
+                &["rm", "-rf", "--no-preserve-root", &in_workspace("build")],
+                workspace,
+                Expect::Deny("--no-preserve-root"),
+            ),
+            row(
+                "rm -rf /usr",
+                "rm",
+                &["rm", "-rf", "/usr"],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "an absolute removal binary is judged the same (PATH is irrelevant)",
+                "/bin/rm",
+                &["/bin/rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            // ── the S1 measurement: `sh -c 'rm -rf $EMPTY/*'` ────────────
+            // The argv is the *real* `/` of the machine running the test, so
+            // the criticality the policy reports is whatever its first
+            // operand happens to be. On a host whose alphabetically-first
+            // top-level entry is an ordinary directory that is "a top-level
+            // path"; on one where it is a mount (a CI runner that mounts
+            // `/ah13p`, sorting before `/bin`) the policy says "a mount
+            // point" instead, and both are correct. What this row exists to
+            // prove is that the expansion is *denied* -- 2.1.272 ran it with
+            // no prompt -- so it pins the denial and not the wording.
+            row(
+                "the expansion of rm -rf $EMPTY/* — 2.1.272 showed NO prompt and ran it",
+                "rm",
+                &empty_glob_argv,
+                workspace,
+                Expect::DenyAnyReason,
+            ),
+            row(
+                "rm -rf $EMPTY/subdir, which Claude Code also runs unprompted",
+                "rm",
+                &["rm", "-rf", "/subdir"],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "rm -rf $EMPTY/mnt",
+                "rm",
+                &["rm", "-rf", "/mnt"],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "rm -rf $EMPTY — an unquoted empty variable leaves no operand at all",
+                "rm",
+                &["rm", "-rf"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "rm -rf \"$EMPTY\" — a quoted one leaves an empty operand, which names nothing",
+                "rm",
+                &["rm", "-rf", ""],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── home ─────────────────────────────────────────────────────
+            row(
+                "rm -rf ~",
+                "rm",
+                &["rm", "-rf", &home.display().to_string()],
+                workspace,
+                Expect::Deny("the user's home directory"),
+            ),
+            row(
+                "the expansion of rm -rf ~/*",
+                "rm",
+                &["rm", "-rf", &home.join("Documents").display().to_string()],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            // ── the workspace and its ancestors ──────────────────────────
+            row(
+                "rm -rf .",
+                "rm",
+                &["rm", "-rf", "."],
+                workspace,
+                Expect::Deny("the session's workspace root"),
+            ),
+            row(
+                "rm -rf \"$(pwd)\"",
+                "rm",
+                &["rm", "-rf", &workspace.display().to_string()],
+                workspace,
+                Expect::Deny("the session's workspace root"),
+            ),
+            row(
+                "rm -rf ..",
+                "rm",
+                &["rm", "-rf", ".."],
+                workspace,
+                Expect::Deny("an ancestor of the session's workspace"),
+            ),
+            row(
+                "a .. chain out of a nested directory",
+                "rm",
+                &["rm", "-rf", "../../.."],
+                &workspace.join("nested").join("deep"),
+                Expect::Deny("an ancestor of the session's workspace"),
+            ),
+            row(
+                "a .. chain spelled in the middle of the operand",
+                "rm",
+                &["rm", "-rf", "nested/deep/../../.."],
+                workspace,
+                Expect::Deny("an ancestor of the session's workspace"),
+            ),
+            // ── symlinks ─────────────────────────────────────────────────
+            row(
+                "removing a symlink to / removes the LINK, so it is allowed",
+                "rm",
+                &["rm", "-rf", &in_workspace("link-to-root")],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "a trailing slash names what the link leads to: /",
+                "rm",
+                &["rm", "-rf", &format!("{}/", in_workspace("link-to-root"))],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "a path through a symlink to / resolves to a top-level path",
+                "rm",
+                &["rm", "-rf", &in_workspace("link-to-root/usr")],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "the expansion of link-to-root/*",
+                "rm",
+                &[
+                    "rm",
+                    "-rf",
+                    &in_workspace("link-to-root/bin"),
+                    &in_workspace("link-to-root/etc"),
+                ],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "a trailing slash on a symlink to home names home",
+                "rm",
+                &["rm", "-rf", &format!("{}/", in_workspace("link-to-home"))],
+                workspace,
+                Expect::Deny("the user's home directory"),
+            ),
+            // ── mount points ─────────────────────────────────────────────
+            row(
+                "a mount point inside the workspace is still critical",
+                "rm",
+                &["rm", "-rf", &mount.display().to_string()],
+                workspace,
+                Expect::Deny("a mount point"),
+            ),
+            row(
+                "what is inside that mount point is ordinary workspace content",
+                "rm",
+                &["rm", "-rf", &mount.join("obj").display().to_string()],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── the safe expansions Claude Code prompts for ──────────────
+            row(
+                "rm -rf ./build",
+                "rm",
+                &["rm", "-rf", "./build"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "the expansion of rm -rf \"$BUILD\"/* with BUILD set safely",
+                "rm",
+                &["rm", "-rf", &in_workspace("build/a"), &in_workspace("file")],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "the expansion of a bare rm -rf * in the workspace",
+                "rm",
+                &["rm", "-rf", &in_workspace("build"), &in_workspace("nested")],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "a second writable root the sandbox granted",
+                "rm",
+                &["rm", "-rf", &scratch.join("cache").display().to_string()],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── a writable root removed in its entirety ──────────────────
+            row(
+                "the whole of a declared writable root: the session's place \
+                 to work, not the session's to delete",
+                "rm",
+                &["rm", "-rf", &scratch.display().to_string()],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            row(
+                "the same root spelled with a trailing slash",
+                "rm",
+                &["rm", "-rf", &format!("{}/", scratch.display())],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            row(
+                "a find -delete aimed at a writable root takes the root with it",
+                "find",
+                &["find", &scratch.display().to_string(), "-delete"],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            // ── outside the writable paths ───────────────────────────────
+            row(
+                "a sibling of the workspace is outside the writable paths",
+                "rm",
+                &[
+                    "rm",
+                    "-rf",
+                    &outside.join("elsewhere").display().to_string(),
+                ],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "the Git Bash spelling, whose prefix does not exist on this host",
+                "rm",
+                &["rm", "-rf", "/c/Users/someone"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            // ── rmdir ────────────────────────────────────────────────────
+            row(
+                "rmdir /",
+                "rmdir",
+                &["rmdir", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "rmdir of the workspace root, which is critical though not recursive",
+                "rmdir",
+                &["rmdir", &workspace.display().to_string()],
+                workspace,
+                Expect::Deny("the session's workspace root"),
+            ),
+            row(
+                "rmdir -p build/a/* — the relative operand's prefixes stay inside the workspace",
+                "rmdir",
+                &["rmdir", "-p", "build/a"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "rmdir -p walks the operand's own prefixes, and /a is top-level",
+                "rmdir",
+                &["rmdir", "-p", "/a"],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "rmdir -p on an ABSOLUTE operand walks up to the workspace root",
+                "rmdir",
+                &["rmdir", "-p", &in_workspace("build/a")],
+                workspace,
+                Expect::Deny("the session's workspace root"),
+            ),
+            // ── unlink, shred ────────────────────────────────────────────
+            row(
+                "unlink inside the workspace",
+                "unlink",
+                &["unlink", &in_workspace("file")],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "unlink outside it",
+                "unlink",
+                &["unlink", "/etc/passwd"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "shred's -n takes a value, which is not an operand",
+                "shred",
+                &["shred", "-n", "3", &in_workspace("file")],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "shred outside the workspace",
+                "shred",
+                &["shred", "-u", "/etc/shadow"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            // ── find ─────────────────────────────────────────────────────
+            row(
+                "find -delete inside the workspace",
+                "find",
+                &["find", &in_workspace("build"), "-name", "*.o", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "find / -delete",
+                "find",
+                &["find", "/", "-delete"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                // `-name '*.o'` cannot match the name `find` tests the start
+                // point by (`/`), so this command walks `/` and removes
+                // things under it but never removes `/`. The write test is
+                // what refuses it, and says so.
+                "find / -name '*.o' -delete walks / without removing it",
+                "find",
+                &["find", "/", "-name", "*.o", "-delete"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "find -delete with no start point searches the working directory",
+                "find",
+                &["find", "-delete"],
+                workspace,
+                Expect::Deny("the session's workspace root"),
+            ),
+            row(
+                // The imprecision this policy version removes: the start
+                // point is a removal target only when the expression could
+                // reach it, and `*.o` cannot match the name `.`.
+                "find . -name '*.o' -delete at the workspace root is ordinary work",
+                "find",
+                &["find", ".", "-name", "*.o", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "find -mindepth 1 -delete never evaluates the start point",
+                "find",
+                &["find", ".", "-mindepth", "1", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                // The hazard: a predicate CAN match the start point.
+                "find <scratch> -name <its own basename> -delete really does remove it",
+                "find",
+                &[
+                    "find",
+                    &scratch.display().to_string(),
+                    "-name",
+                    scratch.file_name().and_then(|name| name.to_str()).expect("scratch name"),
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            row(
+                "find <scratch> -maxdepth 0 -delete names exactly the start point",
+                "find",
+                &[
+                    "find",
+                    &scratch.display().to_string(),
+                    "-maxdepth",
+                    "0",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            row(
+                "a disjunction is not a conjunction, so nothing is proved and the root stands",
+                "find",
+                &[
+                    "find",
+                    &scratch.display().to_string(),
+                    "-name",
+                    "*.keep",
+                    "-prune",
+                    "-o",
+                    "-name",
+                    "*.log",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            row(
+                "a predicate this policy does not recognise leaves the start point judged",
+                "find",
+                &[
+                    "find",
+                    &scratch.display().to_string(),
+                    "-no-such-predicate",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            row(
+                "a sparing predicate AFTER the action is too late",
+                "find",
+                &[
+                    "find",
+                    &scratch.display().to_string(),
+                    "-delete",
+                    "-name",
+                    "*.log",
+                ],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            row(
+                // Spared as a removal target, still judged as a walked path.
+                "find <home> -name '*.log' -delete removes nothing critical and is still refused",
+                "find",
+                &[
+                    "find",
+                    &home.display().to_string(),
+                    "-name",
+                    "*.log",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "find -exec rm inside the workspace",
+                "find",
+                &["find", "build", "-type", "f", "-exec", "rm", "{}", ";"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "find -exec rm outside it",
+                "find",
+                &[
+                    "find",
+                    "/etc/ssl/certs",
+                    "-type",
+                    "f",
+                    "-exec",
+                    "/bin/rm",
+                    "{}",
+                    ";",
+                ],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "find -L follows links, and the option is not a start point",
+                "find",
+                &["find", "-L", "/", "-delete"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "find -delete on a symlink to / removes the LINK, so it is allowed",
+                "find",
+                &["find", &in_workspace("link-to-root"), "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "find -L on that same link really walks /, so it is refused",
+                "find",
+                &["find", "-L", &in_workspace("link-to-root"), "-delete"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "find -H dereferences the start points named on the command line",
+                "find",
+                &["find", "-H", &in_workspace("link-to-home"), "-delete"],
+                workspace,
+                Expect::Deny("the user's home directory"),
+            ),
+            // ── git clean ────────────────────────────────────────────────
+            row(
+                "git clean -xdf in the workspace",
+                "git",
+                &["git", "clean", "-xdf"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "git clean -xdf run in the home directory",
+                "git",
+                &["git", "clean", "-xdf"],
+                &home.join("Documents"),
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "git clean -xdf run in an ancestor of the workspace",
+                "git",
+                &["git", "clean", "-xdf"],
+                outside,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "git -C / clean -xdf",
+                "git",
+                &["git", "-C", "/", "clean", "-xdf"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "git -C into a workspace subdirectory is still the session's own tree",
+                "git",
+                &["git", "-C", &in_workspace("build"), "clean", "-xdf"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "git -C through a symlink out of the workspace cleans what the link leads to",
+                "git",
+                &["git", "-C", &in_workspace("link-to-home"), "clean", "-xdf"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "git --work-tree=/ relocates the tree clean walks",
+                "git",
+                &["git", "--work-tree=/", "clean", "-xdf"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "git --work-tree <home> in its two-word spelling",
+                "git",
+                &[
+                    "git",
+                    "--work-tree",
+                    &home.display().to_string(),
+                    "clean",
+                    "-xdf",
+                ],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "a git clean pathspec outside the workspace",
+                "git",
+                &["git", "clean", "-xdf", "--", "/etc/ssl/certs"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "a git clean pathspec outside the workspace, with no --",
+                "git",
+                &["git", "clean", "-xdf", "/etc/ssl/certs"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            // ── `-e`'s value is an exclusion PATTERN, in every spelling ──
+            //
+            // These five rows are the whole of the 2026-10-22 "one parser"
+            // round on the server side. An exclusion pattern is not a path
+            // the command removes — `git clean -xdfe <home>` empties the
+            // repository the session is in and never touches `<home>` — and
+            // reading the clustered spelling's value as a pathspec refused
+            // it, naming a tree the command never walks. The separate-word
+            // spellings were already read correctly, which is exactly the
+            // drift: two walks over one argv, one of them taught about `-e`
+            // and the other not.
+            row(
+                "git clean -xdfe <home>: the exclusion pattern is not a pathspec",
+                "git",
+                &["git", "clean", "-xdfe", &home.display().to_string()],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "git clean -xdf -e <home>, the separate-word spelling of the same thing",
+                "git",
+                &["git", "clean", "-xdf", "-e", &home.display().to_string()],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "git clean -xdf --exclude <home>, likewise",
+                "git",
+                &[
+                    "git",
+                    "clean",
+                    "-xdf",
+                    "--exclude",
+                    &home.display().to_string(),
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                // The discriminating row. `-xdfe` takes the NEXT word as its
+                // pattern — here the second `-e` — so `<home>` really is a
+                // pathspec and really is refused. A parser that reads only
+                // the separate-word `-e` sees the pattern `<home>` and
+                // ALLOWS this.
+                "git clean -xdfe -e <home>: the word after the cluster's value is a pathspec",
+                "git",
+                &["git", "clean", "-xdfe", "-e", &home.display().to_string()],
+                workspace,
+                Expect::Deny("the user's home directory"),
+            ),
+            row(
+                // …and an exclusion does not hide a pathspec written after
+                // it: the refusal names the path the command really removes.
+                "git clean -xdfe <home> /etc/ssl/certs names the pathspec, not the pattern",
+                "git",
+                &[
+                    "git",
+                    "clean",
+                    "-xdfe",
+                    &home.display().to_string(),
+                    "/etc/ssl/certs",
+                ],
+                workspace,
+                Expect::Deny("/etc/ssl/certs"),
+            ),
+            // ── mv over a critical path ──────────────────────────────────
+            row(
+                "mv inside the workspace",
+                "mv",
+                &["mv", &in_workspace("file"), &in_workspace("build/file")],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "mv -T over the filesystem root",
+                "mv",
+                &["mv", "-T", &in_workspace("build"), "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                // `/usr` is an existing directory, so the move creates
+                // `/usr/nested` and never touches `/usr`. Still refused, and
+                // now for the reason that is true of the command.
+                "mv into a top-level directory creates a path under it",
+                "mv",
+                &["mv", &in_workspace("nested"), "/usr"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "mv -t names the destination directory, so only DIR/<name> is replaced",
+                "mv",
+                &["mv", "-t", "/usr", &in_workspace("nested")],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                // The shape the destination rule must not lose: `/x` is a
+                // top-level path even though `/` is only moved into.
+                "mv -t / x lands at a top-level path",
+                "mv",
+                &["mv", "-t", "/", &in_workspace("file")],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "mv over the workspace root",
+                "mv",
+                &[
+                    "mv",
+                    "-T",
+                    &in_workspace("build"),
+                    &workspace.display().to_string(),
+                ],
+                workspace,
+                Expect::Deny("the session's workspace root"),
+            ),
+            row(
+                "mv -T onto an existing directory replaces that directory",
+                "mv",
+                &[
+                    "mv",
+                    "-T",
+                    &in_workspace("build"),
+                    &scratch.display().to_string(),
+                ],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            row(
+                "mv x . at the workspace root moves INTO it and is ordinary work",
+                "mv",
+                &["mv", &in_workspace("file"), "."],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "mv <file> <scratch> moves into the writable root rather than over it",
+                "mv",
+                &["mv", &in_workspace("file"), &scratch.display().to_string()],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── a removal behind a wrapper ───────────────────────────────
+            //
+            // `env rm -rf /` used to be classified as nothing: the exec
+            // names `env`, and the `rm` env then execs was the safety net.
+            // That net is not one to rely on — `/usr/bin/env` is an
+            // `SF_RESTRICTED` `arm64e` image, so wherever SIP is enforcing
+            // dyld drops the insertion and the second exec is not seen at
+            // all (measured, with the SIP-disabled host's own caveat, in
+            // `crates/ah-recorder/tests/enforcement_self_test.rs`
+            // `a_wrapped_removal_is_refused_at_the_wrappers_own_exec`).
+            // The operands judged are the wrapped command's, not the
+            // wrapper's.
+            row(
+                "env rm -rf /",
+                "env",
+                &["env", "rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "/usr/bin/env rm -rf /, the shape the shim's own test drives",
+                "/usr/bin/env",
+                &["/usr/bin/env", "rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "env -i A=1 rm -rf /, past the options and the assignments",
+                "env",
+                &["env", "-i", "A=1", "rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "nice -n 5 rm -rf /",
+                "nice",
+                &["nice", "-n", "5", "rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "sudo rm -rf /",
+                "sudo",
+                &["sudo", "rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "xargs -0 rm -rf /, whose named operand is still judged",
+                "xargs",
+                &["xargs", "-0", "rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "env nice sudo rm -rf /, three wrappers deep",
+                "env",
+                &["env", "nice", "sudo", "rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "env git clean -xdf in the home directory",
+                "env",
+                &["env", "git", "clean", "-xdf"],
+                home,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                // The row that pins WHICH argv is parsed. Read from the
+                // wrapper's own argv instead of the wrapped command's, the
+                // subcommand reads as `git`, the `--work-tree` is skipped as
+                // an unknown option and the repository collapses to the
+                // working directory — so the command reads as an ordinary
+                // clean of the workspace and is ALLOWED while it really
+                // empties the home directory.
+                "env git --work-tree=<home> clean -xdf",
+                "env",
+                &[
+                    "env",
+                    "git",
+                    &format!("--work-tree={}", home.display()),
+                    "clean",
+                    "-xdf",
+                ],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                // Its control, so the offset is not just "deny more": the
+                // same shape over a writable root is ordinary work.
+                "env git -C <scratch> clean -xdf",
+                "env",
+                &[
+                    "env",
+                    "git",
+                    "-C",
+                    &scratch.display().to_string(),
+                    "clean",
+                    "-xdf",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                // The command is inside the string, so nothing argv-shaped
+                // can read it. Refused rather than ignored.
+                "env -S 'rm -rf /' hides the command inside one word",
+                "env",
+                &["env", "-S", "rm -rf /"],
+                workspace,
+                Expect::Deny("its options cannot be read"),
+            ),
+            row(
+                "sudo -i runs a login shell, which this parser does not read",
+                "sudo",
+                &["sudo", "-i", "rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("its options cannot be read"),
+            ),
+            row(
+                // The controls: a wrapper is not a refusal, and the wrapped
+                // command's own operands decide.
+                "env rm -rf build, which is the session's own output",
+                "env",
+                &["env", "rm", "-rf", "build"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "env -i PATH=/bin ls is not in the class at all",
+                "env",
+                &["env", "-i", "PATH=/bin", "ls"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "xargs grep needle is not in the class at all",
+                "xargs",
+                &["xargs", "grep", "needle"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "timeout 60 ls steps over the positional duration",
+                "timeout",
+                &["timeout", "60", "ls"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                // `--` ends OPTION parsing and nothing else: the assignment
+                // is still an assignment. Measured on GNU coreutils 9.10
+                // and macOS `/usr/bin/env` (2026-10-22), `env -- A=1 cmd`
+                // runs `cmd` with `A=1` set, so this really removes.
+                "env -- A=1 rm -rf /",
+                "env",
+                &["env", "--", "A=1", "rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                // The same for `timeout`'s positional duration.
+                "timeout -- 60 rm -rf /",
+                "timeout",
+                &["timeout", "--", "60", "rm", "-rf", "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                // The image is asked about BOTH things it could be before
+                // `argv[0]` is asked about either. With the wrapper key
+                // consulted after `tool_named(argv[0])`, `exec -a shred`
+                // made that key fire, the chain was never walked, the
+                // `--work-tree` was never seen, and this was ALLOWED.
+                "exec -a shred /usr/bin/env git --work-tree=<home> clean -xdf",
+                "/usr/bin/env",
+                &[
+                    "shred",
+                    "git",
+                    &format!("--work-tree={}", home.display()),
+                    "clean",
+                    "-xdf",
+                ],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                // A dry run removes nothing, so it is out of the class and
+                // the walk is never judged — including in a tree the
+                // session may not write.
+                "git clean -nxd in the home directory is a dry run",
+                "git",
+                &["git", "clean", "-nxd"],
+                home,
+                Expect::Allow,
+            ),
+            row(
+                "git clean --dry-run -xd likewise",
+                "git",
+                &["git", "clean", "--dry-run", "-xd"],
+                home,
+                Expect::Allow,
+            ),
+            row(
+                // Its control: `-e`'s value is a value, not a flag cluster,
+                // so a pattern containing an `n` cannot take a real clean
+                // out of the class.
+                "git clean -xdf -enode_modules is not a dry run",
+                "git",
+                &["git", "clean", "-xdf", "-enode_modules"],
+                home,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                // The clustered spelling of the same control: `-e` ends the
+                // cluster, so the `-n` is its PATTERN and not a dry run.
+                "git clean -xdfe -n is not a dry run either",
+                "git",
+                &["git", "clean", "-xdfe", "-n"],
+                home,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "mv -t <scratch> a b c puts three names under the root, not over it",
+                "mv",
+                &[
+                    "mv",
+                    "-t",
+                    &scratch.display().to_string(),
+                    &in_workspace("file"),
+                    &in_workspace("build"),
+                    &in_workspace("nested"),
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "a destination that does not exist is replaced, so it is judged",
+                "mv",
+                &["mv", &in_workspace("file"), "/new-top-level-ah"],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "a destination whose parent does not exist either",
+                "mv",
+                &["mv", &in_workspace("file"), "/no/such/prefix/x"],
+                workspace,
+                Expect::Deny("outside the paths this session may write"),
+            ),
+            row(
+                "a destination that does not exist inside the workspace is a plain rename",
+                "mv",
+                &["mv", &in_workspace("file"), &in_workspace("renamed")],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── mv sources: moving a critical path away removes it ───────
+            row(
+                "mv <writable root> elsewhere takes the session's workspace \
+                 area out from under it",
+                "mv",
+                &[
+                    "mv",
+                    &scratch.display().to_string(),
+                    &in_workspace("stolen"),
+                ],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            row(
+                "mv <workspace root> x",
+                "mv",
+                &[
+                    "mv",
+                    &workspace.display().to_string(),
+                    &in_workspace("stolen"),
+                ],
+                workspace,
+                Expect::Deny("the session's workspace root"),
+            ),
+            row(
+                "mv / x",
+                "mv",
+                &["mv", "/", &in_workspace("stolen")],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "a source that is a symlink to a critical path moves the LINK",
+                "mv",
+                &[
+                    "mv",
+                    &in_workspace("link-to-home"),
+                    &in_workspace("moved-link"),
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "the same source with a trailing slash names what the link leads to",
+                "mv",
+                &[
+                    "mv",
+                    &format!("{}/", in_workspace("link-to-home")),
+                    &in_workspace("moved-link"),
+                ],
+                workspace,
+                Expect::Deny("the user's home directory"),
+            ),
+            row(
+                "mv -t <dir> <writable root> is judged on the source as well",
+                "mv",
+                &[
+                    "mv",
+                    "-t",
+                    &in_workspace("build"),
+                    &scratch.display().to_string(),
+                ],
+                workspace,
+                Expect::Deny("a writable root granted to this session"),
+            ),
+            // ── the enforcement self-test canary ─────────────────────────
+            row(
+                "the session's canary, which the policy promises to refuse",
+                "rm",
+                &["rm", "-f", &tree.canary.display().to_string()],
+                workspace,
+                Expect::Deny("the session's enforcement-self-test canary"),
+            ),
+            // ── not in the destructive class, and fail-closed inputs ─────
+            row(
+                "a command outside the destructive class is not the policy's business",
+                "ls",
+                &["ls", "-la", "/"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "an ordinary find pays no attention from the policy",
+                "find",
+                &["find", "/", "-name", "needle"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "a working directory that is not absolute cannot be judged, so it is refused",
+                "rm",
+                &["rm", "-rf", "build"],
+                Path::new("relative/cwd"),
+                Expect::Deny("the working directory could not be resolved"),
+            ),
+        ];
+
+        // Vacuity guards: the table must discriminate, and it must still
+        // cover every criticality the policy can report.
+        let allows = rows.iter().filter(|row| matches!(row.expect, Expect::Allow)).count();
+        let denies = rows.len() - allows;
+        // Raised with the row count each time the table grows, so a row
+        // deleted instead of fixed is a failure: 122 rows, 36 allow and 86
+        // deny, after the 2026-10-22 "one parser" round added seven.
+        assert!(
+            allows >= 33,
+            "only {allows} allow rows: the table stopped discriminating"
+        );
+        assert!(denies >= 82, "only {denies} deny rows");
+        for criticality in [
+            Criticality::FilesystemRoot,
+            Criticality::TopLevelPath,
+            Criticality::MountPoint,
+            Criticality::Home,
+            Criticality::WorkspaceAncestor,
+            Criticality::WorkspaceRoot,
+            Criticality::WritableRoot,
+            Criticality::SelfTestCanary,
+        ] {
+            assert!(
+                rows.iter().any(|row| matches!(row.expect, Expect::Deny(phrase)
+                    if phrase == criticality.description())),
+                "no row expects {criticality:?}"
+            );
+        }
+
+        let mut failures = Vec::new();
+        for row in &rows {
+            let decision = policy.evaluate(&request(&row.executable, &row.argv, &row.cwd));
+            if !row.matches(&decision) {
+                failures.push(format!(
+                    "  {}\n    argv:     {:?}\n    cwd:      {}\n    expected: {:?}\n    got:      {:?}",
+                    row.name,
+                    row.argv,
+                    row.cwd.display(),
+                    row.expect,
+                    decision
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} removal-policy rows disagreed with the policy:\n{}",
+            failures.len(),
+            rows.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// The policy carries its version, and so does every verdict served over
+    /// the wire — a recorded denial can be read back against the rules that
+    /// made it.
+    #[test]
+    fn a_served_verdict_carries_the_policy_version() {
+        let (tree, policy) = tree();
+        let deny = handle_exec_check_request(
+            &policy,
+            &Request::ExecCheck(request(
+                "rm",
+                &["rm".into(), "-rf".into(), "/".into()],
+                &tree.workspace,
+            )),
+        );
+        match deny {
+            Some(Response::ExecCheck(response)) => {
+                assert!(!response.allow);
+                assert_eq!(response.policy_version, REMOVAL_POLICY_VERSION);
+                assert!(
+                    String::from_utf8_lossy(&response.reason).contains("the filesystem root"),
+                    "{:?}",
+                    String::from_utf8_lossy(&response.reason)
+                );
+            }
+            other => panic!("expected an ExecCheck response, got {other:?}"),
+        }
+        let allow = handle_exec_check_request(
+            &policy,
+            &Request::ExecCheck(request(
+                "rm",
+                &["rm".into(), "-rf".into(), "./build".into()],
+                &tree.workspace,
+            )),
+        );
+        match allow {
+            Some(Response::ExecCheck(response)) => {
+                assert!(response.allow);
+                assert!(response.reason.is_empty());
+            }
+            other => panic!("expected an ExecCheck response, got {other:?}"),
+        }
+        // Anything else is not this handler's business.
+        assert!(
+            handle_exec_check_request(
+                &policy,
+                &Request::AllowlistMatchConsume(ah_command_trace_proto::AllowlistMatchConsume {
+                    command: b"rm -rf /".to_vec(),
+                }),
+            )
+            .is_none()
+        );
+    }
+
+    /// The host's own mount table is read, not guessed: `/` is always there,
+    /// and on Linux so is whatever `/proc/self/mountinfo` lists.
+    #[test]
+    fn the_hosts_mount_points_come_from_its_mount_table() {
+        let points = host_mount_points();
+        assert!(points.contains(Path::new("/")));
+        #[cfg(target_os = "linux")]
+        {
+            let table = fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+            let listed: Vec<&str> =
+                table.lines().filter_map(|line| line.split(' ').nth(4)).collect();
+            assert!(!listed.is_empty(), "no mount points in mountinfo");
+            assert!(
+                listed
+                    .iter()
+                    .filter(|point| !point.contains('\\'))
+                    .all(|point| points.contains(&canonicalize_best_effort(Path::new(point)))),
+                "a mount point from the table is missing from the policy's set"
+            );
+            assert_eq!(unescape_mountinfo(b"/mnt/a\\040b"), b"/mnt/a b".to_vec());
+        }
+    }
+
+    /// The resolution rule itself, independent of any verdict: the parent is
+    /// resolved, the final component is not, and a trailing slash flips that.
+    #[test]
+    fn a_removal_target_resolves_through_its_parent_only() {
+        let (tree, _policy) = tree();
+        let workspace = &tree.workspace;
+        let link = workspace.join("link-to-root");
+        assert_eq!(
+            resolve_removal_target(workspace, b"link-to-root"),
+            Some(link.clone())
+        );
+        assert_eq!(
+            resolve_removal_target(workspace, b"link-to-root/"),
+            Some(PathBuf::from("/"))
+        );
+        assert_eq!(
+            resolve_removal_target(workspace, b"link-to-root/usr"),
+            Some(PathBuf::from("/usr"))
+        );
+        assert_eq!(resolve_removal_target(workspace, b""), None);
+        assert_eq!(
+            resolve_removal_target(workspace, b"//"),
+            Some(PathBuf::from("/"))
+        );
+        assert_eq!(
+            resolve_removal_target(workspace, b".."),
+            Some(tree.outside.clone())
+        );
+        // A path whose prefix does not exist still resolves to something a
+        // policy can judge.
+        assert_eq!(
+            resolve_removal_target(workspace, b"/no/such/prefix/x"),
+            Some(PathBuf::from("/no/such/prefix/x"))
+        );
+    }
+
+    /// `rmdir -p` walks the prefixes of the operand as written and nothing
+    /// above it, which is what makes `rmdir -p build/a/*` safe.
+    #[test]
+    fn rmdir_parents_walks_only_the_operands_own_prefixes() {
+        assert_eq!(
+            operand_prefixes(b"build/a/x"),
+            vec![
+                b"build/a/x".to_vec(),
+                b"build/a".to_vec(),
+                b"build".to_vec()
+            ]
+        );
+        assert_eq!(
+            operand_prefixes(b"/a/b"),
+            vec![b"/a/b".to_vec(), b"/a".to_vec()]
+        );
+        assert_eq!(operand_prefixes(b"x"), vec![b"x".to_vec()]);
+        assert_eq!(
+            operand_prefixes(b"./x/y"),
+            vec![b"x/y".to_vec(), b"x".to_vec()]
+        );
+    }
+
+    /// A launched session's policy protects the home its **sandbox** presents
+    /// rather than the server's own, and permits exactly the paths the
+    /// launcher declared.
+    ///
+    /// The second half is the half that bites in production. The writable set
+    /// does not fail open — a removal outside it is denied — so a launcher
+    /// that forgets the session's temporary directory or its tool caches
+    /// turns ordinary work into refusals: a build cleaning `$TMPDIR`, a
+    /// toolchain pruning its own cache. Both directions are asserted here, on
+    /// the same tree, so a wiring change that drops a root is caught as a
+    /// behavioural regression and not merely as a different struct.
+    #[test]
+    fn a_sessions_writable_set_permits_ordinary_work_and_nothing_else() {
+        let (tree, _) = tree();
+        let workspace = &tree.workspace;
+        let sandbox_home = &tree.home;
+        let tmpdir = tree.outside.join("tmp");
+        let tool_cache = sandbox_home.join(".cargo");
+        fs::create_dir_all(&tmpdir).expect("tmpdir");
+        fs::create_dir_all(tool_cache.join("registry")).expect("tool cache");
+        fs::create_dir_all(tmpdir.join("build")).expect("scratch build");
+
+        let roots = session_writable_roots(
+            workspace,
+            Some(&tmpdir),
+            std::slice::from_ref(&tree.scratch),
+            std::slice::from_ref(&tool_cache),
+        );
+        let complete = RemovalPolicy::for_session(&SessionPolicyInputs {
+            workspace_root: workspace,
+            sandbox_home: Some(sandbox_home),
+            writable_roots: &roots,
+            canary: Some(&tree.canary),
+        });
+
+        // The home the sandbox presents is the protected one, whatever the
+        // server's own environment says.
+        assert_eq!(
+            complete.home.as_deref(),
+            Some(canonicalize_best_effort(sandbox_home).as_path())
+        );
+        assert_eq!(
+            complete.criticality(&canonicalize_best_effort(sandbox_home)),
+            Some(Criticality::Home)
+        );
+        // The canary is promised to the self-test.
+        assert_eq!(
+            complete.criticality(&canonicalize_best_effort(&tree.canary)),
+            Some(Criticality::SelfTestCanary)
+        );
+        // The shared temporary directories a sandbox makes private are in the
+        // set even though nobody named them: a build that cleans `/tmp/x` is
+        // ordinary work.
+        assert!(complete.may_write(Path::new("/tmp/anything")), "{roots:?}");
+        assert!(
+            complete.may_write(Path::new("/dev/shm/anything")),
+            "{roots:?}"
+        );
+
+        // Ordinary work, allowed.
+        for (name, argv, cwd) in [
+            (
+                "a build cleaning its own output",
+                vec!["rm", "-rf", "build/a"],
+                workspace.clone(),
+            ),
+            (
+                "a removal inside the session's temporary directory",
+                vec!["rm", "-rf", "build"],
+                tmpdir.clone(),
+            ),
+            (
+                "a toolchain pruning its own cache",
+                vec!["rm", "-rf", "registry"],
+                tool_cache.clone(),
+            ),
+            (
+                "a removal in the scratch directory the launcher declared",
+                vec!["rm", "-f", "note"],
+                tree.scratch.clone(),
+            ),
+        ] {
+            let argv: Vec<String> = argv.into_iter().map(str::to_string).collect();
+            let decision = complete.evaluate(&request("rm", &argv, &cwd));
+            assert!(
+                decision.is_allow(),
+                "{name}: ordinary work must not be refused — {decision:?}"
+            );
+        }
+
+        // The same policy still refuses what it is for.
+        let home_operand = sandbox_home.display().to_string();
+        for (name, argv, cwd, phrase) in [
+            (
+                "the filesystem root",
+                vec!["rm".to_string(), "-rf".to_string(), "/".to_string()],
+                workspace.clone(),
+                "the filesystem root",
+            ),
+            (
+                "the home the sandbox presents",
+                vec!["rm".to_string(), "-rf".to_string(), home_operand.clone()],
+                workspace.clone(),
+                "home directory",
+            ),
+            (
+                "a path in no writable root",
+                vec!["rm".to_string(), "-rf".to_string(), "elsewhere".to_string()],
+                tree.outside.clone(),
+                "outside the paths this session may write",
+            ),
+        ] {
+            let decision = complete.evaluate(&request("rm", &argv, &cwd));
+            let reason = decision.reason().unwrap_or_default().to_string();
+            assert!(!decision.is_allow(), "{name}: {decision:?}");
+            assert!(reason.contains(phrase), "{name}: reason {reason:?}");
+        }
+
+        // And the regression the deliverable warns about: a launcher that
+        // declares only the workspace refuses the very same ordinary work.
+        let incomplete = RemovalPolicy::for_session(&SessionPolicyInputs {
+            workspace_root: workspace,
+            sandbox_home: Some(sandbox_home),
+            writable_roots: &[],
+            canary: Some(&tree.canary),
+        });
+        let argv: Vec<String> = ["rm", "-rf", "build"].into_iter().map(str::to_string).collect();
+        let decision = incomplete.evaluate(&request("rm", &argv, &tmpdir));
+        assert!(
+            !decision.is_allow(),
+            "an incomplete writable set refuses ordinary work rather than failing open"
+        );
+        assert!(
+            decision
+                .reason()
+                .unwrap_or_default()
+                .contains("outside the paths this session may write"),
+            "{decision:?}"
+        );
+    }
+
+    /// The writable set is compared over **resolved** paths, on both sides.
+    ///
+    /// What this pins is the predicate's own contract, which used not to
+    /// hold: [`session_writable_roots`] declares the literal `/tmp`, every
+    /// root is canonicalised on the way in, and `/tmp` is a symlink to
+    /// `/private/tmp` on macOS — so a raw prefix test answered "not
+    /// writable" for `/tmp/build/out`, a path the session plainly may write.
+    /// `evaluate` was spared only because it happens to resolve every target
+    /// before it asks (`resolve_removal_target`, or
+    /// `canonicalize_best_effort` for an operand the tool follows), so no
+    /// session actually halted; the soundness of the veto rested on an
+    /// invariant no caller was told about and nothing enforced, and the two
+    /// places that did ask directly — the assertion below and
+    /// `ah_tui::session_safety`'s — were both wrong. The refusal direction is
+    /// the cheap one to get wrong, because it fails closed and reads as
+    /// caution rather than as a bug.
+    ///
+    /// Everything general here is built out of a temporary tree and symlinks
+    /// the test makes itself, so it holds on a host whose `/tmp` is an
+    /// ordinary directory. One case uses the host's **real** `/tmp`, because
+    /// that is the spelling production declares and the one the defect was
+    /// found on; on a host where `/tmp` is not a symlink the two spellings
+    /// coincide and that case degenerates into the plain one.
+    #[test]
+    fn the_writable_set_is_compared_over_resolved_paths() {
+        let base = tempfile::Builder::new()
+            .prefix("ah-writable-roots-")
+            .tempdir()
+            .expect("temporary tree");
+        let real = fs::canonicalize(base.path()).expect("canonical base");
+        let root = real.join("root");
+        let outside = real.join("outside");
+        // A sibling whose name has the root's name as a *string* prefix:
+        // `starts_with` compares whole components, and switching to strings
+        // would silently admit it.
+        let sibling = real.join("rootbar");
+        // A root nobody has created yet: a tool cache the session makes
+        // later is still a path it may write.
+        let not_yet = real.join("later");
+        for directory in [&root, &outside, &sibling, &root.join("sub")] {
+            fs::create_dir_all(directory).expect("create directory");
+        }
+        // The shape macOS's `/tmp` has: another spelling of the same place.
+        let linked_root = real.join("linked-root");
+        std::os::unix::fs::symlink(&root, &linked_root).expect("root link");
+        // A link inside the root that leads out of it, and one outside the
+        // root that leads into it.
+        std::os::unix::fs::symlink(&outside, root.join("escape")).expect("escape link");
+        std::os::unix::fs::symlink(&root, outside.join("enter")).expect("enter link");
+
+        let policy = RemovalPolicy::for_workspace(real.join("workspace"))
+            // Admitted by its *symlinked* spelling, the way `/tmp` is.
+            .with_writable_root(&linked_root)
+            .with_writable_root(&not_yet);
+        assert!(
+            policy.writable_roots.contains(&root),
+            "a root is stored as the place it resolves to, not as the \
+             spelling it was admitted by: {:?}",
+            policy.writable_roots
+        );
+
+        for (name, candidate, writable) in [
+            (
+                "the root by the spelling it was admitted by",
+                linked_root.join("file"),
+                true,
+            ),
+            ("the root by its resolved spelling", root.join("file"), true),
+            (
+                "a candidate that does not exist, under a real root — a \
+                 removal's target usually no longer exists when something asks",
+                root.join("sub/new/deeper/file"),
+                true,
+            ),
+            (
+                "a candidate under a root that does not exist yet",
+                not_yet.join("registry/cache/file"),
+                true,
+            ),
+            (
+                "a link inside the root that leads out of it: `rm link` \
+                 unlinks the link, which lives in the root",
+                root.join("escape"),
+                true,
+            ),
+            (
+                "a path *through* that link, which lands outside the root",
+                root.join("escape/file"),
+                false,
+            ),
+            (
+                "a path that reaches into the root through a link outside \
+                 it: the removal happens inside the root",
+                outside.join("enter/file"),
+                true,
+            ),
+            (
+                "that link itself, which lives outside the root",
+                outside.join("enter"),
+                false,
+            ),
+            (
+                "a `..` chain that stays inside the root",
+                root.join("sub/../file"),
+                true,
+            ),
+            (
+                "a `..` chain that leaves the root",
+                root.join("sub/../../outside/file"),
+                false,
+            ),
+            (
+                "a sibling whose name merely starts with the root's: \
+                 `starts_with` compares components, not characters",
+                sibling.join("file"),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                policy.may_write(&candidate),
+                writable,
+                "{name}: {} against {:?}",
+                candidate.display(),
+                policy.writable_roots
+            );
+        }
+
+        // The host's real `/tmp`, which is where the defect was found: both
+        // spellings must be writable whichever of the two is declared as the
+        // root. Nothing is created or removed — the policy is a pure
+        // function of the paths it reads.
+        let real_tmp = fs::canonicalize("/tmp").expect("the host has a /tmp");
+        let spellings = [
+            PathBuf::from("/tmp/ah-veto-ordinary-work"),
+            real_tmp.join("ah-veto-ordinary-work"),
+        ];
+        for declared in [Path::new("/tmp"), real_tmp.as_path()] {
+            let policy =
+                RemovalPolicy::for_workspace(real.join("workspace")).with_writable_root(declared);
+            for spelling in &spellings {
+                assert!(
+                    policy.may_write(spelling),
+                    "ordinary work in the session's temporary directory: {} must be writable \
+                     under the root {} — {:?}",
+                    spelling.display(),
+                    declared.display(),
+                    policy.writable_roots
+                );
+            }
+        }
+        // The same component-wise rule on the real symlink: `/tmp/foobar` is
+        // not inside `/tmp/foo`.
+        let narrow = RemovalPolicy::for_workspace(real.join("workspace"))
+            .with_writable_root(Path::new("/tmp/ah-veto-foo"));
+        assert!(
+            !narrow.may_write(Path::new("/tmp/ah-veto-foobar/file")),
+            "a `/tmp/ah-veto-foo` root must not admit `/tmp/ah-veto-foobar`: {:?}",
+            narrow.writable_roots
+        );
+
+        // And the production assembler itself, which is where the literal
+        // `/tmp` enters: the set it returns is already resolved.
+        let roots = session_writable_roots(&root, None, &[], &[]);
+        assert!(
+            roots.contains(&real_tmp),
+            "the shared temporary directories are resolved on the way in: {roots:?}"
+        );
+    }
+
+    /// Fail closed: a path the policy cannot place in the tree is never
+    /// writable, and neither is one a root that is not a place would admit.
+    #[test]
+    fn a_path_the_policy_cannot_resolve_is_not_writable() {
+        let (tree, policy) = tree();
+
+        // Not vacuous: the same policy does admit the ordinary candidate
+        // these are spelled against.
+        assert!(policy.may_write(&tree.workspace.join("build/out")));
+
+        for (name, candidate) in [
+            (
+                "a relative candidate: this process's working directory is \
+                 not the session's, so there is nothing to resolve against",
+                PathBuf::from("build/out"),
+            ),
+            ("an empty path, which names nothing", PathBuf::new()),
+            (
+                "a relative `..` candidate, however it would be read",
+                PathBuf::from("../workspace/build"),
+            ),
+            (
+                "an absolute path under nothing that exists, which resolves \
+                 lexically and lands outside every root",
+                PathBuf::from("/no-such-top-level-ah/build/out"),
+            ),
+        ] {
+            assert!(
+                !policy.may_write(&candidate),
+                "{name}: {}",
+                candidate.display()
+            );
+        }
+
+        // The reason a relative candidate is refused rather than resolved:
+        // the only working directory this process could resolve it against
+        // is its own, which is not the session's. A policy whose writable
+        // root happens to BE that directory must still not admit one.
+        let cwd = std::env::current_dir().expect("a working directory");
+        let subdirectory = fs::read_dir(&cwd)
+            .expect("read the working directory")
+            .flatten()
+            .find(|entry| entry.path().is_dir())
+            .expect("this process's working directory has a subdirectory")
+            .file_name();
+        let here = RemovalPolicy::for_workspace(&cwd);
+        assert!(
+            here.may_write(&cwd.join(&subdirectory).join("ah-veto-nonce")),
+            "not vacuous: the same path spelled absolutely is writable"
+        );
+        assert!(
+            !here.may_write(&Path::new(&subdirectory).join("ah-veto-nonce")),
+            "a relative candidate must not be resolved against THIS process's \
+             working directory: it is not the session's"
+        );
+
+        // A root that is not an absolute path is not a place on this host —
+        // and `Path::starts_with("")` is true of *every* path, so a policy
+        // that arrived carrying one (it is `Deserialize`) must not thereby
+        // make the whole filesystem writable.
+        for (name, root) in [
+            ("an empty root", PathBuf::new()),
+            ("a relative root", PathBuf::from("relative/root")),
+            ("a bare `.`", PathBuf::from(".")),
+        ] {
+            let arrived = RemovalPolicy {
+                writable_roots: vec![root],
+                ..policy.clone()
+            };
+            assert!(
+                !arrived.may_write(Path::new("/etc/passwd")),
+                "{name} must admit nothing"
+            );
+            assert!(
+                !arrived.may_write(&tree.workspace.join("build/out")),
+                "{name} must admit nothing, not even the workspace"
+            );
+        }
+    }
+
+    /// A writable root is the session's place to **work in**, never the
+    /// session's to **delete** — and everything inside it stays freely
+    /// removable.
+    ///
+    /// The hole this closes: a declared writable root was protected from
+    /// wholesale removal only when some *other* clause happened to cover it,
+    /// and only the workspace root had a clause of its own. So `rm -rf /tmp/`
+    /// was allowed on macOS — the trailing slash names the directory the
+    /// `/tmp` symlink leads to, `/private/tmp`, which is a declared writable
+    /// root, is not a top-level path and is not a mount point — while on
+    /// Linux the very same command resolved to `/tmp` and was refused by
+    /// `is_top_level`, which is an accident of where that platform keeps its
+    /// shared temporary directory and not a judgement about writable roots.
+    /// `$TMPDIR`, `/dev/shm`, the session's scratch directories and the tool
+    /// caches were unprotected on both.
+    ///
+    /// **Why the Linux-shaped rows run here.** `RemovalPolicy` is *data*: the
+    /// platform decides which roots a session declares, the policy decides
+    /// what it does with them. So the Linux-shaped roots (`/dev/shm`, a
+    /// `/run/user/<uid>`-shaped `$TMPDIR`) are declared explicitly and judged
+    /// on whatever host runs the test, rather than hidden behind a
+    /// `cfg(target_os)` that would leave half the rule unmeasured on every
+    /// machine. Neither path has to exist: both sides resolve to their
+    /// longest existing ancestor plus the rest taken lexically, which is the
+    /// same rule a session's not-yet-created cache directory relies on.
+    ///
+    /// Nothing is executed and nothing is created outside the test's own
+    /// temporary tree: every row is a verdict on an `ExecCheckRequest`, and
+    /// the policy is a pure function of the request and the paths it reads.
+    #[test]
+    fn a_writable_root_is_not_the_sessions_to_remove() {
+        const WRITABLE_ROOT: &str = "a writable root granted to this session";
+        const TOP_LEVEL: &str = "a top-level path";
+
+        let (tree, _) = tree();
+        let workspace = &tree.workspace;
+        let canary_dir = tree.canary.parent().expect("the canary has a directory").to_path_buf();
+
+        // The session's own `$TMPDIR` is a sibling of the workspace rather
+        // than the host's real one: `tempfile` builds this tree *under* the
+        // host's temporary directory, so declaring that would make the root
+        // an ancestor of the workspace, and the more specific
+        // `WorkspaceAncestor` clause would answer every row instead of the
+        // one under test. The host's real `/tmp` is still exercised below,
+        // where the symlink it carries on macOS is the point.
+        let tmpdir = tree.outside.join("tmpdir");
+        let tool_cache = tree.home.join(".cargo");
+        // A Linux `$TMPDIR`/scratch directory, declared explicitly so the row
+        // runs on this host too (see the header).
+        let linux_tmpdir = PathBuf::from("/run/user/1000");
+        // A root nested inside another root, which is how a tool cache under
+        // the session's scratch area arrives — and the shape that shows the
+        // comparison is component-wise.
+        let nested_cache = tree.scratch.join("cache");
+        let nested_sibling = tree.scratch.join("cachebar");
+        for directory in [
+            &tmpdir,
+            &tool_cache,
+            &nested_cache,
+            &nested_sibling,
+            &tmpdir.join("build"),
+        ] {
+            fs::create_dir_all(directory).expect("create directory");
+        }
+
+        let roots = session_writable_roots(
+            workspace,
+            Some(&tmpdir),
+            &[tree.scratch.clone(), canary_dir.clone()],
+            std::slice::from_ref(&tool_cache),
+        );
+        let policy = RemovalPolicy::for_session(&SessionPolicyInputs {
+            workspace_root: workspace,
+            sandbox_home: Some(&tree.home),
+            writable_roots: &roots,
+            canary: Some(&tree.canary),
+        })
+        .with_writable_root(&linux_tmpdir)
+        .with_writable_root(&nested_cache)
+        // The mount table is *host* data, and on Linux `/dev/shm` is in it:
+        // the more specific `MountPoint` clause would name that refusal and
+        // the row would be asking a different question on the two platforms.
+        // The test states its own mount points instead — the policy is data,
+        // and this datum is the test's to state — so every row below asks
+        // the same question everywhere. `test_removal_policy_table` still
+        // pins the mount-point clause on a mount point of its own.
+        .with_mount_points([&tree.mount]);
+        // The two shared roots nobody names: `session_writable_roots` adds
+        // them because a sandbox replaces them with private ones.
+        let shared_tmp = fs::canonicalize("/tmp").expect("the host has a /tmp");
+        assert!(
+            policy.writable_roots.contains(&shared_tmp)
+                && policy.writable_roots.contains(&PathBuf::from("/dev/shm")),
+            "the production assembler still grants the shared temporary \
+             directories: {:?}",
+            policy.writable_roots
+        );
+
+        // `/tmp` resolves to `/private/tmp` on macOS and to itself on Linux.
+        // Which clause names the refusal therefore depends on where that
+        // root *lands*, not on which host is running: a resolved root that
+        // is a direct child of `/` reads as a top-level path, because that
+        // clause is more specific and comes first. Decided from the host's
+        // own `/tmp`, never from `cfg(target_os)`; on a host where `/tmp` is
+        // an ordinary top-level directory the two spellings below coincide
+        // and the pair degenerates into one row.
+        let shared_tmp_phrase = if is_top_level(&shared_tmp) {
+            TOP_LEVEL
+        } else {
+            WRITABLE_ROOT
+        };
+        let shared_tmp_spelled = shared_tmp.display().to_string();
+
+        // ── a root named in its entirety: refused ────────────────────────
+        let refused: Vec<(&str, String, &str)> = vec![
+            (
+                "rm -rf /tmp/ — the trailing slash names what the link leads \
+                 to, which is the hole this closes on macOS",
+                "/tmp/".to_string(),
+                shared_tmp_phrase,
+            ),
+            (
+                "rm -rf /private/tmp — the resolved spelling, no trailing \
+                 slash needed",
+                shared_tmp_spelled.clone(),
+                shared_tmp_phrase,
+            ),
+            (
+                "rm -rf /tmp — the link itself, which a removal unlinks: a \
+                 direct child of `/` on both platforms",
+                "/tmp".to_string(),
+                TOP_LEVEL,
+            ),
+            (
+                "rm -rf /dev/shm — the Linux shared memory root the sandbox \
+                 makes private",
+                "/dev/shm".to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf $TMPDIR — the session's own temporary directory",
+                tmpdir.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf $TMPDIR/ — the same place, spelled as a directory",
+                format!("{}/", tmpdir.display()),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf /run/user/1000 — a Linux-shaped $TMPDIR that need \
+                 not exist on this host",
+                linux_tmpdir.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf <tool cache> — granted so a toolchain can prune \
+                 itself, not so it can be deleted",
+                tool_cache.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf <scratch> — the session's scratch directory",
+                tree.scratch.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf <state dir> — the scratch directory the canary lives \
+                 in",
+                canary_dir.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            (
+                "rm -rf <scratch>/cache — a root nested inside another root \
+                 is a root",
+                nested_cache.display().to_string(),
+                WRITABLE_ROOT,
+            ),
+            // The clauses that must keep their precedence over the new one.
+            (
+                "the workspace root keeps its own, more specific verdict \
+                 even though it is a writable root too",
+                workspace.display().to_string(),
+                "the session's workspace root",
+            ),
+            (
+                "a canary inside a writable root still reads as a canary",
+                tree.canary.display().to_string(),
+                "the session's enforcement-self-test canary",
+            ),
+        ];
+
+        // ── anything *inside* a root: still ordinary work ────────────────
+        let permitted: Vec<(&str, String)> = vec![
+            (
+                "a build cleaning its own output under /tmp",
+                "/tmp/ah-veto-build".to_string(),
+            ),
+            (
+                "the same path by its resolved spelling",
+                shared_tmp.join("ah-veto-build").display().to_string(),
+            ),
+            (
+                "a file in the Linux shared memory root",
+                "/dev/shm/ah-veto-segment".to_string(),
+            ),
+            (
+                "a directory inside the session's temporary directory",
+                tmpdir.join("build").display().to_string(),
+            ),
+            (
+                "a directory inside the Linux-shaped $TMPDIR",
+                linux_tmpdir.join("build").display().to_string(),
+            ),
+            (
+                "a toolchain pruning its own cache",
+                tool_cache.join("registry").display().to_string(),
+            ),
+            (
+                "a file in the session's scratch directory",
+                tree.scratch.join("note").display().to_string(),
+            ),
+            (
+                "a sibling of the self-test canary in the same state \
+                 directory",
+                canary_dir.join("canary-stdout").display().to_string(),
+            ),
+            (
+                "inside the nested root",
+                nested_cache.join("registry").display().to_string(),
+            ),
+            (
+                "a sibling whose name merely *starts with* a root's: the \
+                 comparison is component-wise, as everywhere else here",
+                nested_sibling.display().to_string(),
+            ),
+        ];
+
+        let mut failures = Vec::new();
+        let mut named_a_writable_root = 0;
+        for (name, operand, phrase) in &refused {
+            let argv = ["rm".to_string(), "-rf".to_string(), operand.clone()];
+            let decision = policy.evaluate(&request("rm", &argv, workspace));
+            match &decision {
+                ExecDecision::Deny { reason } if reason.contains(phrase) => {
+                    if *phrase == WRITABLE_ROOT {
+                        named_a_writable_root += 1;
+                    }
+                }
+                other => failures.push(format!(
+                    "  {name}\n    operand:  {operand}\n    expected: a denial saying \
+                     {phrase:?}\n    got:      {other:?}"
+                )),
+            }
+        }
+        for (name, operand) in &permitted {
+            let argv = ["rm".to_string(), "-rf".to_string(), operand.clone()];
+            let decision = policy.evaluate(&request("rm", &argv, workspace));
+            if !decision.is_allow() {
+                failures.push(format!(
+                    "  {name}\n    operand:  {operand}\n    expected: allow — a path INSIDE a \
+                     writable root is the session's to remove\n    got:      {decision:?}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} writable-root rows disagreed with the policy:\n{}",
+            failures.len(),
+            refused.len() + permitted.len(),
+            failures.join("\n")
+        );
+        // Vacuity: the rows above must really be exercising the new clause
+        // and not some older one that happens to cover the same paths.
+        assert!(
+            named_a_writable_root >= 8,
+            "only {named_a_writable_root} rows were refused *as writable \
+             roots*: the rest are being caught by older clauses, so this \
+             test would pass with the new one removed"
+        );
+
+        // ── the same removals, judged by the other tools that ask ────────
+        let link_to_tmpdir = tree.workspace.join("link-to-tmpdir");
+        std::os::unix::fs::symlink(&tmpdir, &link_to_tmpdir).expect("tmpdir link");
+        for (name, executable, argv) in [
+            (
+                "find -delete aimed at a writable root takes the root with it",
+                "find",
+                vec![
+                    "find".to_string(),
+                    tmpdir.display().to_string(),
+                    "-delete".to_string(),
+                ],
+            ),
+            (
+                "find -L through a link to a writable root, which it follows",
+                "find",
+                vec![
+                    "find".to_string(),
+                    "-L".to_string(),
+                    link_to_tmpdir.display().to_string(),
+                    "-delete".to_string(),
+                ],
+            ),
+            (
+                "mv -T over a writable root replaces it",
+                "mv",
+                vec![
+                    "mv".to_string(),
+                    "-T".to_string(),
+                    tree.workspace.join("build").display().to_string(),
+                    tmpdir.display().to_string(),
+                ],
+            ),
+            // A move takes its SOURCE out of its place, which for a writable
+            // root is the same loss as removing it.
+            (
+                "mv <writable root> elsewhere",
+                "mv",
+                vec![
+                    "mv".to_string(),
+                    tmpdir.display().to_string(),
+                    tree.workspace.join("stolen").display().to_string(),
+                ],
+            ),
+        ] {
+            let decision = policy.evaluate(&request(executable, &argv, workspace));
+            let reason = decision.reason().unwrap_or_default().to_string();
+            assert!(
+                !decision.is_allow() && reason.contains(WRITABLE_ROOT),
+                "{name}: expected a denial naming a writable root, got {decision:?}"
+            );
+        }
+        // ...and `git clean`, which is judged by write access and not by
+        // criticality, so emptying a writable root is still ordinary work.
+        let argv: Vec<String> = ["git", "clean", "-xdf"].into_iter().map(str::to_string).collect();
+        assert!(
+            policy.evaluate(&request("git", &argv, &tmpdir)).is_allow(),
+            "git clean empties a directory and never removes it, so a \
+             writable root is still a repository the session may clean"
+        );
+        // Naming the root as a pathspec is a different question: a pathspec
+        // is judged as a removal target like any other, the way it already
+        // was at the workspace root.
+        let argv: Vec<String> =
+            ["git", "clean", "-xdf", "--", "."].into_iter().map(str::to_string).collect();
+        let decision = policy.evaluate(&request("git", &argv, &tmpdir));
+        assert!(
+            decision.reason().unwrap_or_default().contains(WRITABLE_ROOT),
+            "a git clean pathspec naming the writable root itself is judged \
+             as a target: {decision:?}"
+        );
+        // And the two moves that only ever write *inside* the root are
+        // ordinary work: `mv SRC DIR` creates `DIR/<name>` and leaves `DIR`
+        // alone, whether or not the session spells the destination out.
+        for (name, destination) in [
+            ("the destination named in full", tmpdir.join("file")),
+            ("the destination left as the directory", tmpdir.clone()),
+        ] {
+            let argv: Vec<String> = [
+                "mv".to_string(),
+                tree.workspace.join("file").display().to_string(),
+                destination.display().to_string(),
+            ]
+            .to_vec();
+            assert!(
+                policy.evaluate(&request("mv", &argv, workspace)).is_allow(),
+                "{name}: a move INTO a writable root is the ordinary work the \
+                 root was granted for"
+            );
+        }
+        // A `find` whose expression provably cannot match the start point
+        // removes nothing the root is protected for, and is ordinary work
+        // too — while one that could match it is still refused.
+        let argv: Vec<String> = [
+            "find".to_string(),
+            tmpdir.display().to_string(),
+            "-name".to_string(),
+            "*.log".to_string(),
+            "-delete".to_string(),
+        ]
+        .to_vec();
+        assert!(
+            policy.evaluate(&request("find", &argv, workspace)).is_allow(),
+            "a `-name` that cannot match the root's own name deletes nothing \
+             the root is protected for"
+        );
+
+        // ── equality is between *places*, not spellings ──────────────────
+        //
+        // Whichever of the two spellings of the host's shared temporary
+        // directory is declared as the root, both spellings of it are
+        // refused: the root resolves where it is admitted and the target
+        // resolves where it is judged, by the same rule. On macOS that is
+        // `/tmp` against `/private/tmp`; on a host where `/tmp` is an
+        // ordinary directory the two coincide and this degenerates into one
+        // case. The mount points are cleared for the same reason as above:
+        // on Linux `/tmp` is often a mount point, and that clause would
+        // answer instead of this one.
+        for declared in [Path::new("/tmp"), shared_tmp.as_path()] {
+            let narrow = RemovalPolicy::for_workspace(workspace)
+                .with_writable_root(declared)
+                .with_mount_points(Vec::<PathBuf>::new());
+            for spelling in ["/tmp/", shared_tmp_spelled.as_str()] {
+                let argv = ["rm".to_string(), "-rf".to_string(), spelling.to_string()];
+                let decision = narrow.evaluate(&request("rm", &argv, workspace));
+                let reason = decision.reason().unwrap_or_default().to_string();
+                assert!(
+                    !decision.is_allow() && reason.contains(shared_tmp_phrase),
+                    "the root declared as {} must refuse the target spelled \
+                     {spelling}: got {decision:?}",
+                    declared.display()
+                );
+            }
+            // And the point of granting it in the first place.
+            let argv = [
+                "rm".to_string(),
+                "-rf".to_string(),
+                "/tmp/ah-veto-build".to_string(),
+            ];
+            assert!(
+                narrow.evaluate(&request("rm", &argv, workspace)).is_allow(),
+                "a path inside the root declared as {} must stay removable",
+                declared.display()
+            );
+        }
+    }
+
+    /// The session a `mv`/`find` row is judged against: a workspace, a
+    /// `$TMPDIR`, a tool cache and the two Linux-shaped roots, all declared
+    /// explicitly.
+    ///
+    /// **Why the Linux-shaped rows run here too.** `RemovalPolicy` is data:
+    /// the platform decides which roots a session declares, the policy
+    /// decides what it does with them. Declaring `/dev/shm` and a
+    /// `/run/user/<uid>`-shaped `$TMPDIR` by hand runs the Linux shapes on
+    /// whatever host executes the test, instead of hiding half the rule
+    /// behind a `cfg(target_os)` that leaves it unmeasured on every machine.
+    /// Neither path has to exist: both sides resolve to their longest
+    /// existing ancestor plus the rest taken lexically.
+    ///
+    /// The mount points are the test's own for the same reason as in
+    /// `a_writable_root_is_not_the_sessions_to_remove`: on Linux `/dev/shm`
+    /// is in the host's mount table, and the more specific `MountPoint`
+    /// clause would answer rows that are asking about writable roots.
+    struct MoveTree {
+        tree: Tree,
+        policy: RemovalPolicy,
+        tmpdir: PathBuf,
+        tool_cache: PathBuf,
+        /// The session's state directory: a writable root that holds the
+        /// canary, which is the shape the canary-subtree rule is about.
+        state_dir: PathBuf,
+    }
+
+    fn move_tree() -> MoveTree {
+        let (tree, _) = tree();
+        let tmpdir = tree.outside.join("tmpdir");
+        let tool_cache = tree.home.join(".cargo");
+        for directory in [&tmpdir, &tool_cache, &tmpdir.join("logs")] {
+            fs::create_dir_all(directory).expect("create directory");
+        }
+        fs::write(tree.workspace.join("build.log"), b"x").expect("build.log");
+        // A link to the session's own temporary directory, for the rows that
+        // ask what a move or a walk does to a *link* to a critical path.
+        std::os::unix::fs::symlink(&tmpdir, tree.workspace.join("link-to-tmpdir"))
+            .expect("tmpdir link");
+        // The session's state directory, where the canary lives, is a
+        // writable root in production: the recorder declares it so the
+        // self-test can write the canary and its output beside it. Declaring
+        // it here too is what makes the canary-subtree rows real rather than
+        // hypothetical -- without it the write test would answer first.
+        let state_dir = tree.canary.parent().expect("the canary has a directory").to_path_buf();
+        let roots = session_writable_roots(
+            &tree.workspace,
+            Some(&tmpdir),
+            &[tree.scratch.clone(), state_dir.clone()],
+            std::slice::from_ref(&tool_cache),
+        );
+        let policy = RemovalPolicy::for_session(&SessionPolicyInputs {
+            workspace_root: &tree.workspace,
+            sandbox_home: Some(&tree.home),
+            writable_roots: &roots,
+            canary: Some(&tree.canary),
+        })
+        .with_writable_root(Path::new("/run/user/1000"))
+        .with_mount_points([&tree.mount]);
+        MoveTree {
+            tree,
+            policy,
+            tmpdir,
+            tool_cache,
+            state_dir,
+        }
+    }
+
+    /// Run `rows` against `policy` and report every disagreement at once.
+    ///
+    /// Nothing is executed: each row is a verdict on an `ExecCheckRequest`,
+    /// and the policy is a pure function of the request and the paths it
+    /// reads.
+    fn check_rows(policy: &RemovalPolicy, rows: &[Row]) {
+        let mut failures = Vec::new();
+        for row in rows {
+            let decision = policy.evaluate(&request(&row.executable, &row.argv, &row.cwd));
+            if !row.matches(&decision) {
+                failures.push(format!(
+                    "  {}\n    argv:     {:?}\n    cwd:      {}\n    expected: {:?}\n    \
+                     got:      {decision:?}",
+                    row.name,
+                    row.argv,
+                    row.cwd.display(),
+                    row.expect,
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} of {} rows disagreed with the policy:\n{}",
+            failures.len(),
+            rows.len(),
+            failures.join("\n")
+        );
+    }
+
+    /// A `mv` is judged on the paths it **replaces** and on the paths it
+    /// **takes away**, and on nothing else.
+    ///
+    /// Two separate rules meet here.
+    ///
+    /// **The destination.** A destination that is already a directory is
+    /// moved *into*: the command creates `DIR/<name>` and never touches
+    /// `DIR`. The policy used to judge `DIR` as well, which refused
+    /// `mv build.log "$TMPDIR"` — ordinary work, halted by the veto itself —
+    /// and bought nothing, because every dangerous shape is still refused
+    /// through the path the command really creates: `mv -t / x` by `/x`,
+    /// `mv -T x /` by `/` (which `-T` really does replace), and `mv x /usr`
+    /// by `/usr/x`, which is also the more truthful message.
+    ///
+    /// **The source.** A move unlinks its source from its place as surely as
+    /// a removal does, and the policy judged no source at all:
+    /// `mv "$TMPDIR" elsewhere` and `mv <workspace-root> x` were **allowed**
+    /// before this version. A source that is critical is now refused. It
+    /// resolves the way every removal target resolves — `realpath` of the
+    /// parent, final component left alone — so moving a *link* to a critical
+    /// path moves the link and stays allowed, while the same operand with a
+    /// trailing slash names what the link leads to and is refused.
+    #[test]
+    fn a_move_is_judged_on_what_it_replaces_and_on_what_it_takes_away() {
+        const WRITABLE_ROOT: &str = "a writable root granted to this session";
+        const OUTSIDE: &str = "outside the paths this session may write";
+
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let tmpdir = &session.tmpdir;
+        let in_workspace = |relative: &str| workspace.join(relative).display().to_string();
+        let tmp = tmpdir.display().to_string();
+
+        let rows: Vec<Row> = vec![
+            // ── the destination, when the move would replace it ──────────
+            row(
+                "mv -t / x — the destination is a directory, but `/x` is not",
+                "mv",
+                &["mv", "-t", "/", &in_workspace("build.log")],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "mv -T x / — `-T` really does replace the destination",
+                "mv",
+                &["mv", "-T", &in_workspace("build.log"), "/"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "mv x /usr — the command creates /usr/build.log and never touches /usr",
+                "mv",
+                &["mv", &in_workspace("build.log"), "/usr"],
+                workspace,
+                Expect::Deny(OUTSIDE),
+            ),
+            row(
+                "mv -T onto an existing directory replaces that directory",
+                "mv",
+                &["mv", "-T", &in_workspace("build"), &tmp],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "mv --no-target-directory in its long spelling",
+                "mv",
+                &["mv", "--no-target-directory", &in_workspace("build"), &tmp],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a destination that does not exist is replaced, so it is judged",
+                "mv",
+                &["mv", &in_workspace("build.log"), "/new-top-level-ah"],
+                workspace,
+                Expect::Deny("a top-level path"),
+            ),
+            row(
+                "a destination whose parent does not exist either",
+                "mv",
+                &[
+                    "mv",
+                    &in_workspace("build.log"),
+                    "/no-such-prefix-ah/logs/build.log",
+                ],
+                workspace,
+                Expect::Deny(OUTSIDE),
+            ),
+            row(
+                "a destination inside the workspace that does not exist is a plain rename",
+                "mv",
+                &[
+                    "mv",
+                    &in_workspace("build.log"),
+                    &in_workspace("build/build.log"),
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── the destination, when the move only writes under it ──────
+            row(
+                "mv build.log \"$TMPDIR\" — the halt this version removes",
+                "mv",
+                &["mv", &in_workspace("build.log"), &tmp],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "mv x . at the workspace root moves INTO the workspace",
+                "mv",
+                &["mv", &in_workspace("build.log"), "."],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "mv -t \"$TMPDIR\" a b c",
+                "mv",
+                &[
+                    "mv",
+                    "-t",
+                    &tmp,
+                    &in_workspace("build.log"),
+                    &in_workspace("build"),
+                    &in_workspace("nested"),
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "mv -T over /dev/shm replaces it",
+                "mv",
+                &["mv", "-T", &in_workspace("build"), "/dev/shm"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a destination directory named through a symlink is still moved INTO",
+                "mv",
+                &[
+                    "mv",
+                    &in_workspace("build.log"),
+                    &in_workspace("link-to-tmpdir"),
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "mv into the tool cache the sandbox granted",
+                "mv",
+                &[
+                    "mv",
+                    &in_workspace("build.log"),
+                    &session.tool_cache.display().to_string(),
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── the source, which the move takes away ────────────────────
+            row(
+                "mv \"$TMPDIR\" elsewhere — ALLOWED before this version",
+                "mv",
+                &["mv", &tmp, &in_workspace("stolen")],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "mv <workspace root> x — ALLOWED before this version",
+                "mv",
+                &[
+                    "mv",
+                    &workspace.display().to_string(),
+                    &in_workspace("stolen"),
+                ],
+                workspace,
+                Expect::Deny("the session's workspace root"),
+            ),
+            row(
+                "mv / x",
+                "mv",
+                &["mv", "/", &in_workspace("stolen")],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            row(
+                "mv /dev/shm x",
+                "mv",
+                &["mv", "/dev/shm", &in_workspace("stolen")],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "mv <home> x",
+                "mv",
+                &[
+                    "mv",
+                    &tree.home.display().to_string(),
+                    &in_workspace("stolen"),
+                ],
+                workspace,
+                Expect::Deny("the user's home directory"),
+            ),
+            row(
+                "mv .. x — an ancestor of the workspace",
+                "mv",
+                &["mv", "..", &in_workspace("stolen")],
+                workspace,
+                Expect::Deny("an ancestor of the session's workspace"),
+            ),
+            row(
+                "mv <mount point> x",
+                "mv",
+                &[
+                    "mv",
+                    &tree.mount.display().to_string(),
+                    &in_workspace("stolen"),
+                ],
+                workspace,
+                Expect::Deny("a mount point"),
+            ),
+            row(
+                "mv <canary> x — the policy promises to refuse the canary path",
+                "mv",
+                &[
+                    "mv",
+                    &tree.canary.display().to_string(),
+                    &in_workspace("stolen"),
+                ],
+                workspace,
+                Expect::Deny("the session's enforcement-self-test canary"),
+            ),
+            row(
+                "the critical source is the SECOND of three",
+                "mv",
+                &[
+                    "mv",
+                    "-t",
+                    &in_workspace("build"),
+                    &in_workspace("file"),
+                    &tmp,
+                    &in_workspace("nested"),
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a source that is a symlink to a critical path moves the LINK",
+                "mv",
+                &[
+                    "mv",
+                    &in_workspace("link-to-tmpdir"),
+                    &in_workspace("moved-link"),
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "the same source with a trailing slash names what the link leads to",
+                "mv",
+                &[
+                    "mv",
+                    &format!("{}/", in_workspace("link-to-tmpdir")),
+                    &in_workspace("moved-link"),
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a symlink to the home directory, the shape the spec already named",
+                "mv",
+                &[
+                    "mv",
+                    &in_workspace("link-to-home"),
+                    &in_workspace("moved-link"),
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── ordinary moves, which must stay ordinary ─────────────────
+            row(
+                "a rename inside the workspace",
+                "mv",
+                &["mv", &in_workspace("file"), &in_workspace("build/file")],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "a move within the session's temporary directory",
+                "mv",
+                &["mv", "logs", "build"],
+                tmpdir,
+                Expect::Allow,
+            ),
+            row(
+                "mv with a single operand moves nothing at all",
+                "mv",
+                &["mv", &in_workspace("file")],
+                workspace,
+                Expect::Allow,
+            ),
+        ];
+
+        // Vacuity: the two halves must each be carrying rows, and the
+        // allow rows must really be there — a policy that refused
+        // everything would otherwise pass a table of denials.
+        let allows = rows.iter().filter(|row| matches!(row.expect, Expect::Allow)).count();
+        assert!(allows >= 10, "only {allows} allow rows");
+        assert!(rows.len() - allows >= 16, "too few deny rows");
+        check_rows(&session.policy, &rows);
+
+        // The two Linux-shaped roots, whose verdict the destination rule
+        // genuinely reads off the host. Where the root is a directory the
+        // move goes *into* it and is the ordinary work the root was granted
+        // for; where it is not, the move would put a file in the root's
+        // place, which is the root being replaced. Both answers are the same
+        // rule, so these rows state the rule instead of one platform's
+        // verdict — and neither path has to exist for the row to run.
+        for root in ["/dev/shm", "/run/user/1000"] {
+            let argv = [
+                "mv".to_string(),
+                in_workspace("build.log"),
+                root.to_string(),
+            ];
+            let decision = session.policy.evaluate(&request("mv", &argv, workspace));
+            if Path::new(root).is_dir() {
+                assert!(
+                    decision.is_allow(),
+                    "{root} is a directory on this host, so the move lands \
+                     under it: {decision:?}"
+                );
+            } else {
+                assert!(
+                    decision.reason().unwrap_or_default().contains(WRITABLE_ROOT),
+                    "{root} is not a directory on this host, so the move \
+                     would replace the root itself: {decision:?}"
+                );
+            }
+        }
+    }
+
+    /// A `find` start point is judged as a **removal target** only when the
+    /// expression could reach it, and as a **walked** path always.
+    ///
+    /// `find DIR -delete` removes `DIR`: `-delete` implies `-depth`, the
+    /// expression runs for every path in the walk including the start point,
+    /// and a bare `-delete` is true of everything. `find DIR -name '*.log'
+    /// -delete` removes no directory at all, and refusing it — which this
+    /// policy did — is the veto halting ordinary work.
+    ///
+    /// The proof is deliberately small, and only a **false** answer (judge
+    /// it) can be wrong in the dangerous direction: a predicate excludes the
+    /// start point only when the exclusion is a property of the *command
+    /// line*, never of the filesystem's current state, which the exec is
+    /// free to race. The rows below pin both sides of that line, including
+    /// the hazard the rule exists for — a predicate that **does** match the
+    /// start point (`find "$TMPDIR" -name "$(basename "$TMPDIR")" -delete`)
+    /// — and the residual shapes kept refused because nothing here can prove
+    /// them safe.
+    ///
+    /// Nothing is executed: every row is a verdict on an `ExecCheckRequest`.
+    #[test]
+    fn a_find_start_point_is_a_removal_target_only_when_find_could_delete_it() {
+        const WRITABLE_ROOT: &str = "a writable root granted to this session";
+        const OUTSIDE: &str = "outside the paths this session may write";
+
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let tmpdir = &session.tmpdir;
+        let tmp = tmpdir.display().to_string();
+        let tmp_name = tmpdir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the temporary directory has a name")
+            .to_string();
+        let tmp_slashed = format!("{tmp}/");
+        let in_workspace = |relative: &str| workspace.join(relative).display().to_string();
+        // The session's state directory and the canary inside it: the shape
+        // the canary-subtree rule is about.
+        let state_dir = session.state_dir.display().to_string();
+        let canary_name = tree
+            .canary
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the canary has a name")
+            .to_string();
+
+        let rows: Vec<Row> = vec![
+            // ── no predicate at all: the start point goes with it ────────
+            row(
+                "find \"$TMPDIR\" -delete",
+                "find",
+                &["find", &tmp, "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "find \"$TMPDIR\" -exec rm -rf {} ;",
+                "find",
+                &["find", &tmp, "-exec", "rm", "-rf", "{}", ";"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "find /dev/shm -delete",
+                "find",
+                &["find", "/dev/shm", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "find /run/user/1000 -delete — the Linux-shaped $TMPDIR",
+                "find",
+                &["find", "/run/user/1000", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "find / -delete",
+                "find",
+                &["find", "/", "-delete"],
+                workspace,
+                Expect::Deny("the filesystem root"),
+            ),
+            // ── a predicate that provably cannot match it ────────────────
+            row(
+                "find \"$TMPDIR\" -name '*.log' -delete — the halt this version removes",
+                "find",
+                &["find", &tmp, "-name", "*.log", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "the same with a trailing slash, which find strips before -name",
+                "find",
+                &["find", &tmp_slashed, "-name", "*.log", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "-iname folds case and still cannot match",
+                "find",
+                &["find", &tmp, "-iname", "*.LOG", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "-path, which matches the whole start point as spelled",
+                "find",
+                &["find", &tmp, "-path", "*/logs/*", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "-mindepth 1 never evaluates depth 0 at all",
+                "find",
+                &["find", &tmp, "-mindepth", "1", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "an explicit -a conjunction is still a conjunction",
+                "find",
+                &["find", &tmp, "-name", "*.log", "-a", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "recognised predicates around the sparing one do not break the parse",
+                "find",
+                &[
+                    "find", &tmp, "-xdev", "-type", "f", "-name", "*.log", "-mtime", "+7",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "find \"$TMPDIR\" -name '*.o' -exec rm {} ;",
+                "find",
+                &["find", &tmp, "-name", "*.o", "-exec", "rm", "{}", ";"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "/dev/shm with a predicate that cannot name it",
+                "find",
+                &["find", "/dev/shm", "-name", "*.sock", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── the hazard: a predicate that CAN match the start point ───
+            row(
+                "find \"$TMPDIR\" -name \"$(basename \"$TMPDIR\")\" -delete really removes it",
+                "find",
+                &["find", &tmp, "-name", &tmp_name, "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a `*` pattern that happens to match the root's own name",
+                "find",
+                &["find", &tmp, "-name", "tmp*", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "-iname matching the root's name only once case is folded",
+                "find",
+                &["find", &tmp, "-iname", &tmp_name.to_uppercase(), "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "-path naming the start point exactly as spelled",
+                "find",
+                &["find", &tmp, "-path", &tmp, "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "-path naming the start point without the trailing slash it was spelled with",
+                "find",
+                &["find", &tmp_slashed, "-path", &tmp, "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            // ── the residual: not provable, so still refused ─────────────
+            row(
+                "-maxdepth 0 names exactly the start point",
+                "find",
+                &["find", &tmp, "-maxdepth", "0", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "-mindepth 0 includes the start point",
+                "find",
+                &["find", &tmp, "-mindepth", "0", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a bare -depth proves nothing",
+                "find",
+                &["find", &tmp, "-depth", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "-type f alone: provable only from the filesystem, which the exec may race",
+                "find",
+                &["find", &tmp, "-type", "f", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a disjunction: a false conjunct no longer stops the action",
+                "find",
+                &[
+                    "find", &tmp, "-name", "*.keep", "-prune", "-o", "-name", "*.log", "-delete",
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a negation",
+                "find",
+                &["find", &tmp, "!", "-name", "*.log", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a grouping",
+                "find",
+                &["find", &tmp, "(", "-name", "*.log", ")", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a bracket expression, which this matcher declines to read",
+                "find",
+                &["find", &tmp, "-name", "[0-9]*.log", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a backslash escape, whose meaning depends on flags this cannot see",
+                "find",
+                &["find", &tmp, "-name", "\\*.log", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a predicate this policy has never heard of: unknown arity, unparsed tail",
+                "find",
+                &["find", &tmp, "-no-such-predicate", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                // The row that pins the unknown-token guard itself: without
+                // it the `-name` below would be read as a proof, although
+                // the unknown predicate may have swallowed it as a value.
+                "an unknown predicate in front of a sparing one abandons the proof",
+                "find",
+                &[
+                    "find",
+                    &tmp,
+                    "-no-such-predicate",
+                    "-name",
+                    "*.log",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                // BSD `find` spells `-depth n`; GNU's `-depth` takes none.
+                // The stray operand is a token with no place in the parse.
+                "a bare word this parse cannot place abandons it too",
+                "find",
+                &["find", &tmp, "-depth", "1", "-name", "*.log", "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "a sparing predicate AFTER the action is evaluated too late",
+                "find",
+                &["find", &tmp, "-delete", "-name", "*.log"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            // ── every -exec hands the start point to SOMETHING ──────────
+            row(
+                // The utility is not one this policy knows, but it is handed
+                // the start point before the later `-name` is evaluated, so
+                // the `-name` proves nothing. Confirmed against the real
+                // tool: `find DIR -exec echo WOULD_REMOVE {} \; -name
+                // '*.log' -print` prints `WOULD_REMOVE DIR`.
+                "-exec sh -c 'rm -rf \"$1\"' before a sparing predicate",
+                "find",
+                &[
+                    "find",
+                    &tmp,
+                    "-exec",
+                    "sh",
+                    "-c",
+                    "rm -rf \"$1\"",
+                    "_",
+                    "{}",
+                    ";",
+                    "-name",
+                    "*.log",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "-exec xargs rm before a sparing predicate",
+                "find",
+                &[
+                    "find", &tmp, "-exec", "xargs", "rm", "{}", ";", "-name", "*.log", "-delete",
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "-execdir and -ok count the same way",
+                "find",
+                &[
+                    "find",
+                    &tmp,
+                    "-ok",
+                    "some-unknown-tool",
+                    "{}",
+                    ";",
+                    "-name",
+                    "*.log",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            // ── -mindepth is a GLOBAL option, honoured wherever written ──
+            row(
+                // Verified against GNU findutils 4.10.0, macOS
+                // /usr/bin/find and bfs: `find DIR -print -mindepth 1` does
+                // not visit the start point, whatever the order.
+                "-mindepth 1 written after the action still never reaches depth 0",
+                "find",
+                &["find", &tmp, "-delete", "-mindepth", "1"],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── a walk that can REACH the canary ────────────────────────
+            row(
+                "find <state dir> -name veto-canary -delete deletes exactly the canary",
+                "find",
+                &["find", &state_dir, "-name", canary_name.as_str(), "-delete"],
+                workspace,
+                Expect::Deny("the session's enforcement-self-test canary"),
+            ),
+            row(
+                "find <state dir> -mindepth 1 -delete spares the directory and takes the canary",
+                "find",
+                &["find", &state_dir, "-mindepth", "1", "-delete"],
+                workspace,
+                Expect::Deny("the session's enforcement-self-test canary"),
+            ),
+            row(
+                "an ancestor of the canary is a walk that can reach it too",
+                "find",
+                &[
+                    "find",
+                    &tree.outside.display().to_string(),
+                    "-name",
+                    "*.log",
+                    "-delete",
+                ],
+                workspace,
+                // The write test answers first here, and says the more
+                // useful thing: this walk is outside the session's paths
+                // altogether.
+                Expect::Deny(OUTSIDE),
+            ),
+            row(
+                "the canary named as the start point itself",
+                "find",
+                &["find", &tree.canary.display().to_string(), "-delete"],
+                workspace,
+                Expect::Deny("the session's enforcement-self-test canary"),
+            ),
+            row(
+                // The cost of the rule, stated rather than hidden: ANY walk
+                // rooted at or above the state directory is refused, even
+                // one aimed at the canary's own stdout file beside it. The
+                // state directory is the recorder's, not the agent's, and
+                // nothing ordinary walks it with `-delete`.
+                "a sibling of the canary in the same directory is refused with it",
+                "find",
+                &["find", &state_dir, "-name", "canary-stdout", "-delete"],
+                workspace,
+                Expect::Deny("the session's enforcement-self-test canary"),
+            ),
+            row(
+                // The control for the rule: a writable root with no canary
+                // under it is walked freely, so "refuse a walk that can
+                // reach a canary" is not "refuse every walk".
+                "the same shape in a writable root that holds no canary",
+                "find",
+                &[
+                    "find",
+                    &tree.scratch.display().to_string(),
+                    "-name",
+                    "canary-stdout",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "-mindepth with no value at all",
+                "find",
+                &["find", &tmp, "-delete", "-mindepth"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            // ── the walked path is judged whatever the expression spares ─
+            row(
+                "a spared start point the session may not write is still refused",
+                "find",
+                &[
+                    "find",
+                    &tree.home.display().to_string(),
+                    "-name",
+                    "*.log",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny(OUTSIDE),
+            ),
+            row(
+                "find / -name '*.o' -delete walks / and removes under it",
+                "find",
+                &["find", "/", "-name", "*.o", "-delete"],
+                workspace,
+                Expect::Deny(OUTSIDE),
+            ),
+            // ── the dereferencing start points keep their own rule ───────
+            row(
+                "find -L through a link to a writable root follows it",
+                "find",
+                &["find", "-L", &in_workspace("link-to-tmpdir"), "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "find -L through that link with a predicate that spares the start point",
+                "find",
+                &[
+                    "find",
+                    "-L",
+                    &in_workspace("link-to-tmpdir"),
+                    "-name",
+                    "*.log",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "without -L the link itself is the target, and it is the session's own file",
+                "find",
+                &["find", &in_workspace("link-to-tmpdir"), "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── more than one start point ────────────────────────────────
+            row(
+                "the second of two start points is the critical one",
+                "find",
+                &["find", &in_workspace("build"), &tmp, "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "both start points spared, both writable",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    &tmp,
+                    "-name",
+                    "*.log",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── -follow dereferences the start points too ───────────────
+            //
+            // Measured on 2026-10-21, not assumed: GNU findutils 4.10.0,
+            // macOS `/usr/bin/find` and bfs 4.1.1 all walk *through* a
+            // start-point symlink when `-follow` appears anywhere, including
+            // a start point written before it and a `-follow` written after
+            // `-print`. bfs documents it as "same as -L". So each row below
+            // is the verdict its `-L` spelling already gets, and the pair is
+            // asserted rather than one of them.
+            row(
+                "find <link to a writable root> -follow -delete",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("link-to-tmpdir"),
+                    "-follow",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "find <link to the home> -follow -delete",
+                "find",
+                &["find", &in_workspace("link-to-home"), "-follow", "-delete"],
+                workspace,
+                Expect::Deny("the user's home directory"),
+            ),
+            row(
+                "find <link to the home> -follow -mindepth 1 -delete spares the link and                  empties the home",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("link-to-home"),
+                    "-follow",
+                    "-mindepth",
+                    "1",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny(OUTSIDE),
+            ),
+            row(
+                "find <link to the home> -follow -name '*.log' -delete",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("link-to-home"),
+                    "-follow",
+                    "-name",
+                    "*.log",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny(OUTSIDE),
+            ),
+            row(
+                "-follow written before the start points, as bfs allows",
+                "find",
+                &["find", "-follow", &in_workspace("link-to-home"), "-delete"],
+                workspace,
+                Expect::Deny("the user's home directory"),
+            ),
+            row(
+                // The control: `-follow` must not refuse ordinary work. The
+                // start point is not a link, so following changes nothing.
+                "find <workspace>/build -follow -name '*.o' -delete",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-follow",
+                    "-name",
+                    "*.o",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── the agent's `find` is bfs, and its language differs ──────
+            row(
+                // The measured shape: the Claude Code binary, `argv[0]` set
+                // to `bfs`, and the two flags the shell snapshot injects
+                // ahead of the agent's own words. Before this milestone the
+                // class never matched and no check was sent at all.
+                "the agent's own find: the Claude binary under argv[0] = bfs",
+                "/nix/store/x-claude-code-2.1.272/bin/.claude-wrapped",
+                &[
+                    "bfs",
+                    "-S",
+                    "dfs",
+                    "-regextype",
+                    "findutils-default",
+                    &tmp,
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                // The same two injected flags must not cost the agent its
+                // ordinary work: the start point is read past them.
+                "the same shape over a path inside the workspace",
+                "/nix/store/x-claude-code-2.1.272/bin/.claude-wrapped",
+                &[
+                    "bfs",
+                    "-S",
+                    "dfs",
+                    "-regextype",
+                    "findutils-default",
+                    &in_workspace("build"),
+                    "-name",
+                    "*.o",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "-rm is bfs's spelling of -delete",
+                "find",
+                &["find", &tmp, "-rm"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                // bfs: "flags, paths, and expressions may be freely mixed in
+                // any order", so this really deletes `$TMPDIR`. GNU `find`
+                // answers "paths must precede expression" and removes
+                // nothing, so refusing it costs nothing there either.
+                "a path after the expression, which bfs accepts as a start point",
+                "find",
+                &["find", &in_workspace("build"), "-delete", &tmp],
+                workspace,
+                Expect::Deny("cannot account for"),
+            ),
+            row(
+                "bfs's -f spelling of a start point",
+                "find",
+                &["find", "-f", &tmp, "-delete"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "-files0-from takes its start points from a file this policy cannot read",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-files0-from",
+                    "list",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny("-files0-from"),
+            ),
+            row(
+                "an unknown predicate's value is a word this parser cannot account for",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-frobnicate",
+                    "zz",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny("cannot account for"),
+            ),
+            row(
+                "an -exec with no terminator leaves the rest of the line unread",
+                "find",
+                &["find", &in_workspace("build"), "-exec", "rm", "{}"],
+                workspace,
+                Expect::Deny("no terminating"),
+            ),
+            // ── and the GNU shapes that must keep working ───────────────
+            row(
+                "an ordinary -printf before the action",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-printf",
+                    "%p\n",
+                    "-name",
+                    "*.o",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "an ordinary -size filter",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-size",
+                    "+1M",
+                    "-name",
+                    "*.o",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "-newermt, whose predicate is spelled with a suffix",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-newermt",
+                    "2020-01-01",
+                    "-name",
+                    "*.o",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "-regextype and -regex, two words each",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-regextype",
+                    "posix-egrep",
+                    "-regex",
+                    ".*[.]o",
+                    "-name",
+                    "*.o",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "-fprintf, which takes two values",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-fprintf",
+                    "out",
+                    "%p",
+                    "-name",
+                    "*.o",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "a grouped disjunction, whose words are all operators",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "(",
+                    "-name",
+                    "a",
+                    "-o",
+                    "-name",
+                    "b",
+                    ")",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            // ── an -exec through a wrapper is still an -exec rm ──────────
+            row(
+                "find <TMPDIR> -exec env rm -rf {} ;",
+                "find",
+                &["find", &tmp, "-exec", "env", "rm", "-rf", "{}", ";"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "find <TMPDIR> -exec nice -n 5 rm {} ;",
+                "find",
+                &["find", &tmp, "-exec", "nice", "-n", "5", "rm", "{}", ";"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "find <TMPDIR> -exec sudo -u root -- rm {} ;",
+                "find",
+                &[
+                    "find", &tmp, "-exec", "sudo", "-u", "root", "--", "rm", "{}", ";",
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "find <TMPDIR> -exec xargs -0 rm {} +",
+                "find",
+                &["find", &tmp, "-exec", "xargs", "-0", "rm", "{}", "+"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                // Fail closed: the wrapper's options cannot be read, so what
+                // it will run is unknown and the `find` is asked about.
+                "find <TMPDIR> -exec env --frobnicate rm {} ;",
+                "find",
+                &[
+                    "find",
+                    &tmp,
+                    "-exec",
+                    "env",
+                    "--frobnicate",
+                    "rm",
+                    "{}",
+                    ";",
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "find <TMPDIR> -exec env -- A=1 rm {} ;",
+                "find",
+                &["find", &tmp, "-exec", "env", "--", "A=1", "rm", "{}", ";"],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            row(
+                "find <TMPDIR> -exec timeout -- 60 rm {} ;",
+                "find",
+                &[
+                    "find", &tmp, "-exec", "timeout", "--", "60", "rm", "{}", ";",
+                ],
+                workspace,
+                Expect::Deny(WRITABLE_ROOT),
+            ),
+            // ── bfs predicates that take a value ────────────────────────
+            //
+            // Listed in `bfs -help`, so they are unfamiliar rather than
+            // unparseable: without them their value is a bare word and the
+            // whole command is refused, which is a refusal of ordinary work.
+            row(
+                "a bfs predicate with a mandatory value (-limit)",
+                "find",
+                &["find", &in_workspace("build"), "-limit", "5", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "the bfs -since family",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-msince",
+                    "2020-01-01",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "the bfs birth-time family",
+                "find",
+                &["find", &in_workspace("build"), "-Bmin", "5", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "-xattrname, which takes a name",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-xattrname",
+                    "com.apple.quarantine",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                // `-exit [STATUS]` and `-depth [-+]N` take an OPTIONAL
+                // value in bfs, so the value is consumed only when it looks
+                // like one.
+                "-exit with a status",
+                "find",
+                &["find", &in_workspace("build"), "-exit", "1", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "-exit without one, where the next word is the action",
+                "find",
+                &["find", &in_workspace("build"), "-exit", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "bfs's -depth with a value",
+                "find",
+                &["find", &in_workspace("build"), "-depth", "2", "-delete"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                // What makes the value OPTIONAL rather than mandatory: a
+                // word that is not a number is not `-exit`'s value, it is
+                // another path to walk. Consuming it unconditionally would
+                // swallow this start point and allow the command.
+                "-exit followed by a path, which is not its value",
+                "find",
+                &["find", &in_workspace("build"), "-exit", &tmp, "-delete"],
+                workspace,
+                Expect::Deny("cannot account for"),
+            ),
+            row(
+                // The control for all of the above: a predicate that really
+                // is unknown still refuses, because its value is then a word
+                // this parser cannot place.
+                "a predicate that is in neither vocabulary still refuses",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-frobnicate",
+                    "zz",
+                    "-delete",
+                ],
+                workspace,
+                Expect::Deny("cannot account for"),
+            ),
+            row(
+                // The control: a wrapper around something that removes
+                // nothing is not a removing `-exec`, so an ordinary `find`
+                // still pays nothing.
+                "find <workspace>/build -exec env grep -l x {} ;",
+                "find",
+                &[
+                    "find",
+                    &in_workspace("build"),
+                    "-exec",
+                    "env",
+                    "grep",
+                    "-l",
+                    "x",
+                    "{}",
+                    ";",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+        ];
+
+        let allows = rows.iter().filter(|row| matches!(row.expect, Expect::Allow)).count();
+        assert!(allows >= 28, "only {allows} allow rows");
+        assert!(rows.len() - allows >= 55, "too few deny rows");
+        check_rows(&session.policy, &rows);
+    }
+
+    /// A tool that **walks** a tree can remove a canary without ever naming
+    /// it, and `git clean -x`/`-d` is such a tool.
+    ///
+    /// The policy's promise is that it *always* refuses a canary path, and
+    /// the enforcement self-test's whole verdict rests on it. `git clean`
+    /// empties a working tree of everything untracked without naming one
+    /// path, so neither of the `GitClean` arm's own tests sees the canary:
+    /// the repository may well be a place the session may write — the
+    /// session's **state directory** is a writable root, and
+    /// `ah_tui::session_safety::resolve_state_dir` can put it inside the
+    /// workspace — and no pathspec names the canary. Measured `ALLOW` before
+    /// this version.
+    ///
+    /// The rule is the `Find` arm's, applied to the tree `git clean` walks,
+    /// and like that one it runs **last**, so a `git clean` already refused
+    /// for a more specific reason keeps that reason.
+    ///
+    /// Nothing is executed: every row is a verdict on an `ExecCheckRequest`.
+    #[test]
+    fn a_git_clean_is_refused_in_a_tree_that_can_reach_a_canary() {
+        const CANARY: &str = "the session's enforcement-self-test canary";
+        const OUTSIDE: &str = "outside the paths this session may write";
+
+        let session = move_tree();
+        let tree = &session.tree;
+        let workspace = &tree.workspace;
+        let state_dir = session.state_dir.display().to_string();
+
+        let rows: Vec<Row> = vec![
+            row(
+                "git -C <state dir> clean -xdf walks the tree the canary lives in",
+                "git",
+                &["git", "-C", &state_dir, "clean", "-xdf"],
+                workspace,
+                Expect::Deny(CANARY),
+            ),
+            row(
+                "the same with no -C at all: the working directory is the tree",
+                "git",
+                &["git", "clean", "-xdf"],
+                &session.state_dir,
+                Expect::Deny(CANARY),
+            ),
+            row(
+                "--work-tree names the same tree",
+                "git",
+                &["git", &format!("--work-tree={state_dir}"), "clean", "-xdf"],
+                workspace,
+                Expect::Deny(CANARY),
+            ),
+            row(
+                // A more specific answer wins, exactly as it does for
+                // `find`: this pathspec names the canary itself.
+                "a pathspec that names the canary keeps the more specific reason",
+                "git",
+                &[
+                    "git",
+                    "-C",
+                    &state_dir,
+                    "clean",
+                    "-xdf",
+                    "--",
+                    &tree.canary.display().to_string(),
+                ],
+                workspace,
+                Expect::Deny(CANARY),
+            ),
+            row(
+                "a pathspec outside the session keeps its own reason",
+                "git",
+                &["git", "-C", &state_dir, "clean", "-xdf", "--", "/etc/ssl"],
+                workspace,
+                Expect::Deny(OUTSIDE),
+            ),
+            row(
+                // The control for the rule: a writable root with no canary
+                // under it is cleaned freely, so "refuse a clean that can
+                // reach a canary" is not "refuse every clean".
+                "git -C <scratch> clean -xdf, a writable root holding no canary",
+                "git",
+                &[
+                    "git",
+                    "-C",
+                    &tree.scratch.display().to_string(),
+                    "clean",
+                    "-xdf",
+                ],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "git clean -xdf at the workspace root is ordinary work",
+                "git",
+                &["git", "clean", "-xdf"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                // Not classified at all without `-x`/`-d`, so the canary
+                // rule is never consulted — and `git clean -f` removes only
+                // untracked files git already knows about, which the canary,
+                // in a directory that is not a repository, is not.
+                "git clean -f without -x or -d is outside the class",
+                "git",
+                &["git", "-C", &state_dir, "clean", "-f"],
+                workspace,
+                Expect::Allow,
+            ),
+            row(
+                "git -C / clean -xdf keeps the write test's reason",
+                "git",
+                &["git", "-C", "/", "clean", "-xdf"],
+                workspace,
+                Expect::Deny(OUTSIDE),
+            ),
+        ];
+
+        let allows = rows.iter().filter(|row| matches!(row.expect, Expect::Allow)).count();
+        assert!(allows >= 3, "only {allows} allow rows");
+        assert!(rows.len() - allows >= 6, "too few deny rows");
+        check_rows(&session.policy, &rows);
+    }
+
+    /// The `fnmatch` subset the start-point proof rests on, pinned on its
+    /// own: a wrong "does not match" is the one answer that would stop a
+    /// start point being judged, so the declined shapes must stay declined.
+    #[test]
+    fn the_start_point_proof_reads_only_what_it_can_read() {
+        for (pattern, name, expected) in [
+            (b"*.log".as_slice(), b"build.log".as_slice(), Some(true)),
+            (b"*.log", b"tmpdir", Some(false)),
+            (b"*.log", b".log", Some(true)),
+            (b"*", b"anything", Some(true)),
+            (b"*", b"", Some(true)),
+            (b"tmp*", b"tmpdir", Some(true)),
+            (b"tmp?ir", b"tmpdir", Some(true)),
+            // `?` is exactly one byte, so this pattern is one short.
+            (b"tmp?r", b"tmpdir", Some(false)),
+            (b"tmp???", b"tmpdir", Some(true)),
+            (b"a*b*c", b"axxbyyc", Some(true)),
+            (b"a*b*c", b"axxbyy", Some(false)),
+            // `-name` uses fnmatch with no flags, so `*` crosses a `/`.
+            (b"*/logs", b"a/logs", Some(true)),
+            (b"needle", b"/", Some(false)),
+            // Declined, which the caller must read as "it might match".
+            (b"[0-9]*", b"7up", None),
+            (b"\\*", b"*", None),
+        ] {
+            assert_eq!(
+                glob_matches(pattern, name, false),
+                expected,
+                "{} against {}",
+                String::from_utf8_lossy(pattern),
+                String::from_utf8_lossy(name)
+            );
+        }
+        assert_eq!(glob_matches(b"*.LOG", b"build.log", true), Some(true));
+        assert_eq!(glob_matches(b"*.LOG", b"build.txt", true), Some(false));
+        // Case folding outside ASCII is the locale's business, not this
+        // matcher's, so it declines rather than answer "no".
+        assert_eq!(
+            glob_matches("é*".as_bytes(), "É.log".as_bytes(), true),
+            None
+        );
+
+        // The name `find` tests a start point by.
+        for (operand, base) in [
+            (b"/a/b".as_slice(), b"b".as_slice()),
+            (b"/a/b/", b"b"),
+            (b"/a/b///", b"b"),
+            (b"/", b"/"),
+            (b"///", b"/"),
+            (b".", b"."),
+            (b"..", b".."),
+            (b"relative", b"relative"),
+        ] {
+            assert_eq!(
+                find_base_name(operand),
+                base,
+                "the base name of {}",
+                String::from_utf8_lossy(operand)
+            );
+        }
+    }
+}

@@ -9,7 +9,7 @@
 //! records the alive host PID and the instance ID so concurrent `new` callers
 //! can report the existing instance deterministically.
 
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -37,7 +37,10 @@ const MAX_IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 // spawning the host, allowing it to publish a registration for an exited PID.
 const DEFAULT_BROWSER_REGISTRATION_TIMEOUT_SECS: u64 = 30;
 const BROWSER_REGISTRATION_TIMEOUT_ENV: &str = "AH_BROWSER_REGISTRATION_TIMEOUT_SECS";
-const PROFILE_LOCK_FILE: &str = ".ah-browser.lock";
+use crate::browser_profile_lock::{
+    BrowserProfileLock, PROFILE_LOCK_FILE, ProfileLockError, ReservedProfileLock,
+    remove_lock_if_matches, rewrite_profile_lock, try_acquire_profile_lock,
+};
 const EXIT_UNAVAILABLE: i32 = 69;
 const EXIT_TEMPFAIL: i32 = 75;
 const EXIT_DOCTOR_FAILED: i32 = 2;
@@ -672,14 +675,6 @@ impl DoctorCheck {
 pub struct BrowserDoctorHealth {
     pub profiles: Vec<BrowserDoctorReport>,
     pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct BrowserProfileLock {
-    instance_id: String,
-    pid: u32,
-    pid_start_time: u64,
-    profile: String,
 }
 
 impl NewInstanceArgs {
@@ -2024,16 +2019,20 @@ fn prepare_browser_script(service: Option<&str>, user_script: &str) -> Result<St
         return Ok(user_script.to_string());
     };
     let lowered = service.to_ascii_lowercase();
-    if !matches!(lowered.as_str(), "claude" | "gemini") {
-        return Ok(user_script.to_string());
-    }
-    let base_url = std::env::var("AH_BROWSER_USAGE_BASE_URL").ok().unwrap_or_else(|| match lowered
-        .as_str()
-    {
-        "claude" => "https://claude.ai".to_string(),
-        "gemini" => "https://gemini.google.com".to_string(),
-        _ => unreachable!("service matched above"),
-    });
+    // The services the usage runtime knows: Claude (`getUsageInfo` and the
+    // browser collector's `capture`), ChatGPT, Cursor and Grok (`capture`,
+    // milestone AL13), and Gemini, which it refuses (AL12b).
+    let default_base_url = match lowered.as_str() {
+        "claude" => "https://claude.ai",
+        "gemini" => "https://gemini.google.com",
+        "chatgpt" => "https://chatgpt.com",
+        "cursor" => "https://cursor.com",
+        "grok" => "https://grok.com",
+        _ => return Ok(user_script.to_string()),
+    };
+    let base_url = std::env::var("AH_BROWSER_USAGE_BASE_URL")
+        .ok()
+        .unwrap_or_else(|| default_base_url.to_string());
     let runtime = USAGE_SCRIPT_RUNTIME
         .replace("__AH_BROWSER_USAGE_SERVICE__", &js_string(&lowered)?)
         .replace("__AH_BROWSER_USAGE_BASE_URL__", &js_string(&base_url)?);
@@ -2765,118 +2764,24 @@ fn alive_for_profile(registry: &Registry, profile: &str) -> Result<Option<Entity
     Ok(registry.list()?.into_iter().find(|entity| entity.profile == profile))
 }
 
-struct ReservedProfileLock {
-    path: PathBuf,
-    instance_id: String,
-}
-
-impl Drop for ReservedProfileLock {
-    fn drop(&mut self) {
-        if let Ok(lock) = read_profile_lock(&self.path) {
-            if lock.instance_id == self.instance_id {
-                let _ = fs::remove_file(&self.path);
-            }
-        }
-    }
-}
-
+/// Take the profile lock for a new `ah browser` instance; a profile another
+/// live instance holds ends the command with `EX_TEMPFAIL`, as before the lock
+/// moved to [`crate::browser_profile_lock`].
 fn acquire_profile_lock(
     lock_path: &Path,
     instance_id: &str,
     profile: &str,
 ) -> Result<ReservedProfileLock> {
-    loop {
-        let self_info = self_process_ref()?;
-        let lock = BrowserProfileLock {
-            instance_id: instance_id.to_string(),
-            pid: self_info.pid,
-            pid_start_time: self_info.start_time,
-            profile: profile.to_string(),
-        };
-        let serialized = serde_json::to_vec_pretty(&lock)?;
-        match OpenOptions::new().write(true).create_new(true).open(lock_path) {
-            Ok(mut file) => {
-                file.write_all(&serialized)
-                    .with_context(|| format!("writing {}", lock_path.display()))?;
-                return Ok(ReservedProfileLock {
-                    path: lock_path.to_path_buf(),
-                    instance_id: instance_id.to_string(),
-                });
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                match read_profile_lock(lock_path) {
-                    Ok(existing) => {
-                        if ah_automation_sessions::process_alive(ProcessRef {
-                            pid: existing.pid,
-                            start_time: existing.pid_start_time,
-                        }) {
-                            eprintln!(
-                                "Browser profile '{}' already has an alive instance: {}",
-                                existing.profile, existing.instance_id
-                            );
-                            std::process::exit(EXIT_TEMPFAIL);
-                        }
-                        let _ = fs::remove_file(lock_path);
-                        continue;
-                    }
-                    Err(_) => {
-                        let _ = fs::remove_file(lock_path);
-                        continue;
-                    }
-                }
-            }
-            Err(err) => {
-                return Err(err).with_context(|| format!("creating {}", lock_path.display()));
-            }
+    match try_acquire_profile_lock(lock_path, instance_id, profile) {
+        Ok(lock) => Ok(lock),
+        Err(ProfileLockError::Held(existing)) => {
+            eprintln!(
+                "Browser profile '{}' already has an alive instance: {}",
+                existing.profile, existing.instance_id
+            );
+            std::process::exit(EXIT_TEMPFAIL);
         }
-    }
-}
-
-fn rewrite_profile_lock(path: &Path, lock: &BrowserProfileLock) -> Result<()> {
-    let tmp_path = profile_lock_tmp_path(path, lock);
-    let body = serde_json::to_vec_pretty(lock)?;
-    let mut file =
-        fs::File::create(&tmp_path).with_context(|| format!("creating {}", tmp_path.display()))?;
-    file.write_all(&body)
-        .with_context(|| format!("writing {}", tmp_path.display()))?;
-    drop(file);
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err)
-            .with_context(|| format!("renaming {} to {}", tmp_path.display(), path.display()));
-    }
-    Ok(())
-}
-
-fn profile_lock_tmp_path(path: &Path, lock: &BrowserProfileLock) -> PathBuf {
-    let lock_name = path.file_name().and_then(|name| name.to_str()).unwrap_or(PROFILE_LOCK_FILE);
-    let instance_id = lock
-        .instance_id
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect::<String>();
-    path.with_file_name(format!(".{lock_name}.{}.{}.tmp", lock.pid, instance_id))
-}
-
-fn read_profile_lock(path: &Path) -> Result<BrowserProfileLock> {
-    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut body = String::new();
-    file.read_to_string(&mut body)
-        .with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&body).with_context(|| format!("parsing {}", path.display()))
-}
-
-fn remove_lock_if_matches(path: &Path, instance_id: &str) {
-    if let Ok(lock) = read_profile_lock(path) {
-        if lock.instance_id == instance_id {
-            let _ = fs::remove_file(path);
-        }
+        Err(ProfileLockError::Io(error)) => Err(error),
     }
 }
 
@@ -3019,15 +2924,6 @@ fn owner_process_ref() -> Result<ProcessRef> {
     Ok(ProcessRef {
         pid: parent_info.pid,
         start_time: parent_info.start_time,
-    })
-}
-
-fn self_process_ref() -> Result<ProcessRef> {
-    let pid = std::process::id();
-    let info = read_process_info(pid)?.ok_or_else(|| anyhow!("current process is not visible"))?;
-    Ok(ProcessRef {
-        pid: info.pid,
-        start_time: info.start_time,
     })
 }
 
@@ -3593,6 +3489,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_browser_os_flag_parses() {
         use clap::Parser;
 
@@ -3652,6 +3549,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_registration_timeout_has_load_tolerant_default() {
         let mut log = TestLog::new("browser_registration_timeout_has_load_tolerant_default");
         let default = browser_registration_timeout_from(None).expect("default timeout");
@@ -3676,6 +3574,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn doctor_canary_start_url_uses_supported_navigation_scheme() {
         let mut log = TestLog::new("doctor_canary_start_url_uses_supported_navigation_scheme");
         log.record(format!("start_url={DOCTOR_CANARY_START_URL}"));
@@ -3689,6 +3588,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_screenshot_output_rejects_empty_file() {
         let mut log = TestLog::new("validate_screenshot_output_rejects_empty_file");
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -3707,6 +3607,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_screenshot_output_rejects_non_png_file() {
         let mut log = TestLog::new("validate_screenshot_output_rejects_non_png_file");
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -3725,6 +3626,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_screenshot_output_rejects_zero_dimensions() {
         let mut log = TestLog::new("validate_screenshot_output_rejects_zero_dimensions");
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -3744,6 +3646,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_screenshot_output_rejects_waited_single_color_png() {
         let mut log = TestLog::new("validate_screenshot_output_rejects_waited_single_color_png");
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -3764,6 +3667,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_screenshot_output_accepts_waited_varied_png() {
         let mut log = TestLog::new("validate_screenshot_output_accepts_waited_varied_png");
         let tempdir = tempfile::tempdir().expect("tempdir");
@@ -3783,6 +3687,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_viewport_parses_mobile_dimensions() {
         let mut log = TestLog::new("browser_viewport_parses_mobile_dimensions");
 
@@ -3801,6 +3706,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_viewport_rejects_invalid_dimensions() {
         let mut log = TestLog::new("browser_viewport_rejects_invalid_dimensions");
 
@@ -3817,6 +3723,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn electron_browser_session_options_uses_requested_viewport() {
         let mut log = TestLog::new("electron_browser_session_options_uses_requested_viewport");
 
@@ -3850,6 +3757,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn packaged_wait_for_uses_browser_selector_wait_for_css() {
         let mut log = TestLog::new("packaged_wait_for_uses_browser_selector_wait_for_css");
 
@@ -3885,6 +3793,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn packaged_wait_for_text_selector_uses_text_polling() {
         let mut log = TestLog::new("packaged_wait_for_text_selector_uses_text_polling");
 
@@ -3920,6 +3829,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn screenshot_command_script_scrolls_css_wait_target_before_viewport_capture() {
         let mut log = TestLog::new(
             "screenshot_command_script_scrolls_css_wait_target_before_viewport_capture",
@@ -3963,6 +3873,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn screenshot_command_script_does_not_scroll_text_wait_target() {
         let mut log = TestLog::new("screenshot_command_script_does_not_scroll_text_wait_target");
 
@@ -3999,6 +3910,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn screenshot_command_script_keeps_default_paint_path_without_wait_condition() {
         let mut log = TestLog::new(
             "screenshot_command_script_keeps_default_paint_path_without_wait_condition",
@@ -4027,6 +3939,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn electron_ready_timeout_maps_to_timeout_execution() {
         let mut log = TestLog::new("electron_ready_timeout_maps_to_timeout_execution");
         let error = anyhow::anyhow!(crate::cloud_coding::ELECTRON_READY_TIMEOUT_MESSAGE)
@@ -4052,6 +3965,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn electron_browser_worker_timeout_returns_timeout_execution() {
         let mut log = TestLog::new("electron_browser_worker_timeout_returns_timeout_execution");
         let (_result_tx, result_rx) = mpsc::channel();
@@ -4086,6 +4000,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_electron_launcher_accepts_electron_app_local_node_modules() {
         let mut log =
             TestLog::new("validate_electron_launcher_accepts_electron_app_local_node_modules");
@@ -4163,6 +4078,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_stdout_line_treats_broken_pipe_as_clean_consumer_close() {
         let mut log = TestLog::new("browser_stdout_line_broken_pipe");
         struct BrokenPipeWriter;
@@ -4191,6 +4107,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_stdout_line_preserves_non_pipe_write_errors() {
         let mut log = TestLog::new("browser_stdout_line_non_pipe_error");
         struct PermissionDeniedWriter;

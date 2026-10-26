@@ -7,15 +7,18 @@
 //! as specified in REST-Service.md. These types are shared between
 //! the mock server, production server, and REST client implementations.
 
+pub mod account_limits;
 pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
 pub mod domain;
+pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
 pub mod link_map;
 pub mod llm_proxy;
+pub mod login_mailboxes;
 pub mod org;
 pub mod recording;
 pub mod redaction;
@@ -28,12 +31,17 @@ pub mod switch_os;
 pub mod types;
 pub mod validation;
 pub mod workflow;
+pub mod workflow_graph;
 
-pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
+pub use account_limits::*;
+pub use ah_domain_types::{
+    AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel, SessionPriority,
+};
 pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
 pub use domain::*;
+pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
@@ -42,6 +50,12 @@ pub use link_map::{
     SPAN_TERMINAL, SessionLinkSpansEvent,
 };
 pub use llm_proxy::*;
+pub use login_mailboxes::{
+    ActivateLoginMailboxRequest, CreateLoginMailboxRequest, LoginMailboxAddressResponse,
+    LoginMailboxArrival, LoginMailboxView, NegativeProbeRecord, OpenPendingLoginRequest,
+    OpenPendingLoginResponse, PendingLoginSummary, PositiveProbeRecord, TakePendingLoginResponse,
+    login_mailbox_problem,
+};
 pub use recording::*;
 pub use speculation::*;
 pub use sudo::*;
@@ -166,6 +180,14 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionOption,
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
+            SessionPriorityChangedEvent,
+            ah_domain_types::SessionPriority,
+            UpdateSessionRequest,
+            CacheWarmthState,
+            CacheWarmthConfidence,
+            CacheWarmthSource,
+            SessionCacheWarmth,
+            SessionCacheWarmthEvent,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,
@@ -545,6 +567,12 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             DomainApprovalListResponse,
             ResolveDomainApprovalRequest,
             ResolveDomainApprovalResponse,
+            // Sensitive Data Sources SDS10 — authenticated endpoint approvals
+            EndpointDecision,
+            EndpointApproval,
+            EndpointApprovalListResponse,
+            ResolveEndpointApprovalRequest,
+            ResolveEndpointApprovalResponse,
             // Session-Leadership-Migration — POST /api/v1/sessions/{id}/switch-os
             ah_domain_types::OperatingSystem,
             switch_os::SwitchOsRequest,
@@ -569,7 +597,47 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             llm_proxy::LlmProxyIntrospectionResponse,
             llm_proxy::LlmProxyNameConstraints,
             llm_proxy::LlmProxyRegistrationRequest,
-            llm_proxy::LlmProxyRegistration
+            llm_proxy::LlmProxyRegistration,
+            llm_proxy::LlmProxyHeldAccount,
+            llm_proxy::LlmProxyHeldState,
+            // Account limits dashboard (specs/Account-Limits-Dashboard.md) — /api/v1/account-limits/*
+            account_limits::AccountLimitsSort,
+            account_limits::AccountLimitsQuery,
+            account_limits::AccountAvailability,
+            account_limits::AccountLimitWindow,
+            account_limits::AccountCredentialFactor,
+            account_limits::AccountCredentialFacts,
+            account_limits::AccountLimitCollector,
+            account_limits::AccountLimitRefusedRequest,
+            account_limits::AccountLimits,
+            account_limits::AccountCredentialSummary,
+            account_limits::AccountRefreshing,
+            account_limits::AgentCredentialSummary,
+            account_limits::SoftCredentialSummary,
+            account_limits::HardCredentialSummary,
+            account_limits::AccountLimitsList,
+            account_limits::AccountLimitWindowUpdated,
+            account_limits::AccountCredentialsUpdated,
+            account_limits::AccountLimitObservationsBatch,
+            account_limits::AccountLimitObservationUpload,
+            account_limits::AccountLimitObservationsAck,
+            account_limits::AccountLimitObservationsConflict,
+            account_limits::AccountLimitsSyncStatus,
+            account_limits::AccountLimitsSyncWindowsQuery,
+            account_limits::AccountLimitSyncWindow,
+            account_limits::AccountLimitsSyncWindows,
+            account_limits::AccountLimitHistoryQuery,
+            account_limits::AccountLimitHistoryRow,
+            account_limits::AccountLimitHistory,
+            account_limits::AccountLimitsRefreshRequest,
+            account_limits::AccountLimitsRefreshAccepted,
+            account_limits::AccountLimitsRefreshSkipped,
+            account_limits::AccountLimitsRefreshRefused,
+            account_limits::AccountLimitsRefreshStarted,
+            account_limits::AccountLimitsRefreshFinished,
+            account_limits::AccountRefreshAttempt,
+            account_limits::AccountLastRefresh,
+            account_limits::AccountLimitsRefreshRecorded
         ))
     )]
     struct ApiDoc;

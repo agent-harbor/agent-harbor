@@ -31,11 +31,13 @@ pub mod agent_admission;
 pub mod agent_event;
 pub mod agent_event_pointer;
 pub mod agent_event_queue;
+pub mod agent_injection;
 pub mod agent_session_anti_halting;
 pub mod agent_session_inbound;
 pub mod agent_session_presence;
 pub mod agent_session_producers;
 pub mod agent_session_records;
+pub mod agent_session_safety_prompt;
 pub mod agent_session_workflow;
 pub mod builtin;
 pub mod drain_endpoint;
@@ -64,11 +66,17 @@ pub use agent_event_queue::{
     AgentEventQueue, BatchClaim, ClaimOutcome, Drained, QueueError, RETRACTED_REPLACED,
     RETRACTION_SOURCE, ReaderPeek, Retraction, Supersession,
 };
+pub use agent_injection::{
+    InjectionClaim, InjectionClaimer, InjectionReader, InjectionRoute, PeekFailure, PeekedBatch,
+    SessionQueueError, SessionQueueLookup, open_session_queue,
+};
 pub use agent_session_anti_halting::{
-    AntiHaltingChannel, EVIDENCE_SHOW_COMMAND, LadderOutcome, PROCESS_TIMEOUT, ReminderPublished,
-    STALL_CONCLUDED, evidence_follow_up, process_timeout_event, process_timeout_kind,
-    process_timeout_summary, register_anti_halting_producer, stall_concluded_event,
-    stall_concluded_kind, stall_concluded_summary, stall_correlation_id,
+    AntiHaltingChannel, BehaviourOutcome, EVIDENCE_SHOW_COMMAND, LOOP_DETECTED, LadderOutcome,
+    PROCESS_TIMEOUT, ReminderPublished, STALL_CONCLUDED, THINKING_STALL, behaviour_correlation_id,
+    behaviour_event, behaviour_summary, evidence_follow_up, loop_detected_kind,
+    process_timeout_event, process_timeout_kind, process_timeout_summary,
+    register_anti_halting_producer, stall_concluded_event, stall_concluded_kind,
+    stall_concluded_summary, stall_correlation_id, thinking_stall_kind,
 };
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,
@@ -99,6 +107,12 @@ pub use agent_session_producers::{
 pub use agent_session_records::{
     AgentSessionRecords, ResolvedAgentSession, STATUS_FINISHED, STATUS_RECLAIMED, SessionLifecycle,
     SessionRecordError, SqliteAgentSessionRecords, lifecycle_of_status,
+};
+pub use agent_session_safety_prompt::{
+    GateRefusal, ParkedSafetyPrompt, ProductionSafetyPromptNotifier, RecordingSafetyPromptNotifier,
+    SAFETY_PROMPT_PARKED, SafetyPromptNotifier, register_safety_prompt_producer,
+    safety_prompt_correlation_id, safety_prompt_parked_event, safety_prompt_parked_follow_up,
+    safety_prompt_parked_kind, safety_prompt_parked_summary,
 };
 pub use agent_session_workflow::{
     LandedMilestone, WORKFLOW_MILESTONE_LANDED, milestone_landed_event, milestone_status_command,

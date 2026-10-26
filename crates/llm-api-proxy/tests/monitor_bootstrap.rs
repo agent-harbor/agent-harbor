@@ -318,6 +318,7 @@ impl ProxiedSession {
             monitor_bootstrap: bootstrap,
             notification_injector: None,
             task_tracker: None,
+            collection_mode: None,
         })
         .await
         .expect("bind the MITM");

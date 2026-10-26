@@ -34,11 +34,9 @@ impl NeovimMultiplexer {
     #[instrument]
     pub fn is_available() -> bool {
         debug!("Checking Neovim availability");
-        let available = Command::new("nvim")
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
+        let mut probe = Command::new("nvim");
+        probe.arg("--version");
+        let available = crate::utils::probe_succeeds(probe);
         debug!("Neovim availability: {}", available);
         available
     }
@@ -96,23 +94,21 @@ impl Multiplexer for NeovimMultiplexer {
     fn version(&self) -> Option<String> {
         // Run nvim --version to get version
         // First line is like "NVIM v0.9.5"
-        std::process::Command::new("nvim")
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|output| {
-                if output.status.success() {
-                    let version_str = String::from_utf8_lossy(&output.stdout);
-                    // Extract version from first line like "NVIM v0.9.5"
-                    version_str.lines().next().and_then(|line| {
-                        line.split_whitespace()
-                            .find(|s| s.starts_with('v'))
-                            .map(|s| s.trim_start_matches('v').to_string())
-                    })
-                } else {
-                    None
-                }
-            })
+        let mut probe = std::process::Command::new("nvim");
+        probe.arg("--version");
+        crate::utils::probe_output(probe).and_then(|output| {
+            if output.status.success() {
+                let version_str = String::from_utf8_lossy(&output.stdout);
+                // Extract version from first line like "NVIM v0.9.5"
+                version_str.lines().next().and_then(|line| {
+                    line.split_whitespace()
+                        .find(|s| s.starts_with('v'))
+                        .map(|s| s.trim_start_matches('v').to_string())
+                })
+            } else {
+                None
+            }
+        })
     }
 
     #[instrument(skip(opts))]
@@ -234,6 +230,7 @@ mod tests {
 
     /// Verifies that version() returns a valid version string when Neovim is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_returns_value() -> anyhow::Result<()> {
         assert!(
             which::which("nvim").is_ok(),

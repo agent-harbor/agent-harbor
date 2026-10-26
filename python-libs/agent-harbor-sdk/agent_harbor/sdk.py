@@ -16,6 +16,8 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
+from .workflow_graph import WORKFLOW_GRAPH_SCHEMA_VERSION
+
 
 class SdkError(RuntimeError):
     """Base error raised for non-success TaskOrchestrationSDK responses."""
@@ -125,6 +127,45 @@ def infer_script_interpreter(path: str) -> str | None:
     return _INTERPRETER_BY_EXTENSION.get(extension)
 
 
+class ScriptAssetError(ValueError):
+    """A script asset that could not be read from its asset root.
+
+    ``reason`` is ``"outside_root"`` when the path, or a symlink on it, leads
+    out of the root, and ``"unreadable"`` when there is no such file or it
+    cannot be read."""
+
+    def __init__(self, message: str, reason: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
+def read_script_asset(path: str, *, asset_root: str | os.PathLike[str] | None = None) -> bytes:
+    """Read a script asset's bytes from under ``asset_root`` (default: the
+    current directory), never from outside it.
+
+    ``path`` is joined to the root and resolved with symlinks followed
+    (:meth:`pathlib.Path.resolve`, i.e. ``realpath``); the result must lie
+    strictly inside the root's own resolved path. ``../x``, an absolute path,
+    or a symlink anywhere on the path whose target leaves the root raises
+    :class:`ScriptAssetError` (``outside_root``) instead of being read: the
+    bytes read here are sent to a server and run on an executor, and a lexical
+    check cannot see where a symlink inside the root points."""
+    requested_root = Path(asset_root if asset_root is not None else Path.cwd())
+    try:
+        root = requested_root.resolve(strict=True)
+        location = (root / path).resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ScriptAssetError(f"cannot read script asset {path!r} under {requested_root}: {error}", "unreadable") from error
+    if location == root or root not in location.parents:
+        raise ScriptAssetError(
+            f"script asset {path!r} resolves to {location}, outside its asset root {root}", "outside_root"
+        )
+    try:
+        return location.read_bytes()
+    except OSError as error:
+        raise ScriptAssetError(f"cannot read script asset {path!r} ({location}): {error}", "unreadable") from error
+
+
 def pin_script_asset(
     path: str,
     *,
@@ -134,12 +175,13 @@ def pin_script_asset(
     """Pin a script asset from a file: the ``ScriptAsset`` a ``script``
     operation carries (``{path, digest, interpreter, content}``).
 
-    ``path`` is resolved against ``asset_root`` (default: the current
-    directory) for READING only; the asset records ``path`` exactly as given,
-    because the server treats it as descriptive identity and refuses anything
-    that is not a plain relative ``/``-separated path. ``interpreter``
-    overrides inference from the extension; a path that implies none raises
-    :class:`ValueError` naming it, before anything is sent.
+    ``path`` is read from under ``asset_root`` (default: the current
+    directory) by :func:`read_script_asset`, which refuses anything that
+    resolves outside it; the asset records ``path`` exactly as given, because
+    the server treats it as descriptive identity and refuses anything that is
+    not a plain relative ``/``-separated path. ``interpreter`` overrides
+    inference from the extension; a path that implies none raises
+    :class:`ValueError` naming it, before anything is read or sent.
 
     The digest is ``sha256:<hex>`` of the file's bytes. The file must be valid
     UTF-8 (strict decode, BOM kept): the server re-derives the digest from the
@@ -157,15 +199,11 @@ def pin_script_asset(
             f"script asset {path!r} names unknown interpreter {chosen!r} "
             f"(known: {', '.join(SCRIPT_INTERPRETERS)})"
         )
-    location = Path(asset_root if asset_root is not None else Path.cwd()) / path
-    try:
-        data = location.read_bytes()
-    except OSError as error:
-        raise ValueError(f"cannot read script asset {path!r} ({location}): {error}") from error
+    data = read_script_asset(path, asset_root=asset_root)
     try:
         content = data.decode("utf-8")
     except UnicodeDecodeError as error:
-        raise ValueError(f"script asset {path!r} ({location}) is not valid UTF-8") from error
+        raise ValueError(f"script asset {path!r} is not valid UTF-8") from error
     return {
         "path": path,
         "digest": f"sha256:{hashlib.sha256(data).hexdigest()}",
@@ -473,6 +511,33 @@ class TaskOrchestrationSDK:
             )
         self._contracts = contracts
         return contracts
+
+    def negotiate_workflow_graph(self) -> dict[str, Any]:
+        """Negotiate the workflow-graph contract: confirm the server reads the
+        ``schemaVersion`` this SDK's graph builder writes, and return the
+        context a definition must be validated against there (``contract`` —
+        the node kinds and expression operators it reads — and ``limits`` —
+        its ``graphNodes``/``graphDepth``), as
+        :func:`agent_harbor.workflow_graph.validate_workflow_definition` takes it.
+
+        Raises :class:`UnsupportedContract` against a server that does not
+        read this schema version, or predates workflow graphs.
+        """
+        discovered = self.discover()
+        graph = (discovered.get("contracts") or {}).get("workflowGraph")
+        versions = list((graph or {}).get("schemaVersions", []))
+        if not graph or WORKFLOW_GRAPH_SCHEMA_VERSION not in versions:
+            raise UnsupportedContract(
+                f"the server does not read workflow-graph schemaVersion {WORKFLOW_GRAPH_SCHEMA_VERSION} "
+                f"(it reads {versions or 'none'})",
+                "unsupported_contract_version",
+                versions,
+            )
+        limits = discovered.get("limits") or {}
+        return {
+            "contract": graph,
+            "limits": {"nodes": int(limits["graphNodes"]), "depth": int(limits["graphDepth"])},
+        }
 
     def start_operation(
         self,

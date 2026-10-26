@@ -67,6 +67,32 @@ pub const SUPPORTED_WORKFLOW_REGISTRY_CONTRACT_VERSIONS: &[u32] = &[1];
 /// Longest accepted operation key, run id or definition revision.
 pub const MAX_IDENTIFIER_LEN: usize = 200;
 
+/// The longest human-response question a wait (operation or graph node) may
+/// ask, in characters.
+pub const MAX_QUESTION_CHARS: usize = 4000;
+/// The longest timeout a wait (operation or graph node) may ask for: a year,
+/// leap day included.
+pub const MAX_WAIT_TIMEOUT_SECONDS: u64 = 366 * 24 * 60 * 60;
+/// The longest description of a script operation or script node, in
+/// characters.
+pub const MAX_DESCRIPTION_CHARS: usize = 2000;
+/// The longest registered command, action or observation name.
+pub const MAX_REGISTERED_NAME_LEN: usize = 100;
+
+/// The roles an SDK caller may give a sub-session — by `spawnSession`, a
+/// task-graph node, a `session` operation or a workflow-graph `session` node.
+/// Execution roles (`script`, `workflow`) are deliberately absent: no SDK
+/// route can mint them.
+pub const SUB_SESSION_ROLES: [&str; 7] = [
+    "implementation",
+    "coordinator",
+    "reviewer",
+    "supervisor",
+    "research",
+    "planning",
+    "synthesizer",
+];
+
 // ---------------------------------------------------------------------------
 // Capability negotiation
 // ---------------------------------------------------------------------------
@@ -534,6 +560,40 @@ pub fn validate_asset_path(field: &str, path: &str) -> Result<(), ContractError>
     Ok(())
 }
 
+/// Whether `name` is in the registry's alphabet: 1..=[`MAX_REGISTERED_NAME_LEN`]
+/// characters of `[A-Za-z0-9._-]`, starting with a letter or digit. Workflow
+/// commands, integration actions and observations are all named this way.
+pub fn is_registered_name(name: &str) -> bool {
+    let valid_start = name.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let valid_rest =
+        name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    name.len() <= MAX_REGISTERED_NAME_LEN && valid_start && valid_rest
+}
+
+/// Check a registered command or action name ([`is_registered_name`]).
+pub fn validate_registered_name(field: &str, name: &str) -> Result<(), ContractError> {
+    if !is_registered_name(name) {
+        return Err(ContractError::new(
+            ContractErrorCode::InvalidOperation,
+            format!(
+                "{field} must be a registered name: 1..={MAX_REGISTERED_NAME_LEN} characters of \
+                 [A-Za-z0-9._-]"
+            ),
+        )
+        .with_field(field));
+    }
+    Ok(())
+}
+
+/// Whether `value` passes [`validate_identifier`].
+pub fn is_identifier(value: &str) -> bool {
+    let valid_start = value.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let valid_rest = value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-'));
+    value.len() <= MAX_IDENTIFIER_LEN && valid_start && valid_rest && !value.contains("..")
+}
+
 /// `sha256:<hex>` of raw bytes — the digest of a script asset or of a
 /// registered command's program file.
 pub fn bytes_digest(bytes: &[u8]) -> String {
@@ -600,7 +660,11 @@ pub struct ScriptOperationRequest {
 /// request can only choose among what was registered, and a file in the task's
 /// repository grants nothing. The server pins the registered program's digest
 /// when the operation is created ([`OperationRecord::pinned`]); the executor
-/// refuses to run a program whose bytes no longer match it.
+/// refuses to run a program whose bytes no longer match it. On a hosted
+/// deployment the registry is the organization's own: its executors register
+/// commands in their own configuration and advertise them with their digests,
+/// and the operation pins the advertised one (`specs/Graph-Workflows.md`,
+/// "Operation executions on an organization's executor").
 ///
 /// The command runs exactly like a script operation: as an execution session
 /// of the task, with `AH_OPERATION_INPUT`/`AH_OPERATION_OUTPUT`, its output
@@ -1445,11 +1509,7 @@ impl std::error::Error for ContractError {}
 /// is narrow: ASCII letters and digits, then `.` `_` `:` `/` `@` `-`. A
 /// leading separator is refused so a key cannot look like a path.
 pub fn validate_identifier(field: &str, value: &str) -> Result<(), ContractError> {
-    let valid_start = value.chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
-    let valid_rest = value
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '@' | '-'));
-    if value.len() > MAX_IDENTIFIER_LEN || !valid_start || !valid_rest || value.contains("..") {
+    if !is_identifier(value) {
         return Err(ContractError::new(
             ContractErrorCode::InvalidOperation,
             format!(
@@ -1503,11 +1563,40 @@ pub fn is_operation_id(value: &str) -> bool {
 /// ordering is imposed here rather than inherited from the map type.
 pub fn canonical_json(value: &Value) -> String {
     let mut out = String::new();
-    write_canonical(value, &mut out);
+    write_canonical(value, &mut out, NumberForm::Serde);
     out
 }
 
-fn write_canonical(value: &Value, out: &mut String) {
+/// Serialize a workflow-graph document (a [`WorkflowDefinition`] or a
+/// [`WorkflowLayout`]) canonically: [`canonical_json`]'s key order and string
+/// escapes, with every number in the ECMAScript `Number::toString` form
+/// ([`ecmascript_number`]) — the number serialization of RFC 8785 (JCS) §3.2.2.3,
+/// <https://www.rfc-editor.org/rfc/rfc8785#section-3.2.2.3>.
+///
+/// A graph's canonical bytes are computed by three implementations (this
+/// crate, and the TypeScript and Python SDKs) that read numbers differently:
+/// serde_json keeps `12.0` a float and `12` an integer, JavaScript has one
+/// number type. Writing every number as the IEEE-754 double it denotes, in
+/// the one format every language can reproduce, makes the bytes depend only
+/// on the values — and the validator refuses the numbers a double cannot hold
+/// exactly (`workflow_graph`'s I-JSON rule), so no implementation rounds a
+/// value the others keep.
+pub fn canonical_graph_json(value: &Value) -> String {
+    let mut out = String::new();
+    write_canonical(value, &mut out, NumberForm::EcmaScript);
+    out
+}
+
+/// How [`write_canonical`] writes numbers.
+#[derive(Clone, Copy)]
+enum NumberForm {
+    /// As `serde_json` writes them (operation digests; unchanged since GW1).
+    Serde,
+    /// As ECMAScript's `Number::toString` writes the double (graph documents).
+    EcmaScript,
+}
+
+fn write_canonical(value: &Value, out: &mut String, numbers: NumberForm) {
     match value {
         Value::Object(map) => {
             let mut entries: Vec<(&String, &Value)> = map.iter().collect();
@@ -1519,7 +1608,7 @@ fn write_canonical(value: &Value, out: &mut String) {
                 }
                 out.push_str(&Value::String(key.clone()).to_string());
                 out.push(':');
-                write_canonical(entry, out);
+                write_canonical(entry, out, numbers);
             }
             out.push('}');
         }
@@ -1529,18 +1618,124 @@ fn write_canonical(value: &Value, out: &mut String) {
                 if index > 0 {
                     out.push(',');
                 }
-                write_canonical(item, out);
+                write_canonical(item, out, numbers);
             }
             out.push(']');
         }
+        Value::Number(number) => match numbers {
+            NumberForm::Serde => out.push_str(&number.to_string()),
+            NumberForm::EcmaScript => match (number.as_u64(), number.as_i64()) {
+                (Some(n), _) => out.push_str(&ecmascript_number(n as f64)),
+                (None, Some(n)) => out.push_str(&ecmascript_number(n as f64)),
+                // A serde_json number that is neither u64 nor i64 is a finite
+                // f64 (serde_json has no NaN or infinite numbers).
+                (None, None) => out.push_str(&ecmascript_number(number.as_f64().unwrap_or(0.0))),
+            },
+        },
         scalar => out.push_str(&scalar.to_string()),
     }
 }
 
+/// A finite double as ECMAScript's `Number::toString(x)` writes it
+/// (ECMA-262 §6.1.6.1.20, <https://tc39.es/ecma262/#sec-numeric-types-number-tostring>,
+/// adopted by RFC 8785 §3.2.2.3): the shortest digits that round-trip, plain
+/// for decimal exponents in `-7 < e < 21` (`12`, `0.5`, `0.000001`,
+/// `100000000000000000000`), otherwise as `d[.ddd]e±x` (`1e-7`, `5e-324`,
+/// `1e+21`); `-0` is `0`. A non-finite value (which JSON cannot carry) is
+/// written as `null`, as `JSON.stringify` does.
+pub fn ecmascript_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "null".to_string();
+    }
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    // Rust's `{:e}` writes the shortest round-trip digits — the same digit
+    // string ECMAScript's algorithm selects — as `d[.ddd]e<exp>`.
+    let (digits, n) = shortest_digits(value.abs());
+    let k = digits.len() as i32;
+    let body = if k <= n && n <= 21 {
+        format!("{digits}{}", "0".repeat((n - k) as usize))
+    } else if 0 < n && n <= 21 {
+        let (int, frac) = digits.split_at(n as usize);
+        format!("{int}.{frac}")
+    } else if -6 < n && n <= 0 {
+        format!("0.{}{digits}", "0".repeat((-n) as usize))
+    } else {
+        let e = n - 1;
+        let exp_sign = if e < 0 { '-' } else { '+' };
+        let (first, rest) = digits.split_at(1);
+        let fraction = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(".{rest}")
+        };
+        format!("{first}{fraction}e{exp_sign}{}", e.abs())
+    };
+    format!("{sign}{body}")
+}
+
+/// The digits and decimal-point position `n` of the shortest decimal that
+/// rounds to the positive finite `value` (`value` ≈ 0.<digits> × 10^n), chosen
+/// as ECMA-262 §6.1.6.1.20 step 5 chooses: among the shortest, the closest to
+/// `value`, and of two equally close, the one whose last digit is even.
+///
+/// Rust's `{:e}` writes the shortest round-trip digits closest to the value,
+/// but breaks an exact tie upward (`799540469811010.25` → `…010.3`, where
+/// ECMAScript, like Python's `repr`, writes `…010.2`), so a tie is detected
+/// from the value's exact decimal expansion and resolved to the even digit.
+fn shortest_digits(value: f64) -> (String, i32) {
+    let split = |scientific: &str| -> (String, i32) {
+        let (mantissa, exponent) = scientific.split_once('e').unwrap_or((scientific, "0"));
+        let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+        let digits = digits.trim_end_matches('0').to_string();
+        let digits = if digits.is_empty() {
+            "0".to_string()
+        } else {
+            digits
+        };
+        (digits, exponent.parse::<i32>().unwrap_or(0) + 1)
+    };
+    let (digits, n) = split(&format!("{value:e}"));
+    let k = digits.len();
+    let odd = digits.as_bytes().last().is_some_and(|d| (d - b'0') % 2 == 1);
+    if !odd || k > 17 {
+        return (digits, n);
+    }
+    // A tie exists only when the value is exactly halfway between two
+    // k-digit decimals: its exact expansion has k + 1 digits ending in 5.
+    // 800 significant digits hold the exact expansion of any double.
+    let (exact, exact_n) = split(&format!("{value:.800e}"));
+    if exact_n != n || exact.len() != k + 1 || !exact.ends_with('5') {
+        return (digits, n);
+    }
+    let (Ok(floor), Ok(chosen)) = (exact[..k].parse::<u64>(), digits.parse::<u64>()) else {
+        return (digits, n);
+    };
+    let other = if chosen == floor { floor + 1 } else { floor };
+    // The other candidate is even; take it when it, too, rounds to `value`.
+    let candidate = format!("{other}e{}", n - k as i32);
+    if candidate.parse::<f64>().ok() != Some(value) {
+        return (digits, n);
+    }
+    let text = other.to_string();
+    let grown = text.len() as i32 - k as i32;
+    let trimmed = text.trim_end_matches('0').to_string();
+    (trimmed, n + grown)
+}
+
 /// `sha256:<hex>` of [`canonical_json`] — the fingerprint used for operation
-/// input digests and workflow definition digests.
+/// input digests.
 pub fn content_digest(value: &Value) -> String {
     let digest = Sha256::digest(canonical_json(value).as_bytes());
+    format!("sha256:{}", hex_lower(&digest))
+}
+
+/// `sha256:<hex>` of [`canonical_graph_json`] — the fingerprint of a workflow
+/// definition ([`WorkflowDefinition::digest`]).
+pub fn graph_content_digest(value: &Value) -> String {
+    let digest = Sha256::digest(canonical_graph_json(value).as_bytes());
     format!("sha256:{}", hex_lower(&digest))
 }
 
@@ -1587,10 +1782,10 @@ pub struct WorkflowDefinition {
 }
 
 impl WorkflowDefinition {
-    /// The execution identity of this definition: [`content_digest`] of its
-    /// canonical JSON. Layout is not an input.
+    /// The execution identity of this definition: [`graph_content_digest`]
+    /// of its canonical JSON. Layout is not an input.
     pub fn digest(&self) -> Result<String, serde_json::Error> {
-        Ok(content_digest(&serde_json::to_value(self)?))
+        Ok(graph_content_digest(&serde_json::to_value(self)?))
     }
 }
 
@@ -1971,6 +2166,16 @@ pub struct WorkflowLayout {
     pub collapsed: Vec<String>,
 }
 
+impl WorkflowLayout {
+    /// The canonical serialization of a layout: [`canonical_graph_json`] of
+    /// the typed layout, so coordinates are written as the doubles they are
+    /// (`12`, `0.5`), byte for byte what the SDKs write beside a definition.
+    /// It is never an input to [`WorkflowDefinition::digest`].
+    pub fn canonical_json(&self) -> Result<String, serde_json::Error> {
+        Ok(canonical_graph_json(&serde_json::to_value(self)?))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LayoutPosition {
@@ -2112,6 +2317,70 @@ mod tests {
     fn canonical_json_escapes_keys_and_strings() {
         let value = json!({"q\"uote": "line\nbreak"});
         assert_eq!(canonical_json(&value), r#"{"q\"uote":"line\nbreak"}"#);
+    }
+
+    #[test]
+    fn ecmascript_numbers_are_what_number_to_string_writes() {
+        // Expected strings are `String(x)` in Node.js (V8) for each double.
+        for (value, expected) in [
+            (12.0_f64, "12"),
+            (12.5, "12.5"),
+            (0.0, "0"),
+            (-0.0, "0"),
+            (0.1, "0.1"),
+            (1e21, "1e+21"),
+            (1e20, "100000000000000000000"),
+            (1e-7, "1e-7"),
+            (1e-6, "0.000001"),
+            (1.234e-6, "0.000001234"),
+            (5e-324, "5e-324"),
+            (1.797_693_134_862_315_7e308, "1.7976931348623157e+308"),
+            (-1.5e-10, "-1.5e-10"),
+            (1.234_567_890_123_456_8e20, "123456789012345680000"),
+            (8.1499e-21, "8.1499e-21"),
+            (9.007_199_254_740_991e15, "9007199254740991"),
+            (-9.007_199_254_740_991e15, "-9007199254740991"),
+            (0.300_000_000_000_000_04, "0.30000000000000004"),
+            (1e300, "1e+300"),
+            (2.5e-8, "2.5e-8"),
+            (1e2, "100"),
+            (1e6, "1000000"),
+            (1.5e21, "1.5e+21"),
+            (4.35, "4.35"),
+            (-1.23456e-28, "-1.23456e-28"),
+            // Exact ties between two shortest candidates go to the even digit
+            // (each sum is exact: the doubles near 2^49 are 1/8 apart).
+            (799_540_469_811_010.0 + 0.25, "799540469811010.2"),
+            (890_806_725_418_555.0 + 0.25, "890806725418555.2"),
+            (890_806_725_418_555.0 + 0.75, "890806725418555.8"),
+            (0.5, "0.5"),
+            (2.5, "2.5"),
+        ] {
+            assert_eq!(ecmascript_number(value), expected, "{value:e}");
+        }
+        assert_eq!(ecmascript_number(f64::NAN), "null");
+    }
+
+    #[test]
+    fn graph_canonical_json_writes_numbers_as_doubles() {
+        let value: Value = serde_json::from_str(r#"{"b":[12.0,-0.0,1E2,0.5],"a":7}"#).unwrap();
+        assert_eq!(
+            canonical_graph_json(&value),
+            r#"{"a":7,"b":[12,0,100,0.5]}"#
+        );
+        // Operation digests keep serde_json's number format.
+        assert_eq!(
+            canonical_json(&value),
+            r#"{"a":7,"b":[12.0,-0.0,100.0,0.5]}"#
+        );
+        let layout = WorkflowLayout {
+            nodes: BTreeMap::from([("n".to_string(), LayoutPosition { x: 12.0, y: -0.25 })]),
+            collapsed: Vec::new(),
+        };
+        assert_eq!(
+            layout.canonical_json().unwrap(),
+            r#"{"nodes":{"n":{"x":12,"y":-0.25}}}"#
+        );
     }
 
     #[test]

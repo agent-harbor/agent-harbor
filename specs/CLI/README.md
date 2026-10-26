@@ -130,6 +130,8 @@ The subcommands of `ah` are detailed in dedicated specification documents:
 | `ah extensions`                                                                 | [extensions.md](./extensions.md)               | Extensions bundle package management (skills, MCP servers, plugins, options)                           |
 | `ah credentials`                                                                | [credentials.md](./credentials.md)             | Credential acquisition, encryption, vault storage, and platform sync                                   |
 | `ah browser` / `ah browser-profiles`                                            | [browser.md](./browser.md)                     | Headless/headed browser automation and profile cookie management                                       |
+| `ah chat-history`                                                               | [chat-history.md](./chat-history.md)           | Encrypted chat history backfill, search, and export/import between devices of one vault                |
+| `ah history` / `ah mcp history`                                                 | [history.md](./history.md)                     | Search and read the granted history sources through the daemon; the history MCP server for agents      |
 | `ah login` / `ah logout`                                                        | [login.md](./login.md)                         | Platform authentication, fleet enrollment, and session teardown                                        |
 | `ah desktop`                                                                    | [desktop.md](./desktop.md)                     | Desktop automation, accessibility tree inspection, input injection, and login sessions                 |
 | `ah onboard`                                                                    | [onboard.md](./onboard.md)                     | Interactive first-time setup and toolchain onboarding wizard                                           |
@@ -137,6 +139,7 @@ The subcommands of `ah` are detailed in dedicated specification documents:
 | `ah ssh` / `ah winrm`                                                           | [ssh.md](./ssh.md)                             | Remote session launchers over SSH and WinRM                                                            |
 | `ah team` / `ah grants`                                                         | [team.md](./team.md)                           | Organization teams, membership, and BYOS authorization grants                                          |
 | `ah sandbox`                                                                    | [sandbox.md](./sandbox.md)                     | Command execution inside isolated Linux/macOS/Windows sandboxes, in-process or as a daemon sandbox job |
+| `ah db`                                                                         | [db.md](./db.md)                               | Explicit repair of an unrecognized local database and import of other databases                        |
 
 ## Local State
 

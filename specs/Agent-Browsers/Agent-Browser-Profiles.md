@@ -22,9 +22,23 @@ Override (highest precedence): `AGENT_BROWSER_PROFILES_DIR`
 
 ### Profile Naming and Resolution
 
-- Profile names must be lowercase slugs: `[a-z0-9][a-z0-9-_]{0,62}` (no spaces).
+- Profile names must match `^[a-z0-9][a-z0-9-_@.]{0,62}$` and must not contain `..`: a
+  lowercase slug of 1–63 characters with no spaces, in which `@` and `.` are allowed so a
+  profile can be named after its account's email address (`alice.example@example.test`).
+- The grammar has one owner, `PROFILE_NAME_PATTERN` / `validate_profile_name` in
+  [`crates/agent-browser-profiles/src/lib.rs`](../../crates/agent-browser-profiles/src/lib.rs).
+  Every Agent Harbor command that takes a profile name (`ah browser-profiles` subcommands
+  including `import-cookies`, `ah browser`, `ah ask`, `ah chat-history backfill`,
+  `ah credentials reauth|verify|refresh --browser-profile`, and the vault push/pull of managed
+  profiles) accepts exactly the names `ah browser-profiles create` accepts. The Electron
+  automation host's copy of the pattern is kept identical by a test in that crate.
 - Reserved name: `default` — used when the caller does not specify a profile.
 - Applications should fail fast on invalid names and print the resolved absolute path.
+  Commands that enumerate the profiles directory rather than take a name
+  (`ah credentials push`, `ah chat-history backfill --browser-profile all`) never drop a
+  directory silently: each one they cannot use is reported with its reason, and the
+  command exits non-zero after doing the rest of its work. Push considers the directories
+  that hold a `metadata.json`; the backfill sweep considers every directory.
 
 ### Directory Layout
 
@@ -152,6 +166,30 @@ v2 field definitions:
 - `humanCadenceDefaults` (object): Default
   [human-cadence options](../Browser-Automation/README.md#human-like-interaction-primitives)
   for `ah.type` / `ah.click` when the script omits per-call options.
+- `sourceBrowserProfile` (object): Where the profile's cookies were last
+  imported from, written by `ah browser-profiles import-cookies` on every
+  import (see [Browser-Session-Migration.md](../Browser-Session-Migration.md)).
+  Fields: `browserId` (the installation's display name, e.g.
+  `Google Chrome`, as `--from` accepts it), `displayName` (the source
+  profile's name, e.g. `Default`), `profileDir` (the source profile's
+  directory on the importing device), `browserFamily` (`chromium` or
+  `firefox`), `device` (the importing device's host name) and `importedAt`
+  (RFC 3339). `ah chat-history backfill` reads it to tell whether a signed-out
+  session is stale because the source browser holds a newer one
+  ([Encrypted-Chat-History-Database.md §6.5](../Encrypted-Chat-History-Database.md#65-sweep-outcomes-and-stale-sessions)).
+  It travels with the profile through the vault, so another device can name
+  the device to refresh on.
+
+  ```json
+  "sourceBrowserProfile": {
+    "browserId": "Google Chrome",
+    "displayName": "Default",
+    "profileDir": "/home/alex/.config/google-chrome/Default",
+    "browserFamily": "chromium",
+    "device": "workstation-1",
+    "importedAt": "2026-10-19T08:00:00Z"
+  }
+  ```
 
 Readers must continue to honor v1 files unchanged. A v1→v2 in-place
 migration adds the new fields with conservative defaults (no platform

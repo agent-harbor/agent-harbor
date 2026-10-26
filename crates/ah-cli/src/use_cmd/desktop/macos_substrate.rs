@@ -1461,6 +1461,7 @@ mod tests {
     /// Role translation must produce the AT-SPI vocabulary the CLI documents,
     /// so assertions written against Linux keep working on macOS.
     #[test]
+    #[serial_test::parallel(env)]
     fn normalizes_ax_roles_to_atspi_vocabulary() {
         assert_eq!(normalize_role("AXButton"), "push button");
         assert_eq!(normalize_role("AXTextArea"), "text");
@@ -1472,6 +1473,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn normalizes_and_denormalizes_actions() {
         assert_eq!(normalize_action_name("AXPress"), "click");
         assert_eq!(denormalize_action_name("click"), "AXPress");
@@ -1481,6 +1483,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_key_combinations_with_modifiers() {
         let (flags, code) = parse_key_combination("cmd+shift+p").unwrap();
         assert_eq!(
@@ -1513,6 +1516,7 @@ mod tests {
     /// `ctrl+alt+right` into VoiceOver+Tab — "Ignoring next keypress" — and
     /// every key after it inherited the same ghost modifiers.
     #[test]
+    #[serial_test::parallel(env)]
     fn plain_keys_are_planned_with_an_explicit_empty_modifier_mask() {
         // The exact sequence that ghosted: a VoiceOver command, then Tab.
         let vo_command = key_event_plan("ctrl+alt+right").unwrap();
@@ -1542,6 +1546,7 @@ mod tests {
     /// halves carry the same modifiers — a release that dropped them would
     /// leave the source holding them for the next key.
     #[test]
+    #[serial_test::parallel(env)]
     fn key_plan_is_a_press_then_a_release_of_one_key() {
         let [down, up] = key_event_plan("cmd+shift+p").unwrap();
         assert!(down.down);
@@ -1570,6 +1575,7 @@ mod tests {
     /// only `children.is_empty()` instead fails the third case, and loosening
     /// it to only `role == UNKNOWN_ROLE` fails the fourth.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_launching_application_is_not_a_readable_tree() {
         let launching: AccessibilityNode = serde_json::from_str(
             r#"{"path":"/VoiceOver_Utility","role":"unknown","name":"","states":[],
@@ -1619,6 +1625,7 @@ mod tests {
     /// full-depth `ah desktop tree --app "VoiceOver Utility"` aborted on it
     /// while `--max-depth 3` of the same app succeeded.
     #[test]
+    #[serial_test::parallel(env)]
     fn ax_error_failure_reads_as_an_absent_attribute() {
         assert_eq!(
             classify_attribute_error(AX_ERROR_FAILURE),
@@ -1646,6 +1653,7 @@ mod tests {
     /// swallow-everything: a revoked Accessibility grant and an error nobody
     /// has classified still have to be loud.
     #[test]
+    #[serial_test::parallel(env)]
     fn permission_and_unclassified_ax_errors_stay_fatal() {
         assert_eq!(
             classify_attribute_error(AX_ERROR_API_DISABLED),
@@ -1660,6 +1668,7 @@ mod tests {
     /// A typo must fail loudly: silently pressing the wrong key would make a
     /// submit-automation step corrupt whatever holds focus.
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_unknown_keys_and_modifier_only_combinations() {
         assert!(parse_key_combination("ctrl+notakey").is_err());
         assert!(parse_key_combination("shift").is_err());
@@ -1669,6 +1678,7 @@ mod tests {
     /// pid arrives several lines later. An earlier revision looked for `pid=`
     /// on the header line and consequently found zero applications.
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_multiline_lsappinfo_records() {
         let sample = r#" 1) "loginwindow" ASN:0x0-0x3a23a2: 
     bundleID="com.apple.loginwindow"
@@ -1705,6 +1715,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bundle_id_is_none_for_a_process_without_a_bundle() {
         // `bundleID=[ NULL ]` must not be mistaken for an identifier, and must
         // not leak from the preceding record either.
@@ -1726,6 +1737,7 @@ mod tests {
     /// reports `NSSecureTextField` with role `AXTextField`, exactly like a
     /// plain field, and only the `AXSecureTextField` subrole differs.
     #[test]
+    #[serial_test::parallel(env)]
     fn secure_text_field_subrole_becomes_the_password_role() {
         assert_eq!(
             normalize_role_with_subrole("AXTextField", Some("AXSecureTextField")),
@@ -1748,6 +1760,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn flattens_tree_depth_first() {
         let leaf = |path: &str| AccessibilityNode {
             path: path.to_string(),

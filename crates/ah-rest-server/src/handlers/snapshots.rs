@@ -76,11 +76,25 @@ async fn list_snapshots_scoped(
             .map_err(|err| ServerError::BadRequest(format!("Invalid workspace path: {}", err)))?;
     }
 
-    let response = state.agentharborfs_snapshots.list_snapshots_for_tenant(
+    let mut response = state.agentharborfs_snapshots.list_snapshots_for_tenant(
         &query,
         &tenant_id_string(tenant_ctx),
         allow_unscoped_agentharborfs(state),
     )?;
+    if crate::hosted_workspace::served_by_executors(state) {
+        // A hosted session's snapshots are held by its executor: listed from
+        // their registry entries, as the session's timeline is.
+        response.snapshots.extend(
+            crate::handlers::sessions::list_executor_held_snapshots(
+                state,
+                tenant_ctx,
+                query.session_id.as_deref(),
+                query.branch_id.as_deref(),
+            )
+            .await?,
+        );
+        response.snapshots.sort_by_key(|snapshot| snapshot.created_at);
+    }
     Ok(redacted_json_response(response, policy))
 }
 
@@ -96,6 +110,35 @@ pub async fn create_snapshot(
             "TenantContext and TeamContext disagree during snapshot authorization".to_string(),
         ));
     }
+    if request.workspace_path.is_none() && crate::hosted_workspace::served_by_executors(&state) {
+        // The `sessionId` form snapshots the SESSION's workspace, which in a
+        // hosted deployment is on its executor: the snapshot is taken there
+        // and the server records only its registry entry.
+        let session_id = request.session_id.as_deref().ok_or_else(|| {
+            ServerError::BadRequest("either workspacePath or sessionId is required".to_string())
+        })?;
+        authorize_snapshot_session(
+            &state,
+            &team_ctx,
+            principal.can_access_org_level_resources(),
+            session_id,
+        )
+        .await?;
+        if request.branch_id.is_some() {
+            return Err(ServerError::BadRequest(
+                "a hosted session's snapshot names no branch: its branches are on its executor"
+                    .to_string(),
+            ));
+        }
+        let snapshot = crate::handlers::sessions::create_hosted_session_snapshot(
+            &state,
+            &tenant_ctx,
+            session_id,
+            request.name,
+        )
+        .await?;
+        return Ok((StatusCode::CREATED, Json(snapshot)));
+    }
     let workspace_path = resolve_snapshot_workspace(
         &state,
         &team_ctx,
@@ -106,13 +149,9 @@ pub async fn create_snapshot(
     if let Some(branch_id) = request.branch_id.as_deref() {
         require_agentharborfs_branch_reference_access(&state, &tenant_ctx, branch_id)?;
     }
-    if request.workspace_path.is_none() {
-        // The `sessionId` form snapshots the SESSION's workspace path, which in
-        // a hosted deployment names a directory on its executor. (The
-        // `workspacePath` form is admitted only for a workspace the tenant
-        // registered; see `require_tenant_snapshot_workspace`.)
-        crate::hosted_placement::refuse_server_filesystem(&state.config, "A session snapshot")?;
-    }
+    // A hosted deployment took the `sessionId` form above, on the session's
+    // executor. (The `workspacePath` form is admitted only for a workspace the
+    // tenant registered; see `require_tenant_snapshot_workspace`.)
     let snapshot = state.agentharborfs_snapshots.create_snapshot(CreateAgentHarborFsSnapshot {
         workspace_path,
         session_id: request.session_id,
@@ -153,6 +192,13 @@ async fn get_snapshot_scoped(
     id: String,
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
+    if crate::hosted_workspace::served_by_executors(state) {
+        if let Some((_, snapshot)) =
+            crate::handlers::sessions::executor_held_snapshot(state, tenant_ctx, &id).await?
+        {
+            return Ok(redacted_json_response(snapshot, policy));
+        }
+    }
     require_agentharborfs_snapshot_access(state, tenant_ctx, &id)?;
     Ok(redacted_json_response(
         state.agentharborfs_snapshots.get_snapshot(&id)?,
@@ -165,6 +211,14 @@ pub async fn delete_snapshot(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ServerResult<Json<DeleteSnapshotResponse>> {
+    if crate::hosted_workspace::served_by_executors(&state) {
+        if let Some(deleted) =
+            crate::handlers::sessions::delete_executor_held_snapshot(&state, &tenant_ctx, &id)
+                .await?
+        {
+            return Ok(Json(deleted));
+        }
+    }
     require_agentharborfs_snapshot_access(&state, &tenant_ctx, &id)?;
     Ok(Json(state.agentharborfs_snapshots.delete_snapshot(&id)?))
 }
@@ -203,6 +257,18 @@ async fn diff_snapshots_scoped(
     query: SnapshotDiffQuery,
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
+    if crate::hosted_workspace::served_by_executors(state) {
+        if let Some(diff) = crate::handlers::sessions::diff_executor_held_snapshots(
+            state,
+            tenant_ctx,
+            &id,
+            &query.against,
+        )
+        .await?
+        {
+            return Ok(redacted_json_response(diff, policy));
+        }
+    }
     require_agentharborfs_snapshot_access(state, tenant_ctx, &id)?;
     require_agentharborfs_snapshot_access(state, tenant_ctx, &query.against)?;
     Ok(redacted_json_response(
@@ -226,39 +292,12 @@ async fn resolve_snapshot_workspace(
     include_org_level: bool,
     request: &CreateSnapshotRequest,
 ) -> ServerResult<String> {
-    let tenant_ctx = team_ctx.tenant();
     let (workspace_path, raw_workspace_path) =
         if let Some(workspace_path) = request.workspace_path.clone() {
             (workspace_path, true)
         } else if let Some(session_id) = request.session_id.as_deref() {
-            let scope = state
-                .session_store
-                .session_team_scope_for_tenant(
-                    session_id,
-                    &tenant_id_string(tenant_ctx),
-                    allow_unscoped_agentharborfs(state),
-                )
-                .await
-                .map_err(|error| {
-                    ServerError::Internal(format!(
-                        "Failed to authorize snapshot session workspace: {error}"
-                    ))
-                })?
-                .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
-            if !request_can_access_team_scope(team_ctx, include_org_level, scope.as_deref()) {
-                return Err(ServerError::SessionNotFound(session_id.to_string()));
-            }
-            let Some(session) = state
-                .session_store
-                .get_session_for_tenant(
-                    session_id,
-                    &tenant_id_string(tenant_ctx),
-                    allow_unscoped_agentharborfs(state),
-                )
-                .await?
-            else {
-                return Err(ServerError::SessionNotFound(session_id.to_string()));
-            };
+            let session =
+                authorize_snapshot_session(state, team_ctx, include_org_level, session_id).await?;
             (session.session.workspace.mount_path, false)
         } else {
             return Err(ServerError::BadRequest(
@@ -273,6 +312,47 @@ async fn resolve_snapshot_workspace(
             .await?;
     }
     Ok(workspace_path)
+}
+
+/// The session a `sessionId` snapshot names, if the caller may address it:
+/// the session's organization, and its team (or organization authority for an
+/// organization-level session).
+async fn authorize_snapshot_session(
+    state: &AppState,
+    team_ctx: &TeamContext,
+    include_org_level: bool,
+    session_id: &str,
+) -> ServerResult<crate::models::InternalSession> {
+    let tenant_ctx = team_ctx.tenant();
+    let scope = state
+        .session_store
+        .session_team_scope_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_agentharborfs(state),
+        )
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "Failed to authorize snapshot session workspace: {error}"
+            ))
+        })?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()))?;
+    if !request_can_access_team_scope(team_ctx, include_org_level, scope.as_deref()) {
+        return Err(ServerError::SessionNotFound(session_id.to_string()));
+    }
+    let Some(session) = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_agentharborfs(state),
+        )
+        .await?
+    else {
+        return Err(ServerError::SessionNotFound(session_id.to_string()));
+    };
+    Ok(session)
 }
 
 fn paths_match(left: &str, right: &str) -> bool {

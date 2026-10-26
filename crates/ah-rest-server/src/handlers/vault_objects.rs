@@ -90,7 +90,7 @@ fn vault_objects_dir() -> PathBuf {
 }
 
 /// A single path segment that cannot escape its directory.
-fn safe_segment(s: &str) -> bool {
+pub(crate) fn safe_segment(s: &str) -> bool {
     !s.is_empty()
         && s != "."
         && s != ".."
@@ -228,6 +228,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn first_write_must_be_version_1() {
         assert!(check_version(None, 1, None).is_ok());
         assert!(check_version(None, 1, Some(0)).is_ok());
@@ -236,6 +237,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn replacement_must_advance_by_one_with_matching_base() {
         assert!(check_version(Some(3), 4, Some(3)).is_ok());
         assert!(check_version(Some(3), 5, Some(3)).is_err()); // skips a version
@@ -244,6 +246,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn path_escape_is_rejected() {
         assert!(object_path("org", "..").is_none());
         assert!(object_path("org", "a/b").is_none());

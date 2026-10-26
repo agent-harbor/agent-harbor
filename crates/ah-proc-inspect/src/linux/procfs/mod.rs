@@ -19,6 +19,7 @@
 //! - proc(5) man page: <https://man7.org/linux/man-pages/man5/proc.5.html>
 //! - Linux kernel procfs docs: <https://www.kernel.org/doc/html/latest/filesystems/proc.html>
 
+pub mod environ;
 pub mod fdinfo;
 pub mod stat;
 pub mod syscall;

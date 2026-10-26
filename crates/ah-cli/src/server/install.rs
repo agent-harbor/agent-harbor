@@ -230,6 +230,7 @@ mod tests {
     /// path, and `launchctl bootstrap` would fail with a confusing
     /// error.
     #[test]
+    #[serial_test::parallel(env)]
     fn embedded_plist_label_matches_filename() {
         assert!(
             SERVER_PLIST.contains("<string>com.agent-harbor.server</string>"),
@@ -244,6 +245,7 @@ mod tests {
     /// The LaunchAgent plan resolves to a per-user path under HOME and
     /// targets the user's GUI bootstrap domain.
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_agent_plan_targets_user_gui() {
         let plan = build_launch_agent_plan().expect("HOME should resolve");
         assert_eq!(plan.mode_label, "LaunchAgent");
@@ -264,6 +266,7 @@ mod tests {
     /// (`ah server install --launch-at-login --dry-run`) asserts on the
     /// presence of these lines.
     #[test]
+    #[serial_test::parallel(env)]
     fn preamble_describes_plan() {
         let plan = build_launch_agent_plan().expect("HOME should resolve");
         let lines = plan.preamble_lines();

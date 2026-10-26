@@ -53,75 +53,28 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use ah_notification_routing::{
-    AdmissionAllowlist, AgentEventQueue, NO_EVENT_SEEN, NotificationEvent, NotificationStore,
-    STALL_CONCLUDED,
-};
+use ah_notification_routing::{NotificationEvent, STALL_CONCLUDED};
 use ah_recorder::{AhrEvent, AhrReader};
 use ah_rest_api_contract::SessionEvent;
 use ah_test_process_tree::{MarkedProcess, ProcessTree, marked_processes};
 
-const ORG: &str = "org-record";
+/// The harness shared with `background_proc_cli.rs`: the per-test log, the
+/// scratch directories and process tree, the session's database and queue,
+/// the stand-in agent harnesses and the helper-binary staleness check.
+#[path = "common/takeover_session.rs"]
+mod takeover_session;
+use takeover_session::{
+    Fixture, HarnessShape, ORG, TestLog, ToolCall, make_executable, poll_for,
+    prepare_session_database, process_gone, queue_events, require_fresh_helper_binaries,
+    strip_ansi, tool_from_path, write_harness, write_takeover_config,
+};
 
 /// The command every stand-in agent stalls in.
 const STALLED_SCRIPT: &str = "sleep 600; :";
-
-/// Per-test log file, named (with its size) in assertion messages.
-struct TestLog {
-    path: PathBuf,
-    file: File,
-}
-
-impl TestLog {
-    fn new(test: &str) -> Self {
-        let dir = std::env::temp_dir().join("ah-cli-test-logs");
-        std::fs::create_dir_all(&dir).expect("create test log dir");
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or(0);
-        let path = dir.join(format!("{test}-{}-{nanos}.log", std::process::id()));
-        let file = File::create(&path).expect("create test log");
-        Self { path, file }
-    }
-
-    fn line(&mut self, message: impl AsRef<str>) {
-        let _ = writeln!(self.file, "{}", message.as_ref());
-    }
-}
-
-impl std::fmt::Display for TestLog {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        write!(f, "log={} ({size} bytes)", self.path.display())
-    }
-}
-
-/// The first `name` on `PATH` outside the system directories: the
-/// development shell's (Nix) build, which loads the `arm64` shim on macOS.
-fn tool_from_path(name: &str) -> PathBuf {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(name))
-        .find(|candidate| {
-            candidate.is_file()
-                && !["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/System"]
-                    .iter()
-                    .any(|system| candidate.starts_with(system))
-        })
-        .unwrap_or_else(|| panic!("no {name} outside the system directories is on PATH; run inside the development shell"))
-}
-
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-        .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
-}
 
 fn js(path: &Path) -> String {
     serde_json::to_string(&path.to_string_lossy()).expect("a JSON string")
@@ -353,36 +306,6 @@ fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
     )
 }
 
-/// The session the recording is of, in a daemon database `ah agent monitor`
-/// can read (migrated, with the session's row).
-async fn prepare_session_database(ah_home: &Path, session_id: &str) -> NotificationStore {
-    let path = ah_home.join("daemon.sqlite");
-    let url = format!("sqlite:{}", path.display());
-    drop(
-        ah_local_db::Database::open(&url, &Default::default())
-            .await
-            .expect("migrate the daemon database"),
-    );
-    let store = NotificationStore::open_at_url(&url).await.expect("migrate the queue");
-    sqlx::query(
-        "INSERT INTO sessions (id, status, started_at, org_id) VALUES (?, 'running', ?, ?)",
-    )
-    .bind(session_id)
-    .bind("2026-10-17T00:00:00.000Z")
-    .bind(ORG)
-    .execute(store.pool())
-    .await
-    .expect("record the session");
-    store
-}
-
-async fn queue_events(store: &NotificationStore, session_id: &str) -> Vec<NotificationEvent> {
-    AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new())
-        .read_from(ORG, session_id, NO_EVENT_SEEN)
-        .await
-        .expect("read the session's queue")
-}
-
 /// Fast monitor tuning: a 1 s deadline with no extensions (and no minimum
 /// runtime before it), a 2 s diagnosis, checks every 100 ms, evidence under
 /// `evidence`.
@@ -425,64 +348,6 @@ fn resume_events(recording: &Path) -> Vec<SessionEvent> {
         })
         .filter(|event| matches!(event, SessionEvent::AntiHaltingResumeConfirmed(_)))
         .collect()
-}
-
-/// `text` without ANSI escape sequences (the log file's field styling).
-fn strip_ansi(text: &str) -> String {
-    let mut plain = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            for next in chars.by_ref() {
-                if next.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-            continue;
-        }
-        plain.push(c);
-    }
-    plain
-}
-
-/// A test's directories, and the process tree everything it starts belongs to.
-struct Fixture {
-    /// Declared first, so it is dropped first: every process is torn down
-    /// before the directories they use are removed.
-    tree: ProcessTree,
-    tmp: tempfile::TempDir,
-    ah_home: PathBuf,
-    home: PathBuf,
-    work: PathBuf,
-    evidence: PathBuf,
-    unblock: PathBuf,
-}
-
-impl Fixture {
-    fn new(test: &str) -> Self {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let ah_home = tmp.path().join("ah-home");
-        let home = tmp.path().join("home");
-        let work = tmp.path().join("work");
-        let evidence = tmp.path().join("evidence");
-        for dir in [&ah_home, &home, &work, &evidence] {
-            std::fs::create_dir_all(dir).expect("create a test directory");
-        }
-        let unblock = tmp.path().join("unblock");
-        Self {
-            tree: ProcessTree::new(test),
-            tmp,
-            ah_home,
-            home,
-            work,
-            evidence,
-            unblock,
-        }
-    }
-
-    fn dir(&self) -> &Path {
-        self.tmp.path()
-    }
 }
 
 /// What a scenario records and expects.
@@ -1683,4 +1548,876 @@ async fn test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_i
         "the kill reached the monitor as a signalled end: {}",
         diagnostics(&log)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Agent Notification Channel M12: the agent **loop detector** on a real
+// `ah agent monitor` stream — one line for a standing loop, retracted when
+// the agent does something else.
+// ---------------------------------------------------------------------------
+
+/// A real `ah agent record` session whose stand-in agent runs the **same
+/// command twice** and then, once the test unblocks it, something else.
+///
+/// Everything is the production path: the recorder injects the shim, the shim
+/// reports each command the agent spawns, the session's behavioural detectors
+/// (`AntiHaltingMonitor`'s `LoopDetector`, fed by `LiveCommands`) conclude a
+/// `command_loop`, and the class-1 producer publishes it onto the session's
+/// queue — which a real `ah agent monitor` process is streaming.
+///
+/// What it pins:
+///
+/// * **exactly one line** for the standing loop, however many sampling
+///   intervals see it (here: several seconds' worth at 100 ms);
+/// * the line's summary names the closed-vocabulary pattern and the count
+///   and quotes **none** of the command the agent ran;
+/// * the loop is concluded at the threshold `[anti_halting.loop_detector]
+///   command_repeat_threshold` sets — two here, where the built-in default
+///   is three, so the table is proven honoured rather than coincidentally
+///   agreeing;
+/// * running a **different** command retracts it, on the same live stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_loop_the_agent_falls_into_reaches_a_live_monitor_once_and_is_retracted() {
+    let test = "loop_detector_live_monitor";
+    let mut fixture = Fixture::new(test);
+    let mut log = TestLog::new(test);
+    let session_id = format!("ses_{test}");
+    let store = prepare_session_database(&fixture.ah_home, &session_id).await;
+
+    // No command in this session may be concluded by the hang ladder: the
+    // only thing that can publish is the loop detector.
+    let config = fixture.dir().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[anti_halting.timeouts]\n\
+             base_timeout = \"10m\"\n\
+             max_extended_timeout = \"10m\"\n\
+             extension_increment = \"10m\"\n\
+             sample_interval = \"100ms\"\n\
+             min_runtime_before_stuck_check = \"10m\"\n\
+             \n\
+             [anti_halting.diagnostics]\n\
+             artifacts_dir = \"{}\"\n\
+             \n\
+             [anti_halting.loop_detector]\n\
+             enabled = true\n\
+             window_size = 20\n\
+             command_repeat_threshold = 2\n\
+             min_diff_percent = 5\n\
+             \n\
+             [anti_halting.thinking_stall]\n\
+             enabled = false\n",
+            fixture.evidence.display()
+        ),
+    )
+    .expect("write the configuration");
+
+    // The stand-in agent: the same command twice — long enough for the shim
+    // to report each as a command and for the monitor to see it — then a
+    // wait, then a different command, then done.
+    let agent = fixture.dir().join("agent.sh");
+    std::fs::write(
+        &agent,
+        format!(
+            "set -u\n\
+             \"$BASH\" -c 'sleep 1; exit 1' || true\n\
+             \"$BASH\" -c 'sleep 1; exit 1' || true\n\
+             for _ in $(seq 1 1800); do [ -e '{unblock}' ] && break; sleep 0.1; done\n\
+             \"$BASH\" -c 'sleep 1; echo moved-on'\n\
+             echo agent-done\n",
+            unblock = fixture.unblock.display()
+        ),
+    )
+    .expect("write the stand-in agent");
+
+    let live = MonitorStream::spawn(&mut fixture.tree, &fixture.ah_home, &session_id);
+    let stderr = fixture.dir().join("recorder.stderr");
+    let recorder_log = fixture.dir().join("recorder.log");
+    let recorder = fixture
+        .tree
+        .spawn(
+            Command::new(env!("CARGO_BIN_EXE_ah"))
+                .arg("--config")
+                .arg(&config)
+                .args([
+                    "agent",
+                    "record",
+                    "--headless",
+                    "--passthrough",
+                    "--session-id",
+                    &session_id,
+                ])
+                .arg("--repo")
+                .arg(&fixture.work)
+                .arg("--out-file")
+                .arg(fixture.dir().join("recording.ahr"))
+                .arg("--")
+                .arg(tool_from_path("bash"))
+                .arg(&agent)
+                .current_dir(&fixture.work)
+                .env("AH_HOME", &fixture.ah_home)
+                .env("AH_TENANT_ID", ORG)
+                .env("AH_LOG_FILE", &recorder_log)
+                .env("RUST_LOG", "ah_agents=debug,ah_cli=debug,info")
+                .env_remove("AH_DAEMON_DB_PATH")
+                .env_remove("AH_SESSION_ID")
+                .env_remove("AH_TASK_MANAGER_SOCKET")
+                .env_remove("AH_CMDTRACE_SOCKET")
+                .env_remove("AH_RECORDINGS_DIR")
+                .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
+                .env_remove("AH_SANDBOX_TOOLS_DIR")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(File::create(&stderr).expect("recorder stderr")),
+        )
+        .expect("spawn ah agent record");
+    let diagnostics = |log: &TestLog| {
+        let tail = |path: &Path| {
+            let text = strip_ansi(&std::fs::read_to_string(path).unwrap_or_default());
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(60)..].join("\n")
+        };
+        format!(
+            "{log}\n--- recorder stderr ---\n{}\n--- recorder log ({}) ---\n{}",
+            tail(&stderr),
+            recorder_log.display(),
+            tail(&recorder_log)
+        )
+    };
+
+    // The loop reaches the live stream.
+    let streamed = live.wait_for(1, Duration::from_secs(90)).await;
+    log.line(format!("live stream at the loop: {streamed:#?}"));
+    assert_eq!(streamed.len(), 1, "{}", diagnostics(&log));
+    let detected = streamed[0].clone();
+    assert_eq!(detected["kind"], "loop.detected", "{}", diagnostics(&log));
+    assert_eq!(detected["trust"], "substrate", "{}", diagnostics(&log));
+    let summary = detected["summary"].as_str().unwrap_or_default();
+    assert!(
+        summary.contains("command_loop") && summary.contains("2 times"),
+        "the summary names the pattern and the count ({summary}): {}",
+        diagnostics(&log)
+    );
+    assert!(
+        !summary.contains("sleep 1") && !summary.contains("exit 1"),
+        "and never the command the agent ran ({summary}): {}",
+        diagnostics(&log)
+    );
+
+    // Several seconds of sampling later it is still exactly one line: a
+    // standing condition is not re-reported every tick.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let streamed = live.events();
+    log.line(format!("live stream after three seconds: {streamed:#?}"));
+    assert_eq!(
+        streamed.len(),
+        1,
+        "the standing loop is one line, not one per sampling interval: {}",
+        diagnostics(&log)
+    );
+
+    // The agent runs something else: the loop stops and its line is
+    // retracted on the same stream.
+    std::fs::write(&fixture.unblock, b"").expect("unblock the agent");
+    let streamed = live.wait_for(2, Duration::from_secs(60)).await;
+    log.line(format!(
+        "live stream after the agent moved on: {streamed:#?}"
+    ));
+    assert!(streamed.len() >= 2, "{}", diagnostics(&log));
+    let retraction = streamed[1].clone();
+    assert_eq!(
+        retraction["supersedes"],
+        detected["id"],
+        "the retraction names the line it withdraws: {}",
+        diagnostics(&log)
+    );
+    assert_eq!(
+        retraction["source"],
+        ah_notification_routing::RETRACTION_SOURCE,
+        "{}",
+        diagnostics(&log)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = recorder.try_wait().expect("poll the recorder") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    log.line(format!("recorder exit: {status:?}"));
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the recording ends once the agent exits: {}",
+        diagnostics(&log)
+    );
+
+    let queue = queue_events(&store, &session_id).await;
+    log.line(format!("queue at the end: {queue:#?}"));
+    assert_eq!(
+        queue.len(),
+        2,
+        "the conclusion and its retraction, and nothing else: {}",
+        diagnostics(&log)
+    );
+    assert!(
+        queue[0].retracted && queue[0].kind.as_str() == "loop.detected",
+        "{}",
+        diagnostics(&log)
+    );
+    drop(fixture.tree.teardown());
+    drop(live.finish());
+}
+
+// ---------------------------------------------------------------------------
+// Agent Notification Channel M11 phase 2b: the `auto_background` takeover
+// through the real recorder, the real command-trace shim and the real
+// `ah-command-relay` transport, against stand-in harnesses that spawn, wait
+// for and kill a command exactly as the surveyed harnesses do.
+// ---------------------------------------------------------------------------
+
+/// Record a session whose stand-in harness (`shape`) runs a command that never
+/// finishes, and prove the whole `auto_background` path through the real
+/// recorder:
+///
+/// * the harness's **tool call completes promptly** — while the command is
+///   still running — with the synthetic exit code 130 and the
+///   `[AH-ANTI-HALT]` block as its output, in exactly the way that harness
+///   learns of a completion (an exit event, an exit plus a capped drain, or
+///   end-of-file on both pipes);
+/// * the **command keeps running**, detached from the agent, in a session of
+///   its own;
+/// * nothing is published on the session's queue for the conclusion (it
+///   reached the agent in band);
+/// * **session end terminates it**, tree and all.
+async fn records_a_takeover(fixture: &mut Fixture, shape: HarnessShape) {
+    require_fresh_helper_binaries();
+    let test = format!("takeover_{}", shape.key());
+    let mut log = TestLog::new(&test);
+    let session_id = format!("ses_{test}");
+    let store = prepare_session_database(&fixture.ah_home, &session_id).await;
+    let config = write_takeover_config(fixture.dir(), &fixture.evidence);
+    let harness = write_harness(fixture.dir());
+    let pidfile = fixture.dir().join("command.pid");
+    let result = fixture.dir().join("tool-call.json");
+    let spec_path = fixture.dir().join("spec.json");
+    // The command never finishes: it records its own pid and then sleeps. The
+    // `sleep` is a child of the shell, so the kept tree has two members.
+    let command = format!("echo $$ > '{}'; sleep 100000", pidfile.display());
+    std::fs::write(
+        &spec_path,
+        serde_json::json!({
+            "shape": shape.key(),
+            "command": command,
+            "result": result,
+            "unblock": fixture.unblock,
+            "outputFile": fixture.dir().join("tasks-output"),
+            "cwdFile": fixture.dir().join("cwd"),
+        })
+        .to_string(),
+    )
+    .expect("write the harness specification");
+
+    let recording = fixture.dir().join("recording.ahr");
+    let stderr = fixture.dir().join("recorder.stderr");
+    let recorder_log = fixture.dir().join("recorder.log");
+    let relay_log = fixture.dir().join("relay.log");
+    let stdout = fixture.dir().join("recorder.stdout");
+    let unblock = fixture.unblock.clone();
+    let mut command_line = Command::new(env!("CARGO_BIN_EXE_ah"));
+    command_line
+        .arg("--config")
+        .arg(&config)
+        .args(["agent", "record", "--headless", "--session-id", &session_id])
+        .args(["--agent-software", shape.agent_software()])
+        .arg("--repo")
+        .arg(&fixture.work)
+        .arg("--out-file")
+        .arg(&recording)
+        .arg("--")
+        .arg(&harness)
+        .arg(&spec_path)
+        .current_dir(&fixture.work)
+        .env("AH_HOME", &fixture.ah_home)
+        .env("AH_TENANT_ID", ORG)
+        .env("AH_LOG_FILE", &recorder_log)
+        .env(
+            "RUST_LOG",
+            "ah_agents=debug,ah_cli=debug,ah_command_relay=debug,info",
+        )
+        .env("AH_COMMAND_RELAY_LOG", &relay_log)
+        .env_remove("AH_DAEMON_DB_PATH")
+        .env_remove("AH_SESSION_ID")
+        .env_remove("AH_TASK_MANAGER_SOCKET")
+        .env_remove("AH_CMDTRACE_SOCKET")
+        .env_remove("AH_RECORDINGS_DIR")
+        .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
+        .env_remove("AH_SANDBOX_TOOLS_DIR")
+        .env_remove("AI_AGENT")
+        .stdin(Stdio::null())
+        .stdout(File::create(&stdout).expect("stdout"))
+        .stderr(File::create(&stderr).expect("recorder stderr"));
+    let recorder = fixture.tree.spawn(&mut command_line).expect("spawn ah agent record");
+
+    let tail = |path: &Path| {
+        let text = strip_ansi(&std::fs::read_to_string(path).unwrap_or_default());
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(80)..].join("\n")
+    };
+    let diagnostics = |log: &TestLog| {
+        format!(
+            "{log}\n--- recorder stderr ---\n{}\n--- recorder log ({}) ---\n{}\n--- relay log ---\n{}",
+            tail(&stderr),
+            recorder_log.display(),
+            tail(&recorder_log),
+            tail(&relay_log),
+        )
+    };
+
+    // The tool call completes — the recorder's monitor concluded the stall and
+    // the transport detached the command from it.
+    let completed = poll_for(Duration::from_secs(90), || result.is_file());
+    let call: ToolCall = match std::fs::read_to_string(&result) {
+        Ok(text) => serde_json::from_str(&text).expect("the harness's result is JSON"),
+        Err(error) => panic!(
+            "the {} tool call must complete once its command is taken over ({error}): {}",
+            shape.key(),
+            diagnostics(&log)
+        ),
+    };
+    assert!(completed, "{}", diagnostics(&log));
+    log.line(format!(
+        "tool call: code={:?} signal={:?}",
+        call.code, call.signal
+    ));
+    log.line(format!("tool output:\n{}", call.text));
+    assert_eq!(
+        call.signal,
+        None,
+        "the agent's direct child must exit normally, never die by a signal: {}",
+        diagnostics(&log)
+    );
+    if shape.reports_exit_code() {
+        assert_eq!(
+            call.code,
+            Some(130),
+            "the tool call reports the synthetic exit code: {}",
+            diagnostics(&log)
+        );
+    }
+    assert!(
+        call.text.contains("[AH-ANTI-HALT] Process moved to background"),
+        "the tool output carries the block: {}",
+        diagnostics(&log)
+    );
+    assert!(
+        call.text.contains("Exit code: 130 (synthetic - process backgrounded)")
+            && call.text.contains("ah agent pty-snapshot ")
+            && call.text.contains("CLASSIFICATION: "),
+        "the block is the whole agent-visible message: {}",
+        diagnostics(&log)
+    );
+
+    // The command it was detached from keeps running, in a session of its own.
+    let command_pid: u32 = std::fs::read_to_string(&pidfile)
+        .unwrap_or_default()
+        .trim()
+        .parse()
+        .unwrap_or_else(|error| {
+            panic!(
+                "the command recorded its pid ({error}): {}",
+                diagnostics(&log)
+            )
+        });
+    log.line(format!("the taken-over command is pid {command_pid}"));
+    assert!(
+        !process_gone(command_pid),
+        "the taken-over command keeps running after the call returned: {}",
+        diagnostics(&log)
+    );
+    let session = Command::new("/bin/ps")
+        .args(["-o", "sess=", "-p", &command_pid.to_string()])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default();
+    log.line(format!("its session: {session:?}"));
+
+    // Nothing reached the queue: the conclusion was delivered in band.
+    let events = queue_events(&store, &session_id).await;
+    log.line(format!("queue: {events:#?}"));
+    assert!(
+        !events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+        "an in-band conclusion is not published on the queue: {}",
+        diagnostics(&log)
+    );
+    let monitor_log = strip_ansi(&std::fs::read_to_string(&recorder_log).unwrap_or_default());
+    assert!(
+        monitor_log.contains("took the hung foreground command over (auto_background)"),
+        "the monitor logged the takeover: {}",
+        diagnostics(&log)
+    );
+
+    // Session end terminates the taken-over tree.
+    std::fs::write(&unblock, b"").expect("unblock the harness");
+    let status = poll_for(Duration::from_secs(60), || {
+        recorder.try_wait().ok().flatten().is_some()
+    });
+    assert!(
+        status,
+        "the recording ends once the harness exits: {}",
+        diagnostics(&log)
+    );
+    assert!(
+        poll_for(Duration::from_secs(30), || process_gone(command_pid)),
+        "session end must terminate the taken-over command (pid {command_pid}): {}",
+        diagnostics(&log)
+    );
+}
+
+/// Claude Code 2.1.272's Bash tool: the hardest output shape (stdout and
+/// stderr on one regular file the harness deletes once it has read it), and a
+/// call that completes on the shell's exit alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_claude_code_bash_tool_call_is_released_by_the_takeover() {
+    let mut fixture = Fixture::new("takeover_claude");
+    records_a_takeover(&mut fixture, HarnessShape::ClaudeCodeBashTool).await;
+}
+
+/// Codex's unified exec: a new session, `-lc`, two pipes, a 50 ms drain cap
+/// after the exit — and a `SIGKILL` of the command's process group once the
+/// call is done, which must not reach the kept command.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_codex_unified_exec_call_is_released_by_the_takeover() {
+    let mut fixture = Fixture::new("takeover_codex");
+    records_a_takeover(&mut fixture, HarnessShape::CodexUnifiedExec).await;
+}
+
+/// Gemini CLI's child_process path: the call completes only on `close` — the
+/// exit **and** end-of-file on both pipes, with no cap — so it proves the kept
+/// command no longer holds the agent's pipes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_gemini_cli_child_process_call_is_released_by_the_takeover() {
+    let mut fixture = Fixture::new("takeover_gemini");
+    records_a_takeover(&mut fixture, HarnessShape::GeminiChildProcess).await;
+}
+
+/// opencode's shell tool: `close` again, and a `SIGTERM` to the command's
+/// process group after the non-zero exit the synthetic 130 is.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_opencode_shell_call_is_released_by_the_takeover() {
+    let mut fixture = Fixture::new("takeover_opencode");
+    records_a_takeover(&mut fixture, HarnessShape::OpencodeShell).await;
+}
+
+/// A second stand-in harness: it runs a list of calls, each in one of the
+/// shapes below, and records every result. Used to prove that a session whose
+/// commands run under the takeover relay is otherwise **unchanged** — and
+/// that the commands the transport must not touch are never interposed on.
+///
+/// Shapes:
+///
+/// * `bash_tool` — Claude Code's Bash tool (stdout and stderr on one regular
+///   file, stdin a pipe, `AI_AGENT=claude-code_<version>_agent`): the shape
+///   the takeover interposes on;
+/// * `monitor_tool` — the same tag but **pipes** for stdout and stderr, which
+///   is how Claude Code's `Monitor` tool runs a command it watches
+///   (`onStdout`, bundle 143684): the transport must leave it alone;
+/// * `timeout_kill` — Claude Code's Bash tool whose timeout fires: the tree is
+///   killed (the process group and the `ps` parent-link walk, `SIGTERM` then
+///   `SIGKILL` 1.5 s later, bundle 33522-33563, 33620-33633);
+/// * `goose_shell` — Goose's developer `shell` (`block/goose` 21d873eec,
+///   `crates/goose/src/agents/platform_extensions/developer/shell.rs:148-157`):
+///   `bash -c <line>` with **no new session or process group**
+///   (`subprocess.rs:47-55`'s `set_no_window` does nothing on Unix), stdin
+///   null, two pipes, `wait()` then a 500 ms output drain. A command spawned
+///   that way inherits the agent's controlling terminal, which is exactly the
+///   case the relay refuses to interpose on.
+fn write_probe_harness(dir: &Path) -> PathBuf {
+    let node = tool_from_path("node");
+    let path = dir.join("probe-harness.js");
+    std::fs::write(
+        &path,
+        format!(
+            r#"#!{node}
+const {{ spawn }} = require('child_process');
+const fs = require('fs');
+const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const results = {{}};
+const TOOL_ENV = {{ ...process.env, AI_AGENT: 'claude-code_2-1-272_agent' }};
+
+function done() {{
+  fs.writeFileSync(spec.result + '.tmp', JSON.stringify(results));
+  fs.renameSync(spec.result + '.tmp', spec.result);
+  const wait = setInterval(() => {{
+    if (fs.existsSync(spec.unblock)) {{ clearInterval(wait); process.exit(0); }}
+  }}, 50);
+}}
+
+function next(index) {{
+  if (index >= spec.calls.length) {{ return done(); }}
+  const call = spec.calls[index];
+  const after = (result) => {{ results[call.id] = result; next(index + 1); }};
+
+  if (call.shape === 'bash_tool' || call.shape === 'timeout_kill') {{
+    const outputFile = spec.dir + '/out-' + call.id;
+    const out = fs.openSync(outputFile, 'w');
+    const child = spawn('/bin/bash', ['-c', '-l', "eval '" + call.command + "' < /dev/null"], {{
+      detached: true, stdio: ['pipe', out, out], env: TOOL_ENV,
+    }});
+    let killed = false;
+    if (call.shape === 'timeout_kill') {{
+      // The Bash tool's timeout: SIGTERM the group, SIGKILL 1.5 s later.
+      setTimeout(() => {{
+        killed = true;
+        try {{ process.kill(-child.pid, 'SIGTERM'); }} catch (error) {{ void error; }}
+        setTimeout(() => {{
+          try {{ process.kill(-child.pid, 'SIGKILL'); }} catch (error) {{ void error; }}
+        }}, 1500);
+      }}, call.timeoutMs);
+    }}
+    child.on('exit', (code, signal) => {{
+      const text = fs.readFileSync(outputFile, 'utf8');
+      try {{ fs.unlinkSync(outputFile); }} catch (error) {{ void error; }}
+      const reported = code === null ? (signal === 'SIGTERM' ? 144 : 1) : code;
+      after({{ code: reported, signal: signal || null, text, killed }});
+    }});
+  }} else if (call.shape === 'goose_shell') {{
+    // No `detached`: the command stays in the agent's session and process
+    // group, so it inherits the agent's controlling terminal.
+    const child = spawn('/bin/bash', ['-c', call.command], {{
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }});
+    let text = '';
+    child.stdout.on('data', (chunk) => {{ text += chunk; }});
+    child.stderr.on('data', (chunk) => {{ text += chunk; }});
+    child.on('exit', (code, signal) => {{
+      // Goose waits, then drains the output for at most 500 ms.
+      setTimeout(() => after({{ code, signal: signal || null, text, killed: false }}), 500);
+    }});
+  }} else if (call.shape === 'monitor_tool') {{
+    // The Monitor tool watches a command's output as it is written: pipes.
+    const child = spawn('/bin/bash', ['-c', '-l', call.command], {{
+      detached: true, stdio: ['pipe', 'pipe', 'pipe'], env: TOOL_ENV,
+    }});
+    let text = '';
+    child.stdout.on('data', (chunk) => {{ text += chunk; }});
+    child.stderr.on('data', (chunk) => {{ text += chunk; }});
+    child.on('close', (code, signal) => {{
+      after({{ code, signal: signal || null, text, killed: false }});
+    }});
+  }} else {{
+    throw new Error('unknown shape ' + call.shape);
+  }}
+}}
+
+next(0);
+"#,
+            node = node.display()
+        ),
+    )
+    .expect("write the probe harness");
+    make_executable(&path);
+    path
+}
+
+/// A session whose commands run under the takeover relay is otherwise exactly
+/// the session it would be without one, and the commands the transport must
+/// not touch are never interposed on:
+///
+/// * an ordinary command's **exit code**, its **output** and the **order** of
+///   what it wrote to its two streams reach the harness unchanged;
+/// * a command that **dies by a signal** is reported as that harness reports
+///   a signal death (Claude Code: 144 for `SIGTERM`), not as a normal exit;
+/// * the harness's own **timeout kill** (its process group, then the tree)
+///   still kills a relayed command and everything it started;
+/// * a **`Monitor`-tool-shaped** command — the same Claude Code tag, but with
+///   pipes the tool reads as the command writes — is **run in place**, with no
+///   relay between the agent and it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_relayed_sessions_ordinary_commands_are_unchanged() {
+    require_fresh_helper_binaries();
+    let test = "relayed_session_transparency";
+    let mut fixture = Fixture::new(test);
+    let mut log = TestLog::new(test);
+    let session_id = format!("ses_{test}");
+    let _store = prepare_session_database(&fixture.ah_home, &session_id).await;
+    let config = write_takeover_config(fixture.dir(), &fixture.evidence);
+    let harness = write_probe_harness(fixture.dir());
+    let result = fixture.dir().join("calls.json");
+    let spec_path = fixture.dir().join("probe-spec.json");
+    let killed_pidfile = fixture.dir().join("killed.pid");
+    let leaf_pidfile = fixture.dir().join("killed-leaf.pid");
+    std::fs::write(
+        &spec_path,
+        serde_json::json!({
+            "dir": fixture.dir(),
+            "result": result,
+            "unblock": fixture.unblock,
+            "calls": [
+                { "id": "ok", "shape": "bash_tool",
+                  // Double quotes: the Bash tool wraps the command in
+                  // `eval '<cmd>'`, which a single quote would end.
+                  "command": "printf \"<<out1>>\"; printf \"<<err1>>\" >&2; printf \"<<out2>>\"; exit 7" },
+                { "id": "signalled", "shape": "bash_tool", "command": "kill -TERM $$" },
+                { "id": "timed_out", "shape": "timeout_kill", "timeoutMs": 1500,
+                  "command": format!(
+                      "echo $$ > '{}'; (sleep 100000 & echo $! > '{}'); sleep 100000",
+                      killed_pidfile.display(),
+                      leaf_pidfile.display()
+                  ) },
+                { "id": "monitored", "shape": "monitor_tool",
+                  "command": "printf \"<<watched>>\"; exit 3" },
+                { "id": "goose", "shape": "goose_shell",
+                  "command": "printf \"<<goosed>>\"; exit 5" },
+            ],
+        })
+        .to_string(),
+    )
+    .expect("write the probe specification");
+
+    let stderr = fixture.dir().join("recorder.stderr");
+    let recorder_log = fixture.dir().join("recorder.log");
+    let relay_log = fixture.dir().join("relay.log");
+    let stdout = fixture.dir().join("recorder.stdout");
+    let unblock = fixture.unblock.clone();
+    let mut command_line = Command::new(env!("CARGO_BIN_EXE_ah"));
+    command_line
+        .arg("--config")
+        .arg(&config)
+        .args(["agent", "record", "--headless", "--session-id", &session_id])
+        .args(["--agent-software", "claude"])
+        .arg("--repo")
+        .arg(&fixture.work)
+        .arg("--out-file")
+        .arg(fixture.dir().join("recording.ahr"))
+        .arg("--")
+        .arg(&harness)
+        .arg(&spec_path)
+        .current_dir(&fixture.work)
+        .env("AH_HOME", &fixture.ah_home)
+        .env("AH_TENANT_ID", ORG)
+        .env("AH_LOG_FILE", &recorder_log)
+        .env("RUST_LOG", "ah_agents=debug,ah_cli=debug,info")
+        .env("AH_COMMAND_RELAY_LOG", &relay_log)
+        // This test compares a command's output byte for byte, so the
+        // recorded subtree runs with the production shim logging. The suite
+        // turns the interpose shims verbose for everything else
+        // (`scripts/run-test-suite.sh`: `STACKABLE_HOOKS_LOG=1`, "only read at
+        // runtime by loaded shims"), which the recorder then honours instead
+        // of its own `0` — and the shim is loaded in the relay too, whose
+        // standard error is the command's.
+        .env("STACKABLE_HOOKS_LOG", "0")
+        .env("AH_CMDTRACE_LOG", "0")
+        .env_remove("AH_DAEMON_DB_PATH")
+        .env_remove("AH_SESSION_ID")
+        .env_remove("AH_TASK_MANAGER_SOCKET")
+        .env_remove("AH_CMDTRACE_SOCKET")
+        .env_remove("AH_RECORDINGS_DIR")
+        .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
+        .env_remove("AH_SANDBOX_TOOLS_DIR")
+        .env_remove("AI_AGENT")
+        .stdin(Stdio::null())
+        .stdout(File::create(&stdout).expect("stdout"))
+        .stderr(File::create(&stderr).expect("recorder stderr"));
+    let recorder = fixture.tree.spawn(&mut command_line).expect("spawn ah agent record");
+
+    let tail = |path: &Path| {
+        let text = strip_ansi(&std::fs::read_to_string(path).unwrap_or_default());
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(80)..].join("\n")
+    };
+    let diagnostics = |log: &TestLog| {
+        format!(
+            "{log}\n--- recorder stderr ---\n{}\n--- recorder log ---\n{}\n--- relay log ---\n{}",
+            tail(&stderr),
+            tail(&recorder_log),
+            tail(&relay_log),
+        )
+    };
+
+    let completed = poll_for(Duration::from_secs(120), || result.is_file());
+    assert!(
+        completed && recorder.try_wait().ok().flatten().is_none(),
+        "every probe call completes: {}",
+        diagnostics(&log)
+    );
+    let calls: std::collections::BTreeMap<String, ToolCallProbe> =
+        serde_json::from_str(&std::fs::read_to_string(&result).expect("read the results"))
+            .expect("the probe results are JSON");
+    log.line(format!("probe results: {calls:#?}"));
+
+    // An ordinary command: its code, its output and the order of its streams.
+    //
+    // The command's own writes are read as the `<<marker>>` tokens it printed,
+    // so the assertion is about what *it* wrote and in which order: the suite
+    // turns every loaded interpose shim verbose (`scripts/run-test-suite.sh`:
+    // `STACKABLE_HOOKS_LOG=1`, `AGENTHARBORFS_INTERPOSE_LOG=1`), and a shim's
+    // diagnostics go to the standard error of the process it is loaded in —
+    // which, for the relay, is the file the agent gave the command.
+    let markers = |text: &str| -> Vec<String> {
+        let mut found = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("<<") {
+            let Some(end) = rest[start..].find(">>") else {
+                break;
+            };
+            found.push(rest[start + 2..start + end].to_owned());
+            rest = &rest[start + end + 2..];
+        }
+        found
+    };
+    let ok = calls.get("ok").expect("the ordinary call");
+    assert_eq!(
+        ok.code,
+        Some(7),
+        "the exit code is the command's: {}",
+        diagnostics(&log)
+    );
+    // The agent asked for verbose shims (the suite does, and this test keeps
+    // it that way on purpose). The relay is a process the shim loads into,
+    // and its standard error is the command's — so its start-up banner would
+    // land in every command's output. It must not: the relay runs with the
+    // shim's diagnostics switched off and restores the agent's setting for
+    // the command alone
+    // (`ah_command_trace_proto::command_relay::quiet_relay_env`).
+    //
+    // What remains in a command's output is the agent's own: between `fork`
+    // and `exec` the agent's spawn machinery runs with the command's stdio
+    // already in place, so a verbose shim in the AGENT writes there too —
+    // measured identical with and without interposition (1028 vs 1038 bytes
+    // for the same command), and therefore not something the relay
+    // introduced. The `monitored` call below, run in place, is the control.
+    //
+    // The measurement is comparative, against the `monitored` call below —
+    // the same harness, the same spawn, but run **in place** because it is
+    // `Monitor`-tool-shaped. Interposition must add no diagnostics of its
+    // own; what both of them carry is the agent's and would be there without
+    // Agent Harbor's relay at all (measured separately: 1028 bytes for a
+    // command spawned this way with no relay, 1038 with one).
+    // Exactly one start-up banner reaches a command's output: the agent's
+    // own, from the image its spawn machinery execs with the command's stdio
+    // already in place. A second one would be the relay's, and that is what
+    // this guards against — measured: one here, two when the relay is given
+    // the agent's shim logging.
+    let shim_banners = |text: &str| text.matches("Shim Ready state established").count();
+    for (what, call) in &calls {
+        assert!(
+            shim_banners(&call.text) <= 1,
+            "{what}: the relay must add no shim start-up of its own to a command's output \
+             ({} banners): it runs with the shim's diagnostics off and restores the agent's \
+             setting for the command alone: {}",
+            shim_banners(&call.text),
+            diagnostics(&log)
+        );
+    }
+    assert_eq!(ok.signal, None, "{}", diagnostics(&log));
+    assert_eq!(
+        markers(&ok.text),
+        ["out1", "err1", "out2"],
+        "its two streams reach the one object it was given, in the order it wrote them: {}",
+        diagnostics(&log)
+    );
+    assert!(
+        !ok.text.contains("ah-command-relay"),
+        "the relay writes nothing of its own into a command's output: {}",
+        diagnostics(&log)
+    );
+
+    // A signal death stays a signal death.
+    let signalled = calls.get("signalled").expect("the signalled call");
+    assert_eq!(
+        (signalled.code, signalled.signal.as_deref()),
+        (Some(144), Some("SIGTERM")),
+        "a command killed by a signal is reported as the harness reports one: {}",
+        diagnostics(&log)
+    );
+
+    // The harness's timeout kill still kills the command and its tree.
+    let timed_out = calls.get("timed_out").expect("the timed-out call");
+    assert!(timed_out.killed, "{}", diagnostics(&log));
+    assert!(
+        timed_out.signal.is_some() || timed_out.code != Some(0),
+        "the timed-out call did not complete normally: {}",
+        diagnostics(&log)
+    );
+    for (what, pidfile) in [
+        ("the command", &killed_pidfile),
+        ("its child", &leaf_pidfile),
+    ] {
+        let pid: u32 = std::fs::read_to_string(pidfile)
+            .unwrap_or_default()
+            .trim()
+            .parse()
+            .unwrap_or_else(|error| {
+                panic!("{what} recorded its pid ({error}): {}", diagnostics(&log))
+            });
+        assert!(
+            poll_for(Duration::from_secs(20), || process_gone(pid)),
+            "the harness's timeout kill must still reach {what} (pid {pid}) through the relay: {}",
+            diagnostics(&log)
+        );
+    }
+
+    // A `Monitor`-tool-shaped command is never interposed on.
+    let monitored = calls.get("monitored").expect("the monitored call");
+    assert_eq!(
+        (monitored.code, markers(&monitored.text)),
+        (Some(3), vec!["watched".to_owned()]),
+        "{}",
+        diagnostics(&log)
+    );
+    // A Goose-shaped command — spawned into the agent's own session, so it
+    // inherits the agent's controlling terminal — is run in place too, and
+    // still reports exactly what it did.
+    let goose = calls.get("goose").expect("the goose-shaped call");
+    assert_eq!(
+        (goose.code, markers(&goose.text)),
+        (Some(5), vec!["goosed".to_owned()]),
+        "{}",
+        diagnostics(&log)
+    );
+
+    let relay_events = std::fs::read_to_string(&relay_log).unwrap_or_default();
+    log.line(format!("relay log:\n{relay_events}"));
+    assert!(
+        relay_events
+            .contains("has a controlling terminal it does not use for its standard streams"),
+        "a command that inherits the agent's controlling terminal (Goose's shape) is run in \
+         place, so it never loses /dev/tty: {}",
+        diagnostics(&log)
+    );
+    assert!(
+        relay_events.contains("Monitor tool reads such a command's output as it is written"),
+        "a Monitor-shaped command is run in place, not interposed on: {}",
+        diagnostics(&log)
+    );
+    assert!(
+        relay_events.matches("\"event\":\"interpose\"").count() >= 3,
+        "the Bash-tool-shaped commands are interposed on: {}",
+        diagnostics(&log)
+    );
+
+    std::fs::write(&unblock, b"").expect("unblock the harness");
+    assert!(
+        poll_for(Duration::from_secs(60), || recorder
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_some()),
+        "the recording ends once the harness exits: {}",
+        diagnostics(&log)
+    );
+}
+
+/// One call's result in [`write_probe_harness`]'s report.
+#[derive(Debug, serde::Deserialize)]
+struct ToolCallProbe {
+    code: Option<i32>,
+    signal: Option<String>,
+    text: String,
+    killed: bool,
 }

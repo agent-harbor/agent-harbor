@@ -206,6 +206,10 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         executor_session_router: None,
         token_signing_key: None,
         recording_upload_tokens: None,
+        // A device daemon: it runs the account limits refresh scheduler (AL10).
+        account_limits_scheduler: true,
+        // Loaded when the server starts.
+        llm_proxy: None,
     };
 
     run_unified_server(config).await

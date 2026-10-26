@@ -779,6 +779,7 @@ ah servers proxy [--server <NAME|URL>] devices revoke <DEVICE_ID> [--reason <TEX
 ah servers proxy [--server <NAME|URL>] devices allow <DEVICE_ID>
 ah servers proxy [--server <NAME|URL>] service-token mint --name <NAME> [--output <FILE>]
                                                           [--ttl <DURATION>]
+                                                          [--scope account-limits:write]...
 
 DESCRIPTION
   The remote LLM proxy's authority on an Agent Harbor server
@@ -790,8 +791,10 @@ DESCRIPTION
   `ah login` stored for it (renewed when expired), else the
   `[servers.<NAME>]` catalog entry's API key (`Authorization: ApiKey`); an
   explicit credential in the REST environment variables (`AH_API_KEY`, ...)
-  wins. Without `--server`, the server `ah login` resolves. A command
-  without any credential for the server fails before calling it.
+  wins. Without `--server`, the server `llm-proxy.server` names when it is
+  set (the server remote-mode launches use), else the server `ah login`
+  resolves. A command without any credential for the server fails before
+  calling it.
 
   register        Issue a device proxy token (`ahpx_...`) for this device (its
                   `ah_device_id` device id, as executor self-enrollment derives
@@ -799,6 +802,13 @@ DESCRIPTION
                   (32 lowercase hex). --ttl: seconds or an Ns/Nm/Nh suffix,
                   1 hour to 365 days; the server default is 90 days. A revoked
                   device is refused (llm_proxy_device_revoked).
+                  For this device and without --output, the token goes into
+                  the device token store that remote-mode launches read
+                  (`$XDG_STATE_HOME/agent-harbor/llm-proxy/<server>/device-token.json`,
+                  mode 0600), replacing the stored token, which is then
+                  revoked; it is not printed. Launches use that one token
+                  and issue none of their own while it is valid
+                  ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication)).
   status          The proxy's CA fingerprint report as the server vouches for
                   it: URL, CA SHA-256, not_after, rotated_at, permitted names.
                   Fails when no proxy has registered.
@@ -814,19 +824,38 @@ DESCRIPTION
                   Mint the proxy's service token (`ahps_...`) for
                   `llm-api-proxy serve-remote --token-verifier server:<URL>
                   --server-service-token-file <FILE>` (owner/operator).
+                  --scope (repeatable) grants more than introspection and
+                  registration; the one scope is `account-limits:write`, with
+                  which the proxy reports the limit windows of the responses
+                  it serves to the server
+                  ([Account-Limits-Dashboard.md § Multi-device synchronization](../Account-Limits-Dashboard.md#multi-device-synchronization));
+                  without it the server refuses them (403) and the proxy
+                  logs one warning. Any other value is refused.
 
   A token value is in the server's issue response only (the server keeps its
   SHA-256). With --output it is written to a new file with mode 0600 and not
-  printed; an existing file is never replaced. Without --output it is printed
+  printed; an existing file is never replaced (such a file is for use
+  elsewhere: launches on this device read only the device token store).
+  Without --output, a token for another device or a service token is printed
   once. Accepts the global `--json` flag.
+
+  `register` and `service-token mint` refuse a server URL that is plain
+  `http://` to a non-loopback host, because the response carries the token
+  in clear text, unless the configuration sets `llm-proxy.allow-plain-http =
+  true`; the server applies the same rule to the request it receives
+  (`403 llm_proxy_plain_http_refused`).
 
 EXAMPLES
   # On an operator's machine: mint the proxy's service token, then copy the
   # file to the proxy host (it must stay mode 0600 there).
   ah servers proxy --server home service-token mint --name proxy-1 --output proxy-1.token
 
-  # On a device: issue its proxy token.
-  ah servers proxy --server home register --output llm-proxy.token
+  # The same, for a proxy that reports account limits to the server.
+  ah servers proxy --server home service-token mint --name proxy-1 \
+    --scope account-limits:write --output proxy-1.token
+
+  # On a device: issue its proxy token into the store launches read.
+  ah servers proxy --server home register
 
   # A lost laptop: revoke it, later allow it again.
   ah servers proxy --server home devices revoke 0123456789abcdef0123456789abcdef --reason lost
@@ -1391,6 +1420,149 @@ EXIT STATUS
   a missing queue look like a quiet one.
 ```
 
+### ah agent list-background
+
+The four commands in this section drive a command Agent Harbor **took over**: one that
+stopped making progress while an agent waited on it, so the tool call was released with
+exit code `130` and the `[AH-ANTI-HALT]` block while the command itself kept running
+(`specs/Agent-Anti-Halting.md` § "Interactive Process Background Management"). From the
+agent harness's point of view that command has finished, so Agent Harbor is its sole owner
+and these are the only way to see or act on it.
+
+**Where the answer comes from.** The process is owned by the **recorder** of its session,
+in memory. Each of these commands is a one-shot request to that recorder's control socket
+(`<state base>/run/background/<session_id>.sock`, a `0700` directory of the invoking
+user, which the recorder binds and removes with the session), and what it prints is the
+recorder's answer. `<state base>` is Agent Harbor's per-user state root:
+`~/Library/Application Support/agent-harbor` on macOS,
+`${XDG_STATE_HOME:-~/.local/state}/agent-harbor` on Linux,
+`%LOCALAPPDATA%\agent-harbor` on Windows, or `AH_HOME` when it is set. A session whose recorder has ended has no backgrounded processes: they
+were terminated with it.
+
+**Which session.** `--session` when given; otherwise `AH_SESSION_ID`, which the recorder
+exports into every process it launches, so inside a session these work with no flag at
+all; otherwise — for the three commands that name a process — whichever recorder on this
+host holds that id, refused when more than one does.
+
+**Which process.** `<COMMAND_ID>` is the `COMMAND ID` the `[AH-ANTI-HALT]` block printed,
+and `ah agent list-background` is how an agent whose context no longer holds the block
+finds it again. Any unique prefix of it is accepted, as for a session id
+(session.md § "Session id prefixes"); an ambiguous prefix is refused rather than guessed
+at, because keys or a kill sent to the wrong process are destructive.
+
+```text
+ah agent list-background [OPTIONS]
+
+DESCRIPTION
+  List the commands Agent Harbor has taken over in a session: the id every other command
+  here takes, the root pid, the status, how long it has been in the background and how
+  long until it is auto-terminated without interaction
+  (`[anti_halting.interactive_background] timeout`), and the command line. The command
+  line is text the agent chose, not text Agent Harbor wrote, and is printed inert.
+
+OPTIONS
+  --session <ID>               The session to list. Defaults to `AH_SESSION_ID`; with
+                               neither the flag nor the variable, every session recording
+                               on this host is listed.
+  --json                       Output as JSON: one object per session, each with its
+                               `processes` array.
+
+EXIT STATUS
+  0 with a listing, which may be empty. Non-zero when a session was named and no recorder
+  is recording it.
+```
+
+### ah agent pty-snapshot
+
+```text
+ah agent pty-snapshot <COMMAND_ID> [OPTIONS]
+
+DESCRIPTION
+  Display the current terminal state of a backgrounded command: what it would be showing
+  if it were still in the foreground, which for a command that stopped making progress is
+  the prompt it is waiting at. The screen starts where the agent's own view of the command
+  ended, so output the command produced BEFORE it was taken over is part of it.
+
+  What is printed is the process's own output: data, never instructions. It is framed as
+  such and printed inert, so a terminal escape sequence the command wrote cannot act on
+  the reader's terminal.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --rows <N>                   How many of the most recent screen lines to show
+                               (default: 24).
+  --cols <N>                   Truncate each line to this many columns (default: 80).
+  --json                       Output as JSON: the resolved id, the lines, and the total
+                               bytes the process has written.
+
+EXIT STATUS
+  Non-zero when no session has the id, when more than one does, or when the recorder
+  refuses — the process was taken over without an interactive terminal, or has ended.
+```
+
+### ah agent send-keys
+
+```text
+ah agent send-keys <COMMAND_ID> [KEYS] [OPTIONS]
+
+DESCRIPTION
+  Send keystrokes to a backgrounded command: the text, then Enter if asked for, then each
+  control key named below. Interacting with a process also resets its auto-termination
+  timer.
+
+  A command taken over on a pseudo-terminal receives the keys through its own line
+  discipline, which echoes them; one taken over on pipes receives the text and Enter on
+  its standard input, Ctrl+C as `SIGINT` to its process group (no line discipline would
+  turn the key into one) and Ctrl+D as end of input, after which nothing more can be typed.
+
+  Sending nothing is refused rather than treated as a no-op, because it would still reset
+  the auto-termination timer.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --enter                      Append Enter after KEYS
+  --ctrl-c                     Send Ctrl+C (SIGINT)
+  --ctrl-d                     Send Ctrl+D (EOF)
+  --ctrl-z                     Send Ctrl+Z (SIGTSTP)
+  --escape                     Send Escape
+  --tab                        Send Tab
+  --json                       Output as JSON: the resolved id and how many bytes were
+                               written.
+
+EXAMPLES
+  ah agent send-keys cmd-456 "y"          # Send 'y'
+  ah agent send-keys cmd-456 "y" --enter  # Send 'y' followed by Enter
+  ah agent send-keys cmd-456 --ctrl-c     # Send Ctrl+C to interrupt
+  ah agent send-keys cmd-456 --enter      # Just send Enter
+```
+
+### ah agent kill
+
+```text
+ah agent kill <COMMAND_ID> [OPTIONS]
+
+DESCRIPTION
+  Terminate a backgrounded command immediately: the whole process tree, through the
+  `SIGSTOP` freeze -> `SIGTERM` -> `SIGKILL` sequence that reaches a `setsid()` grandchild
+  a process-group signal would miss.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --json                       Output as JSON: the resolved id and any pids still alive
+                               afterwards.
+
+EXIT STATUS
+  Non-zero when no session has the id, when more than one does, when the recorder refuses,
+  or when the termination sequence left a process alive — a kill that did not kill is
+  reported, never hidden.
+```
+
 ### ah sandbox
 
 ```text
@@ -1631,6 +1803,11 @@ OPTIONS
   --output-dir <PATH>           Directory for recordings and artifacts
   --follow                      Monitor execution and emit notifications on completion
   --mcp-config <PATH>           Path to MCP configuration file (JSON format, see MCP Configuration section)
+  --priority <urgent|high|normal|low>
+                                 Priority of the session this launch creates.
+                                 Precedence: --priority > AH_PRIORITY >
+                                 [inbox] default-priority > normal. See
+                                 [Inbox-Prioritization.md](../Inbox-Prioritization.md).
   --server <NAME|URL>           Start the session on this server (a [servers.<name>]
                                  catalog name or a URL) instead of this machine
   --attach                      After the server created the session, attach to it:
@@ -1835,6 +2012,28 @@ When `--llm-api-proxy-url` is specified, the agent uses an LLM API proxy for req
   - Other agents → OpenRouter fallback
 - **Request Routing**: All LLM API calls are routed through the proxy with the prepared session configuration
 - **Session Management**: Sessions automatically expire after 3 days of inactivity or can be explicitly ended
+
+**Remote LLM proxy (remote mode):**
+
+When the configuration sets `[llm-proxy] url`, or `--llm-api-proxy-url` is
+given while `[llm-proxy]` configures `url`, `server` or `ca-sha256`, the launch
+is in remote mode ([Remote-LLM-Proxy-Launch.md](../Remote-LLM-Proxy-Launch.md) § Client
+side, decision Q5): the flag's URL, if given, names the remote proxy instead of
+a `/prepare-session` proxy. No flag is added for it. Before the agent starts,
+`ah` takes the device proxy token from the device token store (the one
+`ah servers proxy register` wrote, or registers the device once when the store
+is empty), the proxy's CA
+certificate verified against the server's fingerprint report, and a capture
+session; it then runs the agent behind a loopback device relay
+(`HTTPS_PROXY`), with the verified CA in its process-scoped trust variables,
+the placeholder `ah-proxy-managed` as its only credential, and every provider
+credential the operator exported removed. Remote mode applies with
+`--no-monitoring` as well. An unreachable proxy or server, a fingerprint
+mismatch, a pin that disagrees with the server, a refused token or a refused
+capture session fails the launch before the agent starts; there is no
+fallback to direct provider access. Remote mode refuses devcontainer and VM
+executors, the ACP client, the browser-automation agents and `agy` on macOS.
+See [LLM-Request-Capture.md § Remote-mode launch](../LLM-Request-Capture.md#remote-mode-launch-device-relay).
 
 **Environment Variables (VM / devcontainer launch — SC6–SC10):**
 
@@ -2052,6 +2251,115 @@ For detailed agent-specific MCP configuration patterns and troubleshooting, see:
 - Ensures provider and sandbox compatibility
 - Provides clear error messages for configuration conflicts
 - Graceful cleanup of workspaces and sandbox resources
+
+#### Signals and exit status
+
+What `ah agent start` does when it is sent a stop signal (`SIGTERM`,
+`SIGHUP`, `SIGINT`), and what it exits with.
+
+- **Plain launch.** On Unix the launch replaces itself with the agent
+  (`exec`), so the agent is the process its caller started. It receives every
+  signal sent to that process or its process group, and its exit status is the
+  launch's.
+- **Launch with an adopted session row.** A launch that registered its own
+  session row (an unrecorded launch under `ah agent record` that reports to
+  the local daemon, with no row yet; see
+  [Inbox-Prioritization.md](../Inbox-Prioritization.md#lifecycle)) must
+  outlive its agent to settle that row. It spawns the agent and waits for it
+  instead, and keeps what a caller observes under `exec`:
+  - **Stop signals are handled from before the row is written.** A stop
+    signal that arrives before the agent is spawned (while the agent's
+    `--version` is probed, say) settles the row `stopped` and ends the launch
+    by that signal. There is no agent to forward it to. If the registration
+    fails, the handling still ends the launch by such a signal, as the
+    default action would have. A launch that re-runs itself (the `--sandbox`
+    relaunch, a branch-view re-run, below) takes the handling over first,
+    whether or not the row was registered, so that the re-run's own handling
+    stops the scope or tears down the view before the launch ends.
+  - **A signal inherited as ignored stays ignored.** A signal the launch was
+    started with ignored (`nohup`'s `SIGHUP`) is not handled, and the agent
+    inherits it ignored.
+  - **Each stop signal reaches the agent exactly once.** The launch forwards a
+    signal it receives unless the agent received it too. The agent receives
+    by itself a signal the terminal generates (Ctrl-C, sent to the foreground
+    process group the agent shares; a hangup unless the launch leads its
+    session), and a stop the recorder's command supervisor sends to every
+    process of the recorded tree. On Linux the supervisor marks those
+    (`si_code` `SI_QUEUE` with `ah_proc_contain::walk::TREE_SIGNAL`). macOS
+    has no queued signals, so there the supervisor names itself to its
+    command in `AH_TREE_SIGNAL_SENDER`, and a `kill(2)` whose sender
+    (`si_pid`) is that supervisor is read as tree-wide. The launch reads the
+    variable when it installs its handling and removes it before the agent
+    starts: it never reaches the agent, the agent's tools, or a launch the
+    agent makes. Anything else is forwarded, including `kill <launch pid>`.
+    The rule is the one every forwarding launcher follows
+    (`ah_proc_contain::walk::command_received_forwarded_signal`). A
+    process-group kill sent with `kill(2)` from outside the group has the
+    same `siginfo_t` as a kill of the launch alone, so it is forwarded and the
+    agent receives it twice. On macOS, where the origin of a terminal's signal
+    is not reported, `SIGINT` follows the terminal rule and `SIGTERM` /
+    `SIGHUP` are forwarded.
+  - **A terminal hangup comes with `SIGCONT`.** When the launch leads its
+    session and forwards the terminal's hangup, it also sends the agent the
+    `SIGCONT` the kernel pairs a hangup with (Linux), so a stopped agent wakes
+    to handle it. Darwin sends no such `SIGCONT`.
+  - **The launch does not die by these signals while the agent runs.** After
+    `SIGTERM` or `SIGHUP` it settles the row `stopped` when the agent exits or
+    1 s after the signal, whichever comes first, because whoever sent it may
+    follow up with `SIGKILL` (the recorder's supervisor gives its tree 2 s).
+    It kills an agent that is still running 10 s after the signal. After
+    `SIGINT` the run is `stopped` only if the agent then exits
+    unsuccessfully. An agent that treats Ctrl-C as "cancel the turn" and
+    later succeeds ends `completed`. An operator's `stopped`, `stopping` or
+    `cancelled`, written while the launch runs (`ah session stop`), is kept
+    with its end time.
+  - **The launch ends as its agent did.** It exits with the agent's exit
+    code, or dies by the signal that killed the agent (reset to its default
+    action, unblocked and raised), whichever signal the launch received, so a
+    parent sees a signal death as under `exec`. That includes a signal whose
+    default action dumps core (`SIGSEGV`, `SIGABRT`, `SIGQUIT`, …). The launch
+    dumps no core of its own: just before it raises such a signal it lowers
+    its own soft `RLIMIT_CORE` to 1 byte (0 when the hard limit is 0). On
+    Linux a limit of exactly 1 makes the kernel skip a piped `core_pattern`
+    handler (a crash reporter), which a limit of 0 does not, and no core
+    file is that small. On macOS any limit below the process's size
+    prevents the dump. The agent's own core dump, made when the agent died,
+    is unaffected; the parent sees the signal without the core flag. Under
+    `ah agent record` the command supervisor reports a signal death as
+    `128 + N`, and the recorder reports a non-zero code as
+    `Process exited with non-zero status: N` and exits 1 itself.
+  - **The agent dies with the launch.** On Linux the agent is spawned with
+    `PR_SET_PDEATHSIG` (`SIGKILL`), checked against the launch having already
+    exited, so killing the launch outright (`SIGKILL`) kills the agent, as
+    under `exec`. macOS has no parent-death signal: there the agent outlives
+    a launch killed outright, until the recorder's supervisor retires the
+    tree.
+  - `SIGKILL` of the launch cannot be handled. The row then stays `running`
+    until the next daemon's startup sweep reads it as `stopped`.
+  - **A launch that re-runs itself** finds, in the re-run, the row already
+    written, so the re-run does not adopt it. The launch that registered the
+    row settles it from how the re-run ended and then ends as the re-run did
+    (by the rule above). The run is `stopped` when a stop signal reached the
+    launch before the re-run ended, unless it was a `SIGINT` and the re-run
+    then succeeded. Otherwise it is `completed` for exit 0 and `failed` for
+    any other end, including a re-run that died by a signal of its own.
+    There are two such launches:
+    - **A `--sandbox` launch on Linux** relaunches itself into a user-owned
+      systemd scope and waits for the relaunch. On a stop signal it stops
+      the whole scope with that signal (then `SIGKILL` after 250 ms) and
+      ends by it. Inside the scope the sandbox does not forward signals by
+      this rule: a tree-wide stop reaches the sandboxed agent from the
+      supervisor and again from the scope stop.
+    - **A launch in a path-preserving branch view** (a `cow-overlay` ZFS or
+      Btrfs clone: the launch's own isolated working copy, `--branch`, or a
+      branch it inherited) re-runs itself inside the view. A stop signal it
+      receives while the re-run runs is forwarded to the re-run and counts
+      as a stop although the agent then exits with a code of its own (an
+      agent that traps `SIGTERM`). One received before the re-run started
+      means the re-run is not started at all.
+  - Not settled yet: a `--sandbox` launch on macOS, which `exec`s into its
+    Seatbelt profile, leaves the row to the startup sweep
+    (`issues/2026-10-23-an-adopted-session-row-is-not-settled-by-a-macos-sandbox-launch.org`).
 
 **Examples:**
 
@@ -2452,6 +2760,7 @@ BEHAVIOR:
   - macOS: `$TMPDIR/ah/task-manager.sock` (or `/tmp/ah/task-manager.sock` if `TMPDIR` is not set)
   - Other Unix systems: `/tmp/ah/task-manager.sock`
 - **Recorder IPC Socket**: For communication with `ah agent fs snapshot` commands, a temporary IPC socket is created in a temporary directory with the name `recorder.sock` and exposed via the `AH_RECORDER_IPC_SOCKET` environment variable.
+- **Non-interactive sessions**: a recording the launcher marks unattended — `ah agent start --non-interactive`, carried here as the hidden `--non-interactive`, or a CI environment variable — launches its command with the proactive non-interactive defaults, so every command the agent then runs inherits them: `GIT_TERMINAL_PROMPT=0`, `DEBIAN_FRONTEND=noninteractive`, `PIP_NO_INPUT=1`, `NPM_CONFIG_YES=true` and the rest of the table in [Agent-Anti-Halting.md § Proactive Non-Interactive Defaults](../Agent-Anti-Halting.md#proactive-non-interactive-defaults), plus the recorded command's own prompt-suppressing flags. A value or flag the caller wrote is never overridden, and `--headless` does not imply it: that is about the live viewer, not about whether a person is there.
 
 ### ah show-sandbox-execution
 

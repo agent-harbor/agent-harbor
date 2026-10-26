@@ -1,0 +1,81 @@
+#+TITLE: CI on =agents= was removed again per the 2026-09-29 operator policy; breakage on =agents= is caught by the local gates, not by CI
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-21
+  :observed_in: agent-harbor =agents= 10c5687de (after 6f9769efa, aaf22ca5d, 49af661ad)
+  :area: .github/workflows/ci.yml, .github/workflows/nix-ci.yml, .github/workflows/durable-ha-ci.yml, branching policy
+  :END:
+
+* Background
+
+  =issues/2026-10-15-no-workflow-runs-on-the-agents-branch-so-it-accumulates-breakage-invisibly.org=
+  (deleted by 6f9769efa, which re-added the triggers) observed that no workflow runs on
+  =agents=, so a regression there is first seen on the =agents-to-dev-<date>= promotion PR,
+  by whoever runs the promotion (PR #658: =13 of 157= =ah-plugin-host= tests failed at once).
+  797140367 is a later instance of the same shape: a contract went red on =agents= and was
+  noticed only when the promotion branch picked it up. The observation is accurate.
+
+  The remedy it chose -- =push: [agents]= and =agents= in the =pull_request= branches of
+  =ci.yml=, =nix-ci.yml= and =durable-ha-ci.yml= -- contradicts an operator decision that
+  predates it. metacraft-dev-guidelines =policies/branching-policy.md=, section
+  "=agents= Has No CI: Local Gates Only" (operator decision 2026-09-29):
+
+  #+begin_quote
+  No CI job runs on the =agents= branch. No workflow triggers on a push to =agents= and no
+  workflow runs on a pull request whose base is =agents=.
+  #+end_quote
+
+  and, for the stabilisation branch, "No CI on push; CI runs only on its pull request into
+  =dev=". The operator's reason: CI on =agents= "puts too much stress on the runners for not
+  much benefit".
+
+* Observed cost
+
+  On 2026-10-21 the =CI= workflow had 27 queued =push= runs on =agents=, created between
+  05:43Z and 15:11Z (re-checked at the time of this change: 26 queued, 5 in progress). Push
+  runs are keyed by commit and never cancelled (aaf22ca5d), so every push to =agents= added
+  a run of the always-on set (lint, the Rust test shard, sandbox-isolation). Together they
+  saturated the agent-harbor org's Linux runner pool, and the required checks of other
+  repositories' pull requests waited behind them.
+
+* Resolution
+
+  The triggers are removed again. No workflow in =.github/workflows= is triggered by a push
+  to =agents= or to an =agents-to-dev-*= branch, or by a pull request into =agents=
+  (=editor-plugin-mirrors.yml=, whose =pull_request= trigger had no branch filter, now names
+  its PR-gated bases, =dev= and =stable=). =tests/agents_branch_ci_contract.py= now pins the policy instead of the
+  triggers, by evaluating every workflow's branch filters; its mutation harness proves the
+  check rejects a re-added =push: [agents]=. =ci.yml= keeps =workflow_dispatch=, so CI can
+  still be run on =agents= by hand.
+
+  The parts of 6f9769efa that were not about the trigger stay, and now run on the promotion
+  PR into =dev= and in the merge queue: the ah-cli integration suites on the Linux shard
+  (=just test-ah-cli-integration-linux=), the sandboxed session suites in the
+  sandbox-isolation guest (=just test-sandboxed-session-suites-linux=, through
+  =scripts/in-delegated-cgroup.sh=), the fail-never-skip rule, the named ZFS-only tests, and
+  the =deploy-sites.yml= guard that keeps a CI run on =agents= (now only a dispatched one)
+  from starting a site deploy.
+
+* The gap, and what answers it
+
+  The gap the 2026-10-15 issue describes remains: CI sees =agents= only at promotion. The
+  policy answers it with local gates, not CI. The committing agent runs the repository's
+  pre-commit checks and the suites its change touches before it pushes. The target state
+  (Sovereign-CI-Fleet P6) enforces this at push time: reprobuild's push gateway
+  (=repro gateway pre-receive=) accepts a push to =agents= only with signed test
+  certificates covering the pushed commit, and =--no-verify= cannot bypass that.
+
+  Honestly stated: as of the policy's own status table, enforcement is partial. The
+  certificates and the gateway's serving path exist, but attaching a gateway to a real
+  checkout (Push-Gateway-Wiring) and the declared, refusing pre-commit check set
+  (Pre-Commit-Check-Sets) are still planned. Until they land, the gate on =agents= is the
+  agent's own discipline plus the full CI on the promotion PR, and a red =agents= is
+  tolerated: it blocks only promotion.
+
+* Changing this
+
+  Running CI on =agents= again -- in any reduced form -- is a change to the operator
+  policy, not to this repository's workflows. Raise it with the operator, with the runner
+  cost measured above, rather than re-adding the triggers here; the contract rejects them.

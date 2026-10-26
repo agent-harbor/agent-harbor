@@ -358,14 +358,30 @@ fn test_workspace_config_public_contract_omits_execution_host_id() {
     assert_no_legacy_host_pin_field(workspace_schema);
 
     let root = repo_root();
-    for relative in [
-        "js-libs/rest-client/src/types.ts",
-        "js-libs/rest-client/dist/types.d.ts",
-        "js-libs/rest-client/dist/types.js",
-        "js-libs/rest-client/dist/client.d.ts",
-        "public-repo/api/openapi.json",
+    // The checked-in sources and the published OpenAPI document must exist.
+    // `js-libs/rest-client/dist/` is the client's gitignored build output
+    // (`yarn workspace @agent-harbor/rest-client run build`, run by `just
+    // webui-build-libs`), so a clean checkout has none: it is checked when it
+    // was built, and its absence is recorded as a skip rather than failing a
+    // checkout that never built it.
+    for (relative, built) in [
+        ("js-libs/rest-client/src/types.ts", false),
+        ("js-libs/rest-client/dist/types.d.ts", true),
+        ("js-libs/rest-client/dist/types.js", true),
+        ("js-libs/rest-client/dist/client.d.ts", true),
+        ("public-repo/api/openapi.json", false),
     ] {
         let path = root.join(relative);
+        if built && !path.exists() {
+            ci_skip_tracker::record_skipped_test(
+                &format!(
+                    "test_workspace_config_public_contract_omits_execution_host_id::{relative}"
+                ),
+                "the REST client's build output is absent (gitignored); build it with \
+                 `just webui-build-libs` to check it",
+            );
+            continue;
+        }
         let artifact = std::fs::read_to_string(&path)
             .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
         assert!(
@@ -488,6 +504,7 @@ fn test_openapi_publishes_llm_proxy_contract() {
         "LlmProxyRegistrationRequest",
         "LlmProxyRegistration",
         "LlmProxyNameConstraints",
+        "LlmProxyHeldAccount",
     ] {
         let properties = schemas
             .get(schema)

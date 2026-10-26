@@ -3,8 +3,8 @@
 
 //! TPWI **M16**'s four named verification tests.
 //!
-//! `platform/specs/Third-Party-Web-Integration.milestones.org` → "M16: MCP egress
-//! model and structural isolation" → Verification:
+//! `platform/specs/Third-Party-Web-Integration.part3-M16-M20a.milestones.org` §M16 "MCP egress model and structural isolation",
+//! its `*** Verification` block:
 //!
 //! | test | what the milestone asks it to show |
 //! |---|---|

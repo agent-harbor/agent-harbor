@@ -94,6 +94,25 @@ impl AccountRegistry {
         registry.find_account_by_name_and_agent(name, agent).cloned()
     }
 
+    /// Record (or, with `None`, forget) the server holding the login mailbox
+    /// of the account `(name, agent)` ([`crate::Account::login_mailbox_server`];
+    /// `ah credentials email-forwarding setup`). Not secret.
+    pub async fn set_login_mailbox_server(
+        &self,
+        name: &str,
+        agent: &AgentSoftware,
+        server: Option<String>,
+    ) -> Result<()> {
+        let mut registry = self.registry.write().await;
+        let account = registry
+            .accounts
+            .iter_mut()
+            .find(|account| account.name == name && &account.agent == agent)
+            .ok_or_else(|| Error::AccountNotFound(name.to_string()))?;
+        account.login_mailbox_server = server;
+        Ok(())
+    }
+
     /// Update an account's last used timestamp
     pub async fn mark_account_used(&self, identifier: &str) -> Result<()> {
         let mut registry = self.registry.write().await;
@@ -103,6 +122,22 @@ impl AccountRegistry {
             Ok(())
         } else {
             Err(Error::AccountNotFound(identifier.to_string()))
+        }
+    }
+
+    /// Update one account's telemetry in place. The Codex refresh uses this to record
+    /// the plan from a freshly read id token (MAS-AREQ6).
+    pub async fn update_telemetry<F>(&self, identifier: &str, update: F) -> Result<()>
+    where
+        F: FnOnce(&mut crate::types::HealthTelemetry),
+    {
+        let mut registry = self.registry.write().await;
+        match registry.find_account_mut(identifier) {
+            Some(account) => {
+                update(&mut account.telemetry);
+                Ok(())
+            }
+            None => Err(Error::AccountNotFound(identifier.to_string())),
         }
     }
 

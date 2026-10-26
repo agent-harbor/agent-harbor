@@ -1,0 +1,375 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `Agent Harbor.app` (the macOS Electron app) as a Nix derivation.
+#
+# A fleet host's `ah` comes from this flake, pinned by revision, while the app
+# was only ever produced from a checkout by electron-builder; bumping the pinned
+# revision therefore could not update the app. This file builds the app bundle
+# from the same pinned sources, without electron-builder, so
+#
+#   nix build github:agent-harbor/agent-harbor/<rev>#agent-harbor-macos-app
+#
+# yields `$out/Applications/Agent Harbor.app`. The design, what the bundle
+# contains and what it leaves out are specified in specs/Packaging.md
+# § "Nix-Built macOS App"; the summary:
+#
+#   - Electron is the exact version electron-app/package.json pins, fetched as
+#     the upstream release zip (fixed-output, hash below). nixpkgs no longer
+#     carries Electron 33, and moving the app to the nixpkgs Electron would
+#     ship a runtime the app is not tested against.
+#   - `electronAppDist` builds the main/preload/renderer bundles with the same
+#     `yarn build:dev` the release pipeline runs, offline from the existing
+#     fixed-output yarn cache (nix/webui-csr.nix); it is plain JavaScript.
+#   - `cliPortable` is the flake's own `ah` build plus the binaries the DMG
+#     ships beside it, made relocatable (no /nix/store references) so the
+#     bundle keeps working when copied to /Applications.
+#   - scripts/assemble-macos-app.py rebrands Electron.app the way
+#     electron-builder does, then `rcodesign` ad-hoc signs the whole bundle.
+#   - The bundle records the exact identity (store path and cdhash) of the
+#     standalone `ah` package built from the same revision, the one other
+#     CLI its ad-hoc-signed daemon accepts on the control socket
+#     (`same-build-cli`, specs/Sensitive-Data-Sources.md § SDS5).
+#   - The FSKit extension and the Tier-1 background-process login item are not
+#     built here; see the spec for why, and `fskitExtension` below for
+#     supplying a separately built and signed extension.
+
+{
+  pkgs,
+  lib,
+  inputs,
+  webuiCsr,
+  # The release version (Cargo workspace version, nix/packages.nix).
+  agentHarborVersion,
+  # The standalone `ah` package (`packages.<system>.ah`) of this revision.
+  ah-binary,
+  ah-binary-unwrapped,
+  ah-command-trace-shim-binary,
+  sandbox-tools-portable,
+}:
+let
+  electronAppPackageJson = builtins.fromJSON (builtins.readFile ../electron-app/package.json);
+  builderConfigText = builtins.readFile ../electron-app/electron-builder.yml;
+
+  # One version for the app and the CLI. electron-builder stamps the DMG from
+  # package.json, so it must agree with the workspace version the CLI
+  # derivations use; the release bump moves both.
+  appVersion =
+    assert lib.assertMsg (electronAppPackageJson.version == agentHarborVersion)
+      "electron-app/package.json version ${electronAppPackageJson.version} differs from the Cargo workspace version ${agentHarborVersion}; bump both together";
+    agentHarborVersion;
+  electronVersion = electronAppPackageJson.devDependencies.electron;
+
+  # Identity and Info.plist values from electron-app/electron-builder.yml.
+  # Nix cannot parse YAML, so each value is restated here and the assertion
+  # below fails evaluation if the YAML no longer contains it verbatim; the two
+  # packaging paths therefore cannot drift apart silently.
+  builderConfig = {
+    appId = "com.agentharbor.AgentHarbor";
+    productName = "Agent Harbor";
+    copyright = "Copyright © 2025 Schelling Point Labs Inc";
+    category = "public.app-category.developer-tools";
+    systemExtensionUsage = "Agent Harbor uses a filesystem extension to provide snapshot-based isolated workspaces";
+    protocolName = "agent-harbor";
+    protocolScheme = "agent-harbor";
+  };
+  builderConfigLines = [
+    "appId: ${builderConfig.appId}"
+    "productName: ${builderConfig.productName}"
+    "copyright: ${builderConfig.copyright}"
+    "category: ${builderConfig.category}"
+    "NSSystemExtensionUsageDescription: '${builderConfig.systemExtensionUsage}'"
+    "name: ${builderConfig.protocolName}"
+    "- ${builderConfig.protocolScheme}"
+  ];
+  builderConfigChecked =
+    let
+      # Compare whole lines (leading/trailing whitespace ignored), not
+      # substrings: `appId: com.agentharbor.AgentHarbor2` must not satisfy
+      # `appId: com.agentharbor.AgentHarbor`.
+      yamlLines = map lib.trim (lib.splitString "\n" builderConfigText);
+      missing = builtins.filter (line: !builtins.elem line yamlLines) builderConfigLines;
+    in
+    lib.assertMsg (missing == [ ])
+      "nix/macos-app.nix restates electron-app/electron-builder.yml, which no longer contains: ${builtins.concatStringsSep "; " missing}. Update builderConfig to match.";
+
+  # Upstream Electron release archives, keyed by the exact `electron` version
+  # in electron-app/package.json. The hashes are the SHA-256 values Electron
+  # publishes in the release's SHASUMS256.txt, converted to SRI. Bumping
+  # Electron in package.json fails evaluation here until the new version's
+  # hash is added — the same version electron-builder downloads for the DMG.
+  # https://github.com/electron/electron/releases
+  electronDarwinZipHashes = {
+    "33.4.11" = {
+      arm64 = "sha256-nHY3UcKAsg7JPOzcfzab7YdvxnKIY6m6XXQ1CWQB8Eg=";
+    };
+  };
+
+  # The DMG is Apple-Silicon-only (scripts/build-macos-electron-app.sh), and
+  # so is this output: flake.nix exposes it for aarch64-darwin only.
+  electronArch = "arm64";
+
+  electronZip =
+    assert lib.assertMsg (electronDarwinZipHashes ? ${electronVersion})
+      "nix/macos-app.nix has no hash for Electron ${electronVersion} (electron-app/package.json); add electron-v${electronVersion}-darwin-${electronArch}.zip from the release's SHASUMS256.txt";
+    pkgs.fetchurl {
+      url = "https://github.com/electron/electron/releases/download/v${electronVersion}/electron-v${electronVersion}-darwin-${electronArch}.zip";
+      hash = electronDarwinZipHashes.${electronVersion}.${electronArch};
+    };
+
+  # The real executable of the standalone `ah` of this revision: `bin/ah` is a
+  # makeWrapper script that execs it, so it is the process the daemon sees
+  # as its peer. Recorded in the bundle (with its cdhash, computed at build
+  # time) as the one CLI besides its own that the bundled, ad-hoc-signed
+  # daemon accepts. It is an exact store path, never a store-wide rule: any
+  # local user can add other paths to the store.
+  sameBuildCliExecutable = "${ah-binary}/bin/.ah-wrapped";
+
+  # The source revision is stamped into the bundle's Info.plist
+  # (AgentHarborSourceRevision) so a fleet host can tell which pinned
+  # revision its app was built from.
+  sourceRevision = inputs.self.rev or inputs.self.dirtyRev or "unknown";
+
+  # ---- Electron main/preload/renderer bundles (platform-independent JS) ----
+  electronAppDist = pkgs.stdenv.mkDerivation {
+    pname = "agent-harbor-electron-app-dist";
+    version = appVersion;
+    src = webuiCsr.webuiBuildSrc;
+    nativeBuildInputs = [
+      webuiCsr.yarn
+      webuiCsr.nodejs
+    ];
+    # No source revision goes into this derivation, so it is rebuilt only when
+    # its sources change: electron-app/src/main/build-info.ts (the stamp
+    # `yarn generate-build-info` writes) is not imported by the main process
+    # today, so stamping it would only defeat caching. The revision is recorded
+    # in the final bundle's Info.plist instead.
+    dontConfigure = true;
+    buildPhase = ''
+      runHook preBuild
+      export HOME="$(mktemp -d)"
+      export YARN_ENABLE_TELEMETRY=0
+      export YARN_ENABLE_GLOBAL_CACHE=false
+      cp -r ${webuiCsr.webui-csr-deps} ./.yarn-cache
+      chmod -R u+w ./.yarn-cache
+      export YARN_CACHE_FOLDER="$PWD/.yarn-cache"
+      export YARN_ENABLE_NETWORK=false
+      # skip-build: no package install scripts. Electron's postinstall would
+      # download the Electron binary; the bundle gets it from `electronZip`.
+      yarn install --immutable --mode=skip-build
+
+      # The exact build the release pipeline runs before electron-builder
+      # (scripts/build-macos-electron-app.sh).
+      ( cd electron-app && yarn run build:dev )
+      for required in \
+        electron-app/dist-electron/index.js \
+        electron-app/dist-electron/renderer/onboarding/index.html; do
+        if [ ! -f "$required" ]; then
+          echo "ERROR: Electron build did not produce $required" >&2
+          exit 1
+        fi
+      done
+
+      # Reduce node_modules to the app's production dependency closure: what
+      # the main process requires at run time (the externals in
+      # electron-app/vite.config.ts, notably playwright). electron-builder
+      # performs the same pruning when it packs the app.
+      YARN_ENABLE_SCRIPTS=false yarn workspaces focus --production agent-harbor-gui
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/node_modules"
+      cp electron-app/package.json "$out/package.json"
+      cp -r electron-app/dist-electron "$out/dist-electron"
+      cp -a node_modules/. "$out/node_modules/"
+      if [ -d electron-app/node_modules ]; then
+        cp -a electron-app/node_modules/. "$out/node_modules/"
+      fi
+      # Linker bookkeeping and command shims are not part of the app, and
+      # workspace links (node_modules/<workspace> -> ../<dir>) would dangle.
+      rm -f "$out/node_modules/.yarn-state.yml"
+      find "$out/node_modules" -name .bin -prune -exec rm -rf {} +
+      find "$out/node_modules" -type l | while IFS= read -r link; do
+        target="$(readlink -f "$link" || true)"
+        case "$target" in
+          "$out/node_modules"/*) ;;
+          *) rm "$link" ;;
+        esac
+      done
+      if [ ! -f "$out/node_modules/playwright/package.json" ]; then
+        echo "ERROR: production node_modules lacks playwright" >&2
+        exit 1
+      fi
+      runHook postInstall
+    '';
+    dontFixup = true;
+    meta = {
+      description = "Agent Harbor Electron app payload (Contents/Resources/app)";
+      license = lib.licenses.agpl3Only;
+    };
+  };
+
+  # ---- Relocatable CLI payload (Contents/Resources/cli) -------------------
+  # The flake's `ah` (unwrapped: the wrapped `packages.ah` bakes a /nix/store
+  # AH_SANDBOX_TOOLS_DIR default that would override the bundle's own
+  # sandbox-tools) built together with the binaries electron-builder.yml puts
+  # beside it. One cargo invocation, as `just build-cli-darwin-arm64` does.
+  # It inherits the LC_RPATH to the Nix ONNX Runtime that `ah-binary-unwrapped`
+  # links with (onnxruntimeDarwinRpathEnv in nix/packages.nix); `cliPortable`
+  # resolves `@rpath/libonnxruntime.<ver>.dylib` through it and then replaces
+  # that store rpath with the bundle's own `@loader_path/lib`.
+  cliBinaries = ah-binary-unwrapped.overrideAttrs (old: {
+    pname = "agent-harbor-macos-app-cli";
+    cargoBuildFlags = old.cargoBuildFlags ++ [
+      "--package"
+      "llm-api-proxy"
+      "--bin"
+      "llm-api-proxy"
+      "--package"
+      "ah-fs-snapshots-daemon"
+      "--bin"
+      "ah-fs-snapshots-daemon"
+    ];
+  });
+
+  cliPortable =
+    pkgs.runCommand "agent-harbor-macos-app-cli-portable"
+      {
+        nativeBuildInputs = [
+          pkgs.darwin.cctools # otool + install_name_tool
+          pkgs.file
+        ];
+      }
+      ''
+        set -euo pipefail
+        mkdir -p tools/lib cli
+        cp ${../scripts/bundle-macos-dylib-closure.sh} tools/bundle-macos-dylib-closure.sh
+        cp ${../scripts/lib/macos-binary-utils.sh} tools/lib/macos-binary-utils.sh
+        for bin in ah ah-command-relay llm-api-proxy ah-fs-snapshots-daemon; do
+          install -m 0755 "${cliBinaries}/bin/$bin" "cli/$bin"
+        done
+        # `ah agent start` looks for the command-trace shim beside the capture
+        # proxy (crates/ah-cli; see `ah-binary` in nix/packages.nix).
+        install -m 0644 ${ah-command-trace-shim-binary}/lib/libah_command_trace_shim.dylib cli/
+        bash tools/bundle-macos-dylib-closure.sh cli
+        mkdir -p "$out"
+        cp -R cli "$out/cli"
+      '';
+
+  # Entitlements for ad-hoc signing: only the unrestricted Hardened Runtime
+  # exceptions Electron's V8 needs. The restricted FSKit/system-extension and
+  # app-group entitlements of entitlements.mac.plist need a Developer ID
+  # signature with provisioning profiles; on an ad-hoc signature AMFI refuses
+  # to launch a binary that claims them.
+  adHocEntitlements = ../electron-app/build-resources/entitlements.mac.inherit.plist;
+  helperSuffixes = [
+    ""
+    " (GPU)"
+    " (Plugin)"
+    " (Renderer)"
+  ];
+  fskitExtensionRel = "Contents/Extensions/AgentHarborFSKitExtension.appex";
+
+  mkMacosApp = lib.makeOverridable (
+    {
+      # Optional prebuilt `AgentHarborFSKitExtension.appex`, signed by the
+      # caller with its own entitlements and provisioning profile (see
+      # `just build-agentharborfs-extension-release` and afterPack.cjs). It is
+      # placed at Contents/Extensions/ and excluded from the ad-hoc signing
+      # pass so its signature survives. Activating it additionally needs the
+      # host re-signed with Developer ID and the FSKit entitlements.
+      fskitExtension ? null,
+    }:
+    assert builderConfigChecked;
+    pkgs.stdenvNoCC.mkDerivation {
+      pname = "agent-harbor-macos-app";
+      version = appVersion;
+      dontUnpack = true;
+      nativeBuildInputs = [
+        pkgs.python3
+        pkgs.unzip
+        pkgs.rcodesign
+      ];
+      buildPhase = ''
+        runHook preBuild
+        unzip -q ${electronZip} -d electron
+        app="$PWD/stage/${builderConfig.productName}.app"
+        python3 -I ${../scripts/assemble-macos-app.py} \
+          --electron-app electron/Electron.app \
+          --output "$app" \
+          --product-name ${lib.escapeShellArg builderConfig.productName} \
+          --bundle-id ${builderConfig.appId} \
+          --version ${appVersion} \
+          --icon ${../electron-app/assets/icon.icns} \
+          --category ${builderConfig.category} \
+          --copyright ${lib.escapeShellArg builderConfig.copyright} \
+          --url-scheme ${builderConfig.protocolName}=${builderConfig.protocolScheme} \
+          --info ${lib.escapeShellArg "NSSystemExtensionUsageDescription=${builderConfig.systemExtensionUsage}"} \
+          --info AgentHarborSourceRevision=${sourceRevision} \
+          --same-build-cli ${sameBuildCliExecutable} \
+          --app-dir ${electronAppDist} \
+          --resource ${cliPortable}/cli=cli \
+          --resource ${../electron-app/build-resources/ah-macos-launcher.sh}=cli/ah-launcher \
+          --resource ${../ah-lib}=ah-lib \
+          --resource ${sandbox-tools-portable}/bin=sandbox-tools/bin \
+          --resource ${sandbox-tools-portable}/lib=sandbox-tools/lib \
+          --contents-file ${../electron-app/build-resources/daemons/com.agentharbor.daemon.plist}=Resources/daemons/com.agentharbor.daemon.plist \
+          ${lib.optionalString (
+            fskitExtension != null
+          ) "--contents-file ${fskitExtension}=Extensions/AgentHarborFSKitExtension.appex"}
+
+        # Ad-hoc signature over the whole bundle, inside out: every nested
+        # framework, helper app and loose Mach-O (cli/, sandbox-tools/) first,
+        # then the main executable and the resource seal. Required on Apple
+        # Silicon after the renames and install_name_tool edits above, and
+        # replaces Electron's own Developer ID signature, which those edits
+        # invalidated. No certificate is involved, so nothing is contacted.
+        rcodesign sign \
+          --entitlements-xml-file ${adHocEntitlements} \
+          ${
+            lib.concatMapStringsSep " " (
+              suffix:
+              lib.escapeShellArg "--entitlements-xml-file=Contents/Frameworks/${builderConfig.productName} Helper${suffix}.app:${adHocEntitlements}"
+            ) helperSuffixes
+          } \
+          ${lib.optionalString (fskitExtension != null) "--exclude ${fskitExtensionRel}"} \
+          "$app"
+        runHook postBuild
+      '';
+      installPhase = ''
+        runHook preInstall
+        mkdir -p "$out/Applications"
+        mv "stage/${builderConfig.productName}.app" "$out/Applications/"
+        runHook postInstall
+      '';
+      # The bundle is finished and signed; stripping or patching any Mach-O
+      # in it would invalidate the signature.
+      dontFixup = true;
+      passthru = {
+        inherit
+          electronAppDist
+          electronZip
+          cliBinaries
+          cliPortable
+          sourceRevision
+          sameBuildCliExecutable
+          ;
+      };
+      meta = {
+        description = "Agent Harbor macOS app bundle (Electron GUI with bundled ah CLI), ad-hoc signed";
+        license = lib.licenses.agpl3Only;
+        platforms = [ "aarch64-darwin" ];
+      };
+    }
+  );
+in
+{
+  inherit
+    electronAppDist
+    cliBinaries
+    cliPortable
+    electronZip
+    ;
+  agent-harbor-macos-app = mkMacosApp { };
+}

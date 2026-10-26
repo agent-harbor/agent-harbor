@@ -201,7 +201,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn default_is_disarmed_no_preamble() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
         let s = DomainSettings::resolve(None, &DomainFlags::default());
@@ -210,7 +212,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn flag_arms_and_preamble_present() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
         let s = DomainSettings::resolve(
@@ -226,7 +230,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn precedence_cli_over_env_over_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
         // Config says off; env says on → env wins (no CLI flag).

@@ -36,6 +36,16 @@ pub use unsupported::*;
 #[cfg(target_os = "macos")]
 pub mod hook_safe_io;
 
+/// The `auto_background` takeover's spawn-time interposition: an agent's
+/// command spawn rewritten into `ah-command-relay` (Agent Notification Channel
+/// M11 phase 2b).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod command_relay;
+/// The exec-time veto: the last moment at which a destructive command can
+/// still be stopped (Agent Safety Prompts M-S2).
+/// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod exec_veto;
 /// Process-scoped TCP connect redirection.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod net_redirect;

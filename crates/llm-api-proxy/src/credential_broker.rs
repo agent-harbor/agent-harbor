@@ -160,6 +160,30 @@ impl BrokerEndpoint {
 // ---------------------------------------------------------------------------
 // The launch gate
 // ---------------------------------------------------------------------------
+//
+// # The gate's platform scope, stated rather than left to be found
+//
+// Every quantity this gate decides on is a Linux one. TPWI's third-party grant
+// credential isolation profile is written in `ptrace`, `/proc/$PID/{mem,environ}`,
+// `CAP_SYS_PTRACE` and yama-ptrace-scope, and the three readers here are
+// `/proc`-based: the broker's real uid, its dumpable state
+// (`/proc/<pid>/environ`'s owner) and its `RLIMIT_CORE` soft limit
+// (`/proc/<pid>/limits`).
+//
+// Off Linux all three take their fail-safe branch, so the gate REFUSES rather
+// than admitting anything it cannot verify -- which is the correct behaviour and
+// not a defect. What it cannot do is say why in the kernel's terms: a macOS
+// launch is refused `broker_gate_handshake_unreadable` where the decision table
+// expects `broker_colocated_with_agent`.
+//
+// Closing that gap is not a matter of porting the readers. macOS has no
+// equivalent of another process's `PR_SET_DUMPABLE` state, and no API to read
+// another process's `RLIMIT_CORE` at all; only the pid-to-real-uid reader has an
+// analogue (`proc_bsdshortinfo`'s `pbsi_ruid`). Supplying that one alone would
+// change the refusal's id without making the broker usable, so it is left
+// undone deliberately. The tests for these readers are `cfg(target_os = "linux")`
+// for the same reason: a fail-safe branch carries no information about the
+// property each one is asserting.
 
 /// Why a launch may not be served.
 ///
@@ -1099,6 +1123,10 @@ mod tests {
     /// The pid/uid reader reads the uid from `/proc`, agreeing with `getuid` for
     /// this process — the premise the launcher's isolation profile rests on,
     /// asserted rather than assumed.
+    ///
+    /// Linux only: the reader IS `/proc`, and so is the profile it is a premise
+    /// for (see the module's note on the gate's platform scope).
+    #[cfg(target_os = "linux")]
     #[test]
     fn t_the_pid_and_uid_reader_reads_the_kernel() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1153,11 +1181,16 @@ mod tests {
         assert!(!forward_to_provider("host"));
     }
 
+    // Only the `cfg(target_os = "linux")` sweeps below call these, so on every
+    // other target they are dead code and the workspace's `-D warnings` clippy
+    // hook refuses the build. The gate matches their callers'.
+    #[cfg(target_os = "linux")]
     fn trusted() -> ah_config_types::session_trust::SessionTrustClass {
         ah_config_types::session_trust::SessionTrustClass::for_session(
             ah_config_types::session_trust::ThirdPartyGrantPresence::Absent,
         )
     }
+    #[cfg(target_os = "linux")]
     fn third_party() -> ah_config_types::session_trust::SessionTrustClass {
         ah_config_types::session_trust::SessionTrustClass::for_session(
             ah_config_types::session_trust::ThirdPartyGrantPresence::Present,
@@ -1174,6 +1207,13 @@ mod tests {
     /// **same-uid handshake directory under a grant**: a broker at this process's
     /// own uid must be refused, which is what makes the positive row in the
     /// namespace test about the uid rather than about the directory existing.
+    ///
+    /// Linux only: the table's expected *reasons* are the kernel-level ones, and
+    /// off Linux every row that needs a broker uid refuses earlier with
+    /// `broker_gate_handshake_unreadable` instead — the gate still refuses, it
+    /// just cannot say why in the kernel's terms (see the module's note on the
+    /// gate's platform scope).
+    #[cfg(target_os = "linux")]
     #[test]
     fn t_the_broker_gate_decision_table_is_swept() {
         #[derive(Debug, Eq, PartialEq)]
@@ -1316,6 +1356,11 @@ mod tests {
     /// Every gate refusal arm is reachable, and each one's `Display` names its own
     /// id — a refusal whose rendering is wrong is as much a defect as one that never
     /// fires.
+    ///
+    /// Linux only, for the same reason as the decision-table sweep: the arms that
+    /// delegate their id to an `IsolationRefusal` are unreachable where the uid
+    /// behind that refusal cannot be read.
+    #[cfg(target_os = "linux")]
     #[test]
     fn t_every_gate_refusal_renders_its_own_id() {
         let scratch = tempfile::tempdir().expect("tempdir");
@@ -1416,6 +1461,12 @@ mod tests {
     /// `an_unhardened_process_starts_dumpable` asserts in the broker crate) against
     /// the same pid with a **different** uid claimed, which must read as
     /// not-dumpable because the `/proc` entry is not owned by that uid.
+    ///
+    /// Linux only: the one-variable pair is two readings of `/proc/<pid>/environ`,
+    /// and where that path does not exist both readings take the fail-safe branch,
+    /// so the pair carries no information about which pid was named. macOS has no
+    /// equivalent at all — there is no API for another process's dumpable state.
+    #[cfg(target_os = "linux")]
     #[test]
     fn t_the_broker_dumpable_reader_is_about_the_named_pid() {
         let me = ah_credential_broker::Pid(std::process::id());
@@ -1446,6 +1497,11 @@ mod tests {
     /// reading `core_dumps_disabled()`, which answers for the **calling** process,
     /// and the launcher's own soft limit is whatever the invoking shell left it at.
     /// The assertion below is the one-variable pair that makes the fix checkable.
+    ///
+    /// Linux only: the reader is `/proc/<pid>/limits`, and no other platform has a
+    /// way to read another process's `RLIMIT_CORE` — which is why the fail-safe
+    /// direction, not a second implementation, is what answers off Linux.
+    #[cfg(target_os = "linux")]
     #[test]
     fn t_the_broker_core_dump_reader_is_about_the_named_pid() {
         let me = ah_credential_broker::Pid(std::process::id());
@@ -1774,6 +1830,223 @@ mod tests {
             !fixture.upstream.all_seen().iter().any(|account| account == PERSONAL),
             "personal-unrestricted's token was sent upstream ({})",
             log.path
+        );
+    }
+
+    /// SDS7 (`specs/Sensitive-Data-Sources.md` § "Session availability",
+    /// condition 3): once the session row records a data-source read whose
+    /// source allows only `company-a-primary`, the runtime switcher never
+    /// moves the session to `company-a-backup`, although its repository
+    /// policy permits both and the backup is healthy. The proxy reads the
+    /// governing set from the row before deciding, so a far-off limit parks
+    /// the session on its own account and the backup's token never reaches
+    /// the provider.
+    ///
+    /// The negative control is a second session with the same repository
+    /// policy and the same limit but no data-source read: it switches to the
+    /// backup. The session row itself refuses a switch outside the governing
+    /// set whoever asks (`SessionAccountLedger::record_switch`), which is the
+    /// backstop when a read lands between the proxy's refresh and its switch;
+    /// [`crate::rate_limit_wait::is_data_source_policy_refusal`] tells that
+    /// refusal apart from a write failure.
+    ///
+    /// The reader **parks** on its account (a `ParkDormant` wait-out), which
+    /// only the refresh produces: without it the switcher would pick the
+    /// backup, the row would refuse the switch, and the request would fail
+    /// with no park. A third session whose governing set cannot be read (its
+    /// column does not decode) is not switched either: an unread set cannot
+    /// vouch for the backup, so the request fails closed. Nor is a fourth,
+    /// whose set reads but whose row then rejects the switch's write (a
+    /// SQLite trigger stands in for a failing database): the row never checked
+    /// the backup.
+    ///
+    /// Mock justification: the upstream provider is a loopback server (the
+    /// RAR5 fixture) because a real provider cannot be made to answer 429 on
+    /// demand; the proxy, the session registry and the credential registry
+    /// are the production ones.
+    #[tokio::test]
+    async fn test_a_data_source_read_confines_the_runtime_switcher() {
+        use crate::rate_limit_wait::{
+            SessionAccountLedger, is_data_source_policy_refusal, unix_now_ms,
+        };
+        use ah_domain_types::{AccountLineageReason, DataSourceGovernance, RateLimitWaitMode};
+        use ah_local_db::{SessionEventStore, SessionStore, TenantContext};
+        use ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC as CODEC;
+        use rar5::*;
+
+        const READER: &str = "sds7-reader-session";
+        const CONTROL: &str = "sds7-control-session";
+        const UNREADABLE: &str = "sds7-unreadable-session";
+        const UNWRITABLE: &str = "sds7-unwritable-session";
+        let fixture = Fixture::new().await;
+        let log = &fixture.log;
+        let tenant = TenantContext::default();
+        let store = SessionStore::for_database(&fixture.database, &tenant);
+        let events = SessionEventStore::for_database(&fixture.database, tenant.org_id().as_str());
+        let permitted = || Some(vec![PRIMARY.to_string(), BACKUP.to_string()]);
+        for session in [READER, CONTROL, UNREADABLE, UNWRITABLE] {
+            fixture.create_session(session, &[PRIMARY, BACKUP]).await;
+        }
+        let reader_key = fixture.prepare(READER, permitted(), permitted()).await;
+        let control_key = fixture.prepare(CONTROL, permitted(), permitted()).await;
+        let unreadable_key = fixture.prepare(UNREADABLE, permitted(), permitted()).await;
+        let unwritable_key = fixture.prepare(UNWRITABLE, permitted(), permitted()).await;
+
+        // The daemon records the read under the row lock
+        // (`ah_rest_server::data_access`); the source allows only the primary.
+        let governance = DataSourceGovernance {
+            source: "llm-chat-history".to_string(),
+            allowed_providers: None,
+            allowed_accounts: Some(vec![format!("claude:{PRIMARY}")]),
+        };
+        assert!(store.record_data_source_read(READER, &governance).await.unwrap());
+
+        let far_limit = |now_s: u64| {
+            limit_429(&[
+                ("5h", "allowed", now_s + 3600),
+                ("7d", "rejected", now_s + 3 * 86_400),
+            ])
+        };
+        fixture.upstream.script(PRIMARY, far_limit(unix_now_ms() / 1000));
+        let response = fixture.turn(&reader_key).await;
+        log.line(format!("reader: status {}", response.status));
+        assert_ne!(response.status, 200, "{}", log.path);
+        assert_eq!(fixture.upstream.take_seen(), vec![PRIMARY], "{}", log.path);
+        let record = store.get(READER).await.unwrap().unwrap();
+        assert_eq!(
+            record.associated_account.as_deref(),
+            Some(PRIMARY),
+            "{}",
+            log.path
+        );
+        assert_eq!(record.governing_data_sources, vec![governance.clone()]);
+        // It parked: the refresh left the switcher no permitted alternate.
+        assert_eq!(response.status, 429, "{}", log.path);
+        assert_eq!(record.status, "paused", "{}", log.path);
+        let wait = ah_local_db::active_rate_limit_wait(&events, CODEC, READER)
+            .await
+            .unwrap()
+            .expect("the reader parks on its own account");
+        assert_eq!(
+            (wait.account.as_str(), wait.mode),
+            (PRIMARY, RateLimitWaitMode::ParkDormant),
+            "{}",
+            log.path
+        );
+
+        // Negative control: the same limit without a read switches.
+        fixture.upstream.script(PRIMARY, far_limit(unix_now_ms() / 1000));
+        let response = fixture.turn(&control_key).await;
+        log.line(format!("control: status {}", response.status));
+        assert_eq!(response.status, 200, "{}", log.path);
+        assert_eq!(
+            fixture.upstream.take_seen(),
+            vec![PRIMARY, BACKUP],
+            "{}",
+            log.path
+        );
+        assert_eq!(
+            store.get(CONTROL).await.unwrap().unwrap().associated_account.as_deref(),
+            Some(BACKUP)
+        );
+
+        // A governing set that cannot be read: the proxy cannot check the
+        // backup against it, so it does not switch (before SDS7's fail-closed
+        // rule it switched and served the turn from the backup).
+        sqlx::query("UPDATE sessions SET governing_data_sources = ? WHERE id = ?")
+            .bind("not a governing set")
+            .bind(UNREADABLE)
+            .execute(fixture.database.pool())
+            .await
+            .expect("corrupt the column");
+        fixture.upstream.script(PRIMARY, far_limit(unix_now_ms() / 1000));
+        let refused = fixture.try_turn(&unreadable_key).await;
+        log.line(format!("unreadable: {refused:?}"));
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::error::Error::CredentialsExhausted { message, .. })
+                    if message.contains("governing set could not be read")
+            ),
+            "{refused:?} ({})",
+            log.path
+        );
+        assert_eq!(
+            fixture.upstream.take_seen(),
+            vec![PRIMARY],
+            "the backup's token never reaches the provider ({})",
+            log.path
+        );
+        let bound: String =
+            sqlx::query_scalar("SELECT associated_account FROM sessions WHERE id = ?")
+                .bind(UNREADABLE)
+                .fetch_one(fixture.database.pool())
+                .await
+                .expect("the row");
+        assert_eq!(bound, PRIMARY, "{}", log.path);
+
+        // A switch the row cannot record: the set reads, the write fails.
+        sqlx::query(&format!(
+            "CREATE TRIGGER sds7_unwritable BEFORE UPDATE OF associated_account ON sessions \
+             WHEN OLD.id = '{UNWRITABLE}' BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END"
+        ))
+        .execute(fixture.database.pool())
+        .await
+        .expect("install the failing-write trigger");
+        fixture.upstream.script(PRIMARY, far_limit(unix_now_ms() / 1000));
+        let refused = fixture.try_turn(&unwritable_key).await;
+        log.line(format!("unwritable: {refused:?}"));
+        assert!(
+            matches!(
+                &refused,
+                Err(crate::error::Error::CredentialsExhausted { message, .. })
+                    if message.contains("could not be recorded")
+            ),
+            "{refused:?} ({})",
+            log.path
+        );
+        assert_eq!(
+            fixture.upstream.take_seen(),
+            vec![PRIMARY],
+            "the backup's token never reaches the provider ({})",
+            log.path
+        );
+        assert_eq!(
+            store.get(UNWRITABLE).await.unwrap().unwrap().associated_account.as_deref(),
+            Some(PRIMARY),
+            "{}",
+            log.path
+        );
+
+        // The row's own refusal, whoever asks, and how the proxy tells it apart.
+        let ledger = SessionAccountLedger::with_database(
+            fixture.database.clone(),
+            tenant.clone(),
+            READER.into(),
+        );
+        let refused = ledger
+            .record_switch(
+                BACKUP,
+                Some("anthropic"),
+                AccountLineageReason::RateLimit,
+                unix_now_ms(),
+            )
+            .await
+            .expect_err("the governing set refuses the backup");
+        assert!(is_data_source_policy_refusal(&refused), "{refused:#}");
+        let unknown = SessionAccountLedger::with_database(
+            fixture.database.clone(),
+            tenant,
+            "no-such-session".into(),
+        )
+        .record_switch(BACKUP, None, AccountLineageReason::RateLimit, unix_now_ms())
+        .await
+        .expect_err("an unknown session");
+        assert!(!is_data_source_policy_refusal(&unknown), "{unknown:#}");
+        assert_eq!(
+            store.get(READER).await.unwrap().unwrap().associated_account.as_deref(),
+            Some(PRIMARY),
+            "a refused switch changes nothing"
         );
     }
 
@@ -2118,6 +2391,9 @@ mod tests {
                             provider: Some("anthropic".to_string()),
                             permitted_accounts: binding_permits,
                             preferred_accounts: Vec::new(),
+                            device_id: None,
+                            governing_data_sources: Vec::new(),
+                            breakage_outbox: None,
                         }),
                     )
                     .await
@@ -2127,6 +2403,11 @@ mod tests {
 
             /// One agent turn through the proxy.
             pub async fn turn(&self, api_key: &str) -> ProxyResponse {
+                self.try_turn(api_key).await.unwrap()
+            }
+
+            /// One agent turn through the proxy, for a turn that may fail.
+            pub async fn try_turn(&self, api_key: &str) -> crate::error::Result<ProxyResponse> {
                 self.proxy
                     .proxy_request(ProxyRequest {
                         client_format: ApiFormat::Anthropic,
@@ -2144,7 +2425,6 @@ mod tests {
                         streaming: false,
                     })
                     .await
-                    .unwrap()
             }
 
             /// The alternates the session currently has loaded.

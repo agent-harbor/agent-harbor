@@ -2142,6 +2142,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn hosted_create_user_stores_argon2id_phc_and_verifies_passwords() {
         let store = HostedPlatformStore::new();
         let user = store
@@ -2385,6 +2386,13 @@ pub struct AppState {
     /// catalog (the endpoint then serves its ordinary local/fleet frame).
     pub multi_server_tray: Option<Arc<MultiServerSubscriber>>,
 
+    /// Told the refreshed catalog by the `servers` config-reload subsystem
+    /// (Federated-Remote-Daemon M1). The resident daemon installs its upstream
+    /// connection pool here; when set, the pool (not
+    /// [`Self::multi_server_tray`]'s own subscriptions) owns the connection to
+    /// each server and feeds the tray aggregator. `None` on a plain server.
+    pub servers_catalog_observer: Option<Arc<dyn crate::connected_servers::ServersCatalogObserver>>,
+
     /// In-memory registry of task-associated context files declared at
     /// task creation time. Populated by `POST /api/v1/tasks` whenever
     /// the request body includes `taskContextFiles`, and read by the
@@ -2410,6 +2418,15 @@ pub struct AppState {
     /// Signer/verifier for task-scoped Manager SDK credentials.
     pub sdk_tokens: Arc<SdkTokenIssuer>,
 
+    /// The daemon's UI credentials (WebUI login codes and sessions, the
+    /// Electron GUI's token), minted only over the control socket and checked
+    /// by `crate::data_auth` on data endpoints (SDS5).
+    pub ui_auth: Arc<crate::data_auth::UiAuth>,
+
+    /// Step-up grants, read budgets, masking and audit of data-endpoint reads
+    /// (`crate::data_access`, SDS6).
+    pub data_access: Arc<crate::data_access::DataAccess>,
+
     /// Tenant-scoped in-memory editor window focus broker.
     pub editor_windows: Arc<EditorWindowRegistry>,
 
@@ -2421,6 +2438,14 @@ pub struct AppState {
     /// process starts, credential release, subscriptions), shared with the task
     /// executor. See [`crate::side_effects`].
     pub side_effects: Arc<crate::side_effects::SideEffectCounters>,
+
+    /// Every session's prompt-cache warmth estimate
+    /// (`specs/Inbox-Prioritization.md` § "Where it lives"): `cacheWarmth` on
+    /// session list and detail responses and the `cache_warmth` SSE event.
+    /// The production dependencies wire it to the session store's events, the
+    /// database's learned-lifetime samples and account plan states; the
+    /// default tracker estimates only from what list and detail reads hand it.
+    pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
 
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,
@@ -3362,8 +3387,20 @@ pub fn unconfigured_chat_history_keys() -> Arc<dyn ah_local_db::ChatHistoryKeySo
 /// The production chat history key source for `storage`: the OS credential
 /// store first, a `0600` key file only on Linux when configured or when no
 /// Secret Service exists, never a fallback key.
+///
+/// The daemon may let the store ask the user: it runs in the user's login
+/// session and serves the GUI, so after an update of an ad-hoc-signed build
+/// the macOS Keychain's "allow this build" dialog appears on the user's
+/// display, and answering it once is the only way the daemon's build gets on
+/// the item's access list. A request still waits at most the bounded prompt
+/// wait, and concurrent requests share one dialog
+/// (`specs/Encrypted-Chat-History-Database.md` § "Keystore prompts and
+/// updates").
 pub fn production_chat_history_keys(
     storage: ah_local_db::ChatHistoryKeyStorage,
 ) -> Arc<dyn ah_local_db::ChatHistoryKeySource> {
-    Arc::new(ah_local_db::ChatHistoryMasterKeyLoader::new(storage))
+    Arc::new(
+        ah_local_db::ChatHistoryMasterKeyLoader::new(storage)
+            .with_interaction(ah_local_db::KeystoreInteraction::Allowed),
+    )
 }

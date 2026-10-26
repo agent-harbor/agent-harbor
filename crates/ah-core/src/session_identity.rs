@@ -287,7 +287,7 @@ impl ServiceAccount {
 /// resolved TARGET is. They are different questions and both have to be
 /// answered: `agent-session-user = "root"` on a root-running Unix daemon makes
 /// [`crate::session_identity`]'s Windows guard irrelevant and
-/// `should_drop_to_agent` return "no drop needed" — because the uids match —
+/// the Unix privilege drop decide "no drop needed" — because the uids match —
 /// and the agent then runs as root with no wrapper and no diagnostic.
 ///
 /// Account names have no lattice ordering ("is `alice` less privileged than
@@ -465,6 +465,24 @@ pub enum SessionIdentityError {
         /// What kind of principal it turned out to be.
         principal: PrivilegedPrincipal,
     },
+    /// The configured account is the executor daemon's own, or one that can
+    /// read or control what only the daemon may: its identity key (the SVID
+    /// private key), its enrollment registry, its control socket.
+    ///
+    /// Unconditional, like [`Self::PrivilegedIdentityRefused`] and for the
+    /// same reason: `agent-session-user` is settable from a repository's own
+    /// `.agents/config.toml`, and an agent running as such an account can read
+    /// the daemon's identity by absolute path from any workspace
+    /// (`specs/Executor-Enrollment.md` §2.3.3).
+    DaemonEquivalentIdentityRefused {
+        /// The account name that was configured.
+        user: String,
+        /// Which precedence step produced it.
+        source: SessionIdentitySource,
+        /// What makes it equivalent to the daemon: "it is the account this
+        /// executor daemon runs as", "it can read '<path>'", ….
+        reason: String,
+    },
     /// A resolved user cannot read the workspace it was asked to work
     /// in. Names both the user and the path, per M13's deliverable.
     WorkspaceUnreadable {
@@ -510,6 +528,22 @@ impl fmt::Display for SessionIdentityError {
                  system or user scope on any host that clones untrusted repositories; see \
                  specs/Configuration.md 'Agent session identity'.",
                 principal.explanation(),
+                source.tag(),
+                source.explanation()
+            ),
+            SessionIdentityError::DaemonEquivalentIdentityRefused {
+                user,
+                source,
+                reason,
+            } => write!(
+                f,
+                "M13: refusing to run an agent session as '{user}': {reason}. An agent \
+                 session never runs as the executor daemon's own account, or as one that \
+                 can read or control what only the daemon may (its identity key, its \
+                 enrollment registry, its control socket): such an agent could read the \
+                 executor's identity by absolute path from any workspace. The identity \
+                 came from source '{}' ({}). Name an ordinary, unprivileged account \
+                 instead; see specs/Executor-Enrollment.md §2.3.3.",
                 source.tag(),
                 source.explanation()
             ),
@@ -691,6 +725,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sources_are_ordered_by_decreasing_certainty() {
         assert!(SessionIdentitySource::Configured < SessionIdentitySource::LocalRequester);
         assert!(
@@ -699,6 +734,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_the_workspace_inference_is_flagged_as_a_guess() {
         assert!(!SessionIdentitySource::Configured.is_inference());
         assert!(!SessionIdentitySource::LocalRequester.is_inference());
@@ -710,6 +746,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn source_tags_are_stable() {
         assert_eq!(SessionIdentitySource::Configured.tag(), "configured");
         assert_eq!(
@@ -723,6 +760,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn record_line_names_both_the_user_and_the_step() {
         let identity = ResolvedSessionIdentity::new(
             "alice",
@@ -742,6 +780,7 @@ mod tests {
     /// agent spawn passes through, so a NEW call site is covered the
     /// moment it exists.
     #[test]
+    #[serial_test::parallel(env)]
     fn service_token_without_a_resolved_identity_is_refused() {
         for account in [
             ServiceAccount::LocalSystem,
@@ -767,6 +806,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_resolved_identity_passes_the_guard_even_under_a_service_token() {
         let identity = SpawnIdentity::RunAs(ResolvedSessionIdentity::new(
             "alice",
@@ -781,6 +821,7 @@ mod tests {
     /// the "Unix path keeps behaving exactly as it does today"
     /// deliverable, and the reason developer-run `ah task` is unaffected.
     #[test]
+    #[serial_test::parallel(env)]
     fn inheriting_the_caller_token_is_fine_when_the_caller_is_not_a_service() {
         guard_agent_spawn_with(
             &SpawnIdentity::InheritCallerToken,
@@ -791,6 +832,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn well_known_rids_map_to_the_three_service_accounts() {
         assert_eq!(
             ServiceAccount::from_well_known_rid(18),
@@ -818,6 +860,7 @@ mod tests {
     /// "not a service" — otherwise this guard would break every existing
     /// spawn.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_test_process_is_not_a_service_account() {
         assert_eq!(
             service_account_kind(),
@@ -832,6 +875,7 @@ mod tests {
     /// would be a way to *disable* the guard, which is the one thing it
     /// must never be.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_force_override_can_only_tighten_never_relax() {
         // A real service account is returned unchanged whatever the
         // variable says — including when it says nothing.
@@ -869,6 +913,7 @@ mod tests {
     /// NOT be closed, which is the other half of the same bug class.
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_service_account_probe_leaks_no_handles() {
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
@@ -900,6 +945,7 @@ mod tests {
     /// A list that only knew `NT AUTHORITY\SYSTEM` would be walked around by
     /// writing `system`, `SYSTEM`, `nt authority/system` or the SID.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_service_accounts_are_refused_however_they_are_spelled() {
         for spelling in [
             "SYSTEM",
@@ -926,6 +972,7 @@ mod tests {
 
     /// The Unix superuser, and the group names identity source 3 produces.
     #[test]
+    #[serial_test::parallel(env)]
     fn root_and_the_well_known_groups_are_refused() {
         for spelling in ["root", "ROOT", "  root  "] {
             assert_eq!(
@@ -957,6 +1004,7 @@ mod tests {
     /// machine's administrator — and would be a judgement configuration cannot
     /// make. Only names that are never a correct answer are refused.
     #[test]
+    #[serial_test::parallel(env)]
     fn ordinary_accounts_including_named_administrators_are_not_refused() {
         for name in [
             "alice",
@@ -980,6 +1028,7 @@ mod tests {
     /// The diagnostic has to name the account, the category, the precedence
     /// step it came from, and the fact that it cannot be switched off.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_privileged_refusal_diagnostic_says_what_happened_and_that_it_is_unconditional() {
         let err = SessionIdentityError::PrivilegedIdentityRefused {
             user: "root".to_string(),
@@ -995,6 +1044,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_unreadable_diagnostic_names_the_user_and_the_path() {
         let err = SessionIdentityError::WorkspaceUnreadable {
             user: "alice".into(),

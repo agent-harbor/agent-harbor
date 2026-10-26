@@ -39,11 +39,13 @@
 //!     the hook's ([`HOOK_READER`], at most [`MAX_EVENTS_PER_DELIVERY`] per
 //!     drain), the `proxy-inject` reader of the Active Proxy note (M5), whose
 //!     transparent-capture proxy runs in the sandbox with the agent and is denied
-//!     the same write, or the session's own `ah agent monitor`
+//!     the same write, the session's own `ah agent monitor`
 //!     ([`DrainReader::Monitor`]), which records its presence and its deliveries
-//!     through it so the note never delivers what the monitor streams. `ah
-//!     sandbox` hosts one endpoint of each for a declared session; `ah agent
-//!     start` binds the ones its session needs.
+//!     through it so the note never delivers what the monitor streams, or the
+//!     `tui-inject` reader of TUI injection (M6, [`DrainReader::TuiInject`]),
+//!     for a recorder that runs inside the sandbox. `ah sandbox` hosts one
+//!     endpoint of each for a declared session; `ah agent start` binds the ones
+//!     its session needs.
 //!
 //! A request ([`DrainRequest`]) carries only the protocol version, the phase and
 //! the positions that phase moves, and `deny_unknown_fields` refuses any key
@@ -99,12 +101,16 @@
 use std::path::{Path, PathBuf};
 
 use ah_agents::notification_capability::{HOOK_READER, HookNotice, MAX_EVENTS_PER_DELIVERY};
+use ah_domain_types::notification_readers::{HOOK_FLOORS, PROXY_INJECT_FLOORS, TUI_INJECT_FLOORS};
 use ah_domain_types::proxy_note::{MAX_EVENTS_PER_NOTE, PROXY_INJECT_READER};
-use ah_notification_routing::drain_endpoint::notice_of;
-use ah_notification_routing::{
-    AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, MONITOR_DELIVERED_READER,
-    MONITOR_READER, MonitorPresence, NotificationStore, SqliteAgentSessionRecords,
+use ah_domain_types::tui_inject::{
+    AGENT_INJECTING_READERS, MAX_EVENTS_PER_INJECTION, TUI_INJECT_READER,
 };
+use ah_notification_routing::drain_endpoint::notice_of;
+// A session's queue, resolved within its organization: the lookup every
+// reader shares.
+use ah_notification_routing::SessionQueueLookup as SessionQueue;
+use ah_notification_routing::{AgentEventQueue, MONITOR_READER, MonitorPresence};
 use anyhow::{Context, Result};
 use std::sync::{Arc, Mutex};
 
@@ -131,6 +137,11 @@ pub enum DrainReader {
     /// presence and, before every write, how far it is about to deliver
     /// ([`MonitorPresence`]), so the Active Proxy note sees it (M5).
     Monitor,
+    /// The `tui-inject` reader: TUI injection (M6), when the recorder that
+    /// types the session's events into its agent runs inside a sandbox that
+    /// denies it the database write. It speaks the same two phases as the
+    /// note's.
+    TuiInject,
 }
 
 impl DrainReader {
@@ -142,6 +153,28 @@ impl DrainReader {
             Self::Hook => HOOK_READER,
             Self::ProxyInject => PROXY_INJECT_READER,
             Self::Monitor => MONITOR_READER,
+            Self::TuiInject => TUI_INJECT_READER,
+        }
+    }
+
+    /// Whether the reader claims in two phases (peek, claim, release) rather
+    /// than draining in one shot.
+    #[must_use]
+    pub fn is_two_phase(self) -> bool {
+        matches!(self, Self::ProxyInject | Self::TuiInject)
+    }
+
+    /// The readers whose deliveries the reader's batch skips
+    /// (`ah_domain_types::notification_readers`). For a two-phase reader they
+    /// also refuse its claim once they have moved past the batch's start; the
+    /// hook's drain only starts after them. Empty for the monitor.
+    #[must_use]
+    pub fn floors(self) -> &'static [&'static str] {
+        match self {
+            Self::ProxyInject => &PROXY_INJECT_FLOORS,
+            Self::TuiInject => &TUI_INJECT_FLOORS,
+            Self::Hook => &HOOK_FLOORS,
+            Self::Monitor => &[],
         }
     }
 
@@ -153,6 +186,7 @@ impl DrainReader {
             Self::Hook => MAX_EVENTS_PER_DELIVERY,
             Self::ProxyInject => MAX_EVENTS_PER_NOTE,
             Self::Monitor => 0,
+            Self::TuiInject => MAX_EVENTS_PER_INJECTION,
         }
     }
 
@@ -164,6 +198,7 @@ impl DrainReader {
             Self::Hook => ENV_NOTIFICATION_DRAIN_SOCKET,
             Self::ProxyInject => ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
             Self::Monitor => ENV_NOTIFICATION_MONITOR_SOCKET,
+            Self::TuiInject => ENV_NOTIFICATION_TUI_DRAIN_SOCKET,
         }
     }
 }
@@ -226,10 +261,11 @@ pub async fn drain_session_queue_for(
         SessionQueue::NoSuchSession => return Ok(QueueDrain::NoSuchSession),
     };
     let drained = queue
-        .drain_for_reader(
+        .drain_for_reader_above(
             &target.org_id,
             &target.session_id,
             reader.name(),
+            reader.floors(),
             reader.batch(),
         )
         .await
@@ -317,54 +353,13 @@ pub async fn database_accepts_writes(database: &Path) -> bool {
     }
 }
 
-/// A session's queue, resolved within its organization.
-enum SessionQueue {
-    NoDatabase,
-    NoSuchSession,
-    Found {
-        queue: AgentEventQueue,
-        target: ah_notification_routing::ResolvedAgentSession,
-        /// The store's pool, for the monitor's presence rows.
-        pool: sqlx::SqlitePool,
-    },
-}
-
-/// Open the store at `database` and resolve `session_id` within `org_id`:
-/// the one resolution every drain and every phase of a two-phase claim uses.
+/// [`ah_notification_routing::open_session_queue`], as an `anyhow` result.
 async fn open_session_queue(
     database: &Path,
     org_id: &str,
     session_id: &str,
 ) -> Result<SessionQueue> {
-    if !database.exists() {
-        return Ok(SessionQueue::NoDatabase);
-    }
-    // `open_at_url` migrates idempotently, as the producers' path does
-    // (`session_progress`): the drain writes its cursor, so it may be the first
-    // writer on a database a pre-0004 binary created. The file exists (checked
-    // above), so nothing is conjured.
-    let store = NotificationStore::open_at_url(&format!("sqlite:{}", database.display()))
-        .await
-        .with_context(|| {
-            format!(
-                "could not open the notification store at {}",
-                database.display()
-            )
-        })?;
-    let records = SqliteAgentSessionRecords::new(store.pool().clone());
-    let Some(target) = records
-        .resolve_within_org(org_id, session_id)
-        .await
-        .context("could not resolve the session record")?
-    else {
-        return Ok(SessionQueue::NoSuchSession);
-    };
-    // A reader appends nothing; an empty allowlist makes that structural.
-    Ok(SessionQueue::Found {
-        queue: AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new()),
-        target,
-        pool: store.pool().clone(),
-    })
+    Ok(ah_notification_routing::open_session_queue(database, org_id, session_id).await?)
 }
 
 /// Everything one endpoint is scoped to, fixed when it is bound.
@@ -472,21 +467,39 @@ impl NotificationDrainScope {
                         .to_string(),
                 );
             }
-            (DrainReader::ProxyInject, Some(DrainOp::Peek), None, None, None) => {
+            (
+                DrainReader::ProxyInject | DrainReader::TuiInject,
+                Some(DrainOp::Peek),
+                None,
+                None,
+                None,
+            ) => {
                 return self.peek().await.unwrap_or_else(&refuse);
             }
-            (DrainReader::ProxyInject, Some(DrainOp::Claim), Some(from), Some(to), None) => {
+            (
+                DrainReader::ProxyInject | DrainReader::TuiInject,
+                Some(DrainOp::Claim),
+                Some(from),
+                Some(to),
+                None,
+            ) => {
                 return self.claim(from, to).await.unwrap_or_else(&refuse);
             }
-            (DrainReader::ProxyInject, Some(DrainOp::Release), Some(from), Some(to), None) => {
+            (
+                DrainReader::ProxyInject | DrainReader::TuiInject,
+                Some(DrainOp::Release),
+                Some(from),
+                Some(to),
+                None,
+            ) => {
                 return self.release(from, to).await.unwrap_or_else(&refuse);
             }
-            (DrainReader::ProxyInject, ..) => {
-                return refuse(
-                    "the proxy note's endpoint admits a peek, or a claim or release naming both \
-                     positions"
-                        .to_string(),
-                );
+            (DrainReader::ProxyInject | DrainReader::TuiInject, ..) => {
+                return refuse(format!(
+                    "the {} reader's endpoint admits a peek, or a claim or release naming both \
+                     positions",
+                    self.reader.name()
+                ));
             }
             (DrainReader::Monitor, Some(DrainOp::Heartbeat), None, None, Some(through)) => {
                 return self.monitor_heartbeat(through).await.unwrap_or_else(&refuse);
@@ -497,10 +510,13 @@ impl NotificationDrainScope {
             (DrainReader::Monitor, Some(DrainOp::Withdraw), None, None, None) => {
                 return self.monitor_withdraw().await.unwrap_or_else(&refuse);
             }
+            (DrainReader::Monitor, Some(DrainOp::Read), None, None, Some(through)) => {
+                return self.monitor_read(through).await.unwrap_or_else(&refuse);
+            }
             (DrainReader::Monitor, ..) => {
                 return refuse(
-                    "the monitor's endpoint admits a heartbeat or a delivery record naming the \
-                     position it is through, or a withdrawal"
+                    "the monitor's endpoint admits a heartbeat, a delivery record or a read \
+                     naming the position it is through, or a withdrawal"
                         .to_string(),
                 );
             }
@@ -585,7 +601,7 @@ impl NotificationDrainScope {
                 &target.org_id,
                 &target.session_id,
                 self.reader.name(),
-                &[MONITOR_DELIVERED_READER],
+                self.reader.floors(),
                 self.reader.batch(),
             )
             .await
@@ -631,8 +647,17 @@ impl NotificationDrainScope {
             });
         }
         let (queue, target, _) = self.queue().await?;
+        // The monitor's delivery row is checked by the claim itself; every
+        // other floor competes.
+        let competing: Vec<&str> = self
+            .reader
+            .floors()
+            .iter()
+            .copied()
+            .filter(|floor| *floor != ah_notification_routing::MONITOR_DELIVERED_READER)
+            .collect();
         let outcome = queue
-            .claim_unless_monitor_attached(
+            .claim_unless_delivered_elsewhere(
                 &target.org_id,
                 &target.session_id,
                 self.reader.name(),
@@ -641,6 +666,7 @@ impl NotificationDrainScope {
                     start: shown.start,
                     to,
                 },
+                &competing,
                 chrono::Utc::now(),
             )
             .await
@@ -747,17 +773,18 @@ impl NotificationDrainScope {
     }
 
     /// Record, before the session's own monitor writes out events `through`,
-    /// that it is about to, and answer with how far the Active Proxy note had
-    /// delivered — read in the same write transaction
-    /// (`MonitorPresence::record_delivery`), which is what keeps the two from
-    /// delivering one event twice.
+    /// that it is about to, and answer with how far the readers that write
+    /// into the same agent on the substrate's behalf — the Active Proxy note
+    /// and TUI injection — had delivered, read in the same write transaction
+    /// (`MonitorPresence::record_delivery_above`), which is what keeps them
+    /// from delivering one event twice.
     async fn monitor_record_delivery(&self, through: u64) -> Result<DrainResponse, String> {
         let (target, presence, through) = self.monitor_presence(through).await?;
         let note_position = presence
-            .record_delivery(
+            .record_delivery_above(
                 &target.org_id,
                 &target.session_id,
-                PROXY_INJECT_READER,
+                &AGENT_INJECTING_READERS,
                 through,
                 chrono::Utc::now(),
             )
@@ -773,6 +800,32 @@ impl NotificationDrainScope {
             "recorded the session's own monitor's delivery"
         );
         Ok(DrainResponse::MonitorRecorded { note_position })
+    }
+
+    /// The session's events after `through`, for its own monitor, which
+    /// cannot read the daemon database from inside its sandbox
+    /// (`ah_notification_routing::drain_endpoint`, "The monitor's stream").
+    ///
+    /// The session record — and with it the lifecycle — is read before the
+    /// events, as the monitor's database route reads them, so `ended` with
+    /// nothing remaining means every event appended before the end is in the
+    /// answer. Nothing is consumed or recorded: the monitor records each
+    /// delivery separately, before it writes it out.
+    async fn monitor_read(&self, through: u64) -> Result<DrainResponse, String> {
+        use ah_notification_routing::drain_endpoint::MAX_EVENTS_PER_MONITOR_READ;
+        let (queue, target, _) = self.queue().await?;
+        let mut events = queue
+            .read_from(&target.org_id, &target.session_id, through)
+            .await
+            .map_err(|error| format!("the session queue cannot be read: {error}"))?;
+        let remaining = events.len().saturating_sub(MAX_EVENTS_PER_MONITOR_READ);
+        events.truncate(MAX_EVENTS_PER_MONITOR_READ);
+        Ok(DrainResponse::MonitorEvents {
+            session_id: target.session_id,
+            ended: target.lifecycle.has_ended(),
+            events,
+            remaining,
+        })
     }
 
     /// Withdraw the session's own monitor's presence, when it exits.
@@ -914,6 +967,14 @@ pub const ENV_NOTIFICATION_PROXY_DRAIN_SOCKET: &str = "AH_NOTIFICATION_PROXY_DRA
 /// binds.
 pub const ENV_NOTIFICATION_MONITOR_SOCKET: &str = "AH_NOTIFICATION_MONITOR_SOCKET";
 
+/// The socket of a `tui-inject` drain endpoint an enclosing launcher bound
+/// outside the sandbox (M6), and the session every hand-off is scoped to.
+/// Defined beside the wire protocol, because the recorder that reads the
+/// first (`ah-tui`) does not depend on this crate.
+pub use ah_notification_routing::drain_endpoint::{
+    ENV_NOTIFICATION_DRAIN_SESSION_ID, ENV_NOTIFICATION_TUI_DRAIN_SOCKET,
+};
+
 /// The environment form of `ah sandbox --session-id`: the session a sandbox's
 /// workload is declared to run as. A name nothing exports ambiently, so its
 /// presence is always a declaration — a sandbox job's request sets it, and
@@ -921,11 +982,6 @@ pub const ENV_NOTIFICATION_MONITOR_SOCKET: &str = "AH_NOTIFICATION_MONITOR_SOCKE
 /// removes it from the workload and exports the session as `AH_SESSION_ID`
 /// instead.
 pub const ENV_SANDBOX_SESSION_ID: &str = "AH_SANDBOX_SESSION_ID";
-
-/// The session the endpoint in [`ENV_NOTIFICATION_DRAIN_SOCKET`] is scoped to.
-/// A launch reuses the endpoint only for a session of exactly this id; for any
-/// other the endpoint would drain the wrong queue, so it is ignored.
-pub const ENV_NOTIFICATION_DRAIN_SESSION_ID: &str = "AH_NOTIFICATION_DRAIN_SESSION_ID";
 
 /// The drain endpoint an enclosing launcher handed this process for
 /// `session_id`, if any: its socket, when [`ENV_NOTIFICATION_DRAIN_SESSION_ID`]
@@ -1029,6 +1085,7 @@ mod tests {
     /// @tag security
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn the_wire_request_admits_no_field_that_chooses_a_queue() {
         let admitted: DrainRequest =
             serde_json::from_str(r#"{"protocol":1}"#).expect("the documented shape must parse");
@@ -1066,6 +1123,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_write_probe_changes_nothing_and_holds_no_lock() {
         use sqlx::Connection as _;
         for journal in ["DELETE", "WAL"] {
@@ -1152,6 +1210,7 @@ mod tests {
     /// @tag unit
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_write_probe_tells_a_read_only_database_from_a_writable_one() {
         use std::os::unix::fs::PermissionsExt as _;
         let scratch = tempfile::tempdir().expect("tempdir");
@@ -1210,10 +1269,15 @@ mod tests {
     /// @tag security
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sandbox_job_never_takes_its_drain_scope_from_the_request_environment() {
         let job = ah_rest_server::sandbox_jobs::JOB_ID_ENV;
         let request_org = || "org-from-request".to_string();
-        let request_db = || Some(PathBuf::from("/request/chosen.sqlite"));
+        // Absolute on every platform (`ah_test_paths::platform_absolute`):
+        // the scope takes only an absolute database.
+        let request_database = ah_test_paths::platform_absolute("/request/chosen.sqlite");
+        let server_database = ah_test_paths::platform_absolute("/srv/ah/daemon.sqlite");
+        let request_db = || Some(PathBuf::from(&request_database));
 
         // Interactive, with a declared session: the caller's own environment
         // is its own authority for the organization and the database.
@@ -1228,10 +1292,7 @@ mod tests {
         .expect("an interactive launch with a declared session binds an endpoint");
         assert_eq!(interactive.session_id, "ses-1");
         assert_eq!(interactive.org_id, "org-from-request");
-        assert_eq!(
-            interactive.database,
-            PathBuf::from("/request/chosen.sqlite")
-        );
+        assert_eq!(interactive.database, PathBuf::from(&request_database));
 
         // An ambient `AH_SESSION_ID` (the enclosing agent's) is never a
         // declaration, interactively or in a job.
@@ -1244,7 +1305,7 @@ mod tests {
                     lookup(variables),
                     None,
                     Some("tenant-authenticated"),
-                    Some(Path::new("/srv/ah/daemon.sqlite")),
+                    Some(Path::new(&server_database)),
                     request_org,
                     request_db,
                 )
@@ -1273,13 +1334,13 @@ mod tests {
             lookup(&[(job, "sbj_1")]),
             Some("ses-1"),
             Some("tenant-authenticated"),
-            Some(Path::new("/srv/ah/daemon.sqlite")),
+            Some(Path::new(&server_database)),
             request_org,
             request_db,
         )
         .expect("a job with the server's scope binds an endpoint");
         assert_eq!(scoped.org_id, "tenant-authenticated");
-        assert_eq!(scoped.database, PathBuf::from("/srv/ah/daemon.sqlite"));
+        assert_eq!(scoped.database, PathBuf::from(&server_database));
         assert!(
             sandbox_drain_scope(
                 lookup(&[(job, "sbj_1")]),
@@ -1291,6 +1352,20 @@ mod tests {
             )
             .is_none(),
             "a relative database is not a scope"
+        );
+        // A rooted path without a drive is relative on Windows.
+        #[cfg(windows)]
+        assert!(
+            sandbox_drain_scope(
+                lookup(&[(job, "sbj_1")]),
+                Some("ses-1"),
+                Some("tenant-authenticated"),
+                Some(Path::new("/srv/ah/daemon.sqlite")),
+                request_org,
+                request_db,
+            )
+            .is_none(),
+            "a drive-relative database is not a scope"
         );
     }
 
@@ -1305,17 +1380,16 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn an_inherited_endpoint_is_reused_only_for_its_own_session() {
+        let socket = ah_test_paths::platform_absolute("/run/user/1/ah/drn-x/drain.sock");
         let handed = [
-            (
-                ENV_NOTIFICATION_DRAIN_SOCKET,
-                "/run/user/1/ah/drn-x/drain.sock",
-            ),
+            (ENV_NOTIFICATION_DRAIN_SOCKET, socket.as_str()),
             (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
         ];
         assert_eq!(
             inherited_endpoint("ses-1", lookup(&handed)),
-            Some(PathBuf::from("/run/user/1/ah/drn-x/drain.sock"))
+            Some(PathBuf::from(&socket))
         );
         assert_eq!(inherited_endpoint("ses-2", lookup(&handed)), None);
         assert_eq!(
@@ -1329,10 +1403,27 @@ mod tests {
             None,
             "a relative socket path is not reused"
         );
+        // A rooted path without a drive is relative on Windows.
+        #[cfg(windows)]
         assert_eq!(
             inherited_endpoint(
                 "ses-1",
-                lookup(&[(ENV_NOTIFICATION_DRAIN_SOCKET, "/run/x/drain.sock")])
+                lookup(&[
+                    (
+                        ENV_NOTIFICATION_DRAIN_SOCKET,
+                        "/run/user/1/ah/drn-x/drain.sock"
+                    ),
+                    (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
+                ])
+            ),
+            None,
+            "a drive-relative socket path is not reused"
+        );
+        let unscoped = ah_test_paths::platform_absolute("/run/x/drain.sock");
+        assert_eq!(
+            inherited_endpoint(
+                "ses-1",
+                lookup(&[(ENV_NOTIFICATION_DRAIN_SOCKET, unscoped.as_str())])
             ),
             None,
             "an endpoint that names no session is not reused"
@@ -1349,14 +1440,16 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn each_reader_is_handed_its_own_endpoint() {
+        let proxy = ah_test_paths::platform_absolute("/run/x/proxy.sock");
         let handed = [
-            (ENV_NOTIFICATION_PROXY_DRAIN_SOCKET, "/run/x/proxy.sock"),
+            (ENV_NOTIFICATION_PROXY_DRAIN_SOCKET, proxy.as_str()),
             (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
         ];
         assert_eq!(
             inherited_endpoint_for(DrainReader::ProxyInject, "ses-1", lookup(&handed)),
-            Some(PathBuf::from("/run/x/proxy.sock"))
+            Some(PathBuf::from(&proxy))
         );
         assert_eq!(
             inherited_endpoint("ses-1", lookup(&handed)),
@@ -1366,31 +1459,53 @@ mod tests {
         assert_eq!(DrainReader::Hook.name(), HOOK_READER);
         assert_eq!(DrainReader::ProxyInject.name(), PROXY_INJECT_READER);
         assert_eq!(DrainReader::Monitor.name(), MONITOR_READER);
+        assert_eq!(DrainReader::TuiInject.name(), TUI_INJECT_READER);
         let variables: std::collections::BTreeSet<_> = [
             DrainReader::Hook,
             DrainReader::ProxyInject,
             DrainReader::Monitor,
+            DrainReader::TuiInject,
         ]
         .map(DrainReader::socket_env)
         .into_iter()
         .collect();
         assert_eq!(
             variables.len(),
-            3,
+            4,
             "each reader has its own hand-off variable"
         );
+        let monitor_socket = ah_test_paths::platform_absolute("/run/x/monitor.sock");
         let monitor = [
-            (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/x/monitor.sock"),
+            (ENV_NOTIFICATION_MONITOR_SOCKET, monitor_socket.as_str()),
             (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
         ];
         assert_eq!(
             inherited_endpoint_for(DrainReader::Monitor, "ses-1", lookup(&monitor)),
-            Some(PathBuf::from("/run/x/monitor.sock"))
+            Some(PathBuf::from(&monitor_socket))
         );
         assert_eq!(
             inherited_endpoint_for(DrainReader::ProxyInject, "ses-1", lookup(&monitor)),
             None,
             "the monitor's endpoint is not the note's"
+        );
+        let tui_socket = ah_test_paths::platform_absolute("/run/x/tui.sock");
+        let tui = [
+            (ENV_NOTIFICATION_TUI_DRAIN_SOCKET, tui_socket.as_str()),
+            (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
+        ];
+        assert_eq!(
+            inherited_endpoint_for(DrainReader::TuiInject, "ses-1", lookup(&tui)),
+            Some(PathBuf::from(&tui_socket))
+        );
+        assert_eq!(
+            inherited_endpoint_for(DrainReader::ProxyInject, "ses-1", lookup(&tui)),
+            None,
+            "TUI injection's endpoint is not the note's"
+        );
+        assert_eq!(
+            inherited_endpoint_for(DrainReader::TuiInject, "ses-2", lookup(&tui)),
+            None,
+            "an endpoint scoped to another session is never used"
         );
     }
 }

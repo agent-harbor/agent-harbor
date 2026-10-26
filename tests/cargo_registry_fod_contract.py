@@ -150,9 +150,20 @@ def validate_protected_wiring(
     jobs = document.get("jobs")
     require(isinstance(jobs, dict), "Cargo FOD protected CI has no jobs")
     lint = jobs.get("lint")
+    # The labels must still select a self-hosted Linux x64 runner -- moving
+    # this gate to a GitHub-hosted or foreign-OS runner is the "moved" this
+    # check exists to catch. Which *class* of self-hosted runner serves it is
+    # a capacity decision, not a policy one, so extra labels are allowed:
+    # `lint` substitutes the devshell and builds the workspace, so it needs a
+    # warm CARGO_TARGET_DIR and carries `bare-metal` for the same reason ten
+    # other cargo-heavy jobs do (an ephemeral guest measured 120m52s ->
+    # cancelled against 19m01s bare-metal on the same tree). Pinning the set
+    # exactly made that capacity fix fail this contract instead.
+    lint_labels = lint.get("runs-on") if isinstance(lint, dict) else None
     require(
         isinstance(lint, dict)
-        and lint.get("runs-on") == ["self-hosted", "linux", "x64"]
+        and isinstance(lint_labels, list)
+        and {"self-hosted", "linux", "x64"}.issubset(set(lint_labels))
         and "if" not in lint
         and "continue-on-error" not in lint,
         "Cargo FOD protected lint job is skipped, masked, or moved",

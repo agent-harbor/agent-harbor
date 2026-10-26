@@ -1,0 +1,948 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Server synchronization of a workstation daemon
+//! (`specs/Account-Limits-Dashboard.md` § Multi-device synchronization;
+//! milestone AL16 of
+//! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
+//!
+//! A device daemon whose user configuration names a `sync-server` runs one
+//! [`SyncWorker`]. Each round:
+//!
+//! 1. **Push.** This device's history rows numbered after the server's last
+//!    acknowledgement (`account_limit_sync_cursors.last_acked_local_seq`), in
+//!    `local_seq` order and batches of at most 500, to
+//!    `POST /api/v1/account-limits/observations:batch`, with the raw
+//!    observation time and the reset on this device's clock. The server
+//!    corrects them by its estimate of this device's clock skew and
+//!    acknowledges the batch with that estimate only after it is committed.
+//! 2. **Apply the skew.** The device moves its own rows of the acknowledged
+//!    batch, and those not pushed yet, to the acknowledged skew, and
+//!    re-merges their windows
+//!    (`ah_local_db::AccountLimitStore::apply_acknowledged_skew`), so it
+//!    compares times on the server's clock as the server does. The store
+//!    corrects every later observation of this device by the same skew when
+//!    it records it.
+//! 3. **Pull.** `GET /api/v1/account-limits/sync/windows?changed_since=<cursor>`
+//!    returns the server's stored latest rows written since the cursor; every
+//!    row another device observed is merged into this database by the merge
+//!    key (`record_pulled_window`). The next cursor is the answer's `now_ms`
+//!    less [`PULL_OVERLAP_MS`]: a row the server stamped before its read and
+//!    committed after it is served again, and merging it twice is a no-op.
+//!
+//! A device that lost its database, or restored an older copy, numbers its
+//! observations again from where that copy stopped, under numbers the server
+//! already stores with other observations. The server refuses such a batch
+//! with `409 local_seq_conflict` and its highest number for the device, and
+//! the round renumbers the device's unacknowledged observations above it
+//! (`renumber_own_observations`) and posts them again, so the device is never
+//! stuck on a batch the server can never store.
+//!
+//! A failed round leaves the cursors where the last acknowledgement put them,
+//! so the next one pushes from `last_acked_local_seq + 1` again and nothing is
+//! lost or duplicated (a replayed observation id is stored once). Rounds run
+//! every [`ROUND_PERIOD`] while the server answers, and after a failure
+//! after an exponential backoff from [`INITIAL_BACKOFF`] to [`MAX_BACKOFF`].
+//!
+//! The worker publishes its state in a [`SyncStatusHandle`], which the REST
+//! list (`sync_status`) and the SSE stream (`sync_status` events) serve:
+//! `local` (no `sync-server`), `connecting`, `connected` with the last sync,
+//! or `unreachable` since the first failure. While unreachable the daemon
+//! keeps recording and lists its own rows merged with the rows it last
+//! pulled, each with the device that observed it.
+//!
+//! The transport is a trait ([`SyncTransport`]) so that the daemon supplies
+//! its server credential (`ah-cli`'s `server_access::resolve_server_access`)
+//! and the crate needs no client of its own.
+
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use ah_account_limits::{
+    LimitProvider, LimitSource, ObservationId, ResetBasis, WindowKind, WindowStatus, WindowValues,
+};
+use ah_local_db::{AccountLimitStore, LimitObservationRow, SyncCursorRow};
+use ah_rest_api_contract::{
+    ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH, AccountLimitObservationUpload,
+    AccountLimitObservationsAck, AccountLimitObservationsBatch, AccountLimitSyncWindow,
+    AccountLimitsSyncStatus, AccountLimitsSyncWindows,
+};
+use async_trait::async_trait;
+use tokio::sync::{broadcast, watch};
+
+/// The pause between two rounds while the server answers. A pull every few
+/// seconds keeps another device's reading on this dashboard within a round,
+/// and an idle round is two small requests.
+pub const ROUND_PERIOD: Duration = Duration::from_secs(5);
+
+/// The first wait after a failed round.
+pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The longest wait between two attempts while the server fails.
+pub const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// How far before the previous answer's `now_ms` the next pull starts: a row
+/// the server stamped before it read the rows but committed after is served
+/// again, since a writer stamps `updated_at_ms` before it commits.
+pub const PULL_OVERLAP_MS: i64 = 60_000;
+
+/// How often an unchanged `connected` state is re-announced on the SSE
+/// stream, so a client's "last sync N s ago" stays near the truth without a
+/// re-read.
+pub const STATUS_ANNOUNCE_PERIOD_MS: i64 = 30_000;
+
+/// The state values of [`AccountLimitsSyncStatus::state`].
+pub mod state {
+    /// No `sync-server`: this device's data only.
+    pub const LOCAL: &str = "local";
+    /// A server is configured; no exchange has completed yet.
+    pub const CONNECTING: &str = "connecting";
+    /// The last exchange succeeded.
+    pub const CONNECTED: &str = "connected";
+    /// The server has failed since `unreachable_since_ms`.
+    pub const UNREACHABLE: &str = "unreachable";
+}
+
+/// Why a round failed, in the fixed vocabulary of
+/// [`AccountLimitsSyncStatus::reason`]. Never the server's response text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncError {
+    /// The server could not be reached (connection refused or reset, a
+    /// timeout).
+    Unreachable,
+    /// The server answered with an error status.
+    Refused {
+        /// The HTTP status.
+        status: u16,
+        /// The server refused the device's identity
+        /// (`device_identity_required`, `device_bound_elsewhere`,
+        /// `client_bound_to_another_device`).
+        device_identity: bool,
+    },
+    /// The configured name is not a `[servers.<name>]` catalog entry, or its
+    /// credential could not be set up.
+    NotConfigured,
+    /// This device's database failed; the round stops where it was.
+    Local(String),
+    /// The server already stores other observations of this device under
+    /// the batch's `local_seq` numbers (`409 local_seq_conflict`: this
+    /// device lost or restored its database). The round renumbers the
+    /// device's unacknowledged observations above `resume_after_seq` and
+    /// posts them again.
+    SequenceTaken {
+        /// The server's highest `local_seq` of this device.
+        resume_after_seq: i64,
+    },
+}
+
+/// How often one round renumbers before it gives up: once is always enough
+/// against a server that answers as specified (every new number is above
+/// the server's), so a second conflict means a server this device does not
+/// understand.
+const MAX_RENUMBERS_PER_ROUND: usize = 2;
+
+impl SyncError {
+    /// The reason code served in [`AccountLimitsSyncStatus::reason`].
+    pub fn reason(&self) -> &'static str {
+        match self {
+            SyncError::Unreachable => "unreachable",
+            SyncError::Refused {
+                device_identity: true,
+                ..
+            } => "device_identity_required",
+            SyncError::Refused { .. } | SyncError::SequenceTaken { .. } => "refused",
+            SyncError::NotConfigured => "not_configured",
+            SyncError::Local(_) => "local_store",
+        }
+    }
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncError::Refused { status, .. } => write!(f, "refused with HTTP {status}"),
+            SyncError::Local(detail) => write!(f, "local store: {detail}"),
+            other => f.write_str(other.reason()),
+        }
+    }
+}
+
+impl From<ah_local_db::Error> for SyncError {
+    fn from(error: ah_local_db::Error) -> Self {
+        SyncError::Local(error.to_string())
+    }
+}
+
+/// The two calls a device makes to its server.
+#[async_trait]
+pub trait SyncTransport: Send + Sync {
+    /// `POST /api/v1/account-limits/observations:batch`, naming `device_id`
+    /// in the `X-AH-Device-Id` header.
+    async fn post_batch(
+        &self,
+        device_id: &str,
+        batch: &AccountLimitObservationsBatch,
+    ) -> Result<AccountLimitObservationsAck, SyncError>;
+
+    /// `GET /api/v1/account-limits/sync/windows?changed_since=…`.
+    async fn pull(&self, changed_since: Option<i64>)
+    -> Result<AccountLimitsSyncWindows, SyncError>;
+
+    /// Whether a round pulls the merged state after its push. An enrolled
+    /// executor only reports (milestone AL17): it shows no dashboard, so its
+    /// transport answers `false` and [`Self::pull`] is never called on it.
+    fn pulls(&self) -> bool {
+        true
+    }
+}
+
+/// The server a round synchronizes with.
+#[derive(Clone)]
+pub struct SyncTarget {
+    /// Its `[servers.<name>]` catalog name: the cursor's `server_id` and the
+    /// name the dashboard shows.
+    pub server_id: String,
+    /// How to reach it.
+    pub transport: Arc<dyn SyncTransport>,
+}
+
+/// What the configuration says now, re-read before every round.
+pub enum TargetResolution {
+    /// No `sync-server`.
+    Off,
+    /// Synchronize with this server.
+    Target(SyncTarget),
+    /// A `sync-server` is set but cannot be used (named here).
+    Invalid {
+        /// The configured name, as the dashboard shows it.
+        server_id: String,
+        /// Why.
+        error: SyncError,
+    },
+}
+
+/// Resolves the target from the current configuration.
+pub type TargetSource = Arc<dyn Fn() -> TargetResolution + Send + Sync>;
+
+/// This device's clock (Unix milliseconds).
+pub type SyncClock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+#[derive(Debug)]
+struct StatusInner {
+    status: RwLock<Option<AccountLimitsSyncStatus>>,
+    /// When `connected` was last announced (see [`STATUS_ANNOUNCE_PERIOD_MS`]).
+    announced_at_ms: RwLock<Option<i64>>,
+    events: broadcast::Sender<AccountLimitsSyncStatus>,
+}
+
+/// The daemon's synchronization state, shared by the worker and the REST
+/// server (`ServerConfig::account_limits_sync`), like the manual refresh's
+/// handle. Empty by default: a server, and a daemon whose worker has not
+/// started, serve no `sync_status`.
+#[derive(Debug, Clone)]
+pub struct SyncStatusHandle {
+    inner: Arc<StatusInner>,
+}
+
+impl Default for SyncStatusHandle {
+    fn default() -> Self {
+        let (events, _) = broadcast::channel(16);
+        Self {
+            inner: Arc::new(StatusInner {
+                status: RwLock::new(None),
+                announced_at_ms: RwLock::new(None),
+                events,
+            }),
+        }
+    }
+}
+
+impl SyncStatusHandle {
+    /// The current state, if the worker has published one.
+    pub fn status(&self) -> Option<AccountLimitsSyncStatus> {
+        self.inner.status.read().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+
+    /// The state changes from now on.
+    pub fn subscribe(&self) -> broadcast::Receiver<AccountLimitsSyncStatus> {
+        self.inner.events.subscribe()
+    }
+
+    /// Publish `status` at `now_ms`. It is announced to subscribers when it
+    /// differs from the previous state other than by `last_sync_at_ms`, or,
+    /// while `connected`, when the last announcement is
+    /// [`STATUS_ANNOUNCE_PERIOD_MS`] old.
+    pub fn publish(&self, status: AccountLimitsSyncStatus, now_ms: i64) {
+        let previous = {
+            let mut slot = self.inner.status.write().unwrap_or_else(|poison| poison.into_inner());
+            slot.replace(status.clone())
+        };
+        // A daemon with no `sync-server` announces nothing: its first state,
+        // `local`, is in every list and snapshot, and an event for it would
+        // only interleave with the window events of a stream that started
+        // before the worker's first round.
+        let changed = match previous.as_ref() {
+            None => status.state != state::LOCAL,
+            Some(previous) => {
+                previous.state != status.state
+                    || previous.server != status.server
+                    || previous.unreachable_since_ms != status.unreachable_since_ms
+                    || previous.reason != status.reason
+            }
+        };
+        let mut announced =
+            self.inner.announced_at_ms.write().unwrap_or_else(|poison| poison.into_inner());
+        // Only `connected` moves without changing (its last sync); an
+        // unchanged `local` or `unreachable` is not re-announced.
+        let due = status.state == state::CONNECTED
+            && announced.is_none_or(|at| now_ms.saturating_sub(at) >= STATUS_ANNOUNCE_PERIOD_MS);
+        if changed || due {
+            *announced = Some(now_ms);
+            // No subscriber is not an error.
+            let _ = self.inner.events.send(status);
+        }
+    }
+
+    /// Forget the state (the daemon runtime, when it stops the worker).
+    pub fn clear(&self) {
+        *self.inner.status.write().unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+}
+
+/// What the worker needs.
+pub struct SyncWorkerDeps {
+    /// The daemon database.
+    pub database: Arc<ah_local_db::Database>,
+    /// The organization (the daemon's default).
+    pub org_id: String,
+    /// This device's id.
+    pub device_id: String,
+    /// The configured server, re-read every round.
+    pub targets: TargetSource,
+    /// This device's clock.
+    pub clock: SyncClock,
+    /// Where the state is published.
+    pub status: SyncStatusHandle,
+}
+
+/// What one successful round did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RoundReport {
+    /// Observations pushed and acknowledged.
+    pub pushed: usize,
+    /// Batches posted.
+    pub batches: usize,
+    /// Rows the pull returned that another device observed.
+    pub pulled: usize,
+    /// This device's refreshed latest rows pushed (`refreshed`).
+    pub refreshed: usize,
+}
+
+/// Which refreshed latest row of each window a server has acknowledged:
+/// `(server, account, window kind, scope)` to the observation id.
+type RefreshesSent = std::collections::HashMap<(String, String, String, String), String>;
+
+/// One device's synchronization with its server (module docs).
+pub struct SyncWorker {
+    deps: SyncWorkerDeps,
+    /// The refreshed latest rows already acknowledged (AL16 review), so a
+    /// round sends only those that changed. In memory: after a restart each
+    /// is sent once more, and the server recognizes it by its id.
+    refreshes_sent: std::sync::Mutex<RefreshesSent>,
+}
+
+impl SyncWorker {
+    /// A worker over `deps`.
+    pub fn new(deps: SyncWorkerDeps) -> Self {
+        Self {
+            deps,
+            refreshes_sent: std::sync::Mutex::new(RefreshesSent::new()),
+        }
+    }
+
+    /// The published state.
+    pub fn status(&self) -> &SyncStatusHandle {
+        &self.deps.status
+    }
+
+    fn now(&self) -> i64 {
+        (self.deps.clock)()
+    }
+
+    /// Run one round against the configured server and publish the outcome.
+    /// `Ok(None)` when no server is configured.
+    pub async fn run_once(&self) -> Result<Option<RoundReport>, SyncError> {
+        match (self.deps.targets)() {
+            TargetResolution::Off => {
+                self.publish(AccountLimitsSyncStatus {
+                    state: state::LOCAL.to_string(),
+                    server: None,
+                    last_sync_at_ms: None,
+                    unreachable_since_ms: None,
+                    reason: None,
+                });
+                Ok(None)
+            }
+            TargetResolution::Invalid { server_id, error } => {
+                self.publish_failure(&server_id, &error);
+                Err(error)
+            }
+            TargetResolution::Target(target) => {
+                if self
+                    .deps
+                    .status
+                    .status()
+                    .is_none_or(|status| status.server.as_deref() != Some(&target.server_id))
+                {
+                    self.publish(AccountLimitsSyncStatus {
+                        state: state::CONNECTING.to_string(),
+                        server: Some(target.server_id.clone()),
+                        last_sync_at_ms: None,
+                        unreachable_since_ms: None,
+                        reason: None,
+                    });
+                }
+                match self.round(&target).await {
+                    Ok(report) => {
+                        self.publish(AccountLimitsSyncStatus {
+                            state: state::CONNECTED.to_string(),
+                            server: Some(target.server_id.clone()),
+                            last_sync_at_ms: Some(self.now()),
+                            unreachable_since_ms: None,
+                            reason: None,
+                        });
+                        Ok(Some(report))
+                    }
+                    Err(error) => {
+                        self.publish_failure(&target.server_id, &error);
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
+    fn publish(&self, status: AccountLimitsSyncStatus) {
+        self.deps.status.publish(status, self.now());
+    }
+
+    /// `unreachable` since the first failure in a row, keeping the last sync.
+    fn publish_failure(&self, server_id: &str, error: &SyncError) {
+        let previous = self
+            .deps
+            .status
+            .status()
+            .filter(|status| status.server.as_deref() == Some(server_id));
+        let unreachable_since_ms = previous
+            .as_ref()
+            .and_then(|status| status.unreachable_since_ms)
+            .unwrap_or_else(|| self.now());
+        self.publish(AccountLimitsSyncStatus {
+            state: state::UNREACHABLE.to_string(),
+            server: Some(server_id.to_string()),
+            last_sync_at_ms: previous.and_then(|status| status.last_sync_at_ms),
+            unreachable_since_ms: Some(unreachable_since_ms),
+            reason: Some(error.reason().to_string()),
+        });
+    }
+
+    /// Push, apply the acknowledged skew, then pull (module docs).
+    pub async fn round(&self, target: &SyncTarget) -> Result<RoundReport, SyncError> {
+        let deps = &self.deps;
+        let store = AccountLimitStore::for_database(&deps.database);
+        let mut cursor =
+            store
+                .sync_cursor(&deps.org_id, &target.server_id)
+                .await?
+                .unwrap_or(SyncCursorRow {
+                    server_id: target.server_id.clone(),
+                    last_acked_local_seq: 0,
+                    last_pulled_cursor: None,
+                    clock_skew_ms: 0,
+                    last_contact_at_ms: None,
+                });
+        let mut report = RoundReport::default();
+        let batch_size = i64::try_from(ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH).unwrap_or(500);
+        let mut renumbered = 0;
+        loop {
+            let rows = store
+                .pending_uploads(
+                    &deps.org_id,
+                    &deps.device_id,
+                    cursor.last_acked_local_seq,
+                    batch_size,
+                )
+                .await?;
+            let (Some(first), Some(last)) = (rows.first(), rows.last()) else {
+                break;
+            };
+            let (first_seq, last_seq) = (first.local_seq, last.local_seq);
+            let batch = AccountLimitObservationsBatch {
+                sent_at_ms: self.now(),
+                observations: rows.iter().map(upload_of).collect(),
+                refreshed: Vec::new(),
+            };
+            let ack = match target.transport.post_batch(&deps.device_id, &batch).await {
+                // This device numbers from where an older copy of its
+                // database stopped, and the server holds other observations
+                // under those numbers: move the unacknowledged ones above
+                // the server's and post again. Nothing of the batch was
+                // stored, and an observation the server already holds under
+                // an older number is recognized by its id and stored once.
+                Err(SyncError::SequenceTaken { resume_after_seq })
+                    if renumbered < MAX_RENUMBERS_PER_ROUND =>
+                {
+                    renumbered += 1;
+                    let moved = store
+                        .renumber_own_observations(
+                            &deps.org_id,
+                            &deps.device_id,
+                            cursor.last_acked_local_seq,
+                            resume_after_seq,
+                        )
+                        .await?;
+                    tracing::warn!(
+                        server = %target.server_id,
+                        resume_after_seq,
+                        moved,
+                        "account limits sync: the server holds other observations under this \
+                         device's numbers (a lost or restored database); renumbered the \
+                         unacknowledged ones above the server's"
+                    );
+                    continue;
+                }
+                result => result?,
+            };
+            if ack.acked_through_seq < last_seq {
+                // The server acknowledges a whole batch or refuses it; a short
+                // acknowledgement is a server this device does not
+                // understand, so push nothing more on it.
+                tracing::warn!(
+                    acked = ack.acked_through_seq,
+                    sent = last_seq,
+                    "account limits sync: the server acknowledged part of a batch"
+                );
+                return Err(SyncError::Refused {
+                    status: 200,
+                    device_identity: false,
+                });
+            }
+            let now = self.now();
+            store
+                .apply_acknowledged_skew(
+                    &deps.org_id,
+                    &deps.device_id,
+                    first_seq,
+                    ack.clock_skew_ms,
+                    now,
+                )
+                .await?;
+            cursor.last_acked_local_seq = last_seq;
+            cursor.clock_skew_ms = ack.clock_skew_ms;
+            cursor.last_contact_at_ms = Some(now);
+            store.write_sync_cursor(&deps.org_id, &cursor, now).await?;
+            report.pushed += rows.len();
+            report.batches += 1;
+            tracing::debug!(
+                server = %target.server_id,
+                observations = rows.len(),
+                acked_through_seq = last_seq,
+                clock_skew_ms = ack.clock_skew_ms,
+                "account limits sync: batch acknowledged"
+            );
+        }
+
+        // This device's latest rows that a repeated reading refreshed without
+        // a history row (AL16 review): without them the server's row of such
+        // a window stays as old as the reading the device last appended, for
+        // up to the ten-minute deduplication period. After the history rows
+        // they repeat; only those not acknowledged yet.
+        let refreshed: Vec<_> = {
+            let rows = store.own_refreshed_windows(&deps.org_id, &deps.device_id).await?;
+            let sent = self.refreshes_sent.lock().unwrap_or_else(|poison| poison.into_inner());
+            rows.into_iter()
+                .filter(|pulled| {
+                    sent.get(&refresh_key(&target.server_id, &pulled.row.values))
+                        != Some(&pulled.row.values.observation_id.as_str().to_string())
+                })
+                .collect()
+        };
+        for chunk in refreshed.chunks(ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH) {
+            let batch = AccountLimitObservationsBatch {
+                sent_at_ms: self.now(),
+                observations: Vec::new(),
+                refreshed: chunk.iter().map(refreshed_upload_of).collect(),
+            };
+            // No `local_seq` is acknowledged, and the skew of a batch without
+            // observations is not the server's estimate: the answer is only
+            // the acknowledgement.
+            target.transport.post_batch(&deps.device_id, &batch).await?;
+            let mut sent = self.refreshes_sent.lock().unwrap_or_else(|poison| poison.into_inner());
+            for pulled in chunk {
+                sent.insert(
+                    refresh_key(&target.server_id, &pulled.row.values),
+                    pulled.row.values.observation_id.as_str().to_string(),
+                );
+            }
+            report.refreshed += chunk.len();
+            report.batches += 1;
+        }
+
+        if !target.transport.pulls() {
+            return Ok(report);
+        }
+        let since = cursor.last_pulled_cursor.as_deref().and_then(|text| text.parse::<i64>().ok());
+        let pulled = target.transport.pull(since).await?;
+        for window in &pulled.windows {
+            if window.device_id == deps.device_id {
+                // This device's own rows are authoritative here.
+                continue;
+            }
+            let Some(values) = values_of(window) else {
+                tracing::warn!(
+                    account_id = %window.account_id,
+                    window_kind = %window.window_kind,
+                    "account limits sync: skipped a pulled row this daemon cannot read"
+                );
+                continue;
+            };
+            store
+                .record_pulled_window(&deps.org_id, &values, window.local_seq, self.now())
+                .await?;
+            report.pulled += 1;
+        }
+        let now = self.now();
+        cursor.last_pulled_cursor = Some(pulled.now_ms.saturating_sub(PULL_OVERLAP_MS).to_string());
+        cursor.last_contact_at_ms = Some(now);
+        store.write_sync_cursor(&deps.org_id, &cursor, now).await?;
+        Ok(report)
+    }
+}
+
+/// The upload of a history row: the raw observation time, and a relative
+/// reset on this device's clock (its stored correction removed), so the
+/// server applies its own estimate.
+pub fn upload_of(row: &LimitObservationRow) -> AccountLimitObservationUpload {
+    let values = &row.observation.values;
+    let correction = values.observed_at_ms.saturating_sub(row.observation.observed_at_raw_ms);
+    let reset_at_ms = match row.observation.reset_basis {
+        ResetBasis::Relative => values.reset_at_ms.map(|reset| reset.saturating_sub(correction)),
+        ResetBasis::Absolute => values.reset_at_ms,
+    };
+    AccountLimitObservationUpload {
+        observation_id: values.observation_id.as_str().to_string(),
+        local_seq: row.local_seq,
+        account_id: values.account_id.clone(),
+        agent: values.agent.clone(),
+        limit_provider: values.limit_provider.as_str().to_string(),
+        window_kind: values.window_kind.as_str().to_string(),
+        scope: values.scope.clone(),
+        label: values.label.clone(),
+        used_percent: values.used_percent,
+        used: values.used,
+        limit_value: values.limit_value,
+        unit: values.unit.clone(),
+        status: values.status.as_str().to_string(),
+        reset_at_ms,
+        window_seconds: values.window_seconds,
+        observed_at_raw_ms: row.observation.observed_at_raw_ms,
+        reset_basis: row.observation.reset_basis.as_str().to_string(),
+        source: values.source.as_str().to_string(),
+        source_detail: values.source_detail.clone(),
+    }
+}
+
+/// The key of `values`' window in [`SyncWorker::refreshes_sent`].
+fn refresh_key(server_id: &str, values: &WindowValues) -> (String, String, String, String) {
+    (
+        server_id.to_string(),
+        values.account_id.clone(),
+        values.window_kind.as_str().to_string(),
+        values.scope.clone(),
+    )
+}
+
+/// The `refreshed` element of a latest row of this device (AL16 review): its
+/// values as stored, already on the server's clock, with an absolute reset,
+/// and the `local_seq` of the device's newest history row of the window.
+pub fn refreshed_upload_of(pulled: &ah_local_db::PulledWindowRow) -> AccountLimitObservationUpload {
+    let values = &pulled.row.values;
+    AccountLimitObservationUpload {
+        observation_id: values.observation_id.as_str().to_string(),
+        local_seq: pulled.local_seq.unwrap_or(1).max(1),
+        account_id: values.account_id.clone(),
+        agent: values.agent.clone(),
+        limit_provider: values.limit_provider.as_str().to_string(),
+        window_kind: values.window_kind.as_str().to_string(),
+        scope: values.scope.clone(),
+        label: values.label.clone(),
+        used_percent: values.used_percent,
+        used: values.used,
+        limit_value: values.limit_value,
+        unit: values.unit.clone(),
+        status: values.status.as_str().to_string(),
+        reset_at_ms: values.reset_at_ms,
+        window_seconds: values.window_seconds,
+        observed_at_raw_ms: values.observed_at_ms,
+        reset_basis: ResetBasis::Absolute.as_str().to_string(),
+        source: values.source.as_str().to_string(),
+        source_detail: values.source_detail.clone(),
+    }
+}
+
+/// The window values of a pulled row, or `None` for a value this daemon does
+/// not know (a newer server's window kind or source).
+pub fn values_of(window: &AccountLimitSyncWindow) -> Option<WindowValues> {
+    Some(WindowValues {
+        account_id: window.account_id.clone(),
+        agent: window.agent.clone(),
+        limit_provider: LimitProvider::parse(&window.limit_provider).ok()?,
+        window_kind: WindowKind::parse(&window.window_kind).ok()?,
+        scope: window.scope.clone(),
+        label: window.label.clone(),
+        used_percent: window.used_percent,
+        used: window.used,
+        limit_value: window.limit_value,
+        unit: window.unit.clone(),
+        status: WindowStatus::parse(&window.status).ok()?,
+        reset_at_ms: window.reset_at_ms,
+        window_seconds: window.window_seconds,
+        observed_at_ms: window.observed_at_ms,
+        source: LimitSource::parse(&window.source).ok()?,
+        source_detail: window.source_detail.clone(),
+        device_id: window.device_id.clone(),
+        observation_id: ObservationId::parse(&window.observation_id).ok()?,
+    })
+}
+
+/// A running worker; dropping it stops the task.
+pub struct SyncWorkerHandle {
+    cancel: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    status: SyncStatusHandle,
+}
+
+impl SyncWorkerHandle {
+    /// Stop the task, abandoning a round in progress (its cursors are where
+    /// the last acknowledgement put them), and clear the published state.
+    pub async fn shutdown(mut self) {
+        let _ = self.cancel.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        self.status.clear();
+    }
+}
+
+impl Drop for SyncWorkerHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// The wait after a round: [`ROUND_PERIOD`] after a success or with no
+/// server, else the backoff for `failures` failures in a row (1 s, 2 s, 4 s,
+/// … up to [`MAX_BACKOFF`]).
+pub fn wait_after(failures: u32) -> Duration {
+    if failures == 0 {
+        return ROUND_PERIOD;
+    }
+    let factor = 1u32.checked_shl(failures.saturating_sub(1)).unwrap_or(u32::MAX);
+    INITIAL_BACKOFF.saturating_mul(factor).min(MAX_BACKOFF)
+}
+
+/// Run `worker` until the handle is shut down or dropped.
+pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
+    let (cancel, mut cancelled) = watch::channel(false);
+    let status = worker.status().clone();
+    let task = tokio::spawn(async move {
+        let mut failures: u32 = 0;
+        loop {
+            match worker.run_once().await {
+                Ok(_) => failures = 0,
+                Err(error) => {
+                    failures = failures.saturating_add(1);
+                    // Only a code and a status: never response text.
+                    tracing::info!(
+                        error = %error,
+                        failures,
+                        "account limits sync: the round failed; retrying with backoff"
+                    );
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(wait_after(failures)) => {}
+                _ = cancelled.changed() => return,
+            }
+        }
+    });
+    SyncWorkerHandle {
+        cancel,
+        task: Some(task),
+        status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Spec § Secrets: what a device sends its server is window observations
+    /// only. Every field of a batch, an observation and a refreshed row is
+    /// on this list, so a field added to the wire types (a token, a cookie,
+    /// a response body) fails here until it is reviewed; and the device id
+    /// travels in a header, never in the payload.
+    #[test]
+    fn a_batch_carries_window_observations_and_nothing_else() {
+        let values = WindowValues {
+            account_id: "claude:work-a".to_string(),
+            agent: "claude".to_string(),
+            limit_provider: LimitProvider::Anthropic,
+            window_kind: WindowKind::Rolling5h,
+            scope: String::new(),
+            label: Some("Current session".to_string()),
+            used_percent: Some(42.0),
+            used: Some(1.0),
+            limit_value: Some(2.0),
+            unit: Some("messages".to_string()),
+            status: WindowStatus::Ok,
+            reset_at_ms: Some(2_000),
+            window_seconds: Some(18_000),
+            observed_at_ms: 1_000,
+            source: LimitSource::ProxyHeader,
+            source_detail: Some("anthropic-ratelimit-unified".to_string()),
+            device_id: "a16000000000000000000000000000ab".to_string(),
+            observation_id: ObservationId::generate(1_000),
+        };
+        let row = LimitObservationRow {
+            observation: ah_account_limits::WindowObservation {
+                values: values.clone(),
+                observed_at_raw_ms: 1_000,
+                reset_basis: ResetBasis::Relative,
+            },
+            local_seq: 7,
+            received_at_ms: 1_000,
+            future_skew: false,
+        };
+        let refreshed = ah_local_db::PulledWindowRow {
+            row: ah_local_db::LatestWindowRow {
+                values,
+                updated_at_ms: 1_000,
+            },
+            local_seq: Some(7),
+        };
+        let batch = AccountLimitObservationsBatch {
+            sent_at_ms: 1_000,
+            observations: vec![upload_of(&row)],
+            refreshed: vec![refreshed_upload_of(&refreshed)],
+        };
+        let json = serde_json::to_value(&batch).expect("encode");
+        let keys = |value: &serde_json::Value| -> Vec<String> {
+            let mut keys: Vec<String> =
+                value.as_object().expect("an object").keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&json), ["observations", "refreshed", "sent_at_ms"]);
+        let observation_fields = [
+            "account_id",
+            "agent",
+            "label",
+            "limit_provider",
+            "limit_value",
+            "local_seq",
+            "observation_id",
+            "observed_at_raw_ms",
+            "reset_at_ms",
+            "reset_basis",
+            "scope",
+            "source",
+            "source_detail",
+            "status",
+            "unit",
+            "used",
+            "used_percent",
+            "window_kind",
+            "window_seconds",
+        ];
+        for list in ["observations", "refreshed"] {
+            for element in json[list].as_array().expect("a list") {
+                assert_eq!(keys(element), observation_fields, "{list}");
+            }
+        }
+        assert!(
+            !json.to_string().contains("a16000000000000000000000000000ab"),
+            "the device id is the header's, never the payload's"
+        );
+    }
+
+    #[test]
+    fn the_backoff_doubles_from_a_second_to_its_ceiling() {
+        assert_eq!(wait_after(0), ROUND_PERIOD);
+        assert_eq!(wait_after(1), Duration::from_secs(1));
+        assert_eq!(wait_after(2), Duration::from_secs(2));
+        assert_eq!(wait_after(3), Duration::from_secs(4));
+        assert_eq!(wait_after(6), Duration::from_secs(30));
+        assert_eq!(wait_after(u32::MAX), MAX_BACKOFF);
+    }
+
+    #[test]
+    fn a_status_is_announced_on_change_and_periodically() {
+        let handle = SyncStatusHandle::default();
+        let mut events = handle.subscribe();
+        let connected = |at| AccountLimitsSyncStatus {
+            state: state::CONNECTED.to_string(),
+            server: Some("hub".to_string()),
+            last_sync_at_ms: Some(at),
+            unreachable_since_ms: None,
+            reason: None,
+        };
+        handle.publish(connected(1_000), 1_000);
+        assert_eq!(
+            events.try_recv().expect("first").last_sync_at_ms,
+            Some(1_000)
+        );
+        handle.publish(connected(6_000), 6_000);
+        assert!(events.try_recv().is_err(), "an unchanged state waits");
+        assert_eq!(handle.status().and_then(|s| s.last_sync_at_ms), Some(6_000));
+        handle.publish(connected(31_000), 31_000);
+        assert_eq!(
+            events.try_recv().expect("periodic").last_sync_at_ms,
+            Some(31_000)
+        );
+        let mut down = connected(31_000);
+        down.state = state::UNREACHABLE.to_string();
+        down.unreachable_since_ms = Some(32_000);
+        handle.publish(down, 32_000);
+        assert_eq!(events.try_recv().expect("change").state, state::UNREACHABLE);
+        let mut unchanged = handle.status().expect("published");
+        unchanged.last_sync_at_ms = Some(31_000);
+        handle.publish(unchanged, 90_000);
+        assert!(
+            events.try_recv().is_err(),
+            "an unchanged outage is not re-announced"
+        );
+    }
+
+    #[test]
+    fn a_daemon_without_a_sync_server_announces_nothing() {
+        let handle = SyncStatusHandle::default();
+        let mut events = handle.subscribe();
+        let local = || AccountLimitsSyncStatus {
+            state: state::LOCAL.to_string(),
+            server: None,
+            last_sync_at_ms: None,
+            unreachable_since_ms: None,
+            reason: None,
+        };
+        handle.publish(local(), 1_000);
+        handle.publish(local(), 60_000);
+        assert!(events.try_recv().is_err());
+        assert_eq!(
+            handle.status().map(|status| status.state),
+            Some(state::LOCAL.to_string())
+        );
+    }
+}

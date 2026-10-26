@@ -1,0 +1,94 @@
+#+TITLE: A Gemini or Grok email change ends every later sweep of the profile =store-error= on its first read
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-10-23
+  :observed_in: agent-harbor HBR7 phase 2 working copy (on =4b59be3a88=); found by reading the write path while writing =e2e_sync_state_gemini_and_grok_email_change_is_a_new_account=, not yet reproduced by a test
+  :area: crates/ah-local-db/src/chat_history/sync.rs (=resolve_write_target=, =unmatched_write_collides=), crates/ah-cli/src/chat_history_sync.rs (=store_read=)
+  :END:
+
+* Observed
+
+  Gemini and Grok report no provider user id, so an email change there is a
+  new account key (specs/Chat-History-Sync-State.md §4.1.2 "Gemini and
+  Grok"). The provider still lists the same conversations under the new
+  email. The profile's next sweep lists them under =email:N= as new rows
+  and reads them. Each read writes the session id
+  =<provider>:<profile>:<conversation>=, which the profile already stored
+  under =O=:
+
+  - =resolve_write_target= does not match the stored row, because its
+    email (=O=) differs from the write's (=N=) (§6.4 email rule);
+  - =unmatched_write_collides= then finds the session id taken and
+    =upsert_session= refuses the write ("stored for another account; not
+    overwriting it");
+  - =store_read= turns that error into a =store-error= stop.
+
+  So the sweep ends =error= (=store-error=) on its first read, and so does
+  every later one: nothing is synced for =N= while the queue holds those
+  rows. The HBR7 test of §9 test 22 lists new conversation ids under =N=
+  (a new account's own conversations), so it does not exercise this case.
+
+* Expected
+
+  §4.1.2 says a new Gemini or Grok email "is a new account key. The earlier
+  conversations stay under the old email", and §9 test 22 says the sweep
+  goes on "with no re-key and no stop". Neither says what happens to
+  conversations the new key lists that the profile stored under the old
+  one. A sweep should not fail on every run because of them.
+
+* Evidence
+
+  - Source, at =4b59be3a88= plus the HBR7 phase 2 working copy: the email
+    rule of =resolve_write_target= and the collision check of
+    =unmatched_write_collides= (=crates/ah-local-db/src/chat_history/sync.rs=),
+    and the =store-error= stop of =store_read=
+    (=crates/ah-cli/src/chat_history_sync.rs=).
+  - Not reproduced by a test: §9 test 22
+    (=e2e_sync_state_gemini_and_grok_email_change_is_a_new_account=) lists
+    the new account's own conversations only.
+
+* Suggested direction
+
+  Options, for the spec owner: treat such a read as a per-conversation
+  skip (an =account-conflict=, as the bundle import does) rather than a
+  stop; or extend the repair procedure, or §10 question 10, to cover moving
+  an old Gemini or Grok account. ChatGPT and Claude are not affected when
+  the change is re-keyed (§4.1.2); an ambiguous change stops before any
+  read.
+
+* Related
+
+  - specs/Chat-History-Sync-State.md §4.1.2 ("Gemini and Grok"), §6.4 (the
+    email rule), §9 test 22 and §10 question 10.
+  - The one-time repair procedure of 2026-10-23
+    (=specs/Chat-History-Attribution-Repair.md=, deleted by HBR8), which did
+    not move an old Gemini or Grok account; superseded on 2026-10-25 by
+    specs/Chat-History-Account-Key-Migration.md.
+  - specs/Chat-History-Sync-State.md §4.1.2, §4.1.3, §6.4 and §9 test 28
+    (the resolution by design).
+  - milestones/2026-10-18-History-Backfill-Robustness.milestones.org HBR7.
+
+* Resolution (2026-10-25, by design; implemented by HBR8)
+
+  The operator decided on 2026-10-25 that chat-history accounts are keyed
+  by the provider's stable account id, not the email
+  (specs/Chat-History-Sync-State.md §4.1; HBR8). Gemini reports
+  =WIZ_global_data.S06Grb= and Grok =session.userId= (§4.1.2), so an email
+  change at either is a label update (§4.1.3): the conversations stay under
+  the same key and their reads match the stored sessions. The case that
+  remains, a profile signed in to a second account that lists the same
+  conversation ids, no longer collides either: a new session's id is
+  =<provider>:<account_key>:<conversation id>= and the profile-keyed unique
+  index of =chat_sessions= is removed (§6.4). §9 test 28 covers it. The
+  issue is closed when HBR8 lands with that test passing
+  (milestones/2026-10-18-History-Backfill-Robustness.milestones.org, HBR8).
+
+  Implemented by HBR8 (2026-10-25): the session ids, the account-keyed
+  write resolution (=resolve_write_target=, =unmatched_write_collides=, now
+  a session-id check only) and the removal of the unique index. Regression
+  test: =e2e_sync_state_second_account_on_one_profile_stores_same_conversation_ids=
+  (crates/ah-cli/tests/chat_history_sync_state_e2e.rs): a Grok profile signed
+  in to a second account lists the same conversation ids, stores them as new
+  rows with new session ids and ends =ok=.

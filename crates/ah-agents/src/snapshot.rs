@@ -26,15 +26,11 @@ pub fn append_arg_before_stderr_redirection(command: &str, arg: &str) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    // Mutex to serialize tests that modify the environment variable
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
 
     /// Verifies command unchanged when no recorder socket env var.
     #[test]
+    #[serial_test::serial(env)]
     fn test_build_snapshot_command_without_socket() {
-        let _guard = ENV_LOCK.lock().unwrap();
         std::env::remove_var("AH_RECORDER_IPC_SOCKET");
         assert_eq!(
             build_snapshot_command("ah agent fs snapshot"),
@@ -44,8 +40,8 @@ mod tests {
 
     /// Verifies recorder socket appended when env var present.
     #[test]
+    #[serial_test::serial(env)]
     fn test_build_snapshot_command_with_socket() {
-        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("AH_RECORDER_IPC_SOCKET", "/tmp/test.sock");
         let result = build_snapshot_command("ah agent fs snapshot");
         std::env::remove_var("AH_RECORDER_IPC_SOCKET");
@@ -58,8 +54,8 @@ mod tests {
     /// Verifies recorder socket is inserted before stderr redirection so later
     /// options do not become trailing hook payload.
     #[test]
+    #[serial_test::serial(env)]
     fn test_build_snapshot_command_inserts_socket_before_stderr_redirection() {
-        let _guard = ENV_LOCK.lock().unwrap();
         std::env::set_var("AH_RECORDER_IPC_SOCKET", "/tmp/test.sock");
         let result = build_snapshot_command("ah agent fs snapshot 2>/dev/null");
         std::env::remove_var("AH_RECORDER_IPC_SOCKET");

@@ -886,17 +886,20 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn front_matter_name_prefers_declared_name() {
         let content = "---\nname: custom-skill\ndescription: x\n---\n# body";
         assert_eq!(front_matter_name(content), Some("custom-skill".to_string()));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn front_matter_name_absent_without_block() {
         assert_eq!(front_matter_name("# Just a heading\n"), None);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn translate_with_options_threads_overrides_into_skill_content() {
         use ah_extras::load_extra;
 
@@ -939,6 +942,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_remote_extension_for_http() {
         let server = McpServerConfig {
             name: "figma".to_string(),

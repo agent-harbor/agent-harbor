@@ -1,0 +1,257 @@
+#+TITLE: Login-First Onboarding and Vault Sync Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1: Persist [onboarding].completed metadata and auto-trigger onboarding on first interactive ah / ah tui / ah webui use
+  :last_updated: 2026-10-22
+  :current_milestone: M1
+  :executive_summary: Automatic first-use onboarding trigger for CLI and Desktop App, login-first onboarding wizard step order (Connect & Vault Sync -> Run Modes -> Multiplexer/System Setup -> Agents -> Browser Migration), immediate E2E credential vault pull and materialization after sign-in, and smart-skipping of coding-agent credentials and browser sessions already imported and synced in the user's account.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Automatically launch onboarding on first interactive use of ah or the Desktop App; move platform sign-in and resident-mode selection to the start of onboarding; synchronize the user's account data and E2E-encrypted credential vault immediately upon sign-in; and skip importing coding-agent credentials or browser cookies that were already imported and synced from the user's vault.
+  :related_specs: [[file:../specs/User-Onboarding.md][User-Onboarding.md]], [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]], [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]], [[file:../specs/Credentials-Management.md][Credentials-Management.md]], [[file:../specs/Browser-Session-Migration.md][Browser-Session-Migration.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/Multi-OS-Testing.md][Multi-OS-Testing.md]]
+  :END:
+
+  Implementation tracker for the Login-First Onboarding and Vault Sync
+  initiative. Ensures first-time users automatically enter the onboarding wizard
+  with account sign-in as the initial step, immediately synchronizes their E2E
+  credential vault (`ah-vault-sync-client`) and managed browser profiles after
+  login, and skips redundant credential/cookie imports in the remaining
+  onboarding steps.
+
+* Milestones
+
+** M0: Plan committed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Updated specs/User-Onboarding.md and specs/Platform-Login-and-Credential-Sync.md with automatic first-use onboarding trigger, login-first step ordering, immediate post-login vault sync, and smart-skipping of already-synced agent credentials and browser sessions.
+    - [x] Documented alternative and complementary distributed execution models (Reprobuild distributed builds and live session migration across machines) in specs/Self-Hosted-Fleet.md, specs/Multi-OS-Testing.md, and specs/Long-Horizon-Task-Execution.md.
+    - [x] Created milestone plan in milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org and verified with ah lint.
+
+*** Verification
+    - test_name: git status
+      description: Verifies updated specifications and milestone plan file are tracked cleanly and pass ah lint
+      status: passing
+
+*** Implementation Details
+    Re-ordered the normative onboarding flow in `specs/User-Onboarding.md` so
+    `Connect to Agent Harbor` (Step 1 in TUI, Step 2 in GUI after Welcome) and
+    `How Agent Harbor Runs on This Computer` precede tool, agent credential, and
+    browser session setup. Specified automatic first-use onboarding when
+    `[onboarding].completed` is not `true`, immediate post-login vault pull and
+    materialization (`vault_bridge::materialize_into_registry` and
+    `vault_bridge::materialize_browser_profiles_from_vault`), and smart-skipping
+    of already-synced credentials and browser cookies.
+
+*** Key Source Files
+    - specs/User-Onboarding.md - Authoritative specification for TUI and GUI onboarding
+    - specs/Platform-Login-and-Credential-Sync.md - Platform login and E2E vault sync specification
+    - specs/Self-Hosted-Fleet.md - Self-hosted fleet and distributed execution models
+    - specs/Multi-OS-Testing.md - Multi-OS testing and alternative distributed execution models
+    - specs/Long-Horizon-Task-Execution.md - Long-horizon task execution specification
+    - milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org - Milestone implementation plan
+
+** M1: Onboarding Completion Tracking and Automatic First-Use CLI Trigger
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Extend `persist_selections` and add `mark_onboarding_completed` / `is_onboarding_completed` in `crates/ah-core/src/onboard/config.rs` to write and read `[onboarding].completed = true`, `completed_at`, and `version` in the resolved user `config.toml`.
+    - [ ] Wire `POST /api/onboard/complete` and `GET /api/onboard/status` in `crates/ah-rest-server/src/handlers/onboard.rs` to persist and report `[onboarding].completed` from the resolved user `config.toml`.
+    - [ ] Add `should_auto_run_onboarding` in `crates/ah-cli/src/main.rs` so interactive invocations of `ah` (no subcommand), `ah tui`, and `ah webui` automatically run `OnboardArgs::run`, reload `ConfigResult`, and continue into the requested UI when `[onboarding].completed` is not `true` (bypassed when `--non-interactive`, `--json`, non-TTY stdio, or `AH_SKIP_ONBOARDING=1` is present).
+
+*** Verification
+    - test_name: test_persist_selections_writes_onboarding_completed_metadata
+      file: crates/ah-core/src/onboard/config.rs
+      description: Verifies that persist_selections and mark_onboarding_completed atomically write [onboarding].completed = true, completed_at, and version to config.toml and is_onboarding_completed reads them back accurately
+      status: pending
+
+    - test_name: test_first_use_auto_triggers_onboarding_only_for_interactive_ui_entrypoints
+      file: crates/ah-cli/src/main.rs
+      description: Verifies that ah, ah tui, and ah webui trigger onboarding when [onboarding].completed is false on an interactive TTY, whereas subcommands, --non-interactive, --json, and AH_SKIP_ONBOARDING=1 never block on onboarding
+      status: pending
+
+    - test_name: test_rest_onboard_complete_persists_completion_to_user_config
+      file: crates/ah-rest-server/tests/onboard_api_test.rs
+      description: Verifies that POST /api/onboard/complete writes [onboarding].completed = true to config.toml and subsequent GET /api/onboard/status returns onboarding_completed = true
+      status: pending
+
+*** Implementation Details
+    Preserve backwards compatibility for existing user configs that already set
+    `[general].agents` before `[onboarding].completed` existed so upgrading users
+    are not unexpectedly re-prompted, while fresh installs without
+    `[onboarding].completed` automatically enter the wizard on first `ah` launch.
+
+*** Key Source Files
+    - crates/ah-core/src/onboard/config.rs - Onboarding configuration persistence and completion check
+    - crates/ah-cli/src/main.rs - First-use auto-onboarding gate before default TUI/WebUI launch
+    - crates/ah-rest-server/src/handlers/onboard.rs - REST status and completion handlers
+
+** M2: Vault-Aware Credential and Browser Detection with Smart-Skip Metadata
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Define `CredentialSource` (`VaultSynced`, `LocalRegistry`, `SystemImportable`, `None`) and add `already_synced: bool` and `credential_source: CredentialSource` to `DetectedAgent` in `crates/ah-core/src/onboard/types.rs` and `AgentInfo` in `crates/ah-rest-server/src/handlers/onboard.rs`.
+    - [ ] Update `detect_agents` in `crates/ah-core/src/onboard/detection.rs` to inspect the Agent Harbor credential registry (`ah_credentials::storage::load_registry`) and vault sync ledger (`vault/sync.toml`) first, marking agents satisfied by synced vault objects as `CredentialSource::VaultSynced` (`already_synced = true`) and local registry entries as `CredentialSource::LocalRegistry` (`already_synced = true`).
+    - [ ] Add `already_synced: bool` to `ServiceCookieStatus` in `crates/ah-core/src/onboard/types.rs` and update `detect_browser_profiles` / `migrate_browser_cookies` in `crates/ah-core/src/onboard/detection.rs` to inspect cookies already materialized in Agent Harbor's managed browser profiles (`~/.local/share/agent-browser-profiles/`) and skip already-synced AI services.
+    - [ ] Remove the pre-wizard `if !has_authenticated_agent { anyhow::bail!(...) }` guard from `crates/ah-cli/src/onboard/mod.rs` so `ah onboard` launches even when zero agents are authenticated prior to Step 1 login and vault sync.
+
+*** Verification
+    - test_name: test_detect_agents_identifies_vault_synced_and_local_registry_credentials
+      file: crates/ah-core/src/onboard/detection.rs
+      description: Verifies that detect_agents marks agents present in accounts.toml and vault/sync.toml as VaultSynced with already_synced = true, and agents with only raw home files as SystemImportable with already_synced = false
+      status: pending
+
+    - test_name: test_detect_browser_profiles_marks_services_already_in_managed_profile
+      file: crates/ah-core/src/onboard/detection.rs
+      description: Verifies that when the managed agent browser profile already contains active cookies for ChatGPT and Claude, detect_browser_profiles sets already_synced = true for those services and migrate_browser_cookies skips them
+      status: pending
+
+    - test_name: test_onboard_starts_when_installed_agents_are_not_yet_authenticated
+      file: crates/ah-cli/tests/onboard_wizard_e2e.rs
+      description: Verifies that ah onboard does not bail before opening the wizard when agents are installed but unauthenticated prior to Step 1 sign-in
+      status: pending
+
+*** Implementation Details
+    Add a helper `DetectedBrowserProfile::has_unsynced_services(&self) -> bool`
+    that returns `true` only when at least one service has
+    `has_cookies && !already_synced`. Both TUI `StepPlan` and GUI onboarding use
+    this predicate to skip the Browser Credential Migration step altogether when
+    vault sync already covers every local browser service.
+
+*** Key Source Files
+    - crates/ah-core/src/onboard/types.rs - `CredentialSource`, `DetectedAgent`, and `ServiceCookieStatus` types
+    - crates/ah-core/src/onboard/detection.rs - Vault-aware agent and browser cookie detection
+    - crates/ah-cli/src/onboard/mod.rs - Precondition checks for `ah onboard`
+
+** M3: Immediate Post-Login Account & Vault Synchronization in Onboarding Backend
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1, M2
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Define `VaultSyncSummary` (`synced`, `synced_agents`, `synced_browser_profiles`, `synced_services`, `error`) on `PlatformConnectionStatus` in `crates/ah-core/src/onboard/connection.rs` and expose it in `GET /api/onboard/status` and `GET /api/onboard/sign-in/status` in `crates/ah-rest-server/src/handlers/onboard.rs`.
+    - [ ] Implement `sync_account_vault_after_sign_in` in `crates/ah-cli/src/onboard/backend.rs` and wire it into `crate::login::sign_in` / onboarding sign-in completion: unlock the local vault (using OS keystore / passkey / configured passphrase), run `VaultSyncClient::sync_once(&mut vault, SyncDirection::Pull)`, materialize synced agent credentials (`vault_bridge::materialize_into_registry`) and synced browser profiles (`vault_bridge::materialize_browser_profiles_from_vault`), and populate `VaultSyncSummary`.
+    - [ ] Wire `POST /api/onboard/import-credentials`, `POST /api/onboard/reauth-provider`, and `POST /api/onboard/migrate-cookies` (plus TUI equivalents) to seal newly imported credentials and browser profiles into the vault (`vault_bridge::seal_account_after_store`, `vault_bridge::seal_browser_profile`) and push them when signed in.
+
+*** Verification
+    - test_name: test_sign_in_during_onboarding_pulls_and_materializes_vault_objects
+      file: crates/ah-cli/src/onboard/backend.rs
+      description: Verifies that completing sign-in against a server holding sealed agent credentials and browser profiles pulls and materializes them into accounts.toml and agent-browser-profiles and returns an accurate VaultSyncSummary
+      status: pending
+
+    - test_name: test_rest_sign_in_status_reports_vault_sync_summary_and_refreshes_agents
+      file: crates/ah-rest-server/tests/onboard_api_test.rs
+      description: Verifies that GET /api/onboard/sign-in/status includes vault_sync with synced_agents and synced_services and subsequent GET /api/onboard/status reports those agents as vault-synced
+      status: pending
+
+    - test_name: test_onboarding_import_and_cookie_migration_seal_into_vault
+      file: crates/ah-rest-server/tests/onboard_api_test.rs
+      description: Verifies that importing a local agent credential or migrating unsynced browser cookies during onboarding seals the new objects into the unlocked vault
+      status: pending
+
+*** Implementation Details
+    Ensure vault sync failures (for example, an unreachable relay or a vault
+    awaiting cross-device approval on a second device) are reported non-fatally
+    in `VaultSyncSummary.error` so sign-in and fleet enrollment still succeed and
+    the remaining onboarding steps gracefully fall back to local credential
+    import.
+
+*** Key Source Files
+    - crates/ah-core/src/onboard/connection.rs - `VaultSyncSummary` and `PlatformConnectionStatus`
+    - crates/ah-cli/src/onboard/backend.rs - `CliOnboardingBackend` post-login vault pull and materialization
+    - crates/ah-cli/src/credentials/vault_bridge.rs - Registry and browser-profile vault materialization helpers
+    - crates/ah-rest-server/src/handlers/onboard.rs - REST onboarding sign-in, vault sync, and import handlers
+
+** M4: Login-First TUI Onboarding Wizard and Dynamic Post-Sync Step Skipping
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2, M3
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Reorder `WizardPhase` and `StepPlan::compute` in `crates/ah-cli/src/onboard/wizard.rs` to the login-first sequence: `Connect` (Step 1) -> `RunModes` (Step 2) -> `Multiplexer` (Step 3) -> `Agents` (Step 4) -> `BrowserMigration` (Step 5).
+    - [ ] Update `settle_connect` in `crates/ah-cli/src/onboard/wizard.rs` so that when Step 1 sign-in and vault sync complete, the wizard refreshes `agents`, `browser_profiles`, and `modes`, pre-selects newly synced agents (`already_synced == true`), and recomputes `StepPlan` (dynamically omitting `BrowserMigration` when all local browser services are now `already_synced`).
+    - [ ] Update Step 4 (`render_agent_step` / `handle_agent_key`) in `crates/ah-cli/src/onboard/wizard.rs` to display `✓ synced from vault` for `VaultSynced` agents, skip prompting to import local credentials for `already_synced` agents, and provide in-wizard local import (`i`) and web re-auth (`a`) for unsynced installed agents.
+    - [ ] Update Step 5 (`render_browser_step` / `handle_browser_key`) and the completion summary (`render_complete`) in `crates/ah-cli/src/onboard/wizard.rs` to display already-synced service notes and skip migrating cookies that were already synced from the vault.
+
+*** Verification
+    - test_name: test_step_plan_orders_connect_and_run_modes_before_mux_agents_and_browser
+      file: crates/ah-cli/src/onboard/wizard.rs
+      description: Verifies that StepPlan::compute places Connect and RunModes as Steps 1 and 2 before Multiplexer, Agents, and BrowserMigration
+      status: pending
+
+    - test_name: test_post_login_vault_sync_refreshes_wizard_state_and_skips_synced_steps
+      file: crates/ah-cli/src/onboard/wizard.rs
+      description: Verifies that after Connect succeeds with synced vault credentials and browser sessions, Agents pre-selects the synced agents without import prompts and StepPlan drops BrowserMigration when all local services are covered
+      status: pending
+
+    - test_name: e2e_onboard_login_first_syncs_vault_and_skips_imported_credentials
+      file: crates/ah-cli/tests/onboard_wizard_e2e.rs
+      description: End-to-end test driving ah onboard through Step 1 sign-in, verifying vault credentials and browser profiles are pulled, synced agents are pre-selected in Step 4, and already-synced browser cookies are skipped in Step 5
+      status: pending
+
+*** Implementation Details
+    When the user is already signed in before running `ah onboard`, run a
+    best-effort vault pull during wizard initialization in
+    `crates/ah-cli/src/onboard/mod.rs` before constructing `WizardInputs`, so
+    re-running `ah onboard` skips Step 1 (`Connect`) and immediately reflects all
+    vault-synced credentials.
+
+*** Key Source Files
+    - crates/ah-cli/src/onboard/wizard.rs - Login-first TUI wizard state machine, step plan, and rendering
+    - crates/ah-cli/src/onboard/mod.rs - Pre-wizard vault pull when already signed in and completion persistence
+    - crates/ah-cli/tests/onboard_wizard_e2e.rs - TUI onboarding E2E tests
+
+** M5: Desktop / WebUI Login-First Onboarding Wizard and E2E Verification
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3, M4
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Update the GUI / WebUI onboarding wizard step machine to place **Connect Account & Sync Vault** (Step 2) and **Run Modes** (Step 3) immediately after **Welcome** (Step 1), ahead of System Setup, FSKit Activation, Agent Setup, and Browser Cookie Migration.
+    - [ ] Update the GUI Agent Setup and Browser Cookie Migration views to render `Synced from Vault ✓` badges, pre-select vault-synced agents, hide/skip the `Import Credentials` action for agents where `already_synced == true`, and skip the Browser Cookie Migration step when all discovered local browser cookies are `already_synced`.
+    - [ ] Add Vitest unit tests and Playwright E2E tests in `webui/app/src/routes/__tests__/onboarding.test.tsx` and `webui/e2e-tests/tests/onboarding-flow.spec.ts` verifying login-first step order, vault sync confirmation, and credential/browser smart-skipping.
+
+*** Verification
+    - test_name: onboarding wizard runs connect and vault sync before agent and browser setup
+      file: webui/app/src/routes/__tests__/onboarding.test.tsx
+      description: Verifies that the GUI onboarding wizard presents Connect Account as Step 2 and Run Modes as Step 3, displays synced vault counts after login, and skips importing already-synced agent and browser credentials
+      status: pending
+
+    - test_name: e2e onboarding flow auto-launches on first use and skips vault-synced credentials
+      file: webui/e2e-tests/tests/onboarding-flow.spec.ts
+      description: Playwright E2E test verifying first-use automatic redirect to onboarding, sign-in with vault sync, pre-selected synced agents, and persistence of onboarding_completed
+      status: pending
+
+*** Implementation Details
+    Bind the GUI wizard step list dynamically to `GET /api/onboard/status` and
+    re-fetch `/api/onboard/status` and `/api/onboard/browser-profiles` as soon as
+    `GET /api/onboard/sign-in/status` reports `signed_in: true`, ensuring the
+    remaining step count and agent/browser skip flags update immediately in the
+    UI.
+
+*** Key Source Files
+    - webui/app/src/routes/onboarding.tsx - WebUI onboarding route shell
+    - webui/app/src/routes/__tests__/onboarding.test.tsx - Onboarding unit tests
+    - webui/e2e-tests/tests/onboarding-flow.spec.ts - Playwright E2E onboarding test suite

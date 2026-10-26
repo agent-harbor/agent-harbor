@@ -95,6 +95,58 @@ fn loop_driver_task_title_from_labels(
         .map(ToOwned::to_owned)
 }
 
+/// The most a sealed credential projection's envelope may carry, hex digits.
+const MAX_CREDENTIAL_PROJECTION_ENVELOPE_HEX: usize = 64 * 1024;
+
+/// Remove the sealed credential projection a client sent as the
+/// [`ah_executor_control_proto::CREDENTIAL_PROJECTION_LABEL`] label and return
+/// it, validated for shape only: the server cannot open it (it is addressed to
+/// the executor's vault device) and never tries. The label is removed so the
+/// ciphertext is not persisted with the task's labels or echoed to clients.
+fn take_credential_projection(
+    labels: &mut HashMap<String, String>,
+) -> Result<Option<ah_executor_control_proto::SealedCredentialProjection>, String> {
+    let Some(raw) = labels.remove(ah_executor_control_proto::CREDENTIAL_PROJECTION_LABEL) else {
+        return Ok(None);
+    };
+    let projection: ah_executor_control_proto::SealedCredentialProjection =
+        serde_json::from_str(&raw).map_err(|_| {
+            "the credential projection label is not a sealed projection".to_string()
+        })?;
+    let plain = |value: &str| {
+        !value.is_empty() && value.len() <= 64 && value.chars().all(|c| c.is_ascii_alphanumeric())
+    };
+    if !plain(&projection.device_id) || !plain(&projection.context) {
+        return Err("the credential projection names an invalid device or context".to_string());
+    }
+    if projection.envelope.is_empty()
+        || projection.envelope.len() > MAX_CREDENTIAL_PROJECTION_ENVELOPE_HEX
+        || !projection.envelope.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("the credential projection envelope is not bounded hex".to_string());
+    }
+    Ok(Some(projection))
+}
+
+/// `execute` with the sealed projection (if any) attached. The executor opens
+/// it before the agent runs; nothing on the server reads it.
+fn with_credential_projection(
+    mut execute: PullRpcRequest,
+    projection: Option<&ah_executor_control_proto::SealedCredentialProjection>,
+) -> PullRpcRequest {
+    if let (
+        PullRpcRequest::ExecuteAgent {
+            credential_projection,
+            ..
+        },
+        Some(projection),
+    ) = (&mut execute, projection)
+    {
+        *credential_projection = Some(Box::new(projection.clone()));
+    }
+    execute
+}
+
 fn session_role_from_labels(labels: &HashMap<String, String>) -> Option<String> {
     labels
         .get("sdk.role")
@@ -116,10 +168,14 @@ fn requested_hosted_executor_id(labels: &HashMap<String, String>) -> Option<&str
 /// The session a hosted BYO task runs on its organization's executor, as the
 /// server caches and serves it. Placement and persistence are
 /// [`crate::hosted_placement::place_session`]'s.
+///
+/// `priority` is the level the session starts at, resolved by the caller with
+/// [`crate::models::creation_priority`] (`specs/Inbox-Prioritization.md`).
 pub(crate) fn hosted_task_session(
     session_id: &str,
     request: &CreateTaskRequest,
     agent: &AgentChoice,
+    priority: ah_domain_types::SessionPriority,
 ) -> InternalSession {
     let session_id = session_id.to_string();
     let now = chrono::Utc::now();
@@ -180,6 +236,7 @@ pub(crate) fn hosted_task_session(
                 events: format!("/api/v1/sessions/{session_id}/events"),
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
+            priority,
         },
         logs: Vec::new(),
         events: vec![SessionEvent::status(status, now.timestamp_millis() as u64)],
@@ -249,6 +306,7 @@ fn task_session_record(
     request: &CreateTaskRequest,
     agent: Option<&AgentChoice>,
     is_executor_startup_anchor: bool,
+    priority: ah_domain_types::SessionPriority,
     repo_id: Option<i64>,
 ) -> SessionRecord {
     ah_local_db::SessionRecord {
@@ -303,6 +361,8 @@ fn task_session_record(
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        priority,
+        governing_data_sources: Vec::new(),
     }
 }
 
@@ -350,12 +410,23 @@ async fn place_hosted_task_session(
     execute: PullRpcRequest,
     repo_id: Option<i64>,
 ) -> ServerResult<crate::hosted_placement::HostedByoExecutionJob> {
+    let priority = crate::models::creation_priority(state.session_store.as_ref(), request)
+        .await
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     crate::hosted_placement::place_session(
         state,
         tenant_ctx,
         crate::hosted_placement::PlacedSession {
-            internal: hosted_task_session(session_id, request, agent),
-            record: task_session_record(session_id, task_id, request, Some(agent), false, repo_id),
+            internal: hosted_task_session(session_id, request, agent, priority),
+            record: task_session_record(
+                session_id,
+                task_id,
+                request,
+                Some(agent),
+                false,
+                priority,
+                repo_id,
+            ),
             launch_params: Some(task_launch_params(session_id, request, Some(agent))),
             task_id: Some(task_id.to_string()),
             team: team.cloned(),
@@ -420,6 +491,9 @@ async fn create_executor_startup_anchor_session(
     executor_label: &str,
     team: Option<&ah_local_db::TeamId>,
 ) -> ServerResult<Vec<String>> {
+    let priority = crate::models::creation_priority(state.session_store.as_ref(), request)
+        .await
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
     let now_ms = now.timestamp_millis() as u64;
@@ -495,6 +569,7 @@ async fn create_executor_startup_anchor_session(
                 events: format!("/api/v1/sessions/{}/events", session_id),
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
+            priority,
         },
         logs: vec![],
         events: vec![status_event],
@@ -1150,6 +1225,11 @@ pub(crate) async fn create_task_from_body(
         ));
     }
 
+    // A sealed credential projection (Self-Hosted-Fleet M7) is taken OFF the
+    // label map first: it is ciphertext addressed to the executor, not task
+    // metadata, and labels are persisted and echoed on every session.
+    let credential_projection =
+        take_credential_projection(&mut request.labels).map_err(ServerError::BadRequest)?;
     // The spend ceiling is SET HERE and nowhere else
     // (`Task-Orchestration-SDK.md` §"Spend budget"; M17 built it, M27 moved its
     // entrance). It arrives as the TYPED `budget` field, is validated before any
@@ -1236,6 +1316,13 @@ pub(crate) async fn create_task_from_body(
     // executors in a hosted deployment; the manager harness then runs THERE,
     // as the executor's `manager-harness` agent, not in this process.
     let hosted_byo_native = hosted_byo_request;
+    if credential_projection.is_some() && !hosted_byo_native {
+        return Err(ServerError::BadRequest(
+            "a credential projection is delivered to a session placed on an executor; name \
+             one with `executor` / `requires`, or omit the projection"
+                .to_string(),
+        ));
+    }
 
     if matches!(
         executor_engine,
@@ -1247,18 +1334,23 @@ pub(crate) async fn create_task_from_body(
         ));
     }
 
-    // Validate workspace path if provided
-    if !hosted_byo_native {
-        if let Some(ref ws_path) = request.workspace_path {
-            validate_workspace_path(ws_path, &state.config.execution).map_err(|e| {
-                tracing::warn!(
-                    workspace_path = %ws_path,
-                    error = %e,
-                    "Workspace path validation failed - rejecting task creation"
-                );
-                ServerError::BadRequest(e)
-            })?;
-        }
+    // Validate workspace path if provided. A hosted task's workspace is a path
+    // on its executor: checked lexically here, and against the roots the
+    // executor serves there (`hosted_workspace::validate_executor_workspace_path`).
+    if let Some(ref ws_path) = request.workspace_path {
+        let checked = if hosted_byo_native {
+            crate::hosted_workspace::validate_executor_workspace_path(ws_path)
+        } else {
+            validate_workspace_path(ws_path, &state.config.execution)
+        };
+        checked.map_err(|e| {
+            tracing::warn!(
+                workspace_path = %ws_path,
+                error = %e,
+                "Workspace path validation failed - rejecting task creation"
+            );
+            ServerError::BadRequest(e)
+        })?;
     }
 
     // Validate task-associated context files before creating any database
@@ -1267,15 +1359,13 @@ pub(crate) async fn create_task_from_body(
     // directory at the request boundary.
     if let Some(ref entries) = request.task_context_files {
         // Registered context files are read and written in the task's
-        // workspace `.ah/` on THIS server. A hosted task's workspace is a path
-        // on its organization's executor, so a hosted deployment refuses them
-        // here, before any record exists.
-        crate::hosted_placement::refuse_server_filesystem(
-            &state.config,
-            "taskContextFiles (task context files)",
-        )?;
-        // The same reason on a single-user hub: a placed task's workspace is
-        // on the enrolled executor, not on this server.
+        // workspace `.ah/`. A hosted task's workspace is a path on its
+        // organization's executor, which this server never resolves: there the
+        // path is checked lexically against the workspace path, and the
+        // executor confines it again when it is read or written.
+        let hosted = crate::hosted_workspace::served_by_executors(&state);
+        // A single-user hub's placed task: its workspace is on the enrolled
+        // executor, which this deployment does not serve workspaces from.
         if single_user_placement {
             return Err(ServerError::NotImplemented(
                 "taskContextFiles (task context files) are not available for a task placed on \
@@ -1294,10 +1384,15 @@ pub(crate) async fn create_task_from_body(
                 tracing::warn!(error = %e, "taskContextFiles entry has invalid name");
                 ServerError::BadRequest(e)
             })?;
-            crate::handlers::context_files::validate_registered_context_file_path(
-                ws_path,
-                &entry.path,
-            )
+            if hosted {
+                crate::handlers::context_files::hosted_context_relative_path(ws_path, &entry.path)
+                    .map(|_| ())
+            } else {
+                crate::handlers::context_files::validate_registered_context_file_path(
+                    ws_path,
+                    &entry.path,
+                )
+            }
             .map_err(|e| {
                 tracing::warn!(
                     name = %entry.name,
@@ -1573,6 +1668,8 @@ pub(crate) async fn create_task_from_body(
                             request.working_copy_mode.clone(),
                             Vec::new(),
                         );
+                        let execute =
+                            with_credential_projection(execute, credential_projection.as_ref());
                         let placed = place_hosted_task_session(
                             &state,
                             &tenant_ctx,
@@ -2137,6 +2234,12 @@ pub(crate) async fn create_task_from_body(
     // Note: The polymorphic SessionStore may also create its own session records
     // (e.g., AcpBridgeSessionStore uses MockControlSessionStore for in-memory state
     // and agent spawning). The database records are needed for the loop driver.
+    // The level every session of this task starts at. Written into the row
+    // below, which UPSERTs over the one the session store already inserted, so
+    // it must be the same resolution the store made.
+    let session_priority = crate::models::creation_priority(state.session_store.as_ref(), &request)
+        .await
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     for (idx, session_id) in session_ids.iter().enumerate() {
         if hosted_byo_jobs.iter().any(|job| job.session_id() == session_id) {
             // Placed: its row, launch parameters and executor assignment were
@@ -2159,6 +2262,7 @@ pub(crate) async fn create_task_from_body(
             &request,
             agent,
             is_executor_startup_anchor,
+            session_priority,
             repository_id,
         );
 
@@ -2417,6 +2521,10 @@ pub async fn list_tasks(
         team_ctx.team().map(|team| team.as_str()),
         records,
         sessions_by_task,
+        // A hosted listing never asks the executors: its projections stay
+        // absent (`specs/Hosted-Tenant-Isolation.md` §"The server's own
+        // filesystem").
+        HashMap::new(),
     )
     .await?;
     if let Some(status) = filters.status.as_deref() {
@@ -2655,16 +2763,46 @@ async fn task_sessions_for_task_events(
         .await
         .map_err(|err| ServerError::Internal(format!("Failed to list task sessions: {err}")))?;
     reconcile_task_sessions(state, tenant_ctx, &mut sessions).await?;
-    append_loop_state_sessions_to_task_sessions(
-        state,
-        tenant_ctx,
-        task_id,
-        task.workspace_path.as_deref(),
-        &mut sessions,
-    )
-    .await?;
+    let source = task_loop_state_source(state, tenant_ctx, &task).await;
+    let loop_state_ids = loop_state_session_ids_of(&source, &task, &sessions).await?;
+    append_loop_state_sessions_to_task_sessions(state, tenant_ctx, loop_state_ids, &mut sessions)
+        .await?;
 
     Ok(sessions)
+}
+
+/// Where a single task's loop state is read from: its workspace on this
+/// server, or a hosted task's executor.
+async fn task_loop_state_source(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task: &ah_local_db::TaskRecord,
+) -> LoopStateSource {
+    if task_workspace_readable(state) {
+        LoopStateSource::Workspace
+    } else {
+        hosted_loop_state_source(state, tenant_ctx, task).await
+    }
+}
+
+/// The loop state's own session ids for `task`, whose known sessions are
+/// `sessions` (read off the async workers: a local source reads the disk).
+async fn loop_state_session_ids_of(
+    source: &LoopStateSource,
+    task: &ah_local_db::TaskRecord,
+    sessions: &[Session],
+) -> ServerResult<Vec<String>> {
+    let known_session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+    let (source, workspace_path, task_id) = (
+        source.clone(),
+        task.workspace_path.clone(),
+        task.id.0.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        source.session_ids(workspace_path.as_deref(), &task_id, &known_session_ids)
+    })
+    .await
+    .map_err(|error| ServerError::Internal(format!("failed to read the loop state: {error}")))
 }
 
 fn task_session_event_to_sse(
@@ -2733,24 +2871,40 @@ async fn task_response_from_record(
         .get_sessions(&task.id)
         .await
         .map_err(|error| ServerError::Internal(format!("failed to list task sessions: {error}")))?;
+    // One task: a hosted server reads its loop state from the task's
+    // executor, where the listing leaves it absent.
+    let sources = if task_workspace_readable(state) {
+        HashMap::new()
+    } else {
+        HashMap::from([(
+            task_id.clone(),
+            hosted_loop_state_source(state, tenant_ctx, &task).await,
+        )])
+    };
     task_responses_from_records(
         state,
         tenant_ctx,
         team,
         vec![task],
         HashMap::from([(task_id, sessions)]),
+        sources,
     )
     .await?
     .pop()
     .ok_or_else(|| ServerError::Internal("task projection returned no row".to_string()))
 }
 
+/// The task responses of `records`. Each task's loop-state projections come
+/// from `sources` when it names the task, else from its workspace on this
+/// server when this server may read it ([`task_workspace_readable`]), else
+/// they are absent.
 async fn task_responses_from_records(
     state: &AppState,
     tenant_ctx: &TenantContext,
     team: Option<&str>,
     records: Vec<ah_local_db::TaskRecord>,
     sessions_by_task: HashMap<String, Vec<SessionRecord>>,
+    mut sources: HashMap<String, LoopStateSource>,
 ) -> ServerResult<Vec<LongHorizonTaskResponse>> {
     let session_ids_by_task = sessions_by_task
         .iter()
@@ -2761,13 +2915,19 @@ async fn task_responses_from_records(
             )
         })
         .collect::<HashMap<_, _>>();
-    let read_workspace = task_workspace_readable(state);
+    let default_source = if task_workspace_readable(state) {
+        LoopStateSource::Workspace
+    } else {
+        LoopStateSource::Absent
+    };
     let mut responses = tokio::task::spawn_blocking(move || {
         records
             .into_iter()
             .map(|task| {
                 let ids = session_ids_by_task.get(task.id.0.as_str()).cloned().unwrap_or_default();
-                task_response_from_parts_with(task, ids.len() as i64, ids, read_workspace)
+                let source =
+                    sources.remove(task.id.0.as_str()).unwrap_or_else(|| default_source.clone());
+                task_response_from_parts_with(task, ids.len() as i64, ids, &source)
             })
             .collect::<Vec<_>>()
     })
@@ -2906,7 +3066,157 @@ fn task_response_from_parts(
     session_count: i64,
     session_ids: Vec<String>,
 ) -> LongHorizonTaskResponse {
-    task_response_from_parts_with(task, session_count, session_ids, true)
+    task_response_from_parts_with(
+        task,
+        session_count,
+        session_ids,
+        &LoopStateSource::Workspace,
+    )
+}
+
+/// How long a hosted single-task route waits for the task's executor to
+/// answer a loop-state read (`specs/Hosted-Tenant-Isolation.md` §"The server's
+/// own filesystem").
+pub(crate) const HOSTED_PROJECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Where a task response's loop-state projections come from.
+#[derive(Debug, Clone)]
+pub(crate) enum LoopStateSource {
+    /// The task's workspace on this server's disk (a local server), including
+    /// the newest loop-driver dump directory as a fallback.
+    Workspace,
+    /// Files already read (a hosted single task, from its executor): the
+    /// standard `.ah/loop-state/loop-state.json` with its modification time,
+    /// and `.ah/loop-state/task-config.json`.
+    Read {
+        loop_state: Option<(String, Option<chrono::DateTime<chrono::Utc>>)>,
+        task_config: Option<String>,
+    },
+    /// No projection (a hosted listing, or an executor that did not answer).
+    Absent,
+}
+
+impl LoopStateSource {
+    /// The loop-state metadata this source holds for `task_id`.
+    fn metadata(
+        &self,
+        workspace_path: Option<&str>,
+        task_id: &str,
+        ids: &[String],
+    ) -> LoopStateMetadata {
+        match (self, workspace_path) {
+            (LoopStateSource::Workspace, Some(workspace_path)) => {
+                read_loop_state_metadata(workspace_path, task_id, ids)
+            }
+            (
+                LoopStateSource::Read {
+                    loop_state: Some((content, modified_at)),
+                    ..
+                },
+                _,
+            ) => {
+                let mut metadata = parse_loop_state_metadata(content);
+                metadata.modified_at = *modified_at;
+                metadata
+            }
+            _ => LoopStateMetadata::default(),
+        }
+    }
+
+    /// The loop driver's own session (`parentSessionId` of its task config).
+    fn parent_session_id(
+        &self,
+        workspace_path: Option<&str>,
+        task_id: &str,
+        ids: &[String],
+    ) -> Option<String> {
+        match (self, workspace_path) {
+            (LoopStateSource::Workspace, Some(workspace_path)) => {
+                read_loop_state_parent_session_id(workspace_path, task_id, ids)
+            }
+            (
+                LoopStateSource::Read {
+                    task_config: Some(content),
+                    ..
+                },
+                _,
+            ) => parent_session_id_from_task_config(content),
+            _ => None,
+        }
+    }
+
+    /// The loop state's own session ids: the driver's session, then
+    /// `sessionIds`.
+    fn session_ids(
+        &self,
+        workspace_path: Option<&str>,
+        task_id: &str,
+        ids: &[String],
+    ) -> Vec<String> {
+        let metadata = self.metadata(workspace_path, task_id, ids);
+        let parent = self.parent_session_id(workspace_path, task_id, ids);
+        loop_state_session_ids_from(&metadata, parent)
+    }
+}
+
+/// Read `.ah/loop-state/<file_name>` of a hosted `task` from its executor,
+/// waiting at most [`HOSTED_PROJECTION_TIMEOUT`]: `None` when it is absent,
+/// not UTF-8, or the executor is not connected, does not answer in time or
+/// fails the read. A projection never fails the route that shows it.
+async fn hosted_loop_state_file(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task: &ah_local_db::TaskRecord,
+    file_name: &str,
+) -> Option<(String, Option<chrono::DateTime<chrono::Utc>>)> {
+    let path = format!(".ah/loop-state/{file_name}");
+    let read = async {
+        let workspace =
+            crate::hosted_workspace::HostedWorkspace::for_task(state, tenant_ctx, task).await?;
+        workspace
+            .read(
+                ah_executor_control_proto::WorkspaceScope::TaskState,
+                &path,
+                ah_executor_control_proto::workspace::MAX_WORKSPACE_READ_BYTES,
+            )
+            .await
+    };
+    match tokio::time::timeout(HOSTED_PROJECTION_TIMEOUT, read).await {
+        Ok(Ok(Some(file))) => {
+            let modified_at = file
+                .entry
+                .modified_unix_nanos
+                .and_then(|nanos| i64::try_from(nanos).ok())
+                .map(chrono::DateTime::<chrono::Utc>::from_timestamp_nanos);
+            String::from_utf8(file.bytes).ok().map(|content| (content, modified_at))
+        }
+        Ok(Ok(None)) => None,
+        Ok(Err(error)) => {
+            tracing::debug!(task_id = %task.id.0, file = %path, error = %error, "hosted loop-state projection is absent");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(task_id = %task.id.0, file = %path, "hosted loop-state projection timed out");
+            None
+        }
+    }
+}
+
+/// The loop-state projections of a hosted `task`, from its executor
+/// (`loop-state.json` and `task-config.json`, read concurrently).
+async fn hosted_loop_state_source(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task: &ah_local_db::TaskRecord,
+) -> LoopStateSource {
+    let (loop_state, task_config) = tokio::join!(
+        hosted_loop_state_file(state, tenant_ctx, task, "loop-state.json"),
+        hosted_loop_state_file(state, tenant_ctx, task, "task-config.json"),
+    );
+    LoopStateSource::Read {
+        loop_state,
+        task_config: task_config.map(|(content, _)| content),
+    }
 }
 
 /// Whether this server may read a task's workspace for its loop-state
@@ -2917,22 +3227,20 @@ fn task_workspace_readable(state: &AppState) -> bool {
     crate::hosted_placement::local_execution_allowed(&state.config)
 }
 
-/// [`task_response_from_parts`], reading the task's workspace loop state only
-/// when `read_workspace` ([`task_workspace_readable`]).
+/// [`task_response_from_parts`], with the loop-state projections from
+/// `source`.
 fn task_response_from_parts_with(
     task: ah_local_db::TaskRecord,
     session_count: i64,
     session_ids: Vec<String>,
-    read_workspace: bool,
+    source: &LoopStateSource,
 ) -> LongHorizonTaskResponse {
     let task_id = task.id.0.clone();
     let workspace_path = task.workspace_path.clone();
-    let readable_workspace = workspace_path.as_deref().filter(|_| read_workspace);
-    let loop_metadata = readable_workspace
-        .map(|workspace_path| read_loop_state_metadata(workspace_path, &task_id, &session_ids))
-        .unwrap_or_default();
+    let loop_metadata = source.metadata(workspace_path.as_deref(), &task_id, &session_ids);
+    let loop_state_ids = source.session_ids(workspace_path.as_deref(), &task_id, &session_ids);
     let mut loop_state = loop_metadata.state_json;
-    let session_ids = task_response_session_ids(readable_workspace, &task_id, session_ids);
+    let session_ids = task_response_session_ids(loop_state_ids, session_ids);
     let session_count = session_count.max(session_ids.len() as i64);
     merge_task_session_ids_into_loop_state(&mut loop_state, &session_ids);
     let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&task.created_at).ok().map(|created| {
@@ -2993,13 +3301,9 @@ where
 }
 
 fn task_response_session_ids(
-    workspace_path: Option<&str>,
-    task_id: &str,
+    loop_state_session_ids: Vec<String>,
     session_ids: Vec<String>,
 ) -> Vec<String> {
-    let loop_state_session_ids = workspace_path
-        .map(|workspace_path| loop_state_session_ids(workspace_path, task_id, &session_ids))
-        .unwrap_or_default();
     let mut seen = BTreeSet::new();
     let mut merged = Vec::new();
     for session_id in session_ids.into_iter().chain(loop_state_session_ids) {
@@ -4135,24 +4439,24 @@ pub async fn get_task_sessions(
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to list sessions: {}", e)))?;
     reconcile_task_sessions(&state, &tenant_ctx, &mut sessions).await?;
-    append_loop_state_sessions_to_task_sessions(
-        &state,
-        &tenant_ctx,
-        &task_id,
-        task.workspace_path.as_deref(),
-        &mut sessions,
-    )
-    .await?;
+    // The loop state's own sessions: from the workspace on this server, or a
+    // hosted task's from its executor (absent when it does not answer).
+    let source = task_loop_state_source(&state, &tenant_ctx, &task).await;
+    let loop_state_ids = loop_state_session_ids_of(&source, &task, &sessions).await?;
+    append_loop_state_sessions_to_task_sessions(&state, &tenant_ctx, loop_state_ids, &mut sessions)
+        .await?;
+    let workspace_path = task.workspace_path.clone();
 
-    let startup_session_id = task
-        .workspace_path
-        .as_deref()
-        .filter(|_| task_workspace_readable(&state))
-        .and_then(|workspace_path| {
-            let known_session_ids =
-                sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
-            read_loop_state_parent_session_id(workspace_path, &task_id, &known_session_ids)
-        });
+    let startup_session_id = {
+        let known_session_ids =
+            sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+        let task_id = task_id.clone();
+        tokio::task::spawn_blocking(move || {
+            source.parent_session_id(workspace_path.as_deref(), &task_id, &known_session_ids)
+        })
+        .await
+        .map_err(|error| ServerError::Internal(format!("failed to read the loop state: {error}")))?
+    };
     let total = sessions.len() as i64;
 
     let session_infos: Vec<TaskSessionInfo> = sessions
@@ -4253,16 +4557,11 @@ fn task_session_response_role(
 async fn append_loop_state_sessions_to_task_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
-    task_id: &str,
-    workspace_path: Option<&str>,
+    loop_state_session_ids: Vec<String>,
     sessions: &mut Vec<Session>,
 ) -> ServerResult<()> {
-    let Some(workspace_path) = workspace_path.filter(|_| task_workspace_readable(state)) else {
-        return Ok(());
-    };
     let mut seen = sessions.iter().map(|session| session.id.clone()).collect::<BTreeSet<_>>();
-    let known_session_ids = seen.iter().cloned().collect::<Vec<_>>();
-    for session_id in loop_state_session_ids(workspace_path, task_id, &known_session_ids) {
+    for session_id in loop_state_session_ids {
         if !seen.insert(session_id.clone()) {
             continue;
         }
@@ -4340,18 +4639,25 @@ fn latest_session_status_event(events: &[SessionEvent]) -> Option<(SessionStatus
         .max_by_key(|(_, timestamp)| *timestamp)
 }
 
+#[cfg(test)]
 fn loop_state_session_ids(
     workspace_path: &str,
     task_id: &str,
     known_session_ids: &[String],
 ) -> Vec<String> {
-    let metadata = read_loop_state_metadata(workspace_path, task_id, known_session_ids);
+    LoopStateSource::Workspace.session_ids(Some(workspace_path), task_id, known_session_ids)
+}
+
+/// The loop state's own session ids: `parent` (the driver's session), then
+/// `sessionIds`, each once.
+fn loop_state_session_ids_from(
+    metadata: &LoopStateMetadata,
+    parent: Option<String>,
+) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut session_ids = Vec::new();
 
-    if let Some(parent_session_id) =
-        read_loop_state_parent_session_id(workspace_path, task_id, known_session_ids)
-    {
+    if let Some(parent_session_id) = parent {
         if seen.insert(parent_session_id.clone()) {
             session_ids.push(parent_session_id);
         }
@@ -4387,7 +4693,12 @@ fn read_loop_state_parent_session_id(
     let content = std::fs::read_to_string(&standard_task_config_path).ok().or_else(|| {
         read_newest_task_dump_file(workspace_path, task_id, session_ids, "task-config.json")
     })?;
-    let parsed: serde_json::Value = serde_json::from_str(&content).ok()?;
+    parent_session_id_from_task_config(&content)
+}
+
+/// The loop driver's session named by a `task-config.json`.
+fn parent_session_id_from_task_config(content: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(content).ok()?;
     ["parentSessionId", "parent_session_id"]
         .into_iter()
         .filter_map(|key| parsed.get(key).and_then(|value| value.as_str()))
@@ -4422,10 +4733,19 @@ pub async fn get_task_diff(
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
-    // The legacy diff runs git (including `git add -N`) in the task's workspace
-    // on THIS server. A hosted task's workspace is a tenant-chosen path on its
-    // executor, which a hosted server never reads or writes.
-    crate::hosted_placement::refuse_server_filesystem(&state.config, "A task workspace diff")?;
+    // The legacy diff runs git (including `git add -N`) in the task's workspace.
+    // A hosted task's workspace is on its executor, which runs the same diff
+    // there (`workspace_task_diff`); the hosted server never runs git itself.
+    if crate::hosted_workspace::served_by_executors(&state) {
+        let workspace =
+            crate::hosted_workspace::HostedWorkspace::for_task(&state, &tenant_ctx, &task).await?;
+        let diff: TaskDiffResponse = workspace
+            .inspect(ah_executor_control_proto::WorkspaceInspection::TaskDiff {
+                task_id: task_id.clone(),
+            })
+            .await?;
+        return Ok((task_diff_deprecation_headers(), Json(diff)));
+    }
 
     let workspace_path = task.workspace_path.ok_or_else(|| {
         ServerError::BadRequest(format!("Task {task_id} has no workspace path configured"))
@@ -4447,6 +4767,11 @@ pub async fn get_task_diff(
         legacy_workspace_task_diff(&task_id, &workspace_path).await?
     };
 
+    Ok((task_diff_deprecation_headers(), Json(diff)))
+}
+
+/// The deprecation headers of `GET /api/v1/tasks/{id}/diff`.
+fn task_diff_deprecation_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert("Deprecation", HeaderValue::from_static("true"));
     headers.insert(
@@ -4459,14 +4784,70 @@ pub async fn get_task_diff(
             "299 - \"GET /api/v1/tasks/{id}/diff is deprecated; use snapshot, branch, or session diff endpoints\"",
         ),
     );
+    headers
+}
 
-    Ok((headers, Json(diff)))
+/// The live-workspace `git diff` of a task whose workspace is at
+/// `workspace_path` on this machine: the legacy arm of [`get_task_diff`].
+///
+/// A hosted executor runs it on the task's workspace on its own disk
+/// ([`ah_executor_control_proto::WorkspaceInspection::TaskDiff`]), so the
+/// hosted server never runs git in a tenant-chosen path of its own.
+pub async fn workspace_task_diff(
+    task_id: &str,
+    workspace_path: &str,
+) -> ServerResult<TaskDiffResponse> {
+    workspace_task_diff_with(
+        &crate::git_invocation::GitInvocation::plain(),
+        task_id,
+        workspace_path,
+    )
+    .await
+}
+
+/// [`workspace_task_diff`] with `git` invoked as `git_invocation` says: the
+/// hardened invocation a hosted executor uses in a tenant's repository
+/// (`specs/Executor-Enrollment.md` §6.9 "Git").
+pub async fn workspace_task_diff_with(
+    git_invocation: &crate::git_invocation::GitInvocation,
+    task_id: &str,
+    workspace_path: &str,
+) -> ServerResult<TaskDiffResponse> {
+    if !FilePath::new(workspace_path).is_dir() {
+        return Err(ServerError::BadRequest(format!(
+            "Workspace path '{}' does not exist or is not a directory",
+            workspace_path
+        )));
+    }
+    legacy_workspace_task_diff_with(git_invocation, task_id, workspace_path).await
 }
 
 async fn legacy_workspace_task_diff(
     task_id: &str,
     workspace_path: &str,
 ) -> ServerResult<TaskDiffResponse> {
+    legacy_workspace_task_diff_with(
+        &crate::git_invocation::GitInvocation::plain(),
+        task_id,
+        workspace_path,
+    )
+    .await
+}
+
+async fn legacy_workspace_task_diff_with(
+    git: &crate::git_invocation::GitInvocation,
+    task_id: &str,
+    workspace_path: &str,
+) -> ServerResult<TaskDiffResponse> {
+    let cwd = FilePath::new(workspace_path);
+    // A hardened invocation stages the intent-to-add entries below into a
+    // private copy of the index, so the inspection never writes the
+    // repository's own; a plain one uses the repository's index, as a local
+    // server always has.
+    let (git, _private_index) = git.private_index(cwd).map_err(|e| {
+        ServerError::Internal(format!("Failed to prepare a private git index: {e}"))
+    })?;
+    let git = &git;
     // The agent-harbor control directory `.ah/` (loop-state, memory, stash,
     // process-observations, …) is internal bookkeeping the executor writes into
     // the live workspace. It is never user-authored content, so it must not
@@ -4478,16 +4859,18 @@ async fn legacy_workspace_task_diff(
     const EXCLUDE_AH: &str = ":(exclude).ah/**";
 
     // Get untracked files.
-    let untracked_output = tokio::process::Command::new("git")
-        .args([
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "--",
-            ".",
-            EXCLUDE_AH,
-        ])
-        .current_dir(workspace_path)
+    let untracked_output = git
+        .tokio_command(
+            cwd,
+            &git.diff_args(&[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                ".",
+                EXCLUDE_AH,
+            ]),
+        )
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git ls-files: {e}")))?;
@@ -4502,17 +4885,15 @@ async fn legacy_workspace_task_diff(
     // `git add -N` (intent-to-add) so untracked files appear in diff without
     // actually staging their content.
     if !untracked_files.is_empty() {
-        let _ = tokio::process::Command::new("git")
-            .args(["add", "-N", "."])
-            .current_dir(workspace_path)
-            .output()
-            .await;
+        let _ = git.tokio_command(cwd, &git.diff_args(&["add", "-N", "."])).output().await;
     }
 
     // Run `git diff HEAD` for the full unified diff.
-    let diff_output = tokio::process::Command::new("git")
-        .args(["diff", "HEAD", "--", ".", EXCLUDE_AH])
-        .current_dir(workspace_path)
+    let diff_output = git
+        .tokio_command(
+            cwd,
+            &git.diff_args(&["diff", "HEAD", "--", ".", EXCLUDE_AH]),
+        )
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git diff: {e}")))?;
@@ -4520,9 +4901,11 @@ async fn legacy_workspace_task_diff(
     let diff = String::from_utf8_lossy(&diff_output.stdout).to_string();
 
     // Run `git diff --stat HEAD` for the summary.
-    let stat_output = tokio::process::Command::new("git")
-        .args(["diff", "--stat", "HEAD", "--", ".", EXCLUDE_AH])
-        .current_dir(workspace_path)
+    let stat_output = git
+        .tokio_command(
+            cwd,
+            &git.diff_args(&["diff", "--stat", "HEAD", "--", ".", EXCLUDE_AH]),
+        )
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git diff --stat: {e}")))?;
@@ -4530,9 +4913,11 @@ async fn legacy_workspace_task_diff(
     let stat = String::from_utf8_lossy(&stat_output.stdout).to_string();
 
     // Run `git diff --numstat HEAD` to get precise line counts.
-    let numstat_output = tokio::process::Command::new("git")
-        .args(["diff", "--numstat", "HEAD", "--", ".", EXCLUDE_AH])
-        .current_dir(workspace_path)
+    let numstat_output = git
+        .tokio_command(
+            cwd,
+            &git.diff_args(&["diff", "--numstat", "HEAD", "--", ".", EXCLUDE_AH]),
+        )
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git diff --numstat: {e}")))?;
@@ -4794,6 +5179,13 @@ pub async fn get_features(
         tokio::task::spawn_blocking(move || read_feature_catalog(&ws_path))
             .await
             .expect("read_feature_catalog must not panic")
+    } else if task.workspace_path.is_some() {
+        // A hosted task's catalog is read from its executor, and is empty
+        // when that executor does not answer.
+        hosted_loop_state_file(&state, &tenant_ctx, &task, "feature-catalog.json")
+            .await
+            .map(|(content, _)| parse_feature_catalog(&content))
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -4836,10 +5228,14 @@ fn read_feature_catalog(workspace_path: &str) -> Vec<ah_rest_api_contract::Featu
         .join("feature-catalog.json");
 
     match std::fs::read_to_string(&feature_catalog_path) {
-        Ok(content) => serde_json::from_str::<Vec<ah_rest_api_contract::FeatureEntry>>(&content)
-            .unwrap_or_default(),
+        Ok(content) => parse_feature_catalog(&content),
         Err(_) => Vec::new(),
     }
+}
+
+/// A `feature-catalog.json`'s features; none when it does not parse.
+fn parse_feature_catalog(content: &str) -> Vec<ah_rest_api_contract::FeatureEntry> {
+    serde_json::from_str::<Vec<ah_rest_api_contract::FeatureEntry>>(content).unwrap_or_default()
 }
 
 // =============================================================================
@@ -4997,6 +5393,7 @@ mod tests {
     /// — which on a developer's machine is a request to a REAL provider with a
     /// real key. Asserted per agent because the list is the thing that rots.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_injected_default_provider_speaks_the_agents_own_dialect() {
         for openai_dialect in [
             AgentSoftware::Codex,
@@ -5026,6 +5423,7 @@ mod tests {
     /// different styles and `[claude, claude, codex]` two, so whether a request
     /// "disagrees" would depend on how the caller happened to spell it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_requests_style_is_settled_by_agreement_not_by_agent_order() {
         let request = |softwares: &[AgentSoftware]| -> CreateTaskRequest {
             let mut request = minimal_create_task_request();
@@ -5115,6 +5513,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_harbor_loop_agent_uses_first_requested_agent() {
         assert_eq!(
             loop_driver_agent_for_choices(&[test_agent_choice(AgentSoftware::Codex)]),
@@ -5128,6 +5527,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_harbor_loop_model_uses_first_concrete_model() {
         assert_eq!(
             loop_driver_model_for_choices(&[test_agent_choice(AgentSoftware::Codex)]),
@@ -5141,6 +5541,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_harbor_loop_title_uses_root_task_label() {
         let mut labels = std::collections::HashMap::new();
         labels.insert(
@@ -5170,6 +5571,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_projects_loop_driver_state_from_dump_directory() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5217,6 +5619,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_ignores_unmatched_loop_driver_dump_directory() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5262,6 +5665,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_merges_store_session_ids_when_loop_driver_state_is_stale() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5311,6 +5715,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_projects_store_session_ids_without_loop_state_file() {
         let _log = TestLog::new("task-response-store-session-ids-without-loop-state");
         let temp = tempfile::tempdir().expect("temp workspace");
@@ -5339,6 +5744,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_counts_loop_state_parent_session_when_db_link_is_missing() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5384,6 +5790,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pending_task_projects_terminal_sessions_without_finishing_live_loop() {
         use ah_rest_api_contract::TaskStatus;
         let mut log = TestLog::new("pending-task-terminal-projection");
@@ -5418,6 +5825,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_status_stays_running_while_any_session_is_active() {
         assert_eq!(
             reconcile_task_status_with_session_statuses(
@@ -5439,6 +5847,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn loop_state_is_live_only_while_the_driver_still_owns_the_task() {
         // One rule, read by both layers that can end a task: the REST status
         // projection and the executor's per-session reconcile, which writes
@@ -5471,6 +5880,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_status_stays_running_when_a_live_loop_is_between_phases() {
         // Regression: `scenario_neovim_feedback_delayed` /
         // `scenario_emacs_feedback_delayed` observed `GET /tasks` reporting
@@ -5541,6 +5951,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_without_a_loop_phase_still_completes_from_its_sessions() {
         // The guard above must stay scoped to live loops: a plain task carries
         // no loop phase, and its sessions finishing is the only signal that it
@@ -5565,6 +5976,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn terminal_loop_state_stays_completed_with_stale_running_session() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5624,6 +6036,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn completed_loop_phase_wins_after_active_session_reconciliation() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5679,6 +6092,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn latest_session_status_event_prefers_terminal_history_over_stale_row_status() {
         let log = TestLog::new("latest-session-status-event-terminal-history");
         let events = vec![
@@ -5702,6 +6116,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_loop_state_clears_terminal_active_session_after_restart() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5750,6 +6165,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_status_projects_failed_when_running_loop_loses_all_sessions() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5806,6 +6222,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_uses_loop_state_mtime_for_updated_at_projection() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5852,6 +6269,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn projected_task_updated_at_uses_live_session_activity() {
         let _log = TestLog::new("projected-task-updated-at-uses-live-session-activity");
         let task_updated_at = "2026-07-05T19:14:03Z";
@@ -5874,6 +6292,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_projects_failed_status_from_terminal_loop_phase() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5916,6 +6335,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn loop_state_session_ids_reads_dump_state_for_task_session_convergence() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5947,6 +6367,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_session_response_role_uses_loop_state_parent_for_legacy_startup_anchor() {
         let labels = std::collections::HashMap::new();
 
@@ -5971,6 +6392,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn startup_decision_log_message_projects_planning_manager_history() {
         let message = startup_decision_log_message(
             &serde_json::json!({
@@ -5992,6 +6414,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn startup_decision_log_message_reads_dump_directory() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -6023,6 +6446,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn startup_decision_log_message_ignores_unmatched_dump_directory() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -6050,6 +6474,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_context_files_deserializes_from_json() {
         let json = serde_json::json!({
             "prompt": "Fix the login bug",
@@ -6071,6 +6496,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_context_files_none_when_absent() {
         let json = serde_json::json!({
             "prompt": "Fix the login bug",
@@ -6085,6 +6511,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_merge_context_files_prepends_and_deduplicates() {
         // Create a temp dir so path validation passes
         let tmp = std::env::temp_dir().join("ah_test_merge_ctx");
@@ -6148,6 +6575,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_context_file_path_rejects_traversal() {
         let tmp = std::env::temp_dir().join("ah_test_validate_ctx");
         let _ = std::fs::create_dir_all(&tmp);
@@ -6160,6 +6588,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_callback_port_falls_back_to_bound_server_port() {
         assert_eq!(
             rest_server_port_from_sources(None, 52123, None),
@@ -6168,6 +6597,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_callback_port_prefers_state_then_env_then_bind_port() {
         assert_eq!(
             rest_server_port_from_sources(Some(4100), 52123, Some(4200)),

@@ -163,6 +163,187 @@ pub fn selects_model(agent: AgentSoftware, args: &[String]) -> bool {
             .any(|value| value.split_once('=').is_some_and(|(key, _)| key.trim() == "model"))
 }
 
+pub const DANGEROUSLY_SKIP_PERMISSIONS: OptionSpelling = OptionSpelling {
+    long: "dangerously-skip-permissions",
+    short: None,
+};
+
+pub const PERMISSION_MODE: OptionSpelling = OptionSpelling {
+    long: "permission-mode",
+    short: None,
+};
+
+/// Claude Code's resume option, `--resume [sessionId]` / `-r`.
+pub const CLAUDE_RESUME: OptionSpelling = OptionSpelling {
+    long: "resume",
+    short: Some('r'),
+};
+
+/// Claude Code's continue option, `--continue` / `-c`.
+pub const CLAUDE_CONTINUE: OptionSpelling = OptionSpelling {
+    long: "continue",
+    short: Some('c'),
+};
+
+/// Claude Code's `--fork-session` flag: when resuming/continuing, fork the
+/// restored conversation into a new session id instead of appending to the
+/// original.
+pub const CLAUDE_FORK_SESSION: OptionSpelling = OptionSpelling {
+    long: "fork-session",
+    short: None,
+};
+
+/// Whether the operator's passthrough resumes or continues a Claude Code
+/// session (`--resume`/`-r` or `--continue`/`-c`).
+///
+/// Claude Code refuses to combine either with a pinned `--session-id` unless
+/// `--fork-session` is also present, so the launcher uses this to decide
+/// whether it must add `--fork-session` alongside the `--session-id` it pins
+/// for the Agent Notification Channel (see `claude.rs`).
+pub fn claude_resumes_or_continues(args: &[String]) -> bool {
+    contains_option(args, &CLAUDE_RESUME) || contains_option(args, &CLAUDE_CONTINUE)
+}
+
+pub const DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX: OptionSpelling = OptionSpelling {
+    long: "dangerously-bypass-approvals-and-sandbox",
+    short: None,
+};
+
+pub const YOLO_LONG_ONLY: OptionSpelling = OptionSpelling {
+    long: "yolo",
+    short: None,
+};
+
+pub const FULL_AUTO: OptionSpelling = OptionSpelling {
+    long: "full-auto",
+    short: None,
+};
+
+pub const SANDBOX_WITH_SHORT_S: OptionSpelling = OptionSpelling {
+    long: "sandbox",
+    short: Some('s'),
+};
+
+pub const SANDBOX_LONG_ONLY: OptionSpelling = OptionSpelling {
+    long: "sandbox",
+    short: None,
+};
+
+pub const NO_SANDBOX_FLAG: OptionSpelling = OptionSpelling {
+    long: "no-sandbox",
+    short: None,
+};
+
+pub const APPROVAL_MODE: OptionSpelling = OptionSpelling {
+    long: "approval-mode",
+    short: None,
+};
+
+pub const ALLOW_ALL_TOOLS: OptionSpelling = OptionSpelling {
+    long: "allow-all-tools",
+    short: None,
+};
+
+pub const ALLOW_ALL_PATHS: OptionSpelling = OptionSpelling {
+    long: "allow-all-paths",
+    short: None,
+};
+
+pub const ALLOW_ALL: OptionSpelling = OptionSpelling {
+    long: "allow-all",
+    short: None,
+};
+
+pub const DANGEROUSLY_ALLOW_ALL: OptionSpelling = OptionSpelling {
+    long: "dangerously-allow-all",
+    short: None,
+};
+
+pub const ALWAYS_APPROVE: OptionSpelling = OptionSpelling {
+    long: "always-approve",
+    short: None,
+};
+
+pub const FORCE_LONG_ONLY: OptionSpelling = OptionSpelling {
+    long: "force",
+    short: None,
+};
+
+/// Whether the operator's arguments explicitly disable the underlying agent's
+/// native sandbox or permission-prompt boundary (for example,
+/// `ah claude -- --dangerously-skip-permissions` or
+/// `ah codex -- --dangerously-bypass-approvals-and-sandbox`).
+///
+/// When the user explicitly disables the native sandbox on the `ah <agent>`
+/// command line, Agent Harbor disables its own sandbox (`--no-sandbox`) for
+/// that launch as well while still forwarding the bypass flag to the
+/// third-party agent.
+pub fn disables_native_sandbox(agent: AgentSoftware, args: &[String]) -> bool {
+    let region = option_region(args);
+    if region.is_empty() {
+        return false;
+    }
+
+    // Universal unambiguous bypass flags recognised across all launchers.
+    for universal in [
+        &DANGEROUSLY_SKIP_PERMISSIONS,
+        &DANGEROUSLY_BYPASS_APPROVALS_AND_SANDBOX,
+        &DANGEROUSLY_ALLOW_ALL,
+        &ALLOW_ALL_TOOLS,
+        &ALLOW_ALL_PATHS,
+        &ALLOW_ALL,
+        &ALWAYS_APPROVE,
+        &YOLO_LONG_ONLY,
+        &NO_SANDBOX_FLAG,
+    ] {
+        if contains_option(args, universal) {
+            return true;
+        }
+    }
+
+    match agent {
+        AgentSoftware::Claude | AgentSoftware::AntiGravity => {
+            option_values(args, &PERMISSION_MODE)
+                .into_iter()
+                .any(|mode| mode.trim() == "bypassPermissions")
+                || option_values(args, &SANDBOX_LONG_ONLY).into_iter().any(|val| {
+                    matches!(
+                        val.trim().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "off" | "none" | "disabled"
+                    )
+                })
+        }
+        AgentSoftware::Codex | AgentSoftware::CloudCodex => {
+            contains_option(args, &FULL_AUTO)
+                || option_values(args, &SANDBOX_WITH_SHORT_S)
+                    .into_iter()
+                    .any(|mode| mode.trim() == "danger-full-access")
+                || option_values(args, &CODEX_CONFIG_OVERRIDE).into_iter().any(|kv| {
+                    kv.split_once('=').is_some_and(|(k, v)| {
+                        k.trim() == "sandbox_mode"
+                            && v.trim().trim_matches('"').trim_matches('\'') == "danger-full-access"
+                    })
+                })
+        }
+        AgentSoftware::Gemini | AgentSoftware::Qwen => {
+            region.iter().any(|arg| arg == "-y")
+                || option_values(args, &APPROVAL_MODE)
+                    .into_iter()
+                    .any(|mode| mode.trim().eq_ignore_ascii_case("yolo"))
+                || option_values(args, &SANDBOX_LONG_ONLY).into_iter().any(|val| {
+                    matches!(
+                        val.trim().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "off" | "none" | "disabled"
+                    )
+                })
+        }
+        AgentSoftware::CursorCli | AgentSoftware::Cursor => {
+            contains_option(args, &FORCE_LONG_ONLY) || region.iter().any(|arg| arg == "-f")
+        }
+        _ => false,
+    }
+}
+
 /// Append the operator's passthrough arguments to `cmd`, verbatim and in
 /// order.
 ///
@@ -182,6 +363,36 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
+    fn claude_resume_and_continue_are_detected_in_every_form() {
+        // Long and short spellings of --resume / --continue.
+        assert!(claude_resumes_or_continues(&args(&["--resume", "abc"])));
+        assert!(claude_resumes_or_continues(&args(&["--resume=abc"])));
+        assert!(claude_resumes_or_continues(&args(&["-r", "abc"])));
+        assert!(claude_resumes_or_continues(&args(&["--continue"])));
+        assert!(claude_resumes_or_continues(&args(&["-c"])));
+        // Neither present.
+        assert!(!claude_resumes_or_continues(&args(&["--model", "x"])));
+        assert!(!claude_resumes_or_continues(&args(&[])));
+        // A bare `--` ends the option region: a resume *after* it is a
+        // positional, not a resume request.
+        assert!(!claude_resumes_or_continues(&args(&[
+            "--", "--resume", "abc"
+        ])));
+        // --fork-session is matched on its own spelling, not confused with
+        // --resume/--continue.
+        assert!(contains_option(
+            &args(&["--resume", "abc", "--fork-session"]),
+            &CLAUDE_FORK_SESSION
+        ));
+        assert!(!contains_option(
+            &args(&["--resume", "abc"]),
+            &CLAUDE_FORK_SESSION
+        ));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn long_option_is_found_in_separate_and_inline_forms() {
         let option = MODEL_LONG_ONLY;
         assert!(contains_option(&args(&["--model", "x"]), &option));
@@ -199,6 +410,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn short_option_is_found_in_separate_inline_and_attached_forms() {
         let option = MODEL_WITH_SHORT_M;
         assert!(contains_option(&args(&["-m", "x"]), &option));
@@ -210,6 +422,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nothing_after_an_inner_separator_is_an_option() {
         let option = MODEL_WITH_SHORT_M;
         assert!(!contains_option(
@@ -224,6 +437,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn option_values_reads_inline_and_following_values() {
         let option = CODEX_CONFIG_OVERRIDE;
         let list = args(&[
@@ -242,6 +456,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn model_selection_is_recognised_per_agent() {
         // Claude Code has no `-m`; only `--model` selects its model.
         assert!(selects_model(
@@ -286,6 +501,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn append_preserves_every_argument_verbatim_and_in_order() {
         let list = args(&[
             "--permission-mode",
@@ -305,5 +521,75 @@ mod tests {
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert_eq!(argv[0], "--own-flag");
         assert_eq!(&argv[1..], list.as_slice());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn native_sandbox_bypass_is_recognised_per_agent() {
+        assert!(disables_native_sandbox(
+            AgentSoftware::Claude,
+            &args(&["--dangerously-skip-permissions"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Claude,
+            &args(&["--permission-mode", "bypassPermissions"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Claude,
+            &args(&["--permission-mode=bypassPermissions"])
+        ));
+        assert!(!disables_native_sandbox(
+            AgentSoftware::Claude,
+            &args(&["--permission-mode", "plan"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Codex,
+            &args(&["--dangerously-bypass-approvals-and-sandbox"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Codex,
+            &args(&["--sandbox", "danger-full-access"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Codex,
+            &args(&["-s", "danger-full-access"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Codex,
+            &args(&["-c", "sandbox_mode=danger-full-access"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Gemini,
+            &args(&["--yolo"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Gemini,
+            &args(&["-y"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Gemini,
+            &args(&["--approval-mode", "yolo"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Amp,
+            &args(&["--dangerously-allow-all"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Copilot,
+            &args(&["--allow-all-tools"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::Grok,
+            &args(&["--always-approve"])
+        ));
+        assert!(disables_native_sandbox(
+            AgentSoftware::CursorCli,
+            &args(&["--force"])
+        ));
+        // Nothing after an inner `--` is treated as an option.
+        assert!(!disables_native_sandbox(
+            AgentSoftware::Claude,
+            &args(&["--", "--dangerously-skip-permissions"])
+        ));
     }
 }

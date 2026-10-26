@@ -241,6 +241,42 @@ fn spawn_in_cgroup_shim(cgroup_path: &Path, argv: &[CString]) -> Result<Pid> {
 }
 ```
 
+**Adopting an already-running tree (`ah_proc_contain::linux::cgroup::adopt`):**
+
+The approaches above all place a process in its cgroup at **spawn** time. A taken-over
+command (§ "Interactive Background Management") is the other case: the agent started it and
+Agent Harbor adopts it after the fact, so there is no `fork` left to place it at. cgroup
+membership is inherited at `fork` and never applied retroactively, so adoption has to move
+**every process of the tree that exists now**, one `write` of its pid to `cgroup.procs` each.
+From then on the spawned container's guarantee holds again: anything those processes fork is
+born inside the cgroup — `setsid()` and a double fork included — and `cgroup.kill` ends all of
+them atomically.
+
+- **Where the cgroup goes**: into the caller's **own** cgroup, read from `/proc/self/cgroup`'s
+  unified (`0::`) line. That is the only directory an unprivileged Agent Harbor is guaranteed
+  to be able to create a child of (under systemd, the session's delegated scope); the
+  `/sys/fs/cgroup/ah` root of `[anti_halting.process_grouping]` needs root. Moving a process
+  between cgroups also needs write access to the **common ancestor**'s `cgroup.procs`, which
+  holds because the target is a descendant of this process and so already inside that scope.
+- **The gap adoption cannot close**: a descendant that forked and was already gone from the
+  walk's view when the tree was listed is never moved. The adoption therefore re-lists and
+  re-admits until a pass finds nothing new, and the identity-pinned PPID walk
+  (§ "macOS: Process-Tree Snapshot Termination", which Linux runs too) stays as the backstop
+  for the rest. This tier **adds** a cgroup to the walk rather than replacing it: the cgroup
+  reaches what reparented away from the walk, the walk reaches what was outside the cgroup
+  when it was made.
+- **Best effort**: a host with no cgroup v2, no delegation of the session's own cgroup, or a
+  read-only `/sys/fs/cgroup` gets no cgroup tier and is contained by the walk alone. That is
+  reported at `DEBUG`, never silently treated as containment.
+- **A name that is already taken by a cgroup holding processes is refused**, because
+  everything the handle does afterwards (`cgroup.kill`, `rmdir`) would reach them.
+- **Exit paths**: an owner that terminates the tree removes the directory once it is empty; an
+  owner that reserved a tree and then did **not** take it over releases it instead — the tree
+  is moved back to the parent cgroup **alive** and the directory removed, because that command
+  is still the agent's. A handle dropped while the cgroup still holds processes leaves the
+  directory for whoever terminates them, and after a crash that is the recovery sweep, which
+  finds it through the lease's `cgroup_paths`.
+
 **Tier B Implementation (cgroup v2 without freeze/kill):**
 
 ```rust
@@ -555,10 +591,30 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
 - **Early stop**: escalation stops at the first level whose merged classification reaches 0.9
   (`EngineConfig::early_stop_confidence`) or at the configured `level`. Levels merge: an
   agreeing level keeps the higher confidence and both levels' evidence; a disagreeing one wins
-  only with higher confidence, and the losing reading stays in the evidence.
+  only with higher confidence, and the losing reading stays in the evidence. Two exceptions,
+  both about asking a question before answering it:
+  - **`Unknown` is not a finding.** "I am certain it is none of these" neither supersedes a
+    reading that named something nor stops the ladder, however high its confidence — it is
+    precisely the state the next level exists to resolve. A level can reach it honestly with a
+    high number: Linux's L1 aggregates its per-thread readings by how far they agree, and a
+    single-threaded process in no syscall at all (what a busy loop _is_) gives `Unknown` at
+    100%. So L1 caps an unnamed reading and keeps L0's where L0 had one, the merge records a
+    later `Unknown` as evidence only, and the early stop ignores confidence about `Unknown`.
+  - **A progress-aware diagnosis never stops at L0**, whatever L0's confidence. Progress is a
+    rate and L0 takes only the first of the two samples one needs, so a ladder that ended
+    there would conclude a command stalled without ever having asked whether it was working
+    (`sleep 600`'s `wchan` alone reads as a confident `WaitingForEvent` on Linux, and so does
+    any command between two pieces of work). L1 is where the second sample is taken — the
+    level the table above calls the one "a progressing command ends at".
 - **Progress**: the engine samples the **whole tree's** CPU time, system calls and file I/O
   (accumulated per pid, so an exiting child is not negative progress) plus the command's
-  output byte counter, and feeds them to the EWMA scorer (§ "Progress-Aware Timeouts"). When
+  output byte counter, and feeds them to the EWMA scorer (§ "Progress-Aware Timeouts"). Those
+  are the signals, and nothing else is: the scorer accumulates the **rise** of each between
+  two samples and reads it as work done, so only a monotonic counter of work may be fed to it.
+  Neither platform has a per-process counter of network bytes transferred, so `network_bytes`
+  is 0 on both; a socket queue's occupancy is a _level_ rather than a counter — and, for a
+  receive queue, the inverse of progress, since those are bytes the process has not read — and
+  must never be reported in its place. When
   the request is progress-aware and the scorer says the command is progressing — or L1/L2 see
   it executing (CPU with system calls; varying stacks at high CPU) — the verdict is
   `Verdict::Progressing` and the monitor extends the deadline instead of concluding.
@@ -1287,17 +1343,175 @@ terminates a tree left without interaction for
 `[anti_halting.interactive_background] timeout`, and session end (or the
 manager's `Drop`) terminates the rest.
 
-**The transport is pending (Agent Notification Channel M11 phase 2b).** Phase 2a
-built everything above except the transport: today the agent runs its
-foreground command on its own pipes (or output file), with the command-trace
-shim loaded only to observe, so no Agent Harbor component can yet make the
-agent's tool call complete while the command keeps running. Until phase 2b
-installs a `CommandTakeover`, the monitor **degrades every in-band conclusion to
-`monitor` delivery on the queue**, so the agent's call is never left hanging and
-no process is ever left half-detached. Phase 2b's candidates are a small Agent
-Harbor wrapper interposed per agent-spawned foreground command (owning a PTY and
-a control channel from the recorder), or a takeover performed inside the shim's
-wait path; either must satisfy the harness contract below.
+##### The transport: `ah-command-relay`
+
+A running process's descriptors cannot be moved from outside it, and a process
+that has executed its program cannot be moved into another process group or
+session. A hung foreground command can therefore only be detached from the
+agent waiting on it if that was **prepared when the command was spawned**. The
+transport (`crates/ah-command-relay`, Agent Notification Channel M11 phase 2b)
+is that preparation: one small Agent Harbor process interposed per command, so
+that nothing changes for the command and everything the takeover needs is
+already in place if it is ever wanted.
+
+**Interposition.** A session that can take commands over exports two variables
+into the agent's environment beside the shim's
+(`ah_command_trace_proto::command_relay`): `AH_ANTI_HALT_TAKEOVER`, the
+recorder's takeover socket, and `AH_COMMAND_RELAY`, the relay binary. The
+command-trace shim's exec and spawn hooks then rewrite the spawn of every
+**command** the agent starts into
+
+```text
+<relay> --exec <program> -- <argv…>
+```
+
+keeping the environment, the file actions and the spawn attributes. What
+counts as a command is the live monitor's own selection, applied at spawn time
+(`ah_command_trace_proto::command_selection`, shared by the monitor and the
+shim so they cannot disagree): a shell invoked on a command string that is
+neither one of the agent's internal shells nor a package runner's script nor a
+launcher Agent Harbor marked. The relay strips both variables before running
+the real command, so nothing **inside** a command is ever interposed on. That
+is the only exclusion by position: the shim is loaded throughout the agent's
+process tree, so a command-shaped spawn made anywhere in it that is not
+already inside a command is interposed on too — a shell an MCP server or
+another helper the agent started runs is a command the agent waits on just as
+its own are (the monitor treats it the same way, § "Live command execution"),
+and gets a relay. A session the recorder installs no transport for runs
+its commands exactly as it would without Agent Harbor:
+`[anti_halting.process_timeouts] mode = "monitor"`,
+`[anti_halting.interactive_background] enabled = false`, an agent whose
+harness the transport was not verified against (`TAKEOVER_VERIFIED_HARNESSES`:
+Claude Code, Codex, Gemini CLI, opencode, Goose), or no relay binary beside
+`ah`.
+
+**Relay and keeper.** The relay is the agent's direct child — the process the
+tool call waits on. It forks a **keeper**, which starts the real command in a
+**session of its own** on descriptors of **its own** and relays those to the
+agent's:
+
+```text
+agent ──waits on──► relay ─fork─► keeper ─fork+exec─► command
+  ▲ fds 0/1/2 ◄─────────┘          │  ▲   own fds 0/1/2  (own session)
+  └────────── relayed by ──────────┘  └─ takeover socket ─► recorder
+```
+
+The command's descriptors are made to match what it would have been given, so
+`isatty` and each descriptor's type are unchanged: a pseudo-terminal (termios
+and window size copied, the agent's terminal put in raw mode while it relays)
+where the agent gave a terminal, a pipe for a pipe, a socket pair for a socket
+(what Node.js and Bun create for `stdio: 'pipe'`), and `/dev/null` or another
+device handed through untouched. Standard output and standard error that are
+**one object** for the agent stay one object for the command, so their
+interleaving is the command's own. The signal mask and the ignored
+dispositions the agent set are captured before this process's own runtime can
+change them (a global constructor: Rust sets `SIGPIPE` to `SIG_IGN` before
+`main`, and `execve` keeps ignored dispositions, so a later capture would hand
+every command an ignored `SIGPIPE` and break `… | head`) and restored in the
+command — interposed and run in place alike.
+
+**What an interposed command cannot be given back,** and what each costs:
+
+| Difference                                                                                               | Why                                                                                                                                   | Risk                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| -------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Standard output or error that was a **regular file** (Claude Code's task output file) becomes a **pipe** | A command kept after a takeover must never write into the agent's file again, and an open file cannot be taken from a running process | Real but narrow: a command that `fstat`s its own stdout sees a FIFO, and `lseek`/`ftruncate`/`pwrite` on it fail with `ESPIPE`/`EINVAL`. Shell redirections inside the command are unaffected (they open their own files); what breaks is a program **appending to the descriptor it was handed** and then seeking in it — `tee`-like self-rewinding, progress bars that rewrite by offset. Rare in a tool command, and only under the harnesses that hand a file (Claude Code's Bash tool) |
+| The command's **parent** is the keeper, not the agent                                                    | The keeper has to stay between the agent and the command to relay their I/O and to be able to hand it over                            | `getppid()`, `$PPID` and `ps` ancestry show `ah-command-relay`. Affects anything that walks parent links to find "the agent" or that signals its parent; process-group and session semantics are unchanged while the command runs (it leads its own session, and the relay forwards the signals it is sent to the command's group)                                                                                                                                                          |
+| The **pid the agent's spawn returns** is the relay's, not the command's                                  | The relay is the process the agent started                                                                                            | An agent that reports or kills "the command's pid" names the relay. That is the right pid for the agent to signal — the relay forwards to the command's group — but a pid an agent **prints** to its model (Gemini CLI's "PID: n") is the relay's. The monitor keys on the command's own pid, which the keeper registers, so Agent Harbor's own bookkeeping is unaffected                                                                                                                   |
+
+Everything else is the command's own: its argument vector, its environment,
+its working directory, and the order of what it wrote. The relay mirrors the
+command's end exactly — the same exit code, or death by the same signal, its
+default action restored and re-raised — and passes on the signals a harness or
+terminal sends it to the command's process group, which a group signal no
+longer reaches by itself.
+
+**A command that cannot be taken over is run in place** (`execve`, the same
+process, nothing left between the agent and the command): no takeover socket,
+a recorder that does not answer, a Claude Code command whose output is not its
+Bash tool's file (the `Monitor` tool reads a command's output through pipes as
+it is written, so no tool call is waiting on it), a terminal the command does
+not own, or a standard stream another inherited descriptor duplicates. The
+terminal rule is what decides Goose: it starts a command in its **own** process
+group rather than a new session, so a command inherits Goose's controlling
+terminal and is run in place — moving it into a session of its own would take
+`/dev/tty` away from it. A Goose running **without** a controlling terminal (a
+service, a headless run) is interposed on like the rest, and is taken over the
+same way: its call ends on `wait()` plus a 500 ms output drain, which the
+released relay satisfies
+(`test_a_goose_shaped_call_without_a_terminal_is_released_by_the_takeover`).
+
+**What the takeover socket is exposed to.** It is an `AF_UNIX` socket in the
+recorder's private directory, so only this user reaches it — which includes
+the commands the agent runs, since they run as that user. That is not a new
+boundary: a same-uid command can already read the agent's environment
+(`/proc/<pid>/environ` on Linux, `KERN_PROCARGS2` on macOS) and therefore the
+socket's path, as it can read anything else the user owns. What confines a
+connection to its own subtree is the registration, which the recorder checks
+rather than trusts: the peer's credentials must be this user's, the pid it
+claims must be the peer's own, the keeper it registers must be that relay's
+child and the command must be the keeper's child. A process that is not part
+of a relay's subtree therefore cannot register a command, ask for one to be
+taken over, or have one killed on its behalf; the registration also pins the
+command's start time, so a pid the kernel reuses later is never signalled.
+Descriptors a peer attaches are bounded and the connections are counted, so
+neither can be used to exhaust the recorder.
+
+**The takeover** is two-phase over the keeper's connection, so that a failure
+at any step leaves the command relayed as before and **nothing reaches the
+agent**. On `Detach` the keeper stops relaying, writes out everything it has
+already read, and hands the recorder the command's I/O over `SCM_RIGHTS` with
+the tail of what it printed; the recorder builds the `TerminalSession` (whose
+screen starts with that tail, so a snapshot shows the prompt the command is
+waiting at) and renders the block. Ownership is taken in that same window: the
+monitor's `reserve` callback attaches the `ah-proc-contain` handle **before**
+the commit, so by the time the agent's call is released the tree is already
+the manager's and adopting it cannot fail — a manager that would refuse the
+tree refuses it while the command is still the agent's. On `Commit` the keeper
+restores the agent's terminal, **leaves the harness's session and process
+group** (`setsid`), closes every copy of the agent's descriptors and its own
+copies of the command's, and tells the relay to write the block and exit
+normally with `SYNTHETIC_EXIT_CODE`. An `Abort`, a refused reservation, a
+failure to prepare, a dead relay or an expired handshake resumes relaying
+instead, and the monitor degrades the conclusion to `monitor` delivery on the
+queue. That ordering is what makes "never half-detached" hold: there is no
+step at which a command has left the agent and has no owner.
+
+**The relay stays out of the command's output.** The command-trace shim is
+loaded into the relay as well — it has to be, since the shim's `exec` hook in
+the keeper's child is what reports the command's start to the monitor — and a
+shim writes its diagnostics to the standard error of the process it is loaded
+in, which for the relay _is_ the command's. The shim therefore silences
+itself in the relay (`AH_CMDTRACE_LOG`, `STACKABLE_HOOKS_LOG` set to `0` in
+the rewritten environment) and the relay restores the agent's own values for
+the command alone, so a command's processes log exactly as the operator asked
+and the relay adds nothing. (What a verbose shim still writes into a
+command's output comes from the **agent's** own spawn machinery, between
+`fork` and `exec` with the command's stdio already in place; measured
+identical with and without interposition.)
+
+**The kill paths keep working.** The keeper stays in the relay's process group
+as its sentinel: a harness that signals that group once the call is over
+(Codex `SIGKILL`s it after every call; opencode `SIGTERM`s it after a non-zero
+exit) reaches the keeper, which passes it on to what is left of the command's
+group — unless the command was taken over, by which point the keeper has left
+that group. A `SIGKILL` the keeper cannot catch ends its connection, and the
+recorder then kills the command's group in its place; a relay killed on its own
+(Goose's timeout) leaves the keeper to kill the command, which therefore never
+outlives the call it belongs to unless it was taken over.
+
+**Cost.** One extra `fork`, one `execve` of a small binary, a socket
+connection and a handshake per command: **≈3–5 ms** on an Apple M4, measured
+outside any test harness and indistinguishable between the **release** binary
+`ah` ships and a debug build (runs of 60–80 `/bin/sh -c :` spawns each way,
+direct and relayed interleaved: 4.2–4.8 ms a command directly against 7.1–9.3 ms
+through the relay). Only commands pay
+it — the agent's own runtime, its helpers, and everything a command itself
+starts are never interposed on — and **interposition is on by default** for
+every session recording one of the five verified harnesses, so this is the
+cost of an ordinary command, not of a rare one.
+`test_the_relays_per_command_overhead_is_small` guards against a collapse
+rather than publishing a figure: inside the test harness both sides also pay
+its per-spawn bookkeeping, which is larger than what is being measured.
 
 **What each harness waits for (the transport's contract).** Verified against
 the harness sources, versions as cited:
@@ -1405,56 +1619,43 @@ impl BackgroundProcessManager {
 
 #### CLI Commands for Background Process Interaction
 
-```
-ah agent pty-snapshot <COMMAND_ID>
+`ah agent pty-snapshot <COMMAND_ID>`, `ah agent send-keys <COMMAND_ID> [KEYS]`,
+`ah agent kill <COMMAND_ID>` and `ah agent list-background` are the commands the
+`[AH-ANTI-HALT]` block names, and the reference blocks for all four — every flag, every
+default and every exit status — live with the rest of the CLI in
+[`specs/CLI/server.md`](CLI/server.md#ah-agent-list-background), where
+`ah-cli`'s `cli_doc_flag_parity` test holds them to what the binary accepts.
 
-DESCRIPTION
-  Display the current PTY state of a backgrounded process. Shows what the
-  process would display if it were in the foreground.
+Three things about them are anti-halting's rather than the CLI's:
 
-OPTIONS
-  --json                       Output as JSON with cursor position and attributes
-  --rows <N>                   Number of rows to display (default: 24)
-  --cols <N>                   Number of columns (default: 80)
-```
+**They run in another process than the one that owns the command.** A taken-over command
+is owned by the **recorder** of its session, in memory: its containment handle, its
+terminal and its auto-termination deadline are fields of that process's
+`BackgroundProcessManager`. Each command is therefore a one-shot request to the
+recorder's control endpoint, a Unix socket at
+`<state base>/run/background/<session_id>.sock` in a `0700` directory of the invoking
+user, bound by the recorder for as long as it records and removed with it. `<state base>`
+is Agent Harbor's per-user state root — `~/Library/Application Support/agent-harbor` on
+macOS, `${XDG_STATE_HOME:-~/.local/state}/agent-harbor` on Linux,
+`%LOCALAPPDATA%\agent-harbor` on Windows, `AH_HOME` when it is set, with the dev-mode
+worktree suffix appended — so two installations, two worktrees and two test runs never
+share one. Everything the
+endpoint acts on is fixed when it is bound — the **session** is the one being recorded,
+and a request carries only a protocol version and one operation, with `deny_unknown_fields`
+refusing any key that would try to name a session, a pid, a database or a path. The
+endpoint checks its peer's effective uid and the client checks that the socket's directory
+is a private one of its own user, so neither will speak to the other across accounts.
 
-```
-ah agent send-keys <COMMAND_ID> [KEYS]
+**The id is the one the agent was given.** The block prints the live monitor's
+`COMMAND ID` (`cmd-<uuid>`), and that is what these commands take; the manager adopts a
+taken-over tree under it rather than under a registry UUID the agent has never seen. Any
+unique prefix is accepted, as for a session id; an ambiguous one is refused rather than
+guessed at, because keys or a kill sent to the wrong process are destructive.
 
-DESCRIPTION
-  Send keystrokes to a backgrounded process's PTY.
-
-OPTIONS
-  --enter                      Append Enter key after KEYS
-  --ctrl-c                     Send Ctrl+C (SIGINT)
-  --ctrl-d                     Send Ctrl+D (EOF)
-  --ctrl-z                     Send Ctrl+Z (SIGTSTP)
-  --escape                     Send Escape key
-  --tab                        Send Tab key
-
-EXAMPLES
-  ah agent send-keys cmd-456 "y"          # Send 'y'
-  ah agent send-keys cmd-456 "y" --enter  # Send 'y' followed by Enter
-  ah agent send-keys cmd-456 --ctrl-c     # Send Ctrl+C to interrupt
-  ah agent send-keys cmd-456 --enter      # Just send Enter
-```
-
-```
-ah agent kill <COMMAND_ID>
-
-DESCRIPTION
-  Terminate a backgrounded process immediately.
-```
-
-```
-ah agent list-background
-
-DESCRIPTION
-  List all currently backgrounded processes.
-
-OPTIONS
-  --json                       Output as JSON
-```
+**The session resolves itself.** `--session` when given; otherwise `AH_SESSION_ID`, which
+the recorder exports into every process it launches, so inside a session these work with
+no flag; otherwise, for a command that names a process, whichever recorder on this host
+holds that id — refused when more than one does.
 
 #### Configuration
 
@@ -1774,7 +1975,12 @@ relays every trace notification to it, so no bridge shadows another.
   output the monitor is behind on is dropped, never blocking a traced `write()`) and
   `CommandEnd` from the shim; file writes from the shim's `FileWrite` and — since the shim's
   `write` hook watches the standard streams only — from the agent's own successful
-  file-writing tool calls in its native session file (`AgentFileWrites`).
+  file-writing tool calls in its native session file (`AgentFileWrites`). **Today the agent's
+  own edits are the only live source:** the monitor accepts the shim's `FileWrite`, but nothing
+  in this build emits that message (`send_file_write` has no caller), so a traced command that
+  writes files does not itself count as a write. A shim-side producer would widen what counts
+  as progress here and what ends a loop window (§ "Agent Loop Detector"), so it is a change to
+  make deliberately rather than by wiring alone.
 - **At a conclusion the monitor notifies; it does not terminate.** The conclusion is published
   as one class-1 `stall.concluded` on the session's own queue (M7's `AntiHaltingChannel`, run for
   the session, with the `LadderEventForwarder` installed on every monitor through a
@@ -2241,17 +2447,44 @@ Beyond OS-level hangs, agents can get stuck in **behavioral loops**: repeatedly 
 The system maintains a rolling window of:
 
 - Last K commands + content hashes
-- Last K files read (+ line ranges)
-- Last K test runs (same failing tests)
+- Last K files read, by **path**: the substrate sees which file a read-tool
+  call returned, not which lines of it the agent looked at, and a path is
+  what it compares
+- Last K test runs (the test command and how it ended)
+- Last K files **changed** — the agent's edits and writes, which is what
+  ends a run of repeats (below)
 
 **Loop Detection Rules:**
 
-| Pattern               | Threshold                     | Classification |
-| --------------------- | ----------------------------- | -------------- |
-| Same command repeated | >3 times with <5% diff        | `command_loop` |
-| Same file ranges read | >3 times without edits        | `read_loop`    |
-| Same test failures    | >2 runs with identical output | `test_loop`    |
-| Alternating commands  | A→B→A→B pattern >2 cycles     | `oscillation`  |
+Every count is **inclusive** of its threshold: `command_repeat_threshold = 3`
+concludes on the third occurrence, which is the first moment the evidence
+exists, and a window of "3 or more" is what the implementation and the
+configuration both mean.
+
+| Pattern               | Threshold                                                 | Classification |
+| --------------------- | --------------------------------------------------------- | -------------- |
+| Same command repeated | ≥3 times with <5% diff, **and no change between them**    | `command_loop` |
+| Same file read        | ≥3 times **without an edit between them**                 | `read_loop`    |
+| Same test failures    | ≥3 runs with the same outcome, **no change between them** | `test_loop`    |
+| Alternating commands  | A→B→A→B, ≥3 cycles, **no change between them**            | `oscillation`  |
+
+**A change ends the run.** Every pattern above is counted over the actions
+**since the agent last changed a file** (`ActionHistory::since_last_change`):
+an edit or a write is itself an action, and it resets the window for all
+four patterns rather than merely diluting it. This is what separates a loop
+from the ordinary rhythm of working — read a file, edit it, run the tests,
+read the failure, edit again, run them again. Without the rule, a healthy
+session that builds three times while fixing three different things reads
+as a `command_loop`, and `cargo test` after each of three edits reads as a
+`test_loop`. The conclusion is a class-1, `trust: substrate` event injected
+into the agent's own context, so a false positive costs more than silence.
+
+A repeated test takes the same three runs as a repeated command, rather than
+the two an earlier draft of this table set. Two identical failing runs are the
+ordinary shape of reading a failure and re-running it once to be sure, and the
+rule above already requires that nothing changed between them; a threshold that
+concludes on the second run would report that rhythm as a loop. The three
+thresholds are deliberately the same number for the same reason.
 
 **Intervention Response:**
 
@@ -2289,9 +2522,64 @@ enabled = true
 window_size = 20  # commands to track
 command_repeat_threshold = 3
 file_read_repeat_threshold = 3
-test_repeat_threshold = 2
+test_repeat_threshold = 3
+oscillation_cycles = 3  # A→B→A→B→A→B is three cycles
 min_diff_percent = 5  # below this, commands are "same"
 ```
+
+Every key above is honoured (`LoopDetectorSettings` → `AntiHaltingConfig`;
+`min_diff_percent` is carried as the similarity floor the detector compares
+with, so 5 % is 0.95, and a value outside 0–100 is clamped and reported;
+`oscillation_cycles` is clamped to at least 1, since a threshold of zero
+would conclude on an empty window).
+
+#### How it is wired, and what it sees
+
+The detector is the session's, not a command's: it lives on one further
+`AntiHaltingMonitor` that `LiveCommands` keeps for the session and never
+starts a process on (`record_command_action` rather than `start_command`).
+A monitor that watches one command can never see a repeat of it.
+
+Its inputs, and where each really comes from:
+
+| Signal                         | Source                                                                                                                                                                           | Covered for                                                                                                                                                           |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| a command the agent ran        | the command-trace shim's `CommandStart`, through the live monitor's own command selection                                                                                        | every recorded session the shim loads in                                                                                                                              |
+| a test command's outcome       | the same command's `CommandEnd` exit code, for a command whose words name a test runner (`cargo test`, `cargo nextest`, `pytest`, `jest`, `go test`, `npm test`, `just test`, …) | the same                                                                                                                                                              |
+| a file the agent read          | the agent's **own session file**: a successful read-tool call and the path in its arguments (`AgentActivityReader`)                                                              | the nine agents with a recorder session watcher — Claude Code, Codex, Goose, opencode, Grok, Gemini CLI, Qwen Code, Copilot CLI, AntiGravity, ACP sessions among them |
+| a new instruction from a human | the same session file's user messages — it clears the history, because the agent was just told something else                                                                    | the same nine                                                                                                                                                         |
+
+There is no third source, and nothing is inferred: a file read starts no
+process, so an agent with no session watcher contributes commands only. For
+such an agent a `command_loop` and an `oscillation` are detected and a
+`read_loop` is not; that is stated here rather than discovered.
+
+An **ACP** session is not a fourth source. Its agent's `session/update`
+`tool_call` frames carry the same tool calls, and for the nine watched
+agents — which is every ACP agent Agent Harbor launches with a watcher —
+reading both would count each tool call twice. The watcher reads the agent's
+own file whatever transport drives it, so an ACP session is covered by the
+table above; an ACP agent outside those nine contributes commands only, like
+any other unwatched agent.
+
+The **test unit is the test command**, not an individual test case: what the
+substrate observes is the command the agent ran and the exit code it ended
+with, and parsing each runner's output for case names would be guessing at
+text the command printed. A test command run again **after it passed** is a
+check, not a loop — the spec's rule is "same test _failures_" — so it is
+never concluded.
+
+#### The intervention
+
+A concluded loop is published as one class-1 `loop.detected` on the session's
+notification queue
+([Agent-Notification-Channel.md § The two behavioural detectors](Agent-Notification-Channel.md#the-two-behavioural-detectors-m12)):
+once while it stands, retracted when the agent does something else. Its
+summary names the closed-vocabulary pattern and the count and quotes none of
+the command — that text is the agent's own, often assembled out of a file it
+read, and a `trust: substrate` summary must not carry it. The full
+intervention message above, which does name the command, is the in-band
+`AgentFeedback` the monitor composes for the command's own output path.
 
 ### Agent Thinking Stall Detector
 
@@ -2504,12 +2792,76 @@ monitored_paths = ["src/**", "crates/**", "tests/**"]
 excluded_paths = [".ah/**", "target/**", "node_modules/**"]
 ```
 
+`enabled`, `warning_timeout`, `stall_timeout`, `track_file_edits` and
+`track_tool_call_rate` are honoured. The other four are **reported, not
+silently accepted** (`settings_notices`), each with the reason the live
+monitor observes no signal for it: `track_status_updates` (it does not read
+a milestone file's deliverable or verification counts — a file the agent
+writes counts, whichever file it is), `track_evidence_accumulation`
+(evidence artifacts are written by the hang ladder, not by the agent),
+`min_tool_call_rate` (the detector classifies by what has happened since its
+baseline, not by a per-minute rate) and `monitored_paths`/`excluded_paths`
+(the file signals are the agent's own tool calls and the shim's writes, not a
+scan of the workspace).
+
+#### How it is wired, and what "meaningful progress" means here
+
+Like the loop detector, it is the session's — the same further
+`AntiHaltingMonitor`, checked on every sampling interval. Its baseline moves
+when, and only when, one of three **cumulative** counters changes
+(`AntiHaltingMonitor::update_workspace_progress`):
+
+- a **file was written** — by a traced command (the shim's `FileWrite`, which
+  no producer emits in this build) or by the agent's own successful
+  file-editing tool call (`AgentFileWrites`, wired in M10 and today the only
+  live source). `track_file_edits = false` withholds this one;
+- **output was produced** by a monitored command, in any quantity worth a
+  line;
+- a **new command** was run. Running the _same_ command again is not
+  progress — that is the loop detector's business.
+
+What deliberately does **not** move it: model turns and file reads. Those are
+counted instead, and they are what the classification is made of —
+`analysis_paralysis` (turns without a change, `track_tool_call_rate =
+false` stops counting them), `research_loop` (reads without a write),
+`thrashing` (write/delete cycles on the same files).
+
+`warning_timeout` is an advisory in the monitor's log and nothing else, as
+the algorithm above says: only `stall_timeout` concludes.
+
+A stall is concluded only while the agent is **still working**: there must
+have been activity — a model turn or a file read — inside `warning_timeout`.
+The same objection twice: a **`complete_stall`** (no activity of any kind
+since the baseline) is detected and logged and **never published**, and a
+session where nothing at all has happened lately is not even detected.
+Neither can be told from a session idling between human turns — an agent
+that made ten tool calls and then stopped while its human went to lunch
+looks exactly like one that is stuck — and the recorder has no turn-end
+signal to separate them. What the two rules leave is the case worth
+reporting: the agent is doing things and none of them changes anything. A
+new instruction from a human resets the baseline, which is the same signal
+from the other side.
+
+A concluded stall is published as one class-1 `thinking.stall`, with the
+same once-and-retracted contract and the same substrate-only summary as
+`loop.detected`
+([Agent-Notification-Channel.md § The two behavioural detectors](Agent-Notification-Channel.md#the-two-behavioural-detectors-m12)).
+The re-anchor message above is the in-band `AgentFeedback`.
+
 **SSE Events:**
 
 - `thinking_stall.warning` — Approaching stall timeout, no intervention yet
 - `thinking_stall.detected` — Stall confirmed, intervention triggered
 - `thinking_stall.reanchored` — Re-anchor message injected
 - `thinking_stall.resolved` — Agent resumed meaningful progress
+
+What the monitor emits today is `stall_detected` and `stall_cleared`
+(`AntiHaltingEvent`), the detection and its clearing, with the loop
+detector's `loop_detected` / `loop_cleared` beside them; the warning
+threshold is a log line, not an event. There is no `reanchored` event
+because nothing injects the re-anchor message yet: the conclusion reaches
+the agent as the class-1 `thinking.stall` line on its queue, and what the
+reader does with it is the reader's.
 
 ### Progress-Aware Timeouts
 
@@ -2801,6 +3153,73 @@ fn is_stdin_allowed(command: &str) -> bool {
 | `docker pull`           | `--quiet`                      |
 | `curl`                  | `-sS` (silent, show errors)    |
 
+#### How the recorder applies this
+
+The defaults are set by **`ah-recorder` on the command it records**
+(`PtyRecorder::build_pty_command`, and the passthrough recorder's piped and
+remote spawn paths), so every command the agent then runs inherits them —
+which is the point, because the agent's commands are where the prompts
+appear. `ah_recorder::non_interactive` owns the table
+(`NON_INTERACTIVE_ENV`), the decision and the rule.
+
+**Only in a non-interactive session.** A recording is non-interactive when
+the launcher says so — `ah agent start --non-interactive` (the agent takes
+one turn and exits, which is how the REST executor runs every task), carried
+to the recorder as `ah agent record --non-interactive` — or when a CI
+variable is set in the recorder's own environment
+(`recorded_session_is_non_interactive`). Deliberately **not** "stdin is not
+a TTY": a recorder started by the daemon never has a terminal on its standard
+input, whether a person is driving the session from a tmux pane or nothing
+is, and `TERM=dumb`, `PAGER=cat` and `CI=1` in front of an agent drawing its
+own TUI for a person would be a regression, not a safeguard.
+`--headless` is a different question — whether the live viewer draws — and
+does not imply it.
+
+**Never over an operator's own value.** A variable already set for this
+recording (`ah agent record --env KEY=VALUE`) or already in the recorder's
+own environment is left exactly as it is. These are defaults, not policy.
+
+**Auto-flags are a strict subset, allowed per program.** The catalogue
+(`get_command_auto_flags`) lists everything each tool offers for unattended
+use, and not all of it is interaction: `git clean -f` deletes files,
+`helm --wait` changes when the command returns, `pipenv --skip-lock` changes
+what it installs, `--progress` and `--reporter silent` change the output the
+agent reads back. The recorder appends only `PROMPT_SUPPRESSING_FLAGS` —
+flags whose whole effect is to stop that program asking a question — and
+only when the command does not already carry them, in any position. The
+allowlist is **per program**, because the same spelling is not the same
+thing everywhere: `--yes` makes `npm init` accept its prompts and makes
+`az group delete` go through with the deletion. Four entries the catalogue
+offers are deliberately withheld, each for a reason:
+
+| Withheld                 | Why                                                                                                                                                                                                                                                            |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `yarn --non-interactive` | Yarn 2 removed the option; a Berry project would get `Unsupported option name` instead of a prompt, and a tool's major version cannot be read off the command line. The environment half (`YARN_ENABLE_IMMUTABLE_INSTALLS`, `CI`) covers Yarn without guessing |
+| `az --yes`               | confirms the operation, deletions included — consenting on the operator's behalf, not declining to be asked                                                                                                                                                    |
+| `gcloud --quiet`         | "disable all interactive prompts … using the default", and a destructive prompt's default is to go ahead                                                                                                                                                       |
+| `jest --ci`              | makes Jest **fail** on a missing snapshot instead of writing one: not prompting is a side effect of a change in what the test run means                                                                                                                        |
+
+`ssh`/`scp` get `-o BatchMode=yes` and not the catalogue's
+`-o StrictHostKeyChecking=accept-new` beside it, which decides whether to
+trust an unknown host.
+
+**Where the flags go.** Before a `--` terminator, never after it: a word
+after `--` belongs to the command the tool runs, so appending to
+`npm test -- --watch` would hand `--yes` to the test command rather than to
+npm. A command the operator wrote is otherwise launched exactly as written,
+and everything appended is logged once at `info` with the variable names and
+the flags, because an argument nobody wrote is a thing they must be able to
+find in the log.
+
+**A launch sent to another host.** The remote command-exec path spawns the
+child on the far side, whose environment this process cannot read. The
+"already set" test is therefore asked of the request itself — the values the
+operator passed with `--env KEY=VALUE` are still honoured — and never of the
+recorder's own environment, which would answer a remote question with local
+facts. The _decision_ is not host-specific in the same way: `--non-interactive`
+and a CI variable say that nobody is watching this session, which holds
+wherever its commands run.
+
 ### Evidence Redaction Policy
 
 `HangEvidenceBundle` artifacts may contain secrets. Apply redaction before storage.
@@ -3038,22 +3457,39 @@ mapped onto the monitor by `AntiHaltingSettings::to_monitor_config`. **Honoured:
   `max_notification_interval` — each conclusion's delivery and its reminders' backoff
   (§ "Process Timeout Delivery and Periodic Backoff"; the environment and
   `ah agent record --process-timeouts-mode` override them). `mode = "auto_background"` (and
-  `auto` resolving to it) is recorded on the conclusion and delivered on the queue until the
-  in-band takeover's transport — Agent Notification Channel M11 phase 2b — lands
+  `auto` resolving to it) takes the hung command over through `ah-command-relay`, and is
+  delivered on the queue instead whenever that cannot be done — a session with no transport
+  installed, or a takeover that could not be completed
   (§ "Interactive Process Background Management" → "Implementation");
 - `[anti_halting.interactive_background]` `enabled`, `timeout`, `max_concurrent`,
   `show_alternatives` — the `auto_background` takeover's `BackgroundProcessManager`: whether a
   command may be taken over at all, the auto-termination timeout of a taken-over tree (a
   wall-clock deadline, checked by the live monitor's sampling tick), how many trees it holds at
   once, and whether the `[AH-ANTI-HALT]` block shows alternatives. Durations need a unit.
+- `[anti_halting.loop_detector]` `enabled`, `window_size`, `command_repeat_threshold`,
+  `file_read_repeat_threshold`, `test_repeat_threshold`, `oscillation_cycles`,
+  `min_diff_percent` — the session's agent
+  loop detector (§ "Agent Loop Detector" → "How it is wired"). Each threshold is inclusive
+  (3 means "the third occurrence concludes"), counted over the actions since the agent last
+  changed a file; `oscillation_cycles` is clamped to at least 1; `min_diff_percent` is carried as
+  the similarity floor the detector compares with, and a value outside 0–100 is clamped and
+  reported;
+- `[anti_halting.thinking_stall]` `enabled`, `warning_timeout`, `stall_timeout`,
+  `track_file_edits`, `track_tool_call_rate` — the session's thinking-stall detector
+  (§ "Agent Thinking Stall Detector" → "How it is wired"). Durations need a unit. The table's
+  four other keys name signals the live monitor does not observe and are reported below.
 
 **Not honoured yet** — set, each is reported once with its owner (`settings_notices`), never
 silently accepted:
 
 - `[anti_halting.process_grouping]`: its Linux cgroup v2 / pidfd and Windows Job Object keys
   are Agent Notification Channel M13 (macOS process-tree containment is wired);
-- `[anti_halting.loop_detector]` and `[anti_halting.thinking_stall]`: Agent Notification Channel
-  M12;
+- `[anti_halting.thinking_stall]` `track_status_updates`, `track_evidence_accumulation`,
+  `min_tool_call_rate`, `monitored_paths`, `excluded_paths`: the live monitor observes no signal
+  for any of them — it reads no milestone file's progress, counts no evidence artifact as the
+  agent's work, classifies by what happened since its baseline rather than by a rate, and takes
+  its file signals from the agent's own tool calls and the shim's writes rather than from a scan
+  of the workspace (§ "Agent Thinking Stall Detector" → "Configuration");
 - `[anti_halting.output_guard]` `enabled`, `output_dir`, `warn_patterns`,
   `immediate_redirect_patterns`, `retention_hours`, `max_total_size`: the output guard's
   redirection and retention, `milestones/Agent-Anti-Halting.status.md` M23 — the live monitor only
@@ -3315,19 +3751,34 @@ A backgrounded process:
 
 3. **Crash-resilient orphan reaping (persistent lease journal + OS-level process association)**:
    Even if Agent Harbor (the recorder, supervisor, or daemon) crashes or is killed with `SIGKILL`, taken-over and session-spawned processes MUST still be recognized and reaped — either immediately by the kernel or by a restarted Agent Harbor instance:
-   - **Immediate kernel backstop (Windows & Linux cgroup)**: On Windows, Job Objects configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminate all contained processes immediately when the crashed owner's handle closes. On Linux with cgroup v2, all descendants remain trapped inside `/sys/fs/cgroup/.../agent-harbor/session-<session_id>/` even after the owner dies.
-   - **Persistent lease record (`~/.agent-harbor/run/leases/<session_id>.json`)**: Whenever a session starts or `BackgroundProcessManager` takes over a process (and whenever `ProcessTreeContainedProcess` / `walk::Walker` observes new descendant members), Agent Harbor atomically persists a lease record containing:
+   - **Immediate kernel backstop (Windows & Linux cgroup)**: On Windows, Job Objects configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` terminate all contained processes immediately when the crashed owner's handle closes. On Linux with cgroup v2, all descendants remain trapped inside the cgroup the takeover adopted the tree into — a child of the Agent Harbor process's **own** cgroup, named in the lease — even after the owner dies.
+   - **Persistent lease record (`<state base>/run/leases/<session_id>.json`)**: Whenever a session starts or `BackgroundProcessManager` takes over a process (and whenever `ProcessTreeContainedProcess` / `walk::Walker` observes new descendant members), Agent Harbor atomically persists a lease record containing:
      - `session_id: Uuid`
      - `owner: ProcessIdentity` — `(pid, start_time)` of the owning Agent Harbor process
-     - `cgroup_paths: Vec<PathBuf>` — Linux cgroup v2 directories created for the session/processes
+     - `boot_id: Option<String>` — the boot the lease was written in, so a `(pid, start_time)` pair cannot be read across a reboot (see below)
+     - `cgroup_paths: Vec<PathBuf>` — Linux cgroup v2 directories created for the session/processes, recorded from the containment handle at the moment a tree is taken over (`TreeContainment::cgroup_dir`). Only a cgroup containment tier creates one: the Linux tier does (see "Adopting an already-running tree" above), on a host that delegates the session's own cgroup; macOS has none, so the field is empty there.
      - `tracked_members: Vec<ProcessIdentity>` — `(pid, start_time)` of every taken-over root and remembered descendant member
-       The lease file is deleted only after `BackgroundProcessManager::terminate_all()` confirms the tree is dead.
-   - **OS-level process association (`AH_SESSION_ID` / `AH_PROCESS_COOKIE`)**: Every process spawned in an Agent Harbor session inherits `AH_SESSION_ID=<session_id>` (and, for taken-over or supervised commands, `AH_PROCESS_COOKIE=<uuid>`) in its kernel environment block. Even if a descendant on macOS or Linux (`ProcessGroupOnly`) double-forks between snapshots and is reparented to PID 1 (`launchd` / `init`), its initial kernel environment remains inspectable by same-UID processes via `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` on macOS and `/proc/<pid>/environ` on Linux.
-   - **Restart / periodic recovery sweep (`reap_orphaned_leases`)**: On daemon startup, `ah` CLI invocation, or new session initialization, Agent Harbor scans `~/.agent-harbor/run/leases/*.json`. For any lease whose `owner: (pid, start_time)` is no longer alive:
+       The lease file, and the `<session_id>.lock` beside it, are deleted only after `BackgroundProcessManager::terminate_all()` confirms the tree is dead (or a sweep proves it).
+
+     `<state base>` is Agent Harbor's per-user state root — `~/Library/Application Support/agent-harbor` on macOS, `${XDG_STATE_HOME:-~/.local/state}/agent-harbor` on Linux, `%LOCALAPPDATA%\agent-harbor` on Windows, or `AH_HOME` when it is set, with the dev-mode worktree suffix appended.
+
+     **Leases do not outlive a boot.** On Linux a process's start time is clock ticks **since boot**, so a `(pid, start_time)` pair written before a reboot can name a completely different process afterwards — while the lease, which lives under the state root, survives that reboot. Every lease therefore records `boot_id` (`/proc/sys/kernel/random/boot_id`), and a sweep **deletes a lease from another boot unread**: nothing it names can still be running, and probing its owner would describe whatever process holds that pid now. macOS start times are absolute microseconds since the epoch and need no boot id, so a macOS lease records none; a lease whose boot id and the host's disagree about even _existing_ is refused rather than guessed at.
+
+   - **OS-level process association (`AH_SESSION_ID`)**: Every process spawned in an Agent Harbor session inherits `AH_SESSION_ID=<session_id>` in its kernel environment block — the recorder exports it into everything it launches, whatever launched the recording. Even if a descendant on macOS or Linux (`ProcessGroupOnly`) double-forks between snapshots and is reparented to PID 1 (`launchd` / `init`), its **initial** kernel environment remains inspectable by same-UID processes via `sysctl([CTL_KERN, KERN_PROCARGS2, pid])` on macOS and `/proc/<pid>/environ` on Linux, and a process cannot shed the tag by editing its own copy of it. Only the one named variable is ever read back (`ah_proc_inspect::process_env_var`) and none of the block is logged: a process's environment routinely carries credentials. An earlier draft of this item also gave taken-over commands a per-command `AH_PROCESS_COOKIE`; it is deliberately **not** implemented, because nothing in the sweep below needs it — the session tag is what finds a process that left its tree, and the lease's identity seeds are what name the trees themselves, so a per-command cookie would be a second secret in every command's environment buying nothing.
+   - **Restart / periodic recovery sweep (`reap_orphaned_leases`)**: On daemon startup, `ah` CLI invocation, or new session initialization, Agent Harbor scans `<state base>/run/leases/*.json`. For any lease whose `owner: (pid, start_time)` is **provably** no longer alive (see "Failing closed" below):
      1. **Linux cgroup reap**: Freeze/kill any surviving processes in `cgroup_paths` (`cgroup.kill`) and remove the cgroup directories.
-     2. **Identity-pinned `(pid, start_time)` tree walk**: Seed `ProcessTable::descendants_of_all` / `walk::Guard` with `tracked_members`. Every surviving seed whose `(pid, start_time)` still matches (preventing PID-reuse mis-targeting) — plus any new children it spawned after the crash — is terminated via the two-pass `SIGSTOP` $\to$ `SIGTERM` $\to$ `SIGKILL` sequence.
-     3. **OS environment tag sweep**: Scan same-UID processes reparented to PID 1 (`launchd` / `init`) whose kernel environment (`KERN_PROCARGS2` / `/proc/<pid>/environ`) matches `AH_SESSION_ID=<session_id>`, and terminate them and their PPID descendants via the identity-checked walker.
-     4. Remove `<session_id>.json` once termination is verified.
+     2. **Identity-pinned `(pid, start_time)` tree walk**: Seed `ProcessTable::descendants_of_all` / `walk::Guard` with `tracked_members`. Every surviving seed whose `(pid, start_time)` still matches (preventing PID-reuse mis-targeting) — plus any new children it spawned after the crash — is terminated via the two-pass `SIGSTOP` $\to$ `SIGTERM` $\to$ `SIGKILL` sequence. The whole tree is **frozen and remembered before anything is asked to exit**: a parent that dies first orphans its children, after which no PPID walk can attribute them to the tree, and the remembered set — each member re-checked by identity before every signal — is what still reaches the stopped `setsid()` grandchild that ignores `SIGTERM`.
+     3. **OS environment tag sweep**: Scan same-UID processes reparented to PID 1 (`launchd` / `init`) whose kernel environment (`KERN_PROCARGS2` / `/proc/<pid>/environ`) matches `AH_SESSION_ID=<session_id>`, and terminate them and their PPID descendants via the identity-checked walker. Another user's process answers the environment read with a permission error rather than data, so it reads as "no tag" and is never a match.
+     4. Remove `<session_id>.json` **and the `<session_id>.lock` beside it** once termination is verified, so a finished session leaves nothing in the lease directory. A tree that could not be proven dead keeps its lease, so the next sweep finishes the job; a lease deleted early would lose the tree for ever.
+   - **Failing closed**: reading a process's state can fail without the process being gone — the kernel may refuse the read (`hidepid`, an LSM, a MAC policy) or the read may fail for a reason that says nothing at all (a shortage of descriptors or memory, a torn record). Treating either as "not running" would make the owner of a **live** session read as dead and the sweep terminate a running session's trees, so every liveness decision in the sweep fails closed, exactly as `ah_proc_contain::walk` does ("Unknown state is never taken for an exit"). Concretely: "may this lease be reaped", "is this tree dead" and "did anything survive" answer _not proven dead_ — an unreadable probe counts as alive — while "may this pid be signalled" answers _proven to be this process_ — an unreadable probe is never signalled. An unreadable pid is therefore neither reaped nor forgotten.
+
+     A pid whose state cannot be read is not the same as a pid that is not ours, so an unreadable probe is resolved further with `kill(pid, 0)`, which needs no read access: `ESRCH` proves the pid names nothing and `EPERM` proves it names a **different user's** process, in which case the Agent Harbor process of this user that the lease recorded is gone either way. Only "the pid exists, belongs to this user, and its state cannot be read" is genuinely unknown; that is transient by nature, so the owner probe retries it a bounded number of times within the sweep. A lease whose owner stays unreadable is kept, counted, and logged at `WARN` on every sweep naming the lease file and the owner pid — the resolution is a human's (confirm no Agent Harbor process holds that pid and delete the file), and it is also cleared by the reboot that invalidates the lease.
+
+   - **Never the sweep's own ancestry**: a sweep runs inside some process tree, and after a recorder crash that tree can be the one being reaped — the agent the recorder launched is orphaned to PID 1 and still carries the session's `AH_SESSION_ID`, so an `ah` command **the agent itself runs** would otherwise find and kill its own parent, the process waiting for that command's output. The sweep therefore never signals this process or any process it descends from: the guarantee `walk::Guard` already gives for tree members (`Refusal::Ancestor`), extended to the two places that address a PID outside the guard — the seed roots and the tag sweep's orphans. A lease skipped for this reason is **kept** and reaped by the next `ah` that does not descend from it.
+
+   - **Concurrency and cost**: Several `ah` processes may sweep at once, so each lease is reaped while its `<session_id>.lock` is held under a non-blocking exclusive `flock`; a sweep that finds the lock held leaves that lease to whoever holds it rather than signalling the same tree twice or waiting. The sweep also takes a time budget, and the budget is a **wall-clock bound**, not a start-work one: every wait inside it — the `SIGTERM` grace period, the post-`SIGKILL` drain, the cgroup removal poll — is clamped to what is left of it, and no new seed or orphan is started once it is spent. The budgets are 250 ms at `ah` startup and 5 s at session initialization.
+
+     The clamp never leaves a half-terminated tree: the signals are always sent in order and always reach `SIGKILL`, which a stopped process cannot block; only _waiting for them to take effect_ is shortened — and only when the budget cannot afford the whole wait, so the 5 s sweep at session initialization still gives a tree the full `SIGTERM` grace period an owner's own teardown gives it, while never spending more than half of what is left of the budget on it. What the sweep then cannot observe it does not claim — the lease is kept and the next sweep, for which the tree is already gone, removes it. The bound an `ah` invocation actually pays after a crash is the budget plus the one step in flight when it expires (a process-table listing and one signal pass over one tree): measured at 169 ms for a real reap of a crashed session's three-process tree on an Apple M4, against an asserted ceiling of 250 ms + 750 ms. The ordinary case — nothing has crashed — is one read of an empty directory.
 
 4. **Timeout enforcement**: Auto-termination timers (`cleanup_expired`) use wall-clock deadlines with a watchdog task and invoke the `ah-proc-contain` termination sequence (not merely removing the entry from the in-memory map).
 

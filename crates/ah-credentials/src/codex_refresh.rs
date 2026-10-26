@@ -209,7 +209,7 @@ fn apply_refresh(
     if let Some(claims) = validated.id_claims {
         if claims.plan.is_some() {
             next.plan = claims.plan;
-            next.entitlement_checked_at = Some(now);
+            next.entitlement_checked_at = Some(claims.issued_at.unwrap_or(now));
         }
     }
     next

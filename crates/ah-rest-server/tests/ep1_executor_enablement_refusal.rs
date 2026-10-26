@@ -20,6 +20,8 @@
 //! None. No agent is started: the refusal comes before the launch, which is
 //! what the test proves.
 
+#![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,6 +56,9 @@ impl TestLog {
 }
 
 impl Drop for TestLog {
+    // Test-failure output pointing at the log (allowed for tests by
+    // specs/Logging-Guidelines.md); no tracing subscriber is installed.
+    #[allow(clippy::disallowed_methods)]
     fn drop(&mut self) {
         if std::thread::panicking() {
             let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
@@ -142,6 +147,7 @@ fn task_request(workspace: &Path) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 

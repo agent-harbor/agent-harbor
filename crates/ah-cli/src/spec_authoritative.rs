@@ -316,6 +316,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn origin_round_trips_and_defaults_to_agent() {
         assert_eq!(FeatureOrigin::parse("developer"), FeatureOrigin::Developer);
         assert_eq!(
@@ -331,6 +332,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ar_document_is_distinct_from_prd_and_quotes_developer() {
         let devs = vec![DeveloperFeatureRef {
             basename: "offline-first-sync".to_string(),

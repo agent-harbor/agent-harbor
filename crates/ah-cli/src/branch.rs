@@ -687,47 +687,55 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_relative_time_just_now() {
         let now = SystemTime::now();
         assert_eq!(format_relative_time(Some(now)), "just now");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_relative_time_minutes() {
         let time = SystemTime::now() - Duration::from_secs(120);
         assert_eq!(format_relative_time(Some(time)), "2 mins ago");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_relative_time_hours() {
         let time = SystemTime::now() - Duration::from_secs(3600 * 3);
         assert_eq!(format_relative_time(Some(time)), "3 hours ago");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_relative_time_days() {
         let time = SystemTime::now() - Duration::from_secs(86400 * 2);
         assert_eq!(format_relative_time(Some(time)), "2 days ago");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_relative_time_none() {
         assert_eq!(format_relative_time(None), "-");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_get_branch_icon_current() {
         let branch = VcsBranchInfo::new_current("main".to_string());
         assert_eq!(get_branch_icon(&branch), "*");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_get_branch_icon_merged() {
         let branch = VcsBranchInfo::new("feature".to_string()).with_state(VcsBranchState::Merged);
         assert_eq!(get_branch_icon(&branch), "✓");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_get_branch_icon_stale() {
         let branch = VcsBranchInfo::new("old".to_string()).with_state(VcsBranchState::Stale);
         assert_eq!(get_branch_icon(&branch), "!");

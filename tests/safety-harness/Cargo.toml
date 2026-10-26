@@ -1,0 +1,33 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-safety-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Fail-closed defence layers for tests that drive destructive-shaped commands (specs/Agent-Safety-Prompts.md § Testing)"
+publish = false
+
+[dependencies]
+# The shim artifact's name, and the exec-veto switch, come from the protocol
+# crate so the harness cannot disagree with the shim about either.
+ah-command-trace-proto = { workspace = true }
+# Layer 3's second preflight is the PRODUCTION removal policy and the
+# PRODUCTION exec-check server, not a stand-in: the gate the harness exists to
+# test accepts a prompt only when this policy refuses this canary, so a harness
+# that measured anything else would be measuring the wrong thing. (`ah-recorder`
+# dev-depends on this crate; the cycle is legal because that edge is a
+# dev-dependency.)
+ah-command-trace-server = { workspace = true }
+# Layer 7: the wall-clock bound and the process-tree reaping.
+ah-proc-contain = { workspace = true }
+# Layer 3: `EnforcementSelfTest`, the canary the session's gate reads.
+ah-recorder = { workspace = true }
+libc = { workspace = true }
+# Layer 6: the sentinel trees' content fingerprints.
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+uuid = { workspace = true }

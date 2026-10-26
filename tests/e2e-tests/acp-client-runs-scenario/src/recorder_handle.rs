@@ -456,6 +456,16 @@ pub struct RecorderOptions {
     /// native-TUI question pipe (`--agent-software` + `--native-tui-auto-answer`)
     /// is INDEPENDENT of monitoring, so it stays fully functional.
     pub no_monitoring: bool,
+
+    /// The session id passed to `ah agent record --session-id`: the session
+    /// the recording belongs to (the recorder hosts TUI injection only for a
+    /// session of its own, Agent Notification Channel M6).
+    pub session_id: Option<String>,
+
+    /// Variables removed from the recorder's environment (and so from the
+    /// recorded child's), for a test that must not inherit the session
+    /// variables of the process running it.
+    pub env_remove: Vec<String>,
 }
 
 /// Response from a snapshot request.
@@ -624,6 +634,12 @@ impl RecorderHandle {
         }
         if options.no_monitoring {
             cmd.arg("--no-monitoring");
+        }
+        if let Some(ref session_id) = options.session_id {
+            cmd.arg("--session-id").arg(session_id);
+        }
+        for name in &options.env_remove {
+            cmd.env_remove(name);
         }
 
         // Add environment variables

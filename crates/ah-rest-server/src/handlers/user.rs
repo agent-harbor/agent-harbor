@@ -202,6 +202,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn merge_preferences_merges_voice_preferences_field_by_field() {
         let mut existing = UserPreferences {
             auto_show_inbox: Some(true),
@@ -258,6 +259,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn merge_preferences_creates_voice_preferences_from_partial_update() {
         let mut existing = UserPreferences {
             theme: Some("system".to_string()),

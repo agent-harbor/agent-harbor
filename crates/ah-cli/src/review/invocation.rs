@@ -358,10 +358,26 @@ pub(crate) async fn resolve_per_reviewer_accounts(
         }
     };
     let weights = ah_credentials::PolicyWeights::default();
+    // The accounts' usage windows (the daemon database's account limits
+    // store, AL9). Like the registry, best effort: without them the policy
+    // scores as it does with no telemetry.
+    let limits = match ah_local_db::Database::default_daemon_path() {
+        Ok(path) => ah_credentials::StoreLimitSnapshots::load_daemon_database(&path)
+            .await
+            .unwrap_or_else(|err| {
+                tracing::debug!(
+                    error = %err,
+                    "account limits store unreadable; review fan-out scores without usage"
+                );
+                ah_credentials::StoreLimitSnapshots::default()
+            }),
+        Err(_) => ah_credentials::StoreLimitSnapshots::default(),
+    };
     let result = fan_out_accounts_via_policy(
         &common.agent,
         reviewers,
         &active_accounts,
+        &limits,
         &rotation,
         &weights,
         now,
@@ -403,22 +419,25 @@ pub(crate) fn effective_review_account_strategy(
 /// fan-out (so a reviewer is never assigned one), `preferred-accounts` rank
 /// first, and an account list the policy filters to nothing is the
 /// fail-closed [`ah_credentials::NoPermittedAccountError`].
+// Each argument is one independent input of the pure policy (the accounts,
+// their usage, the rotation, the weights, the clock and the repository
+// policy); bundling them would only move the list into a struct literal.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fan_out_accounts_via_policy(
     agent: &ah_credentials::AgentSoftware,
     reviewers: &[String],
     active_accounts: &[ah_credentials::Account],
+    limits: &dyn ah_credentials::LimitSnapshotSource,
     rotation: &ah_credentials::RotationState,
     weights: &ah_credentials::PolicyWeights,
     now: chrono::DateTime<chrono::Utc>,
     repo_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
 ) -> Result<Vec<Option<String>>, ah_credentials::NoPermittedAccountError> {
-    let candidates: Vec<ah_credentials::AccountCandidate> = active_accounts
-        .iter()
-        .map(|account| ah_credentials::AccountCandidate {
-            account: account.clone(),
-            concurrent_sessions: 0,
-        })
-        .collect();
+    let candidates = ah_credentials::candidates_with_live_counts(
+        active_accounts,
+        &ah_credentials::LiveSessionCounts::new(),
+        limits,
+    );
     let permitted = match repo_policy {
         Some(policy) => {
             ah_credentials::filter_candidates_by_repo_policy(&candidates, policy, agent)?.candidates
@@ -842,6 +861,7 @@ mod tests {
         "sp-artifact-sha256-c97aba93962f6aad6afeedd30701086982c7cadd47d93e592d2b96822df337d7";
 
     #[test]
+    #[serial_test::parallel(env)]
     fn review_refuses_vm_selectors_when_the_launcher_sandbox_is_local() {
         let log = create_review_test_log("vm-selectors-refused-on-local-launcher");
         let _failure_log = ReviewFailureLog(log.clone());
@@ -868,6 +888,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn review_refuses_vm_selectors_when_the_reviewer_sandbox_is_disabled() {
         let log = create_review_test_log("vm-selectors-refused-with-no-sandbox");
         let _failure_log = ReviewFailureLog(log.clone());
@@ -893,6 +914,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn review_refuses_vm_selectors_on_a_devcontainer_launcher() {
         let log = create_review_test_log("vm-selectors-refused-on-devcontainer-launcher");
         let _failure_log = ReviewFailureLog(log.clone());
@@ -914,6 +936,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn review_accepts_vm_selectors_on_vm_and_remote_vm_launchers() {
         let log = create_review_test_log("vm-selectors-accepted-on-vm-launcher");
         let _failure_log = ReviewFailureLog(log.clone());
@@ -939,6 +962,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn review_refuses_an_image_artifact_starting_point_on_a_local_launcher() {
         let log = create_review_test_log("image-artifact-starting-point-refused-on-local-launcher");
         let _failure_log = ReviewFailureLog(log.clone());
@@ -974,6 +998,7 @@ mod tests {
     /// The over-refusal guard: MODE selectors and filesystem-snapshot ids drive
     /// host-local workspace provisioning and must survive untouched.
     #[test]
+    #[serial_test::parallel(env)]
     fn review_keeps_accepting_starting_point_modes_on_a_local_launcher() {
         let log = create_review_test_log("starting-point-modes-accepted-on-local-launcher");
         let _failure_log = ReviewFailureLog(log.clone());
@@ -1054,6 +1079,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn push_on_pass_requires_auto_merge_policy() {
         let mut args = common_args();
         args.push_policy = ReviewPushPolicy::OnPass;
@@ -1069,6 +1095,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_merge_policy_requires_isolated_working_copy() {
         let mut args = common_args();
         args.merge_policy = ReviewMergePolicy::OnPass;
@@ -1084,6 +1111,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_merge_and_push_policy_accepts_isolated_working_copy() {
         let mut args = common_args();
         args.merge_policy = ReviewMergePolicy::OnPass;
@@ -1095,6 +1123,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_reviewers_match_non_conditional_set() {
         let args = common_args();
         assert_eq!(
@@ -1104,6 +1133,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn shortcut_reviewers_select_and_dedupe_reviewers() {
         let mut args = common_args();
         args.security = true;
@@ -1121,6 +1151,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn security_suite_expands_to_focused_reviewers() {
         let mut args = common_args();
         args.security_suite = true;
@@ -1139,17 +1170,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn review_changes_cli_accepts_grok_agent() {
         use clap::Parser;
 
-        let cli = crate::Cli::try_parse_from([
-            "ah",
-            "review",
-            "changes",
-            "--agent",
-            "grok",
-            "--security",
-        ])
+        let cli = crate::on_ah_main_stack(move || {
+            crate::Cli::try_parse_from(["ah", "review", "changes", "--agent", "grok", "--security"])
+        })
         .expect("ah review changes --agent grok should parse");
 
         let command = cli.command.expect("command");
@@ -1164,6 +1191,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn jobs_zero_is_rejected() {
         let mut args = common_args();
         args.jobs = Some(0);
@@ -1176,6 +1204,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_review_run_dir_is_under_repo_target() {
         let args = common_args();
         let run_dir = review_run_dir(&args, Path::new("/workspace/repo"));
@@ -1184,6 +1213,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn relative_review_output_dir_resolves_under_repo_root() {
         let mut args = common_args();
         args.output_dir = Some(PathBuf::from("target/ah-review/run-123"));
@@ -1197,6 +1227,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn absolute_review_output_dir_is_preserved() {
         let mut args = common_args();
         args.output_dir = Some(PathBuf::from("/tmp/ah-review/run-123"));
@@ -1210,6 +1241,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn a_terminal_gets_the_multiplexer() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _no_mux = TestEnvVarGuard::remove(AH_REVIEW_NO_MUX_ENV);
         let _agent = TestEnvVarGuard::remove(IN_AGENT_SHELL_ENV);
         assert!(review_uses_multiplexer(true));
@@ -1221,6 +1253,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn a_redirected_stdout_skips_the_multiplexer() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _no_mux = TestEnvVarGuard::remove(AH_REVIEW_NO_MUX_ENV);
         let _agent = TestEnvVarGuard::remove(IN_AGENT_SHELL_ENV);
         assert!(!review_uses_multiplexer(false));
@@ -1231,6 +1264,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn an_agent_shell_skips_the_multiplexer_even_on_a_terminal() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _no_mux = TestEnvVarGuard::remove(AH_REVIEW_NO_MUX_ENV);
         let _agent = TestEnvVarGuard::set(IN_AGENT_SHELL_ENV, "review");
         assert!(!review_uses_multiplexer(true));
@@ -1242,6 +1276,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn the_explicit_override_beats_detection_in_both_directions() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _agent = TestEnvVarGuard::set(IN_AGENT_SHELL_ENV, "review");
 
         let _forced_off = TestEnvVarGuard::set(AH_REVIEW_NO_MUX_ENV, "1");
@@ -1261,6 +1296,7 @@ mod tests {
     /// The override accepts the spellings a script is likely to use, and an
     /// unrecognised value counts as intent to disable rather than being ignored.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_override_accepts_the_usual_spellings() {
         for falsy in ["0", "false", "no", "off", "OFF", " 0 ", ""] {
             assert!(!env_flag_is_truthy(falsy), "{falsy:?} should be falsy");
@@ -1282,6 +1318,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codebase_default_account_strategy_is_auto_without_override() {
         let args = common_args();
         assert_eq!(
@@ -1295,6 +1332,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn changes_default_account_strategy_stays_default_without_override() {
         let args = common_args();
         assert_eq!(
@@ -1308,6 +1346,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_account_strategy_override_wins_for_codebase() {
         let mut args = common_args();
         args.accounts_strategy = Some(ah_credentials::SelectionStrategy::Default);
@@ -1322,6 +1361,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn configured_non_default_strategy_wins_for_codebase() {
         let args = common_args();
         assert_eq!(
@@ -1335,6 +1375,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fan_out_returns_all_none_when_fewer_than_two_active_accounts() {
         let reviewers = vec!["r1".to_string(), "r2".to_string(), "r3".to_string()];
         let weights = ah_credentials::PolicyWeights::default();
@@ -1345,6 +1386,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &[],
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &rotation,
             &weights,
             fan_out_now(),
@@ -1360,6 +1402,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &one,
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &rotation,
             &weights,
             fan_out_now(),
@@ -1370,6 +1413,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fan_out_distributes_six_reviewers_across_three_accounts_two_each() {
         let reviewers: Vec<String> = (0..6).map(|i| format!("reviewer-{i}")).collect();
         let accounts = vec![
@@ -1383,6 +1427,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &accounts,
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &rotation,
             &weights,
             fan_out_now(),
@@ -1403,6 +1448,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fan_out_caps_assignment_when_slots_exceed_capacity() {
         // 8 reviewers, 2 accounts at cap=2 → only 4 assignments; the
         // remaining 4 slots are None so the per-launcher path will
@@ -1415,6 +1461,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &accounts,
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &rotation,
             &weights,
             fan_out_now(),
@@ -1432,6 +1479,7 @@ mod tests {
     /// accounts the reviewed repositories permit, and an explicit `--account`
     /// outside them is refused before any reviewer is spawned.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn review_accounts_stay_inside_the_repository_policy() {
         use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
         use ah_credentials::config::{
@@ -1461,6 +1509,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &accounts,
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &ah_credentials::RotationState::new(),
             &ah_credentials::PolicyWeights::default(),
             fan_out_now(),
@@ -1480,6 +1529,7 @@ mod tests {
             &ah_credentials::AgentSoftware::Claude,
             &reviewers,
             &accounts[..1],
+            &ah_credentials::InMemoryLimitSnapshots::new(),
             &ah_credentials::RotationState::new(),
             &ah_credentials::PolicyWeights::default(),
             fan_out_now(),

@@ -50,14 +50,44 @@ pub async fn get_task_milestones(
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
-    // The walk below reads the task's workspace on THIS server. A hosted task's
-    // workspace is a tenant-chosen path on its executor.
-    crate::hosted_placement::refuse_server_filesystem(&state.config, "Task milestones")?;
+    // The walk reads the task's workspace. A hosted task's workspace is on its
+    // executor, which runs the same walk there (`workspace_milestone_progress`).
+    if crate::hosted_workspace::served_by_executors(&state) {
+        let workspace =
+            crate::hosted_workspace::HostedWorkspace::for_task(&state, &tenant_ctx, &task).await?;
+        let progress: MilestoneProgressResponse = workspace
+            .inspect(
+                ah_executor_control_proto::WorkspaceInspection::TaskMilestones {
+                    task_id: task_id.clone(),
+                    prompt: task.prompt.clone(),
+                },
+            )
+            .await?;
+        return Ok(Json(progress));
+    }
 
     let workspace_path = task.workspace_path.ok_or_else(|| {
         ServerError::BadRequest(format!("Task {task_id} has no workspace path configured"))
     })?;
 
+    Ok(Json(
+        workspace_milestone_progress(&task_id, &workspace_path, &task.prompt).await?,
+    ))
+}
+
+/// The milestone progress of the workspace at `workspace_path`: steps 2–5 of
+/// [`get_task_milestones`], against a workspace on this machine.
+///
+/// A local server runs it on its own workspace; a hosted executor runs it on
+/// the task's workspace on its disk
+/// ([`ah_executor_control_proto::WorkspaceInspection::TaskMilestones`]), so the
+/// hosted server never walks a tenant-chosen path of its own.
+pub async fn workspace_milestone_progress(
+    task_id: &str,
+    workspace_path: &str,
+    prompt: &str,
+) -> ServerResult<MilestoneProgressResponse> {
+    let task_id = task_id.to_string();
     // 2. Find all .milestones.org files in the workspace
     let workspace_dir = FilePath::new(&workspace_path);
     if !workspace_dir.is_dir() {
@@ -69,7 +99,7 @@ pub async fn get_task_milestones(
 
     let discovered_milestone_files = discover_milestone_files(workspace_dir)?;
     let milestone_files =
-        filter_milestone_files_for_prompt(workspace_dir, &discovered_milestone_files, &task.prompt);
+        filter_milestone_files_for_prompt(workspace_dir, &discovered_milestone_files, prompt);
 
     // 3. Parse each file
     let mut files = Vec::with_capacity(milestone_files.len());
@@ -103,11 +133,11 @@ pub async fn get_task_milestones(
     let pending_feedback = Vec::new();
 
     // 5. Return structured response
-    Ok(Json(MilestoneProgressResponse {
+    Ok(MilestoneProgressResponse {
         task_id,
         files,
         pending_feedback,
-    }))
+    })
 }
 
 /// Recursively discover `.milestones.org` files in a workspace directory.
@@ -292,6 +322,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn discover_milestone_files_skips_dependency_and_build_dirs() {
         let tmp = tempfile::tempdir().expect("create temp workspace");
         write_milestone_file(&tmp.path().join("specs/Feature.milestones.org"));
@@ -320,6 +351,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn milestone_path_hints_from_prompt_extracts_referenced_files() {
         let hints = milestone_path_hints_from_prompt(
             "Read `/repo/specs/Feature.milestones.org` and also \
@@ -336,6 +368,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn filter_milestone_files_for_prompt_allows_top_level_files_without_explicit_reference() {
         let tmp = tempfile::tempdir().expect("create temp workspace");
         let feature = tmp.path().join("Feature.milestones.org");
@@ -351,6 +384,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn filter_milestone_files_for_prompt_hides_nested_catalog_without_explicit_reference() {
         let tmp = tempfile::tempdir().expect("create temp workspace");
         let feature = tmp.path().join("specs/Feature.milestones.org");
@@ -366,6 +400,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn filter_milestone_files_for_prompt_selects_referenced_file_only() {
         let tmp = tempfile::tempdir().expect("create temp workspace");
         let feature = tmp.path().join("specs/Feature.milestones.org");

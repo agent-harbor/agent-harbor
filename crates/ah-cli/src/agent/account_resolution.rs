@@ -58,10 +58,21 @@ pub struct AccountResolutionConfig {
     /// registry: the scored policy weighs each candidate by its real load.
     /// Empty when no registry is reachable.
     pub live_session_counts: ah_credentials::LiveSessionCounts,
+    /// The accounts' usage windows (the account limits store of the daemon
+    /// database, `specs/Account-Limits-Dashboard.md`, milestone AL9), which
+    /// the scored and highest-limit strategies read. Empty when no database
+    /// is reachable ([`no_limit_snapshots`]).
+    pub limit_snapshots: std::sync::Arc<dyn ah_credentials::LimitSnapshotSource>,
     /// The session's persisted account affinity, for a continuation of a
     /// session that already ran (`RAR4`): its cumulative repository LLM policy
     /// narrows every choice here exactly like [`Self::repo_policy`] does.
     pub persisted_affinity: Option<ah_domain_types::SessionAccountAffinity>,
+}
+
+/// A usage source with no window: what account resolution reads when no
+/// account limits store is reachable.
+pub fn no_limit_snapshots() -> std::sync::Arc<dyn ah_credentials::LimitSnapshotSource> {
+    std::sync::Arc::new(ah_credentials::StoreLimitSnapshots::default())
 }
 
 impl AccountResolutionConfig {
@@ -117,6 +128,28 @@ fn no_permitted_account(
                 .unwrap_or_default()
         ),
     }
+}
+
+/// Refuse a local launch of a login the remote LLM proxy holds, or of a
+/// retired copy of one (`credential_held_by_llm_proxy`, decision Q25).
+pub fn refuse_held_account(account: &Account) -> Result<()> {
+    let Some(holder) = account.holder.as_ref() else {
+        return Ok(());
+    };
+    if account.status == AccountStatus::Retired {
+        anyhow::bail!(
+            "credential_held_by_llm_proxy: account '{}' is a retired copy of a login that \
+             device {} holds; it cannot be used (`ah credentials remove` deletes it)",
+            account.name,
+            holder.device
+        );
+    }
+    anyhow::bail!(
+        "credential_held_by_llm_proxy: account '{}' is held by the remote LLM proxy, which \
+         refreshes it alone; a local launch would refresh it too. Launch through the proxy \
+         (`[llm-proxy] url` pointing at it) instead",
+        account.name
+    )
 }
 
 /// Resolve which credential account to use for an agent session.
@@ -212,6 +245,10 @@ pub async fn resolve_account(
             None => registry.find_account(account_name).await,
         };
         if let Some(account) = found {
+            // A held login is never used for a local launch, and never
+            // projected into an AH-managed agent home, because the agent there
+            // would refresh it too (`specs/Remote-LLM-Proxy-Held-Login-Custody.md`, Q25).
+            refuse_held_account(&account)?;
             // An explicit account outside the governed repositories' permitted
             // set is refused (`RAR-AREQ4`): pinning an identity never bypasses
             // repository policy.
@@ -432,6 +469,7 @@ pub async fn resolve_account(
                 &sorted,
                 resolution_config.repo_policy.as_ref(),
                 &resolution_config.live_session_counts,
+                resolution_config.limit_snapshots.as_ref(),
             )
             .await
             .context("Failed to select credential")?;
@@ -458,6 +496,16 @@ async fn has_launch_readable_credential_file(
     account: &Account,
     source: &str,
 ) -> bool {
+    // A login the remote LLM proxy holds (or a retired copy of one) is never
+    // launched locally: the agent would refresh it too (decision Q25).
+    if account.holder.is_some() {
+        warn!(
+            "Skipping {} account '{}' for {:?}: held by the remote LLM proxy; launch through \
+             the proxy instead",
+            source, account.name, account.agent
+        );
+        return false;
+    }
     let path = match ah_credentials::storage::credential_file_path(
         credentials_config,
         &account.name,
@@ -476,8 +524,19 @@ async fn has_launch_readable_credential_file(
 
     match tokio::fs::metadata(&path).await {
         Ok(metadata) if metadata.is_file() => {
+            // A launch reads the registry without a passphrase, so an
+            // encrypted account would fail it ("Passphrase required for
+            // encrypted account"). An implicit choice skips it for the next
+            // account, or the environment / host login, rather than turn a
+            // launch that would have run into one that fails. An explicit
+            // `--account` never reaches this check and keeps its error.
             if account.encrypted {
-                return true;
+                info!(
+                    "Skipping {} account '{}' for {:?}: it is encrypted, and a launch cannot \
+                     read it without a passphrase",
+                    source, account.name, account.agent
+                );
+                return false;
             }
 
             match ah_credentials::storage::read_account_credentials(
@@ -548,6 +607,7 @@ async fn prompt_account_selection(accounts: &[Account]) -> Result<ResolvedCreden
             AccountStatus::Expired => "\x1b[33m[expired]\x1b[0m",
             AccountStatus::Inactive => "\x1b[90m[inactive]\x1b[0m",
             AccountStatus::Error => "\x1b[31m[error]\x1b[0m",
+            AccountStatus::Retired => "\x1b[90m[retired]\x1b[0m",
         };
         eprintln!(
             "  {}) {} {} (last used: {})",
@@ -648,6 +708,7 @@ mod tests {
 
     /// Verifies explicit account flag returns the specified account.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_explicit_account_resolution() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -666,6 +727,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -691,6 +753,7 @@ mod tests {
     /// not invisible, and neither path may leak the registry source — which can
     /// be a secret — into a returned error or into captured tracing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_explicit_account_registry_error_cannot_fall_back() {
         use tracing::instrument::WithSubscriber as _;
         struct FailureLog(std::path::PathBuf);
@@ -723,6 +786,15 @@ mod tests {
                 std::fs::OpenOptions::new().append(true).open(&log_path).unwrap(),
             ))
             .finish();
+        // `tracing` decides once, globally, whether a callsite is interesting,
+        // when the callsite is first hit. With a single live dispatcher it asks
+        // only the hitting thread's default (`tracing_core::callsite`'s
+        // `has_just_one` path), so under a plain `cargo test` another test's
+        // thread hitting the registry-fallback `warn!` first, with no
+        // subscriber, made it uninteresting for this test's scoped subscriber
+        // too, and the warning never reached the log. A second live dispatcher
+        // makes every first hit consult all of them, this one included.
+        let _companion = tracing::Dispatch::new(tracing_subscriber::registry());
         let dispatch = tracing::Dispatch::new(subscriber);
 
         let temp_dir = TempDir::new().unwrap();
@@ -739,6 +811,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
         assert!(
@@ -853,6 +926,7 @@ mod tests {
     /// fail-closed guard into a fail-closed path for users with no usable
     /// registry at all.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_load_failure_without_explicit_account_falls_back_to_env() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -874,6 +948,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -883,6 +958,7 @@ mod tests {
 
     /// Verifies fallback to environment when no accounts exist.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_fallback_to_env_when_no_accounts() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -894,6 +970,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -903,6 +980,7 @@ mod tests {
 
     /// Verifies error when explicit account not found.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_explicit_account_not_found_error() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -919,6 +997,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -927,8 +1006,45 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("not found"));
     }
 
+    /// A login the remote LLM proxy holds is refused for a local launch when
+    /// selected explicitly (`credential_held_by_llm_proxy`, Q25) and is never
+    /// picked implicitly, so it is never projected into an agent home.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn held_login_is_refused_for_a_local_launch() {
+        let temp_dir = TempDir::new().unwrap();
+        let config = make_test_config(&temp_dir);
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        let mut account = make_account("held", AgentSoftware::Codex, AccountStatus::Active);
+        account.holder = Some(ah_credentials::HolderRecord::new("dev-proxy", ""));
+        write_test_credentials(&config, &account).await;
+        registry.add_account(account).await.unwrap();
+        registry.save().await.unwrap();
+        let resolution = |explicit: Option<&str>| AccountResolutionConfig {
+            explicit_account: explicit.map(str::to_string),
+            agent: AgentSoftware::Codex,
+            allow_interactive: false,
+            task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
+            persisted_affinity: None,
+        };
+        let error = resolve_account(&config, &resolution(Some("held")))
+            .await
+            .expect_err("an explicit held account is refused");
+        assert!(
+            format!("{error:#}").contains("credential_held_by_llm_proxy"),
+            "{error:#}"
+        );
+        let implicit = resolve_account(&config, &resolution(None)).await.unwrap();
+        assert!(matches!(implicit, ResolvedCredentials::EnvironmentFallback));
+    }
+
     /// Verifies single active account is selected automatically.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_single_active_account_auto_selected() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -947,6 +1063,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -963,6 +1080,7 @@ mod tests {
 
     /// Verifies stale registry metadata does not block env-token Codex launches.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_single_active_account_without_key_file_falls_back_to_env() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -980,6 +1098,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -989,6 +1108,7 @@ mod tests {
 
     /// Verifies corrupt stale registry credentials do not block env-token Codex launches.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_single_active_account_with_corrupt_key_file_falls_back_to_env() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -1020,6 +1140,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -1029,6 +1150,7 @@ mod tests {
 
     /// Verifies most recently used account selected in non-interactive mode.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_most_recent_selected_non_interactive() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -1057,6 +1179,7 @@ mod tests {
             task_account_hint: None,
             repo_policy: None,
             live_session_counts: Default::default(),
+            limit_snapshots: no_limit_snapshots(),
             persisted_affinity: None,
         };
 
@@ -1073,6 +1196,7 @@ mod tests {
 
     /// Verifies effective_agent_for_account returns account's agent type.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_effective_agent_from_account() {
         let account = make_account("test", AgentSoftware::Claude, AccountStatus::Active);
         let resolved = ResolvedCredentials::Account(Box::new(account));
@@ -1084,6 +1208,7 @@ mod tests {
 
     /// Verifies effective_agent_for_account returns CLI agent on fallback.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_effective_agent_from_fallback() {
         let resolved = ResolvedCredentials::EnvironmentFallback;
 

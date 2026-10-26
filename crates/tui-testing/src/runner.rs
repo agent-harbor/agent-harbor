@@ -51,6 +51,7 @@ pub struct TestedTerminalProgram {
     stdin: Option<std::process::Stdio>,
     env_vars: Vec<(String, String)>,
     env_removes: Vec<String>,
+    current_dir: Option<PathBuf>,
 }
 
 impl TestedTerminalProgram {
@@ -67,6 +68,7 @@ impl TestedTerminalProgram {
             stdin: None,
             env_vars: Vec::new(),
             env_removes: SANITIZED_MUX_ENV_VARS.iter().map(|s| (*s).to_string()).collect(),
+            current_dir: None,
         }
     }
 
@@ -76,6 +78,16 @@ impl TestedTerminalProgram {
     /// to isolate test processes from the runner's terminal multiplexer.
     pub fn env_remove(mut self, key: impl Into<String>) -> Self {
         self.env_removes.push(key.into());
+        self
+    }
+
+    /// Run the program in `dir` instead of this process's working directory.
+    ///
+    /// Tests share one process (and so one working directory) under a plain
+    /// `cargo test`; a test that needs its program to start somewhere names
+    /// the directory here rather than changing the process's own.
+    pub fn current_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.current_dir = Some(dir.into());
         self
     }
 
@@ -155,7 +167,11 @@ impl TestedTerminalProgram {
 
     /// Execute the program and return its exit status
     pub async fn status(self) -> Result<std::process::ExitStatus> {
-        let mut child = std::process::Command::new(&self.program)
+        let mut command = std::process::Command::new(&self.program);
+        if let Some(dir) = &self.current_dir {
+            command.current_dir(dir);
+        }
+        let mut child = command
             .args(&self.args)
             .stdout(self.stdout.unwrap_or(std::process::Stdio::inherit()))
             .stderr(self.stderr.unwrap_or(std::process::Stdio::inherit()))
@@ -168,7 +184,11 @@ impl TestedTerminalProgram {
 
     /// Execute the program and capture its output
     pub async fn output(self) -> Result<std::process::Output> {
-        Ok(std::process::Command::new(&self.program)
+        let mut command = std::process::Command::new(&self.program);
+        if let Some(dir) = &self.current_dir {
+            command.current_dir(dir);
+        }
+        Ok(command
             .args(&self.args)
             .stdout(self.stdout.unwrap_or(std::process::Stdio::piped()))
             .stderr(self.stderr.unwrap_or(std::process::Stdio::piped()))
@@ -191,6 +211,14 @@ fn exit_code_from_status(status: &str) -> i32 {
         .and_then(|code| code.parse::<i32>().ok())
         .unwrap_or(-1)
 }
+
+/// How long [`TuiTestRunner::feed_pending_output`] waits for the first read
+/// of a polling round.
+const PENDING_OUTPUT_FIRST_WAIT: Duration = Duration::from_millis(50);
+
+/// The longest [`TuiTestRunner::feed_pending_output`] keeps reading a child
+/// that never pauses its output.
+const PENDING_OUTPUT_MAX_ROUND: Duration = Duration::from_millis(250);
 
 pub struct TuiTestRunner {
     endpoint: String,
@@ -256,20 +284,19 @@ impl TuiTestRunner {
         // Give the IPC server a moment to start and be ready
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-        // Set environment variables for the child process
-        // Since expectrl spawns via pty, env vars should be inherited
-        // Always set TUI_TESTING_URI to the IPC endpoint
-        std::env::set_var("TUI_TESTING_URI", &endpoint_str);
-
-        // Also add TUI_TESTING_URI to the builder's env_vars to ensure it's passed to the child
+        // The child's environment is set on its own `Command` (which the PTY
+        // spawn uses as is), never on this process: the test process's
+        // environment is shared by every test running in it, and a value set
+        // here (an `AH_HOME` naming a temporary directory, the endpoint of a
+        // runner that has since stopped) would outlive this runner and leak
+        // into every other test and every process they start.
         let mut env_vars = builder.env_vars.clone();
         env_vars.push(("TUI_TESTING_URI".to_string(), endpoint_str.clone()));
 
-        for (key, value) in &builder.env_vars {
-            std::env::set_var(key, value);
-        }
-
         let mut command = std::process::Command::new(&builder.program);
+        if let Some(dir) = &builder.current_dir {
+            command.current_dir(dir);
+        }
         command.args(&builder.args);
         for var in &builder.env_removes {
             command.env_remove(var);
@@ -900,6 +927,41 @@ impl TuiTestRunner {
         lines.join("\n")
     }
 
+    /// Feed the vt100 parser the output the child has written so far, one
+    /// read at a time, and return `true` as soon as `done` holds after a read.
+    ///
+    /// The first read waits up to [`PENDING_OUTPUT_FIRST_WAIT`] for output;
+    /// later reads take only what is already there. A read yields at most
+    /// 128 bytes (`expectrl`'s async session reads the PTY through a 128-byte
+    /// buffer), so taking a single read per polling round — as the waits once
+    /// did — let the parser fall behind any child that writes more than about
+    /// a kilobyte a second: on a Linux VM the mock viewer's 1.6 KB first frame
+    /// took ~1.5 s to reach the screen, by which time its next frame was
+    /// already queued behind it. Reading everything pending keeps the screen
+    /// current, and checking `done` after each read still reports the first
+    /// state that satisfies it. A child that never stops writing is read for at
+    /// most [`PENDING_OUTPUT_MAX_ROUND`] per call, so callers still reach their
+    /// own deadline checks.
+    async fn feed_pending_output(&mut self, mut done: impl FnMut(&Self) -> bool) -> bool {
+        let round_end = tokio::time::Instant::now() + PENDING_OUTPUT_MAX_ROUND;
+        let mut wait = PENDING_OUTPUT_FIRST_WAIT;
+        loop {
+            match tokio::time::timeout(wait, self.read_and_parse()).await {
+                Ok(Ok(n)) if n > 0 => {
+                    if done(self) {
+                        return true;
+                    }
+                }
+                // EOF, a read error, or nothing pending: this round is over.
+                _ => return done(self),
+            }
+            if tokio::time::Instant::now() >= round_end {
+                return false;
+            }
+            wait = Duration::ZERO;
+        }
+    }
+
     /// Monitor a rectangular screen region and wait until its content changes.
     ///
     /// This is useful for watching status bars, counters, or gutter columns
@@ -927,16 +989,13 @@ impl TuiTestRunner {
         let deadline = tokio::time::Instant::now() + timeout;
 
         loop {
-            // Drain any pending PTY output into the vt100 parser.
-            match tokio::time::timeout(Duration::from_millis(50), self.read_and_parse()).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(_)) => {}
-                Err(_) => {}
-            }
-
-            let current = self.region_text(x, y, width, height);
-            if current != initial {
-                return Ok(current);
+            // Feed the parser what the child has written, checking the region
+            // after every chunk so the first change is the one reported.
+            if self
+                .feed_pending_output(|runner| runner.region_text(x, y, width, height) != initial)
+                .await
+            {
+                return Ok(self.region_text(x, y, width, height));
             }
 
             if tokio::time::Instant::now() >= deadline {
@@ -967,16 +1026,15 @@ impl TuiTestRunner {
     pub async fn wait_for_text(&mut self, text: &str, timeout: Duration) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            // Drain any pending PTY output into the vt100 parser.
-            // Use a short non-blocking read — if no data is available yet we
-            // rely on the sleep below to avoid busy-spinning.
-            match tokio::time::timeout(Duration::from_millis(50), self.read_and_parse()).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(_)) => {} // read error (EOF etc.) — keep trying until timeout
-                Err(_) => {}     // timeout on read — expected when no output yet
-            }
-
-            if self.vt100_parser.screen().contents().contains(text) {
+            // Feed the parser what the child has written, checking the screen
+            // after every chunk. A read error (EOF etc.) or no output yet just
+            // ends this round; the loop keeps trying until the timeout.
+            if self
+                .feed_pending_output(|runner| {
+                    runner.vt100_parser.screen().contents().contains(text)
+                })
+                .await
+            {
                 return Ok(());
             }
 

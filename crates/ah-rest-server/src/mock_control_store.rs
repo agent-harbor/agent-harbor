@@ -44,6 +44,11 @@ pub struct MockControlSessionStore {
     /// are what keep parallel Playwright fixtures isolated (see
     /// `list_sessions_for_tenant`); only `status` is read back from SQL.
     durable: Arc<DurableSessionStatusMirror>,
+    /// The Git launch inspection (`crate::session_git`) of a session that has
+    /// no row in that database: a fixture added to `MockControlState` directly
+    /// exists only in memory, so its inspection is kept there too. A session
+    /// with a row keeps its inspection in the row, as on a real server.
+    memory_inspections: Arc<ah_local_db::session_git_state::MemoryStore>,
 }
 
 impl MockControlSessionStore {
@@ -65,6 +70,7 @@ impl MockControlSessionStore {
             mock_state,
             deployment_mode,
             durable: Arc::new(DurableSessionStatusMirror::new(db, "mock control store")),
+            memory_inspections: Arc::default(),
         }
     }
 
@@ -131,7 +137,10 @@ impl MockControlSessionStore {
 #[async_trait::async_trait]
 impl ah_local_db::session_git_state::Store for MockControlSessionStore {
     async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
-        self.durable.inspection_load(id).await
+        match self.durable.inspection_load(id).await? {
+            Some(value) => Ok(Some(value)),
+            None => self.memory_inspections.inspection_load(id).await,
+        }
     }
     async fn inspection_cas(
         &self,
@@ -139,7 +148,22 @@ impl ah_local_db::session_git_state::Store for MockControlSessionStore {
         expected: Option<&str>,
         value: &str,
     ) -> anyhow::Result<bool> {
-        self.durable.inspection_cas(id, expected, value).await
+        if self.memory_inspections.inspection_load(id).await?.is_some() {
+            return self.memory_inspections.inspection_cas(id, expected, value).await;
+        }
+        if self.durable.inspection_cas(id, expected, value).await? {
+            return Ok(true);
+        }
+        // Refused by the database: either the row's inspection is not
+        // `expected` (a lost race, which stands), or there is no row because
+        // the session exists only in `MockControlState`.
+        if expected.is_none()
+            && self.durable.inspection_load(id).await?.is_none()
+            && self.mock_state.get_tenant_key_for_session(id).is_some()
+        {
+            return self.memory_inspections.inspection_cas(id, None, value).await;
+        }
+        Ok(false)
     }
 }
 
@@ -290,6 +314,7 @@ impl SessionStore for MockControlSessionStore {
                         events: format!("/api/v1/sessions/{}/events", session_id),
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
+                    priority: request.priority.unwrap_or_default(),
                 };
 
                 // Create a broadcast channel for this session so subscribers
@@ -763,6 +788,7 @@ mod tests {
                     events: format!("/api/v1/sessions/{session_id}/events"),
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
+                priority: Default::default(),
             },
             logs: Vec::new(),
             events: Vec::new(),
@@ -797,6 +823,7 @@ mod tests {
     // Exercises the real mock-server store and SQLite, rather than substituting
     // a fake lifecycle adapter. Recorder events must not be duplicated.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_terminal_publication_works_for_mock_control() -> anyhow::Result<()> {
         let mut log = TestLog::new("recorder-terminal-publication")?;
         let db = test_db().await?;
@@ -849,6 +876,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_scoped_list_sessions_uses_inserted_task_id() -> anyhow::Result<()> {
         let mut log = TestLog::new("inserted-task-id")?;
         let store = MockControlSessionStore::new(
@@ -887,6 +915,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_scoped_list_sessions_uses_associated_task_id() -> anyhow::Result<()> {
         let mut log = TestLog::new("associated-task-id")?;
         let store = MockControlSessionStore::new(
@@ -927,6 +956,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn list_sessions_for_tenant_honors_explicit_mock_scope() -> anyhow::Result<()> {
         let mut log = TestLog::new("explicit-single-user-scope")?;
         // SingleUser/Playwright scenario (`allow_unscoped = true`): the URL query
@@ -962,6 +992,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn multi_tenant_list_fails_closed_on_spoofed_scope_and_poisoned_bucket()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("multi-tenant-list-fails-closed")?;
@@ -1045,6 +1076,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_for_tenant_reads_mock_control_session_by_id() -> anyhow::Result<()> {
         let mut log = TestLog::new("single-user-legacy-id-lookup")?;
         // SingleUser scenario (`allow_unscoped = true`): a legacy/unscoped
@@ -1074,6 +1106,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn multi_tenant_lookup_cannot_be_widened_by_unscoped_hint() -> anyhow::Result<()> {
         let mut log = TestLog::new("multi-tenant-lookup-fails-closed")?;
         // A MultiTenant session is only visible to its owning tenant. Even an
@@ -1118,6 +1151,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn single_user_cache_only_sessions_remain_partitioned_and_visible() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("single-user-cache-only-partitioning")?;
@@ -1197,6 +1231,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn acp_bridge_delegates_multi_tenant_scope_guards() -> anyhow::Result<()> {
         let mut log = TestLog::new("acp-bridge-multi-tenant-scope")?;
         let tenant_a = "123e4567-e89b-12d3-a456-426614174000";

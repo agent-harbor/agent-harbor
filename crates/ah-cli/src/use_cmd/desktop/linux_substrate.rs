@@ -350,7 +350,8 @@ impl LinuxSubstrate {
             .with_context(|| format!("clone D-Bus log {}", log_path.display()))?;
         let mut command = Command::new("dbus-daemon");
         command
-            .args(["--session", "--nofork", "--nopidfile", "--nosyslog"])
+            .arg(session_bus_config_arg())
+            .args(["--nofork", "--nopidfile", "--nosyslog"])
             .arg(format!("--address={address}"))
             .env("XDG_RUNTIME_DIR", runtime_dir)
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
@@ -374,6 +375,40 @@ impl LinuxSubstrate {
         self.dbus_daemon = Some(child);
         self.dbus_session_bus_address = Some(address);
         Ok(())
+    }
+}
+
+/// The session-bus config argument for the `dbus-daemon` on PATH.
+///
+/// `--session` makes dbus-daemon open the session config at the path it was
+/// built with. The Nix-built daemon the dev shell provides was built with
+/// `sysconfdir=/etc`, so it opens `/etc/dbus-1/session.conf`. NixOS hosts
+/// have that file; Debian/Ubuntu hosts ship the session config under
+/// `/usr/share/dbus-1` and do not. There the daemon exits 1 ("Failed to open
+/// /etc/dbus-1/session.conf") before it creates its socket. Prefer the
+/// session config that ships beside the resolved binary
+/// (`<prefix>/bin/dbus-daemon` -> `<prefix>/share/dbus-1/session.conf`), and
+/// keep `--session` when there is none, as for a distro daemon in `/usr/bin`
+/// whose config lives in `/usr/share`.
+#[cfg(target_os = "linux")]
+fn session_bus_config_arg() -> std::ffi::OsString {
+    let bundled = which::which("dbus-daemon")
+        .ok()
+        .and_then(|path| std::fs::canonicalize(path).ok())
+        .and_then(|binary| {
+            binary
+                .parent()
+                .and_then(Path::parent)
+                .map(|prefix| prefix.join("share/dbus-1/session.conf"))
+        })
+        .filter(|config| config.is_file());
+    match bundled {
+        Some(config) => {
+            let mut arg = std::ffi::OsString::from("--config-file=");
+            arg.push(config.as_os_str());
+            arg
+        }
+        None => std::ffi::OsString::from("--session"),
     }
 }
 
@@ -697,6 +732,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_private_runtime_dirs_are_unique_and_owner_only() {
         let log_path = test_log_path("test_private_runtime_dirs_are_unique_and_owner_only");
         let base = tempfile::tempdir().expect("runtime base");
@@ -731,6 +767,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_headless_sway_config_is_bundled_into_managed_runtime() {
         let log_path = test_log_path("test_headless_sway_config_is_bundled_into_managed_runtime");
         std::fs::write(&log_path, "starting bundled sway config regression test\n").unwrap_or_else(
@@ -841,6 +878,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_drop_reaps_owned_dbus_and_removes_runtime() {
         let log_path = test_log_path("test_drop_reaps_owned_dbus_and_removes_runtime");
         let base = tempfile::tempdir().expect("runtime base");
@@ -889,6 +927,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_drop_preserves_explicitly_reused_host_resources() {
         let log_path = test_log_path("test_drop_preserves_explicitly_reused_host_resources");
         let host_runtime = tempfile::tempdir().expect("host runtime");
@@ -926,6 +965,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_attach_local_preserves_host_runtime_without_owning_it() {
         let log_path = test_log_path("test_attach_local_preserves_host_runtime_without_owning_it");
         let host_runtime = tempfile::tempdir().expect("host runtime");
@@ -981,6 +1021,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_configure_compositor_env_uses_private_accessibility_bus() {
         let log_path =
             test_log_path("test_configure_compositor_env_uses_private_accessibility_bus");
@@ -1074,6 +1115,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_apply_env_removes_host_accessibility_disablers() {
         let log_path = test_log_path("test_apply_env_removes_host_accessibility_disablers");
         let substrate = LinuxSubstrate {
@@ -1204,6 +1246,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_new_wayland_socket_detects_added_socket() {
         let log_path = test_log_path("test_find_new_wayland_socket_detects_added_socket");
         let existing = vec![wayland_socket("wayland-0", 1, 10)];
@@ -1217,6 +1260,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_new_wayland_socket_detects_replaced_stale_socket() {
         let log_path = test_log_path("test_find_new_wayland_socket_detects_replaced_stale_socket");
         let existing = vec![wayland_socket("wayland-1", 1, 10)];
@@ -1227,6 +1271,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_new_wayland_socket_does_not_reuse_live_host_socket() {
         let log_path =
             test_log_path("test_find_new_wayland_socket_does_not_reuse_live_host_socket");

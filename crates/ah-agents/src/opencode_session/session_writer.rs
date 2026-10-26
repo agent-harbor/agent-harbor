@@ -13,7 +13,7 @@
 //! single SQLite database at:
 //!
 //! ```text
-//! <XDG_DATA_HOME>/opencode/opencode.db   (Linux: ~/.local/share/opencode/opencode.db)
+//! <XDG_DATA_HOME>/opencode/opencode.db   (default, every platform: ~/.local/share/opencode/opencode.db)
 //! ```
 //!
 //! The pre-1.2 multi-file JSON layout (`storage/{session,message,part}/*.json`)
@@ -42,6 +42,8 @@
 //! - tool part:      `{"type":"tool","tool":"bash","callID":"…",
 //!                     "state":{"status":"completed","input":{…},
 //!                              "output":"…","time":{"start":…,"end":…}}}`
+//! - failed tool:    `{"type":"tool",…,"state":{"status":"error","input":{…},
+//!                     "error":"…","time":{…}}}` (no `output`; `ToolStateError`)
 //!
 //! # Version-exact schema via template
 //!
@@ -69,6 +71,9 @@
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
+};
+use ah_foreign_sqlite::{
+    ForeignOpenOptions, ForeignWriteOptions, open_foreign_sqlite, open_foreign_sqlite_read_write,
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -264,7 +269,10 @@ fn text_part(text: &str) -> serde_json::Value {
     serde_json::json!({ "type": "text", "text": text })
 }
 
-/// Build a completed `tool` part block in opencode's shape.
+/// Build a finished `tool` part block in opencode's shape: `completed` with
+/// its `output`, or, for a failed call, `error` with the message in `error`
+/// and no `output` (`ToolStateError` in opencode's `message-v2.ts`, which
+/// opencode validates a stored part against).
 fn tool_part(
     call_id: &str,
     tool_name: &str,
@@ -274,18 +282,29 @@ fn tool_part(
     start_ms: i64,
     end_ms: i64,
 ) -> serde_json::Value {
-    serde_json::json!({
-        "type": "tool",
-        "tool": tool_name,
-        "callID": call_id,
-        "state": {
-            "status": if is_error { "error" } else { "completed" },
+    let state = if is_error {
+        serde_json::json!({
+            "status": "error",
+            "input": input,
+            "error": output,
+            "metadata": {},
+            "time": { "start": start_ms, "end": end_ms },
+        })
+    } else {
+        serde_json::json!({
+            "status": "completed",
             "input": input,
             "output": output,
             "metadata": {},
             "title": "",
             "time": { "start": start_ms, "end": end_ms },
-        },
+        })
+    };
+    serde_json::json!({
+        "type": "tool",
+        "tool": tool_name,
+        "callID": call_id,
+        "state": state,
     })
 }
 
@@ -655,15 +674,24 @@ impl OpenCodeSessionWriter {
         })?;
         let db_path = temp_dir.path().join("opencode.db");
 
-        if let Some(template) = &self.schema_template {
+        let conn = if let Some(template) = &self.schema_template {
             std::fs::write(&db_path, template).map_err(|e| {
                 ah_core::Error::generic(format!("Failed to stage opencode schema template: {e}"))
             })?;
-        }
+            // The template is an opencode store (the agent's own, or a copy of
+            // one), a foreign file, and the rows below are written into it:
+            // open the staged copy read-write with the untrusted-database
+            // hardening, so it passes `quick_check` before the first write and
+            // its triggers cannot call a function that is not innocuous.
+            open_foreign_sqlite_read_write(&db_path, ForeignWriteOptions::new())
+                .map_err(|e| ah_core::Error::generic(format!("Failed to open opencode.db: {e}")))?
+        } else {
+            // A fresh database this function creates: not foreign.
+            Connection::open(&db_path)
+                .map_err(|e| ah_core::Error::generic(format!("Failed to open opencode.db: {e}")))?
+        };
 
         {
-            let conn = Connection::open(&db_path)
-                .map_err(|e| ah_core::Error::generic(format!("Failed to open opencode.db: {e}")))?;
             conn.pragma_update(None, "foreign_keys", true).map_err(|e| {
                 ah_core::Error::generic(format!("Failed to enable opencode FKs: {e}"))
             })?;
@@ -691,6 +719,7 @@ impl OpenCodeSessionWriter {
             // file the harness can drop in place.
             let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
         }
+        drop(conn);
 
         std::fs::read(&db_path).map_err(|e| {
             ah_core::Error::generic(format!("Failed to read synthesized opencode.db: {e}"))
@@ -716,9 +745,14 @@ impl OpenCodeSessionWriter {
             ah_core::Error::generic(format!("Failed to stage opencode db for read: {e}"))
         })?;
 
-        let conn = Connection::open(&db_path).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to open opencode.db for read: {e}"))
-        })?;
+        // The bytes are an opencode store (or a copy of one), a foreign file:
+        // open the private staged copy with the untrusted-database hardening.
+        // Only reads follow, so it is opened read-only, and `immutable` because
+        // nothing else writes the staged copy (it has no `-wal` to honour).
+        let conn =
+            open_foreign_sqlite(&db_path, ForeignOpenOptions::new().immutable()).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to open opencode.db for read: {e}"))
+            })?;
 
         let (session_id, directory, version): (String, String, String) = conn
             .query_row(
@@ -929,8 +963,10 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
 
     fn storage_pattern(&self, _project_path: &Path) -> PathBuf {
         // OpenCode stores its SQLite session store at
-        // ~/.local/share/opencode/opencode.db
-        dirs_home().join(".local").join("share").join("opencode")
+        // `<data dir>/opencode.db`, the data dir being `$XDG_DATA_HOME/opencode`
+        // on every platform (default `~/.local/share/opencode`); see
+        // `ah_core::agent_paths`.
+        ah_core::agent_paths::opencode_data_dir_for_current_env(&dirs_home())
     }
 }
 
@@ -1043,6 +1079,7 @@ mod tests {
     /// fields and does NOT let `--model` override them, so the mismatch aborts
     /// the resume with `ProviderModelNotFoundError` before the first request.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generated_db_carries_metadata_provider_and_model() {
         let metadata = SessionMetadata::new(
             "ses_provider01".to_string(),
@@ -1101,6 +1138,7 @@ mod tests {
 
     /// Falls back to the documented defaults only when metadata carries none.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generated_db_falls_back_to_default_provider_when_metadata_has_none() {
         let metadata = SessionMetadata::new(
             "ses_provider02".to_string(),
@@ -1127,6 +1165,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_type() {
         assert_eq!(
             OpenCodeSessionWriter::new().agent_type(),
@@ -1135,29 +1174,46 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_extension_is_db() {
         assert_eq!(OpenCodeSessionWriter::new().file_extension(), "db");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_default_and_clone() {
         let writer: OpenCodeSessionWriter = Default::default();
         let clone = writer.clone();
         assert_eq!(writer.agent_type(), clone.agent_type());
     }
 
+    /// The writer targets the data directory OpenCode itself would use in
+    /// this environment: `$XDG_DATA_HOME/opencode` when that is set (as on a
+    /// Windows host that sets it to `%LOCALAPPDATA%`), else
+    /// `~/.local/share/opencode`, on every platform.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_storage_pattern_points_at_opencode_db_dir() {
         let writer = OpenCodeSessionWriter::new();
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
         let pattern_str = pattern.to_string_lossy().replace('\\', "/");
+        let expected_tail = match ah_core::agent_paths::rooted_env_dir(
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+        ) {
+            Some(data_home) => format!(
+                "{}/opencode",
+                data_home.to_string_lossy().replace('\\', "/").trim_end_matches('/')
+            ),
+            None => ".local/share/opencode".to_string(),
+        };
         assert!(
-            pattern_str.ends_with(".local/share/opencode"),
-            "unexpected storage pattern: {pattern_str}"
+            pattern_str.ends_with(&expected_tail),
+            "unexpected storage pattern: {pattern_str} (expected ...{expected_tail})"
         );
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_name_mapping() {
         assert_eq!(map_tool_name_to_opencode("Bash"), "bash");
         assert_eq!(map_tool_name_to_opencode("runCmd"), "bash");
@@ -1169,6 +1225,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generated_db_message_and_part_shapes() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1202,6 +1259,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_tool_result_marks_error_state() {
         let metadata = SessionMetadata::new("ses_x".to_string(), PathBuf::from("/workspace"));
         let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
@@ -1225,10 +1283,60 @@ mod tests {
         let part = &messages[0].1[0];
         assert_eq!(part["type"], "tool");
         assert_eq!(part["state"]["status"], "error");
-        assert_eq!(part["state"]["output"], "No such file or directory");
+        // OpenCode's `ToolStateError` (`message-v2.ts`) keeps the failure
+        // message in `error` and has no `output`; OpenCode validates a part
+        // against that schema when it loads the session (FSA2 round C2).
+        assert_eq!(part["state"]["error"], "No such file or directory");
+        assert!(part["state"].get("output").is_none(), "{part:#}");
+    }
+
+    /// FSA2 round C2: a failed call written by this writer and read back by
+    /// the production reader is a failed result with its message, paired
+    /// with its call.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn c2_a_failed_call_round_trips_as_a_failed_result() {
+        use crate::session_watchers::{OpenCodeSessionWatcher, SessionEntryType};
+
+        let metadata = SessionMetadata::new("ses_x".to_string(), PathBuf::from("/workspace"));
+        let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
+        timeline.push_event(ObservedEvent::new(
+            "e0".to_string(),
+            ObservedEventKind::ToolExecution {
+                tool_name: "Bash".to_string(),
+                args: serde_json::json!({ "command": "cat /nope" }),
+                result: AhToolResult::error("No such file or directory"),
+                duration_ms: 5,
+            },
+            0,
+        ));
+        let content = OpenCodeSessionWriter::new()
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let temp = tempfile::tempdir().expect("temp dir");
+        let db_path = temp.path().join("opencode.db");
+        std::fs::write(&db_path, &content.bytes).expect("write db");
+
+        let mut watcher = OpenCodeSessionWatcher::new(db_path);
+        let events = crate::session_watchers::read_complete_session_file(&mut watcher)
+            .await
+            .expect("read back");
+        let entries: Vec<_> = events.into_iter().map(|event| event.entry_type).collect();
+
+        assert!(
+            matches!(
+                entries.as_slice(),
+                [
+                    SessionEntryType::ToolUse { tool_id: Some(call), .. },
+                    SessionEntryType::ToolResult { tool_id, content, is_error: true },
+                ] if tool_id == call && content == "No such file or directory"
+            ),
+            "{entries:#?}"
+        );
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_thinking_messages_skipped() {
         let metadata = SessionMetadata::new("ses_t".to_string(), PathBuf::from("/workspace"));
         let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
@@ -1261,6 +1369,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_partial_and_empty() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1280,6 +1389,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_out_of_bounds() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1288,6 +1398,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_id_generated_when_metadata_blank() {
         let metadata = SessionMetadata::new(String::new(), PathBuf::from("/ws"));
         let id = OpenCodeSessionWriter::resolve_session_id(&metadata);
@@ -1298,6 +1409,7 @@ mod tests {
     /// by `time_created, id`), so every written ID must sort in the order the
     /// rows were written; random IDs shuffled text and tool parts.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_and_part_ids_sort_in_written_order() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1325,6 +1437,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_id_kept_when_valid_and_replaced_when_not_prefixed() {
         let kept = SessionMetadata::new("ses_test001".to_string(), PathBuf::from("/ws"));
         assert_eq!(
@@ -1344,6 +1457,7 @@ mod tests {
     /// content reports the ID it is actually stored under — the fresh one
     /// when the recorded ID does not fit — through generate, inject and trim.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_content_reports_the_stored_session_id() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1373,6 +1487,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_session_file() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1392,7 +1507,61 @@ mod tests {
         assert!(trimmed.verify_checksum());
     }
 
+    /// SDS2: trimming rebuilds from a stored opencode database, a foreign
+    /// file, through the hardened opens. Reading it (`read_database`) refuses a
+    /// non-database file in `quick_check`, where a plain open would fail later
+    /// with "file is not a database". Writing into it as the schema template
+    /// (`build_database`) refuses a planted trigger on `part` that calls
+    /// `sqlcipher_export()`, which a plain open would fire (see
+    /// [`crate::test_support::plant_unsafe_trigger`]). A store left in WAL mode
+    /// by the agent (its header says WAL; no `-wal` file travels with the
+    /// bytes) still trims.
     #[test]
+    #[serial_test::parallel(env)]
+    fn test_trim_uses_hardened_opens_for_the_stored_database() {
+        let writer = OpenCodeSessionWriter::new();
+        let timeline = create_test_timeline();
+        let full = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate full");
+        let temp = tempfile::tempdir().unwrap();
+
+        let not_a_database = temp.path().join("not-a-database.db");
+        std::fs::write(&not_a_database, b"invented non-database bytes ".repeat(300)).unwrap();
+        let error = writer
+            .trim_session_file(&not_a_database, 1, &timeline)
+            .expect_err("a non-database store must be refused");
+        assert!(error.to_string().contains("quick_check"), "{error}");
+
+        let planted = temp.path().join("planted.db");
+        std::fs::write(&planted, &full.bytes).unwrap();
+        crate::test_support::plant_unsafe_trigger(&planted, "part", "INSERT");
+        let error = writer
+            .trim_session_file(&planted, 1, &timeline)
+            .expect_err("the planted trigger must be refused");
+        assert!(
+            error.to_string().contains("unsafe use of sqlcipher_export"),
+            "{error}"
+        );
+
+        let wal = temp.path().join("wal.db");
+        std::fs::write(&wal, &full.bytes).unwrap();
+        {
+            let conn = Connection::open(&wal).unwrap();
+            let mode: String =
+                conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)).unwrap();
+            assert_eq!(mode, "wal");
+        }
+        let wal_bytes = std::fs::read(&wal).unwrap();
+        // https://www.sqlite.org/fileformat.html#file_format_version_numbers
+        assert_eq!(wal_bytes[18..20], [2, 2], "the header says WAL mode");
+        let trimmed = writer.trim_session_file(&wal, 1, &timeline).expect("trim a WAL-mode store");
+        let (_, msgs) = read_back(&trimmed.bytes);
+        assert_eq!(msgs.len(), 1);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_nonexistent_file() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1404,6 +1573,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inject_message_appends_user_turn() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1433,8 +1603,10 @@ mod tests {
     /// its call input and result, so the watcher recovers `ToolUse` followed by
     /// `ToolResult`. A user turn + an assistant turn of text/tool/tool/text
     /// therefore replays as UserMessage, AgentMessage, two use/result pairs,
-    /// and AgentMessage.
+    /// and AgentMessage. Each result names its call by the call's own ID, so
+    /// a conversion pairs them and keeps the output (FSA2 class 8).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_write_read_round_trip_via_watcher() {
         use crate::session_watchers::{
             OpenCodeSessionWatcher, SessionEntryType, SessionFileWatcher,
@@ -1496,7 +1668,7 @@ mod tests {
             matches!(
                 &entries[3],
                 SessionEntryType::ToolResult { tool_id, is_error, .. }
-                    if tool_id.strip_prefix("bash:") == Some(bash_call_id.as_str()) && !*is_error
+                    if tool_id == bash_call_id && !*is_error
             ),
             "{failure_hint}"
         );
@@ -1512,7 +1684,7 @@ mod tests {
             matches!(
                 &entries[5],
                 SessionEntryType::ToolResult { tool_id, .. }
-                    if tool_id.strip_prefix("read:") == Some(read_call_id.as_str())
+                    if tool_id == read_call_id
             ),
             "{failure_hint}"
         );
@@ -1523,6 +1695,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_legacy_types_still_serialize() {
         // The read watcher and its fixtures still depend on these types.
         let call = OpenCodeToolCall::new("id".into(), "shell".into(), "{}".into());

@@ -37,6 +37,14 @@ pub struct RestHarness {
     /// The presence registry, exposed so a test can register an executor and
     /// bind a real `quinn::Connection` to it.
     pub executor_presence: Arc<crate::executor_presence::ExecutorPresenceRegistry>,
+    /// The server's UI credential store (SDS5), so a test can sign in as the
+    /// Electron GUI or the WebUI would ([`Self::gui_authorization`]).
+    pub ui_auth: Arc<crate::data_auth::UiAuth>,
+    /// The server's cache-warmth tracker, wired as production wires it (the
+    /// session store's events, the database's learned-lifetime samples and
+    /// plan states), so a test can install its clock
+    /// ([`crate::cache_warmth::CacheWarmthTracker::use_clock`]).
+    pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
     server_handle: JoinHandle<()>,
 }
 
@@ -197,6 +205,7 @@ impl RestHarness {
             crate::executor_presence::PresenceConfig::tight_for_tests(),
         ));
         let executor_router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
+        let ui_auth: Arc<crate::data_auth::UiAuth> = Arc::default();
 
         let db = match database {
             Some(database) => database,
@@ -215,6 +224,19 @@ impl RestHarness {
         let chat_room_bindings =
             crate::dependencies::build_default_chat_room_binding_store(Arc::clone(&db));
 
+        let cache_warmth = crate::cache_warmth::CacheWarmthTracker::builder()
+            .gap_samples(Arc::new(crate::cache_warmth::DatabaseGapSamples::new(
+                Arc::clone(&db),
+            )))
+            .plan_states(
+                Arc::new(crate::cache_warmth::DatabasePlanStates::new(Arc::clone(
+                    &db,
+                ))),
+                Some(Arc::clone(db.account_limit_changes())),
+            )
+            .build();
+        let observed_store: Arc<dyn crate::models::SessionStore> = session_store.clone();
+        cache_warmth.watch_store(&observed_store);
         let app_state = AppState {
             onboarding,
             marketplace_catalog: crate::state::MarketplaceCatalogState::new().into(),
@@ -245,12 +267,16 @@ impl RestHarness {
             ahr_event_writers: None,
             tray_metrics: None,
             multi_server_tray: None,
+            servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
+            ui_auth: Arc::clone(&ui_auth),
+            data_access: Default::default(),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
+            cache_warmth: cache_warmth.clone(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -407,13 +433,37 @@ impl RestHarness {
             session_store,
             executor_router,
             executor_presence,
+            ui_auth,
+            cache_warmth,
             server_handle,
         }
     }
 
+    /// An `Authorization` value with a fresh Electron GUI token, a data
+    /// credential for the SDS5 data endpoints (`crate::data_auth`).
+    pub fn gui_authorization(&self) -> String {
+        let token = self
+            .ui_auth
+            .mint(crate::data_auth::UiCredentialKind::GuiToken)
+            .expect("mint a GUI token");
+        format!("{} {token}", crate::data_auth::UI_TOKEN_SCHEME)
+    }
+
     /// Create a session and return its id.
     pub async fn create_session(&self) -> String {
-        let request = CreateTaskRequest {
+        self.session_store
+            .create_session(&Self::sample_task_request())
+            .await
+            .expect("create session")
+            .into_iter()
+            .next()
+            .expect("at least one session")
+    }
+
+    /// A minimal local task request, for a test that needs a live session
+    /// (one a session capability token can name) without running an agent.
+    pub fn sample_task_request() -> CreateTaskRequest {
+        CreateTaskRequest {
             execution_profile: None,
             budget: None,
             prompt: "terminal ws harness".to_string(),
@@ -471,14 +521,8 @@ impl RestHarness {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
-        };
-        self.session_store
-            .create_session(&request)
-            .await
-            .expect("create session")
-            .into_iter()
-            .next()
-            .expect("at least one session")
+            priority: None,
+        }
     }
 
     /// Move a session to `status`, so a test can exercise the paths that only

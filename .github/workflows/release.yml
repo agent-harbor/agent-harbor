@@ -93,6 +93,39 @@ env:
 
 jobs:
   # --------------------------------------------------------------------------
+  # Release-ref ancestry (DBISO-M1, specs/Local-State-Channels.md § Build
+  # channels and § Release refs)
+  #
+  # A release build is a `release`-channel build: AH_BUILD_CHANNEL=release
+  # gives it the release state roots. So before any build job runs, check,
+  # with full history, that the commit is an ancestor of a branch listed in
+  # release-refs.toml and that the checkout is clean. Every build job needs
+  # this job, and only those jobs set AH_BUILD_CHANNEL, in their job-level
+  # `env:`. Pinned by tests/release_channel_ancestry_contract.py.
+  #
+  # Cargo builds (`just build-*`) read AH_BUILD_CHANNEL directly. Nix builds
+  # are hermetic and do not see it: a Nix output is `release` only if its
+  # derivation sets the channel itself (`packages.<system>.ah-release`).
+  # --------------------------------------------------------------------------
+  release-ref-check:
+    name: Check release ref ancestry
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # Full history and every branch: ancestry is computed against the
+      # remote-tracking release refs (refs/remotes/origin/<ref>). No
+      # submodules: the check needs neither them nor their token.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check release ref ancestry and a clean checkout
+        run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"
+
+  # --------------------------------------------------------------------------
   # Linux Packages (.deb, .rpm, AppImage)
   #
   # M18: Two package variants are built:
@@ -111,7 +144,16 @@ jobs:
   # --------------------------------------------------------------------------
   build-linux:
     name: Build Linux packages
-    runs-on: [self-hosted, linux, x64]
+    needs: release-ref-check
+    # The GPU servers' bare-metal runners, not any x64 runner: the central-GARM
+    # guests that also match [self-hosted, linux, x64] start with an empty Nix
+    # store of their own (metacraft-pm issues/2026-10-17-central-garm-linux-
+    # runners-lost-the-shared-host-build-stores.md), are capped at 6 CPUs, and
+    # in v0.6.14 could not resolve cache.nixos.org: that release's rerun of
+    # this job landed on one and failed after 5.5 h, building fpm from source
+    # (run 39236373898, attempt 2). The job's heaviest derivation builds in
+    # 22 minutes on gpu-server-001.
+    runs-on: [self-hosted, linux, x64, bare-metal, gpu]
     # After a version bump nothing is cached and the job builds every package
     # format plus the Electron app: the 0.6.2 dry run (37703648951) ran out of
     # its 240 minutes on the last Nix-bundled .deb, every earlier step green.
@@ -124,6 +166,9 @@ jobs:
     # 4h22m there, against 22 minutes on a 24-core workstation.
     timeout-minutes: 1080
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # The `platform` workspace (required by `yarn install --immutable`, which the
       # Electron build below runs) lives in an internal org submodule the default
@@ -399,8 +444,21 @@ jobs:
   # --------------------------------------------------------------------------
   build-portable-linux-aarch64:
     name: Build portable Linux binaries (aarch64)
-    runs-on: eph-linux-arm64
+    needs: release-ref-check
+    # Runner-mode switch, inline form (metacraft-dev-guidelines
+    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
+    # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
+    # resolves to the self-hosted route. That route is still the m3 scale-set
+    # NAME, not the [self-hosted, linux, arm64] label array: a scale set is
+    # matched by its exact name only, and agent-harbor has no ARM capability
+    # pool (infra central-garm.nix serves m3's ARM pools to metacraft-labs
+    # alone), so the label array would match no runner and queue forever. Move
+    # to the array in the same change that gives agent-harbor an ARM pool.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -496,7 +554,11 @@ jobs:
   # --------------------------------------------------------------------------
   build-electron-linux-x64:
     name: Build Electron Linux (x64)
-    runs-on: [self-hosted, linux, x64]
+    needs: release-ref-check
+    # Pinned to the GPU servers for the same reason as build-linux. v0.6.12's
+    # attempt 1 timed out here on a GARM guest after 480 minutes; the rerun on
+    # gpu-server-001-agent-harbor-002 passed in 1h12m.
+    runs-on: [self-hosted, linux, x64, bare-metal, gpu]
     # Same reasoning as build-linux: this job compiles the CLI twice (the glibc
     # build, then the static-musl `.#ah-portable` it bundles instead), and after
     # a version bump neither is in any cache. The 0.6.2 dry run spent 35 min on
@@ -508,6 +570,9 @@ jobs:
     # as build-linux, with no output for its last 4.5 h.
     timeout-minutes: 720
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
       # CI Token Provider app token so checkout can clone it (default token cannot).
@@ -559,8 +624,21 @@ jobs:
 
   build-electron-linux-arm64:
     name: Build Electron Linux (arm64)
-    runs-on: eph-linux-arm64
+    needs: release-ref-check
+    # Runner-mode switch, inline form (metacraft-dev-guidelines
+    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
+    # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
+    # resolves to the self-hosted route. That route is still the m3 scale-set
+    # NAME, not the [self-hosted, linux, arm64] label array: a scale set is
+    # matched by its exact name only, and agent-harbor has no ARM capability
+    # pool (infra central-garm.nix serves m3's ARM pools to metacraft-labs
+    # alone), so the label array would match no runner and queue forever. Move
+    # to the array in the same change that gives agent-harbor an ARM pool.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -671,13 +749,19 @@ jobs:
   # --------------------------------------------------------------------------
   build-docker-amd64:
     name: Build Docker image (amd64)
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    needs: release-ref-check
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 180
     permissions:
       contents: read
       packages: write
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # The WebUI build runs `yarn install`, which needs the internal `platform`
       # submodule workspace; mint a CI Token Provider app token so checkout can
@@ -748,11 +832,24 @@ jobs:
 
   build-docker-arm64:
     name: Build Docker image (arm64)
-    runs-on: eph-linux-arm64
+    needs: release-ref-check
+    # Runner-mode switch, inline form (metacraft-dev-guidelines
+    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
+    # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
+    # resolves to the self-hosted route. That route is still the m3 scale-set
+    # NAME, not the [self-hosted, linux, arm64] label array: a scale set is
+    # matched by its exact name only, and agent-harbor has no ARM capability
+    # pool (infra central-garm.nix serves m3's ARM pools to metacraft-labs
+    # alone), so the label array would match no runner and queue forever. Move
+    # to the array in the same change that gives agent-harbor an ARM pool.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
     permissions:
       contents: read
       packages: write
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -824,8 +921,10 @@ jobs:
     name: Create Docker multi-arch manifest
     needs: [build-docker-amd64, build-docker-arm64]
     if: ${{ !inputs.dry_run }}
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 20
     permissions:
       contents: read
@@ -874,8 +973,12 @@ jobs:
   # --------------------------------------------------------------------------
   build-macos:
     name: Build macOS app
+    needs: release-ref-check
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # Self-hosted macOS runner: a previous build leaves read-only Nix outputs
       # (e.g. nix-out/sandbox-tools/bin/*) in the persistent workspace that
@@ -929,7 +1032,7 @@ jobs:
       # like 'security' which aren't available inside the Nix shell.
       # Reference: https://gregoryszorc.com/docs/apple-codesign/stable/
       - name: Prepare Code Signing Certificate
-        shell: /bin/bash -e {0}
+        shell: /bin/bash -eo pipefail {0}
         env:
           CERTIFICATE: ${{ secrets.PROD_MACOS_CERTIFICATE }}
           CERTIFICATE_PWD: ${{ secrets.PROD_MACOS_CERTIFICATE_PWD }}
@@ -1084,7 +1187,7 @@ jobs:
       # include /usr/bin, so swift/xcrun/xcode-select are unavailable.
       # We use absolute paths here and configure xcode-select if needed.
       - name: Verify Xcode toolchain
-        shell: /bin/bash -e {0}
+        shell: /bin/bash -eo pipefail {0}
         run: |
           echo "=== Xcode Diagnostic ==="
           echo "Active developer dir: $(/usr/bin/xcode-select -p 2>&1 || echo 'NOT SET')"
@@ -1357,7 +1460,7 @@ jobs:
       - name: Notarize
         if: ${{ !inputs.dry_run }}
         timeout-minutes: 30
-        shell: /bin/bash -e {0}
+        shell: /bin/bash -eo pipefail {0}
         env:
           NOTARY_KEY_ID: ${{ secrets.NOTARY_API_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_API_ISSUER_ID }}
@@ -1385,7 +1488,7 @@ jobs:
       # verify it offline without contacting Apple's servers.
       - name: Staple Notarization Ticket
         if: ${{ !inputs.dry_run }}
-        shell: /bin/bash -e {0}
+        shell: /bin/bash -eo pipefail {0}
         run: |
           /usr/bin/xcrun stapler staple "${{ env.DMG_FILENAME }}"
 
@@ -1452,7 +1555,13 @@ jobs:
   # --------------------------------------------------------------------------
   build-windows-x64:
     name: Build Windows installers (x64)
-    runs-on: eph-win-x64-release
+    needs: release-ref-check
+    # Runner-mode switch, inline form (see ci.yml's Windows jobs, which use the
+    # same labels). Not `eph-win-x64-release`: since the capability-pools
+    # cutover that name is only a second alias on the same pool, so it
+    # reserves nothing, and the guidelines retire it ("Do not name it").
+    # GitHub-hosted runners cap a job at 360 minutes, below timeout-minutes.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Without this the job gets GitHub's default 360 minutes, and the 0.6.2 dry
     # run (37703648951) used all of them on an uncached build: 2h40 for
     # `yarn install` alone, then 3h in the NSIS/MSI build when it was cut off.
@@ -1464,6 +1573,7 @@ jobs:
     # post-build signing step can gate on it. Secrets cannot be referenced
     # from a step's own `if:` against its own `env:` block.
     env:
+      AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
@@ -1565,6 +1675,13 @@ jobs:
         shell: bash
         run: dev-exec node --dns-result-order=ipv4first .yarn/releases/yarn-4.13.0.cjs install --immutable
 
+      # SDS2: `ah-local-db` links SQLCipher over a vendored OpenSSL on Windows,
+      # and OpenSSL's MSVC `Configure` refuses the MSYS perl Git puts on PATH.
+      # Install the pinned Strawberry Perl and export it as OPENSSL_SRC_PERL, or
+      # fail with the remedy before the build does.
+      - name: Install a native Windows perl for the vendored OpenSSL build
+        uses: ./.github/actions/setup-strawberry-perl
+
       - name: Verify MSVC and Windows SDK tools
         shell: bash
         run: |
@@ -1623,12 +1740,23 @@ jobs:
 
   build-windows-arm64:
     name: Build Windows installers (arm64)
-    runs-on: eph-win-arm64
+    needs: release-ref-check
+    # Runner-mode switch, inline form (metacraft-dev-guidelines
+    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
+    # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
+    # resolves to the self-hosted route. That route is still the m3 scale-set
+    # NAME, not the [self-hosted, windows, arm64] label array: a scale set is
+    # matched by its exact name only, and agent-harbor has no ARM capability
+    # pool (infra central-garm.nix serves m3's ARM pools to metacraft-labs
+    # alone), so the label array would match no runner and queue forever. Move
+    # to the array in the same change that gives agent-harbor an ARM pool.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-11-arm' || 'eph-win-arm64' }}
     # No job-level timeout-minutes yet: no arm64 run has completed, so there is
     # no successful duration to size one from, and the pre-build steps alone
     # have taken up to ~230 min. The slow setup steps carry their own limits
     # below. Revisit with a job-level limit once a successful run exists.
     env:
+      AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
 
@@ -1733,6 +1861,14 @@ jobs:
         shell: bash
         run: dev-exec node --dns-result-order=ipv4first .yarn/releases/yarn-4.13.0.cjs install --immutable
 
+      # SDS2: `ah-local-db` links SQLCipher over a vendored OpenSSL on Windows,
+      # and OpenSSL's MSVC `Configure` refuses the MSYS perl Git puts on PATH.
+      # Strawberry Perl publishes no arm64 build, so this installs the pinned x64
+      # one, which runs under Windows 11's x64 emulation; perl only runs
+      # OpenSSL's `Configure`, and the arm64 MSVC toolchain does the compiling.
+      - name: Install a native Windows perl for the vendored OpenSSL build
+        uses: ./.github/actions/setup-strawberry-perl
+
       - name: Verify MSVC and Windows SDK tools
         timeout-minutes: 120
         shell: bash
@@ -1793,8 +1929,10 @@ jobs:
   verify-linux-packages:
     name: Verify Linux packages in containers
     needs: [build-linux]
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 60
 
     steps:
@@ -2096,6 +2234,7 @@ jobs:
   # --------------------------------------------------------------------------
   generate-install-script:
     name: Generate install script
+    needs: release-ref-check
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 120
 

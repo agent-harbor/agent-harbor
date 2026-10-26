@@ -1,0 +1,88 @@
+{
+  "description": "Feature requirements on a session node.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "session",
+      "id": "s",
+      "role": "reviewer",
+      "prompt": "p",
+      "requires": [
+        {
+          "feature": "linux"
+        },
+        {
+          "name": "os.linux",
+          "feature": "os.linux"
+        },
+        {
+          "feature": "os.linux",
+          "versionReq": "1.2.3"
+        },
+        {
+          "feature": "os.linux",
+          "attributes": [
+            1
+          ]
+        },
+        {
+          "feature": "os.linux",
+          "scopeRequired": "global"
+        },
+        {
+          "feature": "os.linux",
+          "attributeConstraints": [
+            {
+              "equals": {
+                "key": "a"
+              }
+            }
+          ]
+        },
+        {
+          "version_req": "*"
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "malformed",
+        "field": "body.requires[0].feature",
+        "node": "s"
+      },
+      {
+        "code": "malformed",
+        "field": "body.requires[1].feature",
+        "node": "s"
+      },
+      {
+        "code": "malformed",
+        "field": "body.requires[2].versionReq",
+        "node": "s"
+      },
+      {
+        "code": "malformed",
+        "field": "body.requires[3].attributes",
+        "node": "s"
+      },
+      {
+        "code": "malformed",
+        "field": "body.requires[4].scopeRequired",
+        "node": "s"
+      },
+      {
+        "code": "malformed",
+        "field": "body.requires[5].attributeConstraints[0]",
+        "node": "s"
+      },
+      {
+        "code": "malformed",
+        "field": "body.requires[6].name",
+        "node": "s"
+      }
+    ]
+  }
+}

@@ -1,0 +1,2009 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Account Limits Dashboard ViewModel (`specs/Account-Limits-Dashboard.md`
+ * § WebUI dashboard; milestones AL5 and AL11b).
+ *
+ * Pure, framework-free functions that turn the `GET /api/v1/account-limits`
+ * list and its SSE events (`snapshot`, `window_updated`,
+ * `credentials_updated`) into view-ready state for the `/portal/account-limits`
+ * page: per-provider grouping, the "sort by soonest availability" order,
+ * filters, meters with live reset countdowns, credential expiry rows,
+ * provenance and collector notes, and (AL11b) each account's manual refresh:
+ * its Refresh button and the outcome in plain words.
+ *
+ * **Clock.** The server computes freshness and availability at the list's
+ * `now_ms`. The page ticks every second, so every function here takes the
+ * time to render at explicitly. {@link serverNowMs} re-bases the local clock
+ * on the server's: each list or event records the offset between the
+ * server's `now_ms` and the local time it arrived, so a countdown is
+ * `reset_at_ms - (localNow + offset)` and is corrected on every SSE update.
+ * Between updates the view applies the two transitions time alone causes
+ * (spec § Staleness and presumed resets): a window whose reset passed rolls
+ * over (presumed 0 %, status unknown), and an account held until a time that
+ * has passed is available. Staleness itself is left to the server: its
+ * budget depends on scheduler state the client does not see.
+ *
+ * **Never a secret.** As in `credentials-vm.ts`, the render model is a
+ * whitelist projection: only the fields named here are copied from the wire
+ * objects, so an unexpected `token`, `cookie` or `seed` field on a response
+ * can never reach the DOM (AL-AREQ6).
+ *
+ * **Key principle** (as for every WebUI ViewModel): semantic state is exposed
+ * as enums, not colors or CSS classes. The View maps tones to the design
+ * system's tokens.
+ */
+
+import type {
+  AccountAvailability,
+  AccountCredentialFacts,
+  AccountCredentialSummary,
+  AccountCredentialsUpdated,
+  AccountLimitCollector,
+  AccountLimitWindow,
+  AccountLimitWindowUpdated,
+  AccountLimits,
+  AccountLimitsList,
+  AccountLimitsRefreshAccepted,
+  AccountLastRefresh,
+  AccountLimitsRefreshFinished,
+  AccountLimitsRefreshRecorded,
+  AccountLimitsRefreshRefused,
+  AccountLimitsRefreshStarted,
+  AccountLimitsSyncStatus,
+  CredentialLimitsSummary,
+} from '@agent-harbor/rest-client';
+
+import { expirySeverity, factorKindLabel, formatExpiry } from './credentials-vm.js';
+import type { UrgencySeverity } from './credentials-vm.js';
+import { formatCountdown } from './session-account-affinity-vm.js';
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+const SECOND_MS = 1_000;
+const MINUTE_MS = 60 * SECOND_MS;
+const HOUR_MS = 60 * MINUTE_MS;
+const DAY_MS = 24 * HOUR_MS;
+
+/**
+ * How often the page re-reads the list when the SSE stream is unavailable
+ * (spec § WebUI dashboard, "Polling every 60 s is the fallback").
+ */
+export const POLL_FALLBACK_INTERVAL_MS = 60 * SECOND_MS;
+
+/** How often the countdowns tick. */
+export const COUNTDOWN_TICK_MS = SECOND_MS;
+
+// =============================================================================
+// Dashboard state: the list as received, plus the server clock offset
+// =============================================================================
+
+/**
+ * The dashboard's data: the accounts as the server last described them, and
+ * the offset between the server's clock and this browser's.
+ */
+export interface AccountLimitsState {
+  accounts: AccountLimits[];
+  /** `server now_ms - local Date.now()` when the newest list or event arrived. */
+  clockOffsetMs: number;
+  /** The device daemon's server synchronization (AL16), when it reports one. */
+  syncStatus?: AccountLimitsSyncStatus;
+  /**
+   * The refreshes this page saw start and not yet finish, by account, then by
+   * `refresh_id`, with their start (server ms; AL26). Two runs of one account
+   * can overlap (an operator's refresh and the daemon's stale turn), so the
+   * card's mark goes only when the last of them finishes. A fresh list resets
+   * it: the list's `refreshing` is the server's own account of what runs.
+   */
+  refreshRuns?: Readonly<Record<string, Readonly<Record<string, number>>>>;
+}
+
+/** The state of a freshly received list (`GET` or the SSE `snapshot`). */
+export function stateFromList(list: AccountLimitsList, receivedAtMs: number): AccountLimitsState {
+  return {
+    accounts: list.accounts,
+    clockOffsetMs: list.now_ms - receivedAtMs,
+    ...(list.sync_status ? { syncStatus: list.sync_status } : {}),
+  };
+}
+
+/** The server's time now, from this browser's clock and the recorded offset. */
+export function serverNowMs(state: AccountLimitsState, localNowMs: number): number {
+  return localNowMs + state.clockOffsetMs;
+}
+
+/** Apply an SSE `sync_status` (AL16): the daemon's synchronization state. */
+export function applySyncStatus(
+  state: AccountLimitsState,
+  status: AccountLimitsSyncStatus,
+): AccountLimitsState {
+  return { ...state, syncStatus: status };
+}
+
+/** The header line saying where the merged state comes from (AL16). */
+export interface SyncLineModel {
+  /** `ok` (merged from the server), `warning` (unreachable), `muted` (local or connecting). */
+  tone: 'ok' | 'warning' | 'muted';
+  text: string;
+}
+
+/**
+ * The dashboard's sync line (spec § WebUI dashboard, "Sync status"): "Merged
+ * from server hub, last sync 12s ago", "Server hub unreachable since 13:02 —
+ * showing this device's data", or "This device's data only (no sync
+ * server)". `null` without a status (a server, an older daemon). The CLI
+ * prints the same sentences (`ah credentials status`).
+ */
+export function toSyncLine(
+  status: AccountLimitsSyncStatus | undefined,
+  nowMs: number,
+  clock: ClockFormat = {},
+): SyncLineModel | null {
+  if (!status) return null;
+  const server = status.server ?? '?';
+  switch (status.state) {
+    case 'local':
+      return { tone: 'muted', text: "This device's data only (no sync server)" };
+    case 'connected': {
+      const last =
+        status.last_sync_at_ms === undefined
+          ? ''
+          : `, last sync ${formatAge(Math.max(0, nowMs - status.last_sync_at_ms))}`;
+      return { tone: 'ok', text: `Merged from server ${server}${last}` };
+    }
+    case 'unreachable': {
+      const since =
+        status.unreachable_since_ms === undefined
+          ? ''
+          : ` since ${formatClockTime(status.unreachable_since_ms, nowMs, clock)}`;
+      const reason =
+        status.reason === 'device_identity_required'
+          ? " (it refused this device's credential)"
+          : status.reason === 'not_configured'
+            ? ' (not in the [servers] catalog)'
+            : '';
+      return {
+        tone: 'warning',
+        text: `Server ${server} unreachable${since}${reason} — showing this device's data`,
+      };
+    }
+    default:
+      return { tone: 'muted', text: `Connecting to server ${server} — showing this device's data` };
+  }
+}
+
+/** What applying an SSE update did. */
+export interface UpdateResult {
+  state: AccountLimitsState;
+  /**
+   * False when the update names an account the list does not hold (a new
+   * registry account, or one that was filtered out): the caller re-reads the
+   * list instead, as `ah credentials status --watch` does.
+   */
+  applied: boolean;
+}
+
+function sameWindow(a: AccountLimitWindow, b: AccountLimitWindow): boolean {
+  return a.window_kind === b.window_kind && a.scope === b.scope;
+}
+
+/**
+ * Apply an SSE `window_updated` in place: the account's availability and the
+ * one window (added when new), and the clock re-based on the event's `now_ms`.
+ * Returns a new state; the input is not modified.
+ */
+export function applyWindowUpdated(
+  state: AccountLimitsState,
+  update: AccountLimitWindowUpdated,
+  receivedAtMs: number,
+): UpdateResult {
+  const index = state.accounts.findIndex(account => account.account_id === update.account_id);
+  if (index < 0) return { state, applied: false };
+  const account = state.accounts[index]!;
+  const replaced = account.windows.some(window => sameWindow(window, update.window));
+  const windows = replaced
+    ? account.windows.map(window => (sameWindow(window, update.window) ? update.window : window))
+    : [...account.windows, update.window];
+  const accounts = state.accounts.slice();
+  accounts[index] = { ...account, availability: update.availability, windows };
+  return {
+    state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    applied: true,
+  };
+}
+
+/** Apply an SSE `credentials_updated` in place, as {@link applyWindowUpdated}. */
+export function applyCredentialsUpdated(
+  state: AccountLimitsState,
+  update: AccountCredentialsUpdated,
+  receivedAtMs: number,
+): UpdateResult {
+  const index = state.accounts.findIndex(account => account.account_id === update.account_id);
+  if (index < 0) return { state, applied: false };
+  // The summary is replaced with the event's; an event without one (a
+  // server that predates AL4b) drops it rather than keeping a stale one.
+  const { credential_summary: _stale, ...account } = state.accounts[index]!;
+  const accounts = state.accounts.slice();
+  accounts[index] = {
+    ...account,
+    signed_in: update.signed_in,
+    plan_tier: update.plan_tier,
+    availability: update.availability,
+    credentials: update.credentials,
+    ...(update.credential_summary ? { credential_summary: update.credential_summary } : {}),
+  };
+  return {
+    state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    applied: true,
+  };
+}
+
+// =============================================================================
+// Live refresh activity (AL26; spec § "The fallback chain of an active
+// refresh", "The WebUI refreshes live")
+// =============================================================================
+//
+// The daemon's stale turn is the page's auto-refresh: the page never asks
+// for a refresh on its own (a POST is an operator's refresh, outside AL25's
+// unattended bounds). It follows every refresh from the stream instead:
+// `refresh_started` marks the account as refreshing, `refresh_finished`
+// clears the mark, and `refresh_recorded` replaces its last refresh and last
+// fallback. Each returns a new state; the input is not modified.
+
+/** Replace one account of `state` by `change(account)`; unknown accounts are not applied. */
+function withAccount(
+  state: AccountLimitsState,
+  accountId: string,
+  change: (account: AccountLimits) => AccountLimits,
+): UpdateResult {
+  const index = state.accounts.findIndex(account => account.account_id === accountId);
+  if (index < 0) return { state, applied: false };
+  const accounts = state.accounts.slice();
+  accounts[index] = change(state.accounts[index]!);
+  return { state: { ...state, accounts }, applied: true };
+}
+
+/** `state` with account `accountId`'s open refresh runs replaced by `runs`. */
+function withRefreshRuns(
+  state: AccountLimitsState,
+  accountId: string,
+  runs: Readonly<Record<string, number>>,
+): AccountLimitsState {
+  const { [accountId]: _previous, ...others } = state.refreshRuns ?? {};
+  const refreshRuns = Object.keys(runs).length > 0 ? { ...others, [accountId]: runs } : others;
+  return { ...state, refreshRuns };
+}
+
+/**
+ * The stream's `refresh_started`, of any refresh (an operator's or the
+ * daemon's own): the card shows "Refreshing… (started 4s ago)" at once. A
+ * mark that started earlier is kept (the server serves the earliest run).
+ * The run is remembered by its `refresh_id` until its `refresh_finished`.
+ */
+export function applyRefreshActivityStarted(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshStarted,
+): UpdateResult {
+  const result = withAccount(state, event.account_id, account => {
+    if (account.refreshing && account.refreshing.started_at_ms <= event.now_ms) return account;
+    return {
+      ...account,
+      refreshing: {
+        started_at_ms: event.now_ms,
+        ...(event.collector !== undefined ? { collector: event.collector } : {}),
+        trigger: event.trigger ?? 'manual',
+      },
+    };
+  });
+  if (!result.applied) return result;
+  const runs = {
+    ...(state.refreshRuns?.[event.account_id] ?? {}),
+    [event.refresh_id]: event.now_ms,
+  };
+  return { state: withRefreshRuns(result.state, event.account_id, runs), applied: true };
+}
+
+/**
+ * The stream's `refresh_finished`: the run ended, so the card's mark goes,
+ * unless another run of the account that this page saw start is still open
+ * (an operator's refresh overlapping the daemon's stale turn); the mark then
+ * shows the earliest open run's start. The next path of a fallback chain
+ * announces itself with its own `refresh_started`. The windows it read
+ * arrive as `window_updated`.
+ */
+export function applyRefreshActivityFinished(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshFinished,
+): UpdateResult {
+  const { [event.refresh_id]: _ended, ...open } = state.refreshRuns?.[event.account_id] ?? {};
+  const earliest = Object.values(open).reduce<number | null>(
+    (min, started) => (min === null || started < min ? started : min),
+    null,
+  );
+  const result = withAccount(state, event.account_id, account => {
+    if (account.refreshing === undefined) return account;
+    if (earliest !== null) {
+      return { ...account, refreshing: { ...account.refreshing, started_at_ms: earliest } };
+    }
+    const { refreshing: _done, ...rest } = account;
+    return rest;
+  });
+  if (!result.applied) return result;
+  return { state: withRefreshRuns(result.state, event.account_id, open), applied: true };
+}
+
+/** The stream's `refresh_recorded`: the account's last refresh and last fallback. */
+export function applyRefreshRecorded(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshRecorded,
+  receivedAtMs: number,
+): UpdateResult {
+  const result = withAccount(state, event.account_id, account => {
+    const { last_fallback: _previous, ...rest } = account;
+    return {
+      ...rest,
+      last_refresh: event.last_refresh,
+      ...(event.last_fallback ? { last_fallback: event.last_fallback } : {}),
+    };
+  });
+  return result.applied
+    ? {
+        state: { ...result.state, clockOffsetMs: event.now_ms - receivedAtMs },
+        applied: true,
+      }
+    : result;
+}
+
+// =============================================================================
+// Time-dependent classification (spec § Staleness and presumed resets)
+// =============================================================================
+
+/** A window's freshness, as served (`held`, `rolled_over`, `fresh`, `stale`). */
+export type WindowFreshness = 'held' | 'rolled_over' | 'fresh' | 'stale';
+
+const WINDOW_FRESHNESS: readonly WindowFreshness[] = ['held', 'rolled_over', 'fresh', 'stale'];
+
+function servedFreshness(window: AccountLimitWindow): WindowFreshness {
+  const served = WINDOW_FRESHNESS.find(freshness => freshness === window.freshness);
+  // A spelling a later server adds reads as the conservative "stale".
+  return served ?? 'stale';
+}
+
+/**
+ * The window's freshness at `nowMs`: as served, except that a window whose
+ * reset has passed since it was observed has rolled over, which happens while
+ * the page is open without any new observation.
+ */
+export function windowFreshnessAt(window: AccountLimitWindow, nowMs: number): WindowFreshness {
+  const reset = window.reset_at_ms;
+  if (reset !== null && reset <= nowMs && window.observed_at_ms < reset) {
+    return 'rolled_over';
+  }
+  return servedFreshness(window);
+}
+
+/** The window's used share at `nowMs`: the presumed 0 once it has rolled over. */
+export function windowUsedPercentAt(window: AccountLimitWindow, nowMs: number): number | null {
+  return windowFreshnessAt(window, nowMs) === 'rolled_over' ? 0 : window.used_percent;
+}
+
+/** The window's status at `nowMs`: `unknown` once it has rolled over. */
+export function windowStatusAt(window: AccountLimitWindow, nowMs: number): string {
+  return windowFreshnessAt(window, nowMs) === 'rolled_over' ? 'unknown' : window.status;
+}
+
+/**
+ * Whether the window is an `overage` that says extra usage is not available:
+ * served `limited` (the provider's `rejected`). It is never a limit the
+ * account waits for (`ah_account_limits::is_extra_usage_unavailable`;
+ * AL-INVALID-FIX), so the card says so instead of drawing a limited meter.
+ */
+export function isExtraUsageUnavailable(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'overage' && window.status === 'limited';
+}
+
+/** Whether the window is a balance (`credits`) rather than a share of a limit. */
+export function isBalanceWindow(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'credits';
+}
+
+/**
+ * The account's availability at `nowMs`. As served, except that an account
+ * the server reported held until a time that has now passed is available
+ * (its held windows have rolled over; spec § Availability).
+ */
+export function availabilityAt(account: AccountLimits, nowMs: number): AccountAvailability {
+  return servedAvailabilityAt(account.availability, nowMs);
+}
+
+function servedAvailabilityAt(served: AccountAvailability, nowMs: number): AccountAvailability {
+  if (served.state === 'at' && served.available_at_ms !== null && served.available_at_ms <= nowMs) {
+    return { state: 'now', available_at_ms: null, reason: null, stale: false };
+  }
+  return served;
+}
+
+/**
+ * The highest used share among the account's windows at `nowMs`; credits
+ * balances are not shares and are left out (as in `ah credentials status`).
+ * `null` when no window reports a share.
+ */
+export function peakUsedPercentAt(account: AccountLimits, nowMs: number): number | null {
+  let peak: number | null = null;
+  for (const window of account.windows) {
+    if (isBalanceWindow(window)) continue;
+    const used = windowUsedPercentAt(window, nowMs);
+    if (used !== null && (peak === null || used > peak)) peak = used;
+  }
+  return peak;
+}
+
+// =============================================================================
+// Sorting, filtering and grouping
+// =============================================================================
+
+/** How the page orders accounts. */
+export type AccountLimitsSortMode = 'provider' | 'availability';
+
+/**
+ * The availability sort group (spec § Availability, "Sort by soonest
+ * availability"): 0 available now and not stale, 1 available now but stale,
+ * 2 available at a known time, 3 unknown. Mirrors
+ * `ah_account_limits::availability_order`, so the page and the server agree.
+ */
+export function availabilityGroup(account: AccountLimits, nowMs: number): 0 | 1 | 2 | 3 {
+  const availability = availabilityAt(account, nowMs);
+  switch (availability.state) {
+    case 'now':
+      return availability.stale ? 1 : 0;
+    case 'at':
+      return 2;
+    default:
+      return 3;
+  }
+}
+
+/**
+ * The "sort by soonest availability" comparator: available-now accounts that
+ * are not stale, lowest peak usage first; then stale available-now accounts
+ * in the same order; then accounts available at a known time, earliest first;
+ * then unknown. Ties fall to the account id, so the order is total.
+ */
+export function compareByAvailability(a: AccountLimits, b: AccountLimits, nowMs: number): number {
+  const groupA = availabilityGroup(a, nowMs);
+  const groupB = availabilityGroup(b, nowMs);
+  if (groupA !== groupB) return groupA - groupB;
+  let within = 0;
+  if (groupA === 0 || groupA === 1) {
+    within = (peakUsedPercentAt(a, nowMs) ?? 0) - (peakUsedPercentAt(b, nowMs) ?? 0);
+  } else if (groupA === 2) {
+    within =
+      (availabilityAt(a, nowMs).available_at_ms ?? 0) -
+      (availabilityAt(b, nowMs).available_at_ms ?? 0);
+  }
+  if (within !== 0) return within;
+  return a.account_id < b.account_id ? -1 : a.account_id > b.account_id ? 1 : 0;
+}
+
+/** Accounts in the availability order, as a new array. */
+export function sortByAvailability(accounts: AccountLimits[], nowMs: number): AccountLimits[] {
+  return accounts.slice().sort((a, b) => compareByAvailability(a, b, nowMs));
+}
+
+/** The page's state filter (spec: available, limited, signed out, stale). */
+export type AccountStateFilter = 'all' | 'available' | 'limited' | 'signed_out' | 'stale';
+
+/** The filters the page offers. `provider` is a limit provider id, or `all`. */
+export interface AccountLimitsFilters {
+  provider: string;
+  state: AccountStateFilter;
+}
+
+export const DEFAULT_FILTERS: AccountLimitsFilters = { provider: 'all', state: 'all' };
+
+/** Whether `account` passes the state filter at `nowMs`. */
+export function matchesStateFilter(
+  account: AccountLimits,
+  filter: AccountStateFilter,
+  nowMs: number,
+): boolean {
+  const availability = availabilityAt(account, nowMs);
+  switch (filter) {
+    case 'all':
+      return true;
+    case 'available':
+      return availability.state === 'now';
+    case 'limited':
+      return (
+        availability.state === 'at' ||
+        (availability.state === 'unknown' && availability.reason === 'limited_reset_unknown')
+      );
+    case 'signed_out':
+      return account.signed_in === 'signed_out' || account.signed_in === 'invalid';
+    case 'stale':
+      return (
+        availability.stale ||
+        account.windows.some(window => windowFreshnessAt(window, nowMs) === 'stale')
+      );
+  }
+}
+
+/** The accounts that pass `filters` at `nowMs`, in their input order. */
+export function filterAccounts(
+  accounts: AccountLimits[],
+  filters: AccountLimitsFilters,
+  nowMs: number,
+): AccountLimits[] {
+  return accounts.filter(
+    account =>
+      (filters.provider === 'all' || account.limit_provider === filters.provider) &&
+      matchesStateFilter(account, filters.state, nowMs),
+  );
+}
+
+/** The distinct limit providers of `accounts`, by label, for the filter. */
+export function providerOptions(
+  accounts: AccountLimits[],
+): Array<{ provider: string; label: string }> {
+  const providers = new Set(accounts.map(account => account.limit_provider));
+  return [...providers]
+    .map(provider => ({ provider, label: providerLabel(provider) }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+}
+
+const PROVIDER_LABELS: Record<string, string> = {
+  anthropic: 'Claude subscription',
+  'anthropic-api': 'Anthropic API',
+  'openai-chatgpt': 'ChatGPT / Codex',
+  'openai-api': 'OpenAI API',
+  'google-code-assist': 'Gemini Code Assist',
+  'google-api': 'Google AI API',
+  'github-copilot': 'GitHub Copilot',
+  cursor: 'Cursor',
+  xai: 'xAI (Grok)',
+  openrouter: 'OpenRouter',
+  deepseek: 'DeepSeek',
+  moonshot: 'Moonshot (Kimi)',
+  zai: 'Z.ai',
+  qwen: 'Qwen',
+  unknown: 'Other providers',
+};
+
+/** A human label for a limit provider; an unknown id is shown as is. */
+export function providerLabel(provider: string): string {
+  return PROVIDER_LABELS[provider] ?? provider;
+}
+
+// =============================================================================
+// Formatting
+// =============================================================================
+
+/**
+ * A countdown to a reset: `45s`, `12m 05s`, `4h 05m` (the session-affinity
+ * format), and `3d 04h` from a day on, since weekly windows reset days away.
+ */
+export function formatResetCountdown(ms: number): string {
+  const whole = Math.max(0, ms);
+  if (whole >= DAY_MS) {
+    const days = Math.floor(whole / DAY_MS);
+    const hours = Math.floor((whole % DAY_MS) / HOUR_MS);
+    return `${days}d ${String(hours).padStart(2, '0')}h`;
+  }
+  return formatCountdown(whole / SECOND_MS);
+}
+
+/** An age as its largest unit: `just now`, `12s ago`, `3m ago`, `2h ago`, `4d ago`. */
+export function formatAge(ms: number): string {
+  if (ms < 5 * SECOND_MS) return 'just now';
+  if (ms < MINUTE_MS) return `${Math.floor(ms / SECOND_MS)}s ago`;
+  if (ms < HOUR_MS) return `${Math.floor(ms / MINUTE_MS)}m ago`;
+  if (ms < DAY_MS) return `${Math.floor(ms / HOUR_MS)}h ago`;
+  return `${Math.floor(ms / DAY_MS)}d ago`;
+}
+
+/** How clock times are formatted. Injectable so tests are deterministic. */
+export interface ClockFormat {
+  /** An IANA time zone; the browser's own when absent. */
+  timeZone?: string;
+  /** A BCP 47 locale; the browser's own when absent. */
+  locale?: string;
+}
+
+/**
+ * `atMs` as a wall-clock time: `14:05` on the day of `nowMs`, otherwise with
+ * the date (`Oct 19, 14:05`).
+ */
+export function formatClockTime(atMs: number, nowMs: number, format: ClockFormat = {}): string {
+  const dayKey = new Intl.DateTimeFormat('en-CA', {
+    timeZone: format.timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const sameDay = dayKey.format(atMs) === dayKey.format(nowMs);
+  const options: Intl.DateTimeFormatOptions = {
+    timeZone: format.timeZone,
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+    ...(sameDay ? {} : { month: 'short', day: 'numeric' }),
+  };
+  return new Intl.DateTimeFormat(format.locale, options).format(atMs);
+}
+
+const WINDOW_KIND_LABELS: Record<string, string> = {
+  rolling_5h: '5-hour',
+  weekly: 'Weekly',
+  daily: 'Daily',
+  monthly: 'Monthly',
+  per_minute: 'Per minute',
+  credits: 'Credits',
+  overage: 'Extra usage',
+  other: 'Other',
+};
+
+/**
+ * A window's label: its kind, narrowed by its scope (`Weekly · opus`), with
+ * the provider's own name when the kind is `other` and the provider gave one.
+ */
+export function windowLabel(window: AccountLimitWindow): string {
+  const kind = WINDOW_KIND_LABELS[window.window_kind] ?? window.window_kind;
+  const base = window.window_kind === 'other' && window.label ? window.label : kind;
+  return window.scope ? `${base} · ${window.scope}` : base;
+}
+
+/** A human label for an observation source (spec § `account_limit_windows`.source). */
+export function sourceLabel(source: string): string {
+  switch (source) {
+    case 'proxy_header':
+    case 'proxy_body':
+      return 'proxy';
+    case 'provider_api':
+      return 'provider API';
+    case 'browser_page':
+      return 'browser';
+    case 'agent_output':
+      return 'agent output';
+    case 'legacy_accounts_toml':
+      return 'legacy import';
+    default:
+      return source;
+  }
+}
+
+function formatNumber(value: number): string {
+  return Number.isInteger(value) ? String(value) : value.toFixed(2);
+}
+
+/**
+ * A credits balance (`limit_value`, spec: status `ok`, running out refuses
+ * nothing): `50.00 credits`, `12.50 USD`, `unlimited` (no value and the label
+ * `unlimited`), or `unknown`. Never a percentage.
+ */
+export function formatBalance(window: AccountLimitWindow): string {
+  if (window.limit_value === null) {
+    return window.label === 'unlimited' ? 'unlimited' : 'unknown';
+  }
+  const amount = window.limit_value.toFixed(2);
+  const unit = window.unit;
+  if (!unit || unit === 'credits') return `${amount} credits`;
+  return `${amount} ${unit.toUpperCase()}`;
+}
+
+// =============================================================================
+// The render model (secret-free whitelist projection)
+// =============================================================================
+
+/** The tone of a meter or badge. The View maps it to the design system's status colors. */
+export type LimitTone = 'ok' | 'warning' | 'limited' | 'unknown';
+
+function statusTone(status: string): LimitTone {
+  switch (status) {
+    case 'ok':
+    case 'warning':
+    case 'limited':
+      return status;
+    default:
+      return 'unknown';
+  }
+}
+
+/** One window, ready to draw. */
+export interface WindowMeterModel {
+  /** `<window_kind>:<scope>`, unique within an account; for test ids and keys. */
+  key: string;
+  label: string;
+  /** `meter` draws a percent bar; `balance` draws a credits balance. */
+  display: 'meter' | 'balance';
+  freshness: WindowFreshness;
+  tone: LimitTone;
+  /** Used share 0-100 for the bar width (clamped), or `null` when not reported. */
+  barPercent: number | null;
+  /** `72%`, `0% (presumed)`, `—`. */
+  percentLabel: string;
+  /** `36 / 50 messages`, when the provider gives counts. */
+  usedLabel: string | null;
+  /** The balance text of a `balance` window. */
+  balanceLabel: string | null;
+  /**
+   * The reset line: `resets in 1h 12m`, `limited until 14:05 (in 22m)`,
+   * `reset 14:05 — not observed since`, or `null` with no reset time.
+   */
+  resetLabel: string | null;
+  /** The reset as an absolute clock time, for a tooltip. */
+  resetClock: string | null;
+}
+
+/** One expiry row of a credential (spec: access, refresh, issued token, session). */
+export interface ExpiryRowModel {
+  kind: 'access' | 'refresh' | 'issued_token' | 'session';
+  label: string;
+  /** `in 3d`, `Expired`, `not stated`. */
+  value: string;
+  severity: UrgencySeverity;
+}
+
+/** One device's credential facts, ready to draw. */
+export interface CredentialDeviceModel {
+  deviceId: string;
+  signedIn: string;
+  signedInLabel: string;
+  kindLabel: string | null;
+  planTier: string | null;
+  lastVerifiedLabel: string | null;
+  expiries: ExpiryRowModel[];
+  factors: Array<{ kindLabel: string; label: string; enrolledLabel: string }>;
+}
+
+/** Provenance of an account's newest observation. */
+export interface ProvenanceModel {
+  source: string;
+  /** `3m ago`. */
+  age: string;
+  /**
+   * The newest observation's freshness. A held reading is never stale (spec
+   * § Staleness and presumed resets), so it is badged `held`, not by its age.
+   */
+  freshness: WindowFreshness;
+  /** The badge text: `fresh`, `stale`, `held`, `reset since`. */
+  freshnessLabel: string;
+  deviceId: string;
+}
+
+/** An account's availability, ready to draw. */
+export interface AvailabilityModel {
+  state: 'now' | 'at' | 'unknown';
+  /** `Available now`, `Available in 22m`, `Unknown (signed out)`. */
+  label: string;
+  tone: LimitTone;
+  stale: boolean;
+}
+
+/** One account card. Built only from whitelisted fields (AL-AREQ6). */
+export interface AccountCardModel {
+  accountId: string;
+  name: string;
+  agent: string;
+  provider: string;
+  providerLabel: string;
+  planTier: string | null;
+  availability: AvailabilityModel;
+  /** The provider exposes no limits: a state, not an error. */
+  noLimitSource: boolean;
+  /** No window observed yet, for a provider that does have a source. */
+  noObservations: boolean;
+  /**
+   * The account's credentials at a glance, from the server's
+   * `credential_summary` (AL4b), in the CLI's words; `null` from a server
+   * that predates it.
+   */
+  credentialSummary: CredentialSummaryModel | null;
+  meters: WindowMeterModel[];
+  provenance: ProvenanceModel | null;
+  /** The newest device's facts, shown expanded. */
+  credential: CredentialDeviceModel | null;
+  /** Every other device's facts, collapsed behind "N devices". */
+  otherDevices: CredentialDeviceModel[];
+  /** Collector problems: `Backoff until 14:20 (provider throttled)`. */
+  collectorNotes: string[];
+  /**
+   * A refresh in flight (AL25): `Refreshing… (started 12s ago)`; `null` when
+   * none runs. The stored reading stays on the card meanwhile.
+   */
+  refreshing: string | null;
+  /**
+   * The account's last refresh (AL26): which path served it and what the
+   * paths before it answered; `null` until a refresh ran in this daemon (and
+   * always from a server).
+   */
+  lastRefresh: RefreshRecordModel | null;
+  /**
+   * The account's most recent refresh that fell back (AL26), when it is not
+   * the last refresh itself; `null` otherwise.
+   */
+  lastFallback: RefreshRecordModel | null;
+  /**
+   * How a setup-token account is kept current (AL25): by a bounded one-token
+   * probe, where an OAuth login would be refreshed for free; `null` for any
+   * other credential.
+   */
+  refreshNote: string | null;
+  /**
+   * The Refresh button and its outcome (AL11b); `null` for an account with no
+   * limit source, which no refresh can read.
+   */
+  refresh: RefreshButtonModel | null;
+}
+
+/** One provider group of cards. */
+export interface ProviderGroupModel {
+  provider: string;
+  label: string;
+  cards: AccountCardModel[];
+}
+
+/** The whole page. */
+export interface DashboardModel {
+  /** One group per provider in `provider` mode; one unnamed group in `availability` mode. */
+  groups: ProviderGroupModel[];
+  /** Accounts before filtering, for the "N of M" line and the empty states. */
+  totalAccounts: number;
+  shownAccounts: number;
+  providers: Array<{ provider: string; label: string }>;
+  /** Where the merged state comes from (AL16); `null` without a sync status. */
+  syncLine: SyncLineModel | null;
+}
+
+/** Options of {@link toAccountCardModel} and {@link toDashboardModel}. */
+export interface RenderOptions {
+  clock?: ClockFormat;
+  /** Each account's manual refresh, as the page tracks it (AL11b). */
+  refreshStates?: RefreshStates;
+  /** The daemon's server synchronization (AL16). */
+  syncStatus?: AccountLimitsSyncStatus;
+}
+
+const WINDOW_KIND_ORDER = [
+  'rolling_5h',
+  'weekly',
+  'daily',
+  'monthly',
+  'per_minute',
+  'overage',
+  'other',
+  'credits',
+];
+
+function windowOrder(window: AccountLimitWindow): number {
+  const index = WINDOW_KIND_ORDER.indexOf(window.window_kind);
+  return index < 0 ? WINDOW_KIND_ORDER.length : index;
+}
+
+/** The account's windows in display order: 5-hour, weekly, …; account-wide before scoped. */
+export function orderWindows(windows: AccountLimitWindow[]): AccountLimitWindow[] {
+  return windows.slice().sort((a, b) => {
+    const kind = windowOrder(a) - windowOrder(b);
+    if (kind !== 0) return kind;
+    return a.scope < b.scope ? -1 : a.scope > b.scope ? 1 : 0;
+  });
+}
+
+/** Build the drawable model of one window at `nowMs`. */
+export function toWindowMeterModel(
+  window: AccountLimitWindow,
+  nowMs: number,
+  options: RenderOptions = {},
+): WindowMeterModel {
+  const freshness = windowFreshnessAt(window, nowMs);
+  const rolledOver = freshness === 'rolled_over';
+  const balance = isBalanceWindow(window);
+  const used = windowUsedPercentAt(window, nowMs);
+  const reset = window.reset_at_ms;
+  const resetClock = reset === null ? null : formatClockTime(reset, nowMs, options.clock);
+
+  let resetLabel: string | null = null;
+  if (reset !== null && resetClock !== null) {
+    if (rolledOver) {
+      resetLabel = `reset ${resetClock} — not observed since`;
+    } else if (freshness === 'held') {
+      resetLabel = `limited until ${resetClock} (in ${formatResetCountdown(reset - nowMs)})`;
+    } else if (reset > nowMs) {
+      resetLabel = `resets in ${formatResetCountdown(reset - nowMs)}`;
+    }
+  }
+
+  let percentLabel = '—';
+  if (rolledOver) percentLabel = '0% (presumed)';
+  else if (used !== null) percentLabel = `${Math.round(used)}%`;
+
+  // An overage the provider rejected: extra usage is not available, which
+  // is no limit to wait for (AL-INVALID-FIX).
+  if (!rolledOver && isExtraUsageUnavailable(window)) {
+    return {
+      key: `${window.window_kind}:${window.scope}`,
+      label: windowLabel(window),
+      display: 'meter',
+      freshness,
+      tone: 'unknown',
+      barPercent: null,
+      percentLabel: 'not available',
+      usedLabel: null,
+      balanceLabel: null,
+      resetLabel: null,
+      resetClock: null,
+    };
+  }
+
+  let usedLabel: string | null = null;
+  if (!balance && !rolledOver && window.used !== null && window.limit_value !== null) {
+    const unit = window.unit ? ` ${window.unit}` : '';
+    usedLabel = `${formatNumber(window.used)} / ${formatNumber(window.limit_value)}${unit}`;
+  }
+
+  return {
+    key: `${window.window_kind}:${window.scope}`,
+    label: windowLabel(window),
+    display: balance ? 'balance' : 'meter',
+    freshness,
+    tone: balance ? 'ok' : statusTone(windowStatusAt(window, nowMs)),
+    barPercent: balance || used === null ? null : Math.min(100, Math.max(0, used)),
+    percentLabel: balance ? '' : percentLabel,
+    usedLabel,
+    balanceLabel: balance ? formatBalance(window) : null,
+    resetLabel: balance ? null : resetLabel,
+    resetClock: balance ? null : resetClock,
+  };
+}
+
+const FRESHNESS_LABELS: Record<WindowFreshness, string> = {
+  fresh: 'fresh',
+  stale: 'stale',
+  held: 'held',
+  rolled_over: 'reset since',
+};
+
+const UNKNOWN_REASON_LABELS: Record<string, string> = {
+  signed_out: 'signed out',
+  invalid: 'credential refused',
+  no_source: 'no observations yet',
+  limited_reset_unknown: 'limited, reset time not reported',
+  stale: 'stale',
+};
+
+/** Build the drawable availability of `account` at `nowMs`. */
+export function toAvailabilityModel(account: AccountLimits, nowMs: number): AvailabilityModel {
+  return availabilityModelOf(account.availability, account.no_limit_source, nowMs);
+}
+
+/**
+ * The drawable form of a served `availability` at `nowMs` (see
+ * {@link availabilityAt}); `noLimitSource` names a provider with no limit
+ * source rather than a missing reading.
+ */
+function availabilityModelOf(
+  served: AccountAvailability,
+  noLimitSource: boolean,
+  nowMs: number,
+): AvailabilityModel {
+  const availability = servedAvailabilityAt(served, nowMs);
+  if (availability.state === 'now') {
+    return {
+      state: 'now',
+      label: availability.stale ? 'Available now (stale)' : 'Available now',
+      tone: availability.stale ? 'unknown' : 'ok',
+      stale: availability.stale,
+    };
+  }
+  if (availability.state === 'at' && availability.available_at_ms !== null) {
+    return {
+      state: 'at',
+      label: `Available in ${formatResetCountdown(availability.available_at_ms - nowMs)}`,
+      tone: 'limited',
+      stale: false,
+    };
+  }
+  // A provider with a readable source that has not been observed yet has
+  // no data yet, which is not "unknown" (AL4b; the CLI's "no data yet").
+  if (!noLimitSource && availability.reason === 'no_source') {
+    return { state: 'unknown', label: 'No data yet', tone: 'unknown', stale: availability.stale };
+  }
+  const reason =
+    noLimitSource && availability.reason === 'no_source'
+      ? 'no limit source'
+      : (UNKNOWN_REASON_LABELS[availability.reason ?? ''] ?? availability.reason ?? 'unknown');
+  return {
+    state: 'unknown',
+    label: `Unknown (${reason})`,
+    tone: availability.reason === 'limited_reset_unknown' ? 'limited' : 'unknown',
+    stale: availability.stale,
+  };
+}
+
+const SIGNED_IN_LABELS: Record<string, string> = {
+  signed_in: 'Signed in',
+  signed_out: 'Signed out',
+  invalid: 'Credential refused',
+  unknown: 'Sign-in state unknown',
+};
+
+/**
+ * The coarse label of a stored `credential_kind`, in the words of the
+ * server's `credential_summary` labels (AL4b) so the card and the CLI agree.
+ * The summary's own label, which also tells a Claude setup token and a
+ * Google OAuth login apart, wins for the device it describes.
+ */
+const CREDENTIAL_KIND_LABELS: Record<string, string> = {
+  'static-key': 'API key',
+  'long-lived-issued-token': 'Long-lived token',
+  'rotating-token': 'OAuth',
+  'browser-session': 'Browser session',
+};
+
+/**
+ * How far ahead a credential expiry is still counted down: 365 days, as in
+ * the CLI (`COUNTDOWN_HORIZON_MS` in `crates/ah-cli/src/credentials/status.rs`;
+ * `specs/Account-Limits-Dashboard.md` § CLI). A Claude setup token lasts one
+ * year and a browser cookie at most 400 days (RFC 6265bis § 5.6.1), so
+ * beyond it the card says "in >1y"; an OAuth access token (hours to days in
+ * practice) expiring beyond it is called implausible: a placeholder or a
+ * timestamp in the wrong unit, not a 73-year countdown.
+ */
+export const COUNTDOWN_HORIZON_MS = 365 * 24 * 60 * 60 * 1000;
+
+/** The credential summary of a card, ready to draw (AL4b). */
+export interface CredentialSummaryModel {
+  /** `Setup token`, `OAuth`, `API key`, `Browser session`; `null` with no kind. */
+  agentLabel: string | null;
+  /** `session 9d`, `session >1y`, `session expired`, `session`, or `none`. */
+  softLabel: string;
+  /** `TOTP + passkey`, or `none enrolled`. */
+  hardLabel: string;
+}
+
+/** `setup token` → `Setup token`; `OAuth` and `API key` stay as they are. */
+function sentenceCase(label: string): string {
+  return label.charAt(0).toUpperCase() + label.slice(1);
+}
+
+const FACTOR_KIND_SHORT_LABELS: Record<string, string> = {
+  totp: 'TOTP',
+  passkey: 'passkey',
+  email: 'email',
+};
+
+/**
+ * The drawable form of a server's `credential_summary` at `nowMs`: the CLI's
+ * SOFT/HARD badge in words (`Soft: session 9d · Hard: TOTP + passkey`).
+ */
+export function toCredentialSummaryModel(
+  summary: AccountCredentialSummary,
+  nowMs: number,
+): CredentialSummaryModel {
+  let softLabel = 'none';
+  if (summary.soft.present) {
+    const at = summary.soft.expires_at_ms;
+    if (at === null) {
+      softLabel = 'session';
+    } else if (at <= nowMs) {
+      softLabel = 'session expired';
+    } else if (at - nowMs > COUNTDOWN_HORIZON_MS) {
+      softLabel = 'session >1y';
+    } else {
+      // `formatExpiry` rounds down to one unit, as the CLI's badge does.
+      softLabel = `session ${formatExpiry(new Date(at).toISOString(), new Date(nowMs)).replace(/^in /, '')}`;
+    }
+  }
+  const kinds = summary.hard.factor_kinds.map(kind => FACTOR_KIND_SHORT_LABELS[kind] ?? kind);
+  return {
+    agentLabel:
+      summary.agent_credential.label === null ? null : sentenceCase(summary.agent_credential.label),
+    softLabel,
+    hardLabel: kinds.length === 0 ? 'none enrolled' : kinds.join(' + '),
+  };
+}
+
+function expiryRow(
+  kind: ExpiryRowModel['kind'],
+  label: string,
+  atMs: number,
+  nowMs: number,
+): ExpiryRowModel {
+  // Past the countdown horizon the time left is not counted in days, and an
+  // access token that far ahead is implausible (`COUNTDOWN_HORIZON_MS`).
+  if (atMs - nowMs > COUNTDOWN_HORIZON_MS) {
+    const date = new Date(atMs).toISOString().slice(0, 10);
+    return kind === 'access'
+      ? { kind, label, value: `Implausible (${date})`, severity: 'warn' }
+      : { kind, label, value: 'in >1y', severity: 'ok' };
+  }
+  // `credentials-vm.ts` takes ISO timestamps and an injectable `now`; the
+  // dashboard reuses its formatting and severity rather than a second rule.
+  const iso = new Date(atMs).toISOString();
+  const now = new Date(nowMs);
+  return { kind, label, value: formatExpiry(iso, now), severity: expirySeverity(iso, now) };
+}
+
+/**
+ * Build the drawable facts of one device at `nowMs`. `summaryLabel` is the
+ * server summary's label of this device's credential (AL4b), which names it
+ * more precisely than the stored kind alone.
+ */
+export function toCredentialDeviceModel(
+  facts: AccountCredentialFacts,
+  nowMs: number,
+  summaryLabel: string | null = null,
+): CredentialDeviceModel {
+  const expiries: ExpiryRowModel[] = [];
+  if (facts.access_expires_at_ms !== null) {
+    expiries.push(expiryRow('access', 'Access token', facts.access_expires_at_ms, nowMs));
+  }
+  if (facts.refresh_expires_at_ms !== null) {
+    expiries.push(expiryRow('refresh', 'Refresh token', facts.refresh_expires_at_ms, nowMs));
+  } else if (facts.credential_kind === 'rotating-token') {
+    // Spec: NULL refresh expiry "is shown as 'not stated'".
+    expiries.push({ kind: 'refresh', label: 'Refresh token', value: 'not stated', severity: 'ok' });
+  }
+  if (facts.issued_token_expires_at_ms !== null) {
+    expiries.push(
+      expiryRow('issued_token', 'Issued token', facts.issued_token_expires_at_ms, nowMs),
+    );
+  }
+  if (facts.session_expires_at_ms !== null) {
+    expiries.push(expiryRow('session', 'Browser session', facts.session_expires_at_ms, nowMs));
+  }
+  return {
+    deviceId: facts.device_id,
+    signedIn: facts.signed_in,
+    signedInLabel: SIGNED_IN_LABELS[facts.signed_in] ?? facts.signed_in,
+    kindLabel:
+      summaryLabel !== null
+        ? sentenceCase(summaryLabel)
+        : facts.credential_kind === null
+          ? null
+          : (CREDENTIAL_KIND_LABELS[facts.credential_kind] ?? facts.credential_kind),
+    planTier: facts.plan_tier,
+    lastVerifiedLabel:
+      facts.last_verified_at_ms === null
+        ? null
+        : `${formatAge(Math.max(0, nowMs - facts.last_verified_at_ms))}${
+            facts.last_verify_result ? ` (${facts.last_verify_result})` : ''
+          }`,
+    expiries,
+    factors: facts.factors.map(factor => ({
+      kindLabel: factorKindLabel(factor.kind),
+      label: factor.label,
+      enrolledLabel: new Date(factor.enrolled_at).toISOString().slice(0, 10),
+    })),
+  };
+}
+
+const COLLECTOR_OUTCOME_LABELS: Record<string, string> = {
+  signed_out: 'signed out',
+  invalid: 'credential refused',
+  throttled: 'provider throttled',
+  drift: 'drift',
+  unsupported: 'unsupported',
+  error: 'error',
+};
+
+/**
+ * The note a collector's bookkeeping warrants, or `null` when it is fine:
+ * `Backoff until 14:20 (provider throttled)` while backing off,
+ * `Collector needs update (drift)` after a drifted response, and
+ * `Collector: <outcome>` for any other failure.
+ */
+export function collectorNote(
+  collector: AccountLimitCollector,
+  nowMs: number,
+  clock: ClockFormat = {},
+): string | null {
+  const outcome = collector.last_outcome;
+  const reason = outcome ? (COLLECTOR_OUTCOME_LABELS[outcome] ?? outcome) : null;
+  if (collector.backoff_until_ms !== null && collector.backoff_until_ms > nowMs) {
+    const until = formatClockTime(collector.backoff_until_ms, nowMs, clock);
+    return reason ? `Backoff until ${until} (${reason})` : `Backoff until ${until}`;
+  }
+  if (outcome === 'drift') return 'Collector needs update (drift)';
+  if (outcome && outcome !== 'ok') return `Collector: ${reason}`;
+  // AL23: a fallback whose last three or more exercises in a row disagreed
+  // with the primary collector's reading.
+  if (collector.disagrees_with) {
+    return `${collector.collector}: disagrees with ${collector.disagrees_with}`;
+  }
+  return null;
+}
+
+/** One path of a refresh record, for the card's details (AL26; AL-WEBUI-DENSE's rows). */
+export interface RefreshAttemptModel {
+  collector: string;
+  /** `provider API`, `browser`, `agent output`, `proxy` (the setup-token probe). */
+  sourceLabel: string;
+  /** The outcome in words (`ok`, `error`, `provider throttled`, …). */
+  outcomeLabel: string;
+  /** The failure's fixed code (`status_5xx`), never a message. */
+  errorCode: string | null;
+  /** False for a path passed over (backing off or stopped after a failure). */
+  called: boolean;
+}
+
+/**
+ * An account's last refresh or last fallback, as the card shows it (AL26;
+ * spec § "The fallback chain of an active refresh", "The record of a
+ * refresh"): which path served, and what the paths before it answered.
+ */
+export interface RefreshRecordModel {
+  /** `Last refresh 2m ago via browser, after provider API: error (status_5xx)`. */
+  text: string;
+  /** `ok` when a path served, `warning` when none did. */
+  tone: 'ok' | 'warning';
+  /** The serving path's source label, or `null` when none served. */
+  source: string | null;
+  /** The serving collector, or `null`. */
+  servedBy: string | null;
+  fellBack: boolean;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: string;
+  finishedAtMs: number;
+  attempts: RefreshAttemptModel[];
+}
+
+function attemptOutcomeLabel(outcome: string): string {
+  return outcome === 'ok' ? 'ok' : (COLLECTOR_OUTCOME_LABELS[outcome] ?? outcome);
+}
+
+/** What a path answered, in words: `provider API: error (status_5xx)`. */
+function attemptPhrase(attempt: RefreshAttemptModel): string {
+  const code = attempt.errorCode ? ` (${attempt.errorCode})` : '';
+  const passed = attempt.called ? '' : ', passed over';
+  return `${attempt.sourceLabel}: ${attempt.outcomeLabel}${code}${passed}`;
+}
+
+/**
+ * The card's model of a refresh record (`label` is `Last refresh` or `Last
+ * fallback`). Only identifiers, outcomes, codes and times are copied.
+ */
+export function toRefreshRecordModel(
+  record: AccountLastRefresh,
+  label: string,
+  nowMs: number,
+): RefreshRecordModel {
+  const attempts: RefreshAttemptModel[] = record.attempts.map(attempt => ({
+    collector: attempt.collector,
+    sourceLabel: sourceLabel(attempt.source),
+    outcomeLabel: attemptOutcomeLabel(attempt.outcome),
+    errorCode: attempt.error_code ?? null,
+    called: attempt.called,
+  }));
+  const age = formatAge(Math.max(0, nowMs - record.finished_at_ms));
+  const served = record.served_by !== undefined && record.source !== undefined;
+  const source = served ? sourceLabel(record.source!) : null;
+  // The paths before the one that served: what the fallback was taken for.
+  const servedIndex = served
+    ? attempts.findIndex(attempt => attempt.called && attempt.collector === record.served_by)
+    : -1;
+  const before = (servedIndex >= 0 ? attempts.slice(0, servedIndex) : attempts).map(attemptPhrase);
+  let text: string;
+  if (served) {
+    text = `${label} ${age} via ${source}`;
+    if (record.fell_back && before.length > 0) text += `, after ${before.join('; ')}`;
+  } else {
+    text = `${label} ${age}: no path served (${before.join('; ') || attemptOutcomeLabel(record.outcome)})`;
+  }
+  return {
+    text,
+    tone: served ? 'ok' : 'warning',
+    source,
+    servedBy: record.served_by ?? null,
+    fellBack: record.fell_back,
+    trigger: record.trigger,
+    finishedAtMs: record.finished_at_ms,
+    attempts,
+  };
+}
+
+/** Build the card of `account` at `nowMs`. Copies only whitelisted fields. */
+export function toAccountCardModel(
+  account: AccountLimits,
+  nowMs: number,
+  options: RenderOptions = {},
+): AccountCardModel {
+  const windows = orderWindows(account.windows);
+  const newest = account.windows.reduce<AccountLimitWindow | null>(
+    (best, window) =>
+      best === null || window.observed_at_ms > best.observed_at_ms ? window : best,
+    null,
+  );
+  const summary = account.credential_summary ?? null;
+  const devices = account.credentials
+    .slice()
+    .sort((a, b) => b.observed_at_ms - a.observed_at_ms)
+    .map(facts =>
+      toCredentialDeviceModel(
+        facts,
+        nowMs,
+        summary && summary.agent_credential.device_id === facts.device_id
+          ? summary.agent_credential.label
+          : null,
+      ),
+    );
+  const collectorNotes = account.collectors
+    .map(collector => collectorNote(collector, nowMs, options.clock))
+    .filter((note): note is string => note !== null);
+
+  return {
+    accountId: account.account_id,
+    name: account.name,
+    agent: account.agent,
+    provider: account.limit_provider,
+    providerLabel: providerLabel(account.limit_provider),
+    planTier: account.plan_tier,
+    availability: toAvailabilityModel(account, nowMs),
+    noLimitSource: account.no_limit_source,
+    noObservations: !account.no_limit_source && account.windows.length === 0,
+    credentialSummary: summary === null ? null : toCredentialSummaryModel(summary, nowMs),
+    meters: windows.map(window => toWindowMeterModel(window, nowMs, options)),
+    provenance:
+      newest === null
+        ? null
+        : {
+            source: sourceLabel(newest.source),
+            age: formatAge(Math.max(0, nowMs - newest.observed_at_ms)),
+            freshness: windowFreshnessAt(newest, nowMs),
+            freshnessLabel: FRESHNESS_LABELS[windowFreshnessAt(newest, nowMs)],
+            deviceId: newest.device_id,
+          },
+    credential: devices[0] ?? null,
+    otherDevices: devices.slice(1),
+    collectorNotes,
+    refreshing:
+      account.refreshing === undefined
+        ? null
+        : `Refreshing… (started ${formatAge(Math.max(0, nowMs - account.refreshing.started_at_ms))})`,
+    lastRefresh: account.last_refresh
+      ? toRefreshRecordModel(account.last_refresh, 'Last refresh', nowMs)
+      : null,
+    lastFallback:
+      account.last_fallback &&
+      !(
+        account.last_refresh?.fell_back &&
+        account.last_refresh.finished_at_ms === account.last_fallback.finished_at_ms
+      )
+        ? toRefreshRecordModel(account.last_fallback, 'Last fallback', nowMs)
+        : null,
+    refreshNote: isSetupToken(account) ? SETUP_TOKEN_REFRESH_NOTE : null,
+    refresh: account.no_limit_source
+      ? null
+      : toRefreshButtonModel(
+          account,
+          options.refreshStates?.[account.account_id],
+          nowMs,
+          options.clock,
+        ),
+  };
+}
+
+/**
+ * Build the page at `nowMs` (the server's time; see {@link serverNowMs}):
+ * filter, then either group by provider (accounts by id within a group) or
+ * list flat in the availability order.
+ */
+export function toDashboardModel(
+  accounts: AccountLimits[],
+  sort: AccountLimitsSortMode,
+  filters: AccountLimitsFilters,
+  nowMs: number,
+  options: RenderOptions = {},
+): DashboardModel {
+  const shown = filterAccounts(accounts, filters, nowMs);
+  const card = (account: AccountLimits) => toAccountCardModel(account, nowMs, options);
+  let groups: ProviderGroupModel[];
+  if (sort === 'availability') {
+    groups = [
+      { provider: 'all', label: 'All accounts', cards: sortByAvailability(shown, nowMs).map(card) },
+    ];
+  } else {
+    const byProvider = new Map<string, AccountLimits[]>();
+    for (const account of shown) {
+      const list = byProvider.get(account.limit_provider) ?? [];
+      list.push(account);
+      byProvider.set(account.limit_provider, list);
+    }
+    groups = [...byProvider.entries()]
+      .map(([provider, members]) => ({
+        provider,
+        label: providerLabel(provider),
+        cards: members
+          .slice()
+          .sort((a, b) => (a.account_id < b.account_id ? -1 : a.account_id > b.account_id ? 1 : 0))
+          .map(card),
+      }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }
+  return {
+    groups,
+    totalAccounts: accounts.length,
+    shownAccounts: shown.length,
+    providers: providerOptions(accounts),
+    syncLine: toSyncLine(options.syncStatus, nowMs, options.clock),
+  };
+}
+
+// =============================================================================
+// Manual refresh (AL11b)
+// =============================================================================
+//
+// The page tracks each account's manual refresh from three sources: its own
+// `POST` (requested, then accepted with a `refresh_id`, refused with a `409`,
+// or failed), and the stream's `refresh_started` / `refresh_finished`, which
+// also report refreshes another client (the CLI, another window, "Refresh
+// all") started. The `POST` and the events race: a fast refresh can finish
+// on the stream before its `202` reaches the page, so an acceptance never
+// replaces the finished state of the same `refresh_id`. Times are on the
+// server's clock (`serverNowMs`), the clock `until_ms` is on.
+
+/** A refresh code the server sends (`refresh_reason` in the REST contract). */
+type RefreshCode = string;
+
+/** One account's manual refresh, as the page knows it. */
+export type AccountRefreshState =
+  /** The page's `POST` is on its way. */
+  | { phase: 'requesting'; sinceMs: number }
+  /** Accepted or started; `refreshId` is `null` when another refresh holds the account. */
+  | { phase: 'running'; refreshId: string | null; sinceMs: number }
+  /** `refresh_finished`: how it went. */
+  | {
+      phase: 'finished';
+      refreshId: string;
+      outcome: RefreshCode;
+      windows: number;
+      untilMs: number | null;
+      detail: string | null;
+      atMs: number;
+    }
+  /** A `409`, or an account a refresh of all accounts skipped. */
+  | {
+      phase: 'refused';
+      reason: RefreshCode;
+      untilMs: number | null;
+      detail: string | null;
+      atMs: number;
+    }
+  /** The `POST` failed otherwise (a `404`, a `503`, the network). */
+  | { phase: 'failed'; message: string; atMs: number };
+
+/** Every account's refresh, by account id. */
+export type RefreshStates = Readonly<Record<string, AccountRefreshState>>;
+
+/**
+ * How long a running refresh disables its button without hearing back. A
+ * refresh reports on the stream; while the stream is down (the page polls)
+ * or after it reconnected, its `refresh_finished` can be lost, and the button
+ * must not stay disabled for good. The CLI waits as long by default
+ * (`--timeout-seconds 120`).
+ */
+export const REFRESH_RESULT_TIMEOUT_MS = 120 * SECOND_MS;
+
+function withState(
+  states: RefreshStates,
+  accountId: string,
+  state: AccountRefreshState,
+): RefreshStates {
+  return { ...states, [accountId]: state };
+}
+
+/** The page sent `POST /account-limits/{accountId}/refresh`. */
+export function refreshRequested(
+  states: RefreshStates,
+  accountId: string,
+  nowMs: number,
+): RefreshStates {
+  return withState(states, accountId, { phase: 'requesting', sinceMs: nowMs });
+}
+
+/** `running` under `refreshId`, unless that very refresh already finished. */
+function runningUnlessFinished(
+  states: RefreshStates,
+  accountId: string,
+  refreshId: string | null,
+  nowMs: number,
+): RefreshStates {
+  const current = states[accountId];
+  if (current?.phase === 'finished' && refreshId !== null && current.refreshId === refreshId) {
+    return states;
+  }
+  if (current?.phase === 'requesting') {
+    // The result timeout runs from the request.
+    return withState(states, accountId, { phase: 'running', refreshId, sinceMs: current.sinceMs });
+  }
+  if (
+    current?.phase === 'running' &&
+    (refreshId === null || current.refreshId === null || current.refreshId === refreshId)
+  ) {
+    // The same refresh (or one whose id was not known yet): keep its start
+    // time, and learn its id.
+    return refreshId === null || current.refreshId === refreshId
+      ? states
+      : withState(states, accountId, { ...current, refreshId });
+  }
+  return withState(states, accountId, { phase: 'running', refreshId, sinceMs: nowMs });
+}
+
+/**
+ * A `202` to a refresh `POST`, of one account or of all: the accounts it
+ * started are running (or already finished, when their events came first),
+ * an account it skipped because a refresh of it already runs is running, and
+ * every other skipped account is refused with its reason.
+ */
+export function refreshAccepted(
+  states: RefreshStates,
+  accepted: AccountLimitsRefreshAccepted,
+  nowMs: number,
+): RefreshStates {
+  let next = states;
+  for (const accountId of accepted.accounts) {
+    next = runningUnlessFinished(next, accountId, accepted.refresh_id, nowMs);
+  }
+  for (const skipped of accepted.skipped ?? []) {
+    next =
+      skipped.reason === REFRESH_IN_PROGRESS
+        ? runningUnlessFinished(next, skipped.account_id, null, nowMs)
+        : withState(next, skipped.account_id, {
+            phase: 'refused',
+            reason: skipped.reason,
+            untilMs: skipped.until_ms ?? null,
+            detail: skipped.detail ?? null,
+            atMs: nowMs,
+          });
+  }
+  return next;
+}
+
+/** A `409` to `POST /account-limits/{accountId}/refresh`. */
+export function refreshRefused(
+  states: RefreshStates,
+  accountId: string,
+  refused: AccountLimitsRefreshRefused,
+  nowMs: number,
+): RefreshStates {
+  return withState(states, accountId, {
+    phase: 'refused',
+    reason: refused.reason,
+    untilMs: refused.until_ms ?? null,
+    detail: refused.detail ?? null,
+    atMs: nowMs,
+  });
+}
+
+/** The `POST` failed; `message` is already in plain words ({@link refreshFailureMessage}). */
+export function refreshFailed(
+  states: RefreshStates,
+  accountId: string,
+  message: string,
+  nowMs: number,
+): RefreshStates {
+  return withState(states, accountId, { phase: 'failed', message, atMs: nowMs });
+}
+
+/** The stream's `refresh_started`, from this page's refresh or anyone else's. */
+export function applyRefreshStarted(
+  states: RefreshStates,
+  event: AccountLimitsRefreshStarted,
+): RefreshStates {
+  // An unattended refresh (AL25) never takes over an operator's refresh
+  // that is being requested or running.
+  const current = states[event.account_id];
+  if (
+    event.trigger !== undefined &&
+    (current?.phase === 'requesting' || current?.phase === 'running')
+  ) {
+    return states;
+  }
+  return runningUnlessFinished(states, event.account_id, event.refresh_id, event.now_ms);
+}
+
+/** The stream's `refresh_finished`. The windows it read arrive as `window_updated`. */
+export function applyRefreshFinished(
+  states: RefreshStates,
+  event: AccountLimitsRefreshFinished,
+): RefreshStates {
+  // An unattended refresh (AL25: `trigger` set) shows as running while it
+  // runs, and leaves no outcome behind: nobody pressed the button.
+  if (event.trigger !== undefined) {
+    const current = states[event.account_id];
+    if (current?.phase === 'running' && current.refreshId === event.refresh_id) {
+      const { [event.account_id]: _ended, ...rest } = states;
+      return rest;
+    }
+    return states;
+  }
+  return withState(states, event.account_id, {
+    phase: 'finished',
+    refreshId: event.refresh_id,
+    outcome: event.outcome,
+    windows: event.windows,
+    untilMs: event.until_ms ?? null,
+    detail: event.detail ?? null,
+    atMs: event.now_ms,
+  });
+}
+
+/** `refresh_reason::IN_PROGRESS`: a refresh of all accounts skipped a running one. */
+const REFRESH_IN_PROGRESS = 'in_progress';
+
+/** Codes after which no refresh can run until `untilMs`: the button waits. */
+const TIMED_CODES: ReadonlySet<RefreshCode> = new Set(['backoff', 'host_cap', 'throttled']);
+
+/** How a refresh's outcome reads: the tone the View colors it with. */
+export type RefreshTone = 'progress' | 'ok' | 'info' | 'warning' | 'error';
+
+/** The Refresh button of one card and the line under it. */
+export interface RefreshButtonModel {
+  /** `Refresh`, or `Refreshing…` while it runs. */
+  label: string;
+  /** The accessible name: `Refresh limits of work-a (claude)`. */
+  ariaLabel: string;
+  /** No refresh can be asked for now (one runs, or a backoff holds). */
+  disabled: boolean;
+  /** A refresh runs (`aria-busy`). */
+  busy: boolean;
+  /** The outcome in plain words, for the polite live region; `null` when there is none. */
+  status: string | null;
+  tone: RefreshTone | null;
+}
+
+/**
+ * The card note of a setup-token account (AL25; spec § "Staleness-triggered
+ * refresh and the setup-token probe").
+ */
+export const SETUP_TOKEN_REFRESH_NOTE =
+  'Kept current by a bounded one-token probe; a Claude Code /login (OAuth) credential is ' +
+  'refreshed for free';
+
+/** Whether the account's agent credential is a Claude setup token. */
+function isSetupToken(account: AccountLimits): boolean {
+  return account.credential_summary?.agent_credential.kind === 'setup_token';
+}
+
+/**
+ * A refresh code in plain words, as `ah credentials status --refresh` words
+ * it (`refresh_phrase` in `crates/ah-cli/src/credentials/status.rs`), with
+ * the time a wait ends on the browser's clock. Unknown codes (a later
+ * collector may add some) are named, never guessed at.
+ */
+export function refreshPhrase(
+  account: AccountLimits,
+  code: RefreshCode,
+  untilMs: number | null,
+  detail: string | null,
+  windows: number,
+  nowMs: number,
+  clock: ClockFormat = {},
+): { text: string; tone: RefreshTone } {
+  const until = untilMs === null ? '' : ` until ${formatClockTime(untilMs, nowMs, clock)}`;
+  switch (code) {
+    case 'ok':
+      // A setup token's only active path is the probe (AL25).
+      if (isSetupToken(account)) {
+        return {
+          text: `Refreshed by a one-token probe of the Messages API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
+          tone: 'ok',
+        };
+      }
+      return {
+        text: `Refreshed from the provider API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
+        tone: 'ok',
+      };
+    case 'no_collector':
+      if (detail === 'probe_excluded') {
+        return {
+          text:
+            'Not refreshed: probes are turned off for this account ' +
+            '(credentials.account-limits.probe.exclude-accounts)',
+          tone: 'info',
+        };
+      }
+      return isSetupToken(account)
+        ? {
+            text:
+              "No refresh source: a Claude setup token can't read the usage API, and this " +
+              'daemon runs no setup-token probe. Its limits appear when the proxy carries the ' +
+              "account's traffic.",
+            tone: 'info',
+          }
+        : { text: 'No refresh source yet for this account', tone: 'info' };
+    case 'unsupported':
+      // A collector that could not serve the account, or a usage endpoint's
+      // 403 (`no_usage_scope`): the credential may still serve inference.
+      return {
+        text: "No refresh source yet: this credential can't read the provider's usage",
+        tone: 'info',
+      };
+    case 'awaiting_agent_refresh':
+      return {
+        text:
+          'The access token has expired; the agent renews it the next time it runs with ' +
+          'this account',
+        tone: 'info',
+      };
+    case 'credential_unavailable':
+      return {
+        text:
+          detail === 'credential_encrypted'
+            ? "The stored credential is encrypted and the daemon can't open it"
+            : detail === 'credential_missing'
+              ? 'No credential is stored for this account'
+              : detail === 'credential_unhealthy'
+                ? 'Not probed: the registry reports this credential unhealthy; run ah credentials verify'
+                : "The stored credential can't be used for a refresh",
+        tone: 'info',
+      };
+    case 'backoff':
+      if (detail === 'probe_min_interval') {
+        return {
+          text: `Probed recently; next probe allowed${untilMs === null ? ' later' : ` at ${formatClockTime(untilMs, nowMs, clock)}`}`,
+          tone: 'warning',
+        };
+      }
+      return { text: `Backing off${until}`, tone: 'warning' };
+    case 'host_cap':
+      return {
+        text: `This device made its calls to the provider this minute; try again${untilMs === null ? ' shortly' : ` at ${formatClockTime(untilMs, nowMs, clock)}`}`,
+        tone: 'warning',
+      };
+    case 'throttled':
+      return { text: `The provider asked to wait${until}`, tone: 'warning' };
+    case 'signed_out':
+      return {
+        text:
+          'The provider says the account is signed out; refresh stops until its credential ' +
+          'changes',
+        tone: 'error',
+      };
+    case 'invalid':
+      return {
+        text: 'The provider refused the credential; refresh stops until it changes',
+        tone: 'error',
+      };
+    case 'drift':
+      return {
+        text: "The provider's answer changed shape; the collector needs an update",
+        tone: 'error',
+      };
+    case 'error':
+      return { text: 'The call failed; try again later', tone: 'error' };
+    case 'settings_invalid':
+      return {
+        text: "The daemon's account limits configuration could not be read",
+        tone: 'error',
+      };
+    case REFRESH_IN_PROGRESS:
+      return { text: 'A refresh of this account is already running', tone: 'progress' };
+    default:
+      return { text: `Not refreshed (${code})`, tone: 'warning' };
+  }
+}
+
+/**
+ * Why a refresh `POST` failed, in plain words, from its HTTP status (`null`
+ * when it never got an answer).
+ */
+export function refreshFailureMessage(status: number | null): string {
+  switch (status) {
+    case 401:
+      // The cookie is accepted on a refresh POST only same-origin and with
+      // `X-AH-Requested-With: webui`; a window that reads the list may still
+      // be refused here (a cross-origin dev setup, an expired session).
+      return "The daemon didn't accept this window's sign-in for a refresh; run ah webui --open";
+    case 404:
+      return 'This account is no longer in the credential registry';
+    case 503:
+      return 'No refresh is possible here: refresh runs in the Agent Harbor daemon';
+    case null:
+      return 'Could not reach the daemon to refresh';
+    default:
+      return `The refresh request failed (HTTP ${status})`;
+  }
+}
+
+/** The Refresh button of `account` at `nowMs` (the server's clock). */
+export function toRefreshButtonModel(
+  account: AccountLimits,
+  state: AccountRefreshState | undefined,
+  nowMs: number,
+  clock: ClockFormat = {},
+): RefreshButtonModel {
+  // The agent too: two agents' accounts can share a name (`claude:work-a`,
+  // `codex:work-a`).
+  const ariaLabel = `Refresh limits of ${account.name} (${account.agent})`;
+  const idle: RefreshButtonModel = {
+    label: 'Refresh',
+    ariaLabel,
+    disabled: false,
+    busy: false,
+    status: null,
+    tone: null,
+  };
+  if (state === undefined) return idle;
+  switch (state.phase) {
+    case 'requesting':
+    case 'running': {
+      if (nowMs - state.sinceMs >= REFRESH_RESULT_TIMEOUT_MS) {
+        return {
+          ...idle,
+          status: 'No result reached this page; the limits show what is stored',
+          tone: 'warning',
+        };
+      }
+      return {
+        ...idle,
+        label: 'Refreshing…',
+        disabled: true,
+        busy: true,
+        status: 'Refreshing…',
+        tone: 'progress',
+      };
+    }
+    case 'failed':
+      return { ...idle, status: state.message, tone: 'error' };
+    case 'finished':
+    case 'refused': {
+      const code = state.phase === 'finished' ? state.outcome : state.reason;
+      const windows = state.phase === 'finished' ? state.windows : 0;
+      if (TIMED_CODES.has(code) && state.untilMs !== null && state.untilMs <= nowMs) {
+        // The wait is over: the button is back, and a stale "until" is not shown.
+        return idle;
+      }
+      const phrase = refreshPhrase(
+        account,
+        code,
+        state.untilMs,
+        state.detail,
+        windows,
+        nowMs,
+        clock,
+      );
+      return {
+        ...idle,
+        disabled: TIMED_CODES.has(code) && state.untilMs !== null,
+        status: phrase.text,
+        tone: phrase.tone,
+      };
+    }
+  }
+}
+
+/** What the page's "Refresh all" request is doing. */
+export type RefreshAllState =
+  | { phase: 'idle' }
+  | { phase: 'requesting' }
+  | { phase: 'accepted'; started: number; skipped: number }
+  | { phase: 'failed'; message: string };
+
+/** The "Refresh all" button and its summary line. */
+export interface RefreshAllModel {
+  label: string;
+  disabled: boolean;
+  busy: boolean;
+  /** For the polite live region: `Refreshing 2 accounts; 3 not refreshed (see each card)`. */
+  status: string | null;
+}
+
+function accountsPhrase(count: number): string {
+  return `${count} ${count === 1 ? 'account' : 'accounts'}`;
+}
+
+/**
+ * The "Refresh all" button: disabled while its request is on its way and
+ * while any account's refresh runs (each card says how its own went).
+ */
+export function toRefreshAllModel(
+  state: RefreshAllState,
+  states: RefreshStates,
+  nowMs: number,
+): RefreshAllModel {
+  const anyRunning = Object.values(states).some(
+    entry =>
+      (entry.phase === 'requesting' || entry.phase === 'running') &&
+      nowMs - entry.sinceMs < REFRESH_RESULT_TIMEOUT_MS,
+  );
+  const busy = state.phase === 'requesting' || anyRunning;
+  let status: string | null = null;
+  if (state.phase === 'requesting') status = 'Asking the daemon to refresh every account…';
+  else if (state.phase === 'failed') status = state.message;
+  else if (state.phase === 'accepted') {
+    const started =
+      state.started === 0
+        ? 'No account could be refreshed now'
+        : `${anyRunning ? 'Refreshing' : 'Refreshed'} ${accountsPhrase(state.started)}`;
+    status =
+      state.skipped === 0
+        ? started
+        : `${started}; ${accountsPhrase(state.skipped)} not refreshed (each card says why)`;
+  }
+  return {
+    label: busy ? 'Refreshing…' : 'Refresh all',
+    disabled: busy,
+    busy,
+    status,
+  };
+}
+
+// =============================================================================
+// The Credentials page's summary and link (AL7)
+// =============================================================================
+
+/** The dashboard route. */
+export const ACCOUNT_LIMITS_PATH = '/portal/account-limits';
+
+/**
+ * The link to an account's card: `/portal/account-limits#<account_id>`, the
+ * id percent-encoded (`claude%3Awork-a`) so any account name is a valid
+ * fragment. {@link accountIdFromHash} reads it back.
+ */
+export function accountLimitsCardHref(accountId: string): string {
+  return `${ACCOUNT_LIMITS_PATH}#${encodeURIComponent(accountId)}`;
+}
+
+/**
+ * The account a location hash (`#claude%3Awork-a`, or the bare
+ * `#claude:work-a`) names, or `null` for an empty or malformed hash.
+ */
+export function accountIdFromHash(hash: string): string | null {
+  const fragment = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (fragment === '') return null;
+  try {
+    return decodeURIComponent(fragment);
+  } catch {
+    return null;
+  }
+}
+
+/** The most constraining window of a summary, ready to draw. */
+export interface SummaryWindowModel {
+  label: string;
+  percentLabel: string;
+  tone: LimitTone;
+  resetLabel: string | null;
+}
+
+/** One credential's limits summary on the Credentials page. */
+export interface LimitsSummaryModel {
+  accountId: string;
+  /** The account's card on the dashboard. */
+  href: string;
+  availability: AvailabilityModel;
+  /** `null` when no window has a share or a limit (none observed, or credits only). */
+  worstWindow: SummaryWindowModel | null;
+}
+
+/**
+ * Build a `limits_summary` (`GET /api/v1/credentials`) at `nowMs`, with the
+ * dashboard's own wording, so the two pages say the same thing. Only the
+ * whitelisted fields are read.
+ */
+export function toLimitsSummaryModel(
+  summary: CredentialLimitsSummary,
+  nowMs: number,
+  options: RenderOptions = {},
+): LimitsSummaryModel {
+  const window = summary.worst_window;
+  let worstWindow: SummaryWindowModel | null = null;
+  if (window !== null) {
+    const meter = toWindowMeterModel(window, nowMs, options);
+    worstWindow = {
+      label: meter.label,
+      percentLabel: meter.display === 'balance' ? (meter.balanceLabel ?? '') : meter.percentLabel,
+      tone: meter.tone,
+      resetLabel: meter.resetLabel,
+    };
+  }
+  return {
+    accountId: summary.account_id,
+    href: accountLimitsCardHref(summary.account_id),
+    availability: availabilityModelOf(summary.availability, summary.no_limit_source, nowMs),
+    worstWindow,
+  };
+}

@@ -1,7 +1,7 @@
 ---
 title: Credential Minting & Sync (authenticated-browser → vault → remote server)
 status: Draft
-last_updated: 2026-10-16
+last_updated: 2026-10-22
 related:
   - Credential-Automation.md
   - Hard-Credential-Enrollment-and-Transfer.md
@@ -46,17 +46,20 @@ are specified in [CLI/credentials.md](CLI/credentials.md).
 
 ## Implementation Status
 
-| Component                                                                       | Status | Notes                                                                                                                                                                              |
-| ------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)           | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file` |
-| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)                  | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                         |
-| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`          | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                |
-| Launch projection for minted Claude `setup-token` and Gemini OAuth              | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                              |
-| Portable `SessionBundle` vault sealing and cross-executor injection             | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                    |
-| Multi-profile personal browser discovery, 1:1 `SessionBundle` sync & batch mint | ☐      | Planned (M20 / CM3; see [Browser-Session-Migration.md](Browser-Session-Migration.md))                                                                                              |
-| Daemon background sync materialization and encrypted-at-rest launch read        | ☐      | Planned (AH-M14 in [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md))                                                                                                                   |
-| Email-Channel inbound bridge + two-tier automated magic-link forwarding setup   | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound webhook, Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM4–CM5)            |
-| `LoginRequest` overdue `expiresAt` sweeper and resume guard                     | ☐      | Planned (M24 / CM6)                                                                                                                                                                |
+| Component                                                                                     | Status | Notes                                                                                                                                                                                                                                                                                        |
+| --------------------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)                         | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file`                                                                                                           |
+| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)                                | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                                                                                                                                   |
+| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`                        | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                                                                          |
+| Launch projection for minted Claude `setup-token` and Gemini OAuth                            | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                                                                                                                                        |
+| Portable `SessionBundle` vault sealing and cross-executor injection                           | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                                                                                                                              |
+| Multi-profile personal browser discovery (`ah credentials scan --browsers`)                   | ✓      | [`scan.rs`](../crates/browser-credentials-migration/src/scan.rs): read-only Chromium-family + Firefox-family survey (M20); Safari planned                                                                                                                                                    |
+| 1:1 multi-profile browser import (`import --from-browser`)                                    | ✓      | M20 chunks 2-3: [`import_browser.rs`](../crates/ah-cli/src/credentials/import_browser.rs); vault object is the managed-profile `browser-profile` object carrying the session cookies; a separate `browser-session` SessionBundle object is not produced (see Sync Policy by Credential Tier) |
+| Sync policy by tier: device-bound refusal, enrolled hard-factor sync, per-credential outcomes | ✓      | M21: [`sync_policy.rs`](../crates/ah-cli/src/credentials/sync_policy.rs); tests `credentials_sync_policy_m21.rs`, `vault_objects_relay.rs`                                                                                                                                                   |
+| CDP-attached consent mint (`mint --browser-profile`, `import --mint-tokens`)                  | ◐      | [`cdp_mint.rs`](../crates/ah-credentials/src/cdp_mint.rs): hermetic against the mock provider; live consent page unverified (operator step)                                                                                                                                                  |
+| Daemon background sync materialization, deletion tombstones and encrypted-at-rest launch read | ✓      | Self-Hosted-Fleet M7 (AH-M14): [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs) `run_background_pass`, [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs); tests `fleet_credentials_m7.rs`                                                                           |
+| Email-Channel inbound bridge + two-tier automated magic-link forwarding setup                 | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound bridge (✓, CM4); login-mailbox broker wiring (✓, CM5 / Inbound Email M3B); Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM5)                                                        |
+| `LoginRequest` overdue `expiresAt` sweeper and resume guard                                   | ☐      | Planned (M24 / CM6)                                                                                                                                                                                                                                                                          |
 
 ## Soft-Credential Minting and Capture
 
@@ -74,7 +77,7 @@ DOM sequences, and email-forwarding setup playbooks) reside in the **open, non-c
   `HOME` so the developer's personal configuration is untouched, captures the emitted credential,
   writes it to the credential registry, and seals it into the local vault when a vault is
   initialized on the device.
-- **BYO-profile and AH-driven CDP minting (☐ Planned, M20):** When the developer is already signed
+- **BYO-profile and AH-driven CDP minting (◐ M20 chunk 3, see [CDP-Attached Consent Mint](#cdp-attached-consent-mint-cm3)):** When the developer is already signed
   in to the provider in a daily browser profile (`--from-browser` / `--profile-dir`) or an
   AH-managed browser profile, Agent Harbor drives the OAuth consent or token-mint DOM in that
   authenticated profile without a fresh login ceremony, and captures the resulting
@@ -89,13 +92,193 @@ DOM sequences, and email-forwarding setup playbooks) reside in the **open, non-c
    Agent Harbor's CDP consent driver) approves the OAuth consent once and Agent Harbor captures the
    emitted `CLAUDE_CODE_OAUTH_TOKEN` (`sk-ant-...`) and expiry metadata.
 3. **Register and seal:** write the account to the local credential registry (`accounts.toml` +
-   `keys/{account}/claude.{json,enc}`) as `CredentialKind::LongLivedIssuedToken` and seal it into
+   `keys/{account}/claude.json`) as `CredentialKind::LongLivedIssuedToken` and seal it into
    the local vault via `vault_bridge::seal_account`.
+
+   **Seal convergence (M20; wider convergence is M22 in
+   [Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md)).** The only
+   encrypted copy a mint creates (any provider, any path: provider CLI, `--from-stdin`, CDP,
+   `import --mint-tokens`) is the `ah-vault` object: the credential sealed under a fresh DEK with the
+   committing XChaCha20-Poly1305 AEAD of `ah-vault-crypto`, the DEK wrapped under the UMK (protected
+   by the passphrase and the Secret Key, 2SKD). A mint never writes the legacy passphrase-only
+   `keys/{account}/{agent}.enc` envelope of `ah-credentials/crypto.rs`:
+   - `mint --encrypted` is **refused** before anything is minted, with an error naming the vault as
+     the encrypted store. Falling back to the legacy envelope would silently write a weaker,
+     passphrase-only file, and the registry still has no vault-sealed file format (an
+     encrypted entry's credential is read from its vault object at launch instead,
+     Self-Hosted-Fleet.md § 3.6.4).
+   - Re-minting into an account the registry records as encrypted at rest (a legacy `.enc`) is
+     **refused** with the remedy (`ah credentials decrypt <account>` to move it to the plaintext
+     launch file by explicit user action, or mint under a new name). A mint never rewrites or
+     removes the legacy file.
+   - **No vault on the device:** the mint still succeeds, because the registry launch file is what
+     `ah agent start --account` reads. The token is then held only in the plaintext
+     `keys/{account}/claude.json` (mode 0600, as `add` does without `--encrypted`), and stderr says
+     that nothing was sealed and that `ah credentials init` creates the vault. No weaker _envelope_
+     is ever written.
+   - Legacy `.enc` credentials already on disk keep reading. Migrating them on first read onto the
+     vault stack is M22 (`test_credentials_are_stored_through_the_ah_vault_stack`).
+
 4. **Launch projection:** when `ah agent start --account` launches Claude Code with a setup-token
    account, Agent Harbor exports `CLAUDE_CODE_OAUTH_TOKEN` and explicitly blanks `ANTHROPIC_API_KEY`
    so a host environment variable cannot shadow the subscription token. For Gemini OAuth accounts,
    Agent Harbor materializes `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json` in the
    managed home.
+
+### CDP-Attached Consent Mint (CM3)
+
+Serves: CRED-AREQ2, CRED-AREQ3.
+
+This is the case where the account owner, present at their own machine, already has a signed-in
+browser profile and wants a `LongLivedIssuedToken` without copying a token by hand. Agent Harbor
+attaches to that profile over the
+[Chrome DevTools Protocol](https://chromedevtools.github.io/devtools-protocol/) and clicks through
+the provider's own CLI-token consent page for the user's own account. It adds no sign-in, no
+credential entry and no bypass of any step-up the provider asks for.
+The driver is `ah_credentials::cdp_mint`, an open module.
+
+**Inputs.** An authenticated profile, one of:
+
+- `--browser-profile <NAME>`: a managed Agent Browser Profile, for example one created by
+  `ah credentials import --from-browser`. Its `browsers/chromium` directory is the browser's
+  user-data directory, and the profile's `.ah-browser.lock` is held for the run.
+- `--profile-dir <DIR>`: a Chromium-family user-data directory. A directory with a live
+  `SingletonLock` (a running browser owns it) is refused rather than shared.
+
+and the consent page's address: `--consent-url <URL>` (env `AH_MINT_CONSENT_URL`). No built-in
+default exists for a real provider until its consent page has been verified live (see
+[Live Verification](#cm3-live-verification)), so a mint without one fails closed.
+
+**Attach.** Agent Harbor starts the Chromium-family browser on that user-data directory with
+`--remote-debugging-port=0` (an ephemeral port that Chromium binds on loopback only; Agent Harbor
+never passes `--remote-debugging-address`), with background networking, sync, component updates and default apps disabled so the browser does nothing but the consent, reads the port and browser endpoint from the
+`DevToolsActivePort` file Chromium writes in the user-data directory (a stale file from an earlier
+run is removed first), and opens one WebSocket to that endpoint. It takes the tab the browser opened itself (`Target.getTargets`; `Target.createTarget` only if there
+is none), attaches with `Target.attachToTarget` (`flatten: true`) and from then on uses only
+`Page.bringToFront`, `Page.navigate`, `Runtime.evaluate` and `Input.dispatchMouseEvent`. It never calls a
+cookie, storage, password or network-inspection method, never reads `Login Data`, and never
+exports a passkey. The browser's stdin, stdout and stderr are null, so a run never touches the
+terminal's modes, and the browser is terminated (`Browser.close`, then kill after a grace period)
+whatever the outcome.
+
+**Drive.** The consent page is driven through a fixed contract of `data-testid` hooks, evaluated
+by one read-only script per poll:
+
+| Hook                     | Meaning                                                                   |
+| ------------------------ | ------------------------------------------------------------------------- |
+| `consent-login-required` | The profile is not signed in (the provider asks for a login).             |
+| `consent-account`        | The page shows a signed-in account (presence only; its text is not read). |
+| `consent-approve`        | The one button that approves the CLI-token grant.                         |
+| `consent-error`          | The provider refused the grant.                                           |
+| `issued-token`           | The element whose text is the issued token.                               |
+
+Steps: navigate to the consent URL; wait until the page is `complete` and is in a recognised
+state; require the final origin to equal the consent URL's origin; require exactly one
+`consent-approve` and at least one `consent-account`; click the approve button's centre with real
+mouse events (`isTrusted`); wait for `issued-token` (or `consent-error`); read that element's text
+only; check it has the provider's token shape (`sk-ant-` followed by at least 13 token characters
+for Claude). The token is held in a redacted, zeroing wrapper, is never logged and never appears
+in an error.
+
+**Fail closed.** Agent Harbor never guesses. Each of these stops the run with a distinct error that
+ends with a manual-paste fallback hint (`ah credentials mint --provider claude --token-stdin`,
+or the CM1 `claude setup-token` flow):
+
+| Condition                                                                                                                 | Error                |
+| ------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| `consent-login-required` shown, or the page left the consent origin                                                       | `NotSignedIn`        |
+| neither a login nor a single approve button plus an account within the timeout, or a token already shown before any click | `UnexpectedPage`     |
+| `consent-error` shown after the click                                                                                     | `ConsentRefused`     |
+| no `issued-token` within the timeout                                                                                      | `NoTokenIssued`      |
+| the token text does not have the provider's token shape                                                                   | `MalformedToken`     |
+| the browser did not start, exited, or the DevTools endpoint did not answer                                                | `Browser`/`Protocol` |
+
+**Capture and seal.** The token is stored exactly as in CM1: a registry account whose credential is
+`CredentialKind::LongLivedIssuedToken` (`keys/{account}/claude.{json,enc}`), then sealed into the
+vault when this device has one.
+
+**Account-uniqueness probe.** Before the token is stored, one request is made with it:
+`POST {probe-base}/v1/messages` (`--probe-url`, env `AH_MINT_PROBE_BASE_URL`; default
+`https://api.anthropic.com`) with `Authorization: Bearer <token>`, `anthropic-version`,
+`anthropic-beta: oauth-2025-04-20` and a one-token Haiku request body. A `200` whose
+`anthropic-organization-id` response header is present proves the token works and names its
+organization. Any other outcome is `ProbeFailed` and the token is not stored. The token is only
+sent to a probe base that is `https`, or `http` on a loopback address. The probe base is
+fixed by the operator's flag or environment alone: nothing the consent page shows can choose it,
+and redirects are not followed (a redirect would carry the `Authorization` header elsewhere).
+Reports show a short
+SHA-256 fingerprint of the organization identifier, never the identifier itself.
+
+#### CM3 live verification
+
+The hermetic mock provider (`ah-cred-test-server`) serves `GET /consent/token` and
+`POST /consent/token` with exactly the hooks above, and answers the probe with the organization of
+the account the token was issued to. That proves the driver, the fail-closed paths and the sealing
+against real Chromium, not the live provider's page. The real consent page's address and DOM are
+verified by the operator on their workstation (the steps are in the M20 milestone) before a real
+provider adapter ships a default consent URL.
+
+### ChatGPT Sign-In: Codex, OpenCode and Amp Compared
+
+Researched 2026-10-23 for the remote LLM proxy's OpenCode and Amp gaps
+([Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G5, G6). Details and sources:
+[OpenCode.md § Credentials](3rd-Party-Agents/OpenCode.md#credentials) (OpenCode 1.19.0) and
+[Amp.md § Credentials](3rd-Party-Agents/Amp.md#credentials) (Amp 0.0.1792022479-ge66e24).
+
+**What Agent Harbor does today for a ChatGPT login.** `ah credentials mint --provider codex`
+runs `codex login` in an isolated `CODEX_HOME` and intercepts `BROWSER`
+([`mint.rs`](../crates/ah-cli/src/credentials/mint.rs)): the authorization-code flow with PKCE
+and Codex's loopback listener on port 1455. `ah_credentials::provider_login::CodexLoginAdapter`
+drives the same flow page by page (identifier, password, consent, code exchange) for automated
+logins. The CM3 consent mint skips `chatgpt`/`codex` pairs: `codex login` has no verified consent
+contract. On the proxy host, `ah_credentials::held` refreshes a held Codex login at
+`https://auth.openai.com/oauth/token` with `CODEX_CLIENT_ID`.
+
+**OpenCode.** OpenCode's ChatGPT sign-in is a port of Codex's, not a different design:
+
+| Aspect           | Codex CLI (`codex-rs/login`)                                                                 | OpenCode 1.19.0 (`plugin/openai/codex.ts`)                                       |
+| ---------------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Client id        | `app_EMoamEEZ73f0CkXaXp7hrann`                                                               | the same                                                                         |
+| Browser flow     | PKCE, `http://localhost:1455/auth/callback`                                                  | the same                                                                         |
+| Authorize extras | `id_token_add_organizations`, `codex_cli_simplified_flow`, `originator=codex_cli_rs`         | the same, `originator=opencode`                                                  |
+| Scopes           | `openid profile email offline_access api.connectors.read api.connectors.invoke`              | `openid profile email offline_access`                                            |
+| Device flow      | `codex login --device-auth`: `/api/accounts/deviceauth/usercode`, `…/token`, `/codex/device` | the same endpoints ("ChatGPT Pro/Plus (headless)")                               |
+| Refresh          | `POST /oauth/token`, the refresh token rotates, reuse revokes the family                     | the same request; the answer's `refresh_token` replaces the stored one           |
+| Account id       | `chatgpt_account_id` claim of the `id_token`                                                 | the same claim (then `organizations[0].id`), from the `id_token` or access token |
+| Stored           | `auth.json` with `id_token`, `access_token`, `refresh_token`, `account_id`                   | `auth.json` `openai`: `refresh`, `access`, `expires`, `accountId`; no `id_token` |
+| Model calls      | `chatgpt.com/backend-api/codex/responses`, `ChatGPT-Account-ID`                              | the same URL, `ChatGPT-Account-Id`                                               |
+
+**Amp.** Nothing to compare: Amp's ChatGPT sign-in happens on Amp's servers
+(`ampcode.com/settings/model-routing?add=chatgpt`). The CLI never holds an OpenAI token, and
+Amp calls OpenAI from its own servers.
+
+**Verdict: what adopting OpenCode's approach would change for Agent Harbor.**
+
+1. **Token handling: nothing to adopt.** The client id, token endpoint and rotation are the ones
+   `ah_credentials::held` already implements for Codex. An OpenCode ChatGPT login is a Codex
+   ChatGPT login in another file layout, so the held-login machinery serves it as it is. Only the
+   layout is new: an import that reads OpenCode's `openai` entry, and a placeholder written in
+   that layout.
+2. **Tokens are interchangeable, but rotation families are not shared.** Any ChatGPT login of this
+   client can serve Codex and OpenCode sessions alike: same bearer, same backend URL, same account
+   header. The proxy therefore presents one held login to both agents' capture sessions (decision
+   Q39 in [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md#decisions)). Each
+   sign-in still starts its own rotation family. Importing an OpenCode login must retire
+   OpenCode's local copy, exactly as importing a Codex `auth.json` must retire Codex's, because
+   both refresh against the same reuse detection. Converting OpenCode to Codex needs the first
+   holder refresh to obtain an `id_token`; Codex to OpenCode needs no network call.
+3. **The device-code variant is worth adopting, for minting on the proxy host.** It is Codex's
+   own `--device-auth`; OpenCode shows that it is the same three HTTP calls from any client. If
+   Agent Harbor issues those calls itself (or runs `codex login --device-auth`), a login can be
+   minted on the holder: no loopback port, no `BROWSER` interception, no PTY. The user confirms
+   the code on any device with a browser. The login is born on the proxy host, so it never needs
+   to be moved and retired. It does not remove the human consent step: the user still signs in
+   to ChatGPT and confirms the code. Automating that confirmation in a signed-in profile (CM3)
+   needs a contract that types the user code, which CM3 does not do today. Codex treats a `404`
+   from `deviceauth/usercode` as "device code login is not enabled", so the browser flow stays
+   the fallback. ☐ Proposed as `ah credentials mint --device-code`, the way a device without a
+   browser mints its own credential in an existing account
+   ([Vault-Account-Credentials-Operations.md § Q85](Vault-Account-Credentials-Operations.md#minting-a-credential-in-an-existing-account-q85)).
 
 ### Syncing Existing Browser Profiles and Batch Multi-Account Onboarding
 
@@ -122,8 +305,10 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
      `metadata.json`). Multiple profiles are never merged into a single `default` profile.
    - Agent Harbor unlocks the browser installation's OS keystore key **once** (e.g., a single
      `"Chrome Safe Storage"` Keychain lookup on macOS) and batch-decrypts cookies + `localStorage`
-     across all selected profiles into portable `SessionBundle`s, sealing each into the vault under
-     `acct/<account>/<provider>:browser-session`.
+     across all selected profiles into portable `SessionBundle`s, sealing each into the vault.
+     _As implemented (M20, confirmed by M21):_ the Safe Storage key is resolved once per process (tested for two profiles of one installation) and the cookies are sealed as
+     the managed profile's `acct/<account>/browser-profile` object; see
+     [Browser-Session-Migration.md](Browser-Session-Migration.md) Path B1.
 3. **Path 2 — Batch Profile-Driven CLI Token Minting (`--mint-tokens`):**
    - A browser session warms web/chat automations immediately, whereas CLI coding agents (`claude`,
      `codex`) run best with a native CLI token (`LongLivedIssuedToken` or `RotatingToken`).
@@ -146,6 +331,26 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
      (`profile.info_cache`) email with a 1-token Haiku inference probe and records the returned
      `anthropic-organization-id` response header to confirm that each profile minted a distinct,
      working subscription token before sealing it into the vault alongside the `SessionBundle`.
+   - **As implemented (M20 chunk 3).** `--mint-tokens` runs the
+     [CDP-attached consent mint](#cdp-attached-consent-mint-cm3) once per newly imported
+     `(profile, provider)` pair, strictly one after another, each in that pair's own managed Agent
+     Browser Profile (one browser process per profile, ended before the next starts; no profile's
+     cookies, tab or lock is ever shared). It covers `claude`. A `chatgpt`/`codex` pair is reported
+     `skipped` (`codex login` has no verified consent contract yet; run `ah credentials mint
+--provider codex`). The minted token becomes its own registry account `<slug>-token` (agent
+     `claude`, `LongLivedIssuedToken`, `browser_profile` linking to the profile), so the imported
+     `BrowserSession` account `<slug>` is never overwritten. Tokens are sealed in one vault unlock
+     after the batch.
+   - **Probe and duplicates.** Each token is probed before it is stored (see the probe above). If
+     two pairs of the same provider in one run report the same organization, the later one is
+     `duplicate-org`: its token is discarded, not stored, and the outcome names the first account
+     (`duplicateOf`). Two profiles signed into the same subscription therefore yield one token
+     account, not two. A pair whose consent page is in an unexpected state, whose profile is not
+     signed in, or whose probe fails is `failed` with the CM3 error and its manual fallback; the
+     other pairs still run.
+   - **Terminal state.** The CDP path starts no interactive CLI and allocates no PTY, and the
+     browser's standard streams are null, so no terminal mode (including CSI-u keyboard mode) can be
+     left changed. The `claude setup-token` PTY path of CM1 keeps its own handling.
 4. **Path 3 — Batch Hard-Credential Enrollment (`--setup-email-forwarding`):**
    - When a profile also holds an active web-mail session for that account, Agent Harbor can chain
      directly into automated email magic-link forwarding setup across all selected profiles (see
@@ -155,6 +360,114 @@ Harbor provides a first-class multi-profile browser-to-vault pipeline
      `ah credentials import --from-browser --refresh` re-reads the linked `sourceBrowserProfile` for
      every browser-backed account, refreshes the sealed `SessionBundle`s (and optionally re-mints
      expiring CLI tokens), and pushes the updated soft credentials to the fleet.
+
+### Browser Scan (`ah credentials scan --browsers`)
+
+Serves: CRED-AREQ9.
+
+The scan is the read-only discovery step that precedes any import. It tells the developer which of
+their personal browser profiles hold which provider sessions, so they can choose what to import. It
+reads metadata only, and it is safe to run while the browsers are open.
+
+**What the scan never does.** These are guarantees, each covered by a test:
+
+- It never opens a browser's saved-password or key store: Chromium `Login Data` /
+  `Login Data For Account`, Firefox `logins.json`, `key4.db` and `signons.sqlite`. Agent Harbor
+  never reads saved passwords and never exports existing passkeys, in the scan or in any later
+  import step.
+- It never reads a cookie value. The cookie queries select only the host, the name and the expiry
+  columns (`host_key`, `name`, `expires_utc` on Chromium; `host`, `name`, `expiry` on Firefox), so no
+  `value` or `encrypted_value` byte leaves SQLite. Consequently it never decrypts a cookie and never
+  asks the OS keystore for the browser's key (no Keychain prompt on macOS, no Secret Service or
+  KWallet lookup on Linux, no DPAPI call on Windows). Unlocking the keystore is the import step's
+  job ([Browser-Session-Migration.md § Collector B](Browser-Session-Migration.md#collector-b--personal-browser-profiles-single-or-batch-import)).
+- It never creates, deletes or rewrites a file in a browser directory. Cookie stores are opened
+  read-only through the untrusted-database hardening (`ah-foreign-sqlite`). The only shared state
+  it touches is SQLite's own reader protocol: while a browser is running with a WAL-mode store, the
+  read-only connection takes its read lock in that browser's existing `-shm` index, as every reader
+  of the database does.
+- It does not read Firefox `signedInUser.json`, which holds Firefox Account session tokens.
+
+A cookie store is first opened as a consistent read-only connection. When a running browser's lock
+prevents that (Chromium keeps its cookie database in exclusive locking mode), the main database
+file is read as an `immutable=1` snapshot instead, which takes no lock and ignores the `-wal` file,
+so a session established moments ago may not show until the browser checkpoints it. A WAL-mode
+store whose `-wal` or `-shm` file is absent (Firefox's `cookies.sqlite` once Firefox has closed) is
+read as an `immutable=1` snapshot from the start, because a read-only connection would create the
+missing files (<https://www.sqlite.org/wal.html#readonly>); with no `-wal` file there is nothing
+newer than the main file to miss.
+
+**Where it looks.** The scan resolves each browser's user-data directory from the per-OS location
+conventions below. `--browser-home <DIR>` (or the `AH_PERSONAL_BROWSER_HOME` environment variable;
+the flag wins) replaces the user's home directory for this resolution: every location is then taken
+relative to `<DIR>` (`<DIR>/.config`, `<DIR>/Library/Application Support`, `<DIR>/AppData/Local`,
+`<DIR>/AppData/Roaming`), and `XDG_CONFIG_HOME`, `LOCALAPPDATA` and `APPDATA` are ignored. Tests
+use it to scan fixture trees; operators can use it to scan a copied or mounted home.
+
+| Browser (`id`)          | Linux (`$XDG_CONFIG_HOME` defaults to `~/.config`)                                                                | macOS (`~/Library/Application Support/…`) | Windows                                                |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------- | ------------------------------------------------------ |
+| Chrome (`chrome`)       | `$XDG_CONFIG_HOME/google-chrome`, `~/.var/app/com.google.Chrome/config/google-chrome`                             | `Google/Chrome`                           | `%LOCALAPPDATA%\Google\Chrome\User Data`               |
+| Chromium (`chromium`)   | `$XDG_CONFIG_HOME/chromium`, `~/snap/chromium/common/chromium`                                                    | `Chromium`                                | `%LOCALAPPDATA%\Chromium\User Data`                    |
+| Edge (`edge`)           | `$XDG_CONFIG_HOME/microsoft-edge`                                                                                 | `Microsoft Edge`                          | `%LOCALAPPDATA%\Microsoft\Edge\User Data`              |
+| Brave (`brave`)         | `$XDG_CONFIG_HOME/BraveSoftware/Brave-Browser`                                                                    | `BraveSoftware/Brave-Browser`             | `%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data` |
+| Arc (`arc`)             | —                                                                                                                 | `Arc/User Data`                           | —                                                      |
+| Opera (`opera`)         | `$XDG_CONFIG_HOME/opera`                                                                                          | `com.operasoftware.Opera`                 | `%APPDATA%\Opera Software\Opera Stable`                |
+| Vivaldi (`vivaldi`)     | `$XDG_CONFIG_HOME/vivaldi`                                                                                        | `Vivaldi`                                 | `%LOCALAPPDATA%\Vivaldi\User Data`                     |
+| Firefox (`firefox`)     | `~/.mozilla/firefox`, `~/snap/firefox/common/.mozilla/firefox`, `~/.var/app/org.mozilla.firefox/.mozilla/firefox` | `Firefox`                                 | `%APPDATA%\Mozilla\Firefox`                            |
+| LibreWolf (`librewolf`) | `~/.librewolf`                                                                                                    | `librewolf`                               | `%APPDATA%\librewolf`                                  |
+
+A browser is reported when its directory exists and holds at least one profile with a cookie store
+(Chromium `Network/Cookies` or legacy `Cookies`; Firefox `cookies.sqlite`). Safari is not scanned
+yet: its `Cookies.binarycookies` store needs Full Disk Access and a separate parser (Planned).
+
+**Profile identity.**
+
+- _Chromium family:_ the profile directories are `Default` and `Profile N`. The display name and
+  signed-in email come from `Local State` → `profile.info_cache.<dir>` (`name`, `user_name`), falling
+  back to the profile's `Preferences` → `profile.name` and the first `account_info[].email`. Every
+  distinct `account_info[].email` is reported as an account email. `Default` is the default profile.
+- _Firefox family:_ profiles come from `profiles.ini` sections `[ProfileN]` (`Name`, `Path`,
+  `IsRelative`, `Default`). The default profile is the one an `[Install…]` section names with
+  `Default=<path>` (Firefox 67+), or, when no such section exists, the one marked `Default=1`. A profile whose path resolves outside the browser directory is ignored. The display
+  name is `Name`. The signed-in Firefox Account email is the `services.sync.username` preference in
+  the profile's `prefs.js` when present.
+
+A missing, unreadable, oversized (over 32 MiB) or malformed `Local State`, `Preferences`,
+`profiles.ini`, `prefs.js` or cookie store never aborts the scan: the affected field is left empty
+and a human-readable note is added to that profile's (or browser's) `issues`.
+
+**Session detection.** For each profile the scan reads the cookie metadata and matches it against
+the service signatures below. A cookie matches a service when its host equals one of the service's
+domains or is a subdomain of one, and its name is one of the service's session-cookie names (a
+trailing `*` is a prefix match). A service is reported when at least _min_ distinct matching names
+are present. Its `state` is `active` when at least _min_ of those cookies are unexpired (a cookie
+without an expiry is a browser-session cookie and counts as unexpired) and `expired` otherwise.
+Services whose session-cookie names are not known match any cookie on their mail host and report
+`confidence: host-cookies` instead of `session-cookie`; such a row is a hint, not proof of a login.
+
+| Service (`id`) | Category    | Domains                                                                             | Session-cookie names (_min_)                                                       |
+| -------------- | ----------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `claude`       | ai-provider | `claude.ai`, `claude.com`                                                           | `sessionKey` (1)                                                                   |
+| `chatgpt`      | ai-provider | `chatgpt.com`, `openai.com`                                                         | `__Secure-next-auth.session-token`, `…session-token.0`, `….1` (1)                  |
+| `cursor`       | ai-provider | `cursor.com`                                                                        | `WorkosCursorSessionToken` (1)                                                     |
+| `gemini`       | ai-provider | `google.com`                                                                        | `SID`, `__Secure-1PSID`, `__Secure-3PSID`, `HSID`, `SSID`, `APISID`, `SAPISID` (2) |
+| `grok`         | ai-provider | `grok.com`, `x.com`                                                                 | `sso`, `sso-rw`, `auth_token` (1)                                                  |
+| `gmail`        | webmail     | `mail.google.com`                                                                   | `OSID`, `__Secure-OSID` (1)                                                        |
+| `outlook`      | webmail     | `outlook.office.com`, `outlook.office365.com`, `outlook.live.com`, `login.live.com` | `DefaultAnchorMailbox`, `MSPAuth`, `MSPProf`, `WLSSC`, `__Host-MSAAUTH` (2)        |
+| `yahoo`        | webmail     | `yahoo.com`                                                                         | `T`, `Y`, `A3` (2)                                                                 |
+| `proton`       | webmail     | `proton.me`                                                                         | `AUTH-*` (1)                                                                       |
+| `icloud`       | webmail     | `icloud.com`                                                                        | `X-APPLE-WEBAUTH-TOKEN`, `X-APPLE-WEBAUTH-USER` (1)                                |
+| `fastmail`     | webmail     | `app.fastmail.com`                                                                  | any cookie (host-cookies)                                                          |
+| `zoho`         | webmail     | `mail.zoho.com`, `mail.zoho.eu`                                                     | any cookie (host-cookies)                                                          |
+
+Each detected service also carries the session's migratability as the
+[`SessionBundle`](Browser-Session-Migration.md) migration policy classifies the matched hosts and
+cookie names (`detect_migratability` with the default `DeviceBoundPolicy`): Google-hosted sessions
+(`gemini`, `gmail`) are `device-bound`, the others `migratable` unless a cookie name carries a
+DBSC/device-bound marker. Cookie _names_ are reported; cookie values never are.
+
+The output format (human table and the `ah-browser-scan/v1` JSON document) is specified in
+[CLI/credentials.md § ah credentials scan](CLI/credentials.md#ah-credentials-scan).
 
 ## Registry ⇄ Vault Bridge and Cross-Executor Sync
 
@@ -187,15 +500,202 @@ Two local stores hold credentials on a device:
   since the last sync is preserved unless the pulled object is fresher (`last_refresh` → expiry →
   mtime).
 
+### Deleting an account across devices
+
+Removing an account on one device must remove it on the others, and no device
+may bring it back. A removal that only deleted the local registry entry would
+leave the sealed object in the vault and on the relay, and the next pull on any
+device (or the same one) would write the account back. So `ah credentials remove
+<ACCOUNT>` of an account this vault has sealed replaces the account's object
+(`object_id(account, agent)`) with a **deletion tombstone**:
+
+- **Format.** The same `ah-registry-credential/v1` envelope as a credential,
+  with `tombstone: true`, `credential: null`, no `holder`, the account metadata
+  (name, agent, aliases, kind; no secret) and `deleted_at` (RFC 3339, the
+  removal time on the removing device); `last_refresh` is `deleted_at`. It is
+  sealed under the UMK like any object, so the relay sees ciphertext and cannot
+  tell a tombstone from a credential. A holder tombstone
+  ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)) is a different tombstone (it has a
+  `holder`, no `deleted_at`), and a removal never overwrites one: custody
+  outranks a removal.
+- **Which removals get one.** Only an account the vault already sealed (an object
+  under its id, or one the sync ledger knows). An account the sync policy never
+  sealed (a rotating login not opted in, a refused device-bound session) has
+  nothing to propagate: `remove` reports `not-synced` and seals nothing. A
+  skipped or refused credential in a push or pull report never becomes a
+  tombstone, a removal, or a deletion. The report of `remove` (`--json`
+  `vault_removal`) is `tombstoned`, `not-synced`, `pending` or `holder-kept`.
+- **A locked vault.** If the vault cannot be unlocked without a prompt, the
+  removal is written to `pending-removals.json` in the credentials directory
+  (registry metadata and the removal time, no credential) and sealed by the next
+  unlocked `push`, `sync` or background pass; a name re-added in the meantime
+  drops the pending entry.
+- **Applying one.** A pull (and the daemon's background pass) that installs a
+  deletion tombstone removes the local registry entry and its key files and
+  reports the credential `removed`. The local entry is kept instead when it is
+  held by the LLM proxy or retired (custody), or was **created after** the
+  removal (`created > deleted_at`: the operator re-added the name here), which
+  is reported `kept-local`. No local entry is already the outcome (`unchanged`).
+- **Conflicts.** `ah-vault-sync-client`'s resolver lets a deletion tombstone win
+  against any copy of the account created before `deleted_at`, however fresh
+  that copy's refresh; a copy created after it wins. A stale device that pushes
+  a copy it never saw removed therefore receives the tombstone.
+- **The push reconcile.** `push` never seals a registry entry over a deletion
+  tombstone when the entry was created before the removal (a restored backup, a
+  device that has not pulled): it is skipped with "removed on another device"
+  and a `pull` retires it. Re-adding the name (`mint`, `add`, `import`) creates
+  a new account whose seal supersedes the tombstone at the next version.
+- **Clocks.** `deleted_at` is the removing device's clock and `account.created` is
+  the clock of the device that created the account; the rules above compare the
+  two. A device whose clock is wrong by more than the age of the account (or by
+  more than the time between a removal and a re-add) can therefore make a
+  removal lose against a stale copy, or a re-created account lose against the
+  tombstone. Both are recoverable by hand (`remove` again, or re-add the name)
+  and neither exposes a credential; a logical clock per account is the follow-up
+  that removes the dependency.
+- **Retention.** A tombstone is kept for as long as its object is: nothing
+  expires it automatically. A device offline for longer than any expiry would
+  otherwise resurrect the account, and a tombstone is a few hundred bytes.
+  Re-adding the name replaces it; there is no garbage collection yet (tracked as
+  a follow-up with a per-device acknowledgement).
+
 ### Sync Policy by Credential Tier
 
-| Credential / Factor Kind                           | Tier      | Default Sync Behavior                 | Rationale & Invariants                                                                                                                                                                                             |
-| -------------------------------------------------- | --------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `LongLivedIssuedToken`, `StaticKey`                | Soft      | **Synced by default**                 | Stateless across machines; gives every executor immediate warm CLI launch with no refresh-token rotation conflict.                                                                                                 |
-| `BrowserSession` (`SessionBundle`, `Migratable`)   | Soft      | **Synced by default**                 | Portable cookies + `localStorage` + `IndexedDB` + `Fingerprint` ([Browser-Session-Migration.md](Browser-Session-Migration.md)); warms target browser profiles so web/chat sessions start without a login ceremony. |
-| `RotatingToken` (Codex `auth.json`, OAuth refresh) | Soft      | **Opt-in (`--include-rotating`)**     | Synced when minted/added/imported on a vault-enrolled device or pushed with `--include-rotating`. Prints `rotating_credential_warning` advising single-executor active use (workstation mint → server handoff).    |
-| `Totp`, `SoftTokenCredential`, `InboundAddress`    | Soft/Hard | **Synced by default (when enrolled)** | Hard renewal factors (`SecretTier::TwoFactor`) enabling any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                            |
-| `BrowserSession` (`SessionBundle`, `DeviceBound`)  | Soft      | **Structurally excluded (refused)**   | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                    |
+| Credential / Factor Kind                               | Tier      | Default Sync Behavior                    | Rationale & Invariants                                                                                                                                                                                                                                                |
+| ------------------------------------------------------ | --------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LongLivedIssuedToken`, `StaticKey`                    | Soft      | **Synced by default**                    | Stateless across machines; gives every executor immediate warm CLI launch with no refresh-token rotation conflict.                                                                                                                                                    |
+| `BrowserSession` (`SessionBundle`, `Migratable`)       | Soft      | **Synced by default**                    | Portable cookies + `localStorage` + `IndexedDB` + `Fingerprint` ([Browser-Session-Migration.md](Browser-Session-Migration.md)); warms target browser profiles so web/chat sessions start without a login ceremony.                                                    |
+| `RotatingToken` (Codex `auth.json`, Claude/Grok OAuth) | Soft      | **Handover only** (`--include-rotating`) | Never sealed for every device, whether imported, minted or added (Q59, below). `push --include-rotating` hands one over to the LLM proxy host and refuses it without one (Q50). `mint`, `add` and `import` print `rotating_credential_warning` (single-executor use). |
+| `Totp`, `SoftTokenCredential`, `InboundAddress`        | Soft/Hard | **Synced by default (when enrolled)**    | Hard renewal factors (`SecretTier::TwoFactor`) enabling any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                                                                               |
+| `BrowserSession` (`SessionBundle`, `DeviceBound`)      | Soft      | **Structurally excluded (refused)**      | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                                                                       |
+
+**Enforcement and reporting (M21, ✓).** The table is enforced in code
+([`sync_policy.rs`](../crates/ah-cli/src/credentials/sync_policy.rs),
+[`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs)), not left to the caller:
+
+- **Device-bound sessions are refused structurally, on both sides.** A managed browser profile
+  (the `acct/<name>/browser-profile` object that `import --from-browser` seals, or any profile an
+  operator or agent built) whose cookies fall under the device-bound rule — the same rule the
+  scan, the import planner and `plan_migration` apply (`detect_migratability` with the default
+  `DeviceBoundPolicy`: Google hosts and `login.microsoftonline.com` are DBSC default-on, and any
+  cookie carrying a DBSC / device-bound marker) — is **not sealed** by `push` and is **not
+  materialized** by `pull`, whatever objects a relay or an older device delivers. No flag lifts
+  it (`--include-rotating` does not). The jar is refused as a whole, because a bound session
+  cannot authenticate on another host and shipping the rest of it would make the target browser
+  fail in confusing ways instead of asking for a sign-in. Consequence: a profile signed in to a provider through Google or Microsoft
+  single sign-on holds device-bound cookies and does not sync at all; dropping only those cookies
+  would leave a session the provider rejects, and `plan_migration` already refuses a bound bundle
+  whole. The operator is told so (the message names the first bound cookie and the remedy: sign in
+  on the target, or use a provider-issued token from `ah credentials mint`). A registry login of kind
+  `browser-session` whose payload carries a device-bound cookie jar is refused the same way. The
+  refusal records the dropped items (`kind`, cookie name or origin, reason; never a value; at most
+  20, then a summary item) and is reported as `refused`, not `skipped`: it is the policy working,
+  so it does not make `push` exit non-zero.
+- **Rotating tokens** are never sealed for every device (Q59, below); every skip and refusal
+  names its reason, and `mint`, `add` and `import` print the concurrent-use warning.
+- **Enrolled hard factors sync by default** (`ah credentials 2fa add-totp|add-passkey`): each
+  factor of an account is sealed as its own `ah-factor-credential/v1` object
+  `acct/<account>/2fa-<label>` carrying the factor's metadata and its decrypted secret (a TOTP
+  seed or the soft-passkey private key) under the UMK, and `pull` re-encrypts it into the target's
+  factor store (`keys/<account>/two-factor/`) under the target's passphrase. The factor store is
+  encrypted under the passphrase itself, so an OS-keystore unlock cannot read it: without a
+  passphrase the factors are reported `skipped` with that reason. A `local_only` factor (the
+  IMAP-read app password) is never exported. A pulled factor replaces a local one of the same
+  label only when it was enrolled later; a local `local_only` factor is never replaced. Every
+  decryption on the push side emits the mandatory `two_factor_secret_decrypted` audit event
+  (target `ah_audit`).
+- **One outcome per credential.** A `push` / `pull` pass reports, for every credential it
+  looked at, its tier (`long-lived-issued-token`, `rotating-token`, `browser-session`,
+  `hard-factor:<kind>`, `static-key`, ...), what happened (`synced`, `unchanged`, `materialized`,
+  `kept-local`, `removed`, `skipped`, `refused`) and why, plus the dropped items of a refusal — see
+  [CLI/credentials.md](CLI/credentials.md#ah-credentials-sync--push--pull).
+- **Browser sessions travel inside the managed-profile object.** The dedicated
+  `acct/<account>/<provider>:browser-session` `SessionBundle` object that earlier drafts named is
+  **not** produced: the managed-profile object already carries the decrypted session cookies, is
+  already reconciled by `push` / `pull` and gives the target an Agent Browser Profile it can launch
+  with. `localStorage` / fingerprint capture, if it lands, extends that object's envelope
+  (`ah-browser-profile-session/v1`) rather than adding a second object per pair.
+
+**Held logins (✓).** A rotating login that a remote LLM proxy host holds
+(taken into custody by `add`/`import` on the proxy's credential store, or handed over by `push`
+and taken by `pull` there) is never synced: `push` skips it with or without `--include-rotating`
+and refuses an account the server's proxy registration lists in `held_accounts` (matched within
+the proxy's own vault only); its vault object
+is a holder tombstone (envelope metadata and holder record, no credential); `pull` never
+materializes it and retires local copies when it sees the tombstone. Moving a login from a device
+to the proxy host (`push`, when the server's proxy registration names a proxy store of the same
+vault) uses a **handover object** sealed to the proxy host's device key
+(`ah_vault_crypto::wrap::wrap_to_recipient`) around an object sealed under the UMK, so only that
+device can open it and only a device of the vault can write it
+([Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins](Remote-LLM-Proxy-Held-Login-Custody.md#sync-of-held-logins)).
+
+**Importing a rotating login (✓).** `ah credentials import <agent>` copies an agent's own
+interactive login into Agent Harbor. That act does not say "fan this token out to every
+executor", so an import is never an implicit opt-in:
+
+- When the imported payload carries a non-empty refresh token anywhere in it
+  (`CredentialKind::classify_deep`, which also sees nested tokens such as Grok's
+  `<issuer>::<client>.refresh_token` and Codex's `tokens.refresh_token`) **and the provider
+  rotates refresh tokens**, the account is recorded with `credential_kind = rotating-token`.
+  The provider decides, not the presence of the token: one table
+  (`RefreshTokenSemantics::of`, see
+  [Credential-Automation.md](Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy))
+  lists Google (agy/Antigravity, Gemini CLI) as reusable and every other provider, including
+  Codex, Claude Code's interactive login and `grok login`, as rotating. A payload whose top
+  level carries session cookies is recorded as `browser-session` and is treated the same way.
+- A Google login (agy's `token.refresh_token`, Gemini's `oauth_creds.json.refresh_token`) is
+  not rotating: Google refresh tokens are not replaced on refresh and stay valid until revoked
+  or unused for six months
+  ([Google: Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)).
+  It keeps an unrecorded kind like any other shareable import, is sealed at import on a
+  vault-enrolled device without the rotating warning, and a plain `push` uploads it. An
+  account recorded `rotating-token` by an earlier release keeps that kind until it is removed
+  and imported again.
+- Such an account is **not sealed into the vault at import**, even on a vault-enrolled
+  device. The import prints `rotating_credential_warning` and a note that the account stays
+  on this device unless `ah credentials push --include-rotating` hands it over to the LLM
+  proxy host of the vault.
+- `push` (and `sync --push`) without `--include-rotating` skips it with "rotating login
+  kept on this device". With
+  `--include-rotating` it is handed over to the LLM proxy host when the server's proxy
+  registration names one of this vault and the proxy can hold it; otherwise it is refused
+  (`refused`, `rotating_login_has_no_custodian`): nothing is sealed or uploaded, because a
+  rotating login sealed under the UMK reaches every device of the vault, and two holders of
+  one refresh token invalidate each other
+  ([Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins](Remote-LLM-Proxy-Held-Login-Custody.md#sync-of-held-logins),
+  Q50). Before Q50 it was sealed and uploaded with the warning.
+- Other imported payloads keep an unrecorded kind and are sealed at import as before.
+
+**Minting or adding a rotating login (✓).** `mint` and `add` acquire a credential for Agent
+Harbor. A minted long-lived token (Claude `setup-token`, `long-lived-issued-token`) and every
+other shareable login are sealed at once on a vault-enrolled device and synced by default. A
+rotating credential produced by `mint` (for example `codex login`) or by `add` is **never
+sealed for every device**, on any store (decision Q59 of
+[Remote-LLM-Proxy.md](Remote-LLM-Proxy.md#decisions)): it stays on the device that signed in,
+exactly like an import, because every object sealed under the UMK can be opened by every
+device of the vault, and two holders of one rotating refresh token invalidate each other.
+
+- `add` classifies the acquired payload exactly as `import` does (`classify_deep`) and records
+  `credential_kind = rotating-token` (or `browser-session`); other payloads keep an
+  unrecorded kind.
+- `mint` and `add` print a note that the login is stored on this device only, and
+  `rotating_credential_warning`; `add --json` reports `vault_object: null` for it.
+- `push` skips it ("kept on this device"); `--include-rotating` hands it over to the LLM
+  proxy host of the vault, its single custodian, and refuses it without one (Q50). On the
+  proxy's own credential store `add` and `mint` take custody instead, as `import` does
+  ([Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md)).
+- `ah credentials share` refuses it (`single_holder_login_not_distributed`, Remote-LLM-Proxy
+  Q61): every member of the team would hold the refresh token.
+- A device that needs a rotating login signs in there itself (its own lineage, the
+  per-executor rule of [Credential-Automation.md](Credential-Automation.md)).
+- Copies sealed for every device before Q59 (by `add`, `mint` or an older release) are
+  inert (Q60): no `push` uploads them again (they are reported under `withheld`), no `pull`
+  materializes them (`refused`, `single_holder_login_not_distributed`), and a plain `push`
+  from the device that has the login hands it over when there is a custodian.
+
+Before Q59, `add` and `mint` sealed a rotating login at once on a vault-enrolled device, so
+the next plain `push` gave every device a copy (gap G15 of
+[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)).
 
 ### Open-Server Blind Relay
 
@@ -237,15 +737,27 @@ credentials work for real agent and browser-chat sessions:
      cross-host vault transfer and authenticate immediately on the remote Linux host.
 3. **Cached soft-credential CI gate (Tier 2a):**
    - In CI (`M15`, `crates/ah-cred-test-server/test-accounts.toml`), cached soft credentials
-     (`soft_secret_refs`: `LongLivedIssuedToken`, `StaticKey`, opt-in `RotatingToken`, and
-     `*-browser-session` `SessionBundle`s) are decoupled from `hard_secret_refs` (`*-totp-seed`,
+     (`soft_secret_refs`: `LongLivedIssuedToken`, `StaticKey`, opt-in `RotatingToken` (minted on the target only), and
+     `*-browser-session` `SessionBundle`s) are decoupled from `hard_secret_refs` (`*-password`, `*-totp-seed`,
      soft-passkeys, email magic-link channels).
+   - A rotating lineage (`*-consumer-lineage`) is never propagated (Q59): the gate asserts
+     that no object of it reaches the relay and mints it on the target executor, its single
+     holder, with `ah credentials mint --from-stdin`.
    - The Tier-2a CI gate (`e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask`) seals
      cached soft credentials on a source host/vault, pushes and pulls them through the blind relay to
      a target executor environment with no hard credentials mounted, and verifies live execution via
      `ah ask` / authenticated probes. This continuously tests soft-credential consumption and
      cross-host propagation while minimizing hard-credential exposure and full-login rate-limit
-     pressure.
+     pressure. It drives the real `ah credentials push` / `pull` against an in-process OSS
+     `ah-rest-server` blind relay, so the relay only ever holds opaque ciphertext (CM4). The test
+     asserts that no stored relay object contains any credential value.
+   - Its hermetic counterpart
+     (`e2e_hermetic_cached_soft_credentials_propagate_without_login_ceremony`, run on every PR)
+     drives the same pipeline over invented soft credentials accepted by `ah-cred-test-server`.
+     Both tests live in
+     [`e2e_live_soft_credentials_m15.rs`](../crates/ah-cli/tests/e2e_live_soft_credentials_m15.rs);
+     [Credential-Automation.md](Credential-Automation.md) §Testing Strategy (Tier 2a) has the gate
+     and probe contract.
 
 ## Hard Credential: Claude Magic-Link Email Channel
 
@@ -255,7 +767,12 @@ When a developer opts into unattended renewal (`LoginAutonomy::StoredFactors` / 
 Anthropic account, the hard credential is the **email magic-link channel**
 (`email_link::InboundAddress`): when the ~1-year `setup-token` or browser session expires, Agent
 Harbor drives the Claude login and consumes the magic-link or one-time code delivered to that
-channel ([Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)).
+channel ([Email-Login-Link-Forwarding.md](Email-Login-Link-Forwarding.md)). The driver that does
+this, signing the account's Agent Browser Profile in to claude.ai through the login mailbox or the
+IMAP-read inbox (`ah credentials email-forwarding login`, and the login-acquisition orchestrator's
+unattended email step), is specified in
+[Email-Login-Link-Forwarding.md § Claude Email-Login Driver (CM5)](Email-Login-Link-Forwarding.md#claude-email-login-driver-cm5)
+(◐ hermetic, 2026-10-22; the run against claude.ai is pending).
 
 ### Least-Privilege Mail Ingress and Two-Tier Automated Setup
 
@@ -284,9 +801,19 @@ automates the forwarding configuration using two complementary tiers (specified 
    - **Google Workspace with domain-wide delegation:** zero-touch REST API setup via
      `forwardingAddresses.create(<inbound>)` + `ForwardingSetupSession` auto-confirm +
      `filters.create`.
-   - **Outlook / Microsoft 365, Fastmail, Proton Mail, Yahoo, Zoho, and iCloud:** shipped
-     `ah browser` and API (Microsoft Graph / Fastmail Sieve) playbooks paired with
-     `ForwardingSetupSession` auto-confirmation.
+   - **Outlook / Microsoft 365, Yahoo Mail, Fastmail and Proton Mail** (the rest of the M23 Tier-1
+     set), then Zoho and iCloud: shipped `ah browser` and API (Microsoft Graph / Fastmail JMAP
+     Sieve) playbooks paired with `ForwardingSetupSession` auto-confirmation. Yahoo Mail's
+     documented forwarding is mailbox-wide and needs Yahoo Mail Plus; its playbook configures
+     forwarding only when the account's filters can forward per sender, and otherwise stops and
+     offers the fallbacks below.
+   - Every playbook follows one contract (typed idempotent steps, a first-class "pause for human
+     step-up and resume" step, a mandatory visible window outside hermetic tests, and a final
+     scope and delivery verification step):
+     [Email-Login-Link-Forwarding.md § 4 Tier-1 Playbook Contract](Email-Login-Link-Forwarding.md#4-tier-1-playbook-contract-cm5).
+     Part A (2026-10-20) implements the framework and the Gmail and Workspace playbooks. The CLI
+     runs their API paths; the settings-UI path runs only against hermetic mocks until the
+     visible-window browser backend lands.
 3. **Tier 2 — Agent-Driven Interactive Setup (Universal Fallback via `ah browser` and
    `ah desktop`):**
    - For any email provider without a Tier-1 playbook (custom corporate web-mail, self-hosted
@@ -298,6 +825,10 @@ automates the forwarding configuration using two complementary tiers (specified 
      `ForwardingSetupSession`, and verifies that the resulting filter is strictly sender-scoped
      before marking the channel `Verified`.
 4. **Fallbacks:**
+   - **Manual relay** when no sender-scoped rule is possible (Yahoo without a per-sender forward
+     action, a tenant that blocks external forwarding):
+     `ah credentials email-forwarding receive --reveal` or the `LoginRequest` code prompt.
+     Mailbox-wide forwarding is never a fallback.
    - **Manual forwarding rule:** the developer creates the `from:mail.anthropic.com → <inbound>`
      filter by hand while `ForwardingSetupSession` still auto-confirms the target address.
    - **Opt-in IMAP read (`ImapEmailSource`):** offered only as an explicit, non-default fallback
@@ -320,21 +851,28 @@ Tracked in
 [`milestones/Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org)
 and [`milestones/2026-10-13-Self-Hosted-Fleet.milestones.org`](../milestones/2026-10-13-Self-Hosted-Fleet.milestones.org):
 
-- ☐ **M20 (CM3)**: Multi-profile personal browser discovery (`Local State` / `Preferences` display
-  names, emails, and co-located web-mail sessions), 1:1 account + `SessionBundle` vault sealing,
+- ☐ **M20 (CM3)**: 1:1 account + `SessionBundle` vault sealing from the profiles the scan finds,
   batch profile-driven CLI token minting (`claude setup-token`, `codex login`), and convergence onto
   the `ah-vault` XChaCha20-Poly1305 stack (M22).
-- ☐ **AH-M14**: Daemon background vault-sync materialization into the local registry, reading
-  encrypted-at-rest registry accounts in `ah agent start`, and deletion tombstones.
-- ☐ **M23 (CM5 broker wiring; Inbound Email M3B)**: the production login-mailbox entry point that
-  registers, rotates and revokes an account's inbound login address, opens pending logins when a
-  re-login starts and resolves them through `EmailLinkAuthenticator` over the shared login
-  mailboxes — owner-scoped `/api/v1/login-mailboxes` routes and `ah credentials email-forwarding
-setup|status|rotate|revoke|receive`. Draft awaiting review:
+- ☐ **Safari in the browser scan**: parse `Cookies.binarycookies` (Full Disk Access) so Safari
+  sessions appear in `ah credentials scan --browsers`.
+- ✓ **AH-M14 (Self-Hosted-Fleet M7)**: Daemon background vault-sync materialization into the local
+  registry, reading encrypted-at-rest registry accounts in `ah agent start` through the unlocked
+  vault, and deletion tombstones ([Self-Hosted-Fleet.md § 3.6](Self-Hosted-Fleet.md#36-credentials-on-every-executor)).
+- ✓ **M23 (CM5 broker wiring; Inbound Email M3B, 2026-10-18)**: the production login-mailbox
+  entry point that registers, rotates and revokes an account's inbound login address, opens
+  pending logins when a re-login starts and resolves them through `EmailLinkAuthenticator` over the
+  shared login mailboxes — owner-scoped `/api/v1/login-mailboxes` routes, `ah credentials
+email-forwarding setup|status|rotate|revoke|receive`, revocation by `ah credentials remove`, and
+  the `LoginMailChannel` seam (`RestLoginMailChannel` in `ah-cli`) that the email-class login driver
+  drives. Production `login-<token>` mail is consumed instead of dropped as
+  `unknown_login_address` once a mailbox is set up and a login opened. Calling the seam from the
+  live Claude web login remains part of CM5:
   [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point).
 - ☐ **M23 (CM4 / CM5)**: Email-Channel inbound webhook/IMAP bridge replacing the test-double
   `InboundEmailSource`, `ForwardingSetupSession` auto-confirmation, Tier-1 deterministic forwarding
-  playbooks (Gmail browser+API, Workspace API, Outlook/M365, Fastmail, Proton Mail), and Tier-2
+  playbooks (Gmail browser+API and Workspace API: framework and playbooks done in part A,
+  2026-10-20; Outlook/M365, Yahoo Mail, Fastmail, Proton Mail: parts B and C), and Tier-2
   interactive agent-driven `ah browser` / `ah desktop` setup.
 - ☐ **M24 (CM6)**: `LoginRequest` overdue `expiresAt` sweeper and WebUI resume guard.
 
@@ -345,6 +883,13 @@ setup|status|rotate|revoke|receive`. Draft awaiting review:
 - [`crates/ah-cli/src/credentials/mint.rs`](../crates/ah-cli/src/credentials/mint.rs):
   `ah credentials mint` for `claude` (`claude setup-token`), `codex` (`codex login`), and `gemini`
   (Google OAuth), plus `--from-stdin` and `--from-file` ingestion.
+- [`crates/browser-credentials-migration/src/scan.rs`](../crates/browser-credentials-migration/src/scan.rs):
+  the browser scan (`scan_browsers`, `SERVICE_SIGNATURES`, `detect_sessions`); browser locations in
+  [`locations.rs`](../crates/browser-credentials-migration/src/locations.rs); `Local State` /
+  `Preferences` readers and value-free cookie metadata reads in
+  [`chromium.rs`](../crates/browser-credentials-migration/src/chromium.rs) and `profiles.ini` /
+  `prefs.js` in [`firefox.rs`](../crates/browser-credentials-migration/src/firefox.rs); the CLI verb
+  in [`crates/ah-cli/src/credentials/scan.rs`](../crates/ah-cli/src/credentials/scan.rs).
 - [`crates/ah-credentials/src/vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs):
   `RegistryVaultPayload` (`ah-registry-credential/v1` envelope) and freshness metadata projection.
 - [`crates/ah-cli/src/credentials/vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs):
@@ -360,11 +905,27 @@ setup|status|rotate|revoke|receive`. Draft awaiting review:
 
 ## Key Integration Tests
 
+- [`crates/browser-credentials-migration/tests/browser_scan.rs`](../crates/browser-credentials-migration/tests/browser_scan.rs):
+  hermetic fixture homes (Chrome, Brave, Firefox trees with real `Local State`, `Preferences`,
+  `profiles.ini`, `prefs.js` and SQLite cookie stores holding dummy values).
+  `test_scan_discovers_multi_profile_identities_and_provider_sessions` resolves three Chrome
+  profiles' names and emails and their active/expired provider and web-mail sessions;
+  `test_scan_never_opens_password_stores_or_reads_cookie_values` plants the password/key stores as
+  FIFO tripwires and proves none is opened; `test_scan_reads_cookie_metadata_without_value_columns`
+  scans a cookie table that has no value columns; `test_scan_reports_unreadable_metadata_as_issues`
+  covers malformed, oversized and non-database files; `test_scan_never_writes_into_browser_directories`
+  proves the fixture tree, including a closed Firefox's WAL-mode `cookies.sqlite`, is unchanged.
+- [`crates/ah-cli/tests/credentials_scan_browsers.rs`](../crates/ah-cli/tests/credentials_scan_browsers.rs):
+  runs `ah credentials scan --browsers` against a fixture home and checks the JSON document, the
+  human table, `--browser-home` over `AH_PERSONAL_BROWSER_HOME` precedence and the argument errors.
 - [`crates/ah-cli/tests/vault_sync_e2e.rs`](../crates/ah-cli/tests/vault_sync_e2e.rs): verifies
   vault object sealing, blind-relay push/pull round-tripping, and registry materialization across
-  devices.
+  devices; `e2e_imported_rotating_logins_never_fan_out_without_a_custodian` (Codex and
+  `grok login`), `e2e_imported_google_logins_push_without_include_rotating` (agy and Gemini) and
+  `e2e_minted_long_lived_claude_token_syncs_without_include_rotating` cover the import rule above.
+  `e2e_added_or_minted_rotating_logins_stay_on_their_device` and
+  `e2e_minted_accounts_materialize_on_a_second_device` cover the `add` / `mint` rule (Q59).
 - [`crates/ah-cli/tests/credentials_commands.rs`](../crates/ah-cli/tests/credentials_commands.rs):
-  verifies `ah credentials mint`, `add`, `import`, `push`, `pull`, and `rotating_credential_warning`
-  opt-in behavior.
+  verifies `ah credentials mint`, `add`, `import`, `push`, `pull`, and `rotating_credential_warning`.
 - [`crates/browser-credentials-migration/tests/session_migration.rs`](../crates/browser-credentials-migration/tests/session_migration.rs):
   verifies `SessionBundle` capture, vault sealing, cross-executor injection, and DBSC refusal.

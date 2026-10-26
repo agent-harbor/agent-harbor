@@ -152,6 +152,12 @@ pub mod snapshot;
 /// Process-tree containment for taken-over commands (`ah-proc-contain`).
 #[cfg(unix)]
 pub mod containment;
+/// The recorder control endpoint the `ah agent` background commands speak to.
+#[cfg(unix)]
+pub mod control;
+/// Crash-recovery process leases and the orphan-reaping sweep.
+#[cfg(unix)]
+pub mod lease;
 /// The terminal (PTY screen buffer + writable master) of a taken-over command.
 #[cfg(unix)]
 pub mod pty_screen;
@@ -174,9 +180,51 @@ pub use snapshot::{DEFAULT_MAX_LINES, PtySnapshot, PtySnapshotData};
 #[cfg(unix)]
 pub use containment::{ContainmentError, TreeContainment};
 #[cfg(unix)]
-pub use manager::{InteractError, TakeoverError};
+pub use control::{
+    BackgroundControl, BackgroundEntry, ControlAnswer, ControlClientError, ControlEndpoint,
+    ControlOp,
+};
+#[cfg(unix)]
+pub use lease::{
+    LeaseJournal, Liveness, OWNER_PROBE_ATTEMPTS, ProcessIdentity, REAP_BUDGET_OVERRUN, ReapReport,
+    SESSION_ID_ENV, SESSION_START_REAP_BUDGET, STARTUP_REAP_BUDGET, SessionLease, current_boot_id,
+    reap_orphaned_leases, reap_orphaned_leases_in,
+};
+#[cfg(unix)]
+pub use manager::{InteractError, PreparedTakeover, TakeoverError};
 #[cfg(unix)]
 pub use pty_screen::TerminalSession;
+
+/// Resolving a helper program the tests spawn.
+///
+/// Nothing may hardcode `/bin/<tool>` or `/usr/bin/<tool>`: a NixOS host has
+/// no `/bin` beyond `sh` and no `/usr/bin` at all, so such a path fails to
+/// spawn with `NotFound` — which, where the result is an `Option`, reads
+/// exactly like "the process is gone" and turns a liveness assertion into a
+/// tautology. Every helper is resolved from `PATH` instead, and a missing
+/// one is a broken environment rather than a test result.
+#[cfg(all(test, unix))]
+pub(crate) mod test_tools {
+    use std::path::PathBuf;
+
+    /// The first `name` on `PATH`, or `None`.
+    pub(crate) fn on_path(name: &str) -> Option<PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    }
+
+    /// The first `name` on `PATH`; panics with the `PATH` searched if there
+    /// is none.
+    pub(crate) fn require_on_path(name: &str) -> PathBuf {
+        on_path(name).unwrap_or_else(|| {
+            panic!(
+                "these tests spawn `{name}`, which is not on PATH (PATH={:?})",
+                std::env::var_os("PATH")
+            )
+        })
+    }
+}
 
 #[cfg(test)]
 mod integration_tests {

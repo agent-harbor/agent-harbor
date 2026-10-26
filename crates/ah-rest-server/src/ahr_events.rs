@@ -18,11 +18,7 @@
 //! recorder process) to avoid cross-process coordination.
 
 use ah_core::EventStoragePolicy;
-use ah_recorder::format::{
-    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_LINK_SPANS,
-    EVENT_TAG_SESSION_INFO, EVENT_TAG_SUB_AGENT_START, EVENT_TAG_TOOL_EXECUTION,
-    EVENT_TAG_USER_MESSAGE, RecAgentEvent, Record,
-};
+use ah_recorder::format::{EVENT_TAG_SESSION_INFO, RecAgentEvent, Record, session_event_kind_tag};
 use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::{AhrWriter, WriterConfig, now_ns};
 use ah_rest_api_contract::SessionEvent;
@@ -42,9 +38,63 @@ const DELIVERY_EVENT_INDEX_FIELD: &str = "_ah_delivery_event_index";
 /// Thread-safe: uses interior mutability so it can be shared across
 /// async tasks without holding the session store's write lock.
 pub struct AhrEventWriterRegistry {
-    writers: Mutex<HashMap<String, Arc<Mutex<AhrWriter>>>>,
+    writers: Mutex<HashMap<String, CachedWriter>>,
     recordings_dir: PathBuf,
     policy: EventStoragePolicy,
+    #[cfg(feature = "test-support")]
+    hooks: Mutex<test_hooks::Hooks>,
+}
+
+/// A session's cached writer and the identity of the file it writes to.
+///
+/// The identity is how a cached writer notices that its `events.ahr` was
+/// removed or replaced by someone else (a re-import's truncation in another
+/// process sharing the recordings directory,
+/// Fleet-Session-Archive.md §3 "Native-file check"): the writer holds the old
+/// inode open, so without the check it would keep appending to a file no
+/// reader will ever open again.
+struct CachedWriter {
+    writer: Arc<Mutex<AhrWriter>>,
+    file: FileIdentity,
+}
+
+/// The identity of the file at a path, compared on every write through a
+/// cached writer ([`AhrEventWriterRegistry::get_or_create_writer`]), live
+/// sessions included, so it is kept cheap.
+///
+/// On Unix it is the device and inode from one `stat(2)`
+/// (<https://man7.org/linux/man-pages/man2/stat.2.html>), and it holds no
+/// descriptor: the cached writer keeps its own inode open, so that inode
+/// number cannot be reused for another file while the identity is compared
+/// against it. Elsewhere (Windows) the file index needs an open handle, which
+/// [`same_file::Handle`] provides (volume serial number and file index,
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandle>).
+#[derive(PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    #[cfg(not(unix))]
+    handle: same_file::Handle,
+}
+
+impl FileIdentity {
+    /// The identity of the file `path` names now (symlinks followed).
+    fn of(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = std::fs::metadata(path)?;
+            Ok(Self {
+                dev_ino: (metadata.dev(), metadata.ino()),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                handle: same_file::Handle::from_path(path)?,
+            })
+        }
+    }
 }
 
 impl AhrEventWriterRegistry {
@@ -56,6 +106,8 @@ impl AhrEventWriterRegistry {
             writers: Mutex::new(HashMap::new()),
             recordings_dir,
             policy,
+            #[cfg(feature = "test-support")]
+            hooks: Mutex::new(test_hooks::Hooks::default()),
         }
     }
 
@@ -70,6 +122,13 @@ impl AhrEventWriterRegistry {
     }
 
     /// Get or create the AHR writer for a session's events file.
+    ///
+    /// Every caller holds the session's events lock
+    /// ([`Self::lock_session_events`]). A cached writer is reused only while
+    /// `events.ahr` is still the file it opened: when the file was removed or
+    /// replaced (another process truncated the recording for a re-import), the
+    /// cached writer is dropped and a fresh one opens the current file, so no
+    /// record is appended to an unlinked inode.
     fn get_or_create_writer(&self, session_id: &str) -> Result<Arc<Mutex<AhrWriter>>> {
         // Defense-in-depth: refuse session_ids that would let an attacker
         // escape `recordings_dir` and create/append files outside the
@@ -88,11 +147,25 @@ impl AhrEventWriterRegistry {
             .lock()
             .map_err(|e| anyhow::anyhow!("AHR writer registry lock poisoned: {}", e))?;
 
-        if let Some(writer) = writers.get(session_id) {
-            return Ok(Arc::clone(writer));
-        }
-
         let events_path = self.recordings_dir.join(session_id).join("events.ahr");
+
+        if let Some(cached) = writers.get(session_id) {
+            // Any failure to identify the current file (it is gone, or cannot
+            // be opened) counts as a replacement: the reopen below then either
+            // succeeds on the current file or reports why it cannot.
+            let current = FileIdentity::of(&events_path).ok();
+            if current.as_ref() == Some(&cached.file) {
+                return Ok(Arc::clone(&cached.writer));
+            }
+            debug!(
+                session_id = %session_id,
+                path = %events_path.display(),
+                "AHR events file was removed or replaced; reopening its writer"
+            );
+            // Dropping the stale writer flushes its buffered records into the
+            // file it opened, never into the current one.
+            writers.remove(session_id);
+        }
 
         debug!(
             session_id = %session_id,
@@ -111,15 +184,33 @@ impl AhrEventWriterRegistry {
                 events_path.display()
             )
         })?;
+        // The events lock is held, so the file just opened is still the one
+        // at the path.
+        let file = FileIdentity::of(&events_path).with_context(|| {
+            format!(
+                "Failed to identify events AHR file at {}",
+                events_path.display()
+            )
+        })?;
 
         let writer = Arc::new(Mutex::new(writer));
-        writers.insert(session_id.to_string(), Arc::clone(&writer));
+        writers.insert(
+            session_id.to_string(),
+            CachedWriter {
+                writer: Arc::clone(&writer),
+                file,
+            },
+        );
         Ok(writer)
     }
 
     /// Serialize AHR block writes and idempotence scans across registry and
     /// process boundaries. Multiple REST workers may share a recordings
     /// directory, while the writer registry mutex protects only one process.
+    ///
+    /// Blocking. The lock is an advisory lock on a separate open of
+    /// `events.ahr.lock`, so a holder that locks again deadlocks itself: code
+    /// that holds a [`SessionEventsGuard`] writes through it.
     fn lock_session_events(&self, session_id: &str) -> Result<File> {
         anyhow::ensure!(
             is_safe_session_id_component(session_id),
@@ -142,9 +233,42 @@ impl AhrEventWriterRegistry {
             .write(true)
             .open(&lock_path)
             .with_context(|| format!("opening AHR event lock at {}", lock_path.display()))?;
+        if FileExt::try_lock_exclusive(&lock).is_ok() {
+            return Ok(lock);
+        }
+        #[cfg(feature = "test-support")]
+        self.observe_lock_wait(session_id);
         FileExt::lock_exclusive(&lock)
             .with_context(|| format!("locking AHR events at {}", lock_path.display()))?;
         Ok(lock)
+    }
+
+    /// Take a session's events lock for a sequence of steps that must not
+    /// interleave with a truncation of its recording, and return the guard
+    /// the steps write through.
+    ///
+    /// The recording routes of an imported session hold it from the
+    /// recording-generation check to the high-water-mark update, and a
+    /// re-import holds it across the transaction that truncates the recording
+    /// and moves it to a new generation (Fleet-Session-Archive.md §3,
+    /// "Native-file check"). It is the file lock every writer of the session
+    /// takes, so the serialization also holds across processes that share the
+    /// recordings directory. The blocking acquisition runs on the blocking
+    /// pool, so a waiter never stalls an async worker.
+    pub async fn lock_session(self: &Arc<Self>, session_id: &str) -> Result<SessionEventsGuard> {
+        let registry = Arc::clone(self);
+        let owned_id = session_id.to_string();
+        let file = tokio::task::spawn_blocking(move || registry.lock_session_events(&owned_id))
+            .await
+            .context("joining the AHR events lock acquisition")??;
+        let guard = SessionEventsGuard {
+            registry: Arc::clone(self),
+            session_id: session_id.to_string(),
+            _file_lock: file,
+        };
+        #[cfg(feature = "test-support")]
+        self.pause_after_lock(session_id).await;
+        Ok(guard)
     }
 
     /// Write a session event to the AHR file if the policy says to.
@@ -422,6 +546,11 @@ impl AhrEventWriterRegistry {
     /// already filtered.
     pub fn write_raw_record(&self, session_id: &str, record: Record) -> Result<()> {
         let _file_lock = self.lock_session_events(session_id)?;
+        self.write_raw_record_locked(session_id, record)
+    }
+
+    /// [`Self::write_raw_record`] for a caller that holds the events lock.
+    fn write_raw_record_locked(&self, session_id: &str, record: Record) -> Result<()> {
         let writer = self.get_or_create_writer(session_id)?;
         let mut writer_guard = writer.lock().map_err(|e| {
             anyhow::anyhow!("AHR writer lock poisoned for session {}: {}", session_id, e)
@@ -444,9 +573,15 @@ impl AhrEventWriterRegistry {
             warn!(session_id = %session_id, "Failed to lock AHR events for flush");
             return;
         };
+        self.flush_session_locked(session_id);
+    }
+
+    /// [`Self::flush_session`], ungated by the storage policy, for a caller
+    /// that holds the events lock.
+    fn flush_session_locked(&self, session_id: &str) {
         if let Ok(writers) = self.writers.lock() {
-            if let Some(writer) = writers.get(session_id) {
-                if let Ok(mut w) = writer.lock() {
+            if let Some(cached) = writers.get(session_id) {
+                if let Ok(mut w) = cached.writer.lock() {
                     if let Err(e) = w.flush_current_block() {
                         warn!(session_id = %session_id, error = %e, "Failed to flush AHR writer");
                     } else {
@@ -454,6 +589,84 @@ impl AhrEventWriterRegistry {
                     }
                 }
             }
+        }
+    }
+
+    /// The bytes of a session's `events.ahr`, `None` when it has none.
+    ///
+    /// Read under the session's events lock after flushing its cached
+    /// writer, so the copy ends at a block boundary: every block a writer
+    /// had buffered is in it, and no append lands half-way through it. Not
+    /// gated on the storage policy: an uploaded recording
+    /// ([`Self::write_raw_record`]) is stored whatever the policy says.
+    pub fn read_session_file(&self, session_id: &str) -> Result<Option<Vec<u8>>> {
+        anyhow::ensure!(
+            is_safe_session_id_component(session_id),
+            "refusing to read AHR events for unsafe session_id"
+        );
+        // Checked before locking, which would create the session's directory:
+        // a read never creates anything. A writer that has not flushed its
+        // first block has not created the file yet either.
+        let has_writer = self.writers.lock().is_ok_and(|writers| writers.contains_key(session_id));
+        if !has_writer && !events_ahr_path(&self.recordings_dir, session_id).exists() {
+            return Ok(None);
+        }
+        let _file_lock = self.lock_session_events(session_id)?;
+        if let Ok(writers) = self.writers.lock() {
+            if let Some(cached) = writers.get(session_id) {
+                if let Ok(mut writer) = cached.writer.lock() {
+                    writer.flush_current_block().with_context(|| {
+                        format!("flushing the AHR writer of session {session_id}")
+                    })?;
+                }
+            }
+        }
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        match std::fs::read(&events_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => {
+                Err(anyhow::Error::new(error).context(format!("reading {}", events_path.display())))
+            }
+        }
+    }
+
+    /// Empty a session's `events.ahr` so its recording can be uploaded again
+    /// from the first frame (Fleet-Session-Archive.md §3, "The key": a
+    /// re-import truncates the recording).
+    ///
+    /// Under the session's events lock, the cached writer is dropped first
+    /// (its buffered records are flushed into the file about to go, never
+    /// into the new one), then the file is removed; the next append opens a
+    /// fresh writer on a new file. A writer that another registry (another
+    /// process) cached sees the file replaced and reopens it too
+    /// ([`Self::get_or_create_writer`]). Not gated on the storage policy, like
+    /// [`Self::write_raw_record`], which the upload writes through. A missing
+    /// file is not an error.
+    pub fn truncate_session(&self, session_id: &str) -> Result<()> {
+        let _file_lock = self.lock_session_events(session_id)?;
+        self.truncate_session_locked(session_id)
+    }
+
+    /// [`Self::truncate_session`] for a caller that holds the events lock.
+    fn truncate_session_locked(&self, session_id: &str) -> Result<()> {
+        let removed = self
+            .writers
+            .lock()
+            .map_err(|e| anyhow::anyhow!("AHR writer registry lock poisoned: {}", e))?
+            .remove(session_id);
+        drop(removed);
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        match std::fs::remove_file(&events_path) {
+            Ok(()) => {
+                debug!(session_id = %session_id, "Truncated AHR events for a re-import");
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(anyhow::Error::new(error).context(format!(
+                "removing {} for a re-import",
+                events_path.display()
+            ))),
         }
     }
 
@@ -467,55 +680,128 @@ impl AhrEventWriterRegistry {
             return;
         };
         if let Ok(mut writers) = self.writers.lock() {
-            if let Some(writer) = writers.remove(session_id) {
+            if let Some(cached) = writers.remove(session_id) {
                 // Drop the Arc<Mutex<AhrWriter>>. If this is the last reference,
                 // the AhrWriter's Drop impl will flush remaining records.
-                drop(writer);
+                drop(cached);
                 debug!(session_id = %session_id, "Finalized AHR events writer");
             }
         }
     }
 }
 
-/// Map a `SessionEvent` variant to an AHR event kind tag.
-fn session_event_kind_tag(event: &SessionEvent) -> u8 {
-    match event {
-        SessionEvent::Thought(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::ToolUse(_) => EVENT_TAG_TOOL_EXECUTION,
-        SessionEvent::ToolResult(_) => EVENT_TAG_TOOL_EXECUTION,
-        SessionEvent::FileEdit(_) => EVENT_TAG_FILE_MODIFICATION,
-        SessionEvent::FileRead(_) => EVENT_TAG_FILE_MODIFICATION,
-        SessionEvent::UserInput(_) => EVENT_TAG_USER_MESSAGE,
-        SessionEvent::Status(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::Log(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::Error(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::Diff(_) => EVENT_TAG_FILE_MODIFICATION,
-        SessionEvent::Plan(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::TurnComplete(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::Workspace(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::SubAgent(_) => EVENT_TAG_SUB_AGENT_START,
-        SessionEvent::Delegation(_) => EVENT_TAG_SUB_AGENT_START,
-        SessionEvent::Orchestration(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::LlmRequest(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::FleetFence(_) | SessionEvent::FleetHost(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::SessionStarted(_)
-        | SessionEvent::SessionAwaitingInput(_)
-        | SessionEvent::SessionResumed(_)
-        | SessionEvent::SessionEnded(_)
-        | SessionEvent::ProxyCredentialRotated(_)
-        | SessionEvent::ProxyRateLimitAbsorbed(_)
-        | SessionEvent::DispatcherRestarted(_)
-        | SessionEvent::AntiHaltingResumeConfirmed(_)
-        | SessionEvent::SessionLeadershipMigrated(_)
-        | SessionEvent::AgentQuestion(_)
-        | SessionEvent::Participant(_)
-        | SessionEvent::ContextInjection(_)
-        | SessionEvent::LoginRequired(_)
-        | SessionEvent::SessionWaitingForRateLimitReset(_)
-        | SessionEvent::SessionRateLimitWaitCompleted(_)
-        | SessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
+/// A session's events lock, held by [`AhrEventWriterRegistry::lock_session`]
+/// until dropped, and the writes its holder makes under it.
+///
+/// Every method writes without locking again: the holder already excludes
+/// every other writer of the session, in this process and in any other that
+/// shares the recordings directory.
+pub struct SessionEventsGuard {
+    registry: Arc<AhrEventWriterRegistry>,
+    session_id: String,
+    /// The advisory lock on `events.ahr.lock`; closing it releases the lock.
+    _file_lock: File,
+}
+
+impl SessionEventsGuard {
+    /// [`AhrEventWriterRegistry::write_raw_record`] under this guard.
+    pub fn write_raw_record(&self, record: Record) -> Result<()> {
+        self.registry.write_raw_record_locked(&self.session_id, record)
+    }
+
+    /// Flush the session's cached writer, if any, under this guard.
+    pub fn flush(&self) {
+        self.registry.flush_session_locked(&self.session_id);
+    }
+
+    /// [`AhrEventWriterRegistry::truncate_session`] under this guard.
+    pub fn truncate(&self) -> Result<()> {
+        self.registry.truncate_session_locked(&self.session_id)
+    }
+}
+
+/// Test hooks that make the interleavings of an imported session's recording
+/// routes and its re-import deterministic (`tests/session_import_api.rs`):
+/// a test learns when a session's events lock is contended, and can hold
+/// the next holder of that lock inside its critical section. Inert unless a
+/// test installs them; compiled only with the `test-support` feature.
+#[cfg(feature = "test-support")]
+pub mod test_hooks {
+    use std::sync::Arc;
+
+    use tokio::sync::{Notify, mpsc};
+
+    #[derive(Default)]
+    pub(super) struct Hooks {
+        pub(super) lock_waits: Option<mpsc::UnboundedSender<String>>,
+        pub(super) pauses: Vec<(String, Arc<LockPause>)>,
+    }
+
+    /// Holds the next holder of a session's events lock right after it
+    /// acquired the lock (see
+    /// [`super::AhrEventWriterRegistry::pause_next_lock_holder`]).
+    #[derive(Default)]
+    pub struct LockPause {
+        held: Notify,
+        release: Notify,
+    }
+
+    impl LockPause {
+        /// Resolves once the paused holder holds the lock.
+        pub async fn held(&self) {
+            self.held.notified().await;
+        }
+
+        /// Let the paused holder continue.
+        pub fn release(&self) {
+            self.release.notify_one();
+        }
+
+        pub(super) async fn pause(&self) {
+            self.held.notify_one();
+            self.release.notified().await;
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl AhrEventWriterRegistry {
+    /// Report, on the returned channel, the session id of every acquisition
+    /// of an events lock that finds it held and has to wait.
+    pub fn observe_lock_waits(&self) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        if let Ok(mut hooks) = self.hooks.lock() {
+            hooks.lock_waits = Some(sender);
+        }
+        receiver
+    }
+
+    /// Hold the next [`Self::lock_session`] caller for `session_id` right
+    /// after it acquired the lock, until the returned pause is released.
+    pub fn pause_next_lock_holder(&self, session_id: &str) -> Arc<test_hooks::LockPause> {
+        let pause = Arc::new(test_hooks::LockPause::default());
+        if let Ok(mut hooks) = self.hooks.lock() {
+            hooks.pauses.push((session_id.to_string(), Arc::clone(&pause)));
+        }
+        pause
+    }
+
+    fn observe_lock_wait(&self, session_id: &str) {
+        if let Ok(hooks) = self.hooks.lock() {
+            if let Some(sender) = hooks.lock_waits.as_ref() {
+                let _ = sender.send(session_id.to_string());
+            }
+        }
+    }
+
+    async fn pause_after_lock(&self, session_id: &str) {
+        let pause = self.hooks.lock().ok().and_then(|mut hooks| {
+            let index = hooks.pauses.iter().position(|(id, _)| id == session_id)?;
+            Some(hooks.pauses.remove(index).1)
+        });
+        if let Some(pause) = pause {
+            pause.pause().await;
+        }
     }
 }
 
@@ -800,6 +1086,9 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+    use ah_recorder::format::{
+        EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE,
+    };
     use ah_rest_api_contract::{SessionEvent, SessionStatus};
     use tempfile::TempDir;
 
@@ -835,6 +1124,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn strict_delivery_projection_is_idempotent_and_rejects_index_conflicts() {
         let mut log = FailureLog::new("strict-delivery-idempotence");
         let tmp = TempDir::new().expect("create AHR tempdir");
@@ -869,6 +1159,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn strict_delivery_projection_serializes_independent_registries() {
         let mut log = FailureLog::new("strict-delivery-cross-registry-lock");
         let tmp = TempDir::new().expect("create cross-registry AHR tempdir");
@@ -933,6 +1224,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn strict_delivery_projection_rejects_preexisting_duplicate_index() {
         let mut log = FailureLog::new("strict-delivery-duplicate-index");
         let tmp = TempDir::new().expect("create duplicate-index tempdir");
@@ -964,6 +1256,7 @@ mod tests {
     /// recovery retried every 5 s forever. The projection must land once, at
     /// the next free index, and replay idempotently.
     #[test]
+    #[serial_test::parallel(env)]
     fn indexed_delivery_projection_into_a_recorder_owned_file_lands_once() {
         let mut log = FailureLog::new("indexed-delivery-into-recorder-file");
         let tmp = TempDir::new().expect("tempdir");
@@ -997,6 +1290,7 @@ mod tests {
     /// The guard that remains: under the indexed policy, a different delivery
     /// already at the delivery's own index is a real disagreement.
     #[test]
+    #[serial_test::parallel(env)]
     fn indexed_delivery_projection_refuses_an_index_held_by_another_delivery() {
         let tmp = TempDir::new().expect("tempdir");
         let rest = AhrEventWriterRegistry::new(
@@ -1016,6 +1310,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ahr_only_delivery_projection_uses_stable_identity_after_index_collision() {
         let mut log = FailureLog::new("ahr-only-delivery-index-collision");
         let tmp = TempDir::new().expect("create AHR-only projection tempdir");
@@ -1072,6 +1367,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_roundtrip_status_event() {
         let tmp = TempDir::new().unwrap();
         let registry =
@@ -1090,6 +1386,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_roundtrip_multiple_events() {
         let tmp = TempDir::new().unwrap();
         let registry = AhrEventWriterRegistry::new(
@@ -1123,6 +1420,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn count_agent_events_does_not_decode_payloads() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("events.ahr");
@@ -1164,7 +1462,63 @@ mod tests {
         assert_eq!(statuses, vec![SessionStatus::Running]);
     }
 
+    /// Fleet-Session-Archive.md §3: a re-import truncates an imported
+    /// session's recording. A writer that another registry (another REST
+    /// process sharing the recordings directory) cached still holds the
+    /// removed file open; it must notice the replacement and write the next
+    /// record into the new file, not into the unlinked inode.
     #[test]
+    #[serial_test::parallel(env)]
+    fn a_cached_writer_follows_a_truncation_by_another_registry() {
+        let mut log = FailureLog::new("cached-writer-follows-truncation");
+        let tmp = TempDir::new().expect("create AHR tempdir");
+        let first = AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            EventStoragePolicy::SqliteIndexed,
+        );
+        let second = AhrEventWriterRegistry::new(
+            tmp.path().to_path_buf(),
+            EventStoragePolicy::SqliteIndexed,
+        );
+        let log_record = |event_idx: u32, message: &str| {
+            let event = SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Info,
+                message.to_string(),
+                None,
+                u64::from(event_idx),
+            );
+            session_event_to_record(&event, event_idx)
+        };
+
+        first
+            .write_raw_record("imported", log_record(1, "old upload"))
+            .expect("first registry caches its writer");
+        second.truncate_session("imported").expect("truncate from the other registry");
+        first
+            .write_raw_record("imported", log_record(1, "new upload"))
+            .expect("write after the truncation");
+
+        let messages: Vec<String> =
+            reconstruct_session_events(&events_ahr_path(tmp.path(), "imported"))
+                .expect("read the recording")
+                .into_iter()
+                .filter_map(|event| match event {
+                    SessionEvent::Log(log) => {
+                        Some(String::from_utf8_lossy(&log.message).into_owned())
+                    }
+                    _ => None,
+                })
+                .collect();
+        let _ = writeln!(log.file, "messages={messages:?}");
+        assert_eq!(
+            messages,
+            vec!["new upload".to_string()],
+            "the record after the truncation is in the new file"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn test_missing_file_returns_empty() {
         let path = PathBuf::from("/nonexistent/events.ahr");
         let events = reconstruct_session_events(&path).unwrap();
@@ -1185,6 +1539,7 @@ mod tests {
     /// 2. `AhrEventWriterRegistry::get_or_create_writer` refuses unsafe
     ///    IDs outright, so no file is opened in append mode.
     #[test]
+    #[serial_test::parallel(env)]
     fn events_ahr_path_blocks_traversal() {
         let tmp = TempDir::new().unwrap();
         let recordings = tmp.path();
@@ -1239,6 +1594,7 @@ mod tests {
     /// traversal attack chain is closed at the writer boundary even
     /// when an upstream caller forgets to validate.
     #[test]
+    #[serial_test::parallel(env)]
     fn registry_refuses_unsafe_session_id() {
         let tmp = TempDir::new().unwrap();
         let registry =
@@ -1268,6 +1624,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn is_safe_session_id_component_classifies_inputs() {
         // Real-world session ids — UUIDs and mux refs — must pass.
         assert!(is_safe_session_id_component(
@@ -1290,6 +1647,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_event_kind_tags() {
         // Verify that we assign reasonable tags
         let thought = SessionEvent::thought("test".into(), None, 0);

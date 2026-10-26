@@ -399,6 +399,7 @@ mod tests {
     /// Agent Harbor's findings come first and the command's own text is under
     /// the external label — never above it.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_command_text_is_printed_under_the_external_label() {
         let bundle = HangEvidenceBundle::new(
             4242,
@@ -516,6 +517,7 @@ mod tests {
     /// external label, with terminal control sequences removed and long dumps
     /// cut.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_captured_state_is_detail_under_the_external_label() {
         let bundle = engine_bundle();
 
@@ -571,6 +573,7 @@ mod tests {
 
     /// A file that is not an evidence bundle is refused, naming the path.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_file_that_is_not_a_bundle_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("notes.json");

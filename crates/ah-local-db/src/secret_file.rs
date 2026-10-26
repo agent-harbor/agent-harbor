@@ -267,19 +267,43 @@ mod tests {
     fn mode_is_owner_only_even_under_a_permissive_umask() {
         // The mode must come from `open(2)` plus an explicit `fchmod`, never
         // from the umask. A zero umask is the worst case for a write-then-chmod
-        // implementation. `umask` is process-wide, so it is restored at once;
-        // nextest runs each test in its own process.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("k.key");
-        // SAFETY: `umask` has no memory-safety preconditions.
-        let previous = unsafe { libc::umask(0) };
-        let result = create_secret_file(&path, b"secret");
-        // SAFETY: as above.
-        unsafe { libc::umask(previous) };
-        result.expect("create");
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        // implementation. `umask` is process-wide and a plain `cargo test`
+        // runs every test of the crate in one process, so the body runs in a
+        // child copy of the test binary that runs only this test.
+        const TEST_PATH: &str =
+            "secret_file::tests::mode_is_owner_only_even_under_a_permissive_umask";
+        const CHILD_ENV: &str = "AH_LOCAL_DB_PERMISSIVE_UMASK_TEST";
+        const DONE_ENV: &str = "AH_LOCAL_DB_PERMISSIVE_UMASK_TEST_DONE";
+        if std::env::var(CHILD_ENV).as_deref() == Ok(TEST_PATH) {
+            // SAFETY: `umask` has no memory-safety preconditions; this process
+            // runs this one test only.
+            unsafe { libc::umask(0) };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("k.key");
+            create_secret_file(&path, b"secret").expect("create");
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            let done = std::env::var_os(DONE_ENV).expect("done marker");
+            std::fs::write(done, b"done").expect("write done marker");
+            return;
+        }
+        let marker_dir = tempfile::tempdir().expect("marker dir");
+        let done = marker_dir.path().join("done");
+        let output = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", TEST_PATH, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, TEST_PATH)
+            .env(DONE_ENV, &done)
+            .output()
+            .expect("spawn the permissive-umask child");
+        assert!(
+            output.status.success() && done.exists(),
+            "the permissive-umask child failed (status {:?}, ran to completion: {}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            done.exists(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
     }
 
     #[test]

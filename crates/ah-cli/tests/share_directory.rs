@@ -265,14 +265,15 @@ fn write_session(ah_home: &std::path::Path, server: &str) {
     store.save(&path).expect("save session store");
 }
 
+/// A shareable login (no refresh token): `ah credentials share` refuses a
+/// single-holder (rotating) login (decision Q61 of `specs/Remote-LLM-Proxy.md`).
 fn payload(token: &str) -> Value {
     json!({
         "agent": "codex",
         "account": "work",
         "auth": {
-            "type": "oauth",
+            "type": "api_key",
             "access_token": token,
-            "refresh_token": "rt_team_shared_001122",
             "token_type": "Bearer"
         },
         "expiresAt": "2026-12-31T23:59:59Z",

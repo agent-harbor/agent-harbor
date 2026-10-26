@@ -16,6 +16,13 @@ self-hosted-runner:
     - aarch64-darwin
     - incus
     - ephemeral
+    # Legacy m3 scale-set names: release.yml's ARM jobs still route by them,
+    # because agent-harbor has no ARM capability pool (see release.yml).
     - eph-linux-arm64
-    - eph-win-x64
     - eph-win-arm64
+    # Trusted single-tenant runner holding the cred-live agenix identity
+    # (Credential-Automation M15, cred-live-nightly.yml).
+    - cred-live
+    # agent-harbor ah-sandbox GARM pool (AH8 W3): trusted push-to-dev jobs
+    # only (ci-badge.yml status, gui-tests.yml pty-tests and gui-tests-x11).
+    - ah-sandbox

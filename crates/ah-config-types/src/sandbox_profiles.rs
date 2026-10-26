@@ -2087,13 +2087,8 @@ pub fn resolve_sandbox_spec(
     hide_sensitive_data(
         &mut spec.filesystem.hidden_paths,
         &request.sensitive_data_paths,
-    )
-    .map_err(|error| SandboxResolutionErrors {
-        errors: vec![SandboxResolutionError {
-            profile: Some(name.to_string()),
-            ..error
-        }],
-    })?;
+        &name,
+    )?;
     Ok(spec)
 }
 
@@ -2104,24 +2099,28 @@ pub fn resolve_sandbox_spec(
 ///
 /// A path that cannot be represented as a [`HostPath`] (a control character
 /// in an environment-derived path). Resolution then fails rather than run a
-/// sandbox that leaves that path visible.
+/// sandbox that leaves that path visible. The error names `profile`, the
+/// profile being resolved.
 fn hide_sensitive_data(
     hidden: &mut Vec<HostPath>,
     sensitive: &[std::path::PathBuf],
-) -> Result<(), SandboxResolutionError> {
+    profile: &str,
+) -> Result<(), SandboxResolutionErrors> {
     for path in sensitive {
         let text = path.to_string_lossy();
-        let host_path = HostPath::parse(&text).map_err(|err| SandboxResolutionError {
-            kind: ResolutionErrorKind::InvalidValue {
-                rule: Some(err.rule),
-            },
-            key: None,
-            origin: None,
-            profile: None,
-            message: format!(
-                "Agent Harbor's sensitive state path {text:?} cannot be hidden: {}",
-                err.message
-            ),
+        let host_path = HostPath::parse(&text).map_err(|err| SandboxResolutionErrors {
+            errors: vec![SandboxResolutionError {
+                kind: ResolutionErrorKind::InvalidValue {
+                    rule: Some(err.rule),
+                },
+                key: None,
+                origin: None,
+                profile: Some(profile.to_string()),
+                message: format!(
+                    "Agent Harbor's sensitive state path {text:?} cannot be hidden: {}",
+                    err.message
+                ),
+            }],
         })?;
         if !hidden.contains(&host_path) {
             hidden.push(host_path);

@@ -10,19 +10,34 @@
 //! - [`state`]: the CA state directory (`ca.pem`, `ca-key.pem`, `ca.json`),
 //!   generated once and replaced by rotation.
 //! - [`auth`]: device-token authentication ([`auth::DeviceTokenVerifier`]).
-//! - [`capture`]: capture sessions — the device's account selection and the
+//! - [`auth_host`]: the proxy's own answers on the token endpoint hosts of
+//!   held logins (placeholder refreshes, issuer discovery, refusals).
+//! - [`capture`]: capture sessions — their bound account, policy and the
 //!   per-session request logs.
+//! - [`selection`]: proxy-side account selection, the limit book and the
+//!   selection settings (`specs/Remote-LLM-Proxy-Account-Selection.md`).
+//! - [`path_policy`]: the requests of an injected host that may carry the
+//!   proxy's credential (the per-host allowlists, decision Q42).
 //! - [`injection`]: upstream credential injection from the proxy host's own
 //!   credential registry ([`injection::UpstreamCredentialSource`]).
 //! - [`server`]: the TLS-first `serve-remote` listener.
+//! - [`relay`]: the device relay a remote-proxy launch starts its agent behind
+//!   (`raw-tls-mitm-launch --remote-proxy`).
 //! - [`server_verifier`]: the Agent Harbor server link — token introspection
 //!   ([`server_verifier::ServerIntrospectionVerifier`]) and the CA fingerprint
 //!   registration push.
+//! - [`custody`]: the proxy-store marker and the custody fields of the
+//!   registration (the vault device and the rotating logins held here).
 
 pub mod auth;
+pub mod auth_host;
 pub mod ca;
 pub mod capture;
+pub mod custody;
 pub mod injection;
+pub mod path_policy;
+pub mod relay;
+pub mod selection;
 pub mod server;
 pub mod server_verifier;
 pub mod state;
@@ -32,16 +47,23 @@ pub use auth::{
     TokenRejection, TokenVerdict, VerifierError,
 };
 pub use capture::{
-    CaptureSession, CaptureSessionError, CaptureSessionIssued, CaptureSessionLimits,
-    CaptureSessionRecord, CaptureSessionRequest, CaptureSessions, WELL_KNOWN_CAPTURE_SESSIONS,
+    AccountEventLine, Binding, CaptureSession, CaptureSessionError, CaptureSessionIssued,
+    CaptureSessionLimits, CaptureSessionRecord, CaptureSessionRequest, CaptureSessions,
+    WELL_KNOWN_CAPTURE_SESSIONS,
 };
+pub use custody::{CustodyTracker, RegistrationCustody, mark_store};
 pub use injection::{
     AccountSelection, CredentialAudience, InjectionError, ROTATING_CREDENTIAL_UNSUPPORTED,
-    RegistryCredentialSource, UpstreamCredential, UpstreamCredentialSource,
+    RegistryCredentialSource, SelectedCredential, SelectionRequest, UpstreamCredential,
+    UpstreamCredentialSource,
 };
+pub use selection::{LimitBook, SelectionReason, SelectionSettings};
 pub use server::{RemoteProxyConfig, RemoteProxyError, RemoteProxyServer, RouteOverride};
 pub use server_verifier::{
     CaChangeSink, DEFAULT_TOKEN_CACHE_TTL, ManualClock, RegistrationPusher, ServerClient,
     ServerIntrospectionVerifier, ServiceToken, SystemClock, VerifierClock,
 };
-pub use state::{CaMetadata, CaStateDir, ProxyCa};
+pub use state::{
+    CaCustody, CaMetadata, CaStateDir, CredentialEvidence, KeyLocation, KeySource, KeySourceRecord,
+    ProxyCa,
+};

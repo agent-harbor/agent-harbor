@@ -82,6 +82,11 @@ pub struct RecordStartArgs {
     #[arg(long, short)]
     pub output: Option<String>,
 
+    /// Desktop session ID or friendly name to record (GuiAssert substrate;
+    /// the native recorder records the ambient display)
+    #[arg(long)]
+    pub session: Option<String>,
+
     /// Output in JSON format.
     #[arg(long)]
     pub json: bool,
@@ -90,6 +95,15 @@ pub struct RecordStartArgs {
 /// Stop a previously started asynchronous recording.
 #[derive(Args, Clone, Debug)]
 pub struct RecordStopArgs {
+    /// The recording to stop, as `record-start` printed it (GuiAssert
+    /// substrate; default: the only recording in progress in the session)
+    pub recording_id: Option<String>,
+
+    /// Desktop session ID or friendly name whose recording to stop
+    /// (GuiAssert substrate)
+    #[arg(long)]
+    pub session: Option<String>,
+
     /// Output in JSON format.
     #[arg(long)]
     pub json: bool,
@@ -106,7 +120,7 @@ fn default_filename(prefix: &str, ext: &str) -> String {
 }
 
 /// Resolve the output path: use the user-supplied value or generate a default.
-fn resolve_output(user: &Option<String>, prefix: &str, ext: &str) -> std::path::PathBuf {
+pub(crate) fn resolve_output(user: &Option<String>, prefix: &str, ext: &str) -> std::path::PathBuf {
     match user {
         Some(p) => std::path::PathBuf::from(p),
         None => std::path::PathBuf::from(default_filename(prefix, ext)),
@@ -360,6 +374,11 @@ fn recorder_output_path_file() -> std::path::PathBuf {
 
 impl ScreenshotArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_screenshot(&ga, &self).await;
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
@@ -628,7 +647,7 @@ pub(crate) async fn macos_capture_still(
 /// The human rendering reports the *measured* properties rather than what was
 /// asked for, because those are the two numbers a caller checking "did this
 /// work" actually needs.
-fn print_capture_manifest(manifest: &ArtifactManifest, json: bool, noun: &str) {
+pub(crate) fn print_capture_manifest(manifest: &ArtifactManifest, json: bool, noun: &str) {
     if json {
         match serde_json::to_string_pretty(manifest) {
             Ok(text) => println!("{text}"),
@@ -652,6 +671,11 @@ fn print_capture_manifest(manifest: &ArtifactManifest, json: bool, noun: &str) {
 
 impl RecordArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_record(&ga, &self).await;
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = &self;
@@ -774,6 +798,16 @@ impl RecordArgs {
 
 impl RecordStartArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert substrate (GA5a): a recording id in the targeted session.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate_session::run_record_start(&ga, &self).await;
+        }
+        if self.session.is_some() {
+            anyhow::bail!(
+                "--session is honoured by the GuiAssert desktop substrate only; the native \
+                 recorder records the ambient display"
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self;
@@ -855,6 +889,16 @@ impl RecordStartArgs {
 
 impl RecordStopArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert substrate (GA5a): stop a recording by id.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate_session::run_record_stop(&ga, &self).await;
+        }
+        if self.session.is_some() || self.recording_id.is_some() {
+            anyhow::bail!(
+                "a recording id and --session are honoured by the GuiAssert desktop substrate \
+                 only; the native recorder keeps a single host-wide recording"
+            );
+        }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = &self;
@@ -2131,6 +2175,11 @@ pub struct CapturePassArgs {
 
 impl CapturePassArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert substrate (GA5a): the same pass, with GuiAssert's verbs as
+        // its probe, steps and captures (super::substrate_runner).
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate_runner::run_capture_pass(&ga, &self).await;
+        }
         let plan = CapturePlan::load(&self.plan)?;
         let content_dir = std::path::absolute(&self.content_dir)
             .with_context(|| format!("resolve content directory {}", self.content_dir.display()))?;
@@ -2147,50 +2196,58 @@ impl CapturePassArgs {
         })
         .await
         .context("the capture pass task panicked")?;
+        report_capture_pass(result, &self)
+    }
+}
 
-        match result {
-            Ok(manifest) => {
-                if self.json {
-                    println!("{}", serde_json::to_string_pretty(&manifest)?);
-                } else {
-                    for screen in &manifest.screens {
-                        let routes: Vec<&str> =
-                            screen.routes.iter().map(|route| route.name.as_str()).collect();
-                        println!(
-                            "{} ({}x{}) <- {}  [{}]",
-                            screen.src,
-                            screen.width,
-                            screen.height,
-                            routes.join(", "),
-                            screen.title.as_deref().unwrap_or("untitled")
-                        );
-                    }
+/// Print a capture pass's outcome (its manifest, or its error with the
+/// stable reason code under `--json`) and return the error, if any.
+pub(crate) fn report_capture_pass(
+    result: Result<CaptureManifest>,
+    args: &CapturePassArgs,
+) -> Result<()> {
+    match result {
+        Ok(manifest) => {
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&manifest)?);
+            } else {
+                for screen in &manifest.screens {
+                    let routes: Vec<&str> =
+                        screen.routes.iter().map(|route| route.name.as_str()).collect();
                     println!(
-                        "{} screen(s) captured; manifest: {}",
-                        manifest.screens.len(),
-                        self.content_dir
-                            .join(ah_rest_api_contract::FEEDBACK_CAPTURE_MANIFEST_PATH)
-                            .display()
+                        "{} ({}x{}) <- {}  [{}]",
+                        screen.src,
+                        screen.width,
+                        screen.height,
+                        routes.join(", "),
+                        screen.title.as_deref().unwrap_or("untitled")
                     );
                 }
-                Ok(())
+                println!(
+                    "{} screen(s) captured; manifest: {}",
+                    manifest.screens.len(),
+                    args.content_dir
+                        .join(ah_rest_api_contract::FEEDBACK_CAPTURE_MANIFEST_PATH)
+                        .display()
+                );
             }
-            Err(error) => {
-                if self.json {
-                    let reason = error.chain().find_map(|cause| {
-                        cause.downcast_ref::<CaptureUnavailable>().map(CaptureUnavailable::code)
-                    });
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "command": "desktop_capture_pass",
-                            "error": format!("{error:#}"),
-                            "reason": reason,
-                        }))?
-                    );
-                }
-                Err(error)
+            Ok(())
+        }
+        Err(error) => {
+            if args.json {
+                let reason = error.chain().find_map(|cause| {
+                    cause.downcast_ref::<CaptureUnavailable>().map(CaptureUnavailable::code)
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "command": "desktop_capture_pass",
+                        "error": format!("{error:#}"),
+                        "reason": reason,
+                    }))?
+                );
             }
+            Err(error)
         }
     }
 }
@@ -2222,6 +2279,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_region_valid() {
         let (x, y, w, h) = parse_region("100,200,500,600").unwrap();
         assert_eq!(x, 100);
@@ -2231,6 +2289,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_region_with_spaces() {
         let (x, y, w, h) = parse_region(" 0 , 0 , 1920 , 1080 ").unwrap();
         assert_eq!(x, 0);
@@ -2240,6 +2299,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_region_invalid() {
         assert!(parse_region("100,200").is_err());
         assert!(parse_region("a,b,c,d").is_err());
@@ -2247,12 +2307,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_output_user_supplied() {
         let p = resolve_output(&Some("/tmp/test.png".into()), "screenshot", "png");
         assert_eq!(p, std::path::PathBuf::from("/tmp/test.png"));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_output_generated() {
         let p = resolve_output(&None, "screenshot", "png");
         let name = p.file_name().unwrap().to_string_lossy();
@@ -2261,6 +2323,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_default_filename_format() {
         let name = default_filename("recording", "mp4");
         assert!(name.starts_with("recording-"));
@@ -2270,6 +2333,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_screenshot_artifact_fields() {
         // Create a temporary file so metadata works.
         let dir = tempfile::tempdir().unwrap();
@@ -2286,6 +2350,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_video_artifact_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.mp4");
@@ -2302,6 +2367,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_single_artifact_manifest_validates() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.png");
@@ -2316,6 +2382,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     fn test_capture_backend_falls_back_to_ffmpeg_when_grim_fails() {
         let log_path = test_log_path("test_capture_backend_falls_back_to_ffmpeg_when_grim_fails");
@@ -2344,6 +2411,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     fn test_capture_backend_reports_grim_failure_when_no_fallback_exists() {
         let log_path =
@@ -2362,6 +2430,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     fn test_ffmpeg_refuses_wayland_only_session_metadata() {
         let log_path = test_log_path("test_ffmpeg_refuses_wayland_only_session_metadata");
@@ -2597,6 +2666,7 @@ mod tests {
     /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
     /// @spec specs/Design-First-Product-Development.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_capture_records_the_navigation_route_that_reached_it() {
         let log_path = test_log_path("test_a_capture_records_the_navigation_route_that_reached_it");
         let content = tempfile::tempdir().unwrap();
@@ -2750,6 +2820,7 @@ mod tests {
     /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
     /// @spec specs/Design-First-Product-Development.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_capture_lands_in_the_feedback_content_directory_layout() {
         use ah_rest_api_contract::{
             CreateFeedbackRequest, FEEDBACK_CAPTURE_MANIFEST_PATH, FEEDBACK_CAPTURES_DIR,
@@ -2853,6 +2924,7 @@ mod tests {
     /// @tag computer-use
     /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_an_unusable_display_is_an_error_rather_than_a_blank_image() {
         use super::super::session::{DisplayLiveness, SessionDisplay};
         let log_path =
@@ -3077,6 +3149,7 @@ mod tests {
     /// The step vocabulary maps onto the `ah desktop` verbs an agent would
     /// call, with the session pinned and positional text guarded by `--`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_capture_steps_drive_the_desktop_verbs() {
         let session = Some("d-1");
         assert_eq!(
@@ -3149,6 +3222,7 @@ mod tests {
     /// The focused window, its title and its bounds are read from sway's tree;
     /// a focused workspace with no window is not a screen.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_focused_window_is_read_from_the_sway_tree() {
         let tree = serde_json::json!({
             "type": "root", "focused": false, "nodes": [{

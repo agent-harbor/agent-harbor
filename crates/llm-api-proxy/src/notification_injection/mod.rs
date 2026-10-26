@@ -63,16 +63,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use ah_domain_types::notification_notice::AgentNotice;
+use ah_domain_types::notification_readers::PROXY_INJECT_FLOORS;
 use ah_domain_types::proxy_note::{
     MAX_EVENTS_PER_NOTE, NOTE_ID_PREFIX, PROXY_INJECT_READER, ProxyNoteSpec, folded_note_text,
     render_proxy_note,
 };
+use ah_domain_types::tui_inject::TUI_INJECT_READER;
 use ah_notification_routing::drain_endpoint::{
     ClaimAnswer, DrainClientError, DrainOp, DrainRequest, DrainResponse, exchange, notice_of,
 };
 use ah_notification_routing::{
     AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, BatchClaim, ClaimOutcome,
-    MONITOR_DELIVERED_READER, NotificationStore, SqliteAgentSessionRecords,
+    NotificationStore, SqliteAgentSessionRecords,
 };
 use anyhow::{Context as _, Result, bail};
 use serde_json::{Value, json};
@@ -664,7 +666,7 @@ impl NoteInjector {
                         &queue.org_id,
                         &queue.session_id,
                         PROXY_INJECT_READER,
-                        &[MONITOR_DELIVERED_READER],
+                        &PROXY_INJECT_FLOORS,
                         MAX_EVENTS_PER_NOTE,
                     )
                     .await
@@ -726,11 +728,16 @@ impl NoteInjector {
         let outcome = match route {
             Route::Database(queue) => match queue
                 .queue
-                .claim_unless_monitor_attached(
+                .claim_unless_delivered_elsewhere(
                     &queue.org_id,
                     &queue.session_id,
                     PROXY_INJECT_READER,
                     claim,
+                    // TUI injection serves a session whose traffic passes no
+                    // proxy, so within one launch it never claims beside the
+                    // note; across a resume whose tier changed, a batch it
+                    // took since the peek is not delivered again.
+                    &[TUI_INJECT_READER],
                     chrono::Utc::now(),
                 )
                 .await

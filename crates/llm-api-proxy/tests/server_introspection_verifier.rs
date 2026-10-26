@@ -400,6 +400,12 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
         use std::os::unix::fs::PermissionsExt as _;
         let refused = Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"))
             .arg("serve-remote")
+            // The key stays in ca-key.pem (debug builds only): a test never
+            // touches the login Keychain or the Secret Service (RLP-AREQ3).
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args([
                 "--listen",
                 "127.0.0.1:0",
@@ -791,4 +797,185 @@ async fn relay_connection(client: TcpStream, upstream: SocketAddr, counter: Arc<
         let _ = client_write.shutdown().await;
     };
     tokio::join!(to_server, to_client);
+}
+
+// ---------------------------------------------------------------------------
+// Custody: the proxy store marker and `held_accounts`
+// ---------------------------------------------------------------------------
+
+/// The vault device id of the simulated proxy host (a fake value).
+const CUSTODY_DEVICE: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+/// A fake identity Ed25519 public key of the simulated vault.
+const CUSTODY_IDENTITY_PUBLIC: [u8; 32] = [0x5a; 32];
+
+/// Add a rotating Codex account to the proxy host's registry, held by
+/// `holder` (if any) with `status`.
+async fn add_custody_account(
+    setup: &ProxySetup,
+    name: &str,
+    holder: Option<&str>,
+    status: ah_credentials::AccountStatus,
+) {
+    setup
+        .add_account(
+            ah_credentials::AgentSoftware::Codex,
+            name,
+            json!({"auth_mode": "chatgpt", "tokens": {"refresh_token": format!("rt-fake-{name}")}}),
+        )
+        .await;
+    let config = ah_credentials::CredentialsConfig {
+        storage_path: Some(setup.credentials_dir.clone()),
+        ..Default::default()
+    };
+    let mut registry = ah_credentials::storage::load_registry(&config).await.expect("registry");
+    let entry = registry
+        .accounts
+        .iter_mut()
+        .find(|account| account.name == name)
+        .expect("entry");
+    entry.credential_kind = Some(ah_credentials::CredentialKind::RotatingToken);
+    entry.holder = holder.map(|device| ah_credentials::HolderRecord::new(device, ""));
+    entry.status = status;
+    ah_credentials::storage::save_registry(&config, &registry).await.expect("save");
+}
+
+/// Wait until the server's registration lists exactly `accounts` as held.
+async fn wait_for_held(server: &Server, accounts: &[&str], log: &mut TestLog) -> Value {
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    loop {
+        if let Some(registration) = server.registration().await {
+            let held: Vec<&str> = registration["held_accounts"]
+                .as_array()
+                .map(|list| list.iter().filter_map(|entry| entry["account"].as_str()).collect())
+                .unwrap_or_default();
+            if held == accounts {
+                log.line(format!("registration: {registration}"));
+                return registration;
+            }
+        }
+        if tokio::time::Instant::now() > deadline {
+            log.fail(format!(
+                "the server never reported held accounts {accounts:?}"
+            ));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// `serve-remote` marks the store it serves and reports the logins it holds
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host, § Sync
+/// of held logins): the marker names this host's vault device (mode 0600),
+/// the registration carries the vault device, the vault fingerprint and only
+/// the logins held here (not an unheld, another device's or a retired one),
+/// never a token, and a login taken into custody later is pushed again.
+#[tokio::test]
+async fn serve_remote_marks_its_store_and_registers_held_accounts() {
+    let mut log = TestLog::new("serve_remote_marks_its_store_and_registers_held_accounts");
+    let server = Server::start().await;
+    let (service, _) = server.service_token().await;
+
+    let work = tempfile::tempdir().expect("tempdir");
+    let service_file = work.path().join("service-token");
+    std::fs::write(&service_file, format!("{service}\n")).expect("write service token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&service_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+    }
+    let mut setup = ProxySetup::new(work.path()).await;
+    setup.token_verifier_args = Some(vec![
+        "--token-verifier".to_string(),
+        format!("server:{}", server.url()),
+        "--server-service-token-file".to_string(),
+        service_file.display().to_string(),
+        "--ca-watch-interval".to_string(),
+        "1".to_string(),
+    ]);
+    let vault = setup.credentials_dir.join("vault");
+    std::fs::create_dir_all(&vault).expect("vault dir");
+    std::fs::write(
+        vault.join("this-device.json"),
+        json!({"version": 1, "id": CUSTODY_DEVICE}).to_string(),
+    )
+    .expect("this-device.json");
+    std::fs::write(
+        vault.join("umk.json"),
+        json!({"ed25519_public": hex::encode(CUSTODY_IDENTITY_PUBLIC)}).to_string(),
+    )
+    .expect("umk.json");
+    use ah_credentials::AccountStatus::{Active, Retired};
+    add_custody_account(&setup, "held-here", Some(CUSTODY_DEVICE), Active).await;
+    add_custody_account(&setup, "unheld", None, Active).await;
+    add_custody_account(
+        &setup,
+        "held-elsewhere",
+        Some("ffeeddccbbaa99887766554433221100"),
+        Active,
+    )
+    .await;
+    add_custody_account(&setup, "retired", Some(CUSTODY_DEVICE), Retired).await;
+
+    let proxy = setup.start(&mut log, "custody").await;
+
+    let marker_path = setup.credentials_dir.join(ah_credentials::proxy_store::PROXY_STORE_FILE);
+    let marker: Value =
+        serde_json::from_str(&std::fs::read_to_string(&marker_path).expect("marker written"))
+            .expect("marker JSON");
+    log.check(
+        marker["format"] == ah_credentials::proxy_store::PROXY_STORE_FORMAT
+            && marker["vault_device"] == CUSTODY_DEVICE,
+        format!("the marker names this host's vault device: {marker}"),
+    );
+    // The mode is a Unix permission (`support::mode_of` is Unix-only); a
+    // Windows file has an ACL instead.
+    #[cfg(unix)]
+    log.check(
+        mode_of(&marker_path) & 0o777 == 0o600,
+        "the marker is mode 0600",
+    );
+
+    let registration = wait_for_held(&server, &["held-here"], &mut log).await;
+    log.check(
+        registration["sha256"] == proxy.ca_sha256.as_str(),
+        "the custody fields travel with the CA report",
+    );
+    log.check(
+        registration["vault_device"] == CUSTODY_DEVICE,
+        "the registration names the vault device",
+    );
+    let fingerprint = {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(CUSTODY_IDENTITY_PUBLIC))
+    };
+    log.check(
+        registration["vault_fingerprint"] == fingerprint.as_str(),
+        "the registration carries the vault fingerprint",
+    );
+    let entry = &registration["held_accounts"][0];
+    log.check(
+        entry["agent"] == "codex"
+            && entry["holder_device"] == CUSTODY_DEVICE
+            && entry["state"] == "ok"
+            && entry.as_object().is_some_and(|fields| fields.len() == 6),
+        format!("one held entry with names and a state only: {entry}"),
+    );
+    log.check(
+        !registration.to_string().contains("rt-fake-"),
+        "no refresh token reaches the server",
+    );
+
+    // A login taken into custody while the proxy runs is pushed again.
+    add_custody_account(&setup, "held-later", Some(CUSTODY_DEVICE), Active).await;
+    wait_for_held(&server, &["held-here", "held-later"], &mut log).await;
+    // A held login removed from the registry disappears from the report.
+    let config = ah_credentials::CredentialsConfig {
+        storage_path: Some(setup.credentials_dir.clone()),
+        ..Default::default()
+    };
+    let mut registry = ah_credentials::storage::load_registry(&config).await.expect("registry");
+    registry.accounts.retain(|account| account.name != "held-here");
+    ah_credentials::storage::save_registry(&config, &registry).await.expect("save");
+    wait_for_held(&server, &["held-later"], &mut log).await;
+    drop(proxy);
 }

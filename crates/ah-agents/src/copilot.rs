@@ -343,20 +343,12 @@ impl AgentExecutor for CopilotAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting GitHub Copilot CLI version");
 
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {}",
-                        e
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -598,6 +590,14 @@ impl AgentExecutor for CopilotAgent {
 
         debug!("Copilot CLI command prepared successfully");
 
+        // Agent Notification Channel M6: the turn-boundary hooks TUI injection
+        // relies on, when `ah agent start` armed it for this session.
+        config
+            .apply_turn_hooks(
+                crate::notification_capability::TurnHookFormat::Copilot,
+                &mut cmd,
+            )
+            .await?;
         Ok(cmd)
     }
 
@@ -839,13 +839,16 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_publishes_the_real_cross_platform_copilot_home()
     -> anyhow::Result<()> {
         let log_dir =
@@ -908,6 +911,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_after_agent_launch_config_preserves_both_copilot_credential_roles() {
         let agent = CopilotAgent::new();
         let home = tempfile::TempDir::new().unwrap();
@@ -951,6 +955,7 @@ mod tests {
 
     /// Verifies version parsing from "copilot version X.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version() {
         let output = "copilot version 1.2.3";
         let result = CopilotAgent::parse_version(output);
@@ -961,6 +966,7 @@ mod tests {
 
     /// Verifies version parsing from bare version number string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_simple() {
         let output = "1.2.3";
         let result = CopilotAgent::parse_version(output);
@@ -972,6 +978,7 @@ mod tests {
 
     /// Verifies version parsing with commit hash on second line.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_with_commit() {
         let output = "0.0.341\nCommit: 5725358";
         let result = CopilotAgent::parse_version(output);
@@ -981,8 +988,18 @@ mod tests {
         assert_eq!(version.commit, Some("5725358".to_string()));
     }
 
+    /// Output with no version in it is an error, never a placeholder version:
+    /// a recording stamps whatever this returns.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_parse_version_without_a_version_is_an_error() {
+        assert!(CopilotAgent::parse_version("copilot: command not found").is_err());
+        assert!(CopilotAgent::parse_version("").is_err());
+    }
+
     /// Verifies agent name returns "copilot-cli".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_name() {
         let agent = CopilotAgent::new();
         assert_eq!(agent.name(), "copilot-cli");
@@ -990,6 +1007,7 @@ mod tests {
 
     /// Verifies config directory is ~/.copilot under home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_config_dir() {
         let agent = CopilotAgent::new();
         let home = PathBuf::from("/home/user");
@@ -999,6 +1017,7 @@ mod tests {
 
     /// Verifies credential_paths includes gh hosts.yml path.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_credential_paths() {
         let agent = CopilotAgent::new();
         let paths = agent.credential_paths();
@@ -1011,6 +1030,7 @@ mod tests {
 
     /// Verifies onboarding skip config file created with trusted folders.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_setup_skip_onboarding_config_creates_file() {
         let agent = CopilotAgent::new();
         let temp = tempfile::TempDir::new().unwrap();
@@ -1657,6 +1677,7 @@ mod tests {
 
     /// Verifies MCP config JSON generated with default tools wildcard.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
         use crate::traits::AgentLaunchConfig;
@@ -1715,9 +1736,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1793,6 +1816,7 @@ mod tests {
 
     /// Verifies custom tools field preserved in MCP config.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_with_custom_tools_field() {
         use crate::mcp_config::McpServerConfig;
         use crate::traits::AgentLaunchConfig;
@@ -1842,9 +1866,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1868,6 +1894,7 @@ mod tests {
 
     /// Verifies no MCP config file created when no servers configured.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_without_mcp_servers() {
         use crate::traits::AgentLaunchConfig;
 
@@ -1898,9 +1925,11 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let result = agent.prepare_launch(config).await;

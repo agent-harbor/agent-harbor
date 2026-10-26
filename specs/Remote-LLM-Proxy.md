@@ -1,6 +1,63 @@
 # Remote LLM Proxy
 
-> **Status:** ☐ Planned
+> **Status:** ✓ Implemented — milestones M0-M5 of
+> [2026-10-16-Remote-LLM-Proxy.milestones.org](../milestones/2026-10-16-Remote-LLM-Proxy.milestones.org).
+> The open points were resolved conservatively there (decisions Q1-Q16),
+> pending confirmation by the spec owner. ✓ Single-holder ownership of
+> rotating subscription logins (Codex ChatGPT, `grok login`) is implemented,
+> see [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md) (decisions Q17-Q27): the proxy side
+> (holder record, refresh, journal, per-request injection, failure codes),
+> taking custody through the existing commands, the retirement of copies,
+> sync and `held_accounts`, the device placeholder and the auth-host
+> interception, verified against the real Codex and grok CLIs. ✓ Three
+> fleet-deployment gaps are closed (decisions Q28-Q30): launches use the
+> token `ah servers proxy register` stores, proxy tokens are not issued
+> over plain HTTP across a network, and a proxy may have several public
+> names. ✓ Two more are closed (decisions Q31-Q32): remote mode is scoped
+> per agent (`llm-proxy.direct-agents`, `llm-proxy.unserved-agents`), and
+> the proxy serves agy's Google OAuth login, refreshing its access token
+> itself, while the device's agy runs with a placeholder. ✓ The proxy host
+> selects the account of an unnamed capture session with the multi-account
+> selection policy, keeps it durably per session, waits limits out and
+> switches accounts at runtime, and enforces a session's repository LLM
+> policy (decisions Q33-Q38,
+> [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md);
+> gaps G1 and G12 closed). ✗ Coverage is
+> incomplete: [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) lists, per agent and launch path, what
+> the proxy serves, and the gaps against the requirement that credential
+> management, account selection and rollover work for every agent `ah`
+> launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). 🚧 The
+> requirements RLP-AREQ2 to RLP-AREQ4 of 2026-10-23 are implemented and await
+> their verification on a Mac; ✓ RLP-AREQ6 is implemented; 🚧 RLP-AREQ5 is
+> implemented for host-network devcontainers and local QEMU VMs through a
+> per-session guest relay on the host (decisions Q63-Q66), verified in a real
+> container and a real QEMU/KVM guest. ✓ Four gaps found deploying the proxy to a fleet are closed
+> (decisions Q49-Q52): a host whose vault is a copied `umk.json` becomes the
+> vault device by `device enroll`, `push --include-rotating` never seals a
+> rotating login for every device, an agy or Gemini CLI login pushed from
+> another device carries its OAuth client, and the Linux packages link the
+> Secret Service for proxy CA keys. ✓ No rotating login is sealed for every
+> device on any store, by `add`, `mint`, `push` or `sync`, and copies sealed
+> before are never uploaded or materialized again; `share` refuses one
+> (decisions Q59-Q61, gap G15). ✓ A headless Linux proxy host keeps its CA
+> key as an encrypted systemd credential that other users cannot read and
+> that still lets the proxy start after a reboot (decision Q62).
+> ✓ A rotating login already stored in the proxy's store without custody (the
+> FC8 case) is adopted in place by `push --include-rotating` run there, narrowed
+> by `--account` (decision Q80).
+> ✓ Goose's API-key providers and its ChatGPT and SuperGrok logins (held), Qwen
+> Code's API keys and Copilot CLI's GitHub tokens are served, and the
+> Antigravity GUI is refused in remote mode (decisions Q53-Q57, gap G9;
+> Goose's Gemini and Copilot providers stay open). ☐ Approved 2026-10-26, not
+> yet implemented: the vault becomes the one registry of every account, held
+> logins included, so every enrolled device lists and manages them
+> ([Vault-Account-Registry.md](Vault-Account-Registry.md), VAR-AREQ1,
+> decisions Q67-Q79). ☐ Proposed revision, awaiting the operator: each account
+> is listed with the credentials minted in it, so several devices, the proxy
+> host among them, use one account at once with a credential each
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md), VAR-AREQ2,
+> decisions Q81-Q92). Every decision is indexed
+> in [§ Decisions](#decisions).
 
 ## Overview
 
@@ -43,9 +100,178 @@ wait-out across all of a user's devices.
 - Serving untrusted tenants. A remote proxy serves one user's (or one team's)
   devices. Hosted multi-tenant proxying is out of scope.
 
-## Design
+## Authoritative Requirements
 
-### The proxy service
+Decisions of the operator, 2026-10-23. They change only by the operator's
+decision ([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+
+### RLP-AREQ1: Every agent `ah` launches is covered
+
+✗ Not met; the open gaps are G3-G11 and G13 of
+[Remote-LLM-Proxy-Coverage.md § Gaps](Remote-LLM-Proxy-Coverage.md#gaps)
+(account selection and rollover through the proxy, G1, is closed for every
+agent the proxy has accounts for; Claude Code's subscription login, G2, is
+closed on Linux and its macOS run is part of G3; G11 is closed for
+host-network devcontainers and local QEMU VMs, and stays open for the guests
+and agents it refuses).
+
+Credential management, account selection and account rollover work for every
+provider and every agent that `ah` launches, including when remote mode is
+on. An agent that is served only through `llm-proxy.direct-agents` or
+`llm-proxy.unserved-agents = "direct"` counts as **not covered**.
+
+- _Rationale:_ an agent outside this machinery runs on whatever login the
+  device has, with no fleet-wide custody, selection or rollover.
+- _Observed:_ every agent row of
+  [Remote-LLM-Proxy-Coverage.md § Agents](Remote-LLM-Proxy-Coverage.md#agents)
+  is served, with selection and rollover, by launch tests that set neither
+  key.
+
+### RLP-AREQ2: On macOS, installing Agent Harbor makes the proxy CA trusted
+
+🚧 Implemented; the macOS tests and the installer hook await a run on a Mac,
+and the DMG drag-install and Nix paths have no installer step yet. Design:
+[Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody).
+
+On macOS, once Agent Harbor is installed, the agents `ah` launches trust the
+local proxy's CA, and on an enrolled device the remote proxy's CA, including
+agents that verify only against the system's trust settings. Installation
+establishes this trust (the repair command of RLP-AREQ4 restores it); a
+launch never modifies the trust settings.
+
+- _Rationale:_ Go-based agents ignore per-process trust on macOS (Q11), so
+  without system trust the proxy cannot serve them; a launch that changed
+  trust would be an unannounced privileged change.
+- _Observed:_ on a freshly installed macOS device, a client that verifies
+  only against the system trust settings completes TLS through the local
+  proxy and through an enrolled remote proxy; the trust settings are
+  identical before and after a launch.
+
+### RLP-AREQ3: No other application can obtain a proxy CA private key
+
+🚧 Implemented; the macOS Keychain tests await a run on a Mac. Design:
+[Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody).
+
+The private key of every proxy CA Agent Harbor creates (the local proxy's,
+and the remote proxy's on the proxy host) is usable only by Agent Harbor's
+own binaries, so a trusted proxy CA cannot be used to impersonate websites.
+The CA stays name-constrained to the hosts the proxy intercepts and its own
+public names.
+
+- _Non-negotiable constraint:_ the key is protected like Agent Harbor's
+  other secrets, by the mechanism that holds the chat-history master key
+  ([Encrypted-Chat-History-Database.md § Key storage](Encrypted-Chat-History-Database.md#key-storage)):
+  on macOS the Keychain, with access limited to the Agent Harbor binaries;
+  on Linux the same OS-store-first policy, which keeps the key in the
+  Secret Service (`keyring_core` with `dbus-secret-service-keyring-store`).
+  The name constraints are kept.
+- _Rationale:_ a trusted root whose key another program can read lets that
+  program intercept the user's traffic; name constraints bound what a
+  leaked key impersonates, custody keeps it from leaking.
+- _Observed:_ on macOS a same-user binary that is not Agent Harbor cannot
+  read the key without a visible prompt, and no CA key file remains on disk
+  after installation or repair; every proxy CA carries a critical
+  name-constraints extension.
+- _Known limit:_ the Linux Secret Service does not bind an item to an
+  application, so on Linux the outcome holds only as far as KC-AREQ1 does
+  ([Sensitive-Store-Key-Custody.md § Local custody](Sensitive-Store-Key-Custody.md#local-custody-per-os-app-binding)).
+  Where no Secret Service exists (typically a headless proxy host), or the
+  build does not link it, the OS-store-first policy falls back to an
+  owner-only key file (`ca-key.pem`, `0600`) that any process of the same
+  user can read; there the outcome does not hold, and `ah health` reports
+  the file with the cause (RLP-AREQ4). The Nix packages for Linux link the
+  Secret Service (Q52). A headless Linux proxy host meets this requirement
+  with an encrypted systemd credential of a `serve-remote` unit running
+  under a user of its own (Q62,
+  [Remote-LLM-Proxy-Trust.md § A headless Linux proxy host](Remote-LLM-Proxy-Trust.md#a-headless-linux-proxy-host)):
+  there no process of another user except root can read the key, and the
+  service still starts unattended after a reboot; the boundary is that user
+  id, not the binary.
+
+### RLP-AREQ4: A privileged repair command, named by `ah health`
+
+🚧 Implemented; the privileged macOS steps await a run on a Mac. Interface:
+[CLI/repo.md § ah health fix-proxy-trust](CLI/repo.md#ah-health-fix-proxy-trust).
+
+A privileged repair command under `ah health` installs or repairs
+RLP-AREQ2 and RLP-AREQ3 on the device it runs on, including moving a CA key
+stored in a file into the OS secret store and deleting the file copy after
+the operator confirms. It explains each change before making it and obtains
+administrator rights through the OS authorization prompt or `sudo`. Plain
+`ah health` reports a broken or incomplete setup and names that command.
+
+- _Rationale:_ trust and custody can break after installation (a CA
+  rotation, a device enrolled later, an older installation that stored the
+  key in a file), and the launch may not repair them (RLP-AREQ2).
+- _Observed:_ on a device with an untrusted CA or a file-stored CA key,
+  `ah health` names the command; after running it and confirming, both
+  checks pass and the key file is gone.
+
+### RLP-AREQ5: Devcontainer and VM guests are served by the relay on the host
+
+🚧 Implemented for a host-network devcontainer and a local QEMU VM
+(decisions Q63-Q66); other guest channels and the agents listed there are
+refused. Design:
+[Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests).
+
+An agent that `ah` runs in a devcontainer or VM guest is served by the remote
+proxy through the device relay on the host. No device proxy token and no
+real provider credential enters the guest.
+
+- _Rationale:_ the guest is a separate, less trusted environment; keeping
+  the token and the credentials on the host keeps them out of its reach.
+- _Observed:_ a devcontainer launch and a VM launch through the proxy
+  complete a request, and the guest's files, environment and process
+  arguments contain neither the device token nor a real credential.
+
+### RLP-AREQ6: Sessions under a repository LLM policy are served in remote mode
+
+✓ Implemented (G12 closed). Design:
+[Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)
+and [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#the-portable-policy)
+(decisions Q35-Q36).
+
+A session whose repository LLM policy restricts providers or accounts runs in
+remote mode. The policy holds for the proxy host's accounts as
+[RAR-AREQ2, RAR-AREQ3, RAR-AREQ4, RAR-AREQ6 and RAR-AREQ8](Credentials-Management.md#authoritative-requirements-rar-areq1rar-areq8)
+(with RAR-AREQ1 for provider restrictions) define it for a device's own
+accounts: at account selection, on runtime switching and wait-out, and in
+auxiliary calls. The session is refused only when no account of the proxy
+host satisfies the policy.
+
+- _Rationale:_ refusing such sessions would keep exactly the governed
+  (proprietary) work away from the fleet's shared accounts.
+- _Observed:_ a remote-mode launch under a restricting policy is served by
+  a permitted proxy-host account, never switches to a forbidden one, and is
+  refused with the policy error when the proxy host has no permitted
+  account.
+
+## Documents
+
+| Document                                                                           | Holds                                                                                                                                                    |
+| ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| This file                                                                          | Requirements, the proxy service, the decision index, the key integration tests                                                                           |
+| [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)                       | Per agent and launch path, what the proxy serves; the gaps G1-G14 against RLP-AREQ1; the evidence E1-E18                                                 |
+| [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md)                             | Device proxy tokens, CA distribution and the name constraints a device accepts, CA trust and key custody (RLP-AREQ2-4); decisions Q11, Q26, Q28-Q30, Q62 |
+| [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)                           | `ah <agent>` in remote mode: the device relay, per-agent scope, refusals, guests (RLP-AREQ5); Q31, Q63-Q66                                               |
+| [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)                 | Single-holder ownership of rotating logins: the holder record, the proxy's refresh and journal, failure codes; decisions Q10, Q17, Q21, Q23, Q24         |
+| [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md)   | How a login reaches the proxy host, retiring the other copies, sync of held logins, adoption; decisions Q18, Q19, Q22, Q25, Q80                          |
+| [Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md)   | What the device's agent runs with for a held login, the auth-host interception, how the agents refresh; decisions Q20, Q27                               |
+| [Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md)             | agy's and Gemini CLI's Google logins, served without custody; decisions Q32, Q48                                                                         |
+| [Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md)                           | Cursor API keys exchanged on the proxy host, Cursor logins without custody, the device's placeholder exchange, the Cursor GUI; decisions Q45-Q47         |
+| [Remote-LLM-Proxy-Goose-Qwen-Copilot.md](Remote-LLM-Proxy-Goose-Qwen-Copilot.md)   | Goose and Qwen Code keys bound to their provider or endpoint, Copilot CLI's GitHub tokens, the Antigravity GUI; decisions Q53-Q56                        |
+| [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)     | Proxy-side account selection, session affinity, runtime switching and wait-out, the portable repository LLM policy (RLP-AREQ6); decisions Q33-Q38        |
+| [Vault-Account-Registry.md](Vault-Account-Registry.md)                             | ☐ Approved: the vault as the one account registry (VAR-AREQ1), held entries, holder status, the custodian store, migration; decisions Q67-Q79            |
+| [Vault-Account-Credentials.md](Vault-Account-Credentials.md)                       | ☐ Proposed revision: accounts and the credentials minted in them (VAR-AREQ2), identity, objects, status, merge, custody; Q81-Q84, Q87, Q88, Q92          |
+| [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md) | ☐ Proposed: minting a credential in an account, limits and selection per account, retire and remove at both levels, CLI; Q85, Q86, Q89, Q90              |
+| [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migration.md)   | ☐ Proposed: migration of the current deployment into accounts with credentials, and the verification of the two-level model; Q91                         |
+
+Related: [LLM-Request-Capture.md](LLM-Request-Capture.md) (the `serve-remote`
+and device-relay interfaces), [Credentials-Management.md § Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts)
+(which account the proxy presents), [CLI/server.md](CLI/server.md)
+(`ah servers proxy`), [Configuration.md § `[llm-proxy]`](Configuration.md#llm-proxy-section).
+
+## The proxy service
 
 `llm-api-proxy serve-remote` runs the MITM proxy as a service:
 
@@ -53,94 +279,323 @@ wait-out across all of a user's devices.
   routed provider hosts), and base-URL style for agents configured with a base
   URL (`ANTHROPIC_BASE_URL`). TLS on the listener itself, so device-to-proxy
   traffic is encrypted even on an untrusted network.
-- **CA:** generated on first start, stored with mode `0600` on the proxy host,
-  and rotated on request. The CA is **name-constrained** (RFC 5280 §4.2.1.10)
-  to the provider hosts the proxy intercepts (`api.anthropic.com`,
+- **CA:** generated on first start, kept on the proxy host (its key in the
+  OS secret store, RLP-AREQ3), and rotated on request. The CA is
+  **name-constrained** (RFC 5280 §4.2.1.10)
+  to the hosts the proxy intercepts (`api.anthropic.com`,
   `chatgpt.com`, `api.openai.com`, `generativelanguage.googleapis.com`,
-  `api.x.ai`, …). A leaked key then cannot impersonate other sites to the
+  `api.x.ai`, …, the token endpoint hosts of the logins the proxy
+  refreshes, `auth.openai.com`, `auth.x.ai` and `oauth2.googleapis.com`,
+  and agy's identity host `www.googleapis.com`). A leaked key then cannot impersonate other sites to the
   devices that trust it. The route table and the constraint list are generated
   from one source, so they cannot drift.
-- **Upstream credentials:** resolved from the server's credential store per
-  request, according to the device's account selection and the routing policy
-  ([Credentials-Management.md](Credentials-Management.md)). Placeholder
-  credentials sent by the agent are replaced, never forwarded.
+- **Upstream credentials:** resolved from the proxy host's credential
+  registry per request, for the account the proxy host selected for the
+  capture session (or the device named) within the session's repository LLM
+  policy ([Credentials-Management.md](Credentials-Management.md#remote-proxy-accounts),
+  [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+  Placeholder credentials sent by the agent are replaced, never forwarded.
+  The credential is presented only for the requests on its host's
+  allowlist (inference and the normal operation of a session); every other
+  request, a credential-minting or account endpoint among them, is refused
+  `remote_proxy_path_refused` and not forwarded (Q42,
+  [LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote)).
 
-### Device authentication
+How devices authenticate and trust the CA is in
+[Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md); how a launch uses the
+proxy, and what it refuses, is in
+[Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md).
 
-The proxy injects real credentials, so an unauthenticated proxy would be an
-open relay for the user's accounts. Every request must carry a **device proxy
-token**:
+## Decisions
 
-- Issued by the Agent Harbor server to an enrolled device (`ah servers` /
-  `ah login`). Scoped to the proxy, revocable per device.
-- Sent as `Proxy-Authorization` for `CONNECT`, or as a header in base-URL mode.
-- The proxy rejects missing, expired or revoked tokens before any upstream
-  connection.
+Every decision taken for this specification, with the section that holds its
+full text. Q1-Q16 were taken during milestones M0-M5 and are recorded in the
+milestone file's Decisions; the sections linked here are their normative
+form. Q10 onwards keep their full record (question, resolution, amendments)
+in the file named.
 
-### Certificate distribution
-
-The proxy publishes its CA **certificate** (never the key):
-
-```text
-GET /.well-known/agent-harbor/proxy-ca.pem     -> PEM certificate
-GET /.well-known/agent-harbor/proxy-ca.json    -> { sha256, not_after, name_constraints, rotated_at }
-```
-
-Devices fetch the certificate from the proxy and verify it against the
-fingerprint the Agent Harbor server reports for that proxy. The server reports
-it in an authenticated API response, over the device's existing server session.
-The fingerprint may also be pinned in configuration. A mismatch fails closed.
-Devices cache the verified certificate under Agent Harbor's state directory.
-Before each launch, a device fetches it again it when the cache is older than its
-`rotated_at` or the fingerprint changed.
-
-### Client side
-
-```toml
-[llm-proxy]
-url = "https://proxy.example.internal:18443"
-server = "home"            # the Agent Harbor server that vouches for the proxy
-# ca-sha256 = "…"          # optional pin; otherwise taken from the server
-```
-
-When `[llm-proxy] url` is set (or `--llm-api-proxy-url` is given), `ah <agent>`:
-
-1. obtains a device proxy token and the verified CA certificate;
-2. builds the per-process trust environment exactly as for the local proxy
-   (the augmented bundle plus the agent-specific variables);
-3. points the agent at the proxy (`HTTPS_PROXY` or the agent's base-URL
-   variable) with the token, and gives it a placeholder credential when the
-   agent requires one to start;
-4. records the proxy's capture session id in the session record, so capture
-   from the remote proxy can be correlated with the local AHR recording.
-
-### Failure behaviour
-
-An unreachable proxy, a fingerprint mismatch, or a rejected token fails the
-launch with a diagnostic. There is no silent fallback to direct provider
-access. A fallback would send traffic around the user's chosen controls.
+| Q   | Decision                                                                                                                                  | Where                                                                                            |
+| --- | ----------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Q1  | Device tokens are validated by server introspection; positive answers cached briefly, negative never, outage fails closed                 | [LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote) |
+| Q2  | Upstream credentials come from the proxy host's own registry                                                                              | [Credentials-Management.md](Credentials-Management.md#remote-proxy-accounts)                     |
+| Q3  | The proxy authenticates to the server with a scoped service token                                                                         | [LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote) |
+| Q4  | The proxy pushes its CA fingerprint report to the server; devices read it                                                                 | [Trust § Certificate distribution](Remote-LLM-Proxy-Trust.md#certificate-distribution)           |
+| Q5  | Remote mode is on when `[llm-proxy] url` is set; `--llm-api-proxy-url` overrides it only when the section names anchors                   | [Launch § Client side](Remote-LLM-Proxy-Launch.md#client-side)                                   |
+| Q6  | The agent talks to a loopback device relay; only the relay holds the device token                                                         | [Launch § Client side](Remote-LLM-Proxy-Launch.md#client-side)                                   |
+| Q7  | Base-URL clients select the upstream by the path prefix `/p/<provider-host>/`                                                             | [LLM-Request-Capture.md](LLM-Request-Capture.md#remote-proxy-service-llm-api-proxy-serve-remote) |
+| Q8  | The proxy refuses non-provider `CONNECT`; the relay tunnels such targets from the device                                                  | [Launch § Client side](Remote-LLM-Proxy-Launch.md#client-side)                                   |
+| Q9  | The intercepted host set and the CA's name constraints come from one source                                                               | [§ The proxy service](#the-proxy-service)                                                        |
+| Q10 | Rotating credentials are refused unless the proxy host holds them                                                                         | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q11 | Go agents on macOS are served once installation trusts the CA; a launch never modifies trust (amended by RLP-AREQ2)                       | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q12 | Remote mode scrubs exported provider credentials; the proxy replaces every account-bound header                                           | [Credentials-Management.md](Credentials-Management.md#remote-proxy-accounts)                     |
+| Q13 | Revocation is per device and per token                                                                                                    | [Trust § Device authentication](Remote-LLM-Proxy-Trust.md#device-authentication)                 |
+| Q14 | A CA rotation takes effect at once; a pin that disagrees with the report fails closed                                                     | [Trust § Certificate distribution](Remote-LLM-Proxy-Trust.md#certificate-distribution)           |
+| Q15 | The proxy issues capture sessions; the relay names one in `Proxy-Authorization`                                                           | [Launch § Client side](Remote-LLM-Proxy-Launch.md#client-side)                                   |
+| Q16 | Integration tests run the processes on separate loopback ports                                                                            | [§ Key Integration Tests](#key-integration-tests)                                                |
+| Q17 | The proxy host refreshes a held login itself, single-flight, under a lock, with a write-ahead journal                                     | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q18 | Custody is taken by the existing `add`, `import`, `push` and `pull` on the proxy's store                                                  | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q19 | Other copies are retired, never silently deleted                                                                                          | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q20 | The device's agent runs with a placeholder login whose refresh the proxy answers                                                          | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
+| Q21 | On an upstream `401` the proxy refreshes and passes the `401` on                                                                          | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q22 | `push` never seals a held login; its vault object is a holder tombstone                                                                   | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q23 | The held-login failure codes                                                                                                              | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q24 | An interrupted refresh is retried once                                                                                                    | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q25 | A held login is never used locally on the proxy host                                                                                      | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q26 | The auth hosts join the CA's name constraints; an older CA needs `rotate-ca`, checked per host                                            | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q27 | The grok placeholder carries a placeholder `user_id`                                                                                      | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
+| Q28 | One device token per device and vouching server                                                                                           | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q29 | Device and service tokens never cross a network in plain HTTP                                                                             | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q30 | A proxy may have several public names                                                                                                     | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q31 | Remote mode is scoped per agent (`direct-agents`, `unserved-agents`)                                                                      | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q32 | The proxy serves agy's Google login without custody                                                                                       | [Google logins § Decisions](Remote-LLM-Proxy-Google-Logins.md#decisions)                         |
+| Q33 | Proxy-side scored selection replaces the configured default, which becomes a preference                                                   | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q34 | Affinity: named account, then the proxy's record per AH session id, then the device's hint, then selection                                | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q35 | The repository LLM policy travels in portable form and is evaluated against the proxy host's accounts                                     | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q36 | The device's policy only narrows; an empty intersection is `disjoint-repository-llm-policy`                                               | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q37 | Runtime switching and wait-out replay on the proxy; a park passes the `429` on; named sessions never switch                               | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q38 | Limit telemetry is kept in memory on the proxy until AL17                                                                                 | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q39 | A held ChatGPT or grok login is a provider-level family serving Codex or grok and OpenCode alike                                          | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q40 | Claude Code's claude.ai login is held; its placeholder is a `.credentials.json` in a session-scoped secure-storage directory              | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q41 | Codex, grok and Claude Code trust the proxy CA per process on macOS; only agy needs the system trust                                      | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q42 | An injected credential is presented only for the requests on its host's allowlist; minting and account endpoints are refused              | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
+| Q43 | Claude Code's secure-storage directory is stable per placeholder shape, so macOS keeps one Keychain item, not one per session             | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
+| Q44 | Remote Claude Code launches remove its routing variables; held-login launches disable `apiKeyHelper`                                      | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
+| Q45 | A Cursor API key is exchanged on the proxy host; the device's exchange of the placeholder is answered by the proxy                        | [Cursor § Decisions](Remote-LLM-Proxy-Cursor.md#decisions)                                       |
+| Q46 | A Cursor login is served without custody until its access token expires; its refresh token is never presented                             | [Cursor § Decisions](Remote-LLM-Proxy-Cursor.md#decisions)                                       |
+| Q47 | Remote mode refuses the Cursor GUI; `cursor-gui` sessions do not share `cursor-cli` accounts                                              | [Cursor § Decisions](Remote-LLM-Proxy-Cursor.md#decisions)                                       |
+| Q48 | The proxy serves Gemini CLI's Google login without custody, answering its token-info check and refresh of the placeholder                 | [Google logins § Decisions](Remote-LLM-Proxy-Google-Logins.md#decisions)                         |
+| Q49 | A host holding a copied `umk.json` becomes the vault device by `device enroll`, approved by an enrolled device                            | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q50 | `push` never seals a rotating login for every device; without a custodian `--include-rotating` refuses it                                 | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q51 | A Google login carries its OAuth client when pushed; a missing client is named as such, never as a rejection                              | [Google logins § Decisions](Remote-LLM-Proxy-Google-Logins.md#decisions)                         |
+| Q52 | Linux packages link the Secret Service for proxy CA keys; the file fallback and its cause are reported                                    | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q53 | A Goose account is one API-key provider's key, presented on that provider's host only; the device's Goose runs that provider              | [Goose, Qwen, Copilot § Decisions](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#decisions)             |
+| Q54 | A Qwen Code account is a key and one of six endpoints, presented on that host only; Qwen OAuth (discontinued) is not stored               | [Goose, Qwen, Copilot § Decisions](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#decisions)             |
+| Q55 | A Copilot account is a `gho_` or `github_pat_` token; the device runs on the `openshell:resolve:env:` placeholder; MCP is refused         | [Goose, Qwen, Copilot § Decisions](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#decisions)             |
+| Q56 | Remote mode refuses the Antigravity GUI; `agy` serves the same login                                                                      | [Goose, Qwen, Copilot § Decisions](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#decisions)             |
+| Q57 | Goose's ChatGPT and SuperGrok logins join the Codex and grok families; Goose runs on a placeholder `tokens.json`                          | [Goose, Qwen, Copilot § Decisions](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#decisions)             |
+| Q58 | agy reads its login from its `--app_data_dir`; the placeholder is written to every app data directory the arguments name                  | [Google logins § Decisions](Remote-LLM-Proxy-Google-Logins.md#decisions)                         |
+| Q59 | No rotating login is sealed for every device, on any store; `add`/`mint` keep it local, the handover is its only movement                 | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q60 | Rotating logins sealed for every device before Q59 are inert: never uploaded again, never materialized                                    | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q61 | `ah credentials share` refuses a rotating login; a team-shared copy of one is never uploaded                                              | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q62 | A headless Linux proxy host keeps the CA key as an encrypted systemd credential of a unit under its own user; the file stays the fallback | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q63 | A guest is served by a per-session guest relay on the host's loopback, reached over its executor's channel; other channels are refused    | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q64 | A guest presents a per-session guest key in its proxy URL; the relay refuses every request without it and never forwards it               | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q65 | A guest receives only the proxy URL, the public CA and placeholders; the host's credentials are not read; some agents are refused         | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q66 | A compromised guest can use its own session's scope while it lives; it cannot obtain the token or a credential, or widen its scope        | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q67 | ☐ The vault is the account registry; a device's `accounts.toml` is its view plus the secrets it holds                                     | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q68 | ☐ A single-holder login's entry is a held entry (the holder tombstone, extended), listed everywhere without a secret; revised by Q83      | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q69 | ☐ Any device can hold a login; a workstation's rotating login gets a held entry (`serves = "device"`); revised by Q84                     | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q70 | ☐ Holder state, plan and limits are an account status object written only by the holder, on change and hourly; revised by Q87             | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q71 | ☐ Concurrent entry edits merge per field group under a sealed revision; the relay cannot roll an entry back                               | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q72 | ☐ A handover moves the entry in two steps with journals on both ends; a retired copy is kept while it is pending                          | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q73 | ☐ Retire (new `ah credentials retire`) and remove work from any device; the holder applies them at its next sync; revised by Q89          | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q74 | ☐ The separate registry is gone; the custodian stays a store of its own under the proxy's user (Q62)                                      | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q75 | ☐ The custodian syncs unattended (passphrase as a systemd credential); the proxy never opens the vault                                    | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q76 | ☐ Mismatches between the vault's view and the local secrets either serve from one holder or stop serving                                  | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q77 | ☐ Adoption is `push --include-rotating` on the custodian, narrowed by the new `--account`                                                 | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q78 | ☐ Holder tombstones are held entries; copies sealed before Q59 are listed as unclaimed                                                    | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q79 | ☐ `list` and `status` show holder, state, plan, limits and secret location on every device; JSON gains fields; revised in part by Q90     | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q80 | Adoption on the custodian: `push --include-rotating [--account]` takes custody in place, with today's holder record and tombstone         | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q81 | ☐ Proposed: an account and the credentials minted in it are separate records                                                              | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q82 | ☐ Proposed: identity is the hash of the account id in the credential's claims; a shared identity is reported, merged only by the operator | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q83 | ☐ Proposed: the account entry keeps the approved wire shape; credential entries beside it; no shared object holds a non-reusable secret   | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q84 | ☐ Proposed: several credentials per account, one holder per non-reusable credential, none a copy of another                               | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q85 | ☐ Proposed: a credential is minted in an account by sign-in, device code or an allowed unattended login, never by copying                 | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
+| Q86 | ☐ Proposed: limits, caps, affinity and switching are per account, across its credentials                                                  | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
+| Q87 | ☐ Proposed: one status object per non-reusable credential; plan and limits per account are computed by the reader (revises Q70)           | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q88 | ☐ Proposed: Q71's merge applies per object; account state dominates its credentials                                                       | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q89 | ☐ Proposed: retire and remove work on an account or on one credential (`<agent>:<name>/<credential>`)                                     | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
+| Q90 | ☐ Proposed: `list` and `status` show each account with its credentials (revises Q79)                                                      | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
+| Q91 | ☐ Proposed: migration makes every current login a credential of the account of its identity, without a sign-in                            | [Migration](Vault-Account-Credentials-Migration.md#migration-of-the-current-deployment-q91)      |
+| Q92 | ☐ Proposed: claim, handover, adoption and holder tombstones act on credentials                                                            | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q93 | A sandboxed relay dials the proxy at the address this host resolves its name to; the allowlist admits that address (FC8)                  | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 
 ## Open Questions
 
-- **Go clients on macOS.** Go ignores `SSL_CERT_FILE` on macOS, so Go-based
-  agents need the CA in the user's login keychain trust settings or an
-  agent-specific option. Which agents are affected is tracked in
-  [3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md](3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md).
-- **Subscription credentials.** Some subscription logins (OAuth refresh tokens)
-  rotate on use. A proxy injecting them centrally must be their only user, or
-  refresh-token reuse invalidates them on every device.
+None. The seven questions of the vault account registry (Q67-Q79) were
+resolved on 2026-10-26, each with its recommended option
+([Vault-Account-Registry.md § Open Questions](Vault-Account-Registry.md#open-questions)),
+and its proposed revision (Q81-Q92) raises none. Every earlier question is
+resolved; the resolutions are indexed
+in [§ Decisions](#decisions) and kept, with their rationale, in the file each
+row names. The last one, RLP-AREQ3 on a headless Linux proxy host, is
+answered by Q62; RLP-AREQ5's guest channel and guest authentication by Q63
+and Q64.
 
 ## Key Integration Tests
 
-Planned:
+Implemented (the processes run on separate `127.0.0.1` ports rather than in
+separate network namespaces, decision Q16):
+
+- **No test reaches a real provider from the proxy.** `serve-remote` calls
+  providers itself (held-login and Google refreshes, issuer discovery,
+  Cursor's API-key exchange) besides forwarding devices' requests. Every
+  `--route HOST=URL` applies to all of those calls, and every test harness
+  that starts `serve-remote` sets `AH_TEST_PROXY_OUTBOUND_LOOPBACK_ONLY=1`
+  (`ah_credentials::outbound_guard`): each of the proxy's outbound clients
+  then resolves only `localhost` and refuses every other host name before a
+  connection is made, so a host a test did not route (or a route a client
+  ignored) fails the test instead of presenting a fake credential to the
+  real provider. The switch only refuses, so it is honoured in every build
+  (`a_guarded_client_reaches_only_loopback`;
+  `an_unrouted_exchange_is_refused_by_the_outbound_guard`,
+  `crates/llm-api-proxy/tests/remote_cursor.rs`). It was added after a
+  `serve-remote` that applied `--route` only to the token-endpoint hosts sent
+  a fake Cursor test key to the real `api2.cursor.sh` exchange.
 
 - A device with a valid token runs an agent against a simulated provider
-  through a remote proxy on another network namespace. The provider sees the
-  real credential, and the agent's process environment contains only the
-  placeholder.
+  through a remote proxy. The provider sees the real credential, and the
+  agent's process environment contains only the placeholder
+  (`e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated`,
+  `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`;
+  `device_relay_keeps_token_out_of_child_env_argv_and_files`,
+  `crates/llm-api-proxy/tests/device_relay.rs`).
 - A request without a token, or with a revoked one, is rejected before any
-  upstream connection.
+  upstream connection (the same e2e test;
+  `e2e_remote_proxy_revoked_device_token_rejected_before_upstream_connection`;
+  `serve_remote_rejects_missing_and_unknown_token_before_upstream_connection`).
 - A tampered certificate (fingerprint mismatch) fails the launch. A rotated CA
-  is picked up on the next launch.
+  is picked up on the next launch
+  (`remote_proxy_ca_fetch_fails_closed_on_fingerprint_mismatch`, the wrong-pin
+  phase of the first e2e test, `e2e_remote_proxy_rotated_ca_picked_up_on_next_launch`).
 - A certificate for a host outside the name constraints, signed by the proxy CA, is
-  rejected by the agent's TLS stack.
+  rejected by the agent's TLS stack
+  (`remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks`,
+  `crates/llm-api-proxy/tests/remote_proxy_ca.rs`: rustls, curl and Node.js).
+- An unreachable proxy fails the launch with no direct provider request
+  (`e2e_remote_proxy_unreachable_fails_launch_without_fallback`), and a
+  recorded launch records the proxy and its capture session in the AHR
+  session metadata
+  (`e2e_remote_proxy_recorded_launch_records_and_joins_capture_session`).
+- The default sandboxed launch (`ah claude` in the Linux namespace sandbox)
+  routes the agent through the remote proxy, with the relay inside the
+  sandbox (`e2e_remote_proxy_works_under_default_linux_sandbox`), and
+  `--account` selects an account that exists only on the proxy host while an
+  account the proxy does not have fails the launch before the agent starts
+  (`e2e_remote_proxy_account_resolved_on_proxy_host`).
+- A launch after `ah servers proxy register` uses exactly the registered
+  token and mints none; revoking it fails every later launch with a
+  diagnostic naming the token and `register`, again without minting; a
+  second `register` replaces and revokes the stored token (Q28:
+  `e2e_remote_proxy_launch_uses_registered_token_and_revocation_holds`;
+  `remote_proxy_launch_uses_registered_device_token`,
+  `remote_proxy_token_store_is_owner_only_and_revocation_holds`,
+  `crates/ah-cli/tests/remote_proxy_client.rs`).
+- A proxy token is refused over plain HTTP to a non-loopback server on the
+  device and on the server, and issued when `llm-proxy.allow-plain-http`
+  allows it on both; loopback HTTP and `https://` are unaffected (Q29:
+  `remote_proxy_token_refused_over_plain_http_to_non_loopback_server`,
+  `remote_proxy_token_channel_decision`;
+  `llm_proxy_token_issue_refused_over_plain_http_from_another_host`,
+  `crates/ah-rest-server/tests/llm_proxy_tokens.rs`).
+- A CA with several public names (two DNS names; a DNS name and addresses)
+  is accepted when the URL host is one of them and the server's report
+  declares the others, and refused when the URL host is not permitted, a
+  name is undeclared, an IP subtree is a subnet, an extra name has one
+  label, or the CA is unconstrained (Q30:
+  `proxy_ca_with_several_public_names`,
+  `crates/llm-api-proxy/src/remote/ca.rs`;
+  `remote_proxy_ca_with_several_public_names_is_accepted`,
+  `remote_proxy_ca_with_several_public_names_refusals`).
+- With remote mode on fleet-wide, an agent in `llm-proxy.direct-agents`
+  launches directly with its own login and the stderr line, opening no
+  capture session; with `llm-proxy.unserved-agents = "direct"` an agent the
+  proxy has no account for launches directly with the line naming
+  `remote_proxy_no_account`, a servable agent still goes through the proxy,
+  and a revoked token still fails the launch (Q31:
+  `e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents`,
+  `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`; the classification of every
+  refusal code: `only_an_unserved_agent_falls_back`).
+- Proxy-side account selection and repository policy (Q33-Q38,
+  `crates/llm-api-proxy/tests/remote_account_selection.rs`): twelve
+  sessions spread four per account over three accounts under a cap of four;
+  a session keeps its account across requests, a proxy restart, a new
+  capture session of the same AH session and a fork's hint; a named account
+  wins but not outside the policy; a governed session gets only permitted
+  accounts and the policy error when none is; a near limit is held and
+  replayed on the same account and a far one switches inside the policy
+  ([Account selection § Key Integration Tests](Remote-LLM-Proxy-Account-Selection.md#key-integration-tests)).
+- agy's Google login is served through the proxy and refreshed there; agy's
+  own refresh never reaches Google (Q32,
+  [Remote-LLM-Proxy-Google-Logins.md § Verification](Remote-LLM-Proxy-Google-Logins.md#verification)).
+- Fleet deployment (Q49-Q51): a host holding a copied `umk.json` enrolls as
+  a vault device and refuses another vault's grant; `push
+--include-rotating` with no custodian seals and uploads no rotating login;
+  an agy login pushed from a device is served on the proxy host with the
+  OAuth client recorded on the device, and one without a client is named
+  so and served once `pull` records it
+  ([Custody § Verification](Remote-LLM-Proxy-Held-Login-Custody.md#verification),
+  [Google logins § Verification](Remote-LLM-Proxy-Google-Logins.md#verification)).
+- No rotating login is distributed (Q59, Q60): `push` and `sync` on the
+  proxy's store upload no copy of its Codex and grok logins, `add` and
+  `mint` on a device keep the login there, and a copy an older release
+  uploaded is never materialized or uploaded again, and `share` refuses one
+  ([Custody § Verification](Remote-LLM-Proxy-Held-Login-Custody.md#verification)).
+- Gemini CLI's Google login is served and refreshed the same way, its
+  token-info check and placeholder refresh answered by the proxy; a Gemini
+  API key is presented on the Gemini API only; the real Gemini CLI completes
+  a turn on both (Q48, same section).
+- A Cursor API key is exchanged on the proxy host and serves two devices;
+  each device's exchange of the placeholder is answered by the proxy and
+  never forwarded; a Cursor login is presented without custody; the real
+  `cursor-agent` completes a turn on both (Q45-Q46,
+  [Remote-LLM-Proxy-Cursor.md § Verification](Remote-LLM-Proxy-Cursor.md#verification)).
+- A Goose key and a Qwen Code key are presented on their provider's or endpoint's host
+  only, a Copilot GitHub token replaces Copilot's `openshell:resolve:env:` placeholder on
+  `api.githubcopilot.com` only, a held ChatGPT or grok login serves Goose sessions too, and
+  the real Goose (on keys and a held ChatGPT login), Qwen Code and Copilot CLI complete a
+  turn on them (Q53-Q55, Q57,
+  [Remote-LLM-Proxy-Goose-Qwen-Copilot.md § Verification](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#verification)).
+- CA key custody and trust (RLP-AREQ2-4): a CA state directory with an OS
+  store writes no key file, falls back to `ca-key.pem` only where the store
+  does not exist and the platform allows it, moves a file key into the store
+  and deletes the file only once the store holds the identical key, and a
+  rotation retires the old key everywhere
+  (`crates/llm-api-proxy/src/remote/state.rs`, tests after "Key custody");
+  the device CA keeps its key only in the store and covers the intercepted
+  hosts (`crates/llm-api-proxy/src/device_ca.rs`); a `raw-tls-mitm-launch`
+  writes `ca.pem` and never `ca-key.pem`
+  (`crates/llm-api-proxy/tests/session_trust_launch_gate.rs`). `ah health`
+  reports a missing device CA, an untrusted or mismatched CA, a key in a
+  file, a missing key and a wrong access list, and `fix-proxy-trust`
+  repairs each after confirmation, keeps a file whose deletion was declined,
+  changes nothing in explain mode and never trusts an unconstrained or
+  unverified CA (`crates/ah-cli/src/health/proxy_trust/tests.rs`, fakes on
+  every host); agy on macOS launches only with the CA trusted
+  (`agy_on_macos_requires_the_system_trust_of_the_proxy_ca`). On macOS only,
+  against a throwaway keychain: the access list names exactly the trusted
+  binaries, another binary is refused without a dialog, and a foreign access
+  list is reported (`crates/ah-macos-keychain/src/imp.rs`,
+  `crates/ah-proxy-ca-custody/src/macos.rs`). ☐ Not yet run on a Mac.
+- The CA key as a systemd credential (Q62): a credential that is a symlink,
+  readable by others or writable by group or others is refused
+  (`crates/ah-proxy-ca-custody/src/systemd_credential.rs`); the credential
+  takes precedence over a store and a key file that would fail, a stale one
+  is skipped after a rotation, a directory without a CA is refused, and a key
+  file is deleted only once this process reads the credential holding the
+  key, never on serve-remote's record alone
+  (`crates/llm-api-proxy/src/remote/state.rs`, tests after "The systemd
+  credential"); the real `serve-remote` serves from the credential with the
+  key file gone, records `systemd-credential`, writes the key nowhere, refuses
+  a world-readable credential, and serves a key encrypted and decrypted by the
+  real `systemd-creds` where the host key already exists or
+  `AH_TEST_REQUIRE_SYSTEMD_CREDS=1` asks for it, a recorded skip otherwise
+  (`crates/llm-api-proxy/tests/serve_remote_systemd_credential.rs`);
+  `ah health` reports `systemd-credential` and `fix-proxy-trust` names the
+  migration steps and deletes the file after confirmation
+  (`crates/ah-cli/src/health/proxy_trust/tests.rs`,
+  `crates/ah-cli/tests/health_proxy_trust_e2e.rs`).
+- Devcontainer and VM guests (RLP-AREQ5, Q63-Q66): a guest relay serves a
+  connection only under its own capture session and with its own guest key,
+  refuses another session's key, no key and the device token, and is gone
+  with its open tunnels once its session ends
+  (`crates/llm-api-proxy/tests/guest_relay.rs`); the real `ah agent start`
+  serves a `--network host` container and a QEMU/KVM guest (user-mode
+  networking, `10.0.2.2`) through a guest relay, each guest's request served
+  under one capture session, and nothing the guest held, nor the launch
+  request, carries the device token, the capture session id, a real
+  credential or the CA's key; the real Claude Code in the container reaches
+  the provider through the relay; a bridged devcontainer and a Tart VM are
+  refused (`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`, gated by
+  `AH_TEST_REQUIRE_DEVCONTAINER`, `AH_TEST_REQUIRE_KVM` and
+  `AH_TEST_REQUIRE_REAL_AGENTS`).

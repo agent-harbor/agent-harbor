@@ -479,6 +479,7 @@ fn sample_task_request(workspace: &Path) -> Result<CreateTaskRequest> {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     })
 }
 

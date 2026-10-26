@@ -24,12 +24,18 @@ pub mod auto_answer;
 pub mod autocomplete;
 pub mod branch;
 pub mod branch_context;
+pub mod breakage_reports_cmd;
 pub mod browser;
 pub(crate) mod browser_engine;
 pub mod browser_guest;
+pub(crate) mod browser_profile_lock;
 pub mod browser_profiles;
 pub mod bundle;
+pub mod chat_history_bundle_cmd;
 pub mod chat_history_cmd;
+pub mod chat_history_staleness;
+pub(crate) mod chat_history_status;
+pub(crate) mod chat_history_sync;
 pub mod cloud_coding;
 pub mod code;
 pub mod common_agent_flags;
@@ -38,6 +44,7 @@ pub mod config;
 pub mod config_commands;
 pub mod credentials;
 pub mod daemon;
+pub mod data_access_cmd;
 pub mod design_cmd;
 pub mod detach;
 pub(crate) mod display_session;
@@ -56,12 +63,14 @@ pub mod grants;
 #[cfg(target_os = "linux")]
 pub(crate) mod headless_sway;
 pub mod health;
+pub mod history_cmd;
 pub mod implement;
 /// The serving half shared by the capability endpoints handed into sandboxes.
 pub mod line_endpoint;
 pub mod lint;
 /// M10: the live Anti-Halting Monitor of a recorded session.
 pub mod live_anti_halting;
+pub mod llm_proxy_client;
 pub mod login;
 pub mod login_acquisition;
 pub mod logout;
@@ -108,13 +117,17 @@ pub mod session_attach_terminal;
 pub mod session_cmd;
 pub mod session_cost;
 pub mod session_feature;
+pub mod session_file_audit;
 pub mod session_file_cmd;
 pub mod session_fork;
 pub mod session_id_resolve;
+pub mod session_import;
 pub mod session_join;
 pub mod session_migrate_cmd;
+pub mod session_priority;
 pub mod session_progress;
 pub mod session_report;
+pub mod session_resume_archived;
 pub mod session_settle;
 pub mod session_watch;
 pub mod show_execution;
@@ -132,8 +145,11 @@ pub mod table_utils;
 pub mod task;
 pub mod team_cmd;
 pub mod test_config;
+#[cfg(test)]
+pub(crate) mod test_env;
 pub mod threads;
 pub(crate) mod tmux_binary;
+pub(crate) mod tool_probe;
 pub mod transport;
 pub mod tui;
 pub mod use_cmd;
@@ -147,6 +163,29 @@ pub mod workspace_enrollment;
 pub mod workspace_materialize;
 pub mod workspace_migrate;
 
+/// Run `f` on the stack `ah`'s own `main` parses its command line on
+/// (`ah_core::async_entrypoint::run_on_entrypoint_stack`, 16 MiB), for a
+/// test — unit or integration — that builds, parses or renders the whole
+/// `ah` command tree ([`Cli`]).
+///
+/// What a debug build needs for that is not deep recursion but a few huge
+/// frames: Clap's derive builds every subcommand of an enum, and every
+/// argument of an inline (struct-like) variant, in that enum's one
+/// `augment_subcommands` function, and an unoptimized build gives each
+/// builder temporary its own stack slot. Measured on x86_64 Linux
+/// (2026-10-24, `ah credentials …` is the deepest path):
+/// `CredentialCommands::augment_subcommands` 847 KiB,
+/// `Commands::augment_subcommands` 491 KiB, `Cli::augment_args` 91 KiB —
+/// 1.5 MiB in all, so a parse fails at a 1.5 MiB stack and passes at 2 MiB,
+/// the default for a test thread, by a margin a few more flags erase (on
+/// Windows, whose frames are larger, it already had). `ah` itself never runs
+/// Clap on a smaller stack than this one. Panics inside `f` reach the caller
+/// as they would have without the extra thread.
+pub fn on_ah_main_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    ah_core::async_entrypoint::run_on_entrypoint_stack("ah-cli-test", f)
+        .expect("spawn the thread a test runs the ah command tree on")
+}
+
 pub trait SubcommandOverrides {
     fn config_path(&self) -> &'static str;
     fn to_config_json(&self) -> serde_json::Value;
@@ -159,7 +198,9 @@ pub trait ToJsonOverrides {
 #[derive(clap::Parser)]
 #[command(
     name = "ah",
-    about = "Agent Harbor CLI",
+    bin_name = "ah",
+    about = "Agent Harbor CLI — run, sandbox, record, and orchestrate AI agents across your local machine and fleet.",
+    long_about = "Agent Harbor CLI (`ah`) — run, sandbox, record, and orchestrate AI coding and enterprise agents across your local machine and remote fleet.\n\nQuick start:\n  • Prepend `ah` to any supported agent command (minimal-impact mode — native TUI, local OS sandbox, in-place working copy, anti-halting, and automatic remote control + session persistence when logged in):\n      ah claude \"Fix the failing auth test\"\n      ah codex \"Refactor the parser\"\n  • Launch detached background sessions and drive them asynchronously:\n      ah claude --detach \"Implement feature X\"\n      ah session list\n      ah session logs <session-id>\n      ah session prompt <session-id> \"Add unit tests\"\n  • Create isolated copy-on-write branches for parallel agents:\n      ah branch create --name exp-1\n      ah claude --branch exp-1 \"Try the alternative approach\"",
     version = version::long_version_static(),
     long_version = version::long_version_static(),
     propagate_version = true
@@ -323,6 +364,11 @@ pub enum Commands {
     /// Backfill, list, search, and inspect the encrypted local chat history database
     #[command(name = "chat-history")]
     ChatHistory(chat_history_cmd::ChatHistoryArgs),
+    /// Search and read the history sources you or this session may read,
+    /// through the daemon (`ah history sources|list|search|show|thread`)
+    History(history_cmd::HistoryArgs),
+    /// Model Context Protocol servers for agents (`ah mcp history`)
+    Mcp(history_cmd::mcp::McpArgs),
     /// Discover features for a new project (or legacy deep research)
     Research(research_cmd::ResearchArgs),
     /// Generate a specification suite for a project
@@ -396,6 +442,12 @@ pub enum Commands {
     Daemon(daemon::DaemonArgs),
     /// Start the Agent Harbor WebUI server
     Webui(webui::WebuiArgs),
+    /// Inspect the daemon's audit logs (`ah audit data-sources`)
+    Audit(data_access_cmd::AuditArgs),
+    /// Opt in to, preview and audit breakage reports sent to the Agent Harbor
+    /// maintainers
+    #[command(name = "breakage-reports")]
+    BreakageReports(breakage_reports_cmd::BreakageReportsArgs),
     /// Install or print shell completions for the ah CLI
     #[command(name = "shell-completion")]
     ShellCompletion(completions::ShellCompletionArgs),
@@ -558,6 +610,13 @@ pub enum Commands {
     Implement(implement::ImplementArgs),
 }
 
+// Lint allowance, for the same reason as `Commands` above: these variants
+// are clap subcommand wrappers, exactly one is constructed per process, and
+// boxing the largest of them would trade a stack layout nobody measures for a
+// heap allocation on every invocation. `Record` is the largest because
+// `ah agent record` carries the recorder's whole surface, which M-S3 grew by
+// the session's safety machinery (`specs/Agent-Safety-Prompts.md`).
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub enum AgentCommands {
     /// Interactive branch management (create, enter, list, delete)
@@ -611,6 +670,14 @@ pub enum AgentCommands {
     /// Text quoted from outside Agent Harbor is framed as untrusted. See
     /// `specs/Agent-Notification-Channel.md`.
     NotificationHook(agent::notification_hook::AgentNotificationHookArgs),
+    /// The turn-boundary hook TUI injection relies on (Agent Notification
+    /// Channel M6): Agent Harbor installs this command into an agent's own hook
+    /// system, and it tells the recorder that owns the agent's terminal that a
+    /// turn started or ended. Always exits 0 and prints nothing (or `{}` with
+    /// `--ack json`), so it never changes the agent's turn. See
+    /// `specs/Agent-Notification-Channel.md` § "TUI injection".
+    #[command(hide = true)]
+    TurnBoundary(agent::turn_boundary::AgentTurnBoundaryArgs),
     /// Report, withdraw or read a confirmed defect.
     ///
     /// The push side of the agent notification channel's `issue.confirmed`
@@ -627,6 +694,38 @@ pub enum AgentCommands {
         #[command(subcommand)]
         subcommand: agent::issue::IssueCommands,
     },
+    /// Show the current screen of a backgrounded command.
+    ///
+    /// A command Agent Harbor took over because it stopped making progress
+    /// (`auto_background`, `specs/Agent-Anti-Halting.md` § "Interactive
+    /// Process Background Management") keeps running, detached from the tool
+    /// call that started it. This prints what it would be showing if it were
+    /// still in the foreground — typically the prompt it is waiting at.
+    ///
+    /// The id is the one the `[AH-ANTI-HALT]` block printed as `COMMAND ID`,
+    /// or any unique prefix of it. The answer comes from the recorder that
+    /// owns the process, not from this process.
+    #[cfg(unix)]
+    PtySnapshot(agent::background::AgentPtySnapshotArgs),
+    /// Type into a backgrounded command.
+    ///
+    /// Writes keystrokes to the standard input (or terminal) of a command
+    /// Agent Harbor took over, so the agent can answer the prompt that
+    /// stopped it: `ah agent send-keys <id> "y" --enter`. Interacting with a
+    /// process also resets its auto-termination timer.
+    #[cfg(unix)]
+    SendKeys(agent::background::AgentSendKeysArgs),
+    /// Terminate a backgrounded command and its whole process tree.
+    #[cfg(unix)]
+    Kill(agent::background::AgentKillArgs),
+    /// List the backgrounded commands of a session.
+    ///
+    /// What each one is, how long it has been running, how long until it is
+    /// auto-terminated, and the id every other command here takes — so an
+    /// agent whose context no longer holds the `[AH-ANTI-HALT]` block can
+    /// find its process again.
+    #[cfg(unix)]
+    ListBackground(agent::background::AgentListBackgroundArgs),
     /// Read the evidence behind a concluded stall.
     ///
     /// A `stall.concluded` notification carries a reference to the
@@ -792,6 +891,8 @@ impl Cli {
             Some(Commands::Ask(_)) => {}
             Some(Commands::Threads(_)) => {}
             Some(Commands::ChatHistory(_)) => {}
+            Some(Commands::History(_)) => {}
+            Some(Commands::Mcp(_)) => {}
             Some(Commands::Research(_)) => {}
             Some(Commands::Spec(_)) => {}
             Some(Commands::Plan(_)) => {}
@@ -809,6 +910,8 @@ impl Cli {
             Some(Commands::Browser(_)) => {}
             Some(Commands::Daemon(_)) => {}
             Some(Commands::Webui(_)) => {}
+            Some(Commands::Audit(_)) => {}
+            Some(Commands::BreakageReports(_)) => {}
             Some(Commands::ShellCompletion(_)) => {}
             Some(Commands::Autocomplete(_)) => {}
             Some(Commands::Repo(_)) => {}

@@ -5,13 +5,13 @@
 //!
 //! The remote proxy keeps one CA for its whole life, because every device
 //! that uses it pins and caches that CA's certificate
-//! (`specs/Remote-LLM-Proxy.md` § Certificate distribution). The directory
+//! (`specs/Remote-LLM-Proxy-Trust.md` § Certificate distribution). The directory
 //! holds three files:
 //!
 //! | File | Mode | Contents |
 //! | --- | --- | --- |
 //! | `ca.pem` | `0644` | the CA certificate (public) |
-//! | `ca-key.pem` | `0600` | the CA signing key; never leaves the proxy host |
+//! | `ca-key.pem` | `0600` | the CA signing key, only where no OS secret store holds it |
 //! | `ca.json` | `0644` | [`CaMetadata`]: `{sha256, not_after, rotated_at, name_constraints}` |
 //!
 //! [`CaStateDir::load_or_generate`] creates them on the first start and
@@ -24,16 +24,52 @@
 //! the certificate, the metadata describes it) and refuses anything else, so
 //! a half-written rotation is never served.
 //!
+//! **Key custody** (RLP-AREQ3, `specs/Remote-LLM-Proxy-Trust.md` § CA trust
+//! and key custody). With a key store ([`CaStateDir::with_key_store`]) a new
+//! CA's key goes into the OS secret store (service
+//! [`ah_proxy_ca_custody::CA_KEY_SERVICE`], the CA fingerprint as account)
+//! before the certificate is written, and no `ca-key.pem` is created. Where
+//! the store does not exist and the platform allows it (Linux without a
+//! Secret Service) the key falls back to `ca-key.pem` with a warning. A key
+//! still in `ca-key.pem` from an earlier version keeps working, with a
+//! warning naming `ah health fix-proxy-trust`, which is the only thing that
+//! moves it ([`CaStateDir::move_key_file_to_store`]) and, after the operator
+//! confirms, deletes the file ([`CaStateDir::delete_key_file`]).
+//!
+//! **A systemd credential** (decision Q62, `specs/Remote-LLM-Proxy-Trust.md`
+//! § CA trust and key custody, "A headless Linux proxy host"). With
+//! [`CaStateDir::with_systemd_credential`], a key the service manager
+//! decrypted into the unit's credentials directory
+//! ([`ah_proxy_ca_custody::SystemdCredential`]) is read first, before the OS
+//! store and `ca-key.pem`, when it is the key of `ca.pem`. It is only read:
+//! this module never writes, copies or moves it, and a directory whose
+//! credential exists but which holds no CA is refused rather than given a new
+//! CA whose key would have to be written somewhere. A credential holding the
+//! key of another CA (one rotated since it was encrypted) is skipped with a
+//! warning, so a rotation keeps serving from the rotated key's own place
+//! until the operator encrypts the new key. `serve-remote` records where it
+//! found the key in `ca-key-source.json` ([`CaStateDir::record_key_source`]),
+//! which is how `ah health` and `ah health fix-proxy-trust`, which run
+//! outside the unit, learn that the key is in a credential. The record is a
+//! report, not proof: [`CaStateDir::delete_key_file`] deletes `ca-key.pem`
+//! beside a credential only when this process reads the credential itself.
+//!
 //! The key is read into a [`ProxyCa`], whose `Debug` output redacts it, and
 //! is never logged, served or serialised by this module.
 
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use ah_proxy_ca_custody::{
+    CaKeyStore, CaKeyStoreError, CredentialError, FIX_PROXY_TRUST_COMMAND, KeyAccess,
+    SystemdCredential,
+};
 use chrono::{DateTime, Utc};
 use rcgen::KeyPair;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use super::ca::{self, CaError, InspectedCa, NameConstraintSet, PublicName};
 
@@ -43,12 +79,75 @@ pub const CA_CERT_FILE: &str = "ca.pem";
 pub const CA_KEY_FILE: &str = "ca-key.pem";
 /// The CA metadata file in the state directory.
 pub const CA_METADATA_FILE: &str = "ca.json";
+/// Where `serve-remote` last found the CA key ([`KeySourceRecord`]); no
+/// secret, written by the proxy only.
+pub const CA_KEY_SOURCE_FILE: &str = "ca-key-source.json";
+
+/// Where a loaded CA's private key came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeySource {
+    /// The systemd credential [`ah_proxy_ca_custody::CA_KEY_CREDENTIAL_NAME`]
+    /// (decision Q62).
+    SystemdCredential,
+    /// The OS secret store.
+    OsStore,
+    /// `ca-key.pem`.
+    File,
+}
+
+impl KeySource {
+    /// The source in a sentence, for logs.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::SystemdCredential => {
+                "the systemd credential agent-harbor.llm-proxy-ca-key (decrypted by the service \
+                 manager into the unit's private credentials directory)"
+            }
+            Self::OsStore => "the OS secret store",
+            Self::File => "the key file ca-key.pem",
+        }
+    }
+}
+
+/// `ca-key-source.json`: where `serve-remote` found the key of the CA it
+/// serves, written at every start and CA reload
+/// ([`CaStateDir::record_key_source`]). It holds no secret. `ah health`
+/// reads it because a systemd credential is visible only inside the unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeySourceRecord {
+    /// The fingerprint of the CA whose key was loaded.
+    pub sha256: String,
+    /// Where the key came from.
+    pub source: KeySource,
+    /// The credential's name, for [`KeySource::SystemdCredential`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    /// When the key was loaded; the proxy had then checked it is `ca.pem`'s
+    /// key.
+    pub loaded_at: DateTime<Utc>,
+}
+
+/// Why `ah health` believes the key is in a systemd credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredentialEvidence {
+    /// This process read the credential and it is `ca.pem`'s key (it runs
+    /// inside the unit, or with its `$CREDENTIALS_DIRECTORY`).
+    Read,
+    /// `serve-remote` recorded that it loaded `ca.pem`'s key from the
+    /// credential ([`KeySourceRecord`]).
+    Reported {
+        /// When.
+        loaded_at: DateTime<Utc>,
+    },
+}
 /// Common name of the CA the remote proxy generates.
 pub const CA_COMMON_NAME: &str = "Agent Harbor Remote LLM Proxy CA";
 
 /// What the proxy reports about its CA: the body of
 /// `GET /.well-known/agent-harbor/proxy-ca.json` and the contents of
-/// `ca.json` (`specs/Remote-LLM-Proxy.md` § Certificate distribution).
+/// `ca.json` (`specs/Remote-LLM-Proxy-Trust.md` § Certificate distribution).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CaMetadata {
@@ -71,6 +170,7 @@ pub struct ProxyCa {
     cert_pem: String,
     key_pem: String,
     metadata: CaMetadata,
+    key_source: KeySource,
 }
 
 impl ProxyCa {
@@ -84,10 +184,16 @@ impl ProxyCa {
         &self.metadata
     }
 
-    /// The CA signing key, PEM-encoded. Only the listener uses it, to issue
-    /// its own leaves; it is never served or logged.
-    pub(crate) fn key_pem(&self) -> &str {
+    /// The CA signing key, PEM-encoded. Only a listener uses it, to issue
+    /// its own leaves (the remote proxy, and `raw-tls-mitm-launch` with the
+    /// device CA); it is never served, logged or written to a file.
+    pub fn key_pem(&self) -> &str {
         &self.key_pem
+    }
+
+    /// Where the key came from.
+    pub fn key_source(&self) -> KeySource {
+        self.key_source
     }
 }
 
@@ -98,6 +204,7 @@ impl std::fmt::Debug for ProxyCa {
             .field("cert_pem", &self.cert_pem)
             .field("key_pem", &"<redacted>")
             .field("metadata", &self.metadata)
+            .field("key_source", &self.key_source)
             .finish()
     }
 }
@@ -202,18 +309,242 @@ pub enum CaStateError {
     /// Generating a new CA failed.
     #[error("generate CA: {0}")]
     Generate(#[source] CaError),
+    /// The OS secret store holding the CA key failed.
+    #[error("CA key of {dir}: {source}")]
+    KeyStore {
+        /// The state directory.
+        dir: PathBuf,
+        /// What the store said.
+        #[source]
+        source: CaKeyStoreError,
+    },
+    /// Neither `ca-key.pem` nor the OS secret store holds the key of the
+    /// certificate.
+    #[error(
+        "the private key of the CA {sha256} in {dir} is neither in {CA_KEY_FILE} nor in the OS \
+         secret store; create a new CA (`llm-api-proxy serve-remote rotate-ca`, or \
+         `{FIX_PROXY_TRUST_COMMAND}` for the local proxy's device CA)"
+    )]
+    KeyMissing {
+        /// The state directory.
+        dir: PathBuf,
+        /// The certificate's fingerprint.
+        sha256: String,
+    },
+    /// The systemd credential exists but cannot be read, or is not protected
+    /// as the service manager protects one.
+    #[error("CA key credential of {dir}: {source}")]
+    Credential {
+        /// The state directory.
+        dir: PathBuf,
+        /// What is wrong.
+        #[source]
+        source: CredentialError,
+    },
+    /// The unit loads a CA key credential, but the state directory holds no
+    /// CA: a new CA would need its key written somewhere, and the credential
+    /// shows the operator meant an existing one.
+    #[error(
+        "the systemd credential {credential} holds a CA key, but {dir} holds no CA (ca.pem, \
+         ca.json); restore the state directory the credential was made from, or remove \
+         LoadCredentialEncrypted= from the unit to create a new CA"
+    )]
+    CredentialWithoutCa {
+        /// The state directory.
+        dir: PathBuf,
+        /// The credential's file.
+        credential: PathBuf,
+    },
+    /// `ca-key.pem` is not deleted on `serve-remote`'s record of a credential
+    /// load alone: this process must read the credential itself.
+    #[error(
+        "ca-key.pem in {dir} is not deleted: serve-remote recorded loading the key from the \
+         systemd credential agent-harbor.llm-proxy-ca-key, but this process cannot read the \
+         credential to confirm that it still holds the key; run the deletion inside the \
+         credential's context (`systemd-run` with the unit's User= and LoadCredentialEncrypted=)"
+    )]
+    CredentialNotRead {
+        /// The state directory.
+        dir: PathBuf,
+    },
 }
 
-/// The CA state directory of one remote proxy.
+/// Where a CA's private key is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyLocation {
+    /// In the OS secret store only.
+    OsStore,
+    /// In `ca-key.pem` only (an earlier installation, a host without a
+    /// store, or a test harness's debug build).
+    File,
+    /// In both: a key file the repair command copied but did not delete.
+    OsStoreAndFile,
+    /// In the systemd credential (decision Q62) only.
+    SystemdCredential,
+    /// In the systemd credential, and a `ca-key.pem` copy remains (the file
+    /// the credential was encrypted from, or a rotation's new key).
+    SystemdCredentialAndFile,
+    /// Nowhere this directory can see.
+    Missing,
+}
+
+/// What [`CaStateDir::inspect_custody`] found. The key itself is not read.
+#[derive(Debug, Clone)]
+pub struct CaCustody {
+    /// The certificate, PEM.
+    pub cert_pem: String,
+    /// The certificate, inspected.
+    pub inspected: InspectedCa,
+    /// `Ok` when the certificate is a CA carrying the name constraints a
+    /// proxy CA must (a critical extension permitting only intercepted hosts
+    /// and the proxy's own declared names); the reason otherwise.
+    pub name_constrained: Result<(), String>,
+    /// Where the key is.
+    pub key: KeyLocation,
+    /// Why the store could not be asked, when it could not; [`Self::key`]
+    /// then reflects the key file alone.
+    pub store_problem: Option<CaKeyStoreError>,
+    /// Who may read the stored key without a prompt, when it is stored.
+    pub access: Option<KeyAccess>,
+    /// Why the key is believed to be in the systemd credential, when it is.
+    pub credential: Option<CredentialEvidence>,
+    /// What is wrong with the systemd credential this process can see (it
+    /// cannot be read or is not protected, or it holds another CA's key).
+    pub credential_problem: Option<String>,
+}
+
+/// The CA state directory of one remote proxy, or of the local proxy's
+/// device CA ([`crate::device_ca`]).
 #[derive(Debug, Clone)]
 pub struct CaStateDir {
     dir: PathBuf,
+    /// The OS secret store for the key; `None` keeps the key in
+    /// `ca-key.pem` only (a test harness's debug build, or a caller that
+    /// holds no OS store).
+    key_store: Option<Arc<dyn CaKeyStore>>,
+    /// Whether a new key may fall back to `ca-key.pem` when the store does
+    /// not exist on this host.
+    key_file_fallback: bool,
+    /// The systemd credential read before the store and the file (Q62).
+    credential: Option<SystemdCredential>,
+    /// The common name of a CA this directory generates.
+    common_name: String,
 }
 
 impl CaStateDir {
     /// Address the state directory at `dir`. Nothing is read or created yet.
+    /// The key is kept in `ca-key.pem` unless [`Self::with_key_store`] says
+    /// otherwise.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            key_store: None,
+            key_file_fallback: true,
+            credential: None,
+            common_name: CA_COMMON_NAME.to_string(),
+        }
+    }
+
+    /// Read the key first from `credential` (a systemd credential, decision
+    /// Q62) when it exists and is `ca.pem`'s key; `None` leaves the custody
+    /// as it is.
+    #[must_use]
+    pub fn with_systemd_credential(mut self, credential: Option<SystemdCredential>) -> Self {
+        self.credential = credential;
+        self
+    }
+
+    /// The systemd credential, if any.
+    pub fn systemd_credential(&self) -> Option<&SystemdCredential> {
+        self.credential.as_ref()
+    }
+
+    /// Path of `ca-key-source.json`.
+    pub fn key_source_path(&self) -> PathBuf {
+        self.dir.join(CA_KEY_SOURCE_FILE)
+    }
+
+    /// Record where `ca`'s key came from in `ca-key-source.json` (owner
+    /// read-write, others read: it holds no secret), for `ah health`.
+    pub fn record_key_source(&self, ca: &ProxyCa) -> Result<(), CaStateError> {
+        let record = KeySourceRecord {
+            sha256: ca.metadata.sha256.clone(),
+            source: ca.key_source,
+            credential: (ca.key_source == KeySource::SystemdCredential)
+                .then(|| ah_proxy_ca_custody::CA_KEY_CREDENTIAL_NAME.to_string()),
+            loaded_at: Utc::now(),
+        };
+        let path = self.key_source_path();
+        let json = serde_json::to_vec_pretty(&record).map_err(|source| CaStateError::Metadata {
+            path: path.clone(),
+            source,
+        })?;
+        write_atomic(&path, &json, 0o644)
+    }
+
+    /// `ca-key-source.json`, when it exists and parses.
+    pub fn read_key_source(&self) -> Option<KeySourceRecord> {
+        let text = fs::read_to_string(self.key_source_path()).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    /// Whether a systemd credential, read now or reported by `serve-remote`,
+    /// holds the key of `inspected` ([`Self::inspect_custody`]); the problem
+    /// with the credential this process sees, if any.
+    fn credential_evidence(
+        &self,
+        inspected: &InspectedCa,
+    ) -> Result<(Option<CredentialEvidence>, Option<String>), CaStateError> {
+        let spki = subject_public_key_info(inspected)?;
+        let mut problem = None;
+        if let Some(credential) = &self.credential {
+            match credential.read() {
+                Ok(Some(key)) => match key_matches(&key, &spki, &credential.path()) {
+                    Ok(true) => return Ok((Some(CredentialEvidence::Read), None)),
+                    Ok(false) => {
+                        problem = Some(format!(
+                            "the systemd credential {} holds the key of another CA (encrypted \
+                             before a rotation); encrypt the current key again",
+                            credential.name()
+                        ));
+                    }
+                    Err(error) => problem = Some(error.to_string()),
+                },
+                Ok(None) => {}
+                Err(error) => problem = Some(error.to_string()),
+            }
+        }
+        let reported = self.read_key_source().and_then(|record| {
+            (record.source == KeySource::SystemdCredential && record.sha256 == inspected.sha256)
+                .then_some(CredentialEvidence::Reported {
+                    loaded_at: record.loaded_at,
+                })
+        });
+        Ok((if problem.is_some() { None } else { reported }, problem))
+    }
+
+    /// Keep the key in `store`. With `key_file_fallback`, a new key goes to
+    /// `ca-key.pem` (with a warning) when the store does not exist on this
+    /// host
+    /// ([`ah_proxy_ca_custody::CustodyPlatform::allows_key_file_fallback`]);
+    /// without it, generating a CA then fails.
+    #[must_use]
+    pub fn with_key_store(mut self, store: Arc<dyn CaKeyStore>, key_file_fallback: bool) -> Self {
+        self.key_store = Some(store);
+        self.key_file_fallback = key_file_fallback;
+        self
+    }
+
+    /// Generate CAs under another common name.
+    #[must_use]
+    pub fn with_common_name(mut self, common_name: impl Into<String>) -> Self {
+        self.common_name = common_name.into();
+        self
+    }
+
+    /// The key store, if any.
+    pub fn key_store(&self) -> Option<&Arc<dyn CaKeyStore>> {
+        self.key_store.as_ref()
     }
 
     /// The state directory.
@@ -260,10 +591,20 @@ impl CaStateDir {
                 }
             }
         }
+        let credential = self.credential.as_ref().filter(|credential| credential.exists());
         if present.is_empty() {
+            if let Some(credential) = credential {
+                return Err(CaStateError::CredentialWithoutCa {
+                    dir: self.dir.clone(),
+                    credential: credential.path(),
+                });
+            }
             return Ok((self.write_new_ca(public_names, None)?, true));
         }
-        if !missing.is_empty() {
+        // With a key store or a credential the key is normally not a file
+        // at all.
+        let key_optional = self.key_store.is_some() || credential.is_some();
+        if missing.iter().any(|file| !(key_optional && *file == CA_KEY_FILE)) {
             return Err(CaStateError::Incomplete {
                 dir: self.dir.clone(),
                 present,
@@ -304,11 +645,14 @@ impl CaStateDir {
     /// ([`ca::require_name_constrained`]) and that permits every one of
     /// `public_names`; the key is the certificate's key; and `ca.json`
     /// reports exactly the certificate's fingerprint, expiry and constraints.
+    ///
+    /// The key comes from `ca-key.pem` when that file holds the
+    /// certificate's key (an earlier installation, or a host without an OS
+    /// store; a warning names `ah health fix-proxy-trust`), else from the
+    /// key store ([`Self::with_key_store`]).
     pub fn load(&self, public_names: &[PublicName]) -> Result<ProxyCa, CaStateError> {
         let cert_path = self.cert_path();
-        let key_path = self.key_path();
         check_state_dir(&self.dir)?;
-        let key_pem = read_key(&key_path)?;
         let cert_pem = read_text(&cert_path)?;
         // `ca.pem` is served verbatim, so it must hold the certificate and
         // nothing else: a key pasted into it would otherwise be published.
@@ -343,13 +687,7 @@ impl CaStateDir {
             }
         }
 
-        let key = KeyPair::from_pem(&key_pem).map_err(|error| CaStateError::Key {
-            path: key_path.clone(),
-            reason: error.to_string(),
-        })?;
-        if key.public_key_der() != subject_public_key_info(&inspected)? {
-            return Err(self.inconsistent("ca-key.pem is not the key of ca.pem"));
-        }
+        let (key_pem, key_source) = self.load_key(&inspected)?;
 
         let expected = metadata_for(&inspected, metadata.rotated_at);
         if metadata != expected {
@@ -359,9 +697,156 @@ impl CaStateDir {
         }
         Ok(ProxyCa {
             cert_pem,
-            key_pem,
+            key_pem: key_pem.to_string(),
             metadata,
+            key_source,
         })
+    }
+
+    /// The key of `inspected`, and where it came from: the systemd
+    /// credential when it holds that key (decision Q62), else
+    /// [`Self::load_stored_key`].
+    ///
+    /// A credential that cannot be read or is not protected stops the load:
+    /// the operator put the key there, and serving from a weaker place
+    /// without saying so would hide it. A credential holding another CA's key
+    /// (the CA was rotated since it was encrypted) is skipped with a
+    /// warning.
+    fn load_key(
+        &self,
+        inspected: &InspectedCa,
+    ) -> Result<(Zeroizing<String>, KeySource), CaStateError> {
+        if let Some(credential) = &self.credential {
+            let read = credential.read().map_err(|source| CaStateError::Credential {
+                dir: self.dir.clone(),
+                source,
+            })?;
+            if let Some(key) = read {
+                let spki = subject_public_key_info(inspected)?;
+                if key_matches(&key, &spki, &credential.path())? {
+                    if fs::symlink_metadata(self.key_path()).is_ok() {
+                        tracing::warn!(
+                            path = %self.key_path().display(),
+                            credential = credential.name(),
+                            "the proxy CA key is in the systemd credential and a copy remains in \
+                             a key file; run `{FIX_PROXY_TRUST_COMMAND} --proxy-state-dir {}` to \
+                             delete the file",
+                            self.dir.display()
+                        );
+                    }
+                    return Ok((key, KeySource::SystemdCredential));
+                }
+                tracing::warn!(
+                    credential = credential.name(),
+                    sha256 = %inspected.sha256,
+                    "the systemd credential holds the key of another CA (encrypted before a \
+                     rotation); the current CA's key is read from the OS secret store or \
+                     ca-key.pem until the credential is encrypted again"
+                );
+            }
+        }
+        self.load_stored_key(inspected)
+    }
+
+    /// The key of `inspected`: from `ca-key.pem` when it holds that key,
+    /// else from the key store.
+    ///
+    /// A `ca-key.pem` of another CA is skipped when a store is configured (a
+    /// rotation stores the new key before the old file is gone, so a reader
+    /// may briefly see both), and refused otherwise.
+    fn load_stored_key(
+        &self,
+        inspected: &InspectedCa,
+    ) -> Result<(Zeroizing<String>, KeySource), CaStateError> {
+        let key_path = self.key_path();
+        let spki = subject_public_key_info(inspected)?;
+        let file_exists = match fs::symlink_metadata(&key_path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(source) => {
+                return Err(CaStateError::Io {
+                    action: "stat",
+                    path: key_path,
+                    source,
+                });
+            }
+        };
+        let Some(store) = &self.key_store else {
+            // No store: the file is the only place, as before RLP-AREQ3.
+            let key = Zeroizing::new(read_key(&key_path)?);
+            if !key_matches(&key, &spki, &key_path)? {
+                return Err(self.inconsistent("ca-key.pem is not the key of ca.pem"));
+            }
+            return Ok((key, KeySource::File));
+        };
+        if file_exists {
+            let key = Zeroizing::new(read_key(&key_path)?);
+            if key_matches(&key, &spki, &key_path)? {
+                self.warn_key_file(store.as_ref(), &inspected.sha256);
+                return Ok((key, KeySource::File));
+            }
+        }
+        match store.get(&inspected.sha256) {
+            Ok(Some(key)) => {
+                if key_matches(&key, &spki, &key_path)? {
+                    Ok((key, KeySource::OsStore))
+                } else {
+                    Err(self
+                        .inconsistent("the key in the OS secret store is not the key of ca.pem"))
+                }
+            }
+            Ok(None) if file_exists => {
+                Err(self.inconsistent("ca-key.pem is not the key of ca.pem"))
+            }
+            Ok(None) => Err(CaStateError::KeyMissing {
+                dir: self.dir.clone(),
+                sha256: inspected.sha256.clone(),
+            }),
+            Err(source) => Err(CaStateError::KeyStore {
+                dir: self.dir.clone(),
+                source,
+            }),
+        }
+    }
+
+    /// Say that the key is in a file, and what to do about it
+    /// (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody: "A key
+    /// still in a file").
+    fn warn_key_file(&self, store: &dyn CaKeyStore, sha256: &str) {
+        let path = self.key_path();
+        match store.contains(sha256) {
+            Ok(true) => tracing::warn!(
+                path = %path.display(),
+                store = store.store_name(),
+                "the proxy CA key is in the OS secret store and still in a key file; run \
+                 `{FIX_PROXY_TRUST_COMMAND} --proxy-state-dir {}` to delete the file copy",
+                self.dir.display()
+            ),
+            Ok(false) => tracing::warn!(
+                path = %path.display(),
+                store = store.store_name(),
+                "the proxy CA key is kept in a key file that any process of this user can read; \
+                 run `{FIX_PROXY_TRUST_COMMAND} --proxy-state-dir {}` to move it into the OS \
+                 secret store",
+                self.dir.display()
+            ),
+            Err(error) if error.is_unavailable() => tracing::warn!(
+                path = %path.display(),
+                reason = %error,
+                "the proxy CA key is kept in a key file that any process of this user can read, \
+                 because the OS secret store is not available (no Secret Service on this \
+                 host, or a build that does not link it); on a headless host, load it as the \
+                 encrypted systemd credential agent-harbor.llm-proxy-ca-key instead (decision \
+                 Q62, `{FIX_PROXY_TRUST_COMMAND} --proxy-state-dir {}` explains how)",
+                self.dir.display()
+            ),
+            Err(error) => tracing::warn!(
+                path = %path.display(),
+                error = %error,
+                "the proxy CA key is kept in a key file; the OS secret store could not be asked \
+                 whether it holds a copy"
+            ),
+        }
     }
 
     fn inconsistent(&self, reason: &str) -> CaStateError {
@@ -372,6 +857,12 @@ impl CaStateDir {
     }
 
     /// Generate a CA and write it: key, certificate, then metadata.
+    ///
+    /// With a key store the key goes into the store first (read back there),
+    /// so a certificate is never published whose key was not kept; then the
+    /// replaced CA's key file and store item are removed. Without a store, or
+    /// when the store does not exist and the fallback is allowed, the key is
+    /// written to `ca-key.pem` as before.
     fn write_new_ca(
         &self,
         public_names: &[PublicName],
@@ -380,7 +871,7 @@ impl CaStateDir {
         create_state_dir(&self.dir)?;
         check_state_dir(&self.dir)?;
         let generated =
-            ca::generate(CA_COMMON_NAME, public_names).map_err(CaStateError::Generate)?;
+            ca::generate(&self.common_name, public_names).map_err(CaStateError::Generate)?;
         let inspected = ca::inspect_der(&generated.cert_der).map_err(CaStateError::Generate)?;
 
         // `rotated_at` must move forward even when two rotations land within
@@ -397,16 +888,273 @@ impl CaStateDir {
                 path: metadata_path.clone(),
                 source,
             })?;
+        let previous_sha256 = self.read_metadata().ok().map(|previous| previous.sha256);
 
-        write_atomic(&self.key_path(), generated.key_pem.as_bytes(), 0o600)?;
+        let key_in_store = match &self.key_store {
+            None => false,
+            Some(store) => match store.put(&inspected.sha256, &generated.key_pem) {
+                Ok(()) => true,
+                Err(error) if error.is_unavailable() && self.key_file_fallback => {
+                    tracing::warn!(
+                        path = %self.key_path().display(),
+                        reason = %error,
+                        "the OS secret store is not available (no Secret Service on this host, or \
+                         a build that does not link it), so the new proxy CA key is kept in a \
+                         key file that any process of this user can read"
+                    );
+                    false
+                }
+                Err(source) => {
+                    return Err(CaStateError::KeyStore {
+                        dir: self.dir.clone(),
+                        source,
+                    });
+                }
+            },
+        };
+        if !key_in_store {
+            write_atomic(&self.key_path(), generated.key_pem.as_bytes(), 0o600)?;
+        }
         write_atomic(&self.cert_path(), generated.cert_pem.as_bytes(), 0o644)?;
         write_atomic(&metadata_path, &metadata_json, 0o644)?;
+
+        if key_in_store {
+            // A key file left here belongs to the CA just replaced; keeping a
+            // retired signing key readable serves nobody.
+            match fs::remove_file(self.key_path()) {
+                Ok(()) => tracing::info!(
+                    path = %self.key_path().display(),
+                    "removed the key file of the replaced proxy CA"
+                ),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(
+                    path = %self.key_path().display(),
+                    error = %error,
+                    "could not remove the key file of the replaced proxy CA; remove it by hand"
+                ),
+            }
+        }
+        if let (Some(store), Some(previous)) = (&self.key_store, previous_sha256) {
+            if previous != inspected.sha256 {
+                if let Err(error) = store.remove(&previous) {
+                    tracing::warn!(
+                        sha256 = %previous,
+                        error = %error,
+                        "could not remove the replaced proxy CA's key from the OS secret store"
+                    );
+                }
+            }
+        }
         Ok(ProxyCa {
             cert_pem: generated.cert_pem.clone(),
             key_pem: generated.key_pem.clone(),
             metadata,
+            key_source: if key_in_store {
+                KeySource::OsStore
+            } else {
+                KeySource::File
+            },
         })
     }
+
+    /// Where this directory's CA key is and whether the certificate carries
+    /// proper name constraints, without reading the key (`ah health`).
+    ///
+    /// `public_names` are the names the CA may permit beyond the intercepted
+    /// hosts; `None` accepts the names the certificate itself declares (a
+    /// `serve-remote` directory whose configuration this caller does not
+    /// know). `Ok(None)` when there is no `ca.pem`.
+    pub fn inspect_custody(
+        &self,
+        public_names: Option<&[PublicName]>,
+    ) -> Result<Option<CaCustody>, CaStateError> {
+        let cert_path = self.cert_path();
+        let cert_pem = match fs::read_to_string(&cert_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(CaStateError::Io {
+                    action: "read",
+                    path: cert_path,
+                    source,
+                });
+            }
+        };
+        let inspected = ca::inspect(&cert_pem).map_err(|source| CaStateError::Ca {
+            path: cert_path.clone(),
+            source,
+        })?;
+        let declared = match public_names {
+            Some(names) => names.to_vec(),
+            None => inspected
+                .name_constraints
+                .as_ref()
+                .map(|extension| ca::declared_public_names(&extension.constraints))
+                .unwrap_or_default(),
+        };
+        let name_constrained =
+            ca::require_name_constrained(&inspected, &declared).map_err(|error| error.to_string());
+        let file = fs::symlink_metadata(self.key_path()).is_ok();
+        let (credential, credential_problem) = self.credential_evidence(&inspected)?;
+        if credential.is_some() {
+            // The credential takes precedence, as when the proxy loads the
+            // key; the OS store is not asked (a headless host has none).
+            return Ok(Some(CaCustody {
+                cert_pem,
+                inspected,
+                name_constrained,
+                key: if file {
+                    KeyLocation::SystemdCredentialAndFile
+                } else {
+                    KeyLocation::SystemdCredential
+                },
+                store_problem: None,
+                access: None,
+                credential,
+                credential_problem,
+            }));
+        }
+        let (stored, store_problem, access) = match &self.key_store {
+            None => (false, None, None),
+            Some(store) => match store.contains(&inspected.sha256) {
+                Ok(true) => match store.access(&inspected.sha256) {
+                    Ok(access) => (true, None, Some(access)),
+                    Err(error) => (true, Some(error), None),
+                },
+                Ok(false) => (false, None, None),
+                Err(error) => (false, Some(error), None),
+            },
+        };
+        let key = match (stored, file) {
+            (true, true) => KeyLocation::OsStoreAndFile,
+            (true, false) => KeyLocation::OsStore,
+            (false, true) => KeyLocation::File,
+            (false, false) => KeyLocation::Missing,
+        };
+        Ok(Some(CaCustody {
+            cert_pem,
+            inspected,
+            name_constrained,
+            key,
+            store_problem,
+            access,
+            credential: None,
+            credential_problem,
+        }))
+    }
+
+    /// Copy the key in `ca-key.pem` into the key store (RLP-AREQ4, step 2 of
+    /// the repair): the file must hold the key of `ca.pem`, and the store
+    /// must read it back unchanged. The file is left in place; deleting it is
+    /// a separate, confirmed step ([`Self::delete_key_file`]). Returns the
+    /// CA's fingerprint.
+    pub fn move_key_file_to_store(&self) -> Result<String, CaStateError> {
+        let store = self.require_store()?;
+        check_state_dir(&self.dir)?;
+        let (inspected, key) = self.file_key_of_certificate()?;
+        store.put(&inspected.sha256, &key).map_err(|source| CaStateError::KeyStore {
+            dir: self.dir.clone(),
+            source,
+        })?;
+        Ok(inspected.sha256)
+    }
+
+    /// Delete `ca-key.pem`, but only after checking (again) that the key is
+    /// kept elsewhere: the file must hold `ca.pem`'s key, and either this
+    /// process reads the systemd credential now and it holds that key
+    /// (decision Q62), or the key store holds exactly the same key for
+    /// `ca.pem`'s fingerprint.
+    ///
+    /// `serve-remote`'s record of an earlier credential load
+    /// ([`KeySourceRecord`]) is not enough: it shows the credential held the
+    /// key at that start, not that the encrypted credential the unit loads
+    /// now still decrypts to it (it may have been replaced, re-bound to other
+    /// PCRs or dropped from the unit since), and after the deletion it would
+    /// be the only copy of the key. Reading it now, through the service
+    /// manager in the unit's credential context, is the same decryption the
+    /// next start performs.
+    pub fn delete_key_file(&self) -> Result<(), CaStateError> {
+        let (inspected, key) = self.file_key_of_certificate()?;
+        match self.credential_evidence(&inspected)?.0 {
+            Some(CredentialEvidence::Read) => {}
+            Some(CredentialEvidence::Reported { .. }) => {
+                self.check_store_holds(&inspected, &key).map_err(|_| {
+                    CaStateError::CredentialNotRead {
+                        dir: self.dir.clone(),
+                    }
+                })?;
+            }
+            None => self.check_store_holds(&inspected, &key)?,
+        }
+        self.remove_key_file()
+    }
+
+    /// Whether the key store holds exactly `key` for `inspected`'s
+    /// fingerprint; the reason otherwise.
+    fn check_store_holds(&self, inspected: &InspectedCa, key: &str) -> Result<(), CaStateError> {
+        let store = self.require_store()?;
+        match store.get(&inspected.sha256) {
+            Ok(Some(stored)) if stored.as_str() == key => Ok(()),
+            Ok(_) => Err(self.inconsistent(
+                "the OS secret store does not hold the key of ca-key.pem, so the file is not \
+                 deleted",
+            )),
+            Err(source) => Err(CaStateError::KeyStore {
+                dir: self.dir.clone(),
+                source,
+            }),
+        }
+    }
+
+    /// Remove `ca-key.pem` and persist the removal.
+    fn remove_key_file(&self) -> Result<(), CaStateError> {
+        let path = self.key_path();
+        fs::remove_file(&path).map_err(|source| CaStateError::Io {
+            action: "delete",
+            path,
+            source,
+        })?;
+        if let Ok(dir) = fs::File::open(&self.dir) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+
+    fn require_store(&self) -> Result<&Arc<dyn CaKeyStore>, CaStateError> {
+        self.key_store.as_ref().ok_or_else(|| CaStateError::KeyStore {
+            dir: self.dir.clone(),
+            source: CaKeyStoreError::Unavailable {
+                store: "the OS secret store",
+                reason: "no key store was configured for this state directory".to_string(),
+            },
+        })
+    }
+
+    /// `ca.pem` inspected, and `ca-key.pem` when it is that certificate's key.
+    fn file_key_of_certificate(&self) -> Result<(InspectedCa, Zeroizing<String>), CaStateError> {
+        let cert_path = self.cert_path();
+        let cert_pem = read_text(&cert_path)?;
+        let inspected = ca::inspect(&cert_pem).map_err(|source| CaStateError::Ca {
+            path: cert_path,
+            source,
+        })?;
+        let key_path = self.key_path();
+        let key = Zeroizing::new(read_key(&key_path)?);
+        if !key_matches(&key, &subject_public_key_info(&inspected)?, &key_path)? {
+            return Err(self.inconsistent("ca-key.pem is not the key of ca.pem"));
+        }
+        Ok((inspected, key))
+    }
+}
+
+/// Whether the PEM private key `key_pem` is the key of the certificate whose
+/// DER SubjectPublicKeyInfo is `spki`.
+fn key_matches(key_pem: &str, spki: &[u8], path: &Path) -> Result<bool, CaStateError> {
+    let key = KeyPair::from_pem(key_pem).map_err(|error| CaStateError::Key {
+        path: path.to_path_buf(),
+        reason: error.to_string(),
+    })?;
+    Ok(key.public_key_der() == spki)
 }
 
 /// The metadata describing `inspected`, generated at `rotated_at`.
@@ -523,6 +1271,8 @@ pub(crate) enum OwnerOnlyReadError {
         source: io::Error,
     },
     /// The file is owned by another user or has a group or other bit set.
+    /// Only the Unix `read_owner_only` constructs it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     Permissions {
         /// Its permission bits.
         mode: u32,
@@ -841,5 +1591,488 @@ mod tests {
         let rotated = state.rotate(&public_names()).expect("rotate");
         assert!(rotated.metadata().rotated_at > future.rotated_at);
         assert_ne!(rotated.metadata().sha256, first.metadata().sha256);
+    }
+
+    // ---- Key custody (RLP-AREQ3) -------------------------------------------
+
+    use ah_proxy_ca_custody::{KeyringCaKeyStore, KeyringSource};
+
+    fn memory_store() -> Arc<dyn CaKeyStore> {
+        Arc::new(KeyringCaKeyStore::in_memory("the test store").expect("store"))
+    }
+
+    fn absent_store() -> Arc<dyn CaKeyStore> {
+        Arc::new(KeyringCaKeyStore::new(
+            KeyringSource::Absent,
+            "the test store",
+        ))
+    }
+
+    #[test]
+    fn with_a_store_a_new_key_is_never_written_to_a_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = memory_store();
+        let state = CaStateDir::new(temp.path().join("state")).with_key_store(store.clone(), true);
+        let (ca, generated) = state.load_or_generate(&public_names()).expect("generate");
+        assert!(generated);
+        assert!(!state.key_path().exists(), "no ca-key.pem with a store");
+        assert!(state.cert_path().exists() && state.metadata_path().exists());
+        let stored = store.get(&ca.metadata().sha256).expect("get").expect("stored");
+        assert_eq!(stored.as_str(), ca.key_pem());
+        // Reloading finds the key in the store.
+        let (reloaded, generated) = state.load_or_generate(&public_names()).expect("reload");
+        assert!(!generated);
+        assert_eq!(reloaded.key_pem(), ca.key_pem());
+        let custody = state.inspect_custody(None).expect("inspect").expect("present");
+        assert_eq!(custody.key, KeyLocation::OsStore);
+        assert!(
+            custody.name_constrained.is_ok(),
+            "{:?}",
+            custody.name_constrained
+        );
+        assert_eq!(custody.access, Some(KeyAccess::NotApplicable));
+    }
+
+    #[test]
+    fn a_missing_store_falls_back_to_the_file_only_when_allowed() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fallback =
+            CaStateDir::new(temp.path().join("linux")).with_key_store(absent_store(), true);
+        fallback.load_or_generate(&public_names()).expect("generate with the fallback");
+        assert!(
+            fallback.key_path().exists(),
+            "the fallback writes ca-key.pem"
+        );
+        let custody = fallback.inspect_custody(None).expect("inspect").expect("present");
+        assert_eq!(custody.key, KeyLocation::File);
+        assert!(custody.store_problem.as_ref().is_some_and(CaKeyStoreError::is_unavailable));
+
+        let strict =
+            CaStateDir::new(temp.path().join("macos")).with_key_store(absent_store(), false);
+        let error = strict.load_or_generate(&public_names()).expect_err("no fallback");
+        assert!(matches!(error, CaStateError::KeyStore { .. }), "{error}");
+        assert!(!strict.key_path().exists() && !strict.cert_path().exists());
+    }
+
+    /// RLP-AREQ4 step 2: a key in a file (an earlier installation) keeps
+    /// working, is copied into the store, and the file goes only when the
+    /// store holds the identical key.
+    #[test]
+    fn a_file_key_is_moved_into_the_store_and_then_deleted() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("state");
+        let (legacy, _) = CaStateDir::new(&dir).load_or_generate(&public_names()).expect("legacy");
+        let store = memory_store();
+        let state = CaStateDir::new(&dir).with_key_store(store.clone(), true);
+
+        // Still served from the file.
+        assert_eq!(
+            state.load(&public_names()).expect("load").key_pem(),
+            legacy.key_pem()
+        );
+        assert_eq!(
+            state.inspect_custody(None).expect("inspect").expect("ca").key,
+            KeyLocation::File
+        );
+
+        // Deleting before the move is refused.
+        let refused = state.delete_key_file().expect_err("not in the store yet");
+        assert!(
+            matches!(refused, CaStateError::Inconsistent { .. }),
+            "{refused}"
+        );
+        assert!(state.key_path().exists());
+
+        let sha256 = state.move_key_file_to_store().expect("move");
+        assert_eq!(sha256, legacy.metadata().sha256);
+        assert_eq!(
+            state.inspect_custody(None).expect("inspect").expect("ca").key,
+            KeyLocation::OsStoreAndFile
+        );
+        state.delete_key_file().expect("delete");
+        assert!(!state.key_path().exists());
+        assert_eq!(
+            state.inspect_custody(None).expect("inspect").expect("ca").key,
+            KeyLocation::OsStore
+        );
+        assert_eq!(
+            state.load(&public_names()).expect("load").key_pem(),
+            legacy.key_pem()
+        );
+
+        // The store lost the key: the CA reports it missing and does not load.
+        store.remove(&sha256).expect("remove");
+        assert_eq!(
+            state.inspect_custody(None).expect("inspect").expect("ca").key,
+            KeyLocation::Missing
+        );
+        let error = state.load(&public_names()).expect_err("missing key");
+        assert!(matches!(error, CaStateError::KeyMissing { .. }), "{error}");
+        assert!(!error.to_string().contains("PRIVATE KEY"), "{error}");
+    }
+
+    #[test]
+    fn a_store_holding_another_key_is_never_trusted_for_the_certificate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = memory_store();
+        let state = CaStateDir::new(temp.path()).with_key_store(store.clone(), true);
+        let (ca, _) = state.load_or_generate(&public_names()).expect("generate");
+        let other = ca::generate(CA_COMMON_NAME, &public_names()).expect("other CA");
+        store.put(&ca.metadata().sha256, &other.key_pem).expect("swap the stored key");
+        let error = state.load(&public_names()).expect_err("foreign key");
+        assert!(
+            matches!(error, CaStateError::Inconsistent { .. }),
+            "{error}"
+        );
+    }
+
+    /// Rotation stores the new key first, then removes the replaced CA's
+    /// store item and key file.
+    #[test]
+    fn rotation_with_a_store_retires_the_old_key_everywhere() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("state");
+        let (legacy, _) = CaStateDir::new(&dir).load_or_generate(&public_names()).expect("legacy");
+        let store = memory_store();
+        let state = CaStateDir::new(&dir).with_key_store(store.clone(), true);
+        state.move_key_file_to_store().expect("move");
+        let rotated = state.rotate(&public_names()).expect("rotate");
+        assert!(
+            !state.key_path().exists(),
+            "the replaced CA's key file is removed"
+        );
+        assert!(!store.contains(&legacy.metadata().sha256).expect("contains"));
+        assert!(store.contains(&rotated.metadata().sha256).expect("contains"));
+        assert_eq!(
+            state.load(&public_names()).expect("load").key_pem(),
+            rotated.key_pem()
+        );
+    }
+
+    #[test]
+    fn custody_inspection_reports_an_unconstrained_certificate() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let state = CaStateDir::new(temp.path()).with_key_store(memory_store(), true);
+        let unconstrained = crate::mitm::generate_ca("unconstrained test CA").expect("CA");
+        write_atomic(&state.cert_path(), unconstrained.cert_pem.as_bytes(), 0o644).expect("write");
+        let custody = state.inspect_custody(None).expect("inspect").expect("present");
+        assert!(custody.name_constrained.is_err());
+        assert_eq!(custody.key, KeyLocation::Missing);
+        assert!(
+            CaStateDir::new(temp.path().join("none"))
+                .inspect_custody(None)
+                .expect("inspect")
+                .is_none()
+        );
+    }
+
+    // ---- The systemd credential (decision Q62) -----------------------------
+
+    use ah_proxy_ca_custody::SystemdCredential;
+
+    /// A credentials directory as the service manager leaves it for a
+    /// service running as this user (the `fchown` path): a `0700` directory
+    /// holding the key at `0400`.
+    #[cfg(unix)]
+    fn credential_holding(temp: &Path, key_pem: &str) -> SystemdCredential {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = temp.join("credentials");
+        fs::create_dir_all(&dir).expect("mkdir credentials");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+        let credential = SystemdCredential::in_dir(&dir);
+        let _ = fs::remove_file(credential.path());
+        write_atomic(&credential.path(), key_pem.as_bytes(), 0o400).expect("write credential");
+        credential
+    }
+
+    /// A store every call of which fails: consulting it fails the load.
+    #[derive(Debug)]
+    struct FailingStore;
+
+    impl CaKeyStore for FailingStore {
+        fn store_name(&self) -> &'static str {
+            "the failing test store"
+        }
+        fn get(&self, _: &str) -> Result<Option<Zeroizing<String>>, CaKeyStoreError> {
+            Err(self.failure())
+        }
+        fn contains(&self, _: &str) -> Result<bool, CaKeyStoreError> {
+            Err(self.failure())
+        }
+        fn put(&self, _: &str, _: &str) -> Result<(), CaKeyStoreError> {
+            Err(self.failure())
+        }
+        fn remove(&self, _: &str) -> Result<bool, CaKeyStoreError> {
+            Err(self.failure())
+        }
+        fn access(&self, _: &str) -> Result<KeyAccess, CaKeyStoreError> {
+            Err(self.failure())
+        }
+    }
+
+    impl FailingStore {
+        fn failure(&self) -> CaKeyStoreError {
+            CaKeyStoreError::Failed {
+                store: "the failing test store",
+                reason: "consulted".to_string(),
+            }
+        }
+    }
+
+    /// Precedence: the credential comes before the OS store and the file. With a
+    /// credential holding `ca.pem`'s key, neither a store that fails nor a
+    /// key file that would be refused is consulted; without it, the same
+    /// directory does not load.
+    #[cfg(unix)]
+    #[test]
+    fn a_credential_takes_precedence_over_the_store_and_the_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("state");
+        let (legacy, _) = CaStateDir::new(&dir).load_or_generate(&public_names()).expect("legacy");
+        // A key file the load would refuse (group-readable).
+        fs::set_permissions(dir.join(CA_KEY_FILE), fs::Permissions::from_mode(0o640))
+            .expect("widen the key file");
+        let credential = credential_holding(temp.path(), legacy.key_pem());
+
+        let without = CaStateDir::new(&dir).with_key_store(Arc::new(FailingStore), true);
+        assert!(
+            without.load(&public_names()).is_err(),
+            "vacuity guard: without the credential the store and the file are consulted"
+        );
+
+        let state = without.with_systemd_credential(Some(credential.clone()));
+        let ca = state.load(&public_names()).expect("loads from the credential");
+        assert_eq!(ca.key_source(), KeySource::SystemdCredential);
+        assert_eq!(ca.key_pem(), legacy.key_pem());
+
+        // Over a store holding a foreign key for the fingerprint (which the
+        // load refuses when it consults the store) and no key file.
+        fs::remove_file(dir.join(CA_KEY_FILE)).expect("remove the key file");
+        let store = memory_store();
+        let other = ca::generate(CA_COMMON_NAME, &public_names()).expect("other CA");
+        store.put(&legacy.metadata().sha256, &other.key_pem).expect("foreign key");
+        let plain = CaStateDir::new(&dir).with_key_store(store.clone(), true);
+        assert!(matches!(
+            plain.load(&public_names()),
+            Err(CaStateError::Inconsistent { .. })
+        ));
+        let ca = plain
+            .with_systemd_credential(Some(credential))
+            .load(&public_names())
+            .expect("loads from the credential");
+        assert_eq!(ca.key_source(), KeySource::SystemdCredential);
+    }
+
+    /// Without a credential the order is unchanged: a key file holding
+    /// `ca.pem`'s key, else the store.
+    #[test]
+    fn without_a_credential_the_store_and_the_file_report_their_source() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("state");
+        CaStateDir::new(&dir).load_or_generate(&public_names()).expect("legacy");
+        let store = memory_store();
+        let state = CaStateDir::new(&dir).with_key_store(store.clone(), true);
+        assert_eq!(
+            state.load(&public_names()).expect("load").key_source(),
+            KeySource::File
+        );
+        state.move_key_file_to_store().expect("move");
+        state.delete_key_file().expect("delete");
+        assert_eq!(
+            state.load(&public_names()).expect("load").key_source(),
+            KeySource::OsStore
+        );
+    }
+
+    /// A unit loading the credential with a state directory that holds no CA
+    /// is refused, and nothing is generated or written.
+    #[cfg(unix)]
+    #[test]
+    fn a_credential_without_a_ca_is_refused_and_nothing_is_written() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let generated = ca::generate(CA_COMMON_NAME, &public_names()).expect("CA");
+        let credential = credential_holding(temp.path(), &generated.key_pem);
+        let state = CaStateDir::new(temp.path().join("state"))
+            .with_key_store(memory_store(), true)
+            .with_systemd_credential(Some(credential));
+        let error = state.load_or_generate(&public_names()).expect_err("refused");
+        assert!(
+            matches!(error, CaStateError::CredentialWithoutCa { .. }),
+            "{error}"
+        );
+        assert!(!state.cert_path().exists() && !state.key_path().exists());
+    }
+
+    /// With the credential, `ca.pem` and `ca.json` alone are a complete
+    /// directory, even without an OS store (the test harness's mode).
+    #[cfg(unix)]
+    #[test]
+    fn with_a_credential_no_key_file_is_needed_or_written() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("state");
+        let (legacy, _) = CaStateDir::new(&dir).load_or_generate(&public_names()).expect("legacy");
+        let credential = credential_holding(temp.path(), legacy.key_pem());
+        fs::remove_file(dir.join(CA_KEY_FILE)).expect("remove the key file");
+        let without = CaStateDir::new(&dir);
+        assert!(matches!(
+            without.load_or_generate(&public_names()),
+            Err(CaStateError::Incomplete { .. })
+        ));
+        let state = without.with_systemd_credential(Some(credential));
+        let (ca, generated) = state.load_or_generate(&public_names()).expect("load");
+        assert!(!generated);
+        assert_eq!(ca.key_source(), KeySource::SystemdCredential);
+        assert!(!state.key_path().exists(), "the key is never written");
+        let custody = state.inspect_custody(None).expect("inspect").expect("CA");
+        assert_eq!(custody.key, KeyLocation::SystemdCredential);
+        assert_eq!(custody.credential, Some(CredentialEvidence::Read));
+    }
+
+    /// A credential that is not protected stops the load instead of being
+    /// used or silently skipped.
+    #[cfg(unix)]
+    #[test]
+    fn an_unprotected_credential_stops_the_load() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("state");
+        let (legacy, _) = CaStateDir::new(&dir).load_or_generate(&public_names()).expect("legacy");
+        let credential = credential_holding(temp.path(), legacy.key_pem());
+        fs::set_permissions(credential.path(), fs::Permissions::from_mode(0o444))
+            .expect("widen the credential");
+        let state = CaStateDir::new(&dir).with_systemd_credential(Some(credential));
+        let error = state.load(&public_names()).expect_err("refused");
+        assert!(matches!(error, CaStateError::Credential { .. }), "{error}");
+        assert!(!error.to_string().contains("PRIVATE KEY"), "{error}");
+        let custody = state.inspect_custody(None).expect("inspect").expect("CA");
+        assert!(custody.credential.is_none());
+        assert!(
+            custody
+                .credential_problem
+                .is_some_and(|problem| problem.contains("readable by others"))
+        );
+    }
+
+    /// A credential encrypted before a rotation holds the old key: the load
+    /// skips it and serves the rotated key from where the rotation put it.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_credential_is_skipped_after_a_rotation() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("state");
+        let (old, _) = CaStateDir::new(&dir).load_or_generate(&public_names()).expect("old");
+        let credential = credential_holding(temp.path(), old.key_pem());
+        let state = CaStateDir::new(&dir).with_systemd_credential(Some(credential));
+        let rotated = state.rotate(&public_names()).expect("rotate");
+        let loaded = state.load(&public_names()).expect("load");
+        assert_eq!(loaded.key_source(), KeySource::File);
+        assert_eq!(loaded.key_pem(), rotated.key_pem());
+        let custody = state.inspect_custody(None).expect("inspect").expect("CA");
+        assert_eq!(custody.key, KeyLocation::File);
+        assert!(custody.credential_problem.is_some_and(|problem| problem.contains("another CA")),);
+    }
+
+    /// `ah health` runs outside the unit: `serve-remote`'s record of a
+    /// credential load for `ca.pem`'s fingerprint is what it reports,
+    /// but only reading the credential lets the key file be deleted.
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_credential_load_is_reported_but_deleting_needs_the_credential() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("state");
+        let (legacy, _) = CaStateDir::new(&dir).load_or_generate(&public_names()).expect("legacy");
+        let state = CaStateDir::new(&dir).with_key_store(absent_store(), true);
+        assert_eq!(
+            state.inspect_custody(None).expect("inspect").expect("CA").key,
+            KeyLocation::File
+        );
+        // Without a record, deleting is refused: nothing else holds the key.
+        assert!(state.delete_key_file().is_err());
+        assert!(state.key_path().exists());
+
+        // A record for another CA proves nothing.
+        let mut record = KeySourceRecord {
+            sha256: "0".repeat(64),
+            source: KeySource::SystemdCredential,
+            credential: Some(ah_proxy_ca_custody::CA_KEY_CREDENTIAL_NAME.to_string()),
+            loaded_at: Utc::now(),
+        };
+        let write_record = |record: &KeySourceRecord| {
+            write_atomic(
+                &state.key_source_path(),
+                &serde_json::to_vec(record).expect("json"),
+                0o644,
+            )
+            .expect("write record");
+        };
+        write_record(&record);
+        assert_eq!(
+            state.inspect_custody(None).expect("inspect").expect("CA").key,
+            KeyLocation::File
+        );
+        assert!(state.delete_key_file().is_err());
+
+        // A file-sourced record of this CA proves nothing either.
+        record.sha256 = legacy.metadata().sha256.clone();
+        record.source = KeySource::File;
+        write_record(&record);
+        assert!(state.delete_key_file().is_err());
+
+        // The proxy's own record of a credential load, as `serve-remote`
+        // writes it.
+        let mut from_credential = legacy.clone();
+        from_credential.key_source = KeySource::SystemdCredential;
+        state.record_key_source(&from_credential).expect("record");
+        let read_back = state.read_key_source().expect("record parses");
+        assert_eq!(read_back.source, KeySource::SystemdCredential);
+        assert_eq!(read_back.sha256, legacy.metadata().sha256);
+        let text = fs::read_to_string(state.key_source_path()).expect("read record");
+        assert!(!text.contains("PRIVATE KEY"), "{text}");
+        let custody = state.inspect_custody(None).expect("inspect").expect("CA");
+        assert_eq!(custody.key, KeyLocation::SystemdCredentialAndFile);
+        assert!(matches!(
+            custody.credential,
+            Some(CredentialEvidence::Reported { .. })
+        ));
+        // The record alone does not delete the file: it shows an earlier
+        // load, not that the credential still decrypts to the key.
+        let error = state.delete_key_file().expect_err("a record alone deletes nothing");
+        assert!(
+            matches!(error, CaStateError::CredentialNotRead { .. }),
+            "{error}"
+        );
+        assert!(state.key_path().exists());
+
+        // Read through the credential's context, it does.
+        let credential = credential_holding(temp.path(), legacy.key_pem());
+        let in_context = CaStateDir::new(&dir)
+            .with_key_store(absent_store(), true)
+            .with_systemd_credential(Some(credential));
+        in_context.delete_key_file().expect("delete once the credential is read");
+        assert!(!state.key_path().exists());
+        assert_eq!(
+            state.inspect_custody(None).expect("inspect").expect("CA").key,
+            KeyLocation::SystemdCredential
+        );
+    }
+
+    /// A credential this process reads but which holds another CA's key does
+    /// not let the key file be deleted, even beside a matching record.
+    #[cfg(unix)]
+    #[test]
+    fn a_credential_of_another_ca_never_deletes_the_file() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("state");
+        let (legacy, _) = CaStateDir::new(&dir).load_or_generate(&public_names()).expect("legacy");
+        let mut from_credential = legacy.clone();
+        from_credential.key_source = KeySource::SystemdCredential;
+        CaStateDir::new(&dir).record_key_source(&from_credential).expect("record");
+        let other = ca::generate(CA_COMMON_NAME, &public_names()).expect("other CA");
+        let state = CaStateDir::new(&dir)
+            .with_key_store(absent_store(), true)
+            .with_systemd_credential(Some(credential_holding(temp.path(), &other.key_pem)));
+        assert!(state.delete_key_file().is_err());
+        assert!(state.key_path().exists());
     }
 }

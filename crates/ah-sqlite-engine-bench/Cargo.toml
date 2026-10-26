@@ -1,0 +1,36 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-sqlite-engine-bench"
+description = "SDS2 benchmark: insert, FTS5 query and open latency of plain SQLite against SQLCipher (keyed and unkeyed) on a synthetic 10k-conversation history corpus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+# The engine is chosen at build time, because `libsqlite3-sys` links exactly one
+# SQLite into a build. Without `sqlcipher` this crate's own build graph links
+# rusqlite's bundled plain SQLite (3.45.0, the engine the workspace shipped
+# before SDS2); with it, SQLCipher with the same crypto provider `ah-local-db`
+# selects per platform. Building the package alone (`cargo run -p`) keeps
+# `ah-local-db`'s features out of the graph, so the first build really is the
+# plain engine. `just bench-sqlite-engines` runs both builds.
+[features]
+sqlcipher = ["dep:libsqlite3-sys"]
+
+[dependencies]
+hex = { workspace = true }
+rusqlite = { workspace = true }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+libsqlite3-sys = { version = "0.28", features = [
+  "bundled-sqlcipher-vendored-openssl",
+], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libsqlite3-sys = { version = "0.28", features = [
+  "bundled-sqlcipher",
+], optional = true }

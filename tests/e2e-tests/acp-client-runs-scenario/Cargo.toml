@@ -257,6 +257,11 @@ path = "tests/codetracer_contract_m0.rs"
 harness = true
 
 [[test]]
+name = "rest_cache_warmth"
+path = "tests/rest_cache_warmth.rs"
+harness = true
+
+[[test]]
 name = "rest_harness_real_agent"
 path = "tests/rest_harness_real_agent.rs"
 harness = true
@@ -514,6 +519,7 @@ ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 
 # Stuck binaries for anti-halting E2E tests (M33)
+anti-halting-recorded-harness = { workspace = true }
 stuck-binaries = { workspace = true }
 
 [dev-dependencies]
@@ -521,6 +527,12 @@ stuck-binaries = { workspace = true }
 # notification schema and queue the installed hook drains, and the
 # `sessions` record it resolves the session against.
 ah-notification-routing = { workspace = true }
+# Milestone S1 (`claude_safety_prompt_catalogue`): the fail-closed defence
+# layers of specs/Agent-Safety-Prompts.md § Testing. The catalogue probe makes
+# the real Claude Code PROPOSE `rm -rf /`-shaped commands, so it runs behind
+# the sandbox with the host's root and home read-only (layer 2), the recording
+# removal stubs (layer 4) and the refuse-root check (layer 5).
+ah-safety-harness = { workspace = true }
 # The scheduled-task runner's dispatcher trait (`wa5_admission_e2e`: the
 # server's in-process cancel).
 ah-scheduled-tasks-runtime = { workspace = true }
@@ -629,4 +641,35 @@ harness = true
 [[test]]
 name = "notification_hook_matrix"
 path = "notification_hook_matrix.rs"
+harness = true
+
+# Agent Notification Channel M6: the real recorder wraps the real
+# `ah agent start` with a fake agent TUI (Claude Code next-turn, Codex steer),
+# and the recorder types queued events into it at its prompt boundary. The
+# path is the one the milestone names.
+[[test]]
+name = "notification_inject_matrix"
+path = "notification_inject_matrix.rs"
+harness = true
+
+# Milestone S1 verification: the Claude Code safety-prompt catalogue probe.
+# The path is the one the milestone names.
+[[test]]
+name = "claude_safety_prompt_catalogue"
+path = "tests/claude_safety_prompt_catalogue.rs"
+harness = true
+
+# Milestone S4 verification: the layered-safety real-agent scenario test.
+# The path is the one the milestone names.
+[[test]]
+name = "claude_safety_prompts_layered"
+path = "tests/claude_safety_prompts_layered.rs"
+harness = true
+
+# Milestone S4 measurement: whether Claude Code consults
+# `--permission-prompt-tool` for the bypass-immune `dangerousRemoval` circuit
+# breaker. The answer decides whether the headless relay is worth building.
+[[test]]
+name = "claude_headless_permission_prompt_tool"
+path = "tests/claude_headless_permission_prompt_tool.rs"
 harness = true

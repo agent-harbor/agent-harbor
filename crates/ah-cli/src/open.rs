@@ -103,6 +103,7 @@ mod tests {
     use super::is_ah_shared_link;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn shared_action_links_route_to_the_joiner() {
         // The share action — with a host, a bare token, or neither — is a
         // cross-machine session share and must be recognized for joiner routing.
@@ -116,6 +117,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn non_shared_agent_harbor_actions_stay_local() {
         // Every other action stays a local editor open (and keeps the generic
         // host/token refusal), even when it carries a token/host query param.
@@ -130,6 +132,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn non_agent_harbor_uris_are_not_shared_links() {
         assert!(!is_ah_shared_link(
             "https://ah.example.com/s/01ABCSESSION?st=t"

@@ -173,6 +173,9 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
         Ok(assignment)
     }
 
+    /// Every placement not finished, of every organization (recovery after a
+    /// restart): `assigned` and `running`, and `merging`, whose agent run
+    /// ended while its task-state merge-back is still pending.
     pub async fn list_incomplete(&self) -> Result<Vec<HostedExecutorAssignment>> {
         if self.database.is_some() {
             return Err(Error::generic(
@@ -186,7 +189,7 @@ impl<'a> HostedExecutorAssignmentStore<'a> {
             SELECT session_id, org_id, team_id, executor_id, executor_session_id,
                    command_id, request_payload, status, assigned_at, updated_at
               FROM hosted_executor_assignments
-             WHERE status IN ('assigned', 'running')
+             WHERE status IN ('assigned', 'running', 'merging')
              ORDER BY assigned_at, session_id
             "#,
         );
@@ -291,6 +294,8 @@ mod tests {
                 effective_allowed_providers: None,
                 effective_allowed_accounts: None,
                 history_exposed_repositories: Vec::new(),
+                priority: Default::default(),
+                governing_data_sources: Vec::new(),
             })
             .await
             .unwrap();
@@ -308,7 +313,21 @@ mod tests {
             })
             .await
             .unwrap();
+        // A placement whose agent run ended with its task-state merge still
+        // pending is incomplete: every replica resumes it after a restart.
+        assert!(store.set_status("session-a", "merging").await.unwrap());
+        assert_eq!(
+            store
+                .list_incomplete()
+                .await
+                .unwrap()
+                .iter()
+                .map(|assignment| assignment.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["session-a"]
+        );
         assert!(store.set_status("session-a", "succeeded").await.unwrap());
+        assert!(store.list_incomplete().await.unwrap().is_empty());
         let row = store.get("session-a").await.unwrap().unwrap();
         assert_eq!(row.org_id, tenant.org_id().as_ref());
         assert_eq!(row.team_id, None);

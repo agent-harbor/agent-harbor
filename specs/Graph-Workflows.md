@@ -1,11 +1,13 @@
 # Graph Workflows and `--loop=custom`
 
-<!-- cspell:words fixpoint -->
+<!-- cspell:words fixpoint preorder -->
 
 > **Status:** ◐ Versioned contracts and the shared durable operation API are
 > implemented (GW1, `session` operations), and so are `script`, `workflow`,
 > `integration` and `wait` operations with their receipts, reconciliation and
-> wait-event buffer (GW2); graph authoring, execution, and the WebUI are
+> wait-event buffer (GW2), and the typed graph builders of both SDKs with the
+> server-authoritative graph validator and canonical serialization (GW3);
+> graph execution, authoring workspaces, the registry and the WebUI are
 > proposed.
 
 ## Overview
@@ -75,15 +77,15 @@ executes `session`, `script`, `workflow`, `integration` and `wait`
 operations, and advertises in `contracts.operations.kinds` the ones it can
 run:
 
-- `script` and `workflow` need a local executor, so a read-only replay server
-  does not advertise them. A hosted deployment does not either: it runs every
-  session on one of the organization's own executors, never on the server
+- `script` and `workflow` need an executor that can run an operation's
+  pinned program, so a read-only replay server does not advertise them. A
+  hosted deployment runs every session on one of the organization's own
+  executors, never on the server
   ([Hosted session placement](Hosted-Tenant-Isolation.md#hosted-session-placement)),
-  and the executor protocol can only ask an executor to run an agent, not an
-  operation's pinned program
-  ([hosted operations cannot run scripts or workflows on an executor](../issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org)).
-  The sub-session path refuses an execution session there (`501`) before
-  anything is recorded, so none is ever placed on an executor as an agent.
+  and offers the two kinds for a task only while placement can reach an
+  executor of the task's fleet that advertises `operations.program`
+  ([Operation executions on an organization's executor](#operation-executions-on-an-organizations-executor));
+  otherwise they are refused before anything is recorded.
 - `integration` is offered only by single-tenant (local, single-operator)
   servers; see the `integration` bullet below for why multi-tenant
   deployments refuse it.
@@ -145,7 +147,9 @@ const result = await sdk.waitOperation(operation);
   are part of the operation's identity. A `workflow` operation names a
   command registered in the server configuration
   (`[operations.workflow-commands]`: program, interpreter, fixed arguments,
-  input/output schemas, `idempotent`); the program's digest is pinned when the
+  input/output schemas, `idempotent`) — on a hosted deployment, in its
+  organization's executors' own configuration
+  ([below](#operation-executions-on-an-organizations-executor)); the program's digest is pinned when the
   operation is created (`OperationRecord.pinned`), and a program changed since
   is `asset_unavailable` at execution. Both run as EXECUTION sessions of the
   task (server-owned `sdk.execution` label, roles `script`/`workflow` that no
@@ -363,11 +367,83 @@ A restarted program reconstructs control flow from durable state and reuses
 stable operation keys. Graph execution reconstructs its position from node
 instances. Neither an OS process exit nor an LLM assertion proves completion.
 
+### Operation executions on an organization's executor
+
+[status:implemented] A hosted deployment runs a `script` or `workflow`
+operation's execution session on one of the organization's executors, with
+the same containment, lease and ambiguity rules as a server's own executor.
+
+- **Capability.** An executor that can run an operation's pinned program
+  advertises the `operations.program` feature (version `1.0.0`) in its `Hello`
+  ([Executor Enrollment §6.8](Executor-Enrollment.md#68-capability-advertisement)).
+  Its attributes carry the workflow commands the executor's own configuration
+  registers (`workflowCommands`: per name the program's `sha256:` digest, its
+  interpreter, `idempotent`, `timeoutSeconds` and schemas) and one
+  `workflowPins` entry `<name>@<digest>` per command. An executor that does
+  not advertise the feature is never handed an execution: placement requires
+  it, so a fleet mixing old and new executors places executions only on the
+  new ones. `GET /sdk` offers `script` and `workflow` for a task only while
+  placement can reach such an executor in the task's fleet (its team, its
+  owner's admitted executors, its `requires`); otherwise a request for either
+  kind is `unsupported_operation_kind` before anything is recorded. That
+  check applies to a NEW operation only: a retry of an operation already
+  recorded under its key is answered from its record (`200`, `existing`)
+  whichever executors are connected, as the idempotency contract requires.
+  Another organization's executors never count: they are not in the task's
+  fleet, so they neither make a kind offered nor register a command for it.
+- **Registered workflow commands resolve per organization.** A hosted
+  server's own `[operations.workflow-commands]` names programs on the server,
+  which runs no tenant work, and is the operator's, not an organization's: a
+  hosted deployment refuses to start with one configured. A `workflow`
+  operation names a command the organization's executors register in their
+  own configuration (`operations-config` of the enrollment, the same TOML
+  section) and advertise; its pin is the advertised digest, read in the
+  organization's signed transaction from the executor the task already runs
+  on, else from another executor of the fleet that registers it. A command no
+  reachable executor registers is `not_registered`, and the operation's
+  execution is placed only on an executor whose `workflowPins` contains
+  exactly the pinned `<name>@<digest>`.
+- **The command.** Placement records an `ExecuteOperation` command for the
+  chosen executor ([Executor Enrollment §6.3](Executor-Enrollment.md#executeoperation--canceloperation-server--executor)):
+  the session, task, operation id, key and attempt, the program — a script's
+  bytes with its interpreter and pinned digest, or a registered command's name,
+  pinned digest and request arguments — the input, the task workspace as the
+  working directory, the timeout and the sandbox the task's sessions run under.
+  It carries no credential. The executor re-verifies the pin (script bytes
+  against the digest; its own registration's program against the pinned
+  digest), and runs the program exactly as a server's executor does: a fresh
+  environment, a private home and run directory, `AH_OPERATION_INPUT` and
+  `AH_OPERATION_OUTPUT`, `ah sandbox` when the task is sandboxed and refused
+  when it cannot be, the timeout enforced. It answers with the outcome
+  (`exited` with the parsed result, `failed`, `timed_out`, `output_invalid`,
+  `asset_mismatch`, `not_started`, or `cancelled`) and the tails of stdout and
+  stderr, which are recorded on the session as log data only. The command is
+  recorded in the executor's command journal like `ExecuteAgent`: a redelivery after a crash
+  answers `outcome_unknown` and never runs the program twice.
+- **Lease and report.** The replica that dispatches the command holds the
+  operation's execution lease for the run while the executor holds its live
+  gateway lease, renewing it every third of `operation_execution_lease` with
+  request authority signed for the operation's organization. The run counts as
+  started once a gateway has claimed the command for delivery. The executor's
+  answer is the run's report, written to the operation's row by the same
+  compare-and-swap (`record_report`) and settled with the same boundary checks.
+  If the executor disconnects, or the dispatching replica stops, the renewals
+  stop and the lease lapses: the progress driver then retries a run that never
+  started or is declared idempotent and blocks any other with
+  `effect_ambiguous`, as for a crashed local executor. An `outcome_unknown` or
+  undeliverable command reports nothing and lets the lease lapse the same way.
+  A replica that finds the lease taken (the operation settled, was cancelled,
+  or moved to another attempt) withdraws the command if it was not delivered
+  and otherwise sends `CancelOperation`, which stops the program (and keeps a
+  not-yet-started one from running). A report arriving after that is dropped.
+
 ### Graph definition and builder
 
-Add typed graph constructors to `@agent-harbor/workflow-sdk`, backed by the
-shared SDK. Preserve the existing `Workflow` CLI class. Constructors produce
-`WorkflowGraph` data; they do not execute tasks during graph construction.
+[status:implemented] Typed graph constructors live in `@agent-harbor/workflow-sdk`
+(`graph.ts`), backed by the shared SDK, and in the Python `agent_harbor.graph`
+module with the same constructors. The existing `Workflow` CLI class is
+unchanged. Constructors produce `WorkflowDefinition` data; they do not execute
+tasks during graph construction.
 
 A versioned definition contains `id`, `schemaVersion`, `inputSchema`,
 `outputSchema`, `body`, `assets`, and completion/resource policies. Nodes have
@@ -398,29 +474,218 @@ runtime authority. Arbitrary closures are not serializable graph expressions.
 | Wait          | Suspend on a durable deadline, event, operation result, or human response without holding an agent process.        |
 | Repeat-until  | Execute a scoped body and test its completion predicate after each round; checkpoint iteration and carried values. |
 
-An illustrative builder shape:
+A builder program (TypeScript; the Python program is the same with
+`snake_case` names, options as keyword arguments, `define_graph(id, body, ...)`,
+`and_`/`or_`/`not_`, and `for_each(..., binding=...)`):
 
 ```typescript
-export default defineGraph({
+import {
+  defineGraph,
+  eq,
+  inputRef,
+  observe,
+  repeatUntil,
+  sequence,
+  stateRef,
+  workflow,
+  writeGraph,
+} from '@agent-harbor/workflow-sdk';
+
+const divergence = observe('divergence', 'repository.branch-divergence', {
+  input: { repository: inputRef('repository') },
+  outputSchema: { type: 'object', properties: { commitsAhead: { type: 'integer' } } },
+});
+const graph = await defineGraph({
   id: 'agents-promotion',
   inputSchema: RepositoryInput,
-  body: repeatUntil({
-    id: 'promote',
-    body: sequence([
-      workflow('campaign', 'agents-to-dev', { input: ref('input.repository') }),
-      observe('divergence', 'repository.branch-divergence'),
+  body: repeatUntil('promote', {
+    maxIterations: 5,
+    carried: [{ name: 'rounds', initial: 0, next: stateRef('rounds') }],
+    body: sequence('round', [
+      workflow('campaign', 'agents-to-dev@rev-1', {
+        input: { repository: inputRef('repository') },
+      }),
+      divergence,
     ]),
-    until: eq(ref('divergence.commitsAhead'), 0),
+    until: eq(divergence.out('commitsAhead'), 0),
   }),
 });
+await writeGraph(graph, '.ah/graph-authoring', await sdk.negotiateWorkflowGraph());
 ```
+
+- Every node has a caller-chosen stable `id`; constructors take it first.
+  Operation constructors (`session`, `script`, `workflow`, `action`,
+  `observe`) take typed `input` bindings and an `outputSchema`; control
+  constructors (`sequence`, `condition`, `parallel` with an `all`/`any`/`quorum`
+  join, `forEach`, `repeatUntil` with `carried` state) take named bodies;
+  `waitForDeadline`/`waitForEvent`/`waitForNode`/`waitForHuman` build waits;
+  `extension` preserves an unknown kind. A node's `position` (and a
+  container's `collapsed`) go to the layout, never the definition.
+- **Typed ports.** A node declared with an `outputSchema` carries the
+  TypeScript type that schema describes, so `node.out('commitsAhead')` is
+  checked at compile time against the schema; `waitForNode` returns the
+  waited node's type and a `forEach` body builder receives a typed loop
+  variable. The validator checks the same paths against the same schemas.
+- **Closures are refused.** Expression slots take expressions built by `ref`,
+  `eq`, `and`, … or JSON values (literals). A closure — or anything else JSON
+  cannot carry: a symbol, a bigint, a set, bytes, a class instance, a
+  non-finite number, a cycle — is an `unserializable` diagnostic naming its
+  node and field, and `defineGraph`/`define_graph` refuses to emit a graph
+  that would silently drop it. The one callback accepted, a `forEach` body
+  builder, runs once at construction.
+- **Assets.** `script(id, path)` assets are pinned when the graph is defined
+  (so `defineGraph` is asynchronous in TypeScript): read from the graph's
+  `assetRoot` by the SDK's `readScriptAsset`/`read_script_asset` — the reader
+  `pinScriptAsset`/`pin_script_asset` use — which resolves symlinks and
+  refuses any path that leads outside the root, digested, and listed in
+  `assets` with an explicit `interpreter` only when it differs from the one the
+  extension implies. The pinned bytes are the asset bundle the graph is
+  validated against.
+- **Serialization.** `compileGraph`/`WorkflowGraph.compile` validate and then
+  serialize the canonical semantic graph — byte for byte what the server's
+  `WorkflowDefinition::canonical_json` produces ([Graph validation](#graph-validation)),
+  so the SDK's `sha256:` digest is the definition's execution identity — and
+  the layout as a separate
+  canonical document; `writeGraph`/`write` put them in `workflow.graph.json`
+  and `workflow.layout.json`. `negotiateWorkflowGraph()` (Python
+  `negotiate_workflow_graph()`) refuses a server that does not read the
+  builder's `schemaVersion` and returns the server's validation context: the
+  node kinds and operators it reads and its `graphNodes`/`graphDepth` limits.
+
+Scripts with arbitrary internal control flow remain explicit opaque nodes; the
+UI does not imply that their internals have been statically understood.
+Condition evaluators declare observation-only capabilities and bounded
+execution (GW9, with custom observation workflows).
+
+### Graph validation
+
+[status:implemented] One validator decides whether a document is a definition
+the server will run: `ah_rest_api_contract::workflow_graph`, used by the
+server through `ah_rest_server::workflow_graph` with the server's JSON Schema
+compiler and advertised contract and limits. Both SDKs carry ports of it
+(`js-libs/sdk/src/workflow-graph.ts`, `agent_harbor/workflow_graph.py`) so an
+author sees the same diagnostics before sending anything; shared golden
+fixtures (`crates/ah-rest-api-contract/tests/fixtures/workflow-graphs/`) hold
+all three to one answer — diagnostics, canonical bytes and digest — per
+document. The one deliberate asymmetry: the SDKs check that a declared schema
+is an object or a boolean, and only the server compiles it, because the server
+owns the dialect. The TypeScript port imports no Node built-in (it digests with
+the SDK's own synchronous SHA-256), so a browser bundle such as the WebUI's can
+load it; only `readScriptAsset`/`pinScriptAsset` reach the filesystem, through
+dynamic imports.
 
 Validate unique IDs, reachable nodes, typed references, scoped loop variables,
 asset availability, recursion/depth/concurrency limits, and resource policies.
-Unknown condition results wait/block; they never select the false branch.
-Condition evaluators declare observation-only capabilities and bounded execution.
-Scripts with arbitrary internal control flow remain explicit opaque nodes; the
-UI does not imply that their internals have been statically understood.
+Everything a definition alone decides is checked at definition time, by all
+three validators, with the diagnostics below; what depends on the registry or
+on a running execution is checked there, by the milestone named:
+
+| Requirement           | At definition time (GW3: server and both SDKs)                                                                                                                               | With the registry or at run time                                                                                                                                                                                                                                                                                                                                 |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Unique IDs            | `duplicate_id`; `invalid_identifier` for the alphabet, reserved roots and shadowing loop variables or carried names.                                                         | —                                                                                                                                                                                                                                                                                                                                                                |
+| Reachable nodes       | The definition is a tree from `body`, so every node is reachable unless a constant closes the way: a literal test or a for-each over a literal empty list (`constant_test`). | —                                                                                                                                                                                                                                                                                                                                                                |
+| Typed references      | `unknown_reference`, `reference_out_of_scope`, `dependency_cycle`, `unknown_port`, `type_mismatch`, `unknown_coerced` (phase 2).                                             | —                                                                                                                                                                                                                                                                                                                                                                |
+| Scoped loop variables | A loop variable or carried value is visible only inside its loop (`reference_out_of_scope`) and may not shadow a node or an enclosing one (`invalid_identifier`).            | —                                                                                                                                                                                                                                                                                                                                                                |
+| Asset availability    | `asset_invalid`/`asset_unavailable`: every `script` names a listed asset with a runnable interpreter, and — given the bundle — the bytes match the pinned digest.            | Placement on an executor that runs the pinned interpreter and has the asset's `requiredCapabilities` (GW4).                                                                                                                                                                                                                                                      |
+| Recursion limits      | Nodes nest at most `graphDepth` deep (narrowed by `maxDepth`), expressions at most 32 (`limit_exceeded`).                                                                    | A `workflow` node names a registry revision, so only the registry knows what it invokes: validate/publish resolves pinned references transitively and refuses an unknown revision, an invocation cycle, or a chain deeper than `graphDepth` (GW7); the runtime bounds a run's nested-workflow path, including graphs started through commands and routers (GW4). |
+| Depth limits          | As above, and at most `graphNodes` nodes (`limit_exceeded`).                                                                                                                 | —                                                                                                                                                                                                                                                                                                                                                                |
+| Concurrency limits    | A parallel's branch count and a for-each's `maxConcurrency` at most the definition's `maxConcurrency` (`limit_exceeded`).                                                    | The run-wide number of concurrently running operations across nested fan-outs and items (GW4).                                                                                                                                                                                                                                                                   |
+| Resource policies     | Shape and ranges of `policies`; a repeat's `maxIterations` at most the definition's; `maxDepth` narrows nesting.                                                             | `maxDurationSeconds`, `maxCostTokens` and the run's iteration and concurrency budgets at admission and execution; exhaustion pauses or blocks and is never convergence (GW4).                                                                                                                                                                                    |
+
+Unknown condition results wait or block; they never select the false branch
+(statically, `unknown_coerced` below; at run time, GW4).
+
+A diagnostic is `{code, field, node, message}`: `field` is a path into the
+document (`body.steps[1].input.repository`, `""` for the document), `node` the
+innermost node it belongs to; lists are sorted by field, then code. A refusal
+travels as one `ContractError` whose `violations` list them all. The codes:
+`unsupported_schema_version`, `unsupported_node_kind`, `unsupported_operator`
+(outside schema version 1, or not in the negotiated contract),
+`malformed`, `invalid_identifier`, `duplicate_id`, `schema_invalid`,
+`asset_invalid`, `asset_unavailable`, `limit_exceeded`, `unknown_reference`,
+`reference_out_of_scope`, `dependency_cycle`, `unknown_port`,
+`type_mismatch`, `constant_test`, `unknown_coerced`, `unserializable`
+(builders only) and `layout_invalid`.
+
+Validation has three phases; each runs only when the one before it is clean.
+
+0. **Numbers.** A definition is an I-JSON document
+   ([RFC 7493 §2.2](https://www.rfc-editor.org/rfc/rfc7493#section-2.2)):
+   every number is the IEEE-754 double it denotes, and an integer beyond
+   ±(2^53 − 1) — every double at or beyond 2^53 is one, so `1e21` too — is
+   `malformed` at its field, because JavaScript reads `9007199254740993` as
+   `9007199254740992` and the three implementations would otherwise validate
+   and digest different documents. Those are the only diagnostics (the rest
+   may not be what the author wrote). Every other number is taken as its
+   double: `12.0`, `1E2` and `-0` are the integers `12`, `100` and `0`, so
+   `5.0` is a count. The server parses JSON with serde_json's
+   `float_roundtrip`, so a decimal is the nearest double, as JavaScript and
+   Python read it. A literal that overflows a double (`1e400`) is not JSON
+   serde_json reads, so no request carrying one reaches the server's
+   validator; the SDK validators refuse the infinity their readers make of it
+   as `malformed`.
+1. **Structure.** A `schemaVersion` the validator cannot read is the only
+   diagnostic (the rest might mean something else). Then: node kinds and
+   operators against the negotiated contract; required and unknown fields;
+   types and ranges (counts are integers of at least 1, 64-bit counts at most
+   2^53 - 1 so every SDK reads them exactly, wait timeouts at most 366 days);
+   identifiers (node ids, loop variables and carried names are
+   `[A-Za-z][A-Za-z0-9_-]*`, at most 64, never `input` or `state`; ids unique,
+   the first in preorder wins); session roles; registered names; feature
+   requirements, whose `versionReq` is in the canonical form
+   `semver::VersionReq` prints so the digest is stable; schemas; assets (path,
+   digest, interpreter, no duplicates, every `script` naming a listed asset
+   with a runnable interpreter, and — given the bundle — each asset present,
+   UTF-8, at most 128 KiB, and hashing to its digest); and limits: at most
+   `graphNodes` nodes, nesting at most `graphDepth` (narrowed by the
+   definition's `maxDepth`) without reading below the limit, expressions at
+   most 32 deep, and the definition's own `maxIterations` and
+   `maxConcurrency` over each repeat, for-each and parallel fan-out.
+2. **Semantics.** A reference (`ref`, `exists`) names `input`, `state.<name>`
+   of an enclosing repeat, a loop variable in scope, or a node whose result is
+   GUARANTEED to exist where it is read: an earlier step of an enclosing
+   sequence, the branches of an `all`-join that fails on a failed branch, the
+   last round of a completed repeat body (from after the repeat, and from its
+   `until` and `next`). A conditional branch, a for-each body (from outside),
+   a concurrent branch or a partial join is `reference_out_of_scope`; a node
+   that can only run after the reading point — a later step, or a node inside
+   the node whose test or items read it — is a free `dependency_cycle`, as is a
+   wait on itself, on a later step, or a set of waits across branches that
+   closes a loop with the branches' own order. A wait on another node may
+   reach into a concurrent branch only for a node that runs exactly once
+   there. Control nodes have no result (`unknown_port`). **Typed ports:** a
+   path into a result follows the declared schema — the declared `properties`
+   of an object ARE its port unless `additionalProperties` admits more, an
+   array is indexed by number, a scalar has no fields — and a wait on a node
+   has that node's result type, a loop variable its items' type. **Types:** a
+   condition's test, a repeat's `until` and a completion predicate are
+   boolean, a for-each's items an array, a deadline a string, a correlation
+   key a string or number, ordered comparisons compare numbers or strings,
+   logical operands are boolean and `length` takes an array, string or
+   object. A literal test is a `constant_test` (an unreachable branch, or a
+   loop that never repeats or never converges), and so is a for-each over a
+   literal empty list (an unreachable body). **Unknown observations:** an
+   observation's result may be unknown, and an unknown condition waits or
+   blocks — it never selects the false branch — so `exists()` over an
+   observation, which would turn an unknown into a definite `false`, is
+   `unknown_coerced`.
+
+A layout (`{nodes: {<id>: {x, y}}, collapsed: [<id>]}`) is validated apart
+from its definition: it may name only the definition's nodes and collapse only
+nodes with a body. The canonical semantic serialization
+(`WorkflowDefinition::canonical_json`, `canonical_graph_json`) is the typed
+definition with serde's defaults applied, object keys in code-point order,
+strings escaped as serde_json escapes them, no whitespace, and every number in
+ECMAScript's `Number::toString` form
+([RFC 8785 §3.2.2.3](https://www.rfc-editor.org/rfc/rfc8785#section-3.2.2.3)):
+`12`, `0`, `0.5`, `0.000001`, `1e-7`, `5e-324`. That is the native form in
+TypeScript and the one the server (`ecmascript_number`) and Python
+(`format_number`) implement, and the fixtures pin it; together with phase 0 it
+makes the bytes depend only on the values, never on which language parsed
+them. Layout is never an input to it; a layout's own canonical form
+(`WorkflowLayout::canonical_json`) writes its `f64` coordinates the same way.
+(Operation input digests keep serde_json's number format; they are not graph
+documents.)
 
 ### Lowering and durable execution
 
@@ -648,7 +913,111 @@ GW2 (script, workflow, integration and wait operations):
   `reconcileOperation`, `deliverWaitEvent`, `listWaitEvents`) and
   [sdk.py](../python-libs/agent-harbor-sdk/agent_harbor/sdk.py).
 
+GW2 hosted executions (operations on an organization's executor):
+
+- Protocol — `ExecuteOperation`, `CancelOperation`, `OperationExited`, the
+  `operations.program` capability and its attributes, `is_launch`:
+  [ah-executor-control-proto](../crates/ah-executor-control-proto/src/lib.rs);
+  the canonical feature name in
+  [executor_features.rs](../crates/ah-domain-types/src/executor_features.rs).
+- Server — the request built from the durable record (`remote_request`), the
+  executor-side plan (`plan_remote`), `start_run`, `sandbox_spec`, the
+  outcome mapping and `lease_state`:
+  [operation_execution.rs](../crates/ah-rest-server/src/operation_execution.rs);
+  the advertised registry and `load_executor_registry`:
+  [operation_registry.rs](../crates/ah-rest-server/src/operation_registry.rs);
+  placement requirement, advertised programs and the execution job that
+  holds the lease and reports (`operation_program_requirement`,
+  `advertised_operation_programs`, `execute_operation_job`):
+  [hosted_placement.rs](../crates/ah-rest-server/src/hosted_placement.rs);
+  per-task kinds and the per-organization workflow pin
+  (`executable_kinds`, `pin_hosted_workflow`):
+  [handlers/operations.rs](../crates/ah-rest-server/src/handlers/operations.rs);
+  placing an execution session (`hosted_execution_operation`,
+  `hosted_task_fleet`): [handlers/sdk.rs](../crates/ah-rest-server/src/handlers/sdk.rs);
+  the launch command identity for `ExecuteOperation`:
+  [executor_routing.rs](../crates/ah-rest-server/src/executor_routing.rs); the
+  boot refusal of a server-side workflow-command registry on a hosted
+  deployment: `validate_security_config` in
+  [server.rs](../crates/ah-rest-server/src/server.rs).
+- Executor — the runner:
+  [operation_runner.rs](../crates/ah-cli/src/server/operation_runner.rs);
+  dispatch and journaling:
+  [pull_rpc_dispatcher.rs](../crates/ah-cli/src/server/pull_rpc_dispatcher.rs);
+  the `Hello` capability and the enrollment's `operations-config`
+  ([enrollment_pool.rs](../crates/ah-cli/src/server/enrollment_pool.rs),
+  [ah-enroll-config](../crates/ah-enroll-config/src/lib.rs)).
+- Gateway — launches dispatched without blocking the drain, claims kept alive
+  while a call is in flight (`CommandStore::renew_claim`):
+  [command_dispatch_worker.rs](../crates/ah-cli/src/agent/command_dispatch_worker.rs),
+  [commands.rs](../crates/ah-local-db/src/commands.rs).
+
+GW3 (typed graph builders, validation and canonical serialization):
+
+- Validator, diagnostics, canonical serialization and preorder traversal —
+  `validate_workflow_definition`, `compile_workflow_definition`,
+  `validate_workflow_layout`, `diagnostics_error`,
+  `WorkflowDefinition::canonical_json`/`nodes`, `WorkflowNode::children`:
+  [workflow_graph.rs](../crates/ah-rest-api-contract/src/workflow_graph.rs);
+  the graph documents' number form and canonical bytes —
+  `canonical_graph_json`, `ecmascript_number`, `graph_content_digest`,
+  `WorkflowLayout::canonical_json` — in
+  [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs);
+  the operation-boundary limits it shares (`MAX_QUESTION_CHARS`,
+  `MAX_WAIT_TIMEOUT_SECONDS`, `MAX_DESCRIPTION_CHARS`, `SUB_SESSION_ROLES`,
+  `is_registered_name`) moved into
+  [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs).
+- The server's validation context (its schema compiler, contract and limits):
+  [workflow_graph.rs](../crates/ah-rest-server/src/workflow_graph.rs); one
+  advertised `graphNodes`/`graphDepth` for both graphs in
+  [task_graph.rs](../crates/ah-rest-server/src/task_graph.rs).
+- SDK ports of the validator and the canonical serializer, the SDK's
+  browser-safe SHA-256, the confined asset reader (`readScriptAsset` /
+  `read_script_asset`, shared with `pinScriptAsset`), and
+  `negotiateWorkflowGraph`:
+  [workflow-graph.ts](../js-libs/sdk/src/workflow-graph.ts),
+  [sha256.ts](../js-libs/sdk/src/sha256.ts),
+  [index.ts](../js-libs/sdk/src/index.ts),
+  [workflow_graph.py](../python-libs/agent-harbor-sdk/agent_harbor/workflow_graph.py),
+  [sdk.py](../python-libs/agent-harbor-sdk/agent_harbor/sdk.py).
+- The typed constructors: [graph.ts](../packages/workflow-sdk/src/graph.ts)
+  and [graph.py](../python-libs/agent-harbor-sdk/agent_harbor/graph.py).
+
 ## Key Integration Tests
+
+- [`e2e_gw_builder_validation_and_roundtrip`](../crates/ah-rest-server/tests/gw_builder.rs)
+  (GW3) boots a real server and runs a TypeScript builder program
+  (`@agent-harbor/workflow-sdk`, from source) and a Python one
+  (`agent_harbor.graph`) as processes. Both negotiate the workflow-graph
+  contract with the server and build the same graphs: the promotion loop, the
+  same loop laid out differently, a graph of nested scopes (a script asset
+  pinned from disk, an all-join, a concurrent wait typed by the waited node, a
+  condition, a for-each typed by its input, deadline/event/human waits, an
+  extension whose payload holds `12.0`, `1e-7` and `0.000001`), a graph of
+  scope, cycle, typed-port, unknown-observation,
+  constant and type errors, a graph holding closures, a graph of an
+  unsupported schema version, and the nested graph against a contract
+  without `forEach`. The server's validator re-serializes every written
+  `workflow.graph.json` to the same bytes and digest (identical across the two
+  languages, numbers included: `12`, `1e-7`, `0.000001`), layouts round-trip through `WorkflowLayout` and moving nodes
+  leaves the digest unchanged, every invalid graph gets exactly the SDK's
+  diagnostics, closures never reach a document, and changed or missing asset
+  bytes are refused.
+- [`workflow_graph_fixtures_agree_with_the_canonical_validator`](../crates/ah-rest-api-contract/tests/workflow_graph_fixtures.rs),
+  the TypeScript [workflow-graph.test.ts](../js-libs/sdk/tests/workflow-graph.test.ts)
+  and the Python [test_workflow_graph.py](../python-libs/agent-harbor-sdk/tests/test_workflow_graph.py)
+  run the shared golden fixtures — documents given as JSON text where the
+  number tokens matter (`12.0`, `-0`, `1E2`, `8.1499e-21`, `5e-324`, integers
+  past 2^53 − 1, `1e21`, `1e300`), each parsed by that language's own reader;
+  the Rust run also requires the corpus to produce every diagnostic code a
+  document can carry. The TypeScript suite also checks the SDK's SHA-256
+  against FIPS 180-4 vectors and that no Node built-in is on the static
+  import graph of the SDK's entry point. The builders' own suites
+  ([graph.test.ts](../packages/workflow-sdk/tests/graph.test.ts), whose
+  `@ts-expect-error` compile-time claims `just test-workflow-sdk` type-checks,
+  and [test_graph.py](../python-libs/agent-harbor-sdk/tests/test_graph.py))
+  cover closures, cycles, asset pinning (including symlinks and `..` paths
+  leading out of the asset root) and layout separation.
 
 - [`e2e_gw_operation_contract_and_idempotency`](../crates/ah-rest-server/tests/gw_operations.rs)
   runs real servers over the real database with the TypeScript and Python
@@ -757,6 +1126,44 @@ GW2 (script, workflow, integration and wait operations):
   `hosted_server_refuses_drifted_task_wait_events`
   ([hosted_rls_boot.rs](../crates/ah-rest-server/tests/hosted_rls_boot.rs))
   prove the real-hosted boot refuses each drift of that posture.
+- [`hosted_operations_run_scripts_and_workflows_on_the_orgs_executor`](../crates/ah-rest-server/tests/hosted_boot_pg.rs)
+  boots the real hosted server with a real executor gateway and real
+  organization executors (the production connection handler and command
+  worker; capable executors run the production enrollment pool, which builds
+  the operation runner from the enrollment's `operations-config`, advertises
+  it in its `Hello` and serves the fenced dispatcher over `InVmLocalServices`,
+  over mTLS QUIC):
+  with only an executor that does not advertise `operations.program`, neither
+  kind is offered and a `script` is refused with nothing recorded; with a
+  capable one, a script runs there with its input, in the task workspace,
+  with a private home and no credential, settling with its typed result;
+  directive-shaped stdout is session log data and a directive-shaped result
+  string is data; a workflow command the executor's own `operations-config`
+  registers is pinned at its advertised digest and runs with its arguments,
+  while an unregistered command and a schema-refused input record nothing;
+  a cancel stops the program on the executor through `CancelOperation`; and
+  once the capable executor is gone, a same-key retry is answered from the
+  record while a new script is refused.
+- [`hosted_operation_executor_crash_blocks_or_retries_like_a_local_executor`](../crates/ah-rest-server/tests/hosted_boot_pg.rs)
+  crashes an executor mid-run on the same real hosted stack: the lease
+  lapses, and with nobody reading the driver blocks the non-idempotent script
+  as `effect_ambiguous` (then reconciled) and retries the idempotent one to
+  success on another executor as attempt 2.
+- [`hosted_operations_never_reach_another_orgs_executor`](../crates/ah-rest-server/tests/hosted_boot_pg.rs)
+  connects a capable executor of another organization: it offers this
+  organization no execution kind, its workflow command is `not_registered`
+  here (the refusal names only this organization's commands), and no command
+  or session of this organization ever reaches it, while each organization's
+  scripts run on its own executor.
+- [`hosted_operation_gateway_keeps_a_long_runs_claim_alive`](../crates/ah-rest-server/tests/hosted_boot_pg.rs)
+  runs a program longer than the gateway's command claim under the
+  restricted gateway login: the claim deadline moves forward while it runs,
+  and the command is delivered once, runs once and succeeds.
+- [`redelivered_execute_operation_never_runs_twice`](../crates/ah-cli/tests/durable_execution_m5.rs)
+  drives the executor's fenced dispatch with the production services: a
+  redelivered completed `ExecuteOperation` returns the answer its journal
+  recorded, and one interrupted by a crash answers `outcome_unknown`;
+  neither runs its program again.
 - Unit tests in [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs),
   [task_operations.rs](../crates/ah-rest-server/src/task_operations.rs),
   [the store](../crates/ah-local-db/src/task_operations.rs),

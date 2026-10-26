@@ -382,6 +382,11 @@ fn report_local_pointer_ok(command: &str, json: bool, summary: &str) -> Result<(
 
 impl ClickArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_click(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             let button = match self.button {
@@ -646,6 +651,11 @@ fn finish_managed_pointer_result(
 
 impl ScrollArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_scroll(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             // CGEvent scroll deltas are positive-up; the CLI's Down/Right
@@ -810,6 +820,11 @@ impl ScrollArgs {
 
 impl DragArgs {
     pub async fn run(self) -> Result<()> {
+        // GuiAssert desktop substrate (GA3): an explicit selection routes this
+        // verb through the binding and never falls back to the native path.
+        if let Some(ga) = super::substrate::binding()? {
+            return super::substrate::run_drag(&ga, &self).await;
+        }
         #[cfg(target_os = "macos")]
         {
             let from = parse_coordinate_pair(&self.from)?;
@@ -958,6 +973,7 @@ mod tests {
     // ---- coordinate parsing ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_coordinate_pair_valid() {
         let (x, y) = parse_coordinate_pair("100,200").unwrap();
         assert!((x - 100.0).abs() < f64::EPSILON);
@@ -965,6 +981,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_coordinate_pair_with_spaces() {
         let (x, y) = parse_coordinate_pair(" 50.5 , 75.3 ").unwrap();
         assert!((x - 50.5).abs() < f64::EPSILON);
@@ -972,6 +989,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_coordinate_pair_negative() {
         let (x, y) = parse_coordinate_pair("-10,20").unwrap();
         assert!((x - (-10.0)).abs() < f64::EPSILON);
@@ -979,6 +997,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_coordinate_pair_invalid_format() {
         assert!(parse_coordinate_pair("100").is_err());
         assert!(parse_coordinate_pair("100,200,300").is_err());
@@ -989,6 +1008,7 @@ mod tests {
     // ---- click payload ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_click_payload_structure() {
         let payload = build_click_actions_payload(100.0, 200.0, 0);
         let actions = payload["actions"].as_array().unwrap();
@@ -1017,6 +1037,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_click_right_button() {
         let payload = build_click_actions_payload(50.0, 60.0, 2);
         let ptr_actions = payload["actions"][0]["actions"].as_array().unwrap();
@@ -1027,6 +1048,7 @@ mod tests {
     // ---- double-click payload ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_double_click_payload() {
         let payload = build_double_click_actions_payload(100.0, 200.0, 0);
         let ptr_actions = payload["actions"][0]["actions"].as_array().unwrap();
@@ -1042,6 +1064,7 @@ mod tests {
     // ---- scroll payload ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_scroll_payload_down() {
         let payload = build_scroll_actions_payload(50.0, 100.0, 0, 120);
         let actions = payload["actions"].as_array().unwrap();
@@ -1061,6 +1084,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_scroll_payload_left() {
         let payload = build_scroll_actions_payload(0.0, 0.0, -200, 0);
         let scroll_actions = payload["actions"][0]["actions"].as_array().unwrap();
@@ -1071,6 +1095,7 @@ mod tests {
     // ---- drag payload ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_drag_payload_structure() {
         let payload = build_drag_actions_payload((10.0, 20.0), (300.0, 400.0));
         let actions = payload["actions"].as_array().unwrap();
@@ -1105,6 +1130,7 @@ mod tests {
     // ---- click with modifiers ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_click_with_modifiers_payload() {
         let payload = build_click_with_modifiers_payload(100.0, 200.0, 0, "ctrl");
         let actions = payload["actions"].as_array().unwrap();
@@ -1134,6 +1160,7 @@ mod tests {
     // ---- MouseButton ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mouse_button_ids() {
         assert_eq!(MouseButton::Left.button_id(), 0);
         assert_eq!(MouseButton::Middle.button_id(), 1);

@@ -45,6 +45,10 @@ pub mod session;
 pub mod session_remote_view;
 pub mod session_supervisor;
 pub mod speech;
+pub mod substrate;
+pub mod substrate_pacing;
+pub mod substrate_runner;
+pub mod substrate_session;
 pub mod tree;
 pub mod wayvnc_provider;
 pub mod webdriver;
@@ -54,6 +58,14 @@ use clap::{Args, Subcommand};
 
 #[derive(Args, Clone, Debug)]
 pub struct DesktopArgs {
+    /// Desktop substrate for this command: `guiassert` (GuiAssert's
+    /// `guiassert` CLI / `guiassert serve`, see
+    /// specs/Computer-Use/GuiAssert-Substrate.md; the default on Linux) or
+    /// `native` (the default on macOS and Windows). Overrides
+    /// `AH_DESKTOP_SUBSTRATE`.
+    #[arg(long, global = true, value_enum)]
+    pub substrate: Option<substrate::DesktopSubstrate>,
+
     #[command(subcommand)]
     pub subcommand: DesktopCommands,
 }

@@ -126,8 +126,12 @@
 
 * Related
 
-  - [[file:2026-10-18-importing-a-rotating-login-opts-it-into-sync-without-a-warning.org]]:
-    how a rotating credential got pushed in the first place.
+  - [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
+    §"Sync Policy by Credential Tier": how a rotating credential gets pushed in the
+    first place. =import= keeps a rotating login local until
+    =push --include-rotating=; =mint= and =add= on a vault-enrolled device opt it in,
+    and print =rotating_credential_warning= when they do. (The issue that tracked the
+    missing warning on =import= and =add= is resolved and removed.)
   - [[file:2026-10-04-vault-rows-outlive-the-deletion-of-their-user-or-organization.org]]:
     the hosted store keeps vault rows after the owner is deleted. It is the same "no
     DELETE on vault relations" property, at the user and organization level.

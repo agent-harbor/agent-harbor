@@ -24,47 +24,56 @@ on:
   # Enable option to manually run the action:
   workflow_dispatch:
 
-  # Work lands on `agents` directly and reaches `dev` through a promotion PR.
-  # A push to `agents` runs the always-on set -- `lint`, the Rust test shard
-  # (with the Linux integration step), `sandbox-isolation` and the `Rust
-  # tests` gate over them -- so a regression is attributed to the commit that
-  # introduced it while its author still has the context. Every other job
-  # carries `if: github.event_name != 'push'` (or depends on one that does)
-  # and runs on the promotion PR and in the merge queue: at ~45 pushes a day
-  # the full fan-out would starve a runner fleet that already queues. The
-  # other workflows do not run on push to `agents` at all: nix-ci.yml deploys
-  # the install script to Cloudflare Pages under the branch name, and
-  # durable-ha-ci.yml runs a KVM job. Pinned by
+  # No push trigger, and no pull requests into `agents`: no CI runs on
+  # `agents` (metacraft-dev-guidelines policies/branching-policy.md,
+  # "`agents` Has No CI: Local Gates Only", operator decision 2026-09-29).
+  # Its gates are local; the full suite below runs on the promotion PR from
+  # `agents-to-dev-<date>` into `dev` and in the merge queue, and anyone can
+  # still run it on `agents` by hand through workflow_dispatch. Pinned by
   # tests/agents_branch_ci_contract.py.
-  push:
-    branches:
-      - agents
-
-  # Run on PRs that target `dev` or `agents`:
+  #
+  # Run on PRs that target `dev`:
   pull_request:
     branches:
       - dev
-      - agents
 
   # Run the pipeline for each PR part of merge queues as well
   merge_group:
 
-# One run per pull request, the newest cancelling the one it supersedes. A
-# push to `agents` is keyed by its commit and never cancelled: a shard runs up
-# to 180 minutes and the branch sees tens of pushes a day, so a group keyed by
-# the branch ref would cancel most push runs and pin a failure to a range of
-# commits -- the opposite of what the `push` trigger is for. The cost is one
-# run of the always-on set per push. Pinned by tests/agents_branch_ci_contract.py.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || (github.event_name == 'push' && github.sha) || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' }}
+  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   CHECK_MERMAID: ${{ vars.CHECK_MERMAID }}
 
 jobs:
   lint:
-    runs-on: [self-hosted, linux, x64]
+    # Pinned to bare-metal, for the reason the cargo-heavy jobs below are:
+    # this job substitutes the devshell and builds the workspace (the `ah`
+    # CLI that `ah lint` runs, plus the rustfmt/clippy hooks), and only the
+    # persistent hosts carry a warm CARGO_TARGET_DIR. The generic
+    # `[self-hosted, linux, x64]` set this used to carry also matches the
+    # ephemeral `garm-*` guests, whose target dir is empty.
+    #
+    # Raising the timeout was tried first and is not enough. Measured on the
+    # same tree in run 39466852231 vs 39433389667:
+    #
+    #   garm-qno8igtdf1nq (ephemeral, cold)          120m52s -> CANCELLED at 120
+    #   gpu-server-002-agent-harbor-002 (bare-metal)  19m01s -> reported real errors
+    #
+    # The 60 -> 120 raise recorded below bought nothing: a cold guest simply
+    # spends whatever it is given. A timed-out job also reports as
+    # `cancelled`, not `failure`, which is why this read as flaky rather than
+    # as a required gate that never got to speak -- every earlier `lint` in
+    # that session was cancelled, so its two one-line failures stayed hidden
+    # behind a capacity story for a day.
+    #
+    # `bare-metal` is a live label and ten other jobs already select it. Do
+    # NOT substitute the retired `eph-linux-x64` class, which no runner
+    # serves. `sandbox-isolation` keeps `ephemeral` deliberately -- it needs a
+    # fresh guest for cgroup delegation, and the branch contract pins it.
+    runs-on: [self-hosted, linux, x64, bare-metal]
     # Warm persistent runners finish in 14-45 min; a cold ephemeral guest
     # substitutes the devshell and builds the release binaries from scratch
     # and hit 60 min in "Build release binaries" (2026-09-28).
@@ -172,6 +181,12 @@ jobs:
       - name: Verify release publisher least privilege
         run: just test-publish-release-workflow-contract
 
+      - name: Verify release builds check release-ref ancestry
+        run: just test-release-channel-ancestry-contract
+
+      - name: Verify the migration promotion gate
+        run: just test-migration-promotion-gate-contract
+
       - name: Verify executable Nix flake outputs
         id: flake_output_contract
         env:
@@ -227,7 +242,7 @@ jobs:
       - name: Verify complete Extras CI coverage
         run: just test-extras-ci-coverage-contract
 
-      - name: Verify agents-branch CI coverage
+      - name: Verify agents-branch CI policy
         run: just test-agents-branch-ci-contract
 
       - name: Verify content-bound large-file hook policy
@@ -416,13 +431,120 @@ jobs:
       # Consolidated environment check - validates all prerequisites and reports
       # which capabilities are available. Exit code 2 means some tests will skip.
       - name: Check test environment
-        run: just check-test-environment || true
+        run: |
+          # scripts/check-test-environment.sh documents three exit codes:
+          #   0 - all checks passed
+          #   1 - critical checks failed (blocks test execution)
+          #   2 - some capabilities unavailable (affected tests will skip)
+          # Only 2 is tolerable. --ci is required for the script to report a
+          # critical failure as 1 at all; without it, critical failures are
+          # indistinguishable from warnings.
+          status=0
+          just check-test-environment --ci || status=$?
+          case "$status" in
+            0)
+              echo "Test environment fully configured."
+              ;;
+            2)
+              echo "::notice::Some optional capabilities are unavailable; affected tests will skip."
+              ;;
+            *)
+              echo "Critical test-environment checks failed (exit $status)."
+              exit "$status"
+              ;;
+          esac
+
+      # Keep the shared Cargo target root above the floor the per-suite
+      # resource guard enforces (AH_TEST_MIN_FREE_DISK_GB=20). That guard is
+      # what refused this leg on gpu-server-002 with "free=13GiB
+      # required=20GiB", and the step above cannot catch it: it checks
+      # capabilities, not free disk space, while the floor is checked again
+      # inside every suite by nextest's `resource-guard` setup script, where a
+      # refusal surfaces as an opaque exit 78.
+      #
+      # `--free-floor-gb` rather than `--max-age-hours=0 --orphans`, which
+      # four other workflows use: the script's own notes say `--orphans` "can
+      # only see worktrees of the repository you are standing in, so a sibling
+      # clone elsewhere on the host is classified as unowned and is protected
+      # by nothing but a 14-day timestamp". The floor form escalates only when
+      # the volume is actually under pressure, and the script argues the
+      # trade-off itself -- "the cost of being wrong is a cold incremental
+      # start; the cost of the default being right-but-useless is a failed
+      # suite".
+      #
+      # 40, not 20: the guard needs 20 GiB free when a suite STARTS, and a
+      # workspace build consumes tens of gibibytes while it runs.
+      #
+      # The incremental sweep alone cannot deliver that floor, and until this
+      # step started saying so, its failure to was invisible. Measured on the
+      # darwin leg of run 39466852231 (agent-harbor-001):
+      #
+      #   20:27:11  sweep: "28GiB free < 40GiB floor -- escalating"
+      #   20:27:15  reclaimed 4GiB over 239 paths -> 32GiB, floor NEVER met
+      #   20:28-44  Extras, SQLCipher, plugin-host, compilation: -13GiB
+      #   20:44:57  library-unit pre-flight: free=19GiB required=20GiB, exit 78
+      #
+      # The job spent 33 minutes and produced no test verdict, and because the
+      # floor was missed only in a log line swallowed by `|| true`, the leg
+      # read as "the darwin tests failed". It is the same shape as the `lint`
+      # timeout above: a required gate that never got to speak.
+      #
+      # `sweep-cargo-target` prunes ONLY `incremental/` -- deliberately, since
+      # staleness in `deps/` cannot be inferred from mtime -- and on a CI
+      # runner that is the small pool. `deps/` holds the bulk (a measured
+      # 239GB of a 289GB root) and only `sweep-cargo-deps` can reach it, via
+      # cargo-sweep's fingerprint graph rather than timestamps. Its default
+      # `--days 14` sits on the plateau its own header measures: the shortest
+      # window that still evicts nothing read in a fortnight.
+      #
+      # This step must not FAIL when the floor is still unmet. Between the
+      # suite's floor (20) and this one (40) a suite can still pass, so a hard
+      # failure here would turn a recoverable run red. It must not stay silent
+      # either -- that silence is the whole defect above.
+      - name: Keep the Cargo target root above the suite's disk floor
+        run: |
+          floor=40
+          . scripts/lib/cargo-target-root.sh
+          root="$(ah_cargo_target_root "")"
+
+          # POSIX `df -P` field 4 is available 1K blocks, as the pre-flight in
+          # scripts/run-test-suite.sh reads it. Prints nothing when the root is
+          # absent or df cannot read it, which every caller below tolerates.
+          free_gib() {
+            df -Pk "$1" 2>/dev/null |
+              awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%d\n", $4 / 1048576 }'
+          }
+
+          just sweep-cargo-target --free-floor-gb="$floor" || true
+          free="$(free_gib "$root")"
+          echo "disk-floor-guard: ${free:-unknown}GiB free after the incremental sweep (floor ${floor}GiB)"
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "disk-floor-guard: below the floor -- escalating to the deps sweep"
+            just sweep-cargo-deps --apply || true
+            free="$(free_gib "$root")"
+            echo "disk-floor-guard: ${free:-unknown}GiB free after the deps sweep"
+          fi
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "::warning::Cargo target root is $free GiB free, still under the ${floor} GiB floor after both sweeps. A cargo-heavy suite in this job may refuse to start (AH_TEST_MIN_FREE_DISK_GB=20, exit 78); that reads as a test failure but is a full disk."
+          fi
 
       # Capability/update contracts are public-library integration tests, not
       # --lib tests. Run the complete hermetic package on both required Unix
       # platforms before broader workspace failures can prevent its execution.
       - name: Run complete Extras package tests
         run: just test-rust-package-focused ah-extensions --locked --retries 0
+
+      # SDS2 (Sensitive Data Sources): the SQLCipher compatibility spike. Its
+      # suite is an integration test, outside the --lib shard below, so it runs
+      # here on both Unix platforms: CommonCrypto on macOS, vendored OpenSSL on
+      # Linux. Self-contained; needs no Postgres, daemon or AgentHarborFS. Shard
+      # 1 only: the suite is the same on every shard of a platform, so one run
+      # per platform is the verdict.
+      - name: Run SQLCipher compatibility spike (SDS2)
+        if: matrix.shard == 1
+        run: just test-sqlcipher-compat --locked --retries 0
 
       # Plugin Framework X10: `ah-plugin-host`'s integration tests are outside
       # the --lib unit shard below, so the complete package runs here on both
@@ -439,9 +561,43 @@ jobs:
       - name: Run gosti binding gate (t_ah_creates_vm_via_gosti)
         run: just test-gosti-binding --locked --retries 0
 
+      # GuiAssert Desktop Substrate GA3 gate: the ah-desktop-guiassert binding
+      # (CLI + `guiassert serve`) against the Nix-pinned `guiassert-fixture`
+      # binary on GuiAssert's own fixture backend, plus ah-cli's substrate
+      # selection test. Integration tests are outside the --lib unit shard below,
+      # so the gate runs here explicitly; a missing fixture fails instead of
+      # skips. Needs no display, permission, Postgres or AgentHarborFS. Shard 1
+      # only: the gate is the same on every shard of a platform.
+      - name: Run GuiAssert binding gate (test-guiassert-binding)
+        if: matrix.shard == 1
+        run: just test-guiassert-binding --locked --retries 0
+
       - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: just test-rust-package-focused sandbox-fs
+
+      # TPWI M23 residual 4: the ah-vault `tpm` feature's tests. They are NOT
+      # in the default-feature `--lib` shard below, because `tpm` is off by
+      # default and `tests/tpwi_m23_tpm_pcr_binding.rs` is
+      # `#![cfg(tpm_backend)]`. Before this step
+      # `grep -rn "features tpm|all-features" .github/workflows/*.yml Justfile`
+      # printed NOTHING: `.pre-commit-config.yaml`'s clippy hook sets
+      # `FEATURES="--all-features"` on Linux, so these tests were COMPILED at
+      # every commit and RUN by nothing. The PCR refusal is the only assertion
+      # that distinguishes a TPM-bound pin policy from a file, so a
+      # compile-only gate leaves it as a check that exists and is never called.
+      #
+      # Linux and shard 1 only: `nix/devshell.nix` lists `pkgs.swtpm` and
+      # `pkgs.tpm2-tools` inside its `linuxPackages` block, so the software TPM
+      # exists on these runners through `devshell: default` and on no macOS
+      # one. The suite needs no Postgres, daemon, display or privilege: it
+      # starts its own `swtpm` on loopback ports in its own TempDir. It REFUSES
+      # rather than skips when swtpm or a `tpm2_*` tool is unreachable, so a
+      # runner image that loses them fails loudly here instead of going
+      # vacuously green.
+      - name: Run ah-vault TPM seal/unseal and PCR-binding tests (swtpm, --features tpm)
+        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
+        run: just test-rust-package-focused ah-vault --locked --features tpm --retries 0
 
       - name: Check compilation
         if: matrix.shard == 1
@@ -455,12 +611,25 @@ jobs:
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: just probe-account-cache-affinity
 
+      # `!cancelled()` rather than the implicit `success()`, on this step and the
+      # four it needs. A suite earlier in this job is an independent package, but
+      # with `success()` its failure SKIPS everything after it -- so in run
+      # 39416216194 one flaky `ah-extensions` test (a barrier-synchronised
+      # eight-thread race; see
+      # issues/2026-10-20-the-extensions-trust-anchor-reader-rejects-a-concurrently-replaced-file.org)
+      # skipped the library-unit shard entirely, and the promotion the shard
+      # exists to measure got no Linux result at all. That was the second Linux
+      # measurement lost in a row.
+      #
+      # The job still FAILS on the real failure -- nothing here suppresses an
+      # error. What changes is that the expensive, load-bearing measurement is no
+      # longer hidden behind a cheap one.
       - name: Build sandbox helper binary (Linux)
-        if: matrix.name == 'x86_64-linux'
+        if: ${{ !cancelled() && matrix.name == 'x86_64-linux' }}
         run: just build-sbx-helper-release
 
       - name: Build cgroup enforcement test binaries (Linux)
-        if: matrix.name == 'x86_64-linux'
+        if: ${{ !cancelled() && matrix.name == 'x86_64-linux' }}
         run: just build-cgroup-tests
 
       # TODO: Enable test filesystems and daemon for full E2E coverage.
@@ -493,12 +662,15 @@ jobs:
       #   run: just start-ah-fs-snapshots-daemon
 
       - name: Install Node.js dependencies
+        if: ${{ !cancelled() }}
         run: yarn install --frozen-lockfile
 
       - name: Clean CI skipped tests directory
+        if: ${{ !cancelled() }}
         run: just clean-ci-skipped-tests
 
       - name: Run library-unit tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+        if: ${{ !cancelled() }}
         # The workspace-wide integration suite mixes real-agent, VM, remote-SSH,
         # editor, and host-service tests. Those belong in capability-specific
         # workflows; running them on a generic PR worker makes unavailable host
@@ -551,6 +723,9 @@ jobs:
           name: test-logs-${{ matrix.name }}-${{ matrix.shard }}
           path: |
             target/test-logs/
+            target/ah-w6f/
+            target/ah-report/
+            target/sandbox-core-tests/
             target/nextest/single/junit.xml
             target/nextest/default/junit.xml
           if-no-files-found: ignore
@@ -590,10 +765,6 @@ jobs:
   # Postgres path FAILS here instead of skipping green.
   # --------------------------------------------------------------------------
   commercial-platform-pg:
-    # Not on pushes to `agents` (see the `push` trigger above): this leg
-    # compiles the platform workspace; the `Rust tests` gate accepts it as
-    # skipped on push and requires it everywhere else.
-    if: github.event_name != 'push'
     name: Commercial platform Postgres tests
     # Ephemeral Postgres from the dev shell; no microvm/KVM class needed.
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
@@ -790,6 +961,16 @@ jobs:
       - name: Run sandboxed session suites
         run: just test-sandboxed-session-suites-linux --locked --retries 0
 
+      # `ah-delegated-agent-session`'s native sandbox tests. They were in the
+      # unit shard, where `provision` succeeds and the first `run` fails with
+      # "Failed to establish the sandbox's private mount tree: Failed to mount
+      # /proc: EPERM" -- the shard's persistent runner cannot give the sandbox
+      # its own mount tree, and this job's ephemeral guest can. Excluded from
+      # `RUST_TEST_UNIT_FILTER` and listed here, exactly as the plugin-host
+      # namespace tests are above.
+      - name: Run delegated-session native sandbox tests
+        run: just test-delegated-session-native-sandbox --locked --retries 0
+
       # Five `sandbox_repository_boundary` tests drive `ah branch create
       # --fs-snapshots zfs` or AH_TEST_ZFS=1 and need a ZFS pool plus the
       # ah-fs-snapshots daemon, which this guest does not have. The step above
@@ -808,6 +989,15 @@ jobs:
 
       # `test-sandbox-isolation` writes the default nextest profile's junit;
       # the sandboxed session suites run with `--profile single`.
+      # `target/test-logs/` is not the only place these suites write. Grepping
+      # the test sources for `../../target/<dir>` finds three log roots, not
+      # one: `ah-w6f` (`sandbox_repository_boundary`, `sandbox_external_git_dir`),
+      # `ah-report` (`sub_session_reporting`) and `sandbox-core-tests`. Those
+      # tests panic with ONLY that path -- "the worktree must be writable:
+      # .../target/ah-w6f/sandbox-git-provider-*.log" -- so collecting
+      # `test-logs` alone left every failure in them undiagnosable from CI,
+      # exactly the gap the shards' upload step above records having had. In run
+      # 39398329158 eleven failures in this job could not be read at all.
       - name: Upload isolation test logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -815,6 +1005,9 @@ jobs:
           name: sandbox-isolation-logs
           path: |
             target/test-logs/
+            target/ah-w6f/
+            target/ah-report/
+            target/sandbox-core-tests/
             target/nextest/default/junit.xml
             target/nextest/single/junit.xml
           if-no-files-found: ignore
@@ -847,7 +1040,7 @@ jobs:
     if: always()
     steps:
       # tests/agents_branch_ci_contract.py runs this script over every
-      # combination of results and events; keep it free of other expressions.
+      # combination of results; keep it free of other expressions.
       - name: Check shard results
         run: |
           if [ "${{ needs.test.result }}" != "success" ]; then
@@ -858,17 +1051,8 @@ jobs:
             echo "::error::sandbox-isolation failed (result: ${{ needs.sandbox-isolation.result }})"
             exit 1
           fi
-          # commercial-platform-pg is off pushes to `agents` (its `if`), so on
-          # a push it reports `skipped`; a failed or cancelled leg is red on
-          # every event, and on every other event it must have run.
-          platform="${{ needs.commercial-platform-pg.result }}"
-          if [ "${{ github.event_name }}" = "push" ]; then
-            if [ "$platform" != "success" ] && [ "$platform" != "skipped" ]; then
-              echo "::error::commercial-platform-pg failed (result: $platform)"
-              exit 1
-            fi
-          elif [ "$platform" != "success" ]; then
-            echo "::error::commercial-platform-pg failed (result: $platform)"
+          if [ "${{ needs.commercial-platform-pg.result }}" != "success" ]; then
+            echo "::error::commercial-platform-pg failed (result: ${{ needs.commercial-platform-pg.result }})"
             exit 1
           fi
 
@@ -899,8 +1083,6 @@ jobs:
   # suite, and no two steps in a job overlap.
   # --------------------------------------------------------------------------
   typescript:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     name: TypeScript tests | ${{ matrix.name }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
@@ -964,8 +1146,7 @@ jobs:
     needs: [typescript]
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 5
-    # always(): inspect a failed suite; not on push, where the suites are off.
-    if: always() && github.event_name != 'push'
+    if: always()
     steps:
       - name: Check suite results
         run: |
@@ -1048,8 +1229,6 @@ jobs:
         run: just test-cloud-automation-playwright-mock
 
   commitlint:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
 
@@ -1120,8 +1299,6 @@ jobs:
         run: yarn commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
 
   webui:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     # Pinned to bare-metal: this job compiles the Rust workspace with cargo, not
     # `nix build`, so Attic cannot cache its output — only a persistent
     # CARGO_TARGET_DIR can. Bare-metal hosts keep that cache warm across runs;
@@ -1204,8 +1381,6 @@ jobs:
       #     BASE_URL: http://localhost:3000
 
   editor-support-benchmarks:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     name: Editor support benchmarks (warning-only)
     # `bare-metal`: timing-sensitive; measured without container overhead.
     # `x86-64-v3`: with bare-metal, pins the GPU hosts so numbers stay comparable over time.
@@ -1256,27 +1431,14 @@ jobs:
             ide-plugins/vscode/test-results/wdio/
           if-no-files-found: ignore
 
-  # --------------------------------------------------------------------------
-  # Runner-mode switch (metacraft-dev-guidelines ci-workflow-standards.md,
-  # "The CI_RUNNER_MODE runner-mode switch"). Whether the Windows jobs below run
-  # GitHub-hosted or self-hosted is decided by the org/repo Actions variable
-  # `CI_RUNNER_MODE`, not by this file: `github-hosted` -> `preferred`,
-  # `self-hosted` (or anything unrecognized, or no signal on this internal
-  # repo) -> the `fallback` capability-label array. Linux and macOS jobs already
-  # target self-hosted capability labels directly.
-  # --------------------------------------------------------------------------
-  choose-windows-runner:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
-    uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@dev
-    with:
-      preferred: windows-latest
-      fallback: '["self-hosted","windows","x64"]'
-
+  # Runner-mode switch, inline form (metacraft-dev-guidelines
+  # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):
+  # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
+  # any other value resolves to the self-hosted labels (fail-safe). No
+  # preflight job, so a saturated fleet does not queue a job twice.
   build-electron-windows:
     name: Build Electron Windows packages
-    needs: [choose-windows-runner]
-    runs-on: ${{ fromJson(needs.choose-windows-runner.outputs.runs_on) }}
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung build instead of holding a runner.
     timeout-minutes: 120
 
@@ -1437,6 +1599,13 @@ jobs:
             }
           }
 
+      # SDS2: `ah-local-db` links SQLCipher over a vendored OpenSSL on Windows,
+      # and OpenSSL's MSVC `Configure` refuses the MSYS perl Git puts on PATH.
+      # Install the pinned Strawberry Perl and export it as OPENSSL_SRC_PERL, or
+      # fail with the remedy before the build does.
+      - name: Install a native Windows perl for the vendored OpenSSL build
+        uses: ./.github/actions/setup-strawberry-perl
+
       - name: Install JS dependencies
         shell: bash
         run: dev-exec yarn install --immutable
@@ -1476,8 +1645,7 @@ jobs:
   # and uses -j 1 to prevent LLVM memory exhaustion.
   test-rust-windows:
     name: Rust tests | windows-x64 (${{ matrix.shard }}/3)
-    needs: [choose-windows-runner]
-    runs-on: ${{ fromJson(needs.choose-windows-runner.outputs.runs_on) }}
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'windows-latest' || fromJSON('["self-hosted","windows","x64"]') }}
     # Windows capacity is scarce; bound a hung shard instead of holding a runner.
     timeout-minutes: 240
     continue-on-error: true
@@ -1648,9 +1816,25 @@ jobs:
           restore-keys: |
             cargo-windows-v3-${{ runner.arch }}-
 
+      # SDS2: see the same step in `build-electron-windows`.
+      - name: Install a native Windows perl for the vendored OpenSSL build
+        uses: ./.github/actions/setup-strawberry-perl
+
       - name: Build test binaries
         shell: bash
         run: dev-exec just build-rust-test-binaries
+
+      # SDS2 (Sensitive Data Sources): the SQLCipher compatibility spike on
+      # Windows: FTS5 under SQLCipher with the vendored OpenSSL provider, no
+      # plaintext in the database, WAL or SHM files, `PRAGMA key` first in the
+      # migration pool and the runtime AnyPool, unkeyed connections unaffected.
+      # Named here, once, rather than left to whichever hash partition of the
+      # shards below happens to draw it, so its result reads as the Windows
+      # verdict of the spike.
+      - name: Run SQLCipher compatibility spike (SDS2)
+        if: matrix.shard == 1
+        shell: bash
+        run: dev-exec just test-sqlcipher-compat --locked --retries 0
 
       # Start agentharborfs-winfsp-host on drive Z: and export AGENTHARBORFS_CONTROL_PATH
       # so the windows_sandbox_agentharborfs_interpose_* integration tests in
@@ -1737,10 +1921,8 @@ jobs:
   # so its failures do not heal by re-running.
   # --------------------------------------------------------------------------
   cache-substitution-windows:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     name: Cache substitution | windows-x64
-    # Self-hosted, and deliberately NOT through `choose-windows-runner`: the
+    # Self-hosted, and deliberately NOT through the CI_RUNNER_MODE switch: the
     # shared cache is reachable only from the fleet (repro-cache resolves to a
     # NetBird address; the Windows guests reach it through the host's
     # listener), and every portable record is scoped to its build platform, so
@@ -1756,6 +1938,16 @@ jobs:
       # under test. v0.2.7 is the first tag whose portable roots include the
       # recipe's repository; v0.2.7-v0.2.9 were never published, and this
       # must name a PUBLISHED release.
+      #
+      # v0.2.10 cannot pass across runners: it lacks reprobuild 11e79544 (a
+      # directory listing above an action's outputs is the graph's view, not
+      # the checkout's), so two checkout paths derive different keys.
+      # v0.2.11 and v0.2.12 cannot run the build at all: they check `uses`
+      # ranges (b5eda6c0c) against stdlib npm records that declared no
+      # version, so `npm >=10` is refused before any action runs. Move this
+      # to the first published release containing reprobuild a49608e63
+      # (which also contains 11e79544), and expect one failing, publishing
+      # run after the move.
       CACHE_CHECK_REPRO_VERSION: v0.2.10
       # The package built from the empty store, and the catalog revision it is
       # built at. gemini-cli is the proven case (Cache-Scope P3.4c served all six
@@ -1913,8 +2105,14 @@ jobs:
           # REPROBUILD_SRC; point it at the release's own copy (no `../reprobuild`
           # sits beside this checkout).
           $env:REPROBUILD_SRC = $env:CACHE_CHECK_REPRO_SOURCE
+          # --no-runquota: the release archive ships no runquotad and the runner
+          # has none on PATH, and under tarball provisioning the engine refuses
+          # to run unleased without being told to (reprobuild-pm issue
+          # 2026-10-20-windows-release-archive-cannot-build-a-from-source-recipe-
+          # without-runquotad). One build on a dedicated runner has nothing to
+          # share leases with.
           Push-Location $packages
-          repro build $env:CACHE_CHECK_TARGET --daemon=off --tool-provisioning=tarball --measure=trace "--write-report=$report"
+          repro build $env:CACHE_CHECK_TARGET --daemon=off --no-runquota --tool-provisioning=tarball --measure=trace "--write-report=$report"
           $code = $LASTEXITCODE
           Pop-Location
           if ($code -ne 0) {
@@ -1950,7 +2148,7 @@ jobs:
           $env:REPROBUILD_SRC = $env:CACHE_CHECK_REPRO_SOURCE
           Push-Location (Join-Path $env:CACHE_CHECK_ROOT 'reprobuild-packages')
           # The same command as the first build.
-          repro build $env:CACHE_CHECK_TARGET --daemon=off --tool-provisioning=tarball --measure=trace "--write-report=$report"
+          repro build $env:CACHE_CHECK_TARGET --daemon=off --no-runquota --tool-provisioning=tarball --measure=trace "--write-report=$report"
           $code = $LASTEXITCODE
           Pop-Location
           if (-not (Test-Path -LiteralPath $report)) {
@@ -2001,8 +2199,6 @@ jobs:
   # Build Linux packages once, then test across multiple distros
   # This provides continuous validation of the packaging infrastructure
   build-linux-packages:
-    # Not on pushes to `agents`; see the `push` trigger above.
-    if: github.event_name != 'push'
     name: Build Linux packages
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 150
@@ -2059,8 +2255,10 @@ jobs:
   verify-deb-packages:
     name: Verify .deb | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -2106,8 +2304,10 @@ jobs:
   verify-rpm-packages:
     name: Verify .rpm | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -2151,8 +2351,10 @@ jobs:
   verify-archlinux-packages:
     name: Verify .pkg.tar.zst | archlinux:latest
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
 
     steps:
@@ -2187,8 +2389,10 @@ jobs:
   verify-alpine-packages:
     name: Verify .apk | alpine:latest
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
 
     steps:
@@ -2225,8 +2429,10 @@ jobs:
   verify-install-script:
     name: Verify install.sh | ${{ matrix.distro }}
     needs: build-linux-packages
-    # `nixos`: needs a Docker daemon; persistent NixOS runners have one, GPU-host ephemeral images do not yet.
-    runs-on: [self-hosted, linux, x64, nixos]
+    # Docker jobs run on the generic ephemeral pools: their golden image carries a
+    # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
+    # buildx build/save/load, --privileged --network host with /dev/fuse).
+    runs-on: [self-hosted, linux, x64]
     timeout-minutes: 30
     strategy:
       fail-fast: false

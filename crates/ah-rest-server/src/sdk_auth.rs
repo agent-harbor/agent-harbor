@@ -28,6 +28,19 @@ use uuid::Uuid;
 const SDK_SCOPE: &str = "sdk";
 const DEFAULT_TOKEN_TTL_SECS: i64 = 30 * 24 * 60 * 60;
 
+/// The lifetime of a limit-ingest token that no control connection holds
+/// (milestone AL2c, [`LimitIngestBinding::Detached`]): a launcher that `exec`s
+/// into its sandbox (the macOS Seatbelt arm) cannot keep a connection open
+/// for the session, so the token's own expiry bounds it instead. A day covers
+/// a working session; a longer one stops recording limits then, and nothing
+/// else about it changes.
+pub const LIMIT_INGEST_DETACHED_TTL_SECS: i64 = 24 * 60 * 60;
+
+/// The most connection-bound limit-ingest leases live at once. Each is one
+/// running sandboxed launch, so this is never reached in use; it bounds what
+/// a misbehaving local client can make the daemon hold.
+pub const MAX_LIVE_LIMIT_INGEST_LEASES: usize = 4096;
+
 /// Request extension inserted after an SDK token is validated and authorized.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SdkAuthContext {
@@ -104,6 +117,10 @@ impl SdkTokenKey {
 pub struct SdkTokenIssuer {
     secret: Arc<Vec<u8>>,
     ttl_secs: i64,
+    /// The live connection-bound limit-ingest leases (their `jti`s), shared
+    /// by every clone and every [`Self::expiring_in`] derivative, so a lease
+    /// released through one is dead for all.
+    limit_ingest_leases: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 // Manual `Debug` impl: `secret` is the HMAC signing key for every SDK token
@@ -130,6 +147,7 @@ impl SdkTokenIssuer {
         Self {
             secret: Arc::new(secret),
             ttl_secs: DEFAULT_TOKEN_TTL_SECS,
+            limit_ingest_leases: Arc::default(),
         }
     }
 
@@ -139,6 +157,7 @@ impl SdkTokenIssuer {
         Self {
             secret: Arc::new(key.0.to_vec()),
             ttl_secs: DEFAULT_TOKEN_TTL_SECS,
+            limit_ingest_leases: Arc::default(),
         }
     }
 
@@ -156,6 +175,7 @@ impl SdkTokenIssuer {
         Self {
             secret: Arc::new(secret.into()),
             ttl_secs: DEFAULT_TOKEN_TTL_SECS,
+            limit_ingest_leases: Arc::default(),
         }
     }
 
@@ -166,6 +186,7 @@ impl SdkTokenIssuer {
         Self {
             secret: Arc::clone(&self.secret),
             ttl_secs: i64::try_from(ttl.as_secs()).unwrap_or(DEFAULT_TOKEN_TTL_SECS),
+            limit_ingest_leases: Arc::clone(&self.limit_ingest_leases),
         }
     }
 
@@ -255,6 +276,269 @@ impl SdkTokenIssuer {
             ));
         }
 
+        Ok(claims)
+    }
+}
+
+/// The JWT scope of a session capability token. Distinct from [`SDK_SCOPE`],
+/// so an SDK token is never accepted as a session token or the reverse
+/// (`specs/Sensitive-Data-Sources.md` § "Daemon authentication as implemented").
+pub const SESSION_CAPABILITY_SCOPE: &str = "session";
+
+/// Claims of a session capability token: the credential the daemon gives every
+/// session it launches (SDS-AREQ5), naming the session and the data sources
+/// granted to it.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SessionCapabilityClaims {
+    pub sub: String,
+    pub exp: usize,
+    pub scope: String,
+    /// The session the token was minted for.
+    pub sid: String,
+    /// The data sources the session's launch grants (`llm-chat-history`,
+    /// `session-history`, …). Empty until SDS7 adds the `data-sources` grant.
+    pub sources: Vec<String>,
+    /// The accounts (`<agent>:<name>`, or a bare registry name) whose limit
+    /// observations the session's capture wrapper may post to the ingest
+    /// route when the daemon holds no ledger row for the session
+    /// (`specs/Account-Limits-Dashboard.md` § REST API, "Access control";
+    /// milestone AL2c). Empty for every token the executor mints, whose
+    /// session has a row and is checked against its ledger.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limit_accounts: Vec<String>,
+    /// The lease of a connection-bound limit-ingest token
+    /// ([`LimitIngestBinding::Connection`]): the token is valid only while
+    /// the issuer holds this id, which the daemon releases when the
+    /// launcher's control connection closes. `None` for every other token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jti: Option<String>,
+}
+
+/// How long a limit-ingest token (milestone AL2c) stays valid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitIngestBinding {
+    /// While the issuer holds its lease. The daemon releases it when the
+    /// launcher's control connection that minted it closes: when the launch
+    /// ends (the launcher waits for its sandboxed agent) or the launcher
+    /// dies.
+    Connection,
+    /// Until it expires, [`LIMIT_INGEST_DETACHED_TTL_SECS`] after minting:
+    /// for a launcher that replaces itself with the sandbox and so cannot
+    /// hold a connection for the session.
+    Detached,
+}
+
+/// The lease of a connection-bound limit-ingest token; releasing it
+/// ([`SdkTokenIssuer::release_limit_ingest_lease`]) ends the token. It is the
+/// token's `jti`, not the token, so holding it grants nothing.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct LimitIngestLease(String);
+
+/// A minted limit-ingest token and, for a connection-bound one, its lease.
+pub struct LimitIngestGrant {
+    /// The token. Never logged.
+    pub token: String,
+    /// `Some` exactly for [`LimitIngestBinding::Connection`].
+    pub lease: Option<LimitIngestLease>,
+}
+
+// Manual `Debug`: the token is a credential.
+impl std::fmt::Debug for LimitIngestGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LimitIngestGrant")
+            .field("token", &"[REDACTED]")
+            .field("lease", &self.lease)
+            .finish()
+    }
+}
+
+// Manual `Debug`: the claims carry nothing secret, but keeping the shape
+// explicit documents that a token string is never part of them.
+impl std::fmt::Debug for SessionCapabilityClaims {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionCapabilityClaims")
+            .field("sid", &self.sid)
+            .field("sources", &self.sources)
+            .field("limit_accounts", &self.limit_accounts)
+            .field("leased", &self.jti.is_some())
+            .field("exp", &self.exp)
+            .finish()
+    }
+}
+
+impl SdkTokenIssuer {
+    /// Mint the session capability token for `session_id`, listing `sources`.
+    ///
+    /// Signed with the same key as SDK tokens (one deployment key, verified by
+    /// every replica) under [`SESSION_CAPABILITY_SCOPE`]. Its `exp` is the
+    /// issuer's TTL; the data-endpoint check also refuses it once the session
+    /// has ended, which is what "expires with the session" means.
+    pub fn mint_session_capability_token(
+        &self,
+        session_id: &str,
+        sources: &[String],
+    ) -> Result<String, ServerError> {
+        self.mint_session_capability(session_id, sources, &[], self.ttl_secs, None)
+    }
+
+    /// Mint the limit-ingest capability of `session_id`'s capture wrapper
+    /// (milestone AL2c): a session capability token that grants **no** data
+    /// source, so it reads nothing, and names the accounts whose limit
+    /// observations the wrapper may post (`limit_accounts`). Minted only for
+    /// a launcher the control socket attested as unsandboxed
+    /// (`ah_server::rpc::server`). It lives as `binding` says: a
+    /// [`LimitIngestBinding::Connection`] token until its lease is released,
+    /// a [`LimitIngestBinding::Detached`] one for at most
+    /// [`LIMIT_INGEST_DETACHED_TTL_SECS`].
+    pub fn mint_limit_ingest_token(
+        &self,
+        session_id: &str,
+        limit_accounts: &[String],
+        binding: LimitIngestBinding,
+    ) -> Result<LimitIngestGrant, ServerError> {
+        if limit_accounts.iter().all(|account| account.trim().is_empty()) {
+            return Err(ServerError::BadRequest(
+                "a limit-ingest token needs at least one account".to_string(),
+            ));
+        }
+        match binding {
+            LimitIngestBinding::Detached => {
+                let ttl_secs = self.ttl_secs.min(LIMIT_INGEST_DETACHED_TTL_SECS);
+                let token =
+                    self.mint_session_capability(session_id, &[], limit_accounts, ttl_secs, None)?;
+                Ok(LimitIngestGrant { token, lease: None })
+            }
+            LimitIngestBinding::Connection => {
+                let jti = Uuid::new_v4().to_string();
+                {
+                    let mut leases = self.lock_limit_ingest_leases()?;
+                    if leases.len() >= MAX_LIVE_LIMIT_INGEST_LEASES {
+                        return Err(ServerError::ServiceUnavailable(format!(
+                            "{MAX_LIVE_LIMIT_INGEST_LEASES} limit-ingest tokens are already live"
+                        )));
+                    }
+                    leases.insert(jti.clone());
+                }
+                let lease = LimitIngestLease(jti.clone());
+                match self.mint_session_capability(
+                    session_id,
+                    &[],
+                    limit_accounts,
+                    self.ttl_secs,
+                    Some(jti),
+                ) {
+                    Ok(token) => Ok(LimitIngestGrant {
+                        token,
+                        lease: Some(lease),
+                    }),
+                    Err(error) => {
+                        self.release_limit_ingest_lease(&lease);
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
+    /// End a connection-bound limit-ingest token: from now on it validates
+    /// nowhere. Returns how many leases remain live. Releasing an unknown or
+    /// already released lease changes nothing.
+    pub fn release_limit_ingest_lease(&self, lease: &LimitIngestLease) -> usize {
+        match self.limit_ingest_leases.lock() {
+            Ok(mut leases) => {
+                leases.remove(&lease.0);
+                leases.len()
+            }
+            // A poisoned set validates no leased token again
+            // (`lock_limit_ingest_leases` fails closed), so the lease is dead.
+            Err(_) => 0,
+        }
+    }
+
+    fn lock_limit_ingest_leases(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, std::collections::HashSet<String>>, ServerError> {
+        self.limit_ingest_leases.lock().map_err(|_| {
+            ServerError::Internal("the limit-ingest lease set is poisoned".to_string())
+        })
+    }
+
+    fn mint_session_capability(
+        &self,
+        session_id: &str,
+        sources: &[String],
+        limit_accounts: &[String],
+        ttl_secs: i64,
+        jti: Option<String>,
+    ) -> Result<String, ServerError> {
+        if session_id.trim().is_empty() {
+            return Err(ServerError::Internal(
+                "a session capability token needs a session id".to_string(),
+            ));
+        }
+        let exp = chrono::Utc::now().timestamp() + ttl_secs;
+        let claims = SessionCapabilityClaims {
+            sub: format!("session:{session_id}"),
+            exp: exp as usize,
+            scope: SESSION_CAPABILITY_SCOPE.to_string(),
+            sid: session_id.to_string(),
+            sources: sources.to_vec(),
+            limit_accounts: limit_accounts
+                .iter()
+                .map(|account| account.trim().to_string())
+                .filter(|account| !account.is_empty())
+                .collect(),
+            jti,
+        };
+        encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(&self.secret),
+        )
+        .map_err(|err| {
+            ServerError::Internal(format!("failed to mint session capability token: {err}"))
+        })
+    }
+
+    /// Validate a session capability token's signature, expiry and scope.
+    /// Whether its session is still live is checked by the caller, which holds
+    /// the session store (`crate::data_auth`).
+    pub fn validate_session_capability(
+        &self,
+        token: &str,
+    ) -> Result<SessionCapabilityClaims, ServerError> {
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.validate_exp = true;
+        validation.validate_aud = false;
+        validation.leeway = 60;
+        validation.set_required_spec_claims(&["exp"]);
+        let claims = decode::<SessionCapabilityClaims>(
+            token,
+            &DecodingKey::from_secret(&self.secret),
+            &validation,
+        )
+        // The decoder's message names the failing check, never the token.
+        .map_err(|err| ServerError::Auth(format!("invalid session capability token: {err}")))?
+        .claims;
+        if claims.scope != SESSION_CAPABILITY_SCOPE {
+            return Err(ServerError::Auth(
+                "the token is not a session capability token".to_string(),
+            ));
+        }
+        if claims.sid.trim().is_empty() {
+            return Err(ServerError::Auth(
+                "the session capability token names no session".to_string(),
+            ));
+        }
+        // A connection-bound limit-ingest token (AL2c) is valid only while
+        // its lease is: once released, its launch has ended.
+        if let Some(jti) = claims.jti.as_deref() {
+            if !self.lock_limit_ingest_leases()?.contains(jti) {
+                return Err(ServerError::Auth(
+                    "the limit-ingest token's launch has ended".to_string(),
+                ));
+            }
+        }
         Ok(claims)
     }
 }
@@ -621,6 +905,7 @@ mod tests {
     use axum::http::StatusCode;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn manager_sdk_environment_only_injects_sdk_vars() {
         let issuer = SdkTokenIssuer::with_secret(b"test-secret-for-sdk".to_vec());
         let env =
@@ -637,6 +922,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_path_parser_keeps_tail() {
         assert_eq!(
             parse_task_path("/tasks/t-1/memory/decisions.md"),
@@ -647,6 +933,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_path_parser_keeps_tail() {
         assert_eq!(
             parse_session_path("/sessions/s-1/events"),
@@ -657,6 +944,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_resource_read_is_allowed_without_widening_session_mutations() {
         assert!(authorize_session_sdk_tail(&Method::GET, "").is_ok());
         assert!(authorize_session_sdk_tail(&Method::DELETE, "").is_ok());
@@ -673,6 +961,7 @@ mod tests {
     // path — a token scoped to task A may ask a question just as a token
     // scoped to task B may, because an ask touches neither one's state.
     #[test]
+    #[serial_test::parallel(env)]
     fn unscoped_ask_route_allows_post_only() {
         assert!(authorize_unscoped_sdk_path(&Method::POST, "/ask").expect("known route").is_ok());
         for denied in [Method::GET, Method::PUT, Method::DELETE, Method::PATCH] {
@@ -700,6 +989,7 @@ mod tests {
     // become task-to-task privilege escalation. It must be refused for every
     // method, and the refusal must not depend on the `_` fallthrough.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_sdk_token_can_never_reach_the_mint_route() {
         for method in [
             Method::POST,
@@ -729,6 +1019,7 @@ mod tests {
     // and abandoning the work while the run still reports success. Only the
     // process that owns the run — which holds real REST auth — closes.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_sdk_token_can_never_close_its_own_task() {
         for method in [
             Method::POST,
@@ -749,6 +1040,7 @@ mod tests {
     // its own ceiling has no ceiling — "ask the user for more" is the whole
     // mechanism, and it only exists while every write verb is refused.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_spend_ceiling_is_readable_and_never_writable() {
         assert!(authorize_task_sdk_tail(&Method::GET, "/budget").is_ok());
         for denied in [
@@ -767,6 +1059,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn operation_routes_allow_exactly_their_methods() {
         let id = "/operations/op_0123456789abcdef0123456789abcdef";
         assert!(authorize_task_sdk_tail(&Method::POST, "/operations").is_ok());
@@ -792,6 +1085,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wrong_method_is_forbidden() {
         assert!(authorize_task_sdk_tail(&Method::PUT, "/loop-state").is_ok());
         let err = authorize_task_sdk_tail(&Method::PATCH, "/loop-state").unwrap_err();
@@ -803,6 +1097,7 @@ mod tests {
     /// a process with a key of its own verifies only its own tokens. The key
     /// never renders.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_shared_key_verifies_tokens_across_processes() {
         let key = SdkTokenKey::decode(&"5a".repeat(32)).expect("a 32-byte hex key decodes");
         let minting = SdkTokenIssuer::for_deployment(Some(&key));
@@ -837,6 +1132,7 @@ mod tests {
     // The manual `Debug` impl must redact the key while keeping the
     // non-secret TTL visible.
     #[test]
+    #[serial_test::parallel(env)]
     fn debug_redacts_hmac_signing_secret() {
         let secret: Vec<u8> = b"attack-hmac-signing-key-should-not-leak".to_vec();
         let secret_needle = std::str::from_utf8(&secret).expect("attack secret is ascii");

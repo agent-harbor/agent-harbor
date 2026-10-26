@@ -339,13 +339,26 @@ impl GitProvider {
 
     /// Check if Git is available on this system.
     fn git_available() -> bool {
-        Self::git_command()
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        Self::git_version_output().is_some_and(|output| output.status.success())
+    }
+
+    /// `git --version`, bounded: a `git` wrapper that never answers is killed
+    /// (with its process group) and treated as unavailable, with a warning.
+    fn git_version_output() -> Option<std::process::Output> {
+        let mut command = Self::git_command();
+        command.arg("--version");
+        match ah_proc_contain::bounded_output::probe_output(
+            command,
+            ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT,
+        ) {
+            Ok(output) => Some(output),
+            Err(error) => {
+                if !error.is_not_found() {
+                    tracing::warn!(error = %error, "git version probe failed");
+                }
+                None
+            }
+        }
     }
 
     /// Check if the given path is a Git repository.
@@ -773,12 +786,7 @@ impl GitProvider {
         let mut metadata = HashMap::new();
 
         // Git version (the actual version string, not just "available")
-        if let Ok(output) = Self::git_command()
-            .arg("--version")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        {
+        if let Some(output) = Self::git_version_output() {
             if output.status.success() {
                 let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 metadata.insert("git_version".to_string(), version);

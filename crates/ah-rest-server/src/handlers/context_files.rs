@@ -77,10 +77,9 @@ async fn build_listing(
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))?;
-    // Context files live in the task's workspace `.ah/` on THIS server. A
-    // hosted task's workspace is a tenant-chosen path on its executor, so the
-    // server-side copy is a shadow two organizations could share; refused
-    // until context files are read from the session's executor.
+    // Context files live in the task's workspace `.ah/`. A hosted task's
+    // workspace is on its executor; its listing is built there
+    // (`hosted::listing`), and the handlers never reach this function.
     crate::hosted_placement::refuse_server_filesystem(&state.config, "Task context files")?;
 
     let registered = state.task_context_files.get(task_id).await.unwrap_or_default();
@@ -309,12 +308,18 @@ fn compute_etag(path: &str, meta: &std::fs::Metadata) -> String {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    compute_etag_parts(path, nanos, meta.len())
+}
+
+/// [`compute_etag`] from its parts, for a file stat'ed on a hosted task's
+/// executor.
+fn compute_etag_parts(path: &str, modified_nanos: u128, len: u64) -> String {
     // Hash to keep the ETag short and avoid leaking the path verbatim.
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     path.hash(&mut h);
-    nanos.hash(&mut h);
-    meta.len().hash(&mut h);
+    modified_nanos.hash(&mut h);
+    len.hash(&mut h);
     format!("\"{:016x}\"", h.finish())
 }
 
@@ -430,6 +435,12 @@ pub async fn list_context_files(
     State(state): State<AppState>,
     Path(task_id): Path<String>,
 ) -> ServerResult<Json<ListContextFilesResponse>> {
+    if crate::hosted_workspace::served_by_executors(&state) {
+        let (_, files) = hosted::listing(&state, &task_id, &tenant_ctx).await?;
+        return Ok(Json(ListContextFilesResponse {
+            files: files.into_iter().map(|(file, _)| file).collect(),
+        }));
+    }
     let files = build_listing(&state, &task_id, &tenant_ctx).await?;
     Ok(Json(ListContextFilesResponse { files }))
 }
@@ -444,6 +455,9 @@ pub async fn get_context_file(
     State(state): State<AppState>,
     Path((task_id, name)): Path<(String, String)>,
 ) -> ServerResult<Response> {
+    if crate::hosted_workspace::served_by_executors(&state) {
+        return hosted::get(&state, &task_id, &tenant_ctx, &name).await;
+    }
     let entry = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
 
     // Read the file and re-stat for Last-Modified on a blocking thread so the
@@ -505,6 +519,9 @@ pub async fn put_context_file(
     headers: HeaderMap,
     body: String,
 ) -> ServerResult<Response> {
+    if crate::hosted_workspace::served_by_executors(&state) {
+        return hosted::put(&state, &task_id, &tenant_ctx, &name, &headers, body).await;
+    }
     let entry = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
 
     if !entry.editable {
@@ -614,6 +631,9 @@ pub async fn append_context_file(
     Path((task_id, name)): Path<(String, String)>,
     Json(req): Json<AppendContextFileRequest>,
 ) -> ServerResult<Response> {
+    if crate::hosted_workspace::served_by_executors(&state) {
+        return hosted::append(&state, &task_id, &tenant_ctx, &name, &req).await;
+    }
     let entry = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
 
     if !entry.editable && !entry.append_only {
@@ -725,6 +745,361 @@ fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 // =============================================================================
+// Hosted: the task's context files on its executor
+// =============================================================================
+
+/// The path of a registered context file relative to a hosted task's
+/// workspace, below `.ah/`.
+///
+/// A hosted task's workspace is on its executor, so the registered absolute
+/// path is checked LEXICALLY against the task's workspace path (this server
+/// never resolves it on its own disk): it must name a file below
+/// `<workspace>/.ah/`, with no `.` or `..` component. The executor confines the
+/// relative path below the workspace again, symbolic links included.
+pub(crate) fn hosted_context_relative_path(
+    workspace_path: &str,
+    raw_path: &str,
+) -> Result<String, String> {
+    fn normalized(path: &str) -> String {
+        path.replace('\\', "/").trim_end_matches('/').to_string()
+    }
+    let looks_absolute = |path: &str| {
+        let bytes = path.as_bytes();
+        path.starts_with('/')
+            || (bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && (bytes[2] == b'/' || bytes[2] == b'\\'))
+    };
+    if !looks_absolute(workspace_path) {
+        return Err(format!(
+            "workspace_path '{workspace_path}' must be an absolute path when taskContextFiles are provided"
+        ));
+    }
+    if !looks_absolute(raw_path) {
+        return Err(format!(
+            "taskContextFiles path '{raw_path}' must be an absolute path"
+        ));
+    }
+    let root = normalized(workspace_path);
+    let path = normalized(raw_path);
+    let relative = path
+        .strip_prefix(&root)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .ok_or_else(|| {
+            format!(
+                "taskContextFiles path '{raw_path}' must resolve inside workspace context directory '{root}/.ah'"
+            )
+        })?;
+    ah_executor_control_proto::workspace::validate_relative_path(
+        relative,
+        ah_executor_control_proto::WorkspaceScope::TaskState,
+    )
+    .map_err(|refusal| format!("taskContextFiles path '{raw_path}' is refused: {refusal}"))?;
+    Ok(relative.to_string())
+}
+
+mod hosted {
+    //! The context-files API of a hosted task, served from the task's
+    //! workspace on its executor
+    //! ([`crate::hosted_workspace::HostedWorkspace::for_task`]). The listing,
+    //! the ETags and the preconditions are the local ones, computed from the
+    //! executor's metadata.
+
+    use super::*;
+    use crate::hosted_workspace::HostedWorkspace;
+    use ah_executor_control_proto::workspace::{
+        MAX_WORKSPACE_READ_BYTES, MAX_WORKSPACE_WRITE_BYTES,
+    };
+    use ah_executor_control_proto::{WorkspaceEntry, WorkspaceEntryKind, WorkspaceScope};
+
+    fn modified_time(entry: &WorkspaceEntry) -> Option<std::time::SystemTime> {
+        entry
+            .modified_unix_nanos
+            .map(|nanos| std::time::UNIX_EPOCH + std::time::Duration::from_nanos(nanos))
+    }
+
+    /// [`populate_fs_metadata`] from the executor's metadata.
+    fn populate(file: &mut ContextFile, entry: Option<&WorkspaceEntry>) {
+        match entry {
+            Some(entry) if entry.kind == WorkspaceEntryKind::File => {
+                file.size = Some(entry.size);
+                if let Some(modified) = modified_time(entry) {
+                    file.last_modified = httpdate_or_rfc3339(modified);
+                }
+                file.etag = compute_etag_parts(
+                    &file.path,
+                    u128::from(entry.modified_unix_nanos.unwrap_or(0)),
+                    entry.size,
+                );
+            }
+            _ => {
+                file.size = None;
+                file.last_modified = String::new();
+                file.etag = String::new();
+            }
+        }
+    }
+
+    /// The merged listing of a hosted task, each entry with its path relative
+    /// to the task's workspace, and the workspace it was read from.
+    pub(super) async fn listing(
+        state: &AppState,
+        task_id: &str,
+        tenant_ctx: &TenantContext,
+    ) -> ServerResult<(HostedWorkspace, Vec<(ContextFile, String)>)> {
+        let task = TaskStore::for_database(state.db.as_ref(), tenant_ctx)
+            .get(&ah_local_db::TaskId(task_id.to_string()))
+            .await
+            .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
+            .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))?;
+        let workspace = HostedWorkspace::for_task(state, tenant_ctx, &task).await?;
+        let root = workspace.root().to_string();
+        let registered = state.task_context_files.get(task_id).await.unwrap_or_default();
+
+        let mut by_name: BTreeMap<String, (ContextFile, String)> = BTreeMap::new();
+        for mut file in registered {
+            let relative = match hosted_context_relative_path(&root, &file.path) {
+                Ok(relative) => relative,
+                Err(error) => {
+                    tracing::warn!(
+                        task_id = %task_id,
+                        name = %file.name,
+                        path = %file.path,
+                        error = %error,
+                        "Skipping unsafe registered context file"
+                    );
+                    continue;
+                }
+            };
+            file.source = ContextFileSource::Registered;
+            let entry = workspace.stat(WorkspaceScope::TaskState, &relative).await?;
+            populate(&mut file, entry.as_ref());
+            by_name.insert(file.name.clone(), (file, relative));
+        }
+
+        // `<workspace>/.ah/`, one level, regular files only: what
+        // `auto_discover` finds locally.
+        let entries = workspace
+            .list(
+                WorkspaceScope::TaskState,
+                ".ah",
+                1,
+                ah_executor_control_proto::workspace::MAX_WORKSPACE_LIST_ENTRIES,
+            )
+            .await?
+            .unwrap_or_default();
+        for entry in entries {
+            if entry.kind != WorkspaceEntryKind::File {
+                continue;
+            }
+            let Some(file_name) = entry.path.strip_prefix(".ah/") else {
+                continue;
+            };
+            if file_name.starts_with('.') || file_name.contains('/') {
+                continue;
+            }
+            let Some(name) = derive_name(file_name) else {
+                continue;
+            };
+            if by_name.contains_key(&name) {
+                continue;
+            }
+            let mut file = ContextFile {
+                name,
+                path: format!("{}/{}", root.trim_end_matches(['/', '\\']), entry.path),
+                purpose: String::new(),
+                editable: true,
+                append_only: false,
+                last_modified: String::new(),
+                size: None,
+                etag: String::new(),
+                source: ContextFileSource::AutoDiscovered,
+            };
+            populate(&mut file, Some(&entry));
+            by_name.insert(file.name.clone(), (file, entry.path.clone()));
+        }
+        Ok((workspace, by_name.into_values().collect()))
+    }
+
+    async fn lookup(
+        state: &AppState,
+        task_id: &str,
+        tenant_ctx: &TenantContext,
+        name: &str,
+    ) -> ServerResult<(HostedWorkspace, ContextFile, String)> {
+        ContextFile::validate_name(name).map_err(ServerError::BadRequest)?;
+        let (workspace, files) = listing(state, task_id, tenant_ctx).await?;
+        let (file, relative) =
+            files.into_iter().find(|(file, _)| file.name == name).ok_or_else(|| {
+                ServerError::NotFound(format!("context file '{}' not found for task", name))
+            })?;
+        Ok((workspace, file, relative))
+    }
+
+    pub(super) async fn get(
+        state: &AppState,
+        task_id: &str,
+        tenant_ctx: &TenantContext,
+        name: &str,
+    ) -> ServerResult<Response> {
+        let (workspace, entry, relative) = lookup(state, task_id, tenant_ctx, name).await?;
+        let file = workspace
+            .read(
+                WorkspaceScope::TaskState,
+                &relative,
+                MAX_WORKSPACE_READ_BYTES,
+            )
+            .await?
+            .ok_or_else(|| {
+                ServerError::NotFound(format!("context file '{}' not yet created on disk", name))
+            })?;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        if !entry.etag.is_empty() {
+            if let Ok(v) = HeaderValue::from_str(&entry.etag) {
+                headers.insert(header::ETAG, v);
+            }
+        }
+        if let Some(modified) = modified_time(&file.entry).map(format_http_date) {
+            if let Ok(v) = HeaderValue::from_str(&modified) {
+                headers.insert(header::LAST_MODIFIED, v);
+            }
+        }
+        Ok((StatusCode::OK, headers, file.bytes).into_response())
+    }
+
+    pub(super) async fn put(
+        state: &AppState,
+        task_id: &str,
+        tenant_ctx: &TenantContext,
+        name: &str,
+        headers: &HeaderMap,
+        body: String,
+    ) -> ServerResult<Response> {
+        let (workspace, entry, relative) = lookup(state, task_id, tenant_ctx, name).await?;
+        if !entry.editable {
+            return Err(ServerError::Forbidden(format!(
+                "context file '{}' is registered as non-editable",
+                name
+            )));
+        }
+        if entry.append_only {
+            return Err(ServerError::Forbidden(format!(
+                "context file '{}' is append-only; use POST .../{}/append instead",
+                name, name
+            )));
+        }
+        if let Some(if_match) = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) {
+            let trimmed = if_match.trim();
+            if trimmed != "*" && trimmed != entry.etag {
+                return Err(ServerError::PreconditionFailed(format!(
+                    "If-Match '{}' does not match current ETag '{}'",
+                    trimmed, entry.etag
+                )));
+            }
+        }
+        if let Some((raw, parsed)) = headers
+            .get(header::IF_UNMODIFIED_SINCE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| httpdate::parse_http_date(raw).ok().map(|parsed| (raw, parsed)))
+        {
+            let current = workspace.stat(WorkspaceScope::TaskState, &relative).await?;
+            if current
+                .as_ref()
+                .and_then(modified_time)
+                .is_some_and(|modified| modified > parsed)
+            {
+                return Err(ServerError::PreconditionFailed(format!(
+                    "context file modified after If-Unmodified-Since: {}",
+                    raw
+                )));
+            }
+        }
+        let written = workspace
+            .write(
+                &relative,
+                body.as_bytes(),
+                false,
+                None,
+                MAX_WORKSPACE_WRITE_BYTES,
+            )
+            .await
+            .map_err(|err| match err {
+                ServerError::Internal(detail) => ServerError::Internal(format!(
+                    "Failed to write context file '{}': {}",
+                    name, detail
+                )),
+                other => other,
+            })?;
+        let new_etag = compute_etag_parts(
+            &entry.path,
+            u128::from(written.modified_unix_nanos.unwrap_or(0)),
+            written.size,
+        );
+        let mut resp_headers = HeaderMap::new();
+        if let Ok(v) = HeaderValue::from_str(&new_etag) {
+            resp_headers.insert(header::ETAG, v);
+        }
+        if let Some(d) = modified_time(&written).map(format_http_date) {
+            if let Ok(v) = HeaderValue::from_str(&d) {
+                resp_headers.insert(header::LAST_MODIFIED, v);
+            }
+        }
+        resp_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        let body = serde_json::json!({
+            "name": entry.name,
+            "size": written.size,
+            "etag": new_etag,
+        });
+        Ok((StatusCode::OK, resp_headers, Json(body)).into_response())
+    }
+
+    pub(super) async fn append(
+        state: &AppState,
+        task_id: &str,
+        tenant_ctx: &TenantContext,
+        name: &str,
+        req: &AppendContextFileRequest,
+    ) -> ServerResult<Response> {
+        let (workspace, entry, relative) = lookup(state, task_id, tenant_ctx, name).await?;
+        if !entry.editable && !entry.append_only {
+            return Err(ServerError::Forbidden(format!(
+                "context file '{}' is non-editable",
+                name
+            )));
+        }
+        let written = workspace
+            .write(
+                &relative,
+                req.text.as_bytes(),
+                true,
+                None,
+                MAX_WORKSPACE_WRITE_BYTES,
+            )
+            .await?;
+        let etag = compute_etag_parts(
+            &entry.path,
+            u128::from(written.modified_unix_nanos.unwrap_or(0)),
+            written.size,
+        );
+        let body = serde_json::json!({
+            "name": entry.name,
+            "size": written.size,
+            "etag": etag,
+            "appendedBytes": req.text.len(),
+        });
+        Ok((StatusCode::OK, Json(body)).into_response())
+    }
+}
+
+// =============================================================================
 // Tests
 // =============================================================================
 
@@ -733,6 +1108,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn derive_name_lowercases_and_strips_extension() {
         assert_eq!(derive_name("backlog.md"), Some("backlog".to_string()));
         assert_eq!(
@@ -744,12 +1120,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn derive_name_rejects_invalid_chars() {
         assert_eq!(derive_name("file with spaces.md"), None);
         assert_eq!(derive_name("emoji-😀.md"), None);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_name_accepts_lowercase_kebab() {
         assert!(ContextFile::validate_name("backlog").is_ok());
         assert!(ContextFile::validate_name("dispatcher-prompt").is_ok());
@@ -758,6 +1136,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_name_rejects_traversal_and_uppercase() {
         assert!(ContextFile::validate_name("..").is_err());
         assert!(ContextFile::validate_name("../etc/passwd").is_err());
@@ -772,6 +1151,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_discover_skips_hidden_and_directories() {
         let tmp =
             std::env::temp_dir().join(format!("ah-context-files-test-{}", std::process::id()));
@@ -793,6 +1173,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_registered_context_file_path_accepts_workspace_ah_child() {
         let tmp = tempfile::tempdir().unwrap();
         let ah = tmp.path().join(".ah");
@@ -809,6 +1190,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_registered_context_file_path_rejects_outside_workspace_ah() {
         let tmp = tempfile::tempdir().unwrap();
         let ah = tmp.path().join(".ah");
@@ -827,6 +1209,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_registered_context_file_path_rejects_parent_components() {
         let tmp = tempfile::tempdir().unwrap();
         let ah = tmp.path().join(".ah");
@@ -843,6 +1226,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_registered_context_file_path_rejects_symlinked_ah_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("real-ah");
@@ -861,6 +1245,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_discover_skips_symlink_files() {
         let tmp = tempfile::tempdir().unwrap();
         let ah = tmp.path().join(".ah");

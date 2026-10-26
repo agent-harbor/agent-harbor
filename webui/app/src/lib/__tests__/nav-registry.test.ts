@@ -48,6 +48,8 @@ describe('getPortalNavSections', () => {
     expect(itemNames).toContain('Dashboard');
     expect(itemNames).toContain('API Keys');
     expect(itemNames).toContain('Usage');
+    // AL5: the account limits dashboard is served by the local daemon.
+    expect(itemNames).toContain('Account limits');
     expect(itemNames).toContain('Documentation');
     expect(itemNames).toContain('Support');
 

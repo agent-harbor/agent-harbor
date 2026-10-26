@@ -87,6 +87,32 @@ fn browser_detect_prefers_network_cookie_store_when_both_paths_exist() {
     );
 }
 
+/// SDS2: a Chromium cookie store that the hardened open refuses (here, a file
+/// that is not a database) drops that browser from the survey, and the other
+/// browsers are still reported. The unit test
+/// `test_classify_refuses_non_database_store_through_hardened_open` in
+/// `src/linux.rs` proves the refusal comes from the hardening.
+#[test]
+fn browser_detect_skips_browser_whose_cookie_store_is_refused() {
+    let fixture = LinuxFixture::new();
+    fs::write(
+        fixture.chrome_profile().join("Cookies"),
+        b"invented non-database bytes ".repeat(300),
+    )
+    .expect("overwrite fixture cookie store");
+
+    let survey = survey_with_context(&fixture.context()).expect("linux survey");
+    assert!(
+        !survey.browsers.iter().any(|browser| browser.id == BrowserId::Chrome),
+        "the browser with the refused store must be skipped"
+    );
+    assert_eq!(
+        survey.browsers.len(),
+        4,
+        "the other browsers are still reported"
+    );
+}
+
 #[test]
 fn browser_detect_honors_xdg_config_home_override() {
     let fixture = LinuxFixture::new().with_custom_xdg_config_home(".alt-config");

@@ -1,0 +1,141 @@
+#+TITLE: Chat history provisions a new master key for a store sealed under another key, and reports the store empty instead of refusing
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ 8c669607f2 (debug =ah= 0.6.15-dev, HBR6 Grok re-sweep on a headless Linux executor host)
+  :area: crates/ah-local-db/src/chat_history_keys.rs (=default_master_key_file_path=, =ChatHistoryMasterKeyLoader::load_or_provision=, =load_or_create_key_file=), crates/ah-local-db/src/chat_history.rs (=EncryptedChatHistoryStore::open_with_master_key=, =list_sessions_filtered=), crates/ah-domain-types/src/workspace.rs (=ah_state_base_dir=, =get_worktree_suffix=), crates/ah-local-db/src/connection.rs (=Database::default_daemon_path=)
+  :END:
+
+* Observed
+
+  During the HBR6 Grok re-sweep of P1
+  (milestones/2026-10-18-History-Backfill-Robustness.milestones.org, HBR6
+  "Grok re-sweep of P1"), =ah chat-history status --json= ran inside
+  agent-harbor's dev shell, which sets =AH_DEV_MODE=1=, with
+  =AH_DAEMON_DB_PATH= naming the HBR5 history database (1507 sessions sealed
+  under the host's chat-history master key). The command succeeded and
+  reported =totalSessions= 0. No error or warning said that the database held
+  rows it could not open.
+
+  It had provisioned a brand-new master key: a 32-byte, mode =0600= file
+  =chat-history.master.key= in the per-worktree dev state directory
+  (=~/.local/state/agent-harbor/agent-harbor-6ef89634/=), which held nothing
+  else. The host has no Secret Service, so the loader fell back to the key
+  file (see Related). The same open also applied the pending daemon
+  migrations and the HBR6 open maintenance to the database. The run restored
+  the database byte-identical from the copy taken before the first open, and
+  then repeated the open with =AH_DEV_MODE= unset and
+  =AH_CHAT_HISTORY_KEY_FILE= naming the host key, which reported all 1507
+  sessions.
+
+  Cause, from the code at 8c669607f2:
+
+  1. The key location and the database location are resolved independently.
+     =default_master_key_file_path= returns =$AH_CHAT_HISTORY_KEY_FILE=, else
+     =Database::default_base_dir()= joined with =chat-history.master.key=;
+     =default_base_dir= is =ah_state_base_dir=, which in dev mode appends the
+     worktree suffix (=get_worktree_suffix=). =Database::default_daemon_path=
+     honours =AH_DAEMON_DB_PATH= first. So pointing =AH_DAEMON_DB_PATH= at an
+     existing store does not move the key lookup, and with dev mode on the
+     lookup lands in an empty per-worktree directory.
+  2. The key is loaded or provisioned before the database is looked at.
+     =open_with_key_source= calls =load_master_key= (=load_or_provision=),
+     and =load_or_create_key_file= generates and writes a fresh key whenever
+     the file does not exist. Nothing asks whether the database already holds
+     sealed rows.
+  3. The store keeps no value that identifies its key. =chat_history_meta=
+     holds only =db_salt=; =open_with_master_key= runs
+     =ensure_schema_reporting=, reads or creates the salt and derives the key
+     hierarchy, and never checks that the key opens what is stored.
+  4. Rows that fail to open are skipped silently. =list_sessions_filtered=
+     does =let Ok(session) = self.decrypt_session_row(row) else { continue; }=,
+     so every row sealed under the other key disappears from the listing, and
+     =ah chat-history status= reports 0.
+
+  The commitment tag of =ah_vault_crypto::aead= does detect the wrong key on
+  every row; the result is discarded rather than reported.
+
+* Expected
+
+  - =specs/Encrypted-Chat-History-Database.md= §2.2 "Key storage": a Secret
+    Service that fails "is not replaced by a new file key, because it may hold
+    the real key and a second key would split the history". A database that
+    already holds sealed rows is the strongest evidence that a real key
+    exists; provisioning a second key for it is the split the spec rules out.
+  - Same section, "No fallback key": "When no key can be loaded the error is
+    =ChatHistoryError::KeyUnavailable= ... Nothing is opened, read or sealed in
+    that state." A freshly generated key that cannot open the stored rows is a
+    fallback key in effect: the store is opened under it, migrated, and (by a
+    write command) would be sealed under it.
+  - Not specified, proposed: the per-worktree dev state directory
+    (=specs/Test-Filesystem.md= "Worktree Isolation") isolates databases
+    between worktrees; nothing specifies how a key from it pairs with a
+    database chosen by =AH_DAEMON_DB_PATH=. Proposed:
+    1. Never provision a new master key for a non-empty store. When the key
+       does not exist and the store holds sealed rows (sessions, FTS
+       snapshots, sync rows), fail with =KeyUnavailable= naming the key
+       location that was searched and the remedy
+       (=AH_CHAT_HISTORY_KEY_FILE=, or the dev-mode state directory).
+    2. Record a key-check value in =chat_history_meta= when the store is
+       first sealed (for example an HKDF-derived commitment of =M_chat= and
+       =db_salt=, never the key), verify it on every open before migrations
+       or maintenance write anything, and refuse a mismatch with a distinct
+       error ("the chat history key does not match this database"). Stores
+       without the value gain it on the first open that decrypts a row.
+    3. Report rows that fail to open instead of skipping them: a count in
+       =ah chat-history status --json= at least, and an error when no row
+       opens at all.
+
+* Evidence
+
+  Measured on the HBR6 executor host (wrapper commands recorded in the HBR6
+  milestone entry): with =AH_DEV_MODE=1= and =AH_DAEMON_DB_PATH= set to the
+  HBR5 history database, =ah chat-history status --json= exited 0 with
+  =totalSessions= 0, and the dev state directory afterwards held only a new
+  =chat-history.master.key= (32 bytes, mode =0600=, created at the time of
+  that run). With dev mode unset and =AH_CHAT_HISTORY_KEY_FILE= set to the
+  host key, the restored database reported 1507 sessions, and after the
+  re-sweep 1846.
+
+  The cause is from code reading of the symbols cited under "Observed", at
+  8c669607f2; =origin/agents= at e3bf3fd315 has the same code in those files.
+
+  The stray key is left in place for the operator:
+  =~/.local/state/agent-harbor/agent-harbor-6ef89634/chat-history.master.key=.
+  Nothing is sealed under it (the database it was used with was restored),
+  so removing it loses nothing; that is the operator's decision.
+
+* Suggested direction
+
+  - Check before provisioning: =open_with_key_source= can count sealed rows
+    with the pool before calling the loader, and pass "store is non-empty" to
+    it, so =load_or_create_key_file= (and the OS-store =provision= path)
+    refuse instead of generating. The trade-off is a key-source API change for
+    every caller. Note that =open_default_daemon= now loads the key before it
+    opens the database (so a Keychain refusal is reported within the loader's
+    bound; see
+    issues/2026-10-22-a-keychain-prompt-after-an-update-blocks-the-chat-history-key-loader-indefinitely.org).
+    The check therefore needs a load that does not provision: load (refusals
+    fail here, fast), open the database, then provision only when the key is
+    absent and the store is empty.
+  - A key-check value is the durable fix, because it also catches an
+    existing but different key (a key file from another host or another
+    worktree), which the non-empty check alone does not.
+  - Regression tests on a real file database: seal a session under key A,
+    reopen with an absent key file (must fail, no file created), and with key
+    B (must fail with the mismatch error, nothing migrated or sealed).
+  - Dev mode could also resolve the key next to an explicit
+    =AH_DAEMON_DB_PATH=, but that only moves the problem; the refusal is what
+    protects a store.
+
+* Related
+
+  - issues/2026-10-21-linux-chat-history-master-key-falls-back-to-a-user-readable-file-without-opt-in.org
+    (the no-Secret-Service fallback that made the new key a file here; that
+    issue is about custody, this one about pairing a key with a store)
+  - specs/Encrypted-Chat-History-Database.md §2.2 "Key storage"
+  - specs/Test-Filesystem.md "Worktree Isolation"
+  - milestones/2026-10-18-History-Backfill-Robustness.milestones.org, HBR6
+    "Grok re-sweep of P1" ("Binaries" and "Rollback point")

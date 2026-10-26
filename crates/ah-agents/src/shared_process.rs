@@ -568,6 +568,7 @@ mod tests {
 
     /// Verifies session add/remove and count tracking.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_management() {
         let mut child = spawn_short_sleep();
 
@@ -598,6 +599,7 @@ mod tests {
 
     /// Verifies activity timestamp updates correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_activity_tracking() {
         let mut child = spawn_short_sleep();
 
@@ -618,6 +620,7 @@ mod tests {
 
     /// Verifies pending request registration and completion.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_pending_request_tracking() {
         let mut child = spawn_short_sleep();
 
@@ -651,6 +654,7 @@ mod tests {
 
     /// Verifies request-to-session mapping registration and retrieval.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_request_session_mapping() {
         let mut child = spawn_short_sleep();
 
@@ -675,6 +679,7 @@ mod tests {
 
     /// Verifies command key stored and retrieved correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_command_key() {
         let mut child = spawn_short_sleep();
 
@@ -688,6 +693,7 @@ mod tests {
 
     /// Verifies stdout can be taken once and returns None after.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_take_stdout() {
         let mut child = spawn_short_sleep();
 

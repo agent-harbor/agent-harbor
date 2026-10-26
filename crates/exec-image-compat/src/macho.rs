@@ -27,6 +27,15 @@ const CPU_SUBTYPE_MASK: i32 = 0xff00_0000_u32 as i32;
 const LC_SEGMENT_64: u32 = 0x19;
 /// The segment `postject` stores a Node.js SEA blob in on macOS.
 const NODE_SEA_SEGMENT: &[u8] = b"NODE_SEA";
+/// The segment an image carries to ask dyld to treat it as restricted
+/// (dyld's `configureProcessRestrictions`: a `__RESTRICT` segment with a
+/// `__restrict` section). Its presence is enough here — a `__RESTRICT`
+/// segment without the section is an image asking for the same thing.
+const RESTRICT_SEGMENT: &[u8] = b"__RESTRICT";
+/// `SF_RESTRICTED` (`<sys/stat.h>`): the "rootless" flag System Integrity
+/// Protection marks a protected file with. It is not in the `libc` crate's
+/// Apple bindings, and it is the flag `ls -lO` prints as `restricted`.
+const SF_RESTRICTED: u32 = 0x0008_0000;
 /// What is read to classify a file: the fat header, a `#!` line.
 const HEADER_BYTES: usize = 4096;
 /// The most load-command bytes read when looking for the SEA segment.
@@ -315,23 +324,19 @@ pub(crate) fn classify_path(path: &CStr) -> Classification {
     classify_image(&header, |offset, len| file.read_at(offset, len))
 }
 
-/// Classify an image from its first bytes; `read_at` reads more of it
-/// (the load commands of the slice that would run).
-pub(crate) fn classify_image(
-    header: &[u8],
-    read_at: impl Fn(u64, usize) -> Vec<u8>,
-) -> Classification {
-    let Some(own) = own_cpu_type() else {
-        return Classification::NotImage;
-    };
-    // (cputype, cpusubtype, offset of the slice's Mach-O header)
-    let slices: Vec<(i32, i32, u64)> = match be_u32(header, 0) {
+/// The architecture slices of a universal or thin image, as
+/// `(cputype, cpusubtype, offset of the slice's Mach-O header)`.
+///
+/// `None` when `header` is not a 64-bit Mach-O or universal file at all;
+/// `Some(empty)` when it is one but names no usable slice. A 32-bit thin
+/// image — which runs on no current Mac — is reported as the slice it is, so
+/// callers can tell it apart from "not an image".
+fn image_slices(header: &[u8]) -> Option<Vec<(i32, i32, u64)>> {
+    match be_u32(header, 0) {
         Some(magic @ (FAT_MAGIC | FAT_MAGIC_64)) => {
             let wide = magic == FAT_MAGIC_64;
             let entry_size = if wide { 32 } else { 20 };
-            let Some(count) = be_u32(header, 4) else {
-                return Classification::NotImage;
-            };
+            let count = be_u32(header, 4)?;
             let mut slices = Vec::new();
             for index in 0..count.min(64) as usize {
                 let at = 8 + index * entry_size;
@@ -350,28 +355,49 @@ pub(crate) fn classify_image(
                 };
                 slices.push((cputype as i32, cpusubtype as i32, offset));
             }
-            slices
+            Some(slices)
         }
         _ => match le_u32(header, 0) {
             Some(MH_MAGIC_64) => match (le_u32(header, 4), le_u32(header, 8)) {
                 (Some(cputype), Some(cpusubtype)) => {
-                    vec![(cputype as i32, cpusubtype as i32, 0)]
+                    Some(vec![(cputype as i32, cpusubtype as i32, 0)])
                 }
-                _ => return Classification::NotImage,
+                _ => None,
             },
-            // A 32-bit image runs on no current Mac.
-            Some(MH_MAGIC) => return Classification::Foreign,
-            _ => return Classification::NotImage,
+            // A 32-bit image runs on no current Mac. It is still an image:
+            // `classify_image` calls it foreign rather than not-an-image.
+            Some(MH_MAGIC) => Some(Vec::new()),
+            _ => None,
         },
+    }
+}
+
+/// Classify an image from its first bytes; `read_at` reads more of it
+/// (the load commands of the slice that would run).
+pub(crate) fn classify_image(
+    header: &[u8],
+    read_at: impl Fn(u64, usize) -> Vec<u8>,
+) -> Classification {
+    let Some(own) = own_cpu_type() else {
+        return Classification::NotImage;
+    };
+    let Some(slices) = image_slices(header) else {
+        return Classification::NotImage;
     };
     if slices.is_empty() {
-        return Classification::NotImage;
+        // A thin 32-bit image: an image, but not one this process's
+        // libraries have a slice for.
+        return if le_u32(header, 0) == Some(MH_MAGIC) {
+            Classification::Foreign
+        } else {
+            Classification::NotImage
+        };
     }
     if let Some(&(_, _, offset)) = slices
         .iter()
         .find(|(cputype, cpusubtype, _)| *cputype == own && !is_arm64e(*cputype, *cpusubtype))
     {
-        return if has_node_sea_segment(offset, &read_at) {
+        return if has_segment(offset, NODE_SEA_SEGMENT, &read_at) {
             Classification::NodeSea
         } else {
             Classification::Compatible
@@ -383,8 +409,8 @@ pub(crate) fn classify_image(
     Classification::Foreign
 }
 
-/// Whether the 64-bit Mach-O at `offset` has a `NODE_SEA` segment.
-fn has_node_sea_segment(offset: u64, read_at: &impl Fn(u64, usize) -> Vec<u8>) -> bool {
+/// Whether the 64-bit Mach-O at `offset` has a segment named `segment`.
+fn has_segment(offset: u64, segment: &[u8], read_at: &impl Fn(u64, usize) -> Vec<u8>) -> bool {
     let header = read_at(offset, 32);
     if le_u32(&header, 0) != Some(MH_MAGIC_64) {
         return false;
@@ -404,7 +430,7 @@ fn has_node_sea_segment(offset: u64, read_at: &impl Fn(u64, usize) -> Vec<u8>) -
         if cmd == LC_SEGMENT_64 {
             if let Some(name) = commands.get(at + 8..at + 24) {
                 let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
-                if name == NODE_SEA_SEGMENT {
+                if name == segment {
                     return true;
                 }
             }
@@ -415,4 +441,65 @@ fn has_node_sea_segment(offset: u64, read_at: &impl Fn(u64, usize) -> Vec<u8>) -
         at += cmdsize as usize;
     }
     false
+}
+
+/// Whether any slice of the image `header` describes carries the legacy
+/// `__RESTRICT` segment, which makes dyld treat the process as restricted.
+///
+/// Every slice is examined rather than only the one that would run: which
+/// slice the kernel picks depends on the hardware, and an image that asks to
+/// be restricted on *some* Mac is not one to inject into on any.
+fn has_restrict_segment(header: &[u8], read_at: &impl Fn(u64, usize) -> Vec<u8>) -> bool {
+    image_slices(header)
+        .unwrap_or_default()
+        .iter()
+        .any(|(_, _, offset)| has_segment(*offset, RESTRICT_SEGMENT, read_at))
+}
+
+/// Why dyld would drop `DYLD_*` for the file at `path`, or `None` when it
+/// would honour them.
+///
+/// A script is judged by its `#!` interpreter, exactly as [`verdict`] judges
+/// it: the interpreter is the main executable dyld decides about, and the
+/// script's own bits do not reach that decision.
+pub(crate) fn insertion_restriction(path: &CStr) -> Restriction {
+    let image = match script_interpreter(path) {
+        Interpreter::NotAScript => path.to_owned(),
+        Interpreter::Image(interpreter) => interpreter,
+        // Nothing runs, so nothing loads anything: not judged.
+        Interpreter::Refused => return Restriction::NotJudged,
+    };
+    let Some((file, stat)) = File::open_regular(&image) else {
+        return Restriction::NotJudged;
+    };
+    if (stat.st_mode & (libc::S_ISUID | libc::S_ISGID)) != 0 {
+        return Restriction::Restricted(crate::InsertionIgnored::SetIdImage);
+    }
+    if (stat.st_flags & SF_RESTRICTED) != 0 {
+        return Restriction::Restricted(crate::InsertionIgnored::SystemIntegrityProtected);
+    }
+    let header = file.read_at(0, HEADER_BYTES);
+    if header.starts_with(b"#!") {
+        // The interpreter of a script is itself a script: the kernel refuses
+        // to run it, so nothing is judged.
+        return Restriction::NotJudged;
+    }
+    if image_slices(&header).is_none() {
+        return Restriction::NotJudged;
+    }
+    if has_restrict_segment(&header, &|offset, len| file.read_at(offset, len)) {
+        return Restriction::Restricted(crate::InsertionIgnored::RestrictedSegment);
+    }
+    Restriction::Honoured
+}
+
+/// What [`insertion_restriction`] found.
+pub(crate) enum Restriction {
+    /// dyld honours an insertion into this image.
+    Honoured,
+    /// dyld drops `DYLD_*` for it.
+    Restricted(crate::InsertionIgnored),
+    /// Not an image this crate judges (unreadable, not a regular file, not a
+    /// Mach-O, a script the kernel would not run).
+    NotJudged,
 }

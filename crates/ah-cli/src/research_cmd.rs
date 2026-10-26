@@ -213,7 +213,8 @@ pub struct ResearchRefineArgs {
 
     /// Manager consent boundary for the agentic campaign — the categories the
     /// Manager may auto-answer instead of escalating to a human
-    /// (`questions,permissions,feedback,product-decisions | all | none`).
+    /// (`questions,permissions,feedback,product-decisions | all | none`, plus
+    /// `safety-prompts`, which `all` does not cover and so must be named).
     /// Propagated to inner implementers via `AH_AUTO_ANSWER`. See
     /// [`crate::auto_answer`].
     #[arg(long, value_delimiter = ',', value_name = "SET")]
@@ -242,6 +243,8 @@ impl ResearchRefineArgs {
             // Research refine reviewers use the Electron default browser; a real
             // Chromium can be added to `ah research refine` later if needed.
             browser: None,
+            browser_profile: None,
+            timeout: None,
             guidance: self.guidance,
             reviewers: self.facets,
             with_agents: self.with_agents,
@@ -252,9 +255,11 @@ impl ResearchRefineArgs {
             until_converged: self.until_converged,
             rounds: self.rounds,
             review_only: false,
+            reuse_reviews: false,
             apply_findings: None,
             auto_answer: self.auto_answer,
             domain: RefinementDomain::Research,
+            repo_flag: None,
         }
     }
 
@@ -517,7 +522,8 @@ pub struct DiscoverArgs {
 
     /// Categories Agent Harbor may answer automatically (via the Manager)
     /// instead of asking a human. Comma-separated set of
-    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`).
+    /// `questions,permissions,feedback,product-decisions` (or `all` / `none`),
+    /// plus `safety-prompts`, which `all` does not cover and so must be named.
     /// Precedence-participating (`Option<Vec<_>>`, no clap default). `ah
     /// research` runs the orchestrated research agent (execution engine
     /// `agent-harbor`), so the engine-derived default is `all`.
@@ -605,6 +611,8 @@ impl DiscoverArgs {
             json: self.json,
             branch: None,
             final_message: None,
+            // This command takes no `--priority`; its session starts at normal.
+            priority: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }
@@ -1087,6 +1095,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_to_kebab_case() {
         assert_eq!(to_kebab_case("User Authentication"), "user-authentication");
         assert_eq!(
@@ -1100,6 +1109,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_feature_filename() {
         let f = Feature {
             name: "Canvas Rendering Engine".to_string(),
@@ -1115,6 +1125,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_json_array_fenced() {
         let content = r#"Here are the features:
 
@@ -1130,6 +1141,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_json_array_bare() {
         let content = r#"[{"name": "Auth"}]"#;
         let json = extract_json_array(content).unwrap();
@@ -1137,6 +1149,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_features_minimal() {
         let content = r#"```json
 [
@@ -1167,6 +1180,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_features_reads_origin_and_proposal() {
         let content = r#"```json
 [
@@ -1207,6 +1221,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_feature_to_org() {
         let f = Feature {
             name: "User Authentication".to_string(),
@@ -1230,6 +1245,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_developer_origin_emitted_and_proposal_marked() {
         // Developer-stated feature → :origin: developer, no proposal marker.
         let dev = Feature {
@@ -1264,6 +1280,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_confirm_elevates_only_named_proposals() {
         let mut features = vec![
             Feature {
@@ -1309,6 +1326,7 @@ That's it!"#;
     /// The old `--until-complete` spelling is no longer accepted. Pure parse
     /// test — no LLM, no network.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_research_until_converged_flag_parses() {
         use clap::Parser;
 

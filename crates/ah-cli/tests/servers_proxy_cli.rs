@@ -305,6 +305,77 @@ async fn servers_proxy_cli_issues_lists_revokes_and_mints_service_token() {
     );
     assert!(String::from_utf8_lossy(&table.stdout).contains("proxy-1"));
 
+    // Account Limits AL17: `--scope account-limits:write` mints the token the
+    // remote proxy reports limit windows with; the scope is listed, an
+    // unknown scope is refused before the server is called, and only the
+    // scoped token may post observations.
+    let scoped = cli.json(
+        &mut log,
+        &[
+            "servers",
+            "proxy",
+            "--server",
+            "home",
+            "service-token",
+            "mint",
+            "--name",
+            "proxy-limits",
+            "--scope",
+            "account-limits:write",
+        ],
+    );
+    let scoped_token = scoped["token"].as_str().expect("scoped token").to_string();
+    let scoped_id = scoped["token_id"].as_str().expect("scoped token id").to_string();
+    let services = cli.json(
+        &mut log,
+        &[
+            "servers", "proxy", "--server", "home", "tokens", "list", "--kind", "service",
+        ],
+    );
+    let scopes_of = |id: &str| -> Vec<Value> {
+        services["tokens"]
+            .as_array()
+            .expect("tokens")
+            .iter()
+            .find(|token| token["token_id"] == id)
+            .and_then(|token| token["scopes"].as_array().cloned())
+            .unwrap_or_default()
+    };
+    assert_eq!(scopes_of(&scoped_id), vec![json!("account-limits:write")]);
+    let unknown_scope = cli.run(
+        &mut log,
+        &[
+            "servers",
+            "proxy",
+            "--server",
+            "home",
+            "service-token",
+            "mint",
+            "--name",
+            "proxy-admin",
+            "--scope",
+            "admin",
+        ],
+    );
+    assert!(
+        !unknown_scope.status.success(),
+        "an unknown scope is refused"
+    );
+    let empty_batch =
+        json!({"sent_at_ms": chrono::Utc::now().timestamp_millis(), "observations": []});
+    for (token, expected) in [(&scoped_token, 200), (&service, 403)] {
+        let status = reqwest::Client::new()
+            .post(format!("{base}/api/v1/account-limits/observations:batch"))
+            .header("authorization", format!("Bearer {token}"))
+            .json(&empty_batch)
+            .send()
+            .await
+            .expect("post a batch")
+            .status()
+            .as_u16();
+        assert_eq!(status, expected, "a batch with the service token");
+    }
+
     // Revoke one token.
     let second_id = second["token_id"].as_str().expect("token id");
     let revoked = cli.json(
@@ -395,6 +466,60 @@ async fn servers_proxy_cli_issues_lists_revokes_and_mints_service_token() {
     );
     assert_eq!(status["sha256"], sha.as_str());
     assert_eq!(status["url"], "https://proxy.example.com:18443");
+
+    // The custody fields of the proxy's store: JSON as pushed, and one
+    // human line per held login (names and states only).
+    let device = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+    let fingerprint = "cd".repeat(32);
+    let pushed = http
+        .put(format!("{base}/api/v1/llm-proxy/registration"))
+        .header("authorization", format!("Bearer {service}"))
+        .json(&json!({
+            "url": "https://proxy.example.com:18443",
+            "sha256": sha,
+            "not_after": "2036-10-17T00:00:00Z",
+            "rotated_at": "2026-10-17T00:00:00Z",
+            "name_constraints": {"permitted_dns": ["api.anthropic.com"]},
+            "vault_device": device,
+            "vault_fingerprint": fingerprint,
+            "held_accounts": [{
+                "agent": "codex", "account": "work", "holder_device": device,
+                "since": "2026-10-22T09:00:00Z", "state": "needs_login",
+                "state_changed_at": "2026-10-22T10:00:00Z"
+            }]
+        }))
+        .send()
+        .await
+        .expect("push custody");
+    assert_eq!(pushed.status().as_u16(), 200);
+    let status = cli.json(
+        &mut log,
+        &["servers", "proxy", "--server", "home", "status"],
+    );
+    assert_eq!(status["vault_device"], device);
+    assert_eq!(status["vault_fingerprint"], fingerprint.as_str());
+    assert_eq!(status["held_accounts"][0]["state"], "needs_login");
+    let human = cli.run(
+        &mut log,
+        &["servers", "proxy", "--server", "home", "status"],
+    );
+    assert!(human.status.success());
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains(&format!("vault_device: {device}")), "{text}");
+    assert!(
+        text.contains(&format!("vault:        {fingerprint}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "held:         codex:work on {device} since 2026-10-22T09:00:00+00:00"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains("needs_login (since 2026-10-22T10:00:00+00:00)"),
+        "{text}"
+    );
 
     // Without a credential the command refuses before calling the server.
     std::fs::write(

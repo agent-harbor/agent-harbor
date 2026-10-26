@@ -258,6 +258,14 @@ mod tests {
                                 // bootstrap reads the requesting agent's
                                 // version from.
                                 | "claude-cli"
+                                // The `grok login` OIDC login shape a remote LLM
+                                // proxy holds (`ah_credentials::held`), and the
+                                // `shape` of its placeholder descriptor.
+                                | "grok-oidc"
+                                // Claude Code's claude.ai login shape a remote
+                                // LLM proxy holds (decision Q40), and its
+                                // placeholder descriptor's `shape`.
+                                | "claude-ai-oauth"
                         ) || matches!(
                             (relative.to_str().unwrap(), &found[1]),
                             // Credential KINDS, one per provider, named for how

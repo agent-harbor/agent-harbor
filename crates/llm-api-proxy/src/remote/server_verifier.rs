@@ -3,7 +3,7 @@
 
 //! The remote proxy's link to the Agent Harbor server (decisions Q1, Q3 and
 //! Q4 of `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`;
-//! `specs/Remote-LLM-Proxy.md` § Device authentication and § Certificate
+//! `specs/Remote-LLM-Proxy-Trust.md` § Device authentication and § Certificate
 //! distribution).
 //!
 //! - [`ServerIntrospectionVerifier`] implements [`DeviceTokenVerifier`] by
@@ -47,6 +47,7 @@ use futures::future::BoxFuture;
 use super::auth::{
     DeviceIdentity, DeviceToken, DeviceTokenVerifier, TokenRejection, TokenVerdict, VerifierError,
 };
+use super::custody::RegistrationCustody;
 use super::state::{CaMetadata, OwnerOnlyReadError, read_owner_only};
 
 /// Default positive-answer cache TTL.
@@ -138,6 +139,8 @@ pub struct ServerClient {
     base_url: reqwest::Url,
     service_token: ServiceToken,
     http: reqwest::Client,
+    /// Whether a refused limit observations batch was logged (sink (c)).
+    limits_refusal_logged: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Errors building a [`ServerClient`].
@@ -238,6 +241,7 @@ impl ServerClient {
             base_url,
             service_token,
             http,
+            limits_refusal_logged: Arc::default(),
         })
     }
 
@@ -277,13 +281,15 @@ impl ServerClient {
         })
     }
 
-    /// Push the fingerprint report for `metadata`, advertising `proxy_url`.
+    /// Push the fingerprint report for `metadata`, advertising `proxy_url`,
+    /// with the custody fields of the store the proxy serves.
     pub async fn push_registration(
         &self,
         proxy_url: &str,
         metadata: &CaMetadata,
+        custody: &RegistrationCustody,
     ) -> Result<LlmProxyRegistration, String> {
-        let body = registration_request(proxy_url, metadata);
+        let body = registration_request(proxy_url, metadata, custody);
         let response = self
             .http
             .put(self.url(REGISTRATION_PATH))
@@ -307,6 +313,53 @@ impl ServerClient {
     }
 }
 
+/// Sink (c) of the limit recorder (`specs/Account-Limits-Dashboard.md`
+/// § "Rank 1: passive recording in the proxy", "Sink"; milestone AL17): the
+/// remote proxy posts the limit windows of the responses it serves to the
+/// server's `POST /api/v1/account-limits/observations:batch` with its
+/// service token. The server stores them under the device
+/// `proxy:<service token id>` only when the token carries the
+/// `account-limits:write` scope (`ah servers proxy service-token mint --scope
+/// account-limits:write`); without it every batch is `403`, which
+/// [`crate::account_limits::IngestBufferSink`] drops and counts. The first
+/// such refusal is logged at warn level, naming the scope, since the proxy
+/// then reports nothing.
+impl crate::account_limits::IngestPoster for ServerClient {
+    fn post<'a>(
+        &'a self,
+        batch: &'a ah_rest_api_contract::AccountLimitObservationsBatch,
+    ) -> BoxFuture<'a, anyhow::Result<crate::account_limits::IngestAnswer>> {
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let response = self
+                .http
+                .post(self.url(&format!(
+                    "/api/v1{}",
+                    ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH
+                )))
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                .json(batch)
+                .send()
+                .await
+                // reqwest's error text names the URL, never a header or body.
+                .context("post limit observations to the Agent Harbor server")?;
+            let answer = crate::account_limits::read_ingest_answer(response).await?;
+            if matches!(
+                answer,
+                crate::account_limits::IngestAnswer::Status(401 | 403)
+            ) && !self.limits_refusal_logged.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    answer = ?answer,
+                    "the Agent Harbor server refuses this proxy's limit observations; mint its \
+                     service token with --scope account-limits:write to report them"
+                );
+            }
+            Ok(answer)
+        })
+    }
+}
+
 /// Whether `url` names a loopback host (`localhost`, `127.0.0.0/8`, `::1`).
 fn url_host_is_loopback(url: &reqwest::Url) -> bool {
     let Some(host) = url.host_str() else {
@@ -321,8 +374,13 @@ fn url_host_is_loopback(url: &reqwest::Url) -> bool {
 }
 
 /// The registration body for a CA: its certificate's fingerprint and
-/// metadata, never the key.
-pub fn registration_request(proxy_url: &str, metadata: &CaMetadata) -> LlmProxyRegistrationRequest {
+/// metadata, never the key, plus the custody fields of the store the proxy
+/// serves (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins).
+pub fn registration_request(
+    proxy_url: &str,
+    metadata: &CaMetadata,
+    custody: &RegistrationCustody,
+) -> LlmProxyRegistrationRequest {
     let constraints = &metadata.name_constraints;
     LlmProxyRegistrationRequest {
         url: proxy_url.to_string(),
@@ -335,6 +393,9 @@ pub fn registration_request(proxy_url: &str, metadata: &CaMetadata) -> LlmProxyR
             excluded_dns: constraints.excluded_dns.clone(),
             excluded_ip: constraints.excluded_ip.iter().map(ToString::to_string).collect(),
         },
+        vault_device: custody.vault_device.clone(),
+        vault_fingerprint: custody.vault_fingerprint.clone(),
+        held_accounts: custody.held_accounts.clone(),
     }
 }
 
@@ -532,20 +593,30 @@ pub trait CaChangeSink: Send + Sync {
     fn ca_changed(&self, metadata: &CaMetadata);
 }
 
-/// Pushes the fingerprint report to the server whenever the CA changes,
-/// retrying (1 s doubling to 60 s) until the server accepts the latest one.
-/// A newer CA replaces a pending push, so the server always converges on the
-/// CA the listener serves.
+/// What the next registration push reports: the CA the listener serves (none
+/// before the listener reports it) and the custody fields of its store.
+type PendingReport = (Option<CaMetadata>, RegistrationCustody);
+
+/// Pushes the fingerprint report to the server whenever the CA or the
+/// custody fields of the served store change, retrying (1 s doubling to
+/// 60 s) until the server accepts the latest one. A newer report replaces a
+/// pending push, so the server always converges on the CA the listener
+/// serves and the logins this host holds.
 pub struct RegistrationPusher {
-    latest: tokio::sync::watch::Sender<Option<CaMetadata>>,
+    latest: tokio::sync::watch::Sender<PendingReport>,
     pushed: Arc<AtomicU64>,
 }
 
 impl RegistrationPusher {
     /// Start the pushing task (needs a Tokio runtime) for a proxy reachable
-    /// at `proxy_url`.
-    pub fn start(server: Arc<ServerClient>, proxy_url: String) -> Arc<Self> {
-        let (latest, mut changes) = tokio::sync::watch::channel::<Option<CaMetadata>>(None);
+    /// at `proxy_url`, reporting `custody` until [`Self::custody_changed`]
+    /// replaces it. Nothing is pushed before the first CA is reported.
+    pub fn start(
+        server: Arc<ServerClient>,
+        proxy_url: String,
+        custody: RegistrationCustody,
+    ) -> Arc<Self> {
+        let (latest, mut changes) = tokio::sync::watch::channel::<PendingReport>((None, custody));
         let pushed = Arc::new(AtomicU64::new(0));
         let counter = pushed.clone();
         tokio::spawn(async move {
@@ -555,15 +626,16 @@ impl RegistrationPusher {
                 }
                 let mut backoff = Duration::from_secs(1);
                 loop {
-                    let Some(metadata) = changes.borrow_and_update().clone() else {
+                    let (Some(metadata), custody) = changes.borrow_and_update().clone() else {
                         break;
                     };
-                    match server.push_registration(&proxy_url, &metadata).await {
+                    match server.push_registration(&proxy_url, &metadata, &custody).await {
                         Ok(_) => {
                             counter.fetch_add(1, Ordering::Relaxed);
                             tracing::info!(
                                 ca_sha256 = %metadata.sha256,
                                 rotated_at = %metadata.rotated_at.to_rfc3339(),
+                                held_accounts = custody.held_accounts.len(),
                                 "pushed the CA fingerprint report to the Agent Harbor server"
                             );
                             break;
@@ -576,7 +648,7 @@ impl RegistrationPusher {
                                  CA the server does not vouch for until it succeeds"
                             );
                             // Wait out the backoff, or stop early when a newer
-                            // CA arrives (pushed on the next iteration).
+                            // report arrives (pushed on the next iteration).
                             let _ = tokio::time::timeout(backoff, changes.changed()).await;
                             backoff = (backoff * 2).min(Duration::from_secs(60));
                         }
@@ -591,11 +663,23 @@ impl RegistrationPusher {
     pub fn pushed(&self) -> u64 {
         self.pushed.load(Ordering::Relaxed)
     }
+
+    /// The custody fields of the served store are now `custody`; pushes
+    /// again only when they differ from the last ones reported.
+    pub fn custody_changed(&self, custody: RegistrationCustody) {
+        self.latest.send_if_modified(|(_, current)| {
+            if *current == custody {
+                return false;
+            }
+            *current = custody;
+            true
+        });
+    }
 }
 
 impl CaChangeSink for RegistrationPusher {
     fn ca_changed(&self, metadata: &CaMetadata) {
-        self.latest.send_replace(Some(metadata.clone()));
+        self.latest.send_modify(|(current, _)| *current = Some(metadata.clone()));
     }
 }
 

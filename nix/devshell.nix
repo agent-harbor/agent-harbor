@@ -189,12 +189,30 @@
           # runs against. Pinned by the `vm-harness` flake input.
           inputs'.vm-harness.packages.default
 
+          # GuiAssert — the desktop substrate the Rust binding
+          # `crates/ah-desktop-guiassert` drives (the `ah desktop` default on
+          # Linux; `--substrate guiassert` elsewhere). `guiassert` is the
+          # production CLI; `guiassert-fixture` is the same CLI on GuiAssert's
+          # deterministic fixture backend, which `just test-guiassert-binding`
+          # runs against. Pinned by the `guiassert` flake input.
+          inputs'.guiassert.packages.guiassert
+          inputs'.guiassert.packages.guiassert-fixture
+
           # Server management utilities for test orchestration
           pkgs.netcat # For port checking (nc command)
           pkgs.procps # For process management (pgrep, kill, etc.)
           pkgs.which # For command lookup (cargo-test-catalog Y004 rule)
           pkgs.process-compose # Process orchestration for API testing
           pkgs.gawk # For awk in CI scripts (collect-size-metrics.sh)
+          # `ah-background-proc`'s takeover tests build a three-level process
+          # tree out of `perl` -- its helper reads "macOS ships
+          # /usr/bin/perl; the dev shell's is on PATH first", which assumed a
+          # `perl` here that was never added. macOS passed on its system one
+          # and the NixOS runners failed five tests with
+          # `spawn the perl tree: ... NotFound`. In `commonPackages` rather
+          # than `linuxPackages` so both platforms run the same interpreter,
+          # which is what that comment describes.
+          pkgs.perl
 
           # Terminal recording and sharing
           pkgs.asciinema # Terminal session recorder
@@ -1049,6 +1067,13 @@
           pkgs.zlib
           pkgs.libseccomp
           pkgs.alsa-lib
+          # The same build compiles a vendored, static OpenSSL for SQLCipher
+          # (ah-local-db's libsqlite3-sys `bundled-sqlcipher-vendored-openssl`),
+          # whose Configure is a perl script. The 0.6.15 release failed both
+          # Linux jobs with "Command 'perl' not found" on runner hosts that do
+          # not install perl system-wide. (Windows gets Strawberry Perl from
+          # .github/actions/setup-strawberry-perl; macOS links CommonCrypto.)
+          pkgs.perl
           # What scripts/verify-package-deps.sh unpacks the Linux packages
           # with (`just verify-lightweight-packages-m25`, run in this shell by
           # the Linux packages job): dpkg-deb for .deb, bsdtar or

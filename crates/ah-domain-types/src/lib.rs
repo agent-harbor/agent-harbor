@@ -15,11 +15,14 @@ pub mod agent;
 pub mod agent_harbor_state;
 pub mod agent_version;
 pub mod browser_profile;
+pub mod build_channel;
 pub mod canonical_json;
 pub mod cli;
+pub mod client_stores;
 pub mod command_diagnostics;
 pub mod compaction;
 pub mod convergence;
+pub mod conversation;
 pub mod delegated_agent;
 pub mod desktop_artifacts;
 pub mod desktop_cadence;
@@ -37,6 +40,7 @@ pub mod model_defaults;
 pub mod monitor_bootstrap;
 pub mod multi_os;
 pub mod notification_notice;
+pub mod notification_readers;
 pub mod proxy_note;
 pub mod remote_view;
 pub mod repository;
@@ -46,11 +50,13 @@ pub mod secret_patterns;
 pub mod session;
 pub mod session_account;
 pub mod session_event;
+pub mod session_priority;
 pub mod session_spec;
 pub mod session_supervision;
 pub mod speech_events;
 pub mod starting_point;
 pub mod task;
+pub mod tui_inject;
 pub mod workspace;
 
 // Re-export commonly used types
@@ -58,8 +64,13 @@ pub use agent::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentChoice, AgentMetadata,
     AgentSoftware, AgentSoftwareAlias, AgentSoftwareAliasMatch, AgentSoftwareBuild,
     AgentSoftwareParseError, CredentialSwitchStrategy, CredentialSwitchingCapability,
-    ExtraPieceSupport, ExtraTranslationCapability, ModelInfo, remote_proxy_intercept_hosts,
+    ExtraPieceSupport, ExtraTranslationCapability, ModelInfo, REMOTE_PROXY_AMP_AUTH_HOST,
+    REMOTE_PROXY_AMP_HOST, REMOTE_PROXY_AUTH_HOSTS, REMOTE_PROXY_CLAUDE_AUTH_HOST,
+    REMOTE_PROXY_DASHSCOPE_HOSTS, REMOTE_PROXY_GITHUB_COPILOT_HOST, REMOTE_PROXY_IDENTITY_HOSTS,
+    REMOTE_PROXY_OPENROUTER_HOST, REMOTE_PROXY_SESSION_SCOPED_HOSTS, remote_proxy_intercept_hosts,
+    remote_proxy_optional_ca_hosts, remote_proxy_provider_hosts, remote_proxy_relay_hosts,
 };
+pub use build_channel::{BUILD_CHANNEL, BuildChannel, BuildIdentity, CHECKOUT_ID};
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{
     MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_ROUNDS_WITH_FINDINGS, MIN_SURVIVED_RE_REVIEWS,
@@ -78,15 +89,17 @@ pub use repository::*;
 pub use session::{AgentActivitySink, AgentActivitySource, SessionLiveness, SessionState};
 pub use session_account::{
     AccountLineageEntry, AccountLineageReason, AccountLineageReplay, ActiveRateLimitWait,
-    DecodedAccountEvent, DurableAccountEvent, DurableAccountEventCodec, RateLimitWaitMode,
-    RateLimitWaitOutcome, SessionAccountAffinity, SessionAccountEvent, SessionLlmPolicySummary,
-    account_label,
+    DISJOINT_DATA_SOURCE_POLICY_CODE, DataSourceGovernance, DecodedAccountEvent,
+    DisjointDataSourcePolicy, DisjointDataSourceReason, DurableAccountEvent,
+    DurableAccountEventCodec, RateLimitWaitMode, RateLimitWaitOutcome, SessionAccountAffinity,
+    SessionAccountEvent, SessionLlmPolicySummary, account_label,
 };
 pub use session_event::{
     DelegationKind, ModalityTokenUsage, OrchestrationKind, OutputStats, PipelineSegmentStatus,
     PlanEntry, PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,
     TokenUsage, TokenUsagePhase, TokenUsageSource,
 };
+pub use session_priority::{ParseSessionPriorityError, SessionPriority};
 pub use session_spec::SessionSpec;
 pub use session_supervision::{
     ActivationPayloadIdentity, ActivationPayloadSource, AhrContinuationCheckpoint, AhrImportMode,
@@ -114,9 +127,10 @@ pub use task::{
 
 // Re-export workspace utilities
 pub use workspace::{
-    DaemonPaths, detect_workspace_root, get_default_fuse_runtime_dir, get_default_log_dir,
-    get_default_mount_point, get_default_socket_path, get_worktree_suffix, is_dev_mode, path_hash,
-    workspace_identifier, zfs_clone_mount_component,
+    DaemonPaths, ah_run_dir, ah_state_base_dir, detect_workspace_root,
+    get_default_fuse_runtime_dir, get_default_log_dir, get_default_mount_point,
+    get_default_socket_path, get_worktree_suffix, is_dev_mode, path_hash, workspace_identifier,
+    zfs_clone_mount_component,
 };
 #[cfg(target_os = "linux")]
 pub use workspace::{LINUX_SYSTEM_SOCKET_DIR, select_linux_production_socket};

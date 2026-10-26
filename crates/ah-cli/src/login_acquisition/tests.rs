@@ -159,6 +159,7 @@ impl ProgressReporter for RecordingReporter {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn orchestrator_short_circuits_when_session_is_already_authenticated() {
     let runtime = MockRuntime::new(
         vec![LoginCheck {
@@ -220,6 +221,7 @@ fn orchestrator_short_circuits_when_session_is_already_authenticated() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn orchestrator_sequence_prefers_import_before_interactive_fallback() {
     let runtime = MockRuntime::new(
         vec![
@@ -300,6 +302,7 @@ fn orchestrator_sequence_prefers_import_before_interactive_fallback() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn orchestrator_sequence_skips_interactive_when_import_restores_session() {
     let runtime = MockRuntime::new(
         vec![
@@ -358,6 +361,7 @@ fn orchestrator_sequence_skips_interactive_when_import_restores_session() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn orchestrator_sequence_routes_oauth_gated_providers_to_real_browser_branch() {
     let runtime = MockRuntime::new(
         vec![
@@ -434,6 +438,7 @@ fn orchestrator_sequence_routes_oauth_gated_providers_to_real_browser_branch() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn orchestrator_requests_local_desktop_surface_when_runtime_selects_it() {
     let runtime = MockRuntime::new(
         vec![
@@ -500,6 +505,7 @@ fn orchestrator_requests_local_desktop_surface_when_runtime_selects_it() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn orchestrator_returns_error_when_interactive_login_does_not_restore_authentication() {
     let runtime = MockRuntime::new(
         vec![
@@ -633,6 +639,7 @@ fn orchestrator_returns_error_when_interactive_login_does_not_restore_authentica
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn orchestrator_returns_error_when_post_login_verification_still_fails() {
     let runtime = MockRuntime::new(
         vec![
@@ -714,6 +721,7 @@ fn orchestrator_returns_error_when_post_login_verification_still_fails() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn orchestrator_reports_successful_interactive_login_progress_sequence() {
     let runtime = MockRuntime::new(
         vec![
@@ -841,6 +849,7 @@ fn orchestrator_reports_successful_interactive_login_progress_sequence() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn orchestrator_uses_default_error_detail_when_interactive_login_returns_none() {
     let runtime = MockRuntime::new(
         vec![
@@ -900,6 +909,7 @@ fn orchestrator_uses_default_error_detail_when_interactive_login_returns_none() 
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn default_runtime_import_session_reports_empty_survey_reason() {
     let runtime = DefaultLoginAcquisitionRuntime::new();
 
@@ -928,6 +938,7 @@ fn default_runtime_import_session_reports_empty_survey_reason() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn default_runtime_import_session_reports_deferred_backend_for_non_empty_survey() {
     let runtime = DefaultLoginAcquisitionRuntime::new();
 
@@ -972,6 +983,7 @@ fn default_runtime_import_session_reports_deferred_backend_for_non_empty_survey(
 /// provider/status boundary is mocked (per Designing-Automated-Tests.md); the
 /// orchestrator sequence and the raise-and-block path run for real.
 #[test]
+#[serial_test::parallel(env)]
 fn test_ensure_authenticated_raises_login_request_on_fallback() {
     let runtime = MockRuntime::new(
         vec![
@@ -1070,6 +1082,7 @@ fn test_ensure_authenticated_raises_login_request_on_fallback() {
 /// A withdrawn/expired durable login request fails cleanly (no retry, no legacy
 /// interactive tail).
 #[test]
+#[serial_test::parallel(env)]
 fn ensure_authenticated_fails_cleanly_when_login_request_is_withdrawn() {
     let runtime = MockRuntime::new(
         vec![
@@ -1127,6 +1140,7 @@ fn ensure_authenticated_fails_cleanly_when_login_request_is_withdrawn() {
 /// first call, succeeds on the retry after completion); the durable
 /// raise-block-retry loop under test runs for real.
 #[test]
+#[serial_test::parallel(env)]
 fn e2e_ah_ask_blocks_on_login_request_and_retries() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1191,6 +1205,7 @@ fn e2e_ah_ask_blocks_on_login_request_and_retries() {
 /// A task-less `ah ask` whose login request is withdrawn does not retry and
 /// fails cleanly.
 #[test]
+#[serial_test::parallel(env)]
 fn ah_ask_login_request_withdrawn_fails_without_retry() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1234,6 +1249,7 @@ fn ah_ask_login_request_withdrawn_fails_without_retry() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn login_session_browser_mapping_covers_real_browser_runtime_branch() {
     assert_eq!(
         login_session_browser_for(InteractiveBrowser::EmbeddedAutomation),
@@ -1242,5 +1258,199 @@ fn login_session_browser_mapping_covers_real_browser_runtime_branch() {
     assert_eq!(
         login_session_browser_for(InteractiveBrowser::RealBrowser),
         LoginSessionBrowser::RealChromium
+    );
+}
+
+/// A scripted unattended email sign-in (`UnattendedEmailLogin`): records the
+/// calls and returns a fixed attempt. Mocks ONLY the email-login boundary,
+/// whose own behaviour is covered end to end in
+/// `crates/ah-cli/tests/claude_email_login_m23.rs`; the orchestrator's
+/// sequencing around it runs for real.
+struct ScriptedEmailLogin {
+    attempt: EmailLoginAttempt,
+    calls: Mutex<Vec<(ChatService, bool)>>,
+}
+
+#[async_trait]
+impl UnattendedEmailLogin for ScriptedEmailLogin {
+    async fn attempt(
+        &self,
+        service: ChatService,
+        _profile_path: &Path,
+        non_interactive: bool,
+    ) -> Result<EmailLoginAttempt> {
+        self.calls.lock().expect("lock").push((service, non_interactive));
+        Ok(self.attempt.clone())
+    }
+}
+
+fn logged_out() -> LoginCheck {
+    LoginCheck {
+        authenticated: false,
+        username: None,
+        status: "logged-out".to_string(),
+    }
+}
+
+fn signed_in() -> LoginCheck {
+    LoginCheck {
+        authenticated: true,
+        username: Some("alice".to_string()),
+        status: "authenticated".to_string(),
+    }
+}
+
+fn runtime_with(verify_results: Vec<LoginCheck>) -> MockRuntime {
+    MockRuntime::new(
+        verify_results,
+        LoginSurface::RemoteView,
+        ImportAttempt {
+            imported: false,
+            skipped_reason: Some("nothing to import".to_string()),
+        },
+        InteractiveLoginResult {
+            completed: true,
+            detail: Some("mock interactive login".to_string()),
+        },
+    )
+}
+
+fn run_with_email_login(
+    runtime: MockRuntime,
+    email_login: Arc<ScriptedEmailLogin>,
+    non_interactive: bool,
+    reporter: &mut RecordingReporter,
+) -> Result<AcquisitionOutcome> {
+    let orchestrator = LoginAcquisitionOrchestrator::new(runtime).with_email_login(email_login);
+    tokio::runtime::Runtime::new().expect("runtime").block_on(async {
+        orchestrator
+            .ensure_authenticated(
+                ChatService::Claude,
+                PathBuf::from("/tmp/claude-work"),
+                LoginAcquisitionTrigger::SessionExpired,
+                non_interactive,
+                reporter,
+            )
+            .await
+    })
+}
+
+/// The email sign-in runs after the import and before the interactive
+/// surface; once the runtime's own check agrees, no surface is opened, and
+/// it runs under `--non-interactive` too (it needs nobody).
+#[test]
+#[serial_test::parallel(env)]
+fn orchestrator_tries_email_login_before_interactive_fallback() {
+    for non_interactive in [false, true] {
+        let runtime = runtime_with(vec![logged_out(), logged_out(), signed_in()]);
+        let handle = runtime.clone();
+        let email_login = Arc::new(ScriptedEmailLogin {
+            attempt: EmailLoginAttempt::Completed {
+                detail: "signed in through the login-mailbox channel".to_string(),
+            },
+            calls: Mutex::default(),
+        });
+        let mut reporter = RecordingReporter::default();
+        let outcome = run_with_email_login(
+            runtime,
+            Arc::clone(&email_login),
+            non_interactive,
+            &mut reporter,
+        )
+        .expect("the email sign-in restores the session");
+        assert_eq!(
+            handle.calls(),
+            [
+                "verify:claude",
+                "survey",
+                "import:claude",
+                "verify:claude",
+                "verify:claude"
+            ],
+            "no interactive surface"
+        );
+        assert_eq!(
+            *email_login.calls.lock().unwrap(),
+            [(ChatService::Claude, non_interactive)]
+        );
+        assert_eq!(outcome.browser, None);
+        assert_eq!(outcome.username.as_deref(), Some("alice"));
+        assert!(
+            reporter
+                .events
+                .iter()
+                .any(|e| e.step == AcquisitionStep::EmailLogin
+                    && e.state == ProgressState::Succeeded)
+        );
+    }
+}
+
+/// A failed, inapplicable or unverified email sign-in falls through to the
+/// interactive login (and, under `--non-interactive`, to its refusal).
+#[test]
+#[serial_test::parallel(env)]
+fn orchestrator_falls_through_when_email_login_does_not_sign_in() {
+    for (attempt, verify_after_email) in [
+        (
+            EmailLoginAttempt::Failed {
+                code: "no-login-mail".to_string(),
+                detail: "no sign-in mail arrived".to_string(),
+            },
+            false,
+        ),
+        (
+            EmailLoginAttempt::NotApplicable("no Claude account is bound".to_string()),
+            false,
+        ),
+        (
+            EmailLoginAttempt::Completed {
+                detail: "the driver says so".to_string(),
+            },
+            true,
+        ),
+    ] {
+        let mut verify = vec![logged_out(), logged_out()];
+        if verify_after_email {
+            // The runtime's own check does not agree with the driver.
+            verify.push(logged_out());
+        }
+        verify.push(signed_in());
+        let runtime = runtime_with(verify);
+        let handle = runtime.clone();
+        let email_login = Arc::new(ScriptedEmailLogin {
+            attempt: attempt.clone(),
+            calls: Mutex::default(),
+        });
+        let mut reporter = RecordingReporter::default();
+        let outcome = run_with_email_login(runtime, email_login, false, &mut reporter)
+            .expect("the interactive login completes");
+        assert_eq!(
+            outcome.browser,
+            Some(InteractiveBrowser::EmbeddedAutomation),
+            "{attempt:?}"
+        );
+        assert!(
+            handle.calls().iter().any(|c| c.starts_with("interactive:")),
+            "{attempt:?}"
+        );
+    }
+
+    // Under --non-interactive a failed email sign-in ends in the refusal.
+    let runtime = runtime_with(vec![logged_out(), logged_out()]);
+    let email_login = Arc::new(ScriptedEmailLogin {
+        attempt: EmailLoginAttempt::Failed {
+            code: "step-up-required".to_string(),
+            detail: "a human check".to_string(),
+        },
+        calls: Mutex::default(),
+    });
+    let mut reporter = RecordingReporter::default();
+    let error = run_with_email_login(runtime, email_login, true, &mut reporter)
+        .expect_err("non-interactive refusal");
+    assert!(error.to_string().contains("not_authenticated"), "{error}");
+    assert!(
+        reporter.events.iter().any(|e| e.step == AcquisitionStep::EmailLogin
+            && e.state == ProgressState::Failed
+            && e.message.as_deref().is_some_and(|m| m.starts_with("step-up-required")))
     );
 }

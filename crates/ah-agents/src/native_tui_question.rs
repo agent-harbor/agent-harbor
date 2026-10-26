@@ -32,7 +32,8 @@
 use ah_rest_api_contract::types::{SessionAgentQuestionKind, SessionAgentQuestionOption};
 use ah_scenario_format::agent_question::QuestionAgent;
 use ah_scenario_format::agent_question::tui::{
-    RecognizedKind, RecognizedQuestion, recognize as tui_recognize,
+    RecognizedKind, RecognizedQuestion, RecognizedSafetyPrompt, recognize as tui_recognize,
+    recognize_claude_safety_prompt,
 };
 use ah_scenario_format::{ExpectedAnswer, QuestionKind, QuestionSpec};
 
@@ -121,6 +122,29 @@ pub fn recognize_from_bytes(
 ) -> Option<RecognizedQuestion> {
     let parser = screen_from_bytes(bytes, size);
     tui_recognize(agent, parser.screen())
+}
+
+/// Recognize a third-party agent's own **safety confirmation** for a
+/// destructive command on the settled screen emulated from `bytes`.
+///
+/// A different surface from [`recognize_from_bytes`], and deliberately a
+/// separate function: the two are disjoint (the question recognizer declines
+/// a screen this one matches), they belong to different `--auto-answer`
+/// categories, and only this one is gated on the session being veto-live and
+/// sandboxed. Today only Claude Code has such a prompt measured
+/// (`specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md`), so every other
+/// agent answers `None` — which is the safe answer for an agent whose
+/// confirmation screen nobody has measured.
+pub fn recognize_safety_prompt_from_bytes(
+    agent: QuestionAgent,
+    bytes: &[u8],
+    size: ScreenSize,
+) -> Option<RecognizedSafetyPrompt> {
+    if agent != QuestionAgent::Claude {
+        return None;
+    }
+    let parser = screen_from_bytes(bytes, size);
+    recognize_claude_safety_prompt(parser.screen())
 }
 
 /// Map a [`RecognizedQuestion`] onto the contract question `kind` + option list
@@ -274,6 +298,7 @@ mod tests {
     };
 
     #[test]
+    #[serial_test::parallel(env)]
     fn recognizes_codex_single_choice_from_bytes() {
         let recognized = recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME, DEFAULT_SIZE)
             .expect("codex question recognized");
@@ -286,6 +311,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn target_index_locates_answer_option() {
         let recognized = recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME, DEFAULT_SIZE)
             .expect("recognized");
@@ -298,6 +324,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn answer_spec_shapes_choice() {
         let recognized = recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME, DEFAULT_SIZE)
             .expect("recognized");
@@ -316,6 +343,7 @@ mod tests {
     /// size in; this proves detection no longer depends on the fixed 80x24 the
     /// M12 harness had to force.
     #[test]
+    #[serial_test::parallel(env)]
     fn recognizer_adapts_across_screen_sizes() {
         // A tall PTY paints the question near the bottom: pad with blank lines
         // so the option list lands well past row 24. A fixed-24-row emulator
@@ -366,6 +394,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn confirm_parses_affirmatives() {
         assert!(parse_confirm("y"));
         assert!(parse_confirm("YES"));

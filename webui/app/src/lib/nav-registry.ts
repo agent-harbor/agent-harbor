@@ -65,6 +65,16 @@ const PORTAL_CORE_SECTION: NavSection = {
       exact: true,
     },
     {
+      // Account-Limits-Dashboard AL5: every agent account's usage-limit
+      // windows and credential expiry. Not a capability-gated feature: the
+      // local daemon serves it, and it is distinct from "Usage" below (Agent
+      // Harbor's own billing usage).
+      name: 'Account limits',
+      href: '/portal/account-limits',
+      icon: 'M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z',
+      exact: true,
+    },
+    {
       name: 'Usage',
       href: '/portal/usage',
       icon: 'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z',

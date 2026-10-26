@@ -60,6 +60,23 @@ test.describe('Credentials & Sessions page — matrix + recovery', () => {
   test.describe.configure({ mode: 'serial' });
   test.setTimeout(60000);
 
+  // The PRECONDITION in this file's header, restated as behaviour: the mock
+  // REST server wires `credentials: None`, has no `/__mock__/credentials`
+  // seeding surface, and the proxied browser path carries no authenticated
+  // principal, so every M12 endpoint answers 401/empty and the page renders
+  // its empty state. The milestone marks this spec `pending` for exactly that
+  // reason, but nothing here said so in code, so CI ran it: the first test
+  // failed, `mode: 'serial'` skipped the other three, and the branch went red
+  // on backend work that has not landed. Skip the group with the reason
+  // attached instead -- the assertions below stay exactly as written rather
+  // than being weakened to match the empty state, and the `Report skipped
+  // tests` job keeps the pending status visible. Delete this once (a), (b)
+  // and (c) in the header are in place.
+  test.skip(
+    true,
+    'M13 pending: the mock REST harness has no credentials provider (see the file header)',
+  );
+
   test('shows the per-executor status matrix with an urgency per lineage', async ({ page }) => {
     await gotoCredentials(page);
 

@@ -138,7 +138,11 @@ impl BundleArgs {
     fn run_list(&self, bundles: &BundlesConfig) -> Result<()> {
         if bundles.is_empty() {
             println!("No bundles configured.");
-            println!("Add [bundles.<name>] sections to .agents/config.toml.");
+            println!(
+                "Add [bundles.<name>] sections to .agents/config.toml. Repository-scope \
+                 configuration is read only when `ah` runs with `--repo <path>` \
+                 (e.g. `ah --repo . bundle --list`)."
+            );
             return Ok(());
         }
 
@@ -325,6 +329,18 @@ pub fn pack_native(
     render_files(&files, header, format, repo_root)
 }
 
+/// The `primer` and `include` patterns of `config` that match no file under
+/// `root`, in declaration order.
+pub fn unmatched_patterns(config: &BundleConfig, root: &Path) -> Result<Vec<String>> {
+    let mut unmatched = Vec::new();
+    for pattern in config.primer.iter().chain(config.include.iter()) {
+        if expand_globs(root, std::slice::from_ref(pattern))?.is_empty() {
+            unmatched.push(pattern.clone());
+        }
+    }
+    Ok(unmatched)
+}
+
 /// Expand glob patterns relative to `root`, preserving declaration order
 /// (alphabetical within each glob) and deduplicating across globs.
 pub fn expand_globs(root: &Path, patterns: &[String]) -> Result<Vec<PathBuf>> {
@@ -405,6 +421,7 @@ mod tests {
     // selector resolves to only the matching [bundles.*] names across several
     // glob / name-set cases.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_bundle_glob_selects_subset() {
         let cfg = BundleConfig::default();
         let mut bundles: BundlesConfig = BTreeMap::new();
@@ -447,6 +464,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_glob_match_star() {
         assert!(glob_match("spec-*", "spec-billing"));
         assert!(glob_match("spec-*", "spec-auth"));
@@ -458,6 +476,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_glob_match_question() {
         assert!(glob_match("spec?", "specs"));
         assert!(!glob_match("spec?", "spec-auth"));
@@ -466,6 +485,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_glob_match_exact() {
         assert!(glob_match("webui", "webui"));
         assert!(!glob_match("webui", "webui2"));
@@ -478,6 +498,7 @@ mod tests {
     // is exactly the mapped include set; assert ordering and that a non-matching
     // file is excluded.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_bundle_emits_primer_then_includes() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -541,6 +562,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_bundle_config_roundtrip() {
         let toml = r#"
 [bundles.demo]
@@ -568,6 +590,7 @@ max-tokens = 50000
     // returns every bundle, and that the override (same name, different config)
     // wins when the maps are merged.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_bundle_list_shows_configured_bundles() {
         let repo_bundle = BundleConfig {
             include: vec!["crates/ah-billing/**".to_string()],

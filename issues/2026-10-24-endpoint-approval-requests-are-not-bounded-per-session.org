@@ -1,0 +1,49 @@
+#+TITLE: Endpoint approval requests are not bounded per session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-24
+  :observed_in: agent-harbor sensitive-data-sources, SDS10 review (code reading of crates/ah-rest-server/src/endpoint_brokers.rs and crates/ah-endpoint-broker/src/pg/mod.rs); not measured under load
+  :area: crates/ah-rest-server/src/endpoint_brokers.rs (DaemonSessionGate::approve), crates/ah-endpoint-broker/src/policy.rs
+  :END:
+
+* Observed
+
+  On an endpoint with =allow-dynamic = true=, every operation outside the
+  allowlist parks on the session's =PendingRegistry= through
+  =DaemonSessionGate::approve=, which waits for the answer in
+  =tokio::task::spawn_blocking=: one blocking-pool thread per pending
+  request, held until a human answers or the timeout (30 seconds by default)
+  passes. A PostgreSQL connection asks one question at a time, but nothing
+  limits how many connections a session opens, and an HTTP/2 connection can
+  carry many concurrent requests. Each request also raises an
+  =EndpointApprovalRequested= data-access alert.
+
+  So an agent session can hold an unbounded number of daemon threads (the
+  Tokio blocking pool's default ceiling is 512, shared with every other
+  blocking task of the daemon) and flood the approval surface and the alert
+  sink for as long as it keeps asking.
+
+* Expected
+
+  =specs/Sensitive-Data-Sources.md= § "Authenticated endpoints" makes the
+  human the judge of each dynamic operation; a surface flooded with requests
+  makes that judgement meaningless (approval fatigue), and a daemon whose
+  blocking pool is exhausted stops serving other sessions. A session should
+  have at most a small number of pending endpoint approvals (the Approval
+  Bus's other brokers ask one question at a time per session); a request
+  beyond the limit should be refused at once as =approval-unavailable= and
+  audited, and the wait should not occupy a blocking thread.
+
+  § "Authenticated endpoints as implemented (SDS10)" → "What SDS10 does not
+  stop" records the gap until this is fixed.
+
+* Evidence
+
+  - =DaemonSessionGate::approve= (=endpoint_brokers.rs=):
+    =tokio::task::spawn_blocking(move || registry.decide(&pending))=, with no
+    count of the session's pending requests.
+  - =PgBroker::serve= (=pg/mod.rs=) and =HttpBroker::serve= (=http.rs=):
+    every accepted connection is served; there is no per-session connection
+    limit.

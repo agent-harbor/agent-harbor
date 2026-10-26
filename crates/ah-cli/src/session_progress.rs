@@ -58,11 +58,11 @@ use std::time::{Duration, Instant};
 
 use ah_notification_routing::{
     AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel, FinishedRun,
-    LandedMilestone, NotificationEvent, NotificationStore, ResolvedSlowThreshold, Retraction,
-    SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY, SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs,
-    VerifiedConfirmation, VerifiedWithdrawal, register_anti_halting_producer,
-    register_issue_confirmed_producer, register_m3_producers, register_workflow_milestone_producer,
-    resolve_slow_threshold,
+    LandedMilestone, NotificationEvent, NotificationStore, ParkedSafetyPrompt,
+    ResolvedSlowThreshold, Retraction, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
+    SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, VerifiedConfirmation, VerifiedWithdrawal,
+    register_anti_halting_producer, register_issue_confirmed_producer, register_m3_producers,
+    register_safety_prompt_producer, register_workflow_milestone_producer, resolve_slow_threshold,
 };
 use tracing::{debug, warn};
 
@@ -362,6 +362,13 @@ impl ProgressChannel {
         // is armed by its own registrar, because admission follows a detector.
         register_workflow_milestone_producer(&mut allowlist);
         register_anti_halting_producer(&mut allowlist);
+        // M-S3: the safety-prompt recognizer and the acceptance gate run in
+        // this binary too (`ah agent record`'s question pipe), and a prompt the
+        // gate refuses to answer is the third class-1 kind. Its own registrar
+        // for the same reason as the others, and load-bearing for the same
+        // reason: without this line every park fails closed at admission, so
+        // the halt the notification exists to make visible would be silent.
+        register_safety_prompt_producer(&mut allowlist);
         let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
         let channel = Self::with_queue(queue, org_id, recipient_session);
         // The workspace feed lives in the same file. Opening it is best-effort:
@@ -476,6 +483,73 @@ impl ProgressChannel {
         }
     }
 
+    /// Publish the one `safety.prompt.parked` for a destructive-removal
+    /// confirmation the acceptance gate refused to answer in
+    /// `subject_session` (`specs/Agent-Safety-Prompts.md` § "Auto-accepting
+    /// safety prompts").
+    ///
+    /// Best-effort, like [`Self::publish_finished`] and
+    /// [`Self::publish_milestone_landed`], and for a sharper reason: the caller
+    /// is the recorder that owns the agent's terminal, the prompt is parked
+    /// whether or not a line was appended, and a recorder that failed over a
+    /// notification would turn a halt somebody can still answer into a dead
+    /// session. A failure is logged at `warn`.
+    ///
+    /// `None` also covers a park that named no request — see
+    /// [`AgentSessionProgress::publish_safety_prompt_parked`], which refuses it
+    /// rather than correlating every prompt in the session onto one entry.
+    ///
+    /// [`AgentSessionProgress::publish_safety_prompt_parked`]: ah_notification_routing::AgentSessionProgress::publish_safety_prompt_parked
+    pub async fn publish_safety_prompt_parked(
+        &self,
+        subject_session: &str,
+        parked: &ParkedSafetyPrompt,
+    ) -> Option<NotificationEvent> {
+        match self
+            .progress
+            .publish_safety_prompt_parked(
+                &self.org_id,
+                &self.recipient_session,
+                subject_session,
+                parked,
+            )
+            .await
+        {
+            Ok(Some(event)) => {
+                debug!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    event_id = event.id,
+                    recipient_session = %self.recipient_session,
+                    subject_session = %subject_session,
+                    gate_refusal = parked.gate_refusal.as_str(),
+                    "published safety.prompt.parked"
+                );
+                Some(event)
+            }
+            Ok(None) => {
+                warn!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    subject_session = %subject_session,
+                    "a parked safety prompt carried no request id and was not published"
+                );
+                None
+            }
+            Err(error) => {
+                warn!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    recipient_session = %self.recipient_session,
+                    subject_session = %subject_session,
+                    gate_refusal = parked.gate_refusal.as_str(),
+                    "could not publish safety.prompt.parked: {error:#}"
+                );
+                None
+            }
+        }
+    }
+
     /// The class-1 consumer for commands running in `subject_session`,
     /// publishing into this channel's recipient queue.
     ///
@@ -494,6 +568,34 @@ impl ProgressChannel {
             self.org_id.clone(),
             self.recipient_session.clone(),
             subject_session,
+        )
+    }
+
+    /// The Class 1 publisher for `subject_session`'s **parked safety
+    /// prompts**, appending on the current runtime.
+    ///
+    /// The shape `anti_halting_channel` has, for the same reason: the party
+    /// that owns the channel is this layer, and the party that needs a
+    /// synchronous publisher is the recorder's question pipe, which runs in a
+    /// settle loop and cannot await. Built here so the recorder never has to
+    /// know which database or tenant the session's queue belongs to.
+    ///
+    /// Returns `None` when there is no runtime to append on, because a
+    /// publisher that cannot spawn its append would silently drop every park.
+    pub fn safety_prompt_notifier(
+        &self,
+        subject_session: &str,
+    ) -> Option<ah_notification_routing::agent_session_safety_prompt::ProductionSafetyPromptNotifier>
+    {
+        let handle = tokio::runtime::Handle::try_current().ok()?;
+        Some(
+            ah_notification_routing::agent_session_safety_prompt::ProductionSafetyPromptNotifier::new(
+                self.progress.clone(),
+                self.org_id.clone(),
+                self.recipient_session.clone(),
+                subject_session,
+                handle,
+            ),
         )
     }
 
@@ -968,6 +1070,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_poll_interval_is_a_tenth_of_the_threshold_within_bounds() {
         assert_eq!(
             slow_poll_interval(Duration::from_secs(15 * 60)),
@@ -993,6 +1096,7 @@ mod tests {
     /// With no enclosing session there is nobody to notify, so the detector is
     /// a pass-through and publishes nothing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn with_no_channel_the_detector_only_awaits_the_work() {
         let outcome =
             with_slow_detector(None, "review", "run_x", Duration::from_millis(1), async {
@@ -1005,6 +1109,7 @@ mod tests {
     /// Work that is already complete wins the race, so a fast run publishes
     /// nothing even when the threshold is zero-ish.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn completed_work_wins_the_race_against_the_timer() {
         let outcome =
             with_slow_detector(None, "review", "run_x", MIN_SLOW_POLL, async { "done" }).await;
@@ -1033,6 +1138,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_recipient_resolver_prefers_an_enclosing_session_over_the_runs_own() {
         // 1. No source: nobody to tell.
         assert_eq!(
@@ -1187,6 +1293,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_an_unresolvable_recipient_is_logged_rather_than_silent() {
         // The premise: a resolvable recipient does not complain.
         let resolvable = CapturedLog::default();
@@ -1302,6 +1409,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn an_unpaired_supervisor_database_is_not_honoured() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let own = tempfile::tempdir().expect("temp AH_HOME");
         let other = tempfile::tempdir().expect("temp foreign ledger");
         let own_database = own.path().join("daemon.sqlite");
@@ -1411,6 +1519,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn the_supervisor_channel_exporter_carries_the_pair_and_forwards_an_existing_one() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let home = tempfile::tempdir().expect("temp AH_HOME");
         let _db = EnvGuard::unset("AH_DAEMON_DB_PATH");
         let _home = EnvGuard::set("AH_HOME", &home.path().to_string_lossy());
@@ -1501,6 +1610,7 @@ mod tests {
     /// through the real `open` path, once per queue entry, and a channel whose
     /// recipient records no workspace mirrors nothing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn published_session_kinds_reach_the_recipients_workspace_feed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("daemon.sqlite");
@@ -1545,6 +1655,55 @@ mod tests {
         assert!(
             events[0].payload.as_ref().is_some_and(|p| p["recipient_session"] == "parent"),
             "{events:?}"
+        );
+    }
+
+    /// M-S3: a park published through the real [`ProgressChannel::open`] path
+    /// is admitted, which is the half of this kind that lives here.
+    ///
+    /// The registrar call in `open` is load-bearing and invisible: the channel
+    /// is default-deny, so a build that omitted
+    /// `register_safety_prompt_producer` would refuse every park at admission
+    /// and log a warning nobody reads — the halt the notification exists to
+    /// make visible would be silent in production while the routing crate's
+    /// own tests, which arm the kind themselves, stayed green.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag safety-prompts
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_open_admits_a_parked_safety_prompt() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("daemon database");
+        let channel = ProgressChannel::open(&path, ah_local_db::DEFAULT_TENANT_ID, "ses_parent")
+            .await
+            .expect("channel");
+
+        let event = channel
+            .publish_safety_prompt_parked(
+                "ses_child",
+                &ParkedSafetyPrompt {
+                    request: "q-rm-7".to_string(),
+                    tool: "rm".to_string(),
+                    gate_refusal: ah_notification_routing::GateRefusal::NotVetoLive,
+                    auto_deny_in_secs: Some(119),
+                },
+            )
+            .await
+            .expect("the kind is armed in production, so the park is published");
+        assert_eq!(
+            event.kind.as_str(),
+            ah_notification_routing::SAFETY_PROMPT_PARKED
+        );
+        assert!(
+            event.summary.contains("rm removal confirmation")
+                && event.summary.contains("not veto-live"),
+            "{}",
+            event.summary
         );
     }
 }

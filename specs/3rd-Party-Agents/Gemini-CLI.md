@@ -272,12 +272,77 @@ Gemini CLI supports multiple authentication methods (as of version 0.8.1):
 - **OAuth tokens**: Stored in `~/.gemini/` directory when using LOGIN_WITH_GOOGLE
 - **.env files**: Supported for environment variable configuration (no reload needed)
 
-**Subscription-backed headless credential (AH).** Google/Gemini offers **no portable subscription
-token**: the consumer terminal agent (Antigravity) reuses **cached OAuth on the enrolled device**,
-and Google binds sessions with **DBSC** (device-bound). AH therefore treats Gemini as
-**escalation-first** — a headed, human-assisted login on the automation host, then reuse there; no
-session migration. (`GEMINI_API_KEY` / Vertex are the static-key exceptions.) Cross-agent comparison:
+**Subscription-backed headless credential (AH).** Google/Gemini offers **no minted subscription
+token**: the CLI (and the consumer terminal agent, Antigravity) reuses a **cached Google OAuth
+login**, and Google binds _browser_ sessions with **DBSC** (device-bound). AH therefore treats the
+Gemini sign-in as **escalation-first** — a headed, human-assisted login, and no browser-session
+migration. The OAuth login itself is portable: Google refresh tokens do not rotate on refresh and
+stay valid until revoked or unused for six months
+([Google: Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)),
+so an imported `oauth_creds.json` is a shareable credential that `ah credentials push` syncs
+without `--include-rotating`
+([Credential-Automation.md](../Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)).
+(`GEMINI_API_KEY` / Vertex are the static-key exceptions.) Cross-agent comparison:
 [Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
+
+**Where the login lives and how it refreshes** (read from the open-source tree at
+0.65.0-nightly, `packages/core/src/code_assist/oauth2.ts`, and the installed 0.64.0 and
+0.40.1; observed with both binaries). The login is `$GEMINI_CLI_HOME/.gemini/oauth_creds.json`
+(`GEMINI_CLI_HOME` defaults to `HOME`): `google-auth-library`'s `Credentials`
+(`access_token`, `refresh_token`, `expiry_date` in milliseconds, `scope`, `token_type`,
+`id_token`), written `0600`. No OS keyring is used for it unless
+`GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=true` selects an encrypted file instead; the cached
+account e-mail is `.gemini/google_accounts.json`. At start Gemini CLI checks the stored
+access token with `POST https://oauth2.googleapis.com/tokeninfo` (a failure discards the
+login and starts the interactive sign-in), refreshes five minutes before `expiry_date`
+with a form-encoded `refresh_token` grant to `https://oauth2.googleapis.com/token` carrying
+its public installed-app client id (`681255809395-…`) and the client secret its source
+embeds, and looks up `GET https://www.googleapis.com/oauth2/v2/userinfo` when it has no
+cached account. Its model traffic on this login is Code Assist,
+`https://cloudcode-pa.googleapis.com/v1internal:<method>` (`loadCodeAssist`,
+`onboardUser`, `listExperiments`, `retrieveUserQuota`, `streamGenerateContent?alt=sse`,
+…; `CODE_ASSIST_ENDPOINT` / `CODE_ASSIST_API_VERSION` override it). The auth type is
+`security.auth.selectedType` of `settings.json` (`oauth-personal`, `gemini-api-key`,
+`vertex-ai`, …), else the environment (`GOOGLE_GENAI_USE_GCA`, `GOOGLE_GENAI_USE_VERTEXAI`,
+`GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, `CLOUD_SHELL` / `GEMINI_CLI_USE_COMPUTE_ADC`).
+The API key goes to `generativelanguage.googleapis.com` in `x-goog-api-key`. Gemini CLI is a
+Node program: it honours `HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS`.
+
+**Through the remote LLM proxy** (decision Q48): both an API key and the Google login are
+served; the device's Gemini CLI runs with a placeholder `oauth_creds.json` in a
+session-scoped home, and the proxy refreshes the real login itself
+([Remote-LLM-Proxy-Google-Logins.md § Gemini CLI](../Remote-LLM-Proxy-Google-Logins.md#gemini-cli)).
+
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.gemini/oauth_creds.json` and `google_accounts.json` (the Google login); first-run state `settings.json` `security.auth.selectedType: oauth-personal`, which Gemini CLI's own sign-in writes. **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS`; Code Assist answered by `llm-api-proxy test-server`. **Sessions:** `gemini --skip-trust -p` (headless runs refuse an untrusted folder; the flag trusts it for that session only) and the TUI (its folder-trust screen answered).
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/gemini.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions        | native-file, 503                | native-file, 401       | native-file, next turn |
+| --------------- | ------------------------------- | ---------------------- | ---------------------- |
+| 0.40.1          | kept A (4 retries)              | no retry (turn failed) | kept A                 |
+| 0.54.0 – 0.64.0 | kept A (2 retries), turn failed | no retry (turn failed) | kept A                 |
+
+| Versions | ui-login, 503      | ui-login, 401          |
+| -------- | ------------------ | ---------------------- |
+| 0.40.1   | kept A (4 retries) | no retry (turn failed) |
+| 0.59.0   | kept A (4 retries) | no retry (turn failed) |
+| 0.64.0   | kept A (4 retries) | no retry (turn failed) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- Gemini CLI memoizes its OAuth client (`getOauthClient`): no version re-reads the file for a retry, after a `401` (the turn fails), or for the next turn. Its back-off between retries of a `503` is long: from 0.54.0 the 150 s run ends after two retries, before the turn would ("turn failed" in the table).
+- **UI login** (`/auth` while the turn is pending): no dialog opens over the pending turn.
+- **Second-session login:** none outside the TUI. **Programmatic:** only ACP `authenticate`; not measured.
+
+**Selected strategy:** Every measured version: **M6** (proxy-side substitution).
+
+**Needs a real test account:** The Google sign-in of `/auth`.
 
 ### Agent Harbor Output Options Mapping
 
@@ -397,6 +462,91 @@ Gemini CLI does not support discrete skill files. It uses hierarchical `GEMINI.m
   - `--sandbox-image` (use settings.json)
   - `--all-files` (use @ includes in the application)
   - `--show-memory-usage` (use settings.json)
+
+## Session store layout
+
+Gemini CLI saves chats under `~/.gemini/tmp/<project>/` (`$GEMINI_DIR`
+replaces `~/.gemini`). In the structural survey of the fleet's stores on
+2026-10-22 (Gemini CLI 0.64.0, file names only), a project directory held
+the following:
+
+```
+~/.gemini/tmp/<project>/.project_root                     # the project's path, one line
+~/.gemini/tmp/<project>/logs.json                         # the prompt log, beside saved chats
+~/.gemini/tmp/<project>/checkpoint-<tag>.json             # a `/chat save <tag>` copy
+~/.gemini/tmp/<project>/chats/session-<timestamp>-<id>.jsonl
+~/.gemini/tmp/<project>/chats/session-<timestamp>-<id>.json   # before 0.4x
+```
+
+Gemini CLI writes `.project_root` for every project directory it creates,
+whether or not a chat is ever saved. Most project directories on the fleet
+hold nothing else. Such a directory holds no session. Session discovery
+reads only `chats/session-*.jsonl` and `chats/session-*.json`
+(Federated-Session-Search.md §4), and `ah session-file audit` counts each
+file that is no session under its reason (`non_session_store_file` in
+`crates/ah-agents/src/session_watchers/store_layout.rs`), so a store of
+such files alone reports no session and no failure:
+
+- `.project_root`: `not-a-session:project-root-marker`.
+- `logs.json`: `not-a-session:prompt-log`. An array of
+  `{sessionId, messageId, type, message, timestamp}`, one entry per prompt
+  the user sent in the project, for the input box's history (`Logger`,
+  `packages/core/src/core/logger.ts`). Each prompt is also a `user` message
+  of its session file.
+- `checkpoint-<tag>.json`: `not-a-session:chat-checkpoint`. The model history
+  (`Content[]`) of a conversation that `/chat save <tag>` copied, for
+  `/chat resume <tag>`; it has no session identity, and the conversation is
+  its session file.
+
+**Before 0.4x** a session was one `chats/session-<timestamp>-<id>.json`
+document, a `ConversationRecord` (`sessionId`, `projectHash`, `startTime`,
+`lastUpdated`, `messages[]`, optional `summary`, `directories`, `kind`),
+rewritten whole on every change. Two such files (November 2025) are on m4.
+The reader converts it as its JSONL successor: the metadata without
+`messages` is the header, then each message is a record
+(`legacy_session_document_records` in
+`crates/ah-agents/src/session_watchers/gemini.rs`), which the audit accounts
+for as lines. Resuming such a session, a later Gemini CLI copies the document
+into `<same name>.jsonl` beside it and appends there from then on, leaving
+the document in place (`ChatRecordingService.initialize`); the audit then
+reads the `.jsonl` and counts the document as `duplicate-copy`.
+
+### Session file records
+
+A `session-*.jsonl` is an append-only log that Gemini CLI replays to rebuild
+the conversation (`loadConversationRecord` in
+`packages/core/src/services/chatRecordingService.ts`; record types in
+`chatRecordingTypes.ts`, 0.64.0). The reader (`GeminiRecordReader`) tells the
+records apart in Gemini CLI's own order, keeps what it converted of each
+message, and gives each record that converts to no event a documented reason
+(`GeminiNoEventReason`; `ah session-file audit` counts such a record as
+`ignored`, with `reason=<name>`):
+
+| Record                                                                    | Converts to                                                                                                                                                     | No-event reason   |
+| ------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| first line: `{sessionId, projectHash, startTime, lastUpdated, kind}`      | session header                                                                                                                                                  |                   |
+| `{"id", "type":"user", "content"}`                                        | user message                                                                                                                                                    | `empty-message`   |
+| `{"id", "type":"gemini", "content", "toolCalls"[], "tokens", "thoughts"}` | agent message, then a tool use and its result per call                                                                                                          | `empty-message`   |
+| a message record whose `id` is in the history                             | only what it adds (a changed text, a new call, a result); Gemini CLI appends a message again when it adds its tokens or calls                                   | `message-update`  |
+| `{"id", "type":"info"\|"warning"\|"error", "content"}`                    | nothing: a UI notice (a cancelled request, an API error), left out of resumed history by Gemini CLI too                                                         | `notice`          |
+| `{"$set": {...}}`                                                         | nothing: metadata (`lastUpdated` after every message, `summary`, `directories`, `memoryScratchpad`); a pre-0.4x `messages` checkpoint converts its new messages | `metadata-update` |
+| `{"$patch": {updates, removeIds, orderIds}}`                              | an `Unknown` marker: a history-sync rewrite (tool-output masking, compression); the originals already converted in full; a first result for a call converts     | `history-rewrite` |
+| `{"$rewindTo": "<id>"}`                                                   | an `Unknown` marker: the rewound turns happened and stay in the archive; the marker says where the resumed history was cut                                      | `rewind`          |
+
+A rewind, a patch's `removeIds` and a `$set` full-history checkpoint drop
+messages from the history Gemini CLI resumes, as `loadConversationRecord`
+does; the reader drops them from what it remembers too, so a message Gemini
+CLI appends later under such an id (its history sync re-adding a turn)
+converts in full rather than as an update. The rewind and rewrite markers
+are carried as `Unknown` events with their raw line, as Codex's
+`thread_rolled_back` is (Native-Session-Migration.md, "Records not converted
+by design"), so the archive keeps where the resumed history diverges from
+the recorded one.
+
+The fleet audit (FSA2m class M11) reported the `$set` records as a
+`<no-discriminant>` object with a redacted key, because the redaction took
+`$set` for an identifier; on m4 they were 24 of the 11 sessions' 59 records,
+with 4 `info` and 1 `error` notices.
 
 ## Findings — Session File Experiments (2025-10-28)
 

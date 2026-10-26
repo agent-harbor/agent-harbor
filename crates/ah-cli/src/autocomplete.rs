@@ -423,6 +423,7 @@ mod tests {
     /// Triggers are recognized at a token start, which is the start of the row
     /// or just after whitespace or a quote.
     #[test]
+    #[serial_test::parallel(env)]
     fn triggers_are_recognized_at_token_starts() {
         for (line, trigger, needle, start) in [
             ("@edi", Trigger::At, "edi", 0),
@@ -449,6 +450,7 @@ mod tests {
     /// A trigger character in the middle of a token stays literal — the
     /// dashboard does not switch providers mid-token, so neither may we.
     #[test]
+    #[serial_test::parallel(env)]
     fn triggers_mid_token_stay_literal() {
         for line in [
             "src/lib.rs",
@@ -474,6 +476,7 @@ mod tests {
 
     /// The cursor, not the end of the line, bounds the needle.
     #[test]
+    #[serial_test::parallel(env)]
     fn needle_stops_at_the_cursor() {
         let line = "@editor more text";
         let found = extract_token(line, 4).expect("token");
@@ -483,12 +486,18 @@ mod tests {
 
     /// `@` needs at least one character; `/` and `~` do not.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn empty_needle_rules_match_the_dashboard() {
         let cwd = std::env::current_dir().expect("cwd");
+        let repo = tracked_files_repo();
         assert!(
-            candidates(Trigger::At, "", &cwd, 5).await.expect("at").is_empty(),
+            candidates(Trigger::At, "", repo.path(), 5).await.expect("at").is_empty(),
             "@ with an empty needle must stay quiet"
         );
+        // A bare `/` is the filesystem root only on Unix: Windows has a root
+        // per drive, and `ah_core::autocomplete::completion_prefix` completes
+        // only an absolute (drive-qualified) needle there.
+        #[cfg(unix)]
         assert!(
             !candidates(Trigger::Slash, "", &cwd, 5).await.expect("slash").is_empty(),
             "/ with an empty needle must list the filesystem root"
@@ -498,6 +507,7 @@ mod tests {
     /// `//` is invalid in the dashboard's UX and must not silently complete to
     /// the filesystem root here.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn double_slash_yields_nothing() {
         let cwd = std::env::current_dir().expect("cwd");
         assert!(candidates(Trigger::Slash, "/", &cwd, 5).await.expect("slash").is_empty());
@@ -506,6 +516,7 @@ mod tests {
     /// Path candidates insert the absolute path, with a trailing `/` marking a
     /// directory so a client can keep the menu open and descend.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn path_candidates_are_absolute_and_mark_directories() {
         let dir = tempfile::tempdir().expect("tempdir");
         let nested = dir.path().join("nested-dir");
@@ -519,8 +530,10 @@ mod tests {
 
         let directory =
             items.iter().find(|item| item.kind == "directory").expect("directory candidate");
+        // Absolute on the platform the test runs on: `/…` on Unix, `C:/…` on
+        // Windows (the separators are always `/`).
         assert!(
-            directory.replacement.starts_with('/') && directory.replacement.ends_with('/'),
+            Path::new(&directory.replacement).is_absolute() && directory.replacement.ends_with('/'),
             "directory replacement should be absolute and end with `/`: {directory:?}"
         );
         let file = items.iter().find(|item| item.kind == "file").expect("file candidate");
@@ -528,11 +541,43 @@ mod tests {
         assert!(!file.replacement.ends_with('/'), "{file:?}");
     }
 
+    /// A Git repository of its own for the `@` tests, so they do not depend
+    /// on the source tree they run from being a checkout (an exported tree
+    /// has no `.git`). Two `editor.rs` files, and paths that hold every
+    /// letter of `editor.rs` in order without being named that.
+    fn tracked_files_repo() -> tempfile::TempDir {
+        let repo = tempfile::tempdir().expect("tempdir");
+        for path in [
+            "crates/ah-core/src/editor.rs",
+            "crates/ah-cli/src/editor.rs",
+            "editors/notes.rs",
+            "docs/editing/order_notes.rs",
+            "src/edit/torrents.rs",
+            "README.md",
+        ] {
+            let file = repo.path().join(path);
+            std::fs::create_dir_all(file.parent().expect("parent")).expect("create dirs");
+            std::fs::write(&file, path).expect("write tracked file");
+        }
+        for args in [&["init", "-q"][..], &["add", "-A"][..]] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo.path())
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        repo
+    }
+
     /// `@` replacements re-include the sigil, because a client replaces the
     /// whole token — the same contract the dashboard's `commit_selection` has.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn workspace_file_replacements_carry_the_at_sigil() {
-        let repo = std::env::current_dir().expect("cwd");
+        let fixture = tracked_files_repo();
+        let repo = fixture.path().to_path_buf();
         let items = candidates(Trigger::At, "editor.rs", &repo, 25).await.expect("candidates");
         assert!(!items.is_empty(), "expected tracked-file matches");
         for item in &items {
@@ -554,18 +599,27 @@ mod tests {
     /// which is what makes `@editor` find `crates/ah-core/src/editor.rs`
     /// instead of some long path that merely contains those letters.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn basename_matches_outrank_incidental_path_matches() {
-        let repo = std::env::current_dir().expect("cwd");
-        let items = candidates(Trigger::At, "editor.rs", &repo, 5).await.expect("candidates");
-        let top = &items[0];
+        let fixture = tracked_files_repo();
+        let items = candidates(Trigger::At, "editor.rs", fixture.path(), 5)
+            .await
+            .expect("candidates");
         assert!(
-            top.label.ends_with("editor.rs"),
-            "top hit should be a basename match, got {top:?}"
+            items.iter().any(|item| !item.label.ends_with("editor.rs")),
+            "the fixture's incidental paths must match too, or ranking is untested: {items:?}"
         );
+        for top in &items[..2] {
+            assert!(
+                top.label.ends_with("/editor.rs"),
+                "the top hits should be the basename matches, got {items:?}"
+            );
+        }
     }
 
     /// Outside a repository `@` yields nothing rather than failing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn at_completion_outside_a_repository_is_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let items = candidates(Trigger::At, "anything", dir.path(), 10).await.expect("candidates");
@@ -574,13 +628,15 @@ mod tests {
 
     /// The `--line`/`--cursor` form reports the span a client must replace.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn resolve_reports_the_replaceable_span() {
+        let fixture = tracked_files_repo();
         let args = AutocompleteArgs {
             line: Some("please read @editor.rs".to_string()),
             cursor: None,
             trigger: None,
             needle: None,
-            cwd: Some(std::env::current_dir().expect("cwd")),
+            cwd: Some(fixture.path().to_path_buf()),
             limit: 5,
         };
         let completion = resolve(&args).await.expect("resolve");
@@ -594,6 +650,7 @@ mod tests {
     /// With no active trigger the command reports an inactive completion
     /// rather than an error, so a client can call it on every keystroke.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn resolve_is_inactive_without_a_trigger() {
         let args = AutocompleteArgs {
             line: Some("just some prose".to_string()),
@@ -609,6 +666,7 @@ mod tests {
 
     /// The JSON wire shape is a contract with the editor integrations.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn json_shape_is_camel_case() {
         let completion = Completion {
             trigger: Some("at"),

@@ -240,6 +240,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn matches_by_key_and_reports_the_name() {
         let keys = NamedApiKeys::new([pair("laptop", "key-a"), pair("ci", " key-b\n")]).unwrap();
         assert_eq!(keys.match_key("key-a"), Some("laptop"));
@@ -251,6 +252,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_invalid_names_empty_keys_and_duplicates() {
         for bad in [
             "",
@@ -283,6 +285,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn loads_one_key_per_file_and_skips_hidden_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("laptop"), "key-a\n").unwrap();
@@ -297,6 +300,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn load_dir_rejects_subdirectories_and_missing_dirs() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("nested")).unwrap();
@@ -308,6 +312,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn empty_directory_is_an_empty_set() {
         let dir = tempfile::tempdir().unwrap();
         let keys = NamedApiKeys::load_dir(dir.path()).unwrap();
@@ -315,6 +320,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_binding_follows_the_current_key_value() {
         let secret = b"server-session-secret";
         let original = NamedApiKeys::new([pair("ci", "key-1"), pair("laptop", "key-a")]).unwrap();
@@ -347,6 +353,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn debug_never_renders_key_material() {
         let keys = NamedApiKeys::new([pair("laptop", "sk-super-secret-value")]).unwrap();
         let rendered = format!("{keys:?}");

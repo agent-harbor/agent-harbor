@@ -57,12 +57,10 @@
 ## what provision a Windows checkout now. The nix flake remains the
 ## supported path on Linux and macOS and is untouched.
 ##
-## **No ``build:`` block yet, deliberately.** Agent Harbor's build is a
-## Cargo workspace plus a yarn PnP tree plus an Electron packaging step, all
-## driven from a 7142-line ``Justfile``. Modelling that as engine edges is a
-## separate question from provisioning the tools it needs, and doing both at
-## once would make the provisioning change impossible to review. M0 provides
-## the environment; the Justfile keeps driving the work inside it.
+## The local CLI has a producing ``build:`` edge below. The wider Cargo,
+## WebUI and Electron workflows remain in the Justfile. The CLI graph edge
+## reuses that producer policy and exports its artifact for sibling consumers.
+
 
 import std/[os, osproc, strutils]
 import repro_project_dsl
@@ -168,6 +166,12 @@ import "../reprobuild-llm-agent-packages/packages/interfaces/codex-acp/repro" as
 import "../reprobuild-llm-agent-packages/packages/vendor/opencode/repro" as opencodeVendor
 import "../reprobuild-llm-agent-packages/packages/vendor/copilot/repro" as copilotVendor
 import "../reprobuild-llm-agent-packages/packages/vendor/codex-acp/repro" as codexAcpVendor
+
+# A typed invocation keeps the CLI build on the existing python3 realization
+# without changing provisioning for the rest of Harbor's development tools.
+defineCliInterface harborBuildPython, "python3":
+  call:
+    pos script is string, position = 0, role = input, required = true
 
 package agentHarbor:
   ## Pinned, content-addressed realizations out of the Reprobuild store.
@@ -778,6 +782,109 @@ package agentHarbor:
             "toolchain-versions.env as DIY_WINFSP_VERSION).",
             dedsWarning)
 
+    ## ---------------------------------------------------------------
+    ## Strawberry Perl — the native perl `openssl-src`'s `Configure` needs.
+    ## ---------------------------------------------------------------
+    ##
+    ## SDS2 (specs/Encrypted-Chat-History-Database.md, "Build consequences")
+    ## made `ah-local-db` link SQLCipher through `libsqlite3-sys`'s
+    ## `bundled-sqlcipher-vendored-openssl` feature on every non-macOS
+    ## target, so a Windows build that reaches `ah-local-db` compiles
+    ## OpenSSL from source via the `openssl-src` crate. `openssl-src`'s
+    ## `Configure` is a perl script, and OpenSSL's own Windows build notes
+    ## say it needs a NATIVE Windows perl, not the MSYS one Git for Windows
+    ## puts on PATH first here, which it refuses outright ("This perl
+    ## implementation doesn't produce Windows like paths"):
+    ## https://github.com/openssl/openssl/blob/master/NOTES-WINDOWS.md
+    ## In practice the ambient MSYS perl fails even earlier, before that
+    ## check: `Can't locate Locale/Maketext/Simple.pm in @INC`, because it
+    ## lacks a module `Configure` needs.
+    ##
+    ## `.github/actions/setup-strawberry-perl/` already pins a native,
+    ## hash-checked Strawberry Perl for CI and exports it as
+    ## `OPENSSL_SRC_PERL` — the variable `openssl-src` reads first, before
+    ## falling back to `PERL` then bare `perl` on PATH (its `src/lib.rs`:
+    ## ``env::var("OPENSSL_SRC_PERL").unwrap_or(env::var("PERL")...)``).
+    ## Reprobuild's own stdlib `perl` package cannot stand in for it on
+    ## Windows yet: its Windows realization is a source tree, not a built
+    ## perl (reprobuild-specs
+    ## issues/2026-10-20-stdlib-perl-tarball-realization-is-a-source-tree-not-a-perl.md),
+    ## so naming `perl` in the `uses:` block above would not resolve here.
+    ## Until that lands, this dev env fetches the SAME pinned release the CI
+    ## action does, the same way WinFsp above is LOCATED (machine-wide, not
+    ## packaged) but Dendrite and the Windows Appium driver set above are
+    ## FETCHED: a one-time task whose result later activations just probe.
+    ##
+    ## Deliberately NOT put on PATH, for the same reason the CI action
+    ## gives: `Configure` records the perl that ran it as an absolute path
+    ## (`$^X`) in the generated makefile, so nothing in the build needs
+    ## `perl` on PATH, and prepending Strawberry's `perl\bin` would shadow
+    ## Git's MSYS perl in every later bash step and put its MinGW runtime
+    ## DLLs on the DLL search path of every later process; its `c\bin`
+    ## would also shadow this dev env's own MinGW gcc and gmake.
+    ##
+    ## Updating the pin: the SAME release must be pinned here and in
+    ## `.github/actions/setup-strawberry-perl/action.yml` — if the two
+    ## diverge, CI and this dev env build the vendored OpenSSL under
+    ## different perls.
+    const StrawberryPerlVersion = "5.42.3.1"
+    const StrawberryPerlUrl =
+      "https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/" &
+      "download/SP_54231_64bit/strawberry-perl-5.42.3.1-64bit-portable.zip"
+    const StrawberryPerlSha256 =
+      "6a081a811781c30aca51dbc036afd93092af91e3297901f02c17043795a10690"
+    const StrawberryPerlRoot = ".repro/diy-strawberry-perl"
+
+    when defined(windows):
+      block strawberryPerlProbe:
+        let perlExe =
+          projectRoot / StrawberryPerlRoot / "perl" / "bin" / "perl.exe"
+        if fileExists(perlExe):
+          setEnv "OPENSSL_SRC_PERL", perlExe
+        else:
+          diagnostic(
+            "Strawberry Perl is not installed, so a Windows build that " &
+            "reaches ah-local-db (e.g. `ah-cli`) will fail compiling " &
+            "openssl-src's vendored OpenSSL: either immediately, " &
+            "`Configure` under the ambient MSYS perl " &
+            "(Can't locate Locale/Maketext/Simple.pm), or later under the " &
+            "wrong perl. Run `repro run setup-strawberry-perl` once.",
+            dedsWarning)
+
+    ## One-time fetch, same reasoning as `setup-dendrite` /
+    ## `setup-appium-windows` above: a network-touching step whose result is
+    ## reused, which a dev env must not repeat at every shell. Uses the
+    ## Windows-shipped bsdtar (`System32/tar.exe`) to extract the zip, same
+    ## as `.github/actions/setup-strawberry-perl/action.yml` — Git's own
+    ## GNU tar on PATH does not read zip archives.
+    task("setup-strawberry-perl",
+      "set -eu; " &
+      "root='" & StrawberryPerlRoot & "'; " &
+      "perl_exe=\"$root/perl/bin/perl.exe\"; " &
+      "stamp=\"$root/.sha256\"; " &
+      "sha='" & StrawberryPerlSha256 & "'; " &
+      "if [ -f \"$perl_exe\" ] && [ -f \"$stamp\" ] && " &
+      "[ \"$(cat \"$stamp\")\" = \"$sha\" ]; then " &
+      "echo \"reusing Strawberry Perl at $root\"; " &
+      "else " &
+      "rm -rf \"$root\"; mkdir -p \"$root\"; " &
+      "zip=\"$root/strawberry-perl.zip\"; " &
+      "curl -fsSL --retry 3 -o \"$zip\" '" & StrawberryPerlUrl & "'; " &
+      "echo \"$sha  $zip\" | sha256sum -c -; " &
+      "tar_exe=/c/Windows/System32/tar.exe; " &
+      "[ -x \"$tar_exe\" ] || tar_exe=tar; " &
+      "\"$tar_exe\" -xf \"$zip\" -C \"$root\"; " &
+      "rm -f \"$zip\"; " &
+      "test -f \"$perl_exe\" || { echo 'Strawberry Perl zip did not " &
+      "contain perl/bin/perl.exe' >&2; exit 1; }; " &
+      "echo \"$sha\" > \"$stamp\"; " &
+      "echo \"installed Strawberry Perl " & StrawberryPerlVersion &
+      " into $root\"; " &
+      "fi",
+      description =
+        "Install the pinned, hash-checked Strawberry Perl, exported as " &
+        "OPENSSL_SRC_PERL for the vendored OpenSSL (SQLCipher) build")
+
     ## ``AH_DEV_MODE`` selects the worktree-isolated daemon paths. The nix
     ## dev shell exports it from its ``shellHook`` and ``scripts/nix-env.sh``
     ## re-exports it for direnv caches that predate that hook; the dev env is
@@ -1051,3 +1158,21 @@ package agentHarbor:
         "will skip the commercial workspace. Run " &
         "`git submodule update --init --remote platform` to populate it.",
         dedsWarning)
+
+
+  # The local CLI is a source-built executable export. The producer owns Cargo
+  # flags, its pinned development environment, and the published artifact.
+  executable ah:
+    name: "ah"
+
+  build:
+    # Nix activation and Cargo's mutable registry/target caches cross the
+    # monitor boundary. Do not assert complete cache evidence for this opaque
+    # action. Cargo still validates every input and reuses unchanged crates.
+    let cli = harborBuildPython(
+      script = "scripts/build-cli-repro.py",
+      actionId = "agent-harbor.cli",
+      extraInputs = @["Cargo.toml", "Cargo.lock", "Justfile", "flake.nix", "flake.lock"],
+      extraOutputs = @[(when defined(windows): "build/bin/ah.exe" else: "build/bin/ah")],
+      cacheable = false)
+    discard collect("cli", @[cli])

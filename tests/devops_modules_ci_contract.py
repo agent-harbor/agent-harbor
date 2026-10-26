@@ -36,7 +36,9 @@ SETUP_ACTION = "uses: metacraft-labs/devops-modules/.github/setup-nix@dev"
 OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # Kept in step with tests/attic_workflow_contract.py's EXPECTED_CALLERS, which
 # owns the reviewed per-workflow breakdown of these calls.
-EXPECTED_SETUP_CALLS = 58
+# 59 since TPWI M28 unit 4 added sdk-release.yml, whose one `measure` job needs
+# the devshell to run `just sdk-release` (yarn + cargo).
+EXPECTED_SETUP_CALLS = 59
 
 # The runner housekeeping steps reclaim the store through
 # scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when
@@ -58,10 +60,10 @@ GC_COMMAND = "nix-collect-garbage"
 GC_ALLOWED_FLAGS = frozenset(
     {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
 )
-EXPECTED_PLATFORM_REV = "c01eea2524e4d4e09ca2455b9d16348cfea5440e"
+EXPECTED_PLATFORM_REV = "291e140e266009d3ece3acca52dc28b31d1ca2ba"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1792308305,
-    "narHash": "sha256-0CFo/HIcmQBR5kApDPqovn6n8ksV8ka8CrPhRyXKSnU=",
+    "lastModified": 1793010992,
+    "narHash": "sha256-iMdNhW2i8KgGmnk2c7QucBG/YraLM/PMDx5P5vGRbns=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,

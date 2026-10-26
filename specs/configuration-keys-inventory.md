@@ -156,16 +156,34 @@ path unavailable (the default, unchanged behavior).
 
 Configuration keys (under the `[manager]` section):
 
-- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`.
+- `manager.auto-answer` (array of enum strings: `questions`|`permissions`|`feedback`|`product-decisions`|`safety-prompts`|`all`|`none`) - Which classes of interaction Agent Harbor answers automatically (via the Manager) instead of asking a human. Compiled into the Manager's `ConsentBoundary`, except `safety-prompts`, which maps to no boundary flag.
   - **CLI**: `--auto-answer <comma-set>` · **Env**: `AH_AUTO_ANSWER` · **REST**: `manager.autoAnswer` on `CreateTaskRequest`
-  - **Default**: engine-derived, applied after merge — `all` for engines `agent-harbor`/`manager-harness`, `none` for `native`.
-  - **Sources**: Configuration.md ("[manager] Section"), Agent-Question-Automation.md ("Answering Policy"), Manager-Agent.md ("Manager Decision-Making and Autonomy")
+  - **Default**: engine-derived, applied after merge — `all` for engines `agent-harbor`/`manager-harness`, `none` for `native`. Since `all` excludes `safety-prompts`, no default turns that category on.
+  - **Sources**: Configuration.md ("[manager] Section"), Agent-Question-Automation.md ("Answering Policy"), Manager-Agent.md ("Manager Decision-Making and Autonomy"), Agent-Safety-Prompts.md ("Auto-accepting safety prompts")
 
 Precedence: CLI flag > `AH_AUTO_ANSWER` env > config file (repo-user/repo/user/system).
 Declared as `Option<Vec<…>>` in clap (no `default_value`); the engine-derived default is
 applied after configuration is merged and the execution engine resolved.
 
 **Subsystem Config Type**: `ManagerConfig`
+
+### 4b-inbox. Inbox Configuration (ah-config-types, ah-cli crates)
+
+**Primary Crates**: `ah-config-types`, `ah-cli`
+
+Configuration keys (under the `[inbox]` section):
+
+- `inbox.default-priority` (enum string: `urgent`|`high`|`normal`|`low`) - Priority of a session created without one. Forks and child sessions inherit their parent's level instead.
+  - **CLI**: `--priority <level>` on `ah task`, `ah agent start`, `ah session new` and the direct launchers · **Env**: `AH_PRIORITY` · **REST**: `priority` on `CreateTaskRequest`
+  - **Default**: `normal`, applied after merge.
+  - **Sources**: Configuration.md ("[inbox] Section"), Inbox-Prioritization.md ("Session Priority")
+
+Precedence: CLI flag > `AH_PRIORITY` env > config file (repo-user/repo/user/system).
+Declared as `Option<SessionPriority>` in clap (no `default_value`). The schema types the
+value as a string; `crate::session_priority` in `ah-cli` validates every layer and names
+the layer that holds an invalid level.
+
+**Subsystem Config Type**: `InboxConfig`
 
 ### 4c. Extensions Configuration (ah-config-types, ah-cli, ah-extensions crates)
 
@@ -268,6 +286,155 @@ Configuration keys:
 
 Additional configuration structures for multi-environment setups:
 
+### 6a. Remote LLM Proxy Configuration (ah-config-types, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`LlmProxyConfig`, `select_llm_proxy_mode`);
+consumed by `ah-cli` (`llm_proxy_client::RemoteProxyClient`)
+
+Configuration keys:
+
+- `llm-proxy.url` (string: `https://host[:port]`) - The remote LLM proxy's origin;
+  setting it turns remote mode on for agent launches. `--llm-api-proxy-url` overrides it, and
+  selects remote mode also when only `server` or `ca-sha256` is configured; with none of the
+  section's keys set, a bare `--llm-api-proxy-url` keeps its `/prepare-session` behaviour
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Launch.md §"Client side"
+- `llm-proxy.server` (string: catalog name or URL) - The Agent Harbor server that issues the
+  device proxy token and reports the proxy's CA fingerprint (default: the server `ah login`
+  resolves)
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Launch.md §"Client side"
+- `llm-proxy.ca-sha256` (string: 64 hex digits) - Optional pin of the proxy CA's SHA-256
+  fingerprint; must agree with the server's report
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Trust.md
+    §"Certificate distribution"
+- `llm-proxy.allow-plain-http` (boolean, default `false`) - Allow requesting a device or service
+  proxy token from a non-loopback `http://` server URL (the issue response carries the token);
+  setting only this key does not turn remote mode on
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Trust.md
+    §"Device authentication" (decision Q29)
+- `llm-proxy.direct-agents` (array of agent names, default `[]`) - Agents that launch directly
+  with the device's own login even in remote mode, announced on stderr
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Launch.md
+    §"Which agents remote mode applies to" (decision Q31)
+- `llm-proxy.unserved-agents` (string: `fail` | `direct`, default `fail`) - Whether a launch the
+  proxy answers with `remote_proxy_no_account` (no account of the agent on the proxy host, no
+  `--account`) falls back to a direct launch, announced on stderr
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section", Remote-LLM-Proxy-Launch.md
+    §"Which agents remote mode applies to" (decision Q31)
+
+**Subsystem Config Type**: `LlmProxyConfig`
+
+### 6b. Account Limits Refresh Scheduler (ah-config-types, ah-rest-server, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`AccountLimitsConfig`, `UsageRefreshAliasConfig`,
+`AccountLimitsSettings`); consumed by `ah-rest-server`
+(`account_limits::scheduler::AccountLimitsScheduler`) in the device daemon that `ah-cli`'s
+daemon runtime starts
+
+Configuration keys (re-read on every scheduler tick):
+
+- `credentials.account-limits.refresh-enabled` (boolean or `"true"`/`"false"`, default
+  `false`) - Unattended refresh by this device's daemon; never runs in `ah server start`
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.base-interval` (duration, default `"30m"`) - The adaptive
+  interval's starting point
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
+- `credentials.account-limits.min-interval` / `max-interval` (duration, defaults `"2m"` /
+  `"4h"`; at least 1 minute) - The interval's clamp
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
+- `credentials.account-limits.collectors` (array of `"provider_api"` | `"agent_screen"` |
+  `"browser_page"`, default all three) - Collector classes this device may run, cheapest
+  first
+  - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.browser-enabled` (boolean, default `false`) - The browser
+  collector may run
+  - **Sources**: Account-Limits-Dashboard.md §"Refresh scheduler"
+- `credentials.account-limits.agent-screen-enabled` (boolean or `"true"`/`"false"`, default
+  `false`) - The agent-screen collector may run: it starts the agents' own processes,
+  headless and behind the capture proxy in collection mode, to read their usage screens
+  (milestone AL19)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Rank 3, active: the agents' own usage screens"
+- `credentials.account-limits.sync-server` (string, default empty) - The `[servers.<name>]`
+  this device syncs observations with (milestone AL16)
+  - **Sources**: Account-Limits-Dashboard.md §"Multi-device synchronization"
+- `credentials.account-limits.fallback-exercise.device-class` (`"production"` |
+  `"development"`, default `"production"`; **security-critical**, ladder `development` <
+  `production`) - This device's class; never inferred. A repository scope may only set
+  `production` (milestone AL23)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Fallback exercise"
+- `credentials.account-limits.fallback-exercise.ratio` (number or string in `[0, 1]`, default
+  0 on a production device and 0.2 on a development device; **security-critical**,
+  `TrustedScopesOnly`) - The probability that a successful scheduled refresh also exercises one
+  fallback collector; a value outside `[0, 1]` is reported and resolves to 0; a repository
+  scope's value is ignored and reported
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Fallback exercise"
+- `credentials.account-limits.fallback-exercise.max-per-day` (whole number or string, default 12) - At most this many exercise runs per device per rolling day
+  - **Sources**: Account-Limits-Dashboard.md §"Fallback exercise"
+- `credentials.account-limits.auto-refresh` (boolean or `"true"`/`"false"`, default `true`) -
+  A stale reading triggers a refresh through the account's quota-free path, whether or not
+  `refresh-enabled` is on (milestone AL25)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.auto-refresh-after` (duration, default `"15m"`; at least 1
+  minute) - A stale reading triggers a refresh once its newest window is this old, and a path
+  is tried again for the account no sooner than this
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.enabled` (boolean or string; unset: `false` on a production
+  device, `true` on a development device; **security-critical**, `BoolSafe(false)`) -
+  Unattended setup-token probes; an explicit refresh may probe either way. A repository scope may
+  only turn it off
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.min-interval` (duration; unset: `"1h"` production, `"15m"`
+  development; at least 1 minute; **security-critical**, `TrustedScopesOnly`) - The least
+  time between two probes of one account, explicit refreshes included
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.stale-after` (duration; unset: `"6h"` production, `"1h"`
+  development; at least 1 minute; **security-critical**, `TrustedScopesOnly`) - An unattended
+  probe runs only when the account's newest window is this old, or it has none
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.max-per-day` (whole number or string; unset: 4 production,
+  48 development; **security-critical**, `TrustedScopesOnly`) - At most this many unattended
+  probes per device per rolling day
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.exclude-accounts` (array of `"claude:<name>"` or bare names,
+  default empty; **security-critical**, `GrowIsTightening`) - Accounts never probed, not even
+  on an explicit refresh; a repository scope may only add entries
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.usage-refresh.enabled` / `interval-seconds` - Aliases of `refresh-enabled` and
+  `base-interval`, also read by `ah credentials refresh-usage`
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"
+
+**Subsystem Config Type**: `AccountLimitsConfig`
+
+### 6c. Breakage Reports (ah-config-types, ah-breakage-report crates)
+
+**Primary Crate**: `ah-config-types` (`BreakageReportsConfig`, `resolve_breakage_reports`);
+consumed only by `ah-breakage-report`'s `client` feature (`client::ConsentGate`), which the
+device daemon runs (milestone BI5b)
+
+Configuration keys (all security-critical; a repository scope may only make them stricter):
+
+- `breakage-reports.enabled` (boolean, default `false`) - Send breakage reports to the Agent
+  Harbor maintainers; needs the operator's consent receipt as well. Pinnable off with
+  `enforced = ["breakage-reports.enabled"]`
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys", Configuration.md
+    §"`[breakage-reports]` Section"
+- `breakage-reports.dry-run` (boolean, default `false`) - Build, aggregate and log, never send
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys"
+- `breakage-reports.endpoint` (string, no default yet) - The ingest report route; trusted
+  scopes only
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys", §"Open Questions" (1)
+- `breakage-reports.subsystems` (array of strings, default every registered subsystem) -
+  Subsystems allowed to report
+  - **Sources**: Breakage-Ingestion-API.md §"Configuration keys"
+- ENV (read by hand, disable only): `AH_DISABLE_BREAKAGE_REPORTS` (any value), `DO_NOT_TRACK=1`
+
+**Subsystem Config Type**: `BreakageReportsConfig`
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays
@@ -293,6 +460,16 @@ Configuration keys:
     §"What it is fed"
 
 **Subsystem Config Type**: `TomlWorkspaceFeedConfig` → `ServerConfig::workspace_feed_fetch_allow`
+
+- `llm-proxy.allow-plain-http` (boolean, default `false`) - Issue device and service proxy
+  tokens to requests that reached the server over plain HTTP from another host (otherwise
+  `403 llm_proxy_plain_http_refused`). `ah-rest-server` reads it from its `--config` TOML file;
+  `ah server start` from the system or user `ah` configuration, environment or command line
+  (never from a repository, workspace or database layer)
+  - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", Remote-LLM-Proxy-Trust.md
+    §"Device authentication" (decision Q29), REST-Service/API.md §"Remote LLM Proxy"
+
+**Subsystem Config Type**: `TomlLlmProxyConfig` → `ServerConfig::llm_proxy_allow_plain_http`
 
 ## Implementation Notes
 

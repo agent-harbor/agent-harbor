@@ -586,16 +586,17 @@ pub struct SendNotificationResponse {
 }
 
 pub async fn discover_sdk(
+    Extension(tenant_ctx): Extension<TenantContext>,
     Extension(sdk): Extension<SdkAuthContext>,
     State(state): State<AppState>,
 ) -> ServerResult<Json<SdkCapabilitiesResponse>> {
+    let kinds =
+        crate::handlers::operations::executable_kinds(&state, &tenant_ctx, &sdk.task_id).await?;
     Ok(Json(SdkCapabilitiesResponse {
         version: SDK_VERSION,
         capabilities: capabilities_for_role(&sdk.role),
         task_id: sdk.task_id,
-        contracts: ah_rest_api_contract::workflow::sdk_contracts(
-            &crate::handlers::operations::executable_kinds(&state),
-        ),
+        contracts: ah_rest_api_contract::workflow::sdk_contracts(&kinds),
         limits: SdkLimits {
             memory_per_file_bytes: MEMORY_FILE_LIMIT_BYTES,
             memory_total_bytes: MEMORY_WORKSPACE_LIMIT_BYTES,
@@ -884,6 +885,23 @@ pub async fn spawn_sub_session(
     Ok((StatusCode::CREATED, Json(info)))
 }
 
+/// The priority of the session that spawns a sub-session, when it exists.
+async fn spawner_session_priority(
+    state: &AppState,
+    spawner_id: &str,
+) -> ServerResult<Option<ah_domain_types::SessionPriority>> {
+    Ok(state
+        .session_store
+        .get_session(spawner_id)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "failed to read spawning session {spawner_id} for its priority: {error:#}"
+            ))
+        })?
+        .map(|spawner| spawner.session.priority))
+}
+
 /// Create a sub-session inside the task's envelope.
 ///
 /// Extracted from [`spawn_sub_session`] because the task-graph scheduler
@@ -898,14 +916,36 @@ pub(crate) async fn create_sub_session(
     task_id: &str,
     request: SpawnSubSessionRequest,
 ) -> ServerResult<TaskSessionInfo> {
-    create_sub_session_admitted(state, tenant_ctx, task_id, request)
-        .await
-        .map(|(info, _)| info)
+    // Boxed, as the task-graph scheduler's call is (`operations.rs`): the
+    // admission future is large, and held inline it grows the spawn handler's
+    // future past a test thread's stack in a debug build.
+    Box::pin(create_sub_session_admitted(
+        state, tenant_ctx, task_id, request,
+    ))
+    .await
+    .map(|(info, _)| info)
 }
 
 /// [`create_sub_session`], also answering the execution contract the session
 /// was admitted under (`None` for a task admitted before contracts existed).
+///
+/// The admission itself runs boxed. It is the widest future on every route
+/// that spawns a sub-session (the SDK handler, the task-graph scheduler, the
+/// operation dispatcher), and inlined, its unoptimized poll frame and state
+/// were copied into each of those callers' own futures and frames — enough,
+/// stacked, to overflow a 2 MiB thread stack in a debug build. Boxed, every
+/// caller holds a pointer.
 pub(crate) async fn create_sub_session_admitted(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: SpawnSubSessionRequest,
+) -> ServerResult<(TaskSessionInfo, Option<String>)> {
+    Box::pin(admit_sub_session(state, tenant_ctx, task_id, request)).await
+}
+
+/// The body of [`create_sub_session_admitted`].
+async fn admit_sub_session(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
@@ -931,16 +971,24 @@ pub(crate) async fn create_sub_session_admitted(
         }
         None => validate_sub_session_role(&request.role)?,
     }
-    if let Some(execution) = request.execution_role.filter(|_| hosted) {
-        // An execution session runs an operation's pinned program, and an
-        // organization's executor can only be asked to run an agent: placed
-        // there, it would run as one. The operation API does not offer these
-        // kinds on a hosted deployment (`executable_kinds`); this refuses any
-        // other way in, before anything is recorded.
-        return Err(ServerError::NotImplemented(format!(
-            "'{execution}' execution sessions on an organization's executor"
-        )));
-    }
+    // A hosted execution session runs its operation's pinned program on an
+    // organization executor that advertises `operations.program`, which is
+    // handed an `ExecuteOperation` built from the operation's durable record
+    // (`specs/Graph-Workflows.md`, "Operation executions on an organization's
+    // executor"). The record is read now, before anything is recorded: it
+    // decides where the session may be placed.
+    let hosted_execution = match request.execution_role.filter(|_| hosted) {
+        Some(_) => Some(Box::new(
+            Box::pin(hosted_execution_operation(
+                &state,
+                &tenant_ctx,
+                &task_id,
+                &request,
+            ))
+            .await?,
+        )),
+        None => None,
+    };
     if request.prompt.trim().is_empty() {
         return Err(ServerError::BadRequest(
             "sub-session prompt cannot be empty".to_string(),
@@ -1244,16 +1292,31 @@ pub(crate) async fn create_sub_session_admitted(
         }
         Some(crate::sub_session_workspace::SubSessionWorkspaceRequest::Path(requested)) => {
             // Checking a named worktree canonicalizes the path and runs
-            // `git worktree list` in the task's workspace on THIS server. A
-            // hosted task's workspace is a tenant-chosen path on its executor.
-            crate::hosted_placement::refuse_server_filesystem(
-                &state.config,
-                "A sub-session workspace path",
-            )?;
-            Some(
-                crate::sub_session_workspace::resolve_path(requested, &workspace_path)
-                    .map_err(ServerError::BadRequest)?,
-            )
+            // `git worktree list` in the task's workspace. A hosted task's
+            // workspace is on its executor, which runs the same check there.
+            if crate::hosted_workspace::served_by_executors(&state) {
+                let workspace = crate::hosted_workspace::HostedWorkspace::for_task_at(
+                    &state,
+                    &tenant_ctx,
+                    &task,
+                    &workspace_path,
+                )
+                .await?;
+                Some(
+                    workspace
+                        .inspect::<crate::sub_session_workspace::ResolvedWorkspace>(
+                            ah_executor_control_proto::WorkspaceInspection::LinkedWorktree {
+                                path: requested.path.clone(),
+                            },
+                        )
+                        .await?,
+                )
+            } else {
+                Some(
+                    crate::sub_session_workspace::resolve_path(requested, &workspace_path)
+                        .map_err(ServerError::BadRequest)?,
+                )
+            }
         }
     };
     if let Some(resolved) = resolved_workspace.as_ref() {
@@ -1309,10 +1372,18 @@ pub(crate) async fn create_sub_session_admitted(
     // missing — the alternative, which is what the tree did until M19, is a
     // Windows build that lands on Linux and reports the failure as a code
     // defect.
-    let required_features = crate::placement::effective_requirements(
+    let mut required_features = crate::placement::effective_requirements(
         &state.placements.task_requires(&task_id),
         &request.requires,
     );
+    if let Some((_, stored)) = hosted_execution.as_deref() {
+        // Only an executor that runs operation programs — and, for a
+        // registered command, registers exactly the pinned program — may be
+        // handed this session.
+        required_features.push(crate::hosted_placement::operation_program_requirement(
+            hosted_workflow_pin(stored).as_deref(),
+        ));
+    }
     // Fleet Connect M1 §2.4.5: WHOSE work this is. A self-enrolled machine is
     // owner-scoped — "placement only considers it for sessions whose requesting
     // principal is its enrolling user" — so placement has to be told the
@@ -1394,6 +1465,21 @@ pub(crate) async fn create_sub_session_admitted(
         .await?
     };
 
+    // A sub-session is a child session, so it starts at the priority of the
+    // session that spawned it (`specs/Inbox-Prioritization.md`, Session
+    // Priority → Lifecycle): the first named parent, else the session it
+    // continues, else the task's first session. Independent afterwards.
+    let spawner_id = request.parent_session_ids.first().or(request.continues_from.as_ref());
+    // Boxed: the store's read is a large future, and held inline it grows the
+    // whole spawn handler's future past a test thread's stack.
+    let spawner_priority = match spawner_id {
+        Some(spawner_id) => Box::pin(spawner_session_priority(&state, spawner_id)).await?,
+        None => None,
+    };
+    let priority = spawner_priority
+        .or_else(|| template.map(|session| session.priority))
+        .unwrap_or_default();
+
     let session = Session {
         id: session_id.clone(),
         org_id: Some(tenant_ctx.org_id().as_ref().to_string()),
@@ -1453,6 +1539,7 @@ pub(crate) async fn create_sub_session_admitted(
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
+        priority,
     };
 
     let launch_params = TaskLaunchParamsRecord {
@@ -1591,17 +1678,17 @@ pub(crate) async fn create_sub_session_admitted(
                 .map_err(|err| {
                     ServerError::Internal(format!("failed to create sub-session: {err}"))
                 })?;
-            let execute = crate::hosted_placement::execute_agent_request(
-                &session_id,
-                &session.agent.agent.software.to_string(),
-                &session.agent.model,
+            let execute = Box::pin(hosted_execute_request(
+                &state,
+                &tenant_ctx,
+                &task_id,
+                &session,
                 &prompt,
-                Some(session.workspace.mount_path.clone()),
-                Some(session.workspace.snapshot_provider.clone()),
-                Vec::new(),
-            );
+                hosted_execution.as_deref(),
+            ))
+            .await?;
             Some(
-                crate::hosted_placement::place_session(
+                Box::pin(crate::hosted_placement::place_session(
                     &state,
                     &tenant_ctx,
                     crate::hosted_placement::PlacedSession {
@@ -1613,7 +1700,7 @@ pub(crate) async fn create_sub_session_admitted(
                         executor_id: executor_id.clone(),
                         request: execute,
                     },
-                )
+                ))
                 .await?,
             )
         }
@@ -1998,8 +2085,14 @@ pub async fn read_loop_state(
     Path(task_id): Path<String>,
 ) -> ServerResult<Response> {
     ensure_sdk_task(&sdk, &task_id)?;
-    let path = loop_state_path(&state, &tenant_ctx, &task_id).await?;
-    let (state_json, etag) = read_loop_state_file(&path).await?;
+    let file = loop_state_path(&state, &tenant_ctx, &task_id).await?;
+    let (state_json, etag) = match &file {
+        TaskStateFile::Local(path) => read_loop_state_file(path).await?,
+        TaskStateFile::Hosted(hosted) => {
+            let (state_json, etag, _) = read_hosted_loop_state(hosted).await?;
+            (state_json, etag)
+        }
+    };
     let mut headers = HeaderMap::new();
     headers.insert(
         header::ETAG,
@@ -2023,10 +2116,16 @@ pub async fn write_loop_state(
     Json(new_state): Json<Value>,
 ) -> ServerResult<Response> {
     ensure_sdk_task(&sdk, &task_id)?;
-    let path = loop_state_path(&state, &tenant_ctx, &task_id).await?;
-    let lock = loop_state_lock(&path)?;
+    let file = loop_state_path(&state, &tenant_ctx, &task_id).await?;
+    let lock = loop_state_lock(file.lock_key())?;
     let _guard = lock.lock().await;
-    let (_, current_etag) = read_loop_state_file(&path).await?;
+    let (current_etag, expectation) = match &file {
+        TaskStateFile::Local(path) => (read_loop_state_file(path).await?.1, None),
+        TaskStateFile::Hosted(hosted) => {
+            let (_, etag, expectation) = read_hosted_loop_state(hosted).await?;
+            (etag, Some(expectation))
+        }
+    };
     let if_match = headers
         .get(header::IF_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -2041,9 +2140,25 @@ pub async fn write_loop_state(
 
     let bytes = serde_json::to_vec_pretty(&new_state)
         .map_err(|err| ServerError::BadRequest(format!("invalid loop state JSON: {err}")))?;
-    write_atomic(&path, &bytes)
-        .await
-        .map_err(|err| ServerError::Internal(format!("failed to write loop-state: {err}")))?;
+    match &file {
+        TaskStateFile::Local(path) => write_atomic(path, &bytes)
+            .await
+            .map_err(|err| ServerError::Internal(format!("failed to write loop-state: {err}")))?,
+        // Compare-and-set on the executor against what was read above, so a
+        // writer on another replica in between is a `412`, never a lost update.
+        TaskStateFile::Hosted(hosted) => {
+            hosted
+                .workspace
+                .write(
+                    &hosted.path,
+                    &bytes,
+                    false,
+                    expectation,
+                    ah_executor_control_proto::workspace::MAX_WORKSPACE_WRITE_BYTES,
+                )
+                .await?;
+        }
+    }
     let etag = etag_for_bytes(&bytes);
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
@@ -2095,9 +2210,67 @@ async fn graph_path(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
-) -> ServerResult<PathBuf> {
+) -> ServerResult<TaskStateFile> {
     let task = task_record(state, tenant_ctx, task_id).await?;
-    Ok(graph_file(&task_workspace(&state.config, &task, task_id)?))
+    if crate::hosted_workspace::served_by_executors(state) {
+        return hosted_task_state_file(state, tenant_ctx, &task, GRAPH_RELATIVE_PATH).await;
+    }
+    Ok(TaskStateFile::Local(graph_file(&task_workspace(
+        &state.config,
+        &task,
+        task_id,
+    )?)))
+}
+
+/// The graph document of `file`, with what a compare-and-set write of it on
+/// the task's executor must expect (`None` locally).
+async fn read_task_graph(
+    file: &TaskStateFile,
+) -> ServerResult<(
+    crate::task_graph::GraphDocument,
+    Option<ah_executor_control_proto::WorkspaceExpectation>,
+)> {
+    match file {
+        TaskStateFile::Local(path) => Ok((read_graph_document(path).await?, None)),
+        TaskStateFile::Hosted(hosted) => {
+            let (bytes, expectation) = read_hosted_task_state(hosted).await?;
+            let document = match bytes {
+                None => Default::default(),
+                Some(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
+                    ServerError::Internal(format!("stored task graph is unreadable: {err}"))
+                })?,
+            };
+            Ok((document, Some(expectation)))
+        }
+    }
+}
+
+/// Write the graph document of `file`; on the task's executor, only if it
+/// still holds what `expectation` says was read.
+async fn write_task_graph(
+    file: &TaskStateFile,
+    document: &crate::task_graph::GraphDocument,
+    expectation: Option<ah_executor_control_proto::WorkspaceExpectation>,
+) -> ServerResult<()> {
+    match file {
+        TaskStateFile::Local(path) => write_graph_document(path, document).await,
+        TaskStateFile::Hosted(hosted) => {
+            let bytes = serde_json::to_vec_pretty(document).map_err(|err| {
+                ServerError::Internal(format!("failed to serialize task graph: {err}"))
+            })?;
+            hosted
+                .workspace
+                .write(
+                    &hosted.path,
+                    &bytes,
+                    false,
+                    expectation,
+                    ah_executor_control_proto::workspace::MAX_WORKSPACE_WRITE_BYTES,
+                )
+                .await?;
+            Ok(())
+        }
+    }
 }
 
 /// The ETag covers the PLAN, not the node states.
@@ -2367,12 +2540,12 @@ pub async fn read_graph(
     Path(task_id): Path<String>,
 ) -> ServerResult<Response> {
     ensure_sdk_task(&sdk, &task_id)?;
-    let path = graph_path(&state, &tenant_ctx, &task_id).await?;
-    let lock = loop_state_lock(&path)?;
+    let file = graph_path(&state, &tenant_ctx, &task_id).await?;
+    let lock = loop_state_lock(file.lock_key())?;
     let _guard = lock.lock().await;
-    let mut document = read_graph_document(&path).await?;
+    let (mut document, expectation) = read_task_graph(&file).await?;
     if advance_graph(&state, &tenant_ctx, &task_id, &mut document).await? {
-        write_graph_document(&path, &document).await?;
+        write_task_graph(&file, &document, expectation).await?;
     }
 
     let etag = graph_etag(&document.graph)?;
@@ -2420,10 +2593,10 @@ pub async fn put_graph(
         Err(err) => return Ok(graph_rejection(err.into_rejection())),
     };
 
-    let path = graph_path(&state, &tenant_ctx, &task_id).await?;
-    let lock = loop_state_lock(&path)?;
+    let file = graph_path(&state, &tenant_ctx, &task_id).await?;
+    let lock = loop_state_lock(file.lock_key())?;
     let _guard = lock.lock().await;
-    let existing = read_graph_document(&path).await?;
+    let (existing, expectation) = read_task_graph(&file).await?;
     let current_etag = graph_etag(&existing.graph)?;
     let if_match = headers
         .get(header::IF_MATCH)
@@ -2443,7 +2616,7 @@ pub async fn put_graph(
     // would make round two's reviewer clean before it ran.
     let mut document = crate::task_graph::GraphDocument::initial(graph);
     advance_graph(&state, &tenant_ctx, &task_id, &mut document).await?;
-    write_graph_document(&path, &document).await?;
+    write_task_graph(&file, &document, expectation).await?;
 
     let etag = graph_etag(&document.graph)?;
     let mut resp_headers = HeaderMap::new();
@@ -2476,6 +2649,32 @@ pub async fn append_milestone_entry(
     ensure_sdk_task(&sdk, &task_id)?;
     validate_milestone_entry_type(&request.entry_type)?;
     let task = task_record(&state, &tenant_ctx, &task_id).await?;
+    if crate::hosted_workspace::served_by_executors(&state) {
+        // The milestone file is in the task's workspace on its executor; the
+        // executor runs `append_milestone_entry_in_workspace` there.
+        let workspace =
+            crate::hosted_workspace::HostedWorkspace::for_task(&state, &tenant_ctx, &task).await?;
+        let entry = format_milestone_entry(&request)?;
+        let appended_bytes = entry.len();
+        #[derive(Deserialize)]
+        struct Appended {
+            file: String,
+        }
+        let appended: Appended = workspace
+            .call_json(
+                ah_executor_control_proto::WorkspaceOp::AppendMilestoneEntry {
+                    milestone_id: request.milestone_id.clone(),
+                    entry,
+                },
+            )
+            .await?;
+        return Ok(Json(AppendMilestoneEntryResponse {
+            file: appended.file,
+            milestone_id: request.milestone_id,
+            entry_type: request.entry_type,
+            appended_bytes,
+        }));
+    }
     let workspace = task_workspace(&state.config, &task, &task_id)?;
     let entry = format_milestone_entry(&request)?;
     let appended_bytes = entry.len();
@@ -2486,14 +2685,7 @@ pub async fn append_milestone_entry(
     let milestone_id = request.milestone_id.clone();
     let walk_workspace = workspace.clone();
     let relative_file = tokio::task::spawn_blocking(move || {
-        let file = find_milestone_file(&walk_workspace, &milestone_id)?;
-        insert_milestone_entry(&file, &milestone_id, &entry)?;
-        Ok::<_, ServerError>(
-            file.strip_prefix(&walk_workspace)
-                .unwrap_or(&file)
-                .to_string_lossy()
-                .to_string(),
-        )
+        append_milestone_entry_in_workspace(&walk_workspace, &milestone_id, &entry)
     })
     .await
     .map_err(|err| ServerError::Internal(format!("milestone append task failed: {err}")))??;
@@ -2513,6 +2705,27 @@ pub async fn read_memory(
     Path((task_id, filename)): Path<(String, String)>,
 ) -> ServerResult<Json<MemoryFileResponse>> {
     ensure_sdk_task(&sdk, &task_id)?;
+    if crate::hosted_workspace::served_by_executors(&state) {
+        validate_memory_filename(&filename)?;
+        let workspace = hosted_memory_workspace(&state, &tenant_ctx, &task_id).await?;
+        let file = workspace
+            .read(
+                ah_executor_control_proto::WorkspaceScope::TaskState,
+                &memory_relative_path(&filename),
+                MEMORY_FILE_LIMIT_BYTES,
+            )
+            .await?
+            .ok_or_else(|| ServerError::NotFound(format!("memory file '{filename}' not found")))?;
+        let content = String::from_utf8(file.bytes)
+            .map_err(|err| ServerError::Internal(format!("failed to read memory file: {err}")))?;
+        let size = content.len() as u64;
+        return Ok(Json(MemoryFileResponse {
+            filename,
+            etag: etag_for_bytes(content.as_bytes()),
+            content: Some(content),
+            size,
+        }));
+    }
     let path = memory_file_path(&state, &tenant_ctx, &task_id, &filename).await?;
     let content = tokio::fs::read_to_string(&path).await.map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -2538,6 +2751,26 @@ pub async fn write_memory(
     Json(request): Json<MemoryWriteRequest>,
 ) -> ServerResult<Json<MemoryFileResponse>> {
     ensure_sdk_task(&sdk, &task_id)?;
+    if crate::hosted_workspace::served_by_executors(&state) {
+        validate_memory_filename(&filename)?;
+        let workspace = hosted_memory_workspace(&state, &tenant_ctx, &task_id).await?;
+        enforce_hosted_memory_size(&workspace, &filename, request.content.len() as u64).await?;
+        workspace
+            .write(
+                &memory_relative_path(&filename),
+                request.content.as_bytes(),
+                false,
+                None,
+                MEMORY_FILE_LIMIT_BYTES,
+            )
+            .await?;
+        return Ok(Json(MemoryFileResponse {
+            filename,
+            size: request.content.len() as u64,
+            etag: etag_for_bytes(request.content.as_bytes()),
+            content: None,
+        }));
+    }
     let path = memory_file_path(&state, &tenant_ctx, &task_id, &filename).await?;
     enforce_memory_size(&path, request.content.as_bytes()).await?;
     write_atomic(&path, request.content.as_bytes())
@@ -2559,6 +2792,41 @@ pub async fn append_memory(
     Json(request): Json<MemoryAppendRequest>,
 ) -> ServerResult<Json<MemoryFileResponse>> {
     ensure_sdk_task(&sdk, &task_id)?;
+    if crate::hosted_workspace::served_by_executors(&state) {
+        validate_memory_filename(&filename)?;
+        let workspace = hosted_memory_workspace(&state, &tenant_ctx, &task_id).await?;
+        let relative = memory_relative_path(&filename);
+        let current = workspace
+            .stat(
+                ah_executor_control_proto::WorkspaceScope::TaskState,
+                &relative,
+            )
+            .await?
+            .map(|entry| entry.size)
+            .unwrap_or(0);
+        enforce_hosted_memory_size(&workspace, &filename, current + request.entry.len() as u64)
+            .await?;
+        // The executor appends under its per-file lock, and refuses a result
+        // over the file limit, so two concurrent appends both land.
+        let entry = workspace
+            .write(
+                &relative,
+                request.entry.as_bytes(),
+                true,
+                None,
+                MEMORY_FILE_LIMIT_BYTES,
+            )
+            .await?;
+        let etag = entry.blake3.as_deref().map(|hash| format!("\"{hash}\"")).ok_or_else(|| {
+            ServerError::Internal("the executor returned no content hash".to_string())
+        })?;
+        return Ok(Json(MemoryFileResponse {
+            filename,
+            size: entry.size,
+            etag,
+            content: None,
+        }));
+    }
     let path = memory_file_path(&state, &tenant_ctx, &task_id, &filename).await?;
     let mut bytes = tokio::fs::read(&path).await.unwrap_or_default();
     bytes.extend_from_slice(request.entry.as_bytes());
@@ -2587,14 +2855,56 @@ pub async fn search_memory(
             "memory search query cannot be empty".to_string(),
         ));
     }
-    let memory_dir = memory_dir(&state, &tenant_ctx, &task_id).await?;
     let query = request.query.to_lowercase();
     let query_len = request.query.len();
+    if crate::hosted_workspace::served_by_executors(&state) {
+        let workspace = hosted_memory_workspace(&state, &tenant_ctx, &task_id).await?;
+        let entries = workspace
+            .list(
+                ah_executor_control_proto::WorkspaceScope::TaskState,
+                MEMORY_RELATIVE_DIRECTORY,
+                1,
+                ah_executor_control_proto::workspace::MAX_WORKSPACE_LIST_ENTRIES,
+            )
+            .await?
+            .unwrap_or_default();
+        let mut results = Vec::new();
+        for entry in entries {
+            let Some(filename) = entry.path.rsplit('/').next().map(str::to_string) else {
+                continue;
+            };
+            if entry.kind != ah_executor_control_proto::WorkspaceEntryKind::File
+                || !is_valid_memory_filename(&filename)
+            {
+                continue;
+            }
+            let content = workspace
+                .read(
+                    ah_executor_control_proto::WorkspaceScope::TaskState,
+                    &entry.path,
+                    MEMORY_FILE_LIMIT_BYTES,
+                )
+                .await?
+                .and_then(|file| String::from_utf8(file.bytes).ok())
+                .unwrap_or_default();
+            let lower = content.to_lowercase();
+            let Some(idx) = lower.find(&query) else {
+                continue;
+            };
+            results.push(MemorySearchMatch {
+                filename,
+                snippet: snippet_around(&content, idx, query_len),
+                score: 1.0,
+            });
+        }
+        return Ok(Json(rank_memory_matches(results, request.limit)));
+    }
+    let memory_dir = memory_dir(&state, &tenant_ctx, &task_id).await?;
 
     // Scanning the memory directory and reading every file is multi-step
     // blocking fs I/O. Run it on a blocking thread so the async worker is not
     // stalled.
-    let mut results = tokio::task::spawn_blocking(move || {
+    let results = tokio::task::spawn_blocking(move || {
         let mut results = Vec::new();
         let entries = match std::fs::read_dir(&memory_dir) {
             Ok(entries) => entries,
@@ -2635,6 +2945,15 @@ pub async fn search_memory(
     .await
     .map_err(|err| ServerError::Internal(format!("memory search task failed: {err}")))??;
 
+    Ok(Json(rank_memory_matches(results, request.limit)))
+}
+
+/// Order memory-search matches best first (filename breaks ties) and keep the
+/// requested number (default 5, at most 25).
+fn rank_memory_matches(
+    mut results: Vec<MemorySearchMatch>,
+    limit: Option<usize>,
+) -> MemorySearchResponse {
     results.sort_by(|left, right| {
         right
             .score
@@ -2642,8 +2961,8 @@ pub async fn search_memory(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| left.filename.cmp(&right.filename))
     });
-    results.truncate(request.limit.unwrap_or(5).min(25));
-    Ok(Json(MemorySearchResponse { results }))
+    results.truncate(limit.unwrap_or(5).min(25));
+    MemorySearchResponse { results }
 }
 
 pub async fn send_notification(
@@ -3146,6 +3465,8 @@ async fn record_ask_session(
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
+        // An ask is work done for the task: it sorts with the task's sessions.
+        priority: template.map(|session| session.priority).unwrap_or_default(),
     };
 
     let launch_params = TaskLaunchParamsRecord {
@@ -3258,6 +3579,181 @@ async fn require_tenant_parent_sessions(
     Ok(())
 }
 
+/// The command a hosted sub-session's executor is handed: for an execution
+/// session, the `ExecuteOperation` built from its operation's durable record
+/// and the task's sandbox; otherwise the agent launch.
+///
+/// Its own (boxed) future rather than a branch of [`admit_sub_session`]: the
+/// launch-envelope read and the request building are only reached on a hosted
+/// deployment, and inlined they widened the admission's unoptimized poll frame
+/// for every caller.
+async fn hosted_execute_request(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    session: &Session,
+    prompt: &str,
+    hosted_execution: Option<&(
+        crate::operation_execution::ExecutionTarget,
+        crate::task_operations::StoredOperation,
+    )>,
+) -> ServerResult<ah_executor_control_proto::PullRpcRequest> {
+    let Some((target, stored)) = hosted_execution else {
+        return Ok(crate::hosted_placement::execute_agent_request(
+            &session.id,
+            &session.agent.agent.software.to_string(),
+            &session.agent.model,
+            prompt,
+            Some(session.workspace.mount_path.clone()),
+            Some(session.workspace.snapshot_provider.clone()),
+            Vec::new(),
+        ));
+    };
+    let target = crate::operation_execution::ExecutionTarget {
+        session_id: session.id.clone(),
+        ..target.clone()
+    };
+    let envelope = crate::sub_session_workspace::stored_launch_envelope(
+        state.db.as_ref(),
+        tenant_ctx,
+        task_id,
+    )
+    .await
+    .map_err(ServerError::Internal)?;
+    let execution = crate::operation_execution::remote_request(
+        stored,
+        &target,
+        session.workspace.mount_path.clone(),
+        crate::operation_execution::sandbox_spec(session, envelope.as_ref()),
+    )
+    .map_err(ServerError::Internal)?;
+    Ok(ah_executor_control_proto::PullRpcRequest::ExecuteOperation(
+        execution,
+    ))
+}
+
+/// The operation a hosted execution session runs, read from the operation's
+/// durable record by the server-owned labels the dispatcher set: the target
+/// (its session id still to be assigned) and the stored operation. An
+/// execution session that names no operation, or one that is not a `script`
+/// or `workflow` operation of this task, is refused before anything is
+/// recorded.
+async fn hosted_execution_operation(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: &SpawnSubSessionRequest,
+) -> ServerResult<(
+    crate::operation_execution::ExecutionTarget,
+    crate::task_operations::StoredOperation,
+)> {
+    let labels = &request.server_labels;
+    let operation_id = labels.get(crate::task_operations::OPERATION_LABEL).ok_or_else(|| {
+        ServerError::Internal("an execution session must name its operation".to_string())
+    })?;
+    let attempt = labels
+        .get(crate::task_operations::OPERATION_ATTEMPT_LABEL)
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .ok_or_else(|| {
+            ServerError::Internal("an execution session must name its attempt".to_string())
+        })?;
+    let row = ah_local_db::TaskOperationStore::new(state.db.as_ref(), tenant_ctx)
+        .get(task_id, operation_id)
+        .await
+        .map_err(|err| ServerError::Internal(format!("read operation {operation_id}: {err}")))?
+        .ok_or_else(|| {
+            ServerError::Internal(format!(
+                "execution session names operation {operation_id}, which task {task_id} does \
+                 not have"
+            ))
+        })?;
+    let stored =
+        crate::task_operations::StoredOperation::from_row(row).map_err(ServerError::Internal)?;
+    if !crate::task_operations::is_execution_kind(stored.record.kind) {
+        return Err(ServerError::Internal(format!(
+            "operation {operation_id} of kind {} has no execution",
+            stored.record.kind
+        )));
+    }
+    Ok((
+        crate::operation_execution::ExecutionTarget {
+            session_id: String::new(),
+            operation_id: operation_id.clone(),
+            attempt,
+            task_id: task_id.to_string(),
+            tenant: tenant_ctx.clone(),
+        },
+        stored,
+    ))
+}
+
+/// The `<name>@<digest>` a `workflow` operation's executor must register;
+/// `None` for a script, which any `operations.program` executor runs.
+fn hosted_workflow_pin(stored: &crate::task_operations::StoredOperation) -> Option<String> {
+    if stored.record.kind != ah_rest_api_contract::workflow::OperationKind::Workflow {
+        return None;
+    }
+    let pinned = stored.record.pinned.as_ref()?;
+    Some(ah_executor_control_proto::workflow_pin(
+        &pinned.name,
+        &pinned.digest,
+    ))
+}
+
+/// Where a hosted task's work is placed: the task's team, the principal it is
+/// placed for (the task's owner), its envelope's requirements, and the
+/// executor it already runs on, which `create_sub_session` prefers.
+pub(crate) struct HostedTaskFleet {
+    pub(crate) team: Option<TeamId>,
+    pub(crate) owner_user: Option<String>,
+    pub(crate) task_requires: Vec<ah_domain_types::executor_features::RequiredFeature>,
+    pub(crate) task_executor: Option<String>,
+}
+
+impl HostedTaskFleet {
+    /// The placement query of work with `required_features` in this fleet.
+    pub(crate) fn query<'a>(
+        &'a self,
+        required_features: &'a [ah_domain_types::executor_features::RequiredFeature],
+    ) -> crate::hosted_placement::PlacementQuery<'a> {
+        crate::hosted_placement::PlacementQuery {
+            team: self.team.as_ref().map(TeamId::as_str),
+            required_executor: None,
+            preferred_executor: self.task_executor.as_deref(),
+            required_features,
+            owner_user: self.owner_user.as_deref(),
+        }
+    }
+}
+
+/// Read `task_id`'s [`HostedTaskFleet`] — the same team, principal,
+/// requirements and preferred executor `create_sub_session` places a
+/// sub-session with.
+pub(crate) async fn hosted_task_fleet(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<HostedTaskFleet> {
+    let task = task_record(state, tenant_ctx, task_id).await?;
+    let team = task_team_scope(state, tenant_ctx, task_id).await?;
+    let sessions = task_sessions(state, tenant_ctx, task_id).await?;
+    let task_executor = crate::hosted_placement::task_executor(
+        state,
+        tenant_ctx,
+        &sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>(),
+    )
+    .await?;
+    Ok(HostedTaskFleet {
+        team,
+        owner_user: crate::handlers::executor_enrollment::owner_principal(
+            state.config.deployment_mode,
+            task.created_by_user_id.as_deref(),
+        ),
+        task_requires: state.placements.task_requires(task_id),
+        task_executor,
+    })
+}
+
 async fn task_team_scope(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -3320,12 +3816,12 @@ pub(crate) async fn task_record(
 /// milestones) lives in: the task's workspace on THIS server.
 ///
 /// In a hosted deployment that workspace is a tenant-chosen path on the
-/// organization's executor, so the server-side copy at that path is a shadow
-/// no agent writes, and two organizations naming one path shared it. The
-/// task-state routes therefore refuse with `501` there, after the caller and
-/// the task are authorized, until they read the session's real workspace on
-/// its executor
-/// (`issues/2026-10-12-hosted-task-state-is-kept-at-a-tenant-chosen-path-on-the-server.org`).
+/// organization's executor, so a server-side copy at that path would be a
+/// shadow no agent writes, which two organizations naming one path would share
+/// (measured before Batch P1). The task-state routes there read and write the
+/// task's real workspace on its executor instead ([`TaskStateFile::Hosted`],
+/// [`crate::hosted_workspace`]); this refuses with `501` if a hosted path ever
+/// reaches it, as a backstop.
 pub(crate) fn task_workspace(
     config: &crate::config::ServerConfig,
     task: &ah_local_db::TaskRecord,
@@ -3484,17 +3980,110 @@ fn default_runtime() -> RuntimeConfig {
 }
 
 pub(crate) fn validate_sub_session_role(role: &str) -> ServerResult<()> {
-    match role {
-        "implementation" | "coordinator" | "reviewer" | "supervisor" | "research" | "planning"
-        | "synthesizer" => Ok(()),
-        _ => Err(ServerError::BadRequest(format!(
+    if ah_rest_api_contract::workflow::SUB_SESSION_ROLES.contains(&role) {
+        Ok(())
+    } else {
+        Err(ServerError::BadRequest(format!(
             "unsupported SDK sub-session role '{role}'"
-        ))),
+        )))
     }
 }
 
 fn loop_state_file(workspace: &FsPath) -> PathBuf {
     workspace.join(".ah").join("loop-state").join("loop-state.json")
+}
+
+/// The loop state, relative to the task's workspace.
+const LOOP_STATE_RELATIVE_PATH: &str = ".ah/loop-state/loop-state.json";
+/// The task graph, relative to the task's workspace.
+const GRAPH_RELATIVE_PATH: &str = ".ah/graph/graph.json";
+/// The memory directory, relative to the task's workspace.
+const MEMORY_RELATIVE_DIRECTORY: &str = ".ah/memory";
+
+/// Where one of a task's `.ah/` files is.
+///
+/// A task's `.ah/` state is workspace files that agents inside its sessions
+/// edit directly (`specs/Agent-Memory.md`). Locally the workspace is on this
+/// server. In a hosted deployment it is on the task's executor, and the file is
+/// read and written there (`specs/Hosted-Tenant-Isolation.md` §"The server's
+/// own filesystem"); the server never touches a path of its own for it.
+enum TaskStateFile {
+    /// On this server's disk.
+    Local(PathBuf),
+    /// In the task's workspace on its executor.
+    Hosted(HostedTaskStateFile),
+}
+
+/// A task-state file on the task's executor.
+struct HostedTaskStateFile {
+    workspace: crate::hosted_workspace::HostedWorkspace,
+    /// Relative to the task's workspace (below `.ah/`).
+    path: String,
+    /// The in-process serialization key: per organization, task and file.
+    /// Never a path that exists anywhere; the executor's compare-and-set is
+    /// what makes concurrent writers on other replicas safe.
+    lock_key: PathBuf,
+}
+
+impl TaskStateFile {
+    /// The key [`loop_state_lock`] serializes this file's writers by.
+    fn lock_key(&self) -> &FsPath {
+        match self {
+            TaskStateFile::Local(path) => path,
+            TaskStateFile::Hosted(hosted) => &hosted.lock_key,
+        }
+    }
+}
+
+/// The task-state file `relative` of a hosted `task`, on the task's executor.
+async fn hosted_task_state_file(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task: &ah_local_db::TaskRecord,
+    relative: &str,
+) -> ServerResult<TaskStateFile> {
+    let workspace =
+        crate::hosted_workspace::HostedWorkspace::for_task(state, tenant_ctx, task).await?;
+    Ok(TaskStateFile::Hosted(HostedTaskStateFile {
+        workspace,
+        path: relative.to_string(),
+        lock_key: PathBuf::from(format!(
+            "hosted-task-state:{}:{}:{relative}",
+            tenant_ctx.org_id().as_str(),
+            task.id.0
+        )),
+    }))
+}
+
+/// A hosted task-state file's content (`None` when absent) and what a
+/// compare-and-set write of it must expect.
+async fn read_hosted_task_state(
+    hosted: &HostedTaskStateFile,
+) -> ServerResult<(
+    Option<Vec<u8>>,
+    ah_executor_control_proto::WorkspaceExpectation,
+)> {
+    let file = hosted
+        .workspace
+        .read(
+            ah_executor_control_proto::WorkspaceScope::TaskState,
+            &hosted.path,
+            ah_executor_control_proto::workspace::MAX_WORKSPACE_READ_BYTES,
+        )
+        .await?;
+    Ok(match file {
+        Some(file) => {
+            let hash = blake3::hash(&file.bytes).to_hex().to_string();
+            (
+                Some(file.bytes),
+                ah_executor_control_proto::WorkspaceExpectation::Blake3 { hash },
+            )
+        }
+        None => (
+            None,
+            ah_executor_control_proto::WorkspaceExpectation::Absent,
+        ),
+    })
 }
 
 /// The lock that serializes admission against a task's spend ceiling.
@@ -3773,13 +4362,32 @@ async fn loop_state_path(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
-) -> ServerResult<PathBuf> {
+) -> ServerResult<TaskStateFile> {
     let task = task_record(state, tenant_ctx, task_id).await?;
-    Ok(loop_state_file(&task_workspace(
+    if crate::hosted_workspace::served_by_executors(state) {
+        return hosted_task_state_file(state, tenant_ctx, &task, LOOP_STATE_RELATIVE_PATH).await;
+    }
+    Ok(TaskStateFile::Local(loop_state_file(&task_workspace(
         &state.config,
         &task,
         task_id,
-    )?))
+    )?)))
+}
+
+/// A hosted task's loop state: the document (`{}` when absent), its ETag, and
+/// what a compare-and-set write of it must expect.
+async fn read_hosted_loop_state(
+    hosted: &HostedTaskStateFile,
+) -> ServerResult<(
+    Value,
+    String,
+    ah_executor_control_proto::WorkspaceExpectation,
+)> {
+    let (bytes, expectation) = read_hosted_task_state(hosted).await?;
+    let bytes = bytes.unwrap_or_else(|| b"{}".to_vec());
+    let state_json = serde_json::from_slice(&bytes)
+        .map_err(|err| ServerError::BadRequest(format!("loop-state is not valid JSON: {err}")))?;
+    Ok((state_json, etag_for_bytes(&bytes), expectation))
 }
 
 async fn read_loop_state_file(path: &FsPath) -> ServerResult<(Value, String)> {
@@ -3836,6 +4444,23 @@ fn validate_milestone_entry_type(entry_type: &str) -> ServerResult<()> {
             "unsupported milestone entry type '{entry_type}'"
         ))),
     }
+}
+
+/// Insert `entry` under `milestone_id` in the milestone file of the workspace
+/// at `workspace` on this machine, and return that file relative to the
+/// workspace: the blocking body of [`append_milestone_entry`].
+///
+/// A local server runs it on its own workspace; a hosted executor runs it on
+/// the task's workspace on its disk
+/// ([`ah_executor_control_proto::WorkspaceOp::AppendMilestoneEntry`]).
+pub fn append_milestone_entry_in_workspace(
+    workspace: &FsPath,
+    milestone_id: &str,
+    entry: &str,
+) -> ServerResult<String> {
+    let file = find_milestone_file(workspace, milestone_id)?;
+    insert_milestone_entry(&file, milestone_id, entry)?;
+    Ok(file.strip_prefix(workspace).unwrap_or(&file).to_string_lossy().to_string())
 }
 
 fn find_milestone_file(workspace: &FsPath, milestone_id: &str) -> ServerResult<PathBuf> {
@@ -3953,18 +4578,79 @@ async fn memory_dir(
     Ok(task_workspace(&state.config, &task, task_id)?.join(".ah").join("memory"))
 }
 
+/// The task's workspace on its executor, for its memory files (a hosted
+/// deployment).
+async fn hosted_memory_workspace(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<crate::hosted_workspace::HostedWorkspace> {
+    let task = task_record(state, tenant_ctx, task_id).await?;
+    crate::hosted_workspace::HostedWorkspace::for_task(state, tenant_ctx, &task).await
+}
+
+/// The relative path of a memory file in the task's workspace.
+fn memory_relative_path(filename: &str) -> String {
+    format!("{MEMORY_RELATIVE_DIRECTORY}/{filename}")
+}
+
+/// [`enforce_memory_size`] for a memory file on the task's executor: the file
+/// limit for `new_size`, and the workspace limit counting every other memory
+/// file the executor lists.
+async fn enforce_hosted_memory_size(
+    workspace: &crate::hosted_workspace::HostedWorkspace,
+    filename: &str,
+    new_size: u64,
+) -> ServerResult<()> {
+    if new_size > MEMORY_FILE_LIMIT_BYTES {
+        return Err(ServerError::PayloadTooLarge(format!(
+            "memory file exceeds {} bytes",
+            MEMORY_FILE_LIMIT_BYTES
+        )));
+    }
+    let exclude = memory_relative_path(filename);
+    let total_without_current: u64 = workspace
+        .list(
+            ah_executor_control_proto::WorkspaceScope::TaskState,
+            MEMORY_RELATIVE_DIRECTORY,
+            1,
+            ah_executor_control_proto::workspace::MAX_WORKSPACE_LIST_ENTRIES,
+        )
+        .await?
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| {
+            entry.kind == ah_executor_control_proto::WorkspaceEntryKind::File
+                && entry.path != exclude
+        })
+        .map(|entry| entry.size)
+        .sum();
+    if total_without_current + new_size > MEMORY_WORKSPACE_LIMIT_BYTES {
+        return Err(ServerError::PayloadTooLarge(format!(
+            "memory workspace exceeds {} bytes",
+            MEMORY_WORKSPACE_LIMIT_BYTES
+        )));
+    }
+    Ok(())
+}
+
 async fn memory_file_path(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
     filename: &str,
 ) -> ServerResult<PathBuf> {
+    validate_memory_filename(filename)?;
+    Ok(memory_dir(state, tenant_ctx, task_id).await?.join(filename))
+}
+
+fn validate_memory_filename(filename: &str) -> ServerResult<()> {
     if !is_valid_memory_filename(filename) {
         return Err(ServerError::BadRequest(format!(
             "memory filename '{filename}' must match ^[a-z0-9][a-z0-9-]{{0,62}}\\.md$"
         )));
     }
-    Ok(memory_dir(state, tenant_ctx, task_id).await?.join(filename))
+    Ok(())
 }
 
 fn is_valid_memory_filename(filename: &str) -> bool {
@@ -4071,6 +4757,7 @@ mod tests {
     /// what left the field unused in practice, so every phase ran the default
     /// agent whatever the operator asked for.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sub_session_may_name_its_agent_by_name_or_by_full_choice() {
         let by_name: SubSessionAgent =
             serde_json::from_value(serde_json::json!("codex")).expect("a bare name deserializes");
@@ -4102,6 +4789,7 @@ mod tests {
     /// `{"agent": "gemini"}` inherited Claude's `sonnet` and launched Gemini
     /// against a model no Gemini deployment serves.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_deployment_default_agent_is_what_an_unnamed_sub_session_falls_back_to() {
         let execution = crate::config::ExecutionConfig {
             default_agent: Some("codex".to_string()),
@@ -4124,6 +4812,7 @@ mod tests {
     /// A configured name this build does not know does not take the server
     /// down with it: the documented fallback still answers.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_configured_default_agent_falls_back_rather_than_failing() {
         let execution = crate::config::ExecutionConfig {
             default_agent: Some("not-an-agent".to_string()),
@@ -4151,6 +4840,7 @@ mod tests {
     /// a configured name is honoured, an empty one is not a name, and an absent
     /// one is `None` so the request can be refused instead of guessed at.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_deployment_that_configured_no_default_agent_has_none_to_substitute() {
         let unconfigured = crate::config::ExecutionConfig::default();
         assert!(
@@ -4201,6 +4891,7 @@ mod tests {
     /// answered by something it did not ask for, and nothing in the response
     /// says so. `resolve` returns `None` so the handler can answer 400.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sub_session_naming_an_unknown_agent_does_not_fall_back_to_the_default() {
         let unknown = SubSessionAgent::Name("not-an-agent".to_string());
         assert!(
@@ -4210,6 +4901,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn memory_filename_defense_matches_sdk_spec() {
         assert!(is_valid_memory_filename("decisions.md"));
         assert!(is_valid_memory_filename("m19-notes.md"));
@@ -4221,6 +4913,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn snippet_is_bounded() {
         let snippet = snippet_around("alpha beta gamma delta", 6, 4);
         assert!(snippet.contains("beta"));
@@ -4228,6 +4921,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sdk_sub_session_preserves_task_team_and_rejects_cross_team_parent() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -4460,6 +5154,7 @@ mod tests {
     /// defines, because a future author adding a gate would most plausibly write
     /// an allowlist and this test must fail for that too.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn submit_result_is_not_role_gated() {
         let task_id = "sdk-structured-result-roles";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -4508,6 +5203,7 @@ mod tests {
     /// What DOES bound `submitResult`: the session must belong to the token's
     /// own task. This is the check a role gate would have been a poor proxy for.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn submit_result_refuses_a_session_from_another_task() {
         let task_id = "sdk-structured-result-own-task";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -4561,6 +5257,7 @@ mod tests {
     /// MANUFACTURE the verdict it is about to read — the same failure the
     /// milestone exists to close, arriving by a shorter route.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_spawner_cannot_pre_write_its_child_result() {
         let task_id = "sdk-structured-result-no-preseed";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -4680,6 +5377,7 @@ mod tests {
     /// checkout starts on, and says the workspace is still being provisioned —
     /// the executor writes where it is once it exists.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_sub_session_can_ask_for_a_workspace_of_its_own() {
         let task_id = "sdk-sub-session-own-workspace";
         let (state, tenant, _root, repo) = workspace_fixture(task_id).await;
@@ -4727,6 +5425,7 @@ mod tests {
     /// `workspace` one with its cleanup token — so a request naming both is
     /// ambiguous about which lifecycle applies, and no session row is written.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn working_copy_and_workspace_are_mutually_exclusive() {
         let task_id = "sdk-sub-session-working-copy-and-workspace";
         let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
@@ -4751,6 +5450,7 @@ mod tests {
     /// task's own repository — and nothing else. A task-scoped token must not
     /// be able to start an agent anywhere on the host.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_named_workspace_must_be_a_worktree_of_the_tasks_repository() {
         let task_id = "sdk-sub-session-named-workspace";
         let (state, tenant, root, repo) = workspace_fixture(task_id).await;
@@ -4806,6 +5506,7 @@ mod tests {
     /// A continuation may work in a sibling's tree only once the sibling has
     /// one, and only a sibling of the same task.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_continuation_works_only_in_a_ready_sibling_tree() {
         let task_id = "sdk-sub-session-same-as";
         let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
@@ -4834,6 +5535,7 @@ mod tests {
     /// named session is looked up, so the field cannot be used to probe which
     /// session ids exist.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn same_as_does_not_reveal_whether_a_foreign_session_exists() {
         let task_id = "sdk-sub-session-same-as-oracle";
         let other_task = "sdk-sub-session-same-as-oracle-other";
@@ -4886,6 +5588,7 @@ mod tests {
     /// workspace label itself. A spawn that names no slot still gets every
     /// task-wide flag: the envelope applies to every sub-session of the task.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_flags_come_from_the_tasks_envelope_never_the_spawn() {
         let task_id = "sdk-sub-session-launch-envelope";
         let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
@@ -5001,6 +5704,7 @@ mod tests {
 
     /// A schema nobody can evaluate is refused where the CALLER declared it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_sub_session_cannot_declare_an_uncompilable_schema() {
         let task_id = "sdk-structured-result-bad-schema";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5060,6 +5764,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_sub_session_handler_persists_parentage_and_depth() {
         let task_id = "sdk-parentage-depth";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5147,18 +5852,22 @@ mod tests {
     }
 
     /// A hosted deployment that places sessions on the organization's own
-    /// executors refuses an operation's EXECUTION session (`script`/`workflow`)
-    /// with `501`, before anything is recorded: the executor protocol can only
-    /// run an agent, so a placed execution session would run as one
-    /// (`issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org`).
-    /// The operation API does not offer these kinds there; this pins the
-    /// refusal in `create_sub_session` itself, which every admission path —
-    /// the operation dispatcher included — goes through.
+    /// executors builds an execution session's `ExecuteOperation` from its
+    /// operation's durable record, read through the server-owned labels the
+    /// operation dispatcher sets. An execution session that names no
+    /// operation, no attempt, or an operation its task does not have is
+    /// refused in `create_sub_session` itself — which every admission path
+    /// goes through — before any session row or launch parameters exist, so
+    /// nothing can ever be placed on an executor as an execution without the
+    /// pinned program it must run. (The real hosted boot with an executor
+    /// running both kinds is `hosted_operations_run_scripts_and_workflows_on_the_orgs_executor`
+    /// in `tests/hosted_boot_pg.rs`.)
     ///
     /// @tag ah-rest-server
     /// @spec specs/Graph-Workflows.md
     #[tokio::test]
-    async fn a_hosted_org_executor_deployment_refuses_execution_sessions_before_recording() {
+    #[serial_test::parallel(env)]
+    async fn a_hosted_execution_session_must_name_an_operation_of_its_task() {
         let task_id = "sdk-hosted-execution-refused";
         let (mut state, tenant) = structured_result_fixture(task_id).await;
         state.config.deployment_mode = DeploymentMode::MultiTenant;
@@ -5183,22 +5892,44 @@ mod tests {
         let recorded = || async { (count("sessions").await, count("task_launch_params").await) };
         let before = recorded().await;
 
+        let unknown_operation = "op_0123456789abcdef0123456789abcdef".to_string();
         for role in EXECUTION_ROLES {
-            let mut request = spawn_request(None, &format!("run the pinned {role}"));
-            request.role = (*role).to_string();
-            request.execution_role = Some(*role);
-            let error = create_sub_session(&state, &tenant, task_id, request)
-                .await
-                .expect_err("a hosted execution session must be refused");
-            assert!(
-                matches!(error, ServerError::NotImplemented(_)),
-                "a '{role}' execution session must be refused as not implemented, got {error:?}"
-            );
-            assert_eq!(
-                error.into_response().status(),
-                StatusCode::NOT_IMPLEMENTED,
-                "the '{role}' refusal must be served as 501"
-            );
+            for (labels, refusal) in [
+                (HashMap::new(), "must name its operation"),
+                (
+                    HashMap::from([(
+                        crate::task_operations::OPERATION_LABEL.to_string(),
+                        unknown_operation.clone(),
+                    )]),
+                    "must name its attempt",
+                ),
+                (
+                    HashMap::from([
+                        (
+                            crate::task_operations::OPERATION_LABEL.to_string(),
+                            unknown_operation.clone(),
+                        ),
+                        (
+                            crate::task_operations::OPERATION_ATTEMPT_LABEL.to_string(),
+                            "1".to_string(),
+                        ),
+                    ]),
+                    "does not have",
+                ),
+            ] {
+                let mut request = spawn_request(None, &format!("run the pinned {role}"));
+                request.role = (*role).to_string();
+                request.execution_role = Some(*role);
+                request.server_labels = labels;
+                let error = create_sub_session(&state, &tenant, task_id, request)
+                    .await
+                    .expect_err("a hosted execution session without its operation is refused");
+                assert!(
+                    matches!(&error, ServerError::Internal(detail) if detail.contains(refusal)),
+                    "a '{role}' execution session: expected a refusal containing '{refusal}', \
+                     got {error:?}"
+                );
+            }
         }
 
         assert_eq!(
@@ -5226,6 +5957,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_continuation_inherits_its_predecessors_workspace_only_after_its_turn() {
         let task_id = "sdk-inherit-workspace";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5416,6 +6148,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_compaction_prompt_is_named_for_what_the_handler_does_with_it() {
         /// Long enough that a summarising or truncating implementation could
         /// not return it unchanged by accident.

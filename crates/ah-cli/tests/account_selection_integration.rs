@@ -17,7 +17,9 @@
 //!
 //! Each test creates unique log files per AGENTS guidelines.
 
+use ah_credentials::account_limits::WindowKind;
 use ah_credentials::{
+    InMemoryLimitSnapshots,
     config::{CredentialsConfig, SelectionStrategy},
     rotation::{RotationState, load_rotation_state, save_rotation_state},
     storage::save_registry,
@@ -29,6 +31,20 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
 use tracing::warn;
+
+/// Seed `reading` as the weekly and rolling 5-hour usage windows of `account`
+/// (Account Limits Dashboard AL9: selection reads per-window values; one
+/// merged `accounts.toml` snapshot fed both before, so the expected choices
+/// are unchanged).
+fn seed_both_windows(
+    limits: &mut InMemoryLimitSnapshots,
+    account: &Account,
+    reading: RateLimitInfo,
+) {
+    for kind in [WindowKind::Weekly, WindowKind::Rolling5h] {
+        limits.insert(account.agent, &account.name, kind, "", reading.clone());
+    }
+}
 
 /// Counter for generating unique log file names.
 static LOG_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -67,6 +83,7 @@ fn config_for(home: &TempDir) -> CredentialsConfig {
         selection_strategy: SelectionStrategy::Default,
         proxy_auto_switch: false,
         codex: Default::default(),
+        entitlement: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }
@@ -82,6 +99,7 @@ fn config_with_strategy(home: &TempDir, strategy: SelectionStrategy) -> Credenti
         selection_strategy: strategy,
         proxy_auto_switch: false,
         codex: Default::default(),
+        entitlement: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }
@@ -688,6 +706,7 @@ fn round_robin_selection_cycles_through_accounts() -> Result<(), Box<dyn std::er
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
+        let limits = InMemoryLimitSnapshots::new();
         // Ensure storage directory exists
         let storage_dir = cfg.storage_dir().unwrap();
         std::fs::create_dir_all(&storage_dir).unwrap();
@@ -700,19 +719,27 @@ fn round_robin_selection_cycles_through_accounts() -> Result<(), Box<dyn std::er
         ];
 
         // First selection should be account-a (index 0)
-        let sel1 = select_credential(&cfg, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let sel1 = select_credential(&cfg, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert_eq!(sel1.account.name, "account-a", "First should be account-a");
 
         // Second selection should be account-b (index 1)
-        let sel2 = select_credential(&cfg, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let sel2 = select_credential(&cfg, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert_eq!(sel2.account.name, "account-b", "Second should be account-b");
 
         // Third selection should be account-c (index 2)
-        let sel3 = select_credential(&cfg, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let sel3 = select_credential(&cfg, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert_eq!(sel3.account.name, "account-c", "Third should be account-c");
 
         // Fourth selection should wrap to account-a (index 0)
-        let sel4 = select_credential(&cfg, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let sel4 = select_credential(&cfg, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
         assert_eq!(
             sel4.account.name, "account-a",
             "Fourth should wrap to account-a"
@@ -738,42 +765,57 @@ fn highest_limit_selection_picks_most_remaining() -> Result<(), Box<dyn std::err
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
+        let mut limits = InMemoryLimitSnapshots::new();
         // Ensure storage directory exists
         let storage_dir = cfg.storage_dir().unwrap();
         std::fs::create_dir_all(&storage_dir).unwrap();
 
         // Create accounts with different remaining quotas
-        let mut low_quota = Account::new("low-quota".to_string(), AgentSoftware::Codex);
-        low_quota.telemetry.rate_limits = Some(RateLimitInfo {
-            requests_limit: Some(1000),
-            requests_remaining: Some(100),
-            reset_at: None,
-            usage_percent: Some(90),
-            ..RateLimitInfo::default()
-        });
+        let low_quota = Account::new("low-quota".to_string(), AgentSoftware::Codex);
+        seed_both_windows(
+            &mut limits,
+            &low_quota,
+            RateLimitInfo {
+                requests_limit: Some(1000),
+                requests_remaining: Some(100),
+                reset_at: None,
+                usage_percent: Some(90),
+                ..RateLimitInfo::default()
+            },
+        );
 
-        let mut high_quota = Account::new("high-quota".to_string(), AgentSoftware::Codex);
-        high_quota.telemetry.rate_limits = Some(RateLimitInfo {
-            requests_limit: Some(1000),
-            requests_remaining: Some(900),
-            reset_at: None,
-            usage_percent: Some(10),
-            ..RateLimitInfo::default()
-        });
+        let high_quota = Account::new("high-quota".to_string(), AgentSoftware::Codex);
+        seed_both_windows(
+            &mut limits,
+            &high_quota,
+            RateLimitInfo {
+                requests_limit: Some(1000),
+                requests_remaining: Some(900),
+                reset_at: None,
+                usage_percent: Some(10),
+                ..RateLimitInfo::default()
+            },
+        );
 
-        let mut mid_quota = Account::new("mid-quota".to_string(), AgentSoftware::Codex);
-        mid_quota.telemetry.rate_limits = Some(RateLimitInfo {
-            requests_limit: Some(1000),
-            requests_remaining: Some(500),
-            reset_at: None,
-            usage_percent: Some(50),
-            ..RateLimitInfo::default()
-        });
+        let mid_quota = Account::new("mid-quota".to_string(), AgentSoftware::Codex);
+        seed_both_windows(
+            &mut limits,
+            &mid_quota,
+            RateLimitInfo {
+                requests_limit: Some(1000),
+                requests_remaining: Some(500),
+                reset_at: None,
+                usage_percent: Some(50),
+                ..RateLimitInfo::default()
+            },
+        );
 
         let accounts = vec![low_quota, high_quota, mid_quota];
 
         // Should pick high-quota account
-        let selection = select_credential(&cfg, &AgentSoftware::Codex, &accounts).await.unwrap();
+        let selection = select_credential(&cfg, &AgentSoftware::Codex, &accounts, &limits)
+            .await
+            .unwrap();
 
         assert_eq!(
             selection.account.name, "high-quota",
@@ -805,37 +847,48 @@ fn highest_limit_tie_breaks_by_lru() -> Result<(), Box<dyn std::error::Error>> {
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
+        let mut limits = InMemoryLimitSnapshots::new();
         // Ensure storage directory exists
         let storage_dir = cfg.storage_dir().unwrap();
         std::fs::create_dir_all(&storage_dir).unwrap();
 
         // Create accounts with equal quotas but different last_used times
         let mut recently_used = Account::new("recently-used".to_string(), AgentSoftware::Claude);
-        recently_used.telemetry.rate_limits = Some(RateLimitInfo {
-            requests_limit: Some(1000),
-            requests_remaining: Some(500),
-            reset_at: None,
-            usage_percent: None,
-            ..RateLimitInfo::default()
-        });
+        seed_both_windows(
+            &mut limits,
+            &recently_used,
+            RateLimitInfo {
+                requests_limit: Some(1000),
+                requests_remaining: Some(500),
+                reset_at: None,
+                usage_percent: None,
+                ..RateLimitInfo::default()
+            },
+        );
         recently_used.last_used = Utc::now();
         recently_used.created = recently_used.last_used - chrono::Duration::hours(1);
 
         let mut older_used = Account::new("older-used".to_string(), AgentSoftware::Claude);
-        older_used.telemetry.rate_limits = Some(RateLimitInfo {
-            requests_limit: Some(1000),
-            requests_remaining: Some(500), // Same quota
-            reset_at: None,
-            usage_percent: None,
-            ..RateLimitInfo::default()
-        });
+        seed_both_windows(
+            &mut limits,
+            &older_used,
+            RateLimitInfo {
+                requests_limit: Some(1000),
+                requests_remaining: Some(500), // Same quota
+                reset_at: None,
+                usage_percent: None,
+                ..RateLimitInfo::default()
+            },
+        );
         older_used.last_used = Utc::now() - chrono::Duration::days(1);
         older_used.created = older_used.last_used - chrono::Duration::hours(1);
 
         let accounts = vec![recently_used, older_used];
 
         // Should pick older-used account (least recently used wins tie-break)
-        let selection = select_credential(&cfg, &AgentSoftware::Claude, &accounts).await.unwrap();
+        let selection = select_credential(&cfg, &AgentSoftware::Claude, &accounts, &limits)
+            .await
+            .unwrap();
 
         assert_eq!(
             selection.account.name, "older-used",
@@ -862,6 +915,7 @@ fn highest_limit_fallback_to_round_robin() -> Result<(), Box<dyn std::error::Err
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
+        let limits = InMemoryLimitSnapshots::new();
         // Ensure storage directory exists
         let storage_dir = cfg.storage_dir().unwrap();
         std::fs::create_dir_all(&storage_dir).unwrap();
@@ -873,7 +927,9 @@ fn highest_limit_fallback_to_round_robin() -> Result<(), Box<dyn std::error::Err
         ];
 
         // Should fallback to round-robin
-        let selection = select_credential(&cfg, &AgentSoftware::Codex, &accounts).await.unwrap();
+        let selection = select_credential(&cfg, &AgentSoftware::Codex, &accounts, &limits)
+            .await
+            .unwrap();
 
         // Verify fallback reason
         match selection.reason {

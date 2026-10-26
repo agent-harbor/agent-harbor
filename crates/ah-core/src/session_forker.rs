@@ -606,6 +606,16 @@ impl AgentLaunchConfig {
                         // session writer/fork registration exists yet. Do not
                         // invent a file-path resume spelling here.
                     }
+                    AgentType::Cursor => {
+                        // Cursor sessions are read (`cursor_session`), but
+                        // there is no Cursor session writer to resume from.
+                    }
+                    AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
+                        // IDE chat stores Agent Harbor reads
+                        // (`copilot_chat_session`, the Windsurf Cascade
+                        // trajectories, `zed_session`) but has no writer
+                        // for: there is no CLI to resume them with.
+                    }
                     AgentType::Grok => {
                         if let Some(target) = resume_target {
                             args.push("--resume".to_string());
@@ -908,6 +918,9 @@ pub fn resolve_fork_account_affinity(
         effective_allowed_providers: providers,
         effective_allowed_accounts: accounts,
         history_exposed_repositories: history,
+        // SDS7: the parent's data-source governing set travels with its
+        // transcript; `parent.permits` above already filtered by it.
+        governing_data_sources: parent.governing_data_sources.clone(),
     };
 
     let provider_of = |account: &ah_credentials::routing::ConfiguredAccount| {
@@ -1030,6 +1043,28 @@ pub fn agent_restore_support(agent: &AgentType) -> AgentRestoreSupport {
         AgentType::Copilot => AgentRestoreSupport::Stateless {
             reason: "Agent Harbor has no Copilot session writer to produce a session for \
                      copilot --resume",
+        },
+        // `cursor-agent --resume <id>` reads its own `chats/<md5>/<id>/store.db`,
+        // which Agent Harbor reads but does not write.
+        AgentType::Cursor => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Cursor session writer to produce a store for \
+                     cursor-agent --resume",
+        },
+        // VS Code reopens a Copilot Chat session from its own
+        // `chatSessions/<id>.json[l]`, and Windsurf a Cascade from its sealed
+        // `cascade/<id>.pb`; Agent Harbor reads both and writes neither.
+        AgentType::CopilotChat => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no VS Code Copilot Chat session writer; chat sessions \
+                     are reopened in VS Code",
+        },
+        AgentType::Windsurf => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Windsurf Cascade writer; Cascade conversations are \
+                     reopened in Windsurf",
+        },
+        // Zed reopens a thread from its own `threads.db`; Agent Harbor reads
+        // it and writes none.
+        AgentType::Zed => AgentRestoreSupport::Stateless {
+            reason: "Agent Harbor has no Zed thread writer; agent threads are reopened in Zed",
         },
     }
 }
@@ -1768,10 +1803,16 @@ impl SessionForker {
                 // first launch). The filename MUST be exactly `opencode.db`.
                 //
                 // Keep in sync with `ah_agents::opencode_session::OpenCodeSessionWriter`:
-                // `file_extension()` == "db" and `storage_pattern()` ==
-                // `~/.local/share/opencode`. See the Goose note above for why these
-                // are mirrored rather than derived from the writer trait.
-                base.join(".local").join("share").join("opencode").join("opencode.db")
+                // `file_extension()` == "db" and `storage_pattern()` == OpenCode's
+                // data dir. The fork is written in the workspace's spelling of a
+                // home, at the home-relative default of `crate::agent_paths`
+                // (OpenCode's data dir when `XDG_DATA_HOME` is unset, on every
+                // platform); the launcher then hands it to `opencode import`
+                // (`ah_agents::resumed_session`), which takes it into the store
+                // of the home the agent runs with. See the Goose note above for
+                // why the stem is mirrored rather than derived from the writer
+                // trait.
+                base.join(crate::agent_paths::opencode_data_dir_relative()).join("opencode.db")
             }
             AgentType::Grok => {
                 let session_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
@@ -1815,6 +1856,12 @@ impl SessionForker {
             }
             AgentType::Copilot => {
                 return Err(ForkError::UnsupportedAgent(AgentType::Copilot));
+            }
+            AgentType::Cursor => {
+                return Err(ForkError::UnsupportedAgent(AgentType::Cursor));
+            }
+            AgentType::CopilotChat | AgentType::Windsurf | AgentType::Zed => {
+                return Err(ForkError::UnsupportedAgent(agent_type.clone()));
             }
             AgentType::AntiGravity => {
                 // A fork materializes in agy's transcript layout,
@@ -2336,6 +2383,7 @@ mod tests {
     /// 2. The returned workspace is used for session file generation
     /// 3. The workspace mode is CowOverlay for forking
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_forker_creates_branch_workspace() {
         // Setup
         let workspace = create_test_workspace();
@@ -2388,6 +2436,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn zfs_session_fork_without_durable_brancher_fails_closed() {
         let mut log = TestLog::new("zfs_session_fork_without_durable_brancher_fails_closed");
         let provider = Arc::new(
@@ -2429,6 +2478,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_workspace_brancher_bypasses_raw_provider_allocation() {
         let mut log = TestLog::new("durable_workspace_brancher_bypasses_raw_provider_allocation");
         let workspace = create_test_workspace();
@@ -2498,6 +2548,7 @@ mod tests {
     /// 1. The session writer's `generate_session_file` is called with the correct event index
     /// 2. Events after the fork point are not included
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_forker_trims_session_file() {
         // Setup
         let workspace = create_test_workspace();
@@ -2559,6 +2610,7 @@ mod tests {
     /// 1. The session writer's `inject_message` is called with the user's message
     /// 2. The injected message appears in the final session content
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_forker_injects_message() {
         // Setup
         let workspace = create_test_workspace();
@@ -2611,6 +2663,7 @@ mod tests {
     /// does not act on a trailing user turn in its session, and a turn both in
     /// the file and in the prompt would be taken twice.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn queued_resume_messages_are_injected_as_distinct_ordered_turns() {
         let mut log = TestLog::new("queued_resume_messages_are_distinct");
         let temp = tempfile::tempdir().expect("create unique fork workspace");
@@ -2672,6 +2725,7 @@ mod tests {
     /// A history-only continuation (nothing queued) injects nothing and is
     /// launched without a prompt.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_resume_with_nothing_queued_has_no_launch_prompt() {
         let provider = Arc::new(MockSnapshotProvider::new(create_test_workspace()));
         let mut forker = SessionForker::new(provider);
@@ -2702,6 +2756,7 @@ mod tests {
     ///
     /// Verifies each agent type gets the expected session file path within the workspace.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_forker_compute_session_path() {
         let workspace = create_test_workspace();
         let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
@@ -2827,6 +2882,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_fork_uses_uuid_resume_and_session_directory_layout() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let workspace_path = temp_dir.path().join("fork workspace");
@@ -2960,6 +3016,7 @@ mod tests {
     /// Linux, so a fix that folded everywhere case-insensitive (or everywhere,
     /// full stop) would break the "the mixed case survives" assertion here.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn gemini_registry_key_is_the_spelling_gemini_looks_up() {
         let mut log = TestLog::new("gemini_registry_key_is_the_spelling_gemini_looks_up");
         let temp_dir = tempfile::tempdir().expect("tempdir");
@@ -3066,6 +3123,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn gemini_fork_registers_native_session_and_resumes_by_id() {
         let mut log = TestLog::new("gemini_fork_registers_native_session_and_resumes_by_id");
         let temp_dir = tempfile::tempdir().expect("tempdir");
@@ -3183,6 +3241,7 @@ mod tests {
     /// 1. ForkError::UnsupportedAgent is returned when no writer is registered
     /// 2. The error contains the agent type information
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_fork_error_unsupported_agent() {
         // Setup - forker with NO registered writers
         let workspace = create_test_workspace();
@@ -3228,6 +3287,7 @@ mod tests {
 
     /// Test that proper error is returned when event index is out of bounds.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_fork_error_event_index_out_of_bounds() {
         // Setup
         let workspace = create_test_workspace();
@@ -3273,6 +3333,7 @@ mod tests {
 
     /// Test AgentLaunchConfig creation and CLI argument generation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_launch_config() {
         let config = AgentLaunchConfig::new_for_fork(
             AgentType::ClaudeCode,
@@ -3296,6 +3357,7 @@ mod tests {
 
     /// Test AgentLaunchConfig with extra arguments.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_launch_config_with_extra_args() {
         let config = AgentLaunchConfig::new_for_fork(
             AgentType::ClaudeCode,
@@ -3315,6 +3377,7 @@ mod tests {
 
     /// Test session writer registration and lookup.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_forker_writer_registration() {
         let workspace = create_test_workspace();
         let provider = Arc::new(MockSnapshotProvider::new(workspace));
@@ -3349,6 +3412,7 @@ mod tests {
 
     /// Test ForkedSession cleanup token accessor.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_forked_session_cleanup_token() {
         let workspace = create_test_workspace();
         let provider = Arc::new(MockSnapshotProvider::new(workspace));
@@ -3384,6 +3448,7 @@ mod tests {
 
     /// Test forking at event 0 (empty session).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_fork_at_event_zero() {
         let workspace = create_test_workspace();
         let provider = Arc::new(MockSnapshotProvider::new(workspace));
@@ -3416,6 +3481,7 @@ mod tests {
 
     /// Test forking at the last event (all events included).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_fork_at_last_event() {
         let workspace = create_test_workspace();
         let provider = Arc::new(MockSnapshotProvider::new(workspace));
@@ -3452,6 +3518,7 @@ mod tests {
 
     /// Test Debug implementation doesn't expose sensitive details.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_forker_debug() {
         let workspace = create_test_workspace();
         let provider = Arc::new(MockSnapshotProvider::new(workspace));
@@ -3472,6 +3539,7 @@ mod tests {
 
     /// Test that ForkError display messages are informative.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fork_error_display() {
         let err = ForkError::UnsupportedAgent(AgentType::ClaudeCode);
         assert!(err.to_string().contains("Unsupported agent type"));
@@ -3497,6 +3565,7 @@ mod tests {
 
     /// Test CLI argument generation for different agent types.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cli_args_for_different_agents() {
         // Codex resumes with the `resume <uuid>` subcommand; it has no
         // `--session` and is never handed the rollout's path.
@@ -3574,6 +3643,7 @@ mod tests {
     /// from a `conversations/<id>.db` store no fork writes. Even a launch
     /// config forced into resume mode must not emit a resume flag for it.
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_launch_config_never_emits_a_resume_flag() {
         let transcript = PathBuf::from(
             "/workspace/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/\
@@ -3602,6 +3672,7 @@ mod tests {
     /// The restore catalog declares AntiGravity (and Copilot) stateless and
     /// every agent with a resume spelling resumable.
     #[test]
+    #[serial_test::parallel(env)]
     fn restore_support_catalog_declares_antigravity_stateless() {
         assert!(matches!(
             agent_restore_support(&AgentType::AntiGravity),
@@ -3634,6 +3705,7 @@ mod tests {
     /// SessionMoment"): the agent is launched fresh, not in resume mode, and
     /// the user turns up to the fork point plus the queued turns are replayed.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_restore_falls_back_to_replay_with_a_warning() {
         let mut log = TestLog::new("antigravity_restore_falls_back_to_replay_with_a_warning");
         let temp_dir = tempfile::tempdir().expect("tempdir");
@@ -3730,6 +3802,7 @@ mod tests {
     /// A resumable agent is restored by resume: no warning, no replay turns.
     /// OpenCode resumes by the ID its writer stored the session under.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn opencode_restore_resumes_by_the_written_session_id() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let workspace = PreparedWorkspace {
@@ -3775,6 +3848,7 @@ mod tests {
     /// thread ID the writer reports, which the launch resumes. The rollout
     /// records the fork's own directory and a fresh thread ID.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn codex_restore_resumes_the_written_thread_by_uuid() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let workspace = PreparedWorkspace {
@@ -3851,6 +3925,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_launch_config_prefers_resume_identifier_over_path() {
         let config = AgentLaunchConfig::new_for_fork(
             AgentType::Grok,
@@ -3890,6 +3965,7 @@ mod tests {
     /// per-agent writer, which `e2e_agent_fork_reconstructed_in_parent_directory`
     /// exercises against a real Claude Code binary.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_fork_session_in_place_restores_no_snapshot() {
         let mut log = TestLog::new("test_fork_session_in_place_restores_no_snapshot");
         let root = tempfile::tempdir().expect("tempdir");
@@ -4057,11 +4133,17 @@ mod account_affinity_tests {
         }
     }
 
-    /// A Claude account with `remaining` of 100 requests left this week.
-    fn claude_account(name: &str, remaining: u64) -> ah_credentials::Account {
-        let mut account =
+    /// A Claude account with `remaining` of 100 requests left this week, its
+    /// usage seeded into `limits` as the weekly and rolling 5-hour windows
+    /// (one merged snapshot fed both before the account limits store, AL9).
+    fn claude_account(
+        name: &str,
+        remaining: u64,
+        limits: &mut ah_credentials::InMemoryLimitSnapshots,
+    ) -> ah_credentials::Account {
+        let account =
             ah_credentials::Account::new(name.to_string(), ah_credentials::AgentSoftware::Claude);
-        account.telemetry.rate_limits = Some(ah_credentials::RateLimitInfo {
+        let reading = ah_credentials::RateLimitInfo {
             requests_used: Some(100 - remaining),
             requests_limit: Some(100),
             requests_remaining: Some(remaining),
@@ -4071,11 +4153,18 @@ mod account_affinity_tests {
             usage_percent: Some(u8::try_from(100 - remaining).unwrap_or(100)),
             available_resets: 0,
             reset_expiries: Vec::new(),
-        });
+        };
+        for kind in [
+            ah_credentials::account_limits::WindowKind::Weekly,
+            ah_credentials::account_limits::WindowKind::Rolling5h,
+        ] {
+            limits.insert(account.agent, name, kind, "", reading.clone());
+        }
         account
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_fork_inherits_associated_account_and_enforces_history_exposed_repo_taint()
     {
         // --- The parent: launched over repo-company-a + repo-shared, bound to
@@ -4111,14 +4200,16 @@ mod account_affinity_tests {
 
         // Non-vacuity: corp-account-b has far more unused quota, so stateless
         // selection would move the child off the parent's warm cache.
+        let mut limits = ah_credentials::InMemoryLimitSnapshots::new();
         let accounts = [
-            claude_account("corp-account-a", 5),
-            claude_account("corp-account-b", 95),
+            claude_account("corp-account-a", 5, &mut limits),
+            claude_account("corp-account-b", 95, &mut limits),
         ];
         let unconstrained = ah_credentials::select_assignments(
             &ah_credentials::candidates_with_live_counts(
                 &accounts,
                 &ah_credentials::LiveSessionCounts::new(),
+                &limits,
             ),
             1,
             &ah_credentials::PolicyWeights::default(),
@@ -4263,5 +4354,60 @@ mod account_affinity_tests {
             fresh.associated_account.as_deref(),
             Some("personal-account")
         );
+    }
+
+    /// SDS7: a fork with its own repository view keeps its parent's data-source
+    /// governing set. The parent (bound to corp-account-a, its repositories
+    /// permitting corp-account-b too) read a source allowed only for
+    /// corp-account-a; the child's view restricts nothing on its own, yet the
+    /// child is permitted only corp-account-a and carries the source.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_fork_with_its_own_view_inherits_the_data_source_governing_set() {
+        let mut parent = SessionAccountAffinity {
+            effective_allowed_accounts: Some(vec![
+                "corp-account-a".to_string(),
+                "corp-account-b".to_string(),
+            ]),
+            history_exposed_repositories: vec!["repo-company-a".to_string()],
+            ..Default::default()
+        };
+        parent.bind(
+            "corp-account-a",
+            Some("anthropic".to_string()),
+            AccountLineageReason::Initial,
+            1_000,
+        );
+        let source = ah_domain_types::DataSourceGovernance {
+            source: "llm-chat-history".to_string(),
+            allowed_providers: None,
+            allowed_accounts: Some(vec!["claude:corp-account-a".to_string()]),
+        };
+        parent.govern_data_source(source.clone()).expect("the parent may read it");
+        let request = |parent: SessionAccountAffinity| ForkAccountAffinityRequest {
+            parent,
+            child: Some(ForkChildPolicy {
+                inputs: workspace(&["repo-company-a", "repo-personal"]),
+                grant: None,
+                agent: Some("claude".to_string()),
+            }),
+            unavailable_accounts: Vec::new(),
+            at_ms: 5_000,
+        };
+        let child = resolve_fork_account_affinity(&request(parent.clone())).expect("admitted");
+        assert_eq!(child.governing_data_sources, vec![source]);
+        assert_eq!(child.associated_account.as_deref(), Some("corp-account-a"));
+        assert_eq!(
+            child.effective_allowed_accounts,
+            Some(vec!["corp-account-a".to_string()])
+        );
+        assert!(!child.permits("corp-account-b", Some("anthropic")));
+
+        // Negative control: without the read the child may also use
+        // corp-account-b.
+        let mut unread = parent;
+        unread.governing_data_sources.clear();
+        let child = resolve_fork_account_affinity(&request(unread)).expect("admitted");
+        assert!(child.permits("corp-account-b", Some("anthropic")));
     }
 }

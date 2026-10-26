@@ -215,9 +215,8 @@ fn rmdir_in_branch_counts_the_lower_entries_of_a_branch_directory() {
     let p = Path::new;
 
     // A branch directory node over the lower `mixed` with no children of its
-    // own, while `low.txt` is in the branch's view. (The branch-explicit
-    // calls do not reach into a lower-only directory — `create_in_branch`
-    // under `mixed` is `NotFound` — so the node is made directly.)
+    // own, while `low.txt` is in the branch's view, made directly by a
+    // `mkdir_in_branch` over the lower name.
     o.core.mkdir_in_branch(branch, &o.pid, p("/mixed"), 0o755).expect("mkdir");
     assert!(o.core.getattr_in_branch(branch, &o.pid, p("/mixed/low.txt")).is_ok());
 

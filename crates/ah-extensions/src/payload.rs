@@ -120,6 +120,25 @@ fn check_metadata(metadata: &cap_std::fs::Metadata, directory: bool) -> Result<(
     );
     if !directory {
         // On Windows this must be metadata from an open file, not path stat.
+        //
+        // Name the numbers when this rejects. The guard has fired in CI on a
+        // concurrently replaced `publishers.toml` whose only writer renames a
+        // staged temp into place, and a rename cannot raise either inode's
+        // link count, so the verdict alone could not separate a real alias
+        // from a count the filesystem reported transiently. Reporting
+        // st_nlink/st_dev/st_ino lets the next occurrence answer that from the
+        // CI log, with no reproduction on that runner class. The verdict is
+        // unchanged -- this only says what was measured. See issues/
+        // 2026-10-20-the-extensions-trust-anchor-reader-rejects-a-concurrently-replaced-file.org
+        #[cfg(unix)]
+        ensure!(
+            metadata.nlink() == 1,
+            "hard-linked payload file is forbidden: st_nlink={} st_dev={} st_ino={}",
+            metadata.nlink(),
+            metadata.dev(),
+            metadata.ino()
+        );
+        #[cfg(not(unix))]
         ensure!(
             metadata.nlink() == 1,
             "hard-linked payload file is forbidden"

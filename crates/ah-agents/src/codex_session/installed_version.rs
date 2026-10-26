@@ -72,6 +72,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_the_shapes_codex_prints() {
         assert_eq!(
             parse_codex_version("codex-cli 0.130.0\n").as_deref(),
@@ -88,12 +89,12 @@ mod tests {
     // binary; this exercises how its `--version` output is interpreted.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn probes_a_stand_in_codex() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().expect("temp dir");
         let codex = temp.path().join("codex");
-        std::fs::write(&codex, "#!/bin/sh\necho 'codex-cli 0.199.0'\n").expect("write script");
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ah_test_process_tree::write_executable(&codex, "#!/bin/sh\necho 'codex-cli 0.199.0'\n")
+            .expect("write script");
         assert_eq!(
             codex_version_of(&codex, CODEX_VERSION_PROBE_TIMEOUT).await.expect("version"),
             "0.199.0"

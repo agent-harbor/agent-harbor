@@ -1,0 +1,29 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "anti-halting-recorded-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+description = "The shared harness for the live-recorder anti-halting tests: a real `ah agent record` session, its queue, and the stand-in agent harnesses"
+
+[lib]
+name = "anti_halting_recorded_harness"
+path = "src/lib.rs"
+
+[dependencies]
+ah-command-relay = { workspace = true }
+ah-command-trace-proto = { workspace = true }
+ah-local-db = { workspace = true }
+ah-notification-routing = { workspace = true }
+ah-test-paths = { workspace = true }
+ah-test-process-tree = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = ["sqlite"] }
+tempfile = "3.8"
+tokio = { version = "1", features = ["time", "macros", "rt"] }

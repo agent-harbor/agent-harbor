@@ -654,6 +654,8 @@ mod tests {
                     "withDesktop": "auto",
                     "allowDesktopSharing": true,
                     "parentSessionId": "sess-parent",
+                    // Caller-owned: how the caller ranks the work.
+                    "priority": "high",
                     // The launch's selection: not a profile field, carried
                     // through as launch input so the request round-trips.
                     "executionProfile": {
@@ -697,17 +699,24 @@ mod tests {
 
     /// The request `ah task --executor exec-a --executor exec-b` sends.
     fn executor_request() -> CreateTaskRequest {
-        let cli = crate::Cli::try_parse_from([
-            "ah",
-            "task",
-            "create",
-            "--prompt",
-            "run on the GPU box",
-            "--executor",
-            "exec-a",
-            "--executor",
-            "exec-b",
-        ])
+        // Parsed on the stack `ah` itself parses on: its `main` runs Clap on
+        // `run_on_entrypoint_stack`'s enlarged stack, and building and
+        // matching the whole `ah` command tree in a debug build needs more
+        // than a test thread's 2 MiB.
+        let cli = ah_core::async_entrypoint::run_on_entrypoint_stack("ah-cli-parse", || {
+            crate::Cli::try_parse_from([
+                "ah",
+                "task",
+                "create",
+                "--prompt",
+                "run on the GPU box",
+                "--executor",
+                "exec-a",
+                "--executor",
+                "exec-b",
+            ])
+        })
+        .expect("spawn the ah CLI parse thread")
         .expect("ah task parses");
         let Some(crate::Commands::Task {
             subcommand: crate::task::TaskCommands::Create(args),
@@ -728,6 +737,7 @@ mod tests {
             &workspace,
             &agents,
             &[("owner".to_string(), "cli".to_string())],
+            ah_domain_types::SessionPriority::default(),
         )
     }
 
@@ -766,6 +776,7 @@ mod tests {
     /// `ah task --executor` sends, asserted against the published contract's
     /// field list.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inline_launch_fields_normalize_to_anonymous_profile() {
         let mut requests: Vec<(String, CreateTaskRequest)> = corpus()
             .into_iter()
@@ -1002,6 +1013,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn set_assignments_build_an_override_table() {
         let table = overrides_table(&[
             "max-runtime=20m".to_string(),

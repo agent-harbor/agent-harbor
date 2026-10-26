@@ -1,0 +1,779 @@
+#+TITLE: Muse Code Integration Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M2 (scenario mock speaks the captured dialect) and M3 (adapter, echo provider) in parallel; the only early operator step is the M9 live capture, which blocks nothing before M9
+  :last_updated: 2026-10-23
+  :current_milestone: M2
+  :executive_summary: M0 done; M1 done offline (catalog + /v1/responses dialect + request_user_input fixture), reviewed; M2-M15 planned
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Full Muse Code (`muse`, Meta's terminal coding agent) support across every Agent Harbor surface at parity with tier-1 agents (Claude Code, Codex, Gemini, Cursor) and the Grok Build campaign: adapter and registry, direct launcher, synthetic HOME, credentials (add/import/reauth/projection/sync), session pipeline, MSP host (structured questions, approvals, fork, compaction), question automation and capability model, monitoring/MITM/AHR fusion, catalog surfaces, Nix and rolling version window, production wiring and matrices.
+  :related_specs: [[file:../specs/3rd-Party-Agents/Muse.md][Muse agent spec]], [[file:../specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md][Agent Description Template]], [[file:../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]], [[file:Grok-Build-Integration.milestones.org][Grok Build campaign (reference)]], [[file:../docs/architecture/agent-integration-architecture.md][Agent Integration Architecture]], [[file:../specs/Agent-Question-Automation.md][Agent Question Automation]], [[file:../specs/Agent-Capability-Model.md][Agent Capability Model]], [[file:../specs/AHR-Event-Fusion.md][AHR Event Fusion]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md][Monitoring Transport Research]], [[file:../specs/Credentials-Management.md][Credentials Management]], [[file:../specs/Credential-Minting-and-Sync.md][Credential Minting and Sync]], [[file:../specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md][Fault Injection and Credential Switching]], [[file:../specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md][Session Forking Implementation Details]], [[file:../specs/Persistent-Agents.md][Persistent Agents]], [[file:Multi-Version-Agent-Compatibility.milestones.org][Multi-Version Agent Compatibility]], [[file:../ah-lib/specs/Milestones-Files.md][Milestones Files Specification]]
+  :END:
+
+  Muse Code (=muse=, 1.4.8 at M0) is a closed-source native Rust coding agent
+  from Meta. It has a TUI, a headless =exec= mode with a JSONL record stream,
+  durable per-session logs under =$XDG_DATA_HOME/muse/sessions/=, resume and
+  fork, skills/plugins/hooks, MCP, an OS sandbox with approvals, and **MSP** —
+  a JSON-RPC 2.0 session-host protocol over stdio (=muse serve=) with an
+  exportable schema (=muse schema=). It has *no* ACP endpoint.
+
+  *Integration path* (decided in M0, see the spec's "Integration Path
+  Decision"): the native TUI under a PTY for =ah muse= / =ah agent start=, plus
+  an MSP host client for structured control (questions, approvals, fork,
+  compaction, resume, model list). MSP is modelled on Agent Harbor's existing
+  Codex app-server host (=crates/ah-agents/src/agent_fork/codex_app_server.rs=).
+  =supports_acp()= stays =false= unless M13 delivers an MSP→ACP bridge.
+
+  *Testing policy for this campaign.* The real =muse= binary is never mocked.
+  Lifecycle tests use the binary's built-in deterministic =--provider echo=
+  (offline, no account). Only the LLM is mocked (scenario LLM mock reached via
+  =--base-url=), and only where model output is needed: tool calls,
+  approvals, questions, compaction, usage. Every checked-in fixture uses
+  invented content. Steps that need the operator's Meta account or presence
+  are marked *NEEDS-LIVE* with exact commands and success criteria; they are
+  never run by an agent on the operator's account.
+
+  *Ordering.* Everything up to M8 runs offline: M1 captures Muse's provider
+  requests by pointing the real binary at a local server, M2 builds the LLM
+  mock from that, and M3-M8 test against the echo provider or the mock. The
+  operator is needed only for the live wire capture (M9, which the MITM
+  parser needs), credential flows (M10) and the Windows paths (M14).
+
+  *Test commands* (per =AGENTS.md=; never =just test-all= or the full
+  =just test-rust= while iterating):
+  - the milestone's new tests: =just test-rust-package-focused <crate> <test_filter>=
+  - the changed crates: =just test-rust-package <crate>= (use this form when a
+    test spawns repo helper binaries from =target/debug=)
+  - =just lint-rust=, then =prek run --files <every changed and untracked file>=
+    inside the development environment
+  - milestone file structure: =ah lint milestones/Muse-Build-Integration.milestones.org=
+
+  The Muse binary must be on =PATH= for real-binary tests; until M12 puts it
+  in the dev shell those tests skip through the tracked-skip mechanism
+  (=ci_skip_tracker=) with an explicit reason, never silently.
+
+** Integration Surface Map (parity checklist)
+
+   Copied from the Grok campaign pattern, with the milestone that delivers each
+   surface. Every row must be complete (or explicitly decided against, with a
+   reason recorded in the spec) before M15 closes.
+
+   | Surface | Reference implementation | Muse target | Milestone |
+   |---------|--------------------------|-------------|-----------|
+   | Agent spec document | specs/3rd-Party-Agents/Grok-Build.md | specs/3rd-Party-Agents/Muse.md | M0 |
+   | Provider request shape + catalog schema (offline) | agent-requests/grok/ | agent-requests/muse/1.4.8/ from the real binary against a local server | M1 |
+   | Live response-stream capture (NEEDS-LIVE) | agent-requests/grok/ | redacted real catalog + streamed response for the MITM parser | M9 |
+   | Scenario LLM mock dialect | llm-api-proxy main.rs test-server routes | =GET /muse-code/models= + Meta inference path | M2 |
+   | AgentExecutor trait | crates/ah-agents/src/grok.rs | crates/ah-agents/src/muse.rs | M3 |
+   | Feature flag + registry | ah-agents/Cargo.toml, lib.rs | =muse= feature, =agent_by_name("muse")=, =available_agents()= | M3 |
+   | AgentSoftware enum + helpers | ah-domain-types/src/agent.rs | =AgentSoftware::Muse=; cli_arg, display_name, from_str_flexible, has_direct_launcher, supports_acp (false), supports_resume, acp_binary_name/acp_args (n/a), proxy_agent_type, all() | M3 |
+   | Synthetic HOME + session export/import | Appendix 2 of the guide | HOME + XDG_CONFIG_HOME + XDG_DATA_HOME inside the home; TBH_CREDENTIAL_BACKEND=file; CODEX_HOME/CLAUDE_CONFIG_DIR contained; export/import round-trip | M3 |
+   | Adapter credential helpers | grok.rs credential_paths / get_user_api_key | =auth.json= under the XDG config root; =META_API_KEY= | M3 |
+   | Version detection | grok.rs parse_version | =Muse Code X.Y.Z (build)= + MSP schema fingerprint | M3 |
+   | Observed-events AgentType | ah-core/src/observed_events.rs | =AgentType::Muse= | M3 |
+   | Binary detection | ah-core/src/agent_binary.rs | =muse= | M3 |
+   | `ah agent start --agent muse` | ah-cli/src/agent/start.rs | 8 integration points | M4 |
+   | Direct launcher `ah muse` | ah-cli/src/agent_launchers.rs | =MuseArgs= + define_agent_launcher! | M4 |
+   | common_agent_flags | --grok-model | =--muse-model= | M4 |
+   | recording_env_vars_for_agent | agent_launchers.rs | Muse synthetic HOME env | M4 |
+   | Direct launcher tests | launcher_recording.rs | =test_all_agent_launchers_exist= includes =ah muse= | M4 |
+   | Hooks / checkpoint / MCP research | spec template sections | plugin-hosted =postToolUse= snapshot hook; =mcpServers= via =-c= or MSP | M3, M5 |
+   | Session watcher | session_watchers/grok.rs | session_watchers/muse.rs (=session.jsonl= records + frames) | M5 |
+   | Research session format doc | docs/research/Grok-Session-File-Format.md | docs/research/Muse-Session-File-Format.md | M5 |
+   | ah session-file CLI | session_file_cmd.rs SessionFileAgent | =SessionFileAgent::Muse= + AHR export | M5 |
+   | Event fusion correlation | chat_history.jsonl tool call IDs | toolCall =callId= / task ids for EventFusionBuffer | M5 |
+   | MSP host client | agent_fork/codex_app_server.rs | crates/ah-agents/src/msp/ | M6 |
+   | Session forker / time travel | session_forker register_writer | MSP =session/fork= mechanism (no file writer) | M7 |
+   | Compaction trigger/observer | agent_compaction/capability.rs | MSP =session/compact= + =compaction= item, pre/postCompact hooks | M7 |
+   | Resume / AHR matrix | resume_from_ahr_matrix.rs | =exec --session-id= / =resume= / MSP resume | M7, M14 |
+   | QuestionAgent + capability registry | agent_question/capabilities.rs | =QuestionAgent::Muse=, =request_user_input= | M8 |
+   | Mode model | agent_question/modes.rs | default + goal (=/goal=, MSP =goal/set=); no plan mode | M8 |
+   | Native-TUI recognizer + golden | agent_question/tui.rs, tests/golden-screens/ | StructuredChoice from a captured golden | M8 |
+   | ah session feature | session_feature.rs question_agent_of | Muse arm | M8 |
+   | agent-requests fixtures | agent-requests/grok/ | agent-requests/muse/1.4.8/ | M1, M8 |
+   | MITM default routes | request_capture_default_routes(Grok) | api.meta.ai capture; auth.meta.com forward-only | M9 |
+   | Transparent MITM wrap + CA injection | wrap_command_with_transparent_request_capture | native path, SSL_CERT_FILE + TBH_CA_CERTIFICATE | M9 |
+   | LLM inference parser | llm-api-proxy/src/mitm.rs | Meta inference path + TokenUsage | M9 |
+   | Transparent AHR matrix | transparent_capture_ahr.rs | muse agent shape | M9 |
+   | Secret-shield MITM matrix | secret_shield_matrix.rs | muse agent shape | M9 |
+   | Manual MITM smoke | just test-mitm-grok | =just test-mitm-muse= + test_mitm_agent.py entry | M9 |
+   | Monitoring metadata | AHR monitoring.event_fusion | full under monitoring; session-files-only under --no-monitoring | M9 |
+   | supports_credentials() | Codex/Claude/Cursor/Gemini/Grok | Muse in credential_capable_variants | M10 |
+   | ah credentials add / import / reauth | credentials/commands.rs, web_reauth.rs | META_API_KEY via stdin; device login in an AH-owned home; import from file-backend auth.json | M10 |
+   | CredentialAcquirer | credential_acquisition.rs | Muse acquirer | M10 |
+   | AH-managed home projection | start.rs proxy-session prep | projected =$XDG_CONFIG_HOME/muse/auth.json= with file backend | M10 |
+   | Vault payload / sync / mint | ah-credentials vault_payload.rs, provider_headers.rs, mint.rs | Muse provider (closes issues/2026-10-17-ah-credentials-has-no-provider-for-muse-code.org) | M10 |
+   | probe-agent-credential-reload + fault switching | scripts/probe_agent_credential_reload.py, Fault-Injection doc | Muse probe spec + reload row | M10 |
+   | Output matcher + message_detector | output_matchers/grok.rs, message_detector.rs | output_matchers/muse.rs | M11 |
+   | Native TUI harness matrix | native_tui_harness.rs, matrix_native_tui.rs | Muse via session watcher path | M11 |
+   | Scenario tool profiles | llm-api-proxy tool_profiles.rs | =map_muse_tool_call= + valid_tools | M2, M11 |
+   | Health probe module | health/agents/grok.rs | health/agents/muse.rs | M12 |
+   | ah agent models | agent/models.rs | MSP =model/list= | M12 |
+   | Agent catalog | ah-core/src/agent_catalog.rs | Muse Code entry | M12 |
+   | TUI agent picker priority | agents_selector_model.rs PRIORITY | include muse | M12 |
+   | REST/OpenAPI AgentSoftware | ah-rest-server models + handlers | schema includes muse | M12 |
+   | WebUI catalog | REST-driven agent list | Muse appears from catalog API | M12 |
+   | Nix devshell binary | nix/package-sets/tools.nix | llm-agents =muse-code= (or pinned fetchurl) on PATH | M12 |
+   | Rolling version window | nix/agent-versions.nix, agent_versions_common.py | =muse-stable= channel, forward-capture like cursor/grok | M12 |
+   | Configuration examples | Configuration.md agent-preference | muse in examples | M12 |
+   | ACP binary launch + ACP matrices | =grok agent stdio= | none native; optional MSP→ACP bridge, or documented unsupported | M13 |
+   | Test AgentType / agent launcher spawn | acp-client-runs-scenario agent_types.rs, agent_launcher.rs | =AgentType::Muse= (native-TUI/MSP harness paths) | M11, M13 |
+   | REST, task executor, ACP bridge production paths | ah-rest-server handlers, executor.rs | muse accepted on every launch path | M14 |
+   | Extended E2E matrices | agent_session_capture, harness_parity, session_format_*, sandboxed_matrix_*, launcher, stuck-commands, sandbox-modes | Muse in all applicable vectors | M14 |
+   | Anti-halting | agent-matrix/stuck-commands/, anti_halting_assertions.rs | muse stuck-commands test | M14 |
+   | Live-test policy | live_codex.rs | live_muse.rs (ignored, operator-run) | M14 |
+   | Architecture tables, AGENTS.md, CLI.md, AHR-Event-Fusion row | docs/architecture, AGENTS.md, specs/CLI.md | Muse rows | M4, M15 |
+
+* Milestones
+
+** M0: Research and Agent Specification
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+   *Status: completed 2026-10-22 (reviewed).* Study the installed =muse= 1.4.8
+   binary without an account and produce the agent spec from the template,
+   the ACP/MSP decision, and this campaign file. Facts are tagged verified /
+   inferred / NEEDS-LIVE in the spec.
+
+   Review note: the reviewer re-checked the MSP surface counts and key
+   definitions against a fresh schema export, the CLI help claims, the session
+   layout in a synthetic HOME and the binary strings; corrected the
+   =session/resume= history enum and the session-MCP shape; verified offline
+   that =-c endpoint_transport.base_url= redirects =serve= (which has no
+   =--base-url=) and that =-c mcpServers.<name>== works while the whole map is
+   refused; recorded the =serve= catalog-failure behaviour, =--api-key-stdin=
+   and the release manifest's =msp_schema_fingerprint=; removed host-specific
+   login details; and reordered the plan so the provider request capture is
+   offline (M1) and the only early live step (the response-stream capture)
+   moves to M9.
+
+*** Deliverables
+    - [X] =specs/3rd-Party-Agents/Muse.md= following the template's section order, every template section addressed
+    - [X] Integration path decision: native TUI + MSP host; =supports_acp()= false; MSP→ACP bridge deferred to M13
+    - [X] MSP analysis from =muse schema generate-json-schema= / =generate-ts= (stable + experimental): methods, notifications, server requests, errors, approvals, questions, fork, compaction, resume, fingerprint
+    - [X] Offline verification in a synthetic HOME with =--provider echo=: =exec --json= record stream, =exec --session-id= resume, MSP handshake and turn lifecycle, XDG relocation, =export= and =trace inspect= structure
+    - [X] Session storage layout and =session.jsonl= structure documented (structure only, no user content)
+    - [X] Credentials documented at a high level without opening any credential file; AH supply/import strategy that never touches the operator's logged-in session
+    - [X] Endpoints, headers and environment variables for synthetic HOME, credentials and MITM (=/muse-code/models= catalog request verified against a local capture server)
+    - [X] Question automation and capability-model facts; obligations mapped to milestones
+    - [X] Open questions / NEEDS-LIVE table with commands and success criteria
+    - [X] Muse added to the agent list in =specs/3rd-Party-Agents/3rd-Party-Agent-Description-Template.md=
+    - [X] Reviewer accepts the spec and this plan
+
+*** Verification
+    - test_name: cargo run -q -p ah-cli --bin ah -- lint milestones/Muse-Build-Integration.milestones.org
+      description: The campaign file passes the milestone structure lint
+      status: passing 2026-10-22 (the review ran the same linter through the installed ah 0.6.15-dev, without a Rust build on the review host)
+
+** M1: Offline Capture of Muse's Provider Requests
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+   *Goal.* Learn, without an account, what the LLM mock must serve and what
+   Muse sends: point the real binary at a local capture server with
+   =--base-url http://127.0.0.1:<port>/v1= (=exec=) and
+   =-c 'endpoint_transport.base_url="http://127.0.0.1:<port>/v1"'= (=serve=),
+   with an invented =META_API_KEY=, in a synthetic HOME. M0 showed the binary
+   then requests =GET /muse-code/models= and aborts on a malformed catalog
+   (spec Q1a). Derive an accepted catalog from the binary's parse errors and
+   strings; then the binary sends its first inference request, whose path and
+   body (including the =tools= array) are the real declarations. Run once
+   under =exec --user-input-auto-resolve= and once under =serve= with
+   =userInputDialogs: true= so =request_user_input[_async]= is declared
+   (Q2). Find a response dialect the binary accepts (the binary contains
+   =/v1/responses= and =/v1/chat/completions=; start with the Responses
+   stream), iterating on its errors.
+
+   *Fallback (NEEDS-LIVE, only if no accepted catalog can be derived
+   offline):* the operator runs the M9 live-capture block early and this
+   milestone consumes its catalog body. *Not needed:* the catalog was derived
+   offline.
+
+   *Implementation note (2026-10-22; reviewed 2026-10-23).* Harness:
+   =scripts/muse_capture_server.py= (=serve= / =extract= / =capture=). The
+   catalog is an OpenAI-style list whose rows are visible only with
+   =metadata["muse-code"]= and default-eligible only with a =release_date=
+   (found from the binary's parse errors, its normalized catalog cache under
+   =$XDG_DATA_HOME/muse/model-catalog/= and the =TbhMetadata= field strings).
+   Inference is =POST /v1/responses= (streamed); a standard Responses SSE stream
+   completes both =exec= and =serve= turns. All tools sit in one =namespace=
+   tool =muse=; =request_user_input= is declared under
+   =exec --user-input-auto-resolve= and under =serve= with
+   =userInputDialogs: true=, =request_user_input_async= in neither. Details:
+   the spec's "Provider wire shape". Side changes: =agent-requests/muse/1.4.8=
+   allowlisted in =scripts/check-agent-archive-coverage.py= until M12 adds the
+   rolling window; =TMPDIR= is set inside the synthetic HOME because the request
+   names the shell-sandbox temp root. For M2: =serve= has no
+   =--disable-reminders=, so reminder children send their own
+   =/v1/responses= calls (=x-tbh-agent-role: reminder:*=) that the mock must
+   answer; function-call items inside the =muse= namespace are still to be
+   settled there.
+
+*** Deliverables
+    - [X] A capture harness (=scripts/muse_capture_server.py= or a test-server mode of =llm-api-proxy=) that logs method, path, redacted headers and body
+    - [X] =agent-requests/muse/1.4.8/tools.json= and =request.json= from the real binary's request: invented prompt text, no workspace paths or host names
+    - [X] =agent-requests/muse/1.4.8/models.json=: a minimal catalog the binary accepts, with the field set the binary requires
+    - [X] Spec updated: catalog schema, inference path, request shape, accepted response dialect (marked "accepted by the binary", not "Meta's real stream"); Q1a and Q2 closed
+    - [X] A redaction test asserting no =authorization=, cookie, account id, e-mail or absolute home path survives in =agent-requests/muse/=
+
+*** Verification
+    - test_name: test_muse_agent_request_fixtures_are_redacted
+      description: Every file under agent-requests/muse/ parses as JSON and contains no bearer token, cookie, e-mail address, account identifier or absolute home path
+      status: passing 2026-10-23 (just test-rust-package-focused llm-api-proxy test_muse, and in the whole-crate just test-rust-package llm-api-proxy: 875 passed, 1 skipped (Linux-only TPWI test); review mutations each fail it: a planted Bearer token, /Users/<name> path, e-mail, /var/folders/ path, account_id key, and a tools.json that drifts from request.json)
+      file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
+    - test_name: test_muse_capture_harness_records_first_inference_request
+      description: The real muse exec, pointed at the capture harness with the minimal catalog, gets past catalog resolution and sends exactly one inference request whose tools array includes request_user_input
+      status: passing 2026-10-23 (real muse 1.4.8 on PATH; skips through ci_skip_tracker with a recorded reason when muse is absent; review mutations each fail it: a dropped tools.json tool, an unredacted authorization header, a different reply text, and an AH_MUSE_BINARY that does not exist)
+      file: crates/llm-api-proxy/tests/scenario_tests.rs
+      allowed_mocks: LLM endpoint only (local capture server); the real muse binary runs
+
+** M2: Scenario LLM Mock Speaks Muse's Provider Dialect
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   *Goal.* The scenario LLM mock serves Muse end to end through
+   =--base-url http://127.0.0.1:<port>/v1= (TUI, =exec=) and
+   =-c endpoint_transport.base_url=…= (=serve=): =GET /muse-code/models=
+   (fatal in =exec= when missing, verified in M0), the inference path and
+   accepted response dialect from M1, and stubs for =/muse-code/config= and
+   telemetry so no request leaves the host.
+
+*** Deliverables
+    - [ ] Test-server routes for =/muse-code/models= (catalog built from the scenario's model id) and the M1 inference path in =crates/llm-api-proxy/src/main.rs=
+    - [ ] Dialect conversion reused from the existing Responses/Chat converters where the capture shows compatibility; a Muse-specific converter only for real differences
+    - [ ] =map_muse_tool_call= + =valid_tools= in =crates/llm-api-proxy/src/scenario/tool_profiles.rs= from the captured tool list
+    - [ ] Scenario =tests/scenarios/e2e/muse-simple-message.yaml= (invented content)
+
+*** Verification
+    - test_name: test_muse_model_catalog_route_serves_scenario_model
+      description: The test server answers GET /muse-code/models with a catalog the real muse 1.4.8 accepts (a real `muse exec` run gets past catalog resolution)
+      status: pending
+      file: crates/llm-api-proxy/tests/scenario_tests.rs
+      allowed_mocks: LLM only; the real muse binary runs
+    - test_name: test_muse_exec_completes_scripted_turn_against_mock
+      description: Real `muse exec --json --disable-reminders` in a synthetic HOME completes a scripted two-step scenario (one tool call, one reply) and the final run.terminal record carries the scripted text
+      status: pending
+      file: crates/llm-api-proxy/tests/scenario_tests.rs
+      allowed_mocks: LLM only
+    - test_name: test_muse_serve_turn_completes_against_mock
+      description: Real `muse serve` with -c endpoint_transport.base_url pointing at the mock completes one scripted turn (turn/completed terminal "completed"), proving the MSP path reaches the mock
+      status: pending
+      file: crates/llm-api-proxy/tests/scenario_tests.rs
+      allowed_mocks: LLM only
+
+** M3: AgentSoftware Variant, Adapter, and Synthetic HOME
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   *Goal.* =AgentSoftware::Muse= with every helper arm, and an =AgentExecutor=
+   that launches TUI, =exec=, =resume= and =serve= in an isolated synthetic
+   HOME. Can start before M1/M2: everything here is testable with
+   =--provider echo=.
+
+   Launch environment: =HOME=, =XDG_CONFIG_HOME=, =XDG_DATA_HOME=,
+   =XDG_CACHE_HOME= inside the synthetic home; =TBH_CREDENTIAL_BACKEND=file=;
+   =CODEX_HOME= and =CLAUDE_CONFIG_DIR= pointed inside the home;
+   =TBH_DISABLE_TELEMETRY=1=; strip =ANTHROPIC_*=, =OPENAI_*=, =OPENROUTER_*=;
+   flags =--approval-judge off=, =--trust-workspace=, =--disable-sandbox= when
+   AH sandboxing is active, and for =exec= =--disable-reminders=
+   =--no-foreign-personal-context=.
+
+*** Deliverables
+    - [ ] =crates/ah-agents/src/muse.rs=: =name()= "muse", =detect_version()= / =parse_version()=, =config_dir()= (=.config/muse=), =prepare_launch()= for TUI / exec (=--json= for json and stream-json) / resume (=--session-id=, =resume <id>=) / serve, =parse_output()= over =exec --json= records (final =run.terminal.*= record), =credential_paths()=, =get_user_api_key()= (=META_API_KEY=), =export_session()= / =import_session()= over both XDG roots
+    - [ ] LLM endpoint override: =--base-url= for TUI/exec, =-c endpoint_transport.base_url=…= for serve; AH =--mcp= servers as one =-c mcpServers.<name>=…= each (shape settled with Q9)
+    - [ ] =muse= feature in =crates/ah-agents/Cargo.toml= (default-on), registration in =crates/ah-agents/src/lib.rs=
+    - [ ] =AgentSoftware::Muse= in =crates/ah-domain-types/src/agent.rs= with every helper arm and aliases =muse=, =muse-code=
+    - [ ] =AgentType::Muse= in =crates/ah-core/src/observed_events.rs=; binary detection in =crates/ah-core/src/agent_binary.rs=
+    - [ ] Settle the rest of Q9 (=transport= field on the CLI form) and Q11 (what the foreign provider variables do) offline; record in the spec
+    - [ ] Pre-seeded =settings.json= written only with keys the binary accepts (startup reports unknown keys)
+
+*** Verification
+    - test_name: test_muse_parse_version
+      description: Parses "Muse Code 1.4.8 (1.4.8-R6256.1)" and bare "1.4.8"; rejects unrelated text
+      status: pending
+      file: crates/ah-agents/src/muse.rs
+    - test_name: test_muse_prepare_launch_modes
+      description: TUI, exec (text/json), resume and serve argv and env match the spec recipe, including the stripped and contained variables
+      status: pending
+      file: crates/ah-agents/src/muse.rs
+    - test_name: test_muse_synthetic_home_isolation_echo
+      description: A real `muse exec --provider echo` launched by prepare_launch writes only under the synthetic home (session.jsonl appears under its XDG_DATA_HOME) and nothing under the real HOME
+      status: pending
+      file: crates/ah-agents/src/muse.rs
+      allowed_mocks: none (built-in echo provider, offline)
+    - test_name: test_muse_detect_version_real_binary
+      description: detect_version on the installed binary returns a semver; tracked skip when muse is absent
+      status: pending
+      file: crates/ah-agents/src/muse.rs
+    - test_name: test_muse_agent_software_helpers
+      description: Every AgentSoftware helper has a Muse arm; from_str_flexible accepts muse and muse-code; supports_acp is false
+      status: pending
+      file: crates/ah-domain-types/src/agent.rs
+    - test_name: test_muse_registry_lookup
+      description: agent_by_name("muse") returns the Muse executor and available_agents() lists it when the feature is on
+      status: pending
+      file: crates/ah-agents/src/lib.rs
+    - test_name: test_muse_credential_paths_and_api_key
+      description: credential_paths() names auth.json under the synthetic home's XDG config root (never the real HOME); get_user_api_key() reads META_API_KEY and returns None when unset
+      status: pending
+      file: crates/ah-agents/src/muse.rs
+    - test_name: test_muse_session_export_import_roundtrip
+      description: A real echo-provider session exported from one synthetic home and imported into a fresh one resumes there with `muse exec --session-id` (session.resumed record, same session id)
+      status: pending
+      file: crates/ah-agents/src/muse.rs
+      allowed_mocks: none (echo provider)
+    - test_name: test_muse_mcp_servers_become_config_overrides
+      description: Two AH MCP servers become two `-c mcpServers.<name>=...` arguments, and a real `muse exec --provider echo` accepts them and starts an invented stdio server
+      status: pending
+      file: crates/ah-agents/src/muse.rs
+      allowed_mocks: none (echo provider, invented MCP server script)
+
+** M4: CLI Wiring and the `ah muse` Direct Launcher
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   *Goal.* =ah agent start --agent muse= and =ah muse= work with sandbox,
+   recording, MCP and =--llm-api= flags, like =ah grok=.
+
+*** Deliverables
+    - [ ] =crates/ah-cli/src/agent/start.rs=: the 8 integration points (=From<AgentSoftware> for AgentType=, =--muse-model=, executor creation, proxy configuration, model selection, =build_home_dir()= naming, not in the legacy fallback)
+    - [ ] =crates/ah-cli/src/common_agent_flags.rs=: =--muse-model= and tests mirroring grok/goose
+    - [ ] =crates/ah-cli/src/agent_launchers.rs=: =MuseArgs=, =define_agent_launcher!(MuseArgs, AgentSoftware::Muse, …)=, =recording_env_vars_for_agent= arm; =crates/ah-cli/src/lib.rs= command tree
+    - [ ] =--llm-api= maps to =--base-url=; MCP flags map to whatever M3 settled
+    - [ ] =AGENTS.md= command index and =specs/CLI.md= list =ah muse=
+
+*** Verification
+    - test_name: test_all_agent_launchers_exist
+      description: `ah muse --help` succeeds alongside the existing launchers
+      status: pending
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
+    - test_name: test_muse_wrappable_by_record
+      description: `ah muse --help` exposes --non-interactive, --no-sandbox, --cwd, --llm-api
+      status: pending
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
+    - test_name: launcher_muse_basic_scenario
+      description: `ah muse --non-interactive` against the scenario mock completes and records an AHR session
+      status: pending
+      file: tests/e2e-tests/launcher-commands/tests/launcher_recording.rs
+      allowed_mocks: LLM only (needs M2)
+
+** M5: Session Pipeline — Watcher, Format Doc, Session-File CLI, Hooks
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   *Goal.* Offline access to Muse sessions: a watcher over =session.jsonl=
+   (plain records and transaction frames), AHR export, tool-id correlation for
+   event fusion, and the hook path for Agent Time Travel snapshots.
+
+*** Deliverables
+    - [ ] =docs/research/Muse-Session-File-Format.md=: layout, frame and record envelopes, =payload_type= catalogue including tool-call, approval, question and compaction records captured with the M2 mock
+    - [ ] =crates/ah-agents/src/session_watchers/muse.rs= + =infer_agent_type_from_path()= for =/muse/sessions/<yyyy>/<mm>/<dd>/<uuid>/session.jsonl=
+    - [ ] Tool-id population on =ToolUse= / =ToolResult= from the provider =callId= (or task id) for =EventFusionBuffer=
+    - [ ] =SessionFileAgent::Muse= in =crates/ah-cli/src/session_file_cmd.rs= with watcher factory and AHR export
+    - [ ] Fixtures generated by the real binary (echo provider for lifecycle; M2 mock for tools), invented content only, tagged with version and schema fingerprint
+    - [ ] An AH-owned Muse plugin with a =postToolUse= hook calling the snapshot command; settle whether hooks can also live in =settings.json= (Q9)
+    - [ ] Muse row in =specs/AHR-Event-Fusion.md= agent table
+
+*** Verification
+    - test_name: test_muse_watcher_parses_echo_session
+      description: The watcher turns a real echo-provider session.jsonl into user-message and agent-message events in order, including records nested in transaction frames
+      status: pending
+      file: crates/ah-agents/src/session_watchers/muse.rs
+    - test_name: test_muse_watcher_tool_events_carry_tool_id
+      description: Tool-call records from a mock-driven session produce ToolUse/ToolResult with matching tool ids
+      status: pending
+      file: crates/ah-agents/src/session_watchers/muse.rs
+    - test_name: test_muse_snapshot_hook_fires_after_tool_use
+      description: With the AH plugin installed in the synthetic home, a scripted tool call triggers exactly one snapshot command invocation
+      status: pending
+      file: crates/ah-agents/src/muse.rs
+      allowed_mocks: LLM only
+
+** M6: MSP Host Client
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   *Goal.* A typed MSP client over =muse serve= stdio, sharing the JSON-RPC
+   layer with the Codex app-server host: handshake, session
+   start/resume/read/list, turn start/steer/interrupt, view subscription with
+   cursor replay, approvals (=approval/request= → =approval/decide=) and
+   questions (=userInput/request= → =userInput/answer=) with UUIDv7
+   =commandId=s.
+
+*** Deliverables
+    - [ ] =crates/ah-agents/src/msp/= (client, typed messages for the subset AH uses, error-code mapping)
+    - [ ] Vendored stable schema for the pinned version (=crates/ah-agents/src/msp/schema/1.4.8/msp.schema.json=) and a drift test against the installed binary's export
+    - [ ] Approval policy hook: AH decides or forwards approvals; the default declines nothing silently and logs each decision
+    - [ ] =serve= launched with =-c endpoint_transport.base_url= for =--llm-api= / mock runs; =turn/completed= =modelError= "not logged in" after a failed catalog fetch surfaced as a catalog/credential error, not a login prompt
+    - [ ] Spec: MSP section updated with what the client relies on
+
+*** Verification
+    - test_name: test_msp_handshake_and_echo_turn
+      description: Against real `muse serve --provider echo`, initialize returns the expected serverInfo and fingerprint; session/start + turn/start yields item/delta text "echo: <prompt>" and turn/completed terminal "completed"
+      status: pending
+      file: crates/ah-agents/src/msp/mod.rs
+      allowed_mocks: none (echo provider)
+    - test_name: test_msp_view_replay_is_gapless
+      description: view/subscribe with an earlier cursor replays exactly the missed events in cursor order
+      status: pending
+      file: crates/ah-agents/src/msp/mod.rs
+      allowed_mocks: none (echo provider)
+    - test_name: test_msp_schema_fingerprint_matches_vendored
+      description: The installed binary's stable schema fingerprint and the method set AH uses match the vendored copy; a mismatch names the changed methods
+      status: pending
+      file: crates/ah-agents/src/msp/mod.rs
+    - test_name: test_msp_approval_round_trip
+      description: A scripted shell tool call raises approval/request; approval/decide with the approve choice runs the command, with the deny choice and feedback the model receives the denial
+      status: pending
+      file: crates/ah-agents/src/msp/mod.rs
+      allowed_mocks: LLM only (needs M2)
+
+** M7: Fork, Compaction, Resume, and Time Travel via MSP
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M6
+   :END:
+
+   *Goal.* Agent Time Travel and persistent-agent operations without editing
+   session files: =session/fork= with =cutPoint.lastTurnId= as the fork
+   mechanism, =session/compact= as the compaction trigger, MSP =compaction=
+   items and =preCompact=/=postCompact= hooks as observers, headless resume
+   with =exec --session-id=.
+
+*** Deliverables
+    - [ ] MSP fork mechanism in =crates/ah-agents/src/agent_fork/= (in-process, like =codex_app_server=) and a row in =agent_fork/matrix.rs=
+    - [ ] Muse row in =crates/ah-agents/src/agent_compaction/capability.rs= (trigger, instructions support, observer)
+    - [ ] =SessionForker= production wiring for =AgentType::Muse= through the MSP fork mechanism; document why no =AgentSessionWriter= is provided
+    - [ ] Settle Q8 (=/rewind= scope; whether a hand-trimmed log is accepted) and record in the spec
+
+*** Verification
+    - test_name: test_muse_msp_fork_at_completed_turn
+      description: Forking a two-turn echo session at turn 1 yields a session whose history ends at turn 1 and whose forkedFrom names the parent; forking at an in-progress turn fails forkBoundaryInvalid
+      status: pending
+      file: crates/ah-agents/src/agent_fork/mod.rs
+      allowed_mocks: none (echo provider)
+    - test_name: test_muse_exec_session_id_resumes
+      description: A second `muse exec --session-id <id>` appends to the same session and writes a session.resumed record
+      status: pending
+      file: crates/ah-agents/src/muse.rs
+      allowed_mocks: none (echo provider)
+    - test_name: test_muse_compaction_observed
+      description: session/compact on a mock-driven session produces one CompactionRecord with tokens before and after
+      status: pending
+      file: crates/ah-agents/src/agent_compaction/observer.rs
+      allowed_mocks: LLM only
+
+** M8: Question Automation and Capability Model
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M6
+   :END:
+
+   *Goal.* Honest capability-model entries and both answer paths: the MSP
+   transport (=userInput/request= → =userInput/answer=) and the native TUI
+   question dialog, per the spec's obligations table.
+
+*** Deliverables
+    - [ ] =QuestionAgent::Muse= in =crates/ah-scenario-format/src/agent_question/capabilities.rs= (=ALL=, =label=, =from_name=, =fixture_key=, =software_key=) and version-scoped =AgentCapability= entries from the M1 fixture
+    - [ ] =AgentModeDescriptor= rows in =modes.rs=: =default=, =goal= (=SlashCommand=, MSP =goal/set=); no plan mode
+    - [ ] Golden screen of the TUI question dialog under =crates/ah-scenario-format/tests/golden-screens/= (+ README entry), captured from the real TUI against the mock at the =ADAPTIVE_SIZES= geometries; =recognize_muse= in =tui.rs=
+    - [ ] =known_tool_names= in =crates/llm-api-proxy/tests/capability_registry_fixtures.rs=; =question_agent_for= in =crates/llm-api-proxy/src/scenario/mod.rs=; =question_agent_of= in =crates/ah-cli/src/session_feature.rs=
+    - [ ] =matrix_native_tui.rs= verdict + scenario; an MSP-path question test
+
+*** Verification
+    - test_name: test_capability_registry_matches_captured_fixtures_full_supported_set
+      description: Registry claim for Muse's question tool agrees with agent-requests/muse/1.4.8
+      status: pending
+      file: crates/llm-api-proxy/tests/capability_registry_fixtures.rs
+    - test_name: test_native_tui_recognizer_per_supported_agent
+      description: The verdict table includes Muse with the verdict backed by a golden
+      status: pending
+      file: crates/ah-scenario-format/tests/agent_question_tui.rs
+    - test_name: test_muse_msp_question_answered_by_manager_path
+      description: A scripted request_user_input over MSP parks the session; the Manager path answers via userInput/answer and the same session continues with the chosen label
+      status: pending
+      file: crates/ah-agents/src/msp/mod.rs
+      allowed_mocks: LLM only
+    - test_name: e2e_native_tui_question_human_path_per_agent
+      description: Muse cell asks a genuine question in its TUI and is answered on the human path
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs
+      allowed_mocks: LLM only
+
+** M9: Monitoring, Transparent MITM, and AHR Event Fusion
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M4 M5
+   :END:
+
+   *Goal.* =ah muse= records with monitoring on by default: capture of
+   =api.meta.ai= inference and catalog, =auth.meta.com= forwarded untouched,
+   telemetry suppressed or forwarded, usage parsed, fusion =full=.
+
+   *NEEDS-LIVE (operator, logged in; can be run any time after M0 — nothing
+   before M9 waits for it):* one capture of Meta's real catalog and response
+   stream, which the MITM parser needs and the M1 offline capture cannot give.
+   Personal context is excluded so no personal rules or skills enter the
+   capture.
+   #+begin_example
+   mitmdump -w "$HOME/muse-capture.flow" --mode regular@8899 &
+   cd "$(mktemp -d)" && git init -q
+   HTTPS_PROXY=http://127.0.0.1:8899 \
+   SSL_CERT_FILE=$HOME/.mitmproxy/mitmproxy-ca-cert.pem \
+   TBH_CA_CERTIFICATE=$HOME/.mitmproxy/mitmproxy-ca-cert.pem \
+     muse exec --json --disable-reminders --disable-web-tools \
+       --no-foreign-personal-context --approval-judge off \
+       --user-input-auto-resolve --max-model-steps 2 "Reply with the single word OK"
+   muse --version
+   kill %1
+   #+end_example
+   Success criteria: =muse= exits 0 and its last stdout record is a
+   =run.terminal.completed= record; the flow (kept outside the repository and
+   handed to the implementing agent privately) contains the
+   =GET /muse-code/models= response and one complete streamed inference
+   response including its usage block. If =muse= fails with a TLS error, the
+   error text is recorded instead, which tells this milestone whether
+   =TBH_CA_CERTIFICATE= / =SSL_CERT_FILE= injection works. The flow holds the
+   operator's bearer token: only redacted fixtures derived from it enter the
+   repository, and the flow is deleted once they are committed.
+
+*** Deliverables
+    - [ ] Live capture performed (NEEDS-LIVE above); redacted, invented-content fixtures =agent-requests/muse/1.4.8/response-stream.jsonl= and a real-field-set =models.json=; spec Q1b closed
+    - [ ] =request_capture_default_routes(AgentSoftware::Muse)= and forward-only hosts in =crates/ah-cli/src/agent_launchers.rs=; endpoint-override variables in =crates/ah-agents/src/request_capture.rs= (Muse uses the =--base-url= flag, not an env var — handle as a flag override)
+    - [ ] CA injection via =SSL_CERT_FILE= and =TBH_CA_CERTIFICATE= in =crates/llm-api-proxy/src/trust_env.rs= (native, no Node shim)
+    - [ ] Inference parser + =TokenUsage= in =crates/llm-api-proxy/src/mitm.rs=
+    - [ ] =transparent_capture_ahr.rs= and =secret_shield_matrix.rs= muse shapes; =just test-mitm-muse= + =scripts/test_mitm_agent.py= entry
+    - [ ] Settle Q6 (=TBH_DISABLE_TELEMETRY=) against the capture server
+
+*** Verification
+    - test_name: test_muse_capture_routes_and_forward_only_hosts
+      description: Default routes capture api.meta.ai and forward auth.meta.com untouched
+      status: pending
+      file: crates/ah-cli/src/agent_launchers.rs
+    - test_name: test_muse_native_ca_injection
+      description: Muse's transparent capture path injects SSL_CERT_FILE and TBH_CA_CERTIFICATE and does not use the Node shim
+      status: pending
+      file: crates/ah-cli/src/agent_launchers.rs
+    - test_name: test_muse_mitm_parser_extracts_usage_from_live_fixture
+      description: The Muse inference parser turns the redacted live response-stream fixture into the right assistant text and TokenUsage
+      status: pending
+      file: crates/llm-api-proxy/src/mitm.rs
+    - test_name: transparent_capture_ahr_muse
+      description: A mock-driven `ah muse` run records LlmRequest events fused with session-file ToolUse by tool id; --no-monitoring records event_fusion session-files-only
+      status: pending
+      file: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs
+      allowed_mocks: LLM only
+
+** M10: Credentials Management Parity
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M4
+   :END:
+
+   *Goal.* =ah credentials add|import|reauth muse=, managed-home projection,
+   vault sealing and sync — closing
+   =issues/2026-10-17-ah-credentials-has-no-provider-for-muse-code.org= —
+   without ever reading or refreshing the operator's own login.
+
+   *NEEDS-LIVE (operator):* Q3, Q4, Q5 from the spec:
+   #+begin_example
+   # Q3: file backend avoids the Keychain on macOS
+   H=$(mktemp -d); HOME=$H TBH_CREDENTIAL_BACKEND=file muse exec --provider echo x
+   #   success: session.opened.observed.credential_backend == "file", no Keychain prompt
+   # Q4: device login inside an AH-owned home, then refresh behaviour
+   ah credentials add muse work        # runs `muse login` in the AH-owned home
+   #   success: login completes with the printed code; auth.json appears only in the AH-owned home;
+   #   after expiry, one `ah muse --non-interactive` run refreshes it; record whether the old refresh token still works
+   # Q5: Keychain item service name only (never -d, never the acct attribute)
+   security dump-keychain 2>/dev/null | grep '"svce"' | grep -i -E 'muse|tbh|meta'
+   #   success: one service name recorded in the spec; nothing else printed
+   #+end_example
+
+*** Deliverables
+    - [ ] =AgentSoftware::supports_credentials()= / =credential_capable_variants()= include Muse
+    - [ ] Muse =CredentialAcquirer= in =crates/ah-agents/src/credential_acquisition.rs=: API key via stdin (=muse auth set --api-key-stdin= semantics, stored as AH static key) and device login run inside an AH-owned home with =TBH_CREDENTIAL_BACKEND=file=
+    - [ ] =ah credentials import muse= from a file-backend =auth.json= only, with an explicit rotation warning
+    - [ ] Projection of stored accounts into =<managed-home>/.config/muse/auth.json= (0600) before launch; =META_API_KEY= for static keys
+    - [ ] Vault payload, provider headers and sync policy in =crates/ah-credentials/src/{vault_payload,provider_headers}.rs=; =ah credentials mint= decision recorded
+    - [ ] Fault-Injection table row and =scripts/probe_agent_credential_reload.py= Muse spec
+    - [ ] Settle Q12 (does a static key leak into Muse's tool environments?) with the M2 mock; supply static keys through =--api-key-stdin= for =exec= if it does
+    - [ ] =ah credentials reauth muse= re-runs the device login inside the same AH-owned home
+    - [ ] Spec §Credentials updated from Q3–Q5 and Q12 results; the =# ah:credentials= block filled in
+
+*** Verification
+    - test_name: test_muse_credentials_import_from_file_backend
+      description: Importing an invented file-backend auth.json stores an account and never touches the source file's mtime
+      status: pending
+      file: crates/ah-cli/tests/credentials_commands.rs
+    - test_name: test_muse_managed_home_projection
+      description: A stored muse account is projected to the managed home's XDG config auth.json with mode 0600 and the launch env carries TBH_CREDENTIAL_BACKEND=file
+      status: pending
+      file: crates/ah-cli/src/agent/start_tests.rs
+    - test_name: test_muse_api_key_never_on_argv
+      description: A static key reaches muse only through META_API_KEY in the child env (or stdin, per Q12), never argv or disk
+      status: pending
+      file: crates/ah-agents/src/muse.rs
+    - test_name: test_muse_static_key_absent_from_tool_environment
+      description: A mock-scripted tool call that runs `env` under an AH-launched muse does not see the static key
+      status: pending
+      file: crates/ah-agents/src/muse.rs
+      allowed_mocks: LLM only
+    - test_name: test_muse_reauth_reuses_managed_home
+      description: reauth for an existing muse account launches `muse login` with HOME, XDG_CONFIG_HOME and TBH_CREDENTIAL_BACKEND=file pointing at that account's managed home (argv/env asserted; no network)
+      status: pending
+      file: crates/ah-cli/tests/credentials_commands.rs
+
+** M11: Output Matcher and Native TUI Harness
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4 M5
+   :END:
+
+   *Goal.* Agent messages and tool output detected from the TUI for the
+   ObservedEventTimeline, and Muse in the native-TUI harness matrices.
+
+*** Deliverables
+    - [ ] =crates/ah-agents/src/output_matchers/muse.rs= + factory; =message_detector.rs= returns it (not =NullOutputMatcher=)
+    - [ ] =AgentType::Muse= in =tests/e2e-tests/acp-client-runs-scenario/src/agent_types.rs= and spawn logic in =agent_launcher.rs= (native-TUI path, synthetic HOME, =--base-url=)
+    - [ ] Muse in =matrix_native_tui.rs=, =native_tui_parity.rs=, =session_format_roundtrip.rs=, =session_format_scenarios.rs=, =harness_matrix.rs=
+
+*** Verification
+    - test_name: test_muse_output_matcher_messages_vs_tool_output
+      description: Lines captured from a real TUI run are classified as agent message vs tool output correctly, ANSI stripped
+      status: pending
+      file: crates/ah-agents/src/output_matchers/muse.rs
+    - test_name: test_muse_message_detection_via_scenario
+      description: Detected messages match the scenario's assistant blocks in count and content
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/native_tui_parity.rs
+      allowed_mocks: LLM only
+
+** M12: Catalog Surfaces, Nix, and Rolling Version Window
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M4 M6
+   :END:
+
+   *Goal.* Muse appears wherever agents are listed, is on the dev-shell
+   =PATH=, and its pinned versions refresh automatically.
+
+*** Deliverables
+    - [ ] =crates/ah-cli/src/health/agents/muse.rs= (version + credential presence, no secrets printed)
+    - [ ] =ah agent models --agent muse= via MSP =model/list=
+    - [ ] =crates/ah-core/src/agent_catalog.rs= + tests; TUI PRIORITY in =agents_selector_model.rs=; OpenAPI =AgentSoftware= in =crates/ah-rest-server/src/models.rs=; WebUI catalog check
+    - [ ] =nix/package-sets/tools.nix=: =muse-code= from the existing =llm-agents= input (or a pinned =fetchurl= of the channel manifest artifacts) in the review agents set; =nix/agent-versions.nix= list + checksums
+    - [ ] =scripts/agent_versions_common.py=: forward-capture discovery from =https://api.meta.ai/muse-code/channels/muse-stable= (cursor/grok pattern); fixture case in =scripts/test_discover_agent_versions.py=
+    - [ ] Capability-model upkeep keyed on =muse --version= and the MSP fingerprint
+    - [ ] =specs/Configuration.md= agent-preference example
+
+*** Verification
+    - test_name: test_muse_health_probe_reports_version_and_credential_presence
+      description: The probe reports the version and whether META_API_KEY or a projected auth.json exists, without reading token values
+      status: pending
+      file: crates/ah-cli/src/health/agents/muse.rs
+    - test_name: test_agent_catalog_includes_muse
+      description: The agent catalog lists Muse Code with the right display name and capabilities
+      status: pending
+      file: crates/ah-core/tests/agent_catalog_tests.rs
+    - test_name: test_discover_muse_versions_forward_capture
+      description: A cached channel response proposes a new in-window build and filters out-of-window builds
+      status: pending
+      file: scripts/test_discover_agent_versions.py
+
+** M13: ACP Participation Decision (MSP→ACP Bridge)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M6 M8
+   :END:
+
+   *Goal.* Decide, with evidence, whether Muse joins the ACP matrices through
+   an in-tree MSP→ACP translation layer. If accepted, implement it and set
+   =supports_acp()= to true; if declined, mark this milestone =superseded=
+   with the reason and record Muse as "no ACP" in every ACP matrix's
+   compatibility notes (never silently omitted).
+
+*** Deliverables
+    - [ ] Decision note in the spec (cost, fidelity loss: approval stages, questions, idempotency)
+    - [ ] If accepted: translator (=session/new=→=session/start=, =session/prompt=→=turn/start=, =session/update=←=item/*=, =request_permission=←=approval/request=, =session/cancel=→=turn/interrupt=, =session/load=→=session/resume=), =acp_binary_name()=/=acp_args()= arms, handshake E2E, and the ACP matrix vectors (=matrix_simple=, =matrix_tools=, =matrix_multi_turn=, =matrix_advanced=, =matrix_thinking=, =matrix_native_permissions=, =agent_session_capture_matrix=, =matrix_harness_parity=, =api_styles=, =expected_events=)
+
+*** Verification
+    - test_name: test_muse_acp_handshake_via_msp_bridge
+      description: (Only if the bridge is accepted) ACP initialize + session/new + session/prompt through the bridge reach a real muse serve and return the echo reply
+      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/muse_integration.rs
+      allowed_mocks: none (echo provider)
+
+** M14: Production Wiring and Extended E2E Matrices
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7 M9 M10 M11 M12
+   :END:
+
+   *Goal.* Muse accepted on every production launch path and present in all
+   applicable matrices, including Windows paths.
+
+   *NEEDS-LIVE (Windows host, Q10):* =muse.exe exec --provider echo x= with
+   =USERPROFILE= set to an empty directory; success: session and config paths
+   recorded in the spec.
+
+*** Deliverables
+    - [ ] REST task/session/vm_session launch with =agent: muse= (=crates/ah-rest-server/src/handlers/=, =executor.rs=); =ah task= / =ah implement= / =ah review= selection
+    - [ ] Launcher/sandbox matrices (=launcher_recording.rs=, =rest_api_sandbox_matrix.rs=, =sandboxed_matrix_*.rs=), resume/fault (=resume_from_ahr_matrix.rs=, =session_file_ahr_agreement.rs=, =cross_client_resume.rs=), =tests/agent-matrix/stuck-commands/= and =sandbox-modes/=
+    - [ ] =live_muse.rs= (=#[ignore]=, operator-run with a real account) mirroring =live_codex.rs=
+    - [ ] Windows path facts (Q10) in the spec
+
+*** Verification
+    - test_name: test_rest_launch_accepts_muse
+      description: REST task launch with agent muse starts the adapter in a synthetic home
+      status: pending
+      file: crates/ah-rest-server/tests/session_branch_resume.rs
+    - test_name: muse_stuck_commands
+      description: Anti-halting detection works for a stuck muse shell tool call
+      status: pending
+      file: tests/agent-matrix/stuck-commands/tests/muse_stuck_commands.rs
+      allowed_mocks: LLM only
+
+** M15: Documentation, Architecture Tables, and Campaign Sign-off
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M14
+   :END:
+
+   *Goal.* Every Integration Surface Map row closed or explicitly decided;
+   docs reflect Muse everywhere tier-1 agents appear.
+
+*** Deliverables
+    - [ ] Muse rows in =docs/architecture/agent-integration-architecture.md= tables
+    - [ ] =specs/3rd-Party-Agents/Muse.md= updated with all milestone evidence; every [inferred] and NEEDS-LIVE item resolved or explicitly carried forward
+    - [ ] Muse added to the "authoritative supported set" note in the agent template
+    - [ ] Integration Surface Map: every row has its milestone completed
+
+*** Verification
+    - test_name: cargo run -q -p ah-cli --bin ah -- lint --check-tests milestones/Muse-Build-Integration.milestones.org
+      description: All verification pointers of completed milestones resolve to real tests
+      status: pending
+
+* References
+  - [[file:../specs/3rd-Party-Agents/Muse.md][Muse agent spec]]
+  - [[file:Grok-Build-Integration.milestones.org][Grok Build campaign]] (pattern source)
+  - [[file:../docs/contributors/how-to-add-support-for-new-agents.md][How to Add Support for New Agents]]
+  - =crates/ah-agents/src/agent_fork/codex_app_server.rs= (MSP host template)
+  - =issues/2026-10-17-ah-credentials-has-no-provider-for-muse-code.org=

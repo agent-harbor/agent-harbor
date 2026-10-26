@@ -26,6 +26,13 @@
 //! Mock sessions short-circuit ahead of both, so tests exercise the command
 //! surface without a desktop of any kind.
 //!
+//! When the GuiAssert desktop substrate is selected (`--substrate guiassert`,
+//! `AH_DESKTOP_SUBSTRATE`; see [`super::substrate`] and
+//! `specs/Computer-Use/GuiAssert-Substrate.md`), [`fetch_tree`] and
+//! [`perform_action`] go through the GuiAssert binding ahead of everything
+//! else, the mock session included: an explicit selection reaches GuiAssert or
+//! fails, and is never answered by another backend.
+//!
 //! # Why macOS reads go through Mac2 rather than `AXUIElement`
 //!
 //! Computer-Use M3.a pins Appium Mac2 (deliverable 1) and then asks for the
@@ -56,6 +63,13 @@ pub async fn fetch_tree(
     app: Option<&str>,
     max_depth: u32,
 ) -> Result<AccessibilityNode> {
+    // GuiAssert desktop substrate (GA3). Checked before the mock session: an
+    // explicit `--substrate guiassert` must reach GuiAssert (or fail), never
+    // quietly answer from another fixture.
+    if let Some(ga) = super::substrate::binding()? {
+        return super::substrate::fetch_tree(&ga, session, app, max_depth).await;
+    }
+
     // A mock session must win on every platform: it is how the command surface
     // is tested where no desktop exists at all.
     if let Some(tree) = super::session::mock_tree_if_mock_session(session, endpoint).await? {
@@ -147,6 +161,13 @@ pub async fn perform_action(
     action: &str,
     value: Option<&str>,
 ) -> Result<()> {
+    if let Some(ga) = super::substrate::binding()? {
+        let _ = (force_new, endpoint, app);
+        return super::substrate::perform_action(&ga, session, path, action, value)
+            .await
+            .map(|_| ());
+    }
+
     #[cfg(target_os = "macos")]
     {
         if let Some(isolated) = super::macos_isolated::active()? {

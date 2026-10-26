@@ -147,6 +147,7 @@ mod tests {
 
     /// Test poll_pidfd with Duration::ZERO for non-blocking check.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_poll_pidfd_nonblocking() {
         use super::super::fd::pidfd_open_raw;
 
@@ -180,6 +181,7 @@ mod tests {
 
     /// Test poll_pidfd with a short timeout.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_poll_pidfd_timeout() {
         use super::super::fd::pidfd_open_raw;
         use std::time::Instant;
@@ -225,6 +227,7 @@ mod tests {
 
     /// Test poll_pidfd with an invalid fd.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_poll_pidfd_invalid_fd() {
         // Use a large positive fd that's very unlikely to be open.
         // Note: poll() with fd=-1 ignores that entry per POSIX, so we must use
@@ -239,6 +242,7 @@ mod tests {
 
     /// Test that very large timeouts don't overflow.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_poll_pidfd_large_timeout() {
         use super::super::fd::pidfd_open_raw;
 
@@ -270,6 +274,7 @@ mod tests {
     /// Test poll_pidfd detects process exit.
     /// This test spawns a child process and waits for it to exit.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_poll_pidfd_detect_exit() {
         use super::super::fd::pidfd_open_raw;
         use std::process::Command;

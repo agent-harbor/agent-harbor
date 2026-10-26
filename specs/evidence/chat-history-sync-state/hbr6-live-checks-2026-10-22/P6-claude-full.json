@@ -1,0 +1,542 @@
+{
+ "label": "P6",
+ "provider": "claude",
+ "mode": "full",
+ "startedAt": "2026-10-22T02:00:54.698Z",
+ "requests": [
+  {
+   "n": 1,
+   "at": "2026-10-22T02:01:03.971Z",
+   "url": "claude.ai/api/organizations",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 3471,
+   "headers": {
+    "alt-svc": "",
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "date": "",
+    "priority": "",
+    "request-id": "",
+    "server": "",
+    "server-timing": "",
+    "strict-transport-security": "",
+    "vary": "",
+    "x-robots-tag": ""
+   },
+   "note": "organizations"
+  },
+  {
+   "n": 2,
+   "at": "2026-10-22T02:01:06.575Z",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 2551,
+   "headers": {
+    "alt-svc": "",
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "date": "",
+    "priority": "",
+    "request-id": "",
+    "server": "",
+    "server-timing": "",
+    "strict-transport-security": "",
+    "vary": "",
+    "x-robots-tag": ""
+   },
+   "note": "backfill listing (no params)"
+  },
+  {
+   "n": 3,
+   "at": "2026-10-22T02:01:09.486Z",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations?limit=1",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 2130,
+   "headers": {
+    "accept-encoding": "",
+    "alt-svc": "",
+    "anthropic-organization-id": "",
+    "anthropic-workspace-id": "",
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "date": "",
+    "priority": "",
+    "request-id": "",
+    "server": "",
+    "server-timing": "",
+    "strict-transport-security": "",
+    "vary": "",
+    "x-robots-tag": ""
+   },
+   "note": "limit=1"
+  },
+  {
+   "n": 4,
+   "at": "2026-10-22T02:01:12.431Z",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations?limit=1&offset=0",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 2551,
+   "headers": {
+    "alt-svc": "",
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "date": "",
+    "priority": "",
+    "request-id": "",
+    "server": "",
+    "server-timing": "",
+    "strict-transport-security": "",
+    "vary": "",
+    "x-robots-tag": ""
+   },
+   "note": "paged"
+  },
+  {
+   "n": 5,
+   "at": "2026-10-22T02:01:14.772Z",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations?limit=1&offset=1",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 2,
+   "headers": {
+    "accept-encoding": "",
+    "alt-svc": "",
+    "anthropic-organization-id": "",
+    "anthropic-workspace-id": "",
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-length": "",
+    "content-type": "application/json",
+    "date": "",
+    "priority": "",
+    "request-id": "",
+    "server": "",
+    "server-timing": "",
+    "strict-transport-security": "",
+    "x-robots-tag": ""
+   },
+   "note": "paged"
+  },
+  {
+   "n": 6,
+   "at": "2026-10-22T02:01:16.912Z",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations?limit=1000",
+   "status": 200,
+   "attempt": 1,
+   "bytes": 2551,
+   "headers": {
+    "alt-svc": "",
+    "cf-cache-status": "",
+    "cf-ray": "",
+    "content-encoding": "",
+    "content-type": "application/json",
+    "date": "",
+    "priority": "",
+    "request-id": "",
+    "server": "",
+    "server-timing": "",
+    "strict-transport-security": "",
+    "vary": "",
+    "x-robots-tag": ""
+   },
+   "note": "limit=1000"
+  }
+ ],
+ "notes": [],
+ "sessionPath": "root",
+ "providerCookieCount": 21,
+ "pageRequestsAtLoad": [
+  {
+   "at": "2026-10-22T02:00:55.484Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations_v2?limit=30&offset=0&archived=false&consistency=eventual",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.546Z",
+   "method": "GET",
+   "url": "claude.ai/edge-api/bootstrap/#450496ce/app_start?statsig_hashing_algorithm=djb2&growthbook_format=sdk&cache_bust=1&include_system_prompts=false",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.639Z",
+   "method": "GET",
+   "url": "claude.ai/v1/privacy-consents?prefix=cookies.",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.659Z",
+   "method": "GET",
+   "url": "claude.ai/api/claude_code/organizations/#450496ce/user_settings",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.662Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/reflections/settings",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.683Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/mcp/remote_servers_with_connection",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.709Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/skills/list-skills",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.762Z",
+   "method": "POST",
+   "url": "claude.ai/v1/code/github/get-batch-branch-status?caller=ccd-sidebar",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.763Z",
+   "method": "GET",
+   "url": "claude.ai/v1/code/sessions?tags=cowork-remote&limit=100&include_trigger_sessions=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.765Z",
+   "method": "GET",
+   "url": "claude.ai/v1/code/triggers?limit=100&tags=cowork-scheduled",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.767Z",
+   "method": "GET",
+   "url": "claude.ai/v1/code/channels?scope=joined&include_members=true&include_archived=true&limit=200",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.767Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/sync/github/auth",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.883Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/pending_domain_claim",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.895Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/memory/settings",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.914Z",
+   "method": "POST",
+   "url": "claude.ai/cdn-cgi/challenge-platform/h/b/jsd/oneshot/#f6abf6a6/#72e98182/#68226e18",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.918Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/experiences/claude_web?locale=en-US",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.958Z",
+   "method": "GET",
+   "url": "claude.ai/api/account_profile",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.973Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/projects?include_harmony_projects=true&limit=30&starred=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:55.990Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations_v2?limit=30&starred=true&archived=false&consistency=eventual",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.025Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/discoverable",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.025Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/projects?include_harmony_projects=true&limit=30&creator_filter=is_creator&order_by=latest_activity",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.233Z",
+   "method": "GET",
+   "url": "claude.ai/api/frame/types?org=#450496ce",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.295Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/subscription_details?cached=true",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.296Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/projects_v2?limit=10&offset=0&creator_filter=is_creator&is_archived=false",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.332Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/marketplaces/list-account-marketplaces",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.394Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/plugins/list-plugins?enabled_only=true&limit=1000",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.509Z",
+   "method": "POST",
+   "url": "claude.ai/claudeai-rpc/#f6a9b10e/GetNewConversationDefaults",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.578Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/mcp/v2/bootstrap",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.599Z",
+   "method": "GET",
+   "url": "claude.ai/v1/code/sessions?statuses=active&statuses=paused&limit=50",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.698Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations_v2?limit=30&offset=0&archived=false&consistency=strong",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.887Z",
+   "method": "GET",
+   "url": "claude.ai/api/frame/types/#daad6366/instances?limit=200&org=#450496ce",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.934Z",
+   "method": "GET",
+   "url": "claude.ai/v1/environment_providers/private/organizations/#450496ce/environments?limit=1000",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:00:56.944Z",
+   "method": "POST",
+   "url": "claude.ai/api/organizations/#450496ce/experiences/track",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:01:00.048Z",
+   "method": "GET",
+   "url": "claude.ai/edge-api/client-health/check?platform=web&bundle=#3e1ebdb7&locale=en-US",
+   "status": 200,
+   "type": "xhr"
+  }
+ ],
+ "savedAt": "2026-10-22T02:01:16.913Z",
+ "orgs": [
+  {
+   "org": "#450496ce",
+   "capabilities": [
+    "claude_max",
+    "chat"
+   ],
+   "plain": {
+    "status": 200,
+    "count": 1,
+    "order": {
+     "items": 1,
+     "unique": 1,
+     "duplicates": 0,
+     "adjacentTiePairs": 0,
+     "itemsInTies": 0,
+     "outOfOrderPairs": 0,
+     "outOfOrderSamples": [],
+     "missingTime": 0,
+     "nonIncreasing": true,
+     "newest": 1788201406.031,
+     "oldest": 1788201406.031
+    },
+    "itemKeys": {
+     "uuid": 1,
+     "name": 1,
+     "summary": 1,
+     "model": 1,
+     "created_at": 1,
+     "updated_at": 1,
+     "settings": 1,
+     "is_starred": 1,
+     "is_archived": 1,
+     "is_temporary": 1,
+     "project_uuid": 1,
+     "session_id": 1,
+     "workspace_session_id": 1,
+     "workspace_upgraded": 1,
+     "is_multiplayer": 1,
+     "has_assistant_outputs": 1,
+     "latest_assistant_output_kind": 1,
+     "latest_assistant_output_at": 1,
+     "needs_input": 1,
+     "needs_input_kind": 1,
+     "local_project_id": 1,
+     "moved_to_project": 1,
+     "live_status": 1,
+     "live_status_started_at": 1,
+     "last_settled_at": 1,
+     "last_read_at": 1,
+     "platform": 1,
+     "is_wiggle_enabled": 1,
+     "effective_thinking_mode": 1,
+     "current_leaf_message_uuid": 1,
+     "user_uuid": 1,
+     "project": 1
+    },
+    "headers": {
+     "alt-svc": "",
+     "cf-cache-status": "",
+     "cf-ray": "",
+     "content-encoding": "",
+     "content-type": "application/json",
+     "date": "",
+     "priority": "",
+     "request-id": "",
+     "server": "",
+     "server-timing": "",
+     "strict-transport-security": "",
+     "vary": "",
+     "x-robots-tag": ""
+    }
+   },
+   "limitProbe": {
+    "limit": 1,
+    "status": 200,
+    "count": 1,
+    "honoured": true
+   },
+   "paged": {
+    "limit": 1,
+    "requests": 2,
+    "count": 1,
+    "unique": 1,
+    "onlyInPaged": 0,
+    "onlyInPlain": 0,
+    "sameOrder": true
+   },
+   "limit1000": {
+    "status": 200,
+    "count": 1
+   }
+  }
+ ],
+ "outcome": "ok",
+ "requestCount": 6,
+ "blockedLogoutRequests": [],
+ "pageRequestsTail": [
+  {
+   "at": "2026-10-22T02:01:03.971Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:01:06.575Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:01:09.485Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations?limit=1",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:01:12.430Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations?limit=1&offset=0",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:01:14.771Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations?limit=1&offset=1",
+   "status": 200,
+   "type": "xhr"
+  },
+  {
+   "at": "2026-10-22T02:01:16.911Z",
+   "method": "GET",
+   "url": "claude.ai/api/organizations/#450496ce/chat_conversations?limit=1000",
+   "status": 200,
+   "type": "xhr"
+  }
+ ]
+}

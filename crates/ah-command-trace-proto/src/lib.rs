@@ -12,6 +12,16 @@
 /// Which traced process is the agent (or Agent Harbor's plumbing that
 /// launches it): the launcher's marker, [`AGENT_LAUNCHED_BY_ENV`].
 pub mod agent_launch;
+/// The spawn-time contract between the shim and `ah-command-relay`, the
+/// `auto_background` takeover transport's per-command interposer.
+pub mod command_relay;
+/// What counts as a command an agent runs: the live monitor's selection,
+/// shared with the shim, which applies it at spawn time.
+pub mod command_selection;
+/// The exec-time veto's shared vocabulary: the destructive class, the shim's
+/// switch, and how a refusal line reads.
+/// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+pub mod exec_veto;
 pub mod messages;
 /// What the built command-trace shim artifact is called, on each platform.
 /// Shared so the launcher, the proxy, the PTY runner and the ACP client cannot
@@ -25,10 +35,14 @@ pub use agent_launch::{AGENT_LAUNCHED_BY_ENV, agent_launched_by, is_launched_age
 pub use windows_command_line::split_windows_command_line;
 
 // Re-export key types
+pub use exec_veto::{
+    Classified, FindInvocation, GitInvocation, RemovalOp, classify, parse_find, parse_git,
+    render_refusal_line,
+};
 pub use messages::{
     AllowlistInsert, AllowlistInsertResponse, AllowlistMatchConsume, AllowlistMatchConsumeResponse,
-    CommandChunk, CommandEnd, CommandEvent, CommandStart, CommandTraceMessage, FileWrite,
-    HandshakeMessage, HandshakeResponse, Request, Response,
+    CommandChunk, CommandEnd, CommandEvent, CommandStart, CommandTraceMessage, ExecCheckRequest,
+    ExecCheckResponse, FileWrite, HandshakeMessage, HandshakeResponse, Request, Response,
 };
 
 /// The `command_id` the shim puts on every message about the process `pid`:

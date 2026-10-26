@@ -666,9 +666,11 @@ mod tests {
     /// a host configuration it does not control, because a machine with a
     /// writable store is a real (if weaker) deployment and the honest result
     /// there is the refusal.
-    // Unix only: it asserts uid ownership, `/proc` or `/nix/store` facts, and
-    // the crate implements only the Linux Nix-store measurement (no Windows
-    // Authenticode/WDAC arm; see the crate docs), so on Windows it has no subject.
+    // Unix only: the writable case turns on POSIX ownership, and the crate
+    // implements only the Linux Nix-store measurement (no Windows
+    // Authenticode/WDAC arm; see the crate docs), so on Windows it has no
+    // subject. Everything it reads now exists on macOS too -- the real store is
+    // already guarded by `is_dir()`.
     #[cfg(unix)]
     #[test]
     fn a_writable_store_root_is_not_a_measurement_source() {
@@ -702,12 +704,17 @@ mod tests {
 
         // A root that exists but is a regular FILE is also not a store root --
         // census row `M02` deleted that check and survived, because nothing fed
-        // a non-directory. `/proc/version` is a regular file on every Linux
-        // host, and it is root-owned and unwritable, so it reaches the
-        // directory check rather than being refused for writability first.
-        match StoreRoot::at("/proc/version").require_external() {
+        // a non-directory. Any regular file this process can read is a subject:
+        // `require_external` tests `is_dir` BEFORE writability, so a file in the
+        // tempdir reaches the directory refusal rather than the writable-root
+        // one. This read `/proc/version`, chosen to be unwritable even by root
+        // back when the two checks ran in the other order; that path does not
+        // exist off Linux, which is the whole reason this test failed there.
+        let plain = dir.path().join("not-a-directory");
+        fs::write(&plain, b"").expect("create a regular file");
+        match StoreRoot::at(&plain).require_external() {
             Err(MeasurementRefusal::Unreadable { path, detail }) => {
-                assert_eq!(path, std::path::PathBuf::from("/proc/version"));
+                assert_eq!(path, plain);
                 assert!(
                     detail.contains("must be a directory"),
                     "the refusal must say WHY, so a reader can tell it from a missing path; \

@@ -73,6 +73,76 @@ command = ['cargo', 'build', '-p', 'mock-tui-dashboard']
 filter = 'binary(tui_dashboard_pty_plugin_panel)'
 setup = 'build-mock-tui-dashboard'
 
+# ── sbx-helper binary (safety-prompt test harness, layer 2) ───────────────
+# `tests/safety-harness` launches every sandboxed workload through
+# `sbx-helper --static-mode` (specs/Agent-Safety-Prompts.md § Testing, defence
+# layer 2) and deliberately BUILDS the helper rather than trusting whatever is
+# on disk, so a stale one (predating `--ro-bind`) cannot stand in for it.
+# `sbx-helper` is a separate workspace member, so `cargo nextest run -p
+# ah-safety-harness` does not build it, and doing that build inside
+# `resolve_sbx_helper` charged it to the FIRST test's time budget while the
+# other 20 blocked on Cargo's package-cache lock: all 21 timed out at the
+# default profile's 60s under `just test-in-vm` on 2026-10-18, on a cold guest
+# tree. (Host runs had missed it because `just test-rust-package*` passes
+# `--profile single` — 600s — and the host helper was already built, so the
+# nested build was a no-op.) Built here instead: once per run, in the setup
+# phase, outside the per-test timeout, and only when one of these tests is
+# selected. With the helper pre-built the package's 29 tests run in 3.5s end to
+# end, slowest test 2.2s, so no per-test timeout override is needed. nextest
+# merges `profile.default.scripts` into every profile, so `--profile single`
+# (the `just test-rust-package*` recipes) gets this setup script too — verified
+# on nextest 0.9.143.
+#
+# The script hands the exact artifact path to the tests in `AH_SBX_HELPER_BIN`
+# via `$NEXTEST_ENV`, which is what `resolve_sbx_helper` prefers; its own build
+# stays as the fallback for a plain `cargo test` with no setup script.
+#
+# `slow-timeout` is set explicitly because this build is COLD in the
+# `just test-in-vm` guest, whose Cargo target directory starts empty and which
+# must compile the sandbox crates, clap and tokio before the helper links. The
+# profile's own 30s x 2 is a per-test budget sized for tests, not for a cold
+# dependency build; 120s x 10 bounds it at 20 minutes while still printing a
+# SLOW notice every two minutes.
+[scripts.setup.build-sbx-helper]
+command = ['bash', 'scripts/build-sbx-helper-for-tests.sh']
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+# Also the two exec-time-veto tests (Agent-Safety-Prompts M-S2), which drive a
+# destructive-shaped command and therefore launch every case through the same
+# `sbx-helper --static-mode` sandbox the harness proves — and M-S3's
+# `filesystem_sandbox`, which asks the opposite question of the same sandbox:
+# does the gate's own probe tell a sealed host view from an open one? It runs
+# no destructive command at all (one `printf x >` into a directory it
+# created), but it needs the real helper because the thing it measures IS the
+# helper's mount plan.
+# M-S4's layered scenario test is the same harness with all seven layers, so
+# it needs the same helper.
+filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox) | binary(claude_safety_prompt_catalogue) | binary(claude_safety_prompts_layered)'
+setup = 'build-sbx-helper'
+
+# ── command-trace shim cdylib (exec-time veto tests) ─────────────────────
+# The exec-time veto lives in the shim, so the tests that measure it have to
+# load the real `LD_PRELOAD` artifact. `crates/ah-recorder` has no dependency
+# on the shim (and must not grow one: a cdylib is loaded, not linked), so
+# `cargo nextest run -p ah-recorder` does not build it. Built here instead:
+# once per run, in the setup phase, outside the per-test timeout, off Cargo's
+# package-cache lock, and only when one of these tests is selected. The script
+# exports the exact artifact path in `AH_CMDTRACE_SHIM`;
+# `ah_safety_harness::veto::locate_command_trace_shim` prefers that and falls
+# back to searching the target directory for a plain `cargo test`.
+[scripts.setup.build-cmdtrace-shim]
+command = ['bash', 'scripts/build-cmdtrace-shim-for-tests.sh']
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+# `ah-safety-harness` itself now needs the shim: layer 3 of
+# specs/Agent-Safety-Prompts.md § Testing is the exec-time veto refusing the
+# session's enforcement canary, which only the real `LD_PRELOAD` artifact can
+# do. So does M-S4's layered scenario test, which establishes all seven layers.
+filter = 'binary(exec_check) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered)'
+setup = 'build-cmdtrace-shim'
+
 [profile.default]
 fail-fast = false
 
@@ -326,7 +396,7 @@ test-group = 'hang-diagnosis-fixtures'
 # crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs, which is the
 # same treatment `ah-migrate-hosted` already has and for the same reason.
 filter = '''
-  package(ah-cli) & binary(/^(executor_gateway_org_lease|wa1_workspace_catalog_e2e)$/)
+  package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
@@ -481,6 +551,70 @@ slow-timeout = { period = "300s", terminate-after = 30, grace-period = "30s" }
 # selected-profile override resolves before this one.
 filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(/^nixos_/)'
 test-group = 'production-nix-evaluation'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The devshell tests that shell out to `nix eval`. Five of them were killed at
+# exactly 60s on the x86_64-linux leg of run 40068765958 -- four `ah-core`
+# members at consecutive scheduler indices (9673-9676, i.e. admitted together)
+# plus `ah-cli`'s `test_devshell_validation_with_flake` at 5576:
+#
+#   ah-core devshell::tests::test_devshell_names_empty_flake        60.052s
+#   ah-core devshell::tests::test_devshell_names_regex_parsing      60.014s
+#   ah-core devshell::tests::test_devshell_validation_success       60.043s
+#   ah-core devshell::tests::test_devshell_validation_failure       60.052s
+#   ah-cli  task::tests::test_devshell_validation_with_flake        60.017s
+#
+# The assertions are not what costs. On a 32-core x86_64 NixOS host inside the
+# dev shell the whole `ah-core` family runs in 1.177s, about 0.26s per test.
+# But that figure does NOT generalise to the runners, and it is a mistake to
+# size a budget from it: on the darwin leg of run 40068765958 the same two
+# tests took 39.892s and 52.680s and PASSED, inside the default 60s. So the
+# honest statement is narrower than "these tests are fast" -- it is "their
+# assertions are trivial, and their wall time is set by how long `nix` takes to
+# start on the host".
+#
+# What makes `nix` slow to start here: `devshell_names` asks `nix eval` twice
+# before falling back to the regex parse these tests assert on (their flakes
+# are ten lines and deliberately malformed, so both attempts must fail first),
+# and a `nix` process cannot start while the store's big garbage-collector lock
+# is held. CI sets min-free/max-free, so auto-GC runs during the suite.
+#
+# Deliberately NOT fixed by bounding the `nix eval` calls in `devshell_names`:
+# a timeout there would make a healthy-but-slow flake fall through to the regex
+# parse, which cannot see devshells defined through overlays or let-bindings.
+# That trades a visible timeout for a silently wrong answer in production.
+#
+# A `test-group = { max-threads = 1 }` was tried here and REMOVED. It was meant
+# to stop the suite stacking its own `nix` invocations, and it did the opposite
+# of helping: capping the group moved these tests from the middle of the run
+# (indices 9030 and 9357 on darwin, 9673-9676 on linux) to the very end
+# (17076-17080), where store pressure from the whole completed suite is at its
+# peak and auto-GC is most likely to be holding the lock. All four then spent
+# the full budget and were killed, turning two passing-but-slow tests into
+# failures and adding 21 minutes to the leg (666s -> 1919s). Do not re-add it
+# without a measurement that contradicts that one.
+#
+# 60s x 5 = 300s mirrors the production-flake entry above: long enough to
+# outlast a GC pause, short enough to still terminate a genuinely wedged `nix`.
+# Note that it did not rescue the darwin four at the end of the run, so this
+# budget is insurance against a slow start, NOT against a held GC lock.
+#
+# A caution for anyone reading a single run as evidence here: the same linux
+# suite took 2219s on run 40068765958 and 421s on run 40318704437. With
+# run-to-run variance of that size, one before/after pair cannot establish that
+# a timeout change fixed anything.
+#
+# The selector is a name pattern, not the five that happened to fail, so a
+# sixth devshell test inherits the budget instead of rediscovering it. It
+# selects nine tests, verified with `cargo nextest list -E` against this
+# filter: the five above plus `ah-core`'s `test_devshell_names_no_flake` and
+# `test_devshell_without_flake` and `ah-cli`'s `test_devshell_validation_no_flake`
+# and `test_devshell_only_for_new_branches`. Those four lose nothing by being
+# included -- each returns before any `nix` call (there is no flake to ask
+# about) and finishes in about 0.00s, so a budget they never approach is
+# invisible to them.
+filter = '(package(=ah-core) & test(/^devshell::tests::/)) | (package(=ah-cli) & test(/^task::tests::test_devshell_/))'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -1436,7 +1570,7 @@ store-failure-output = true
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
 filter = '''
-  package(ah-cli) & binary(/^(executor_gateway_org_lease|wa1_workspace_catalog_e2e)$/)
+  package(ah-cli) & binary(/^(executor_gateway_org_lease|hosted_executor_workspace|wa1_workspace_catalog_e2e)$/)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
@@ -1467,6 +1601,35 @@ slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 # Keep focused overlay-isolation runs serialized on the shared AgentHarborFS mount.
 filter = 'package(acp-client-runs-scenario) & binary(sandboxed_matrix_fs_isolation) & test(test_overlay_isolation_via_rest_api)'
 test-group = 'agentharborfs-shared-mount'
+
+[[profile.single.overrides]]
+# Milestone S1 (Agent-Safety-Prompts): the same budget as the default-profile
+# entry for `claude_safety_prompt_catalogue`. Without it the focused run — the
+# one an implementer and a reviewer actually use — would inherit this profile's
+# generic ten-minute ceiling, which a ~30-entry real-agent PTY matrix (measured
+# at 5-6 minutes warm on gpu-server-002) can cross on a cold or loaded host.
+filter = 'package(acp-client-runs-scenario) & binary(claude_safety_prompt_catalogue)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 15, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# Milestone S4 (Agent-Safety-Prompts): `claude_safety_prompts_layered` is S1's
+# production-path sibling and drives the real Claude Code TUI TWICE per
+# catalogue entry — a deny-form and an allow-form — plus four gap cases: 68
+# launches, each a scenario mock and the agent inside an
+# `sbx-helper --static-mode` sandbox with the exec-time veto live. Each case
+# also carries layer 7's own wall clock (the harness kills the case's cgroup at
+# `DEFAULT_CASE_TIMEOUT`), so this bound exists for the binary, not for a
+# wedged case: the harness reports that one as a layer-7 failure with the cause
+# named, which the runner's timeout cannot do.
+#
+# Sized from S1's measurement (6s with no prompt, 20s with one) at twice the
+# case count: 25-30 minutes for the whole binary. 120s x 40 = 80 minutes leaves
+# the same ~3x headroom S1 has. Serialized under acp-spawn-heavy, like every
+# other real-agent binary here.
+filter = 'package(acp-client-runs-scenario) & binary(claude_safety_prompts_layered)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 40, grace-period = "20s" }
 
 [[profile.single.overrides]]
 filter = 'package(agentharborfs) & test(/case_1_interpose/)'
@@ -1758,6 +1921,22 @@ test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
 
 [[profile.default.overrides]]
+# Milestone S1 (Agent-Safety-Prompts): `claude_safety_prompt_catalogue` drives
+# the REAL Claude Code TUI in a PTY once per catalogue entry — about 30 entries
+# — each a full launch of the scenario mock plus the agent inside an
+# `sbx-helper --static-mode` sandbox, one scripted turn, and (for the entries
+# that prompt) the answer and the wait for Claude Code to act on it. Measured
+# on gpu-server-002 on 2026-10-20: 6s for an entry with no prompt, 20s for one
+# that prompts, so the whole binary is 8-10 minutes. 120s x 15 = 30 minutes
+# leaves ~3x headroom over that while still printing a SLOW notice every two
+# minutes and killing a genuinely wedged agent. Serialized under
+# acp-spawn-heavy, like every other real-agent binary here, so the PTYs do not
+# starve each other's rendering.
+filter = 'package(acp-client-runs-scenario) & binary(claude_safety_prompt_catalogue)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 15, grace-period = "20s" }
+
+[[profile.default.overrides]]
 # Agent Notification Channel M4: `notification_hook_matrix` builds `ah` (a
 # no-op when it is current, minutes after a source change) and then, per agent
 # (Codex, Gemini CLI, Cline), runs the installed notification hook as a real
@@ -1765,6 +1944,16 @@ slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
 # cell, three of them concurrently by design. No real agent and no proxy, but
 # the build alone needs well beyond the default 60s ceiling.
 filter = 'package(acp-client-runs-scenario) & binary(notification_hook_matrix)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
+
+[[profile.default.overrides]]
+# Agent Notification Channel M6: `notification_inject_matrix` builds `ah` (a
+# no-op when it is current) and per cell runs the real `ah agent record`
+# around the real `ah agent start` and a fake agent TUI, waiting out the agent's
+# turns and the injector's quiet windows (a cell takes 15-40 s). Serialized
+# under acp-spawn-heavy so the recorders' PTYs do not starve each other.
+filter = 'package(acp-client-runs-scenario) & binary(notification_inject_matrix)'
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
 
@@ -1831,7 +2020,7 @@ slow-timeout = { period = "120s", terminate-after = 6, grace-period = "30s" }
 
 [[profile.default.overrides]]
 filter = '''
-package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm)$/)
+package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status|daemon_server_pool|account_limits_sync)$/)
 '''
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
@@ -1843,6 +2032,17 @@ slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = 'package(acp-client-runs-scenario) & (test(/^matrix_/) | test(/^session_format_/) | test(/^test_real_agents_/) | test(/harness_parity/) | test(/rest_api_.*matrix/) | binary(/native_tui/) | binary(/^(matrix_llm_response|matrix_agent_actions)$/))'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "30s" }
+
+# Halt-Discovery H1: each overload-absorption test runs the real Codex CLI
+# against the scenario LLM mock up to four times (the no-proxy baseline, then
+# the request-rewriting, MITM-HTTP and MITM-WebSocket paths), and Codex's own
+# retries wait real time. Alone the binary's 25 tests finish in about 130s
+# with every test well under a minute; the wider ceiling keeps that true
+# under full-suite load without hiding a hang (each Codex run is itself
+# capped at 90s).
+[[profile.default.overrides]]
+filter = 'package(llm-api-proxy) & binary(codex_overload_absorption)'
+slow-timeout = { period = "120s", terminate-after = 3, grace-period = "10s" }
 
 # Agent-Question-Automation M3/M8: the real-agent Manager-reply / auto-answer E2E
 # tests run several real coding agents (Codex/ClaudeCode) sequentially across the

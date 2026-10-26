@@ -241,6 +241,7 @@ async fn test_ah_home_environment_override() {
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
         codex: Default::default(),
+        entitlement: Default::default(),
         base_config_dir: None,
         ah_home_override: Some(ah_home.clone()),
     };
@@ -286,6 +287,7 @@ async fn test_ah_home_custom_storage_path_precedence() {
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
         codex: Default::default(),
+        entitlement: Default::default(),
         base_config_dir: None,
         ah_home_override: Some(ah_home.clone()),
     };
@@ -331,6 +333,7 @@ async fn test_credentials_config_serialization() {
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
         codex: Default::default(),
+        entitlement: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     };
@@ -488,6 +491,7 @@ async fn test_full_config_precedence_system_user_repo_ah_home() {
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
         codex: Default::default(),
+        entitlement: Default::default(),
         base_config_dir: credentials_config.base_config_dir,
         ah_home_override: None,
     };

@@ -5,13 +5,17 @@ pub mod access_point;
 pub mod account_resolution;
 pub mod agentharborfs_helpers;
 pub mod audit;
+#[cfg(unix)]
+pub mod background;
 pub mod branch;
 pub mod cloud_vm_session_launcher;
 pub mod command;
 pub mod command_dispatch_worker;
 pub mod crash_recovery;
 pub mod credential_selection;
+pub mod data_source_grant;
 pub mod devcontainer_session_launcher;
+pub mod endpoint_access;
 pub mod enroll;
 pub mod evidence;
 pub mod extras_entitlement;
@@ -21,10 +25,14 @@ pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
 pub mod issue;
+/// How `ah agent start` waits for an agent it spawned instead of `exec`ing:
+/// signal forwarding, exit status and the adopted row's settlement.
+pub(crate) mod launch_wait;
 pub mod managed_home_env;
 pub mod models;
 pub mod monitor;
 pub mod notification_hook;
+pub mod turn_boundary;
 // `network` and `request_domain` wire the (currently Unix-only) egress-broker
 // stack into agent launch. The broker itself depends on Unix-domain sockets,
 // `SO_PEERCRED`/`getpeereid`, and inherited FD control channels — the Windows
@@ -35,6 +43,7 @@ pub mod operations_worker;
 pub mod placement;
 pub mod prewarm;
 pub mod reconciler;
+pub mod remote_llm_proxy;
 pub mod repo_llm_policy;
 #[cfg(unix)]
 pub mod request_domain;

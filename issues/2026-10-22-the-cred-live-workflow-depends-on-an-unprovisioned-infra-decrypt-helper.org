@@ -1,0 +1,100 @@
+#+TITLE: The cred-live workflow depends on an unprovisioned infra decrypt helper
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ 2144ced87a + the M15 Tier-2a change; infra @ 6822d0b (origin/live) and every fetched infra ref (code reading)
+  :area: .github/workflows/cred-live-nightly.yml, crates/ah-cred-test-server/test-accounts.toml; infra (cred-live secrets, runner profile)
+  :END:
+
+* Observed
+
+  =.github/workflows/cred-live-nightly.yml= runs two jobs on a
+  =[self-hosted, linux, cred-live]= runner. Both decrypt their live secrets by
+  calling =ah-cred-live-decrypt=, an executable the workflow expects the
+  runner's infra profile to put on =PATH=:
+
+  - job =soft= (Tier 2a) calls =ah-cred-live-decrypt <dir> <soft_ref>...= with
+    the names =ah-cred-test-server --print-secret-refs soft= prints;
+  - job =hard= (Tier 2b) calls =ah-cred-live-decrypt <dir>= for the whole
+    roster.
+
+  None of the infra side exists. No commit on any fetched ref of the infra
+  repo (=origin/live= at =6822d0b= and every other fetched remote branch) contains
+  =ah-cred-live-decrypt=, =modules/cred-live/=, =machines/ci/secrets/cred-live/=
+  or a runner carrying the =cred-live= label. The helper and its
+  =<dir> [<secret_ref>...]= interface were first written into the workflow by
+  the M15 scaffold (=a37b03691d=) and are an assumption, not a contract infra
+  implements. The M0 deliverable note in
+  =milestones/Credential-Automation.milestones.org= (§M0) says the infra
+  plumbing "already exists and matches"; that is not true of any infra ref
+  available here.
+
+  Consequences today:
+
+  - Both jobs queue for a =cred-live= runner no fleet provides. If one is
+    added without the helper, the decrypt step emits a warning annotation and
+    every live test self-skips. The live gates stay unverified, but no secret
+    is exposed.
+  - Tier 2a added three soft refs that no infra roster carries:
+    =claude-browser-session=, =chatgpt-browser-session= and
+    =grok-browser-session=. The registry also expects the existing names
+    (=claude-setup-token=, =codex-consumer-lineage=, =cursor-api-key=,
+    =cursor-browser-session=, =copilot-pat=, =grok-xai-key=, =gemini-session=
+    and the =*-totp-seed= hard refs of codex, cursor and grok).
+  - Tier 2b (2026-10-23) wires every provider to its production recovery path
+    and so needs hard refs the roster did not name before: =codex-password=,
+    =grok-password=, =cursor-password=, =copilot-password= (the first factor an
+    M2 adapter types) and =claude-email-channel= (the API credential of the
+    Claude account's login-mailbox server, M23); =claude-totp-seed= is no longer
+    a registry name. =gemini= has no hard ref by design.
+  - The live Tier-2b test also needs per-account runner variables that are not
+    configured anywhere: =AH_CRED_LIVE_<ID>_BASE_URL= and =_EMAIL= (every
+    provider), =_CLIENT_ID= / =_REDIRECT_URI= (grok, where the CLI's
+    own are not built in), and for claude =_SERVER_URL=, =_CONSENT_URL= (optional
+    =_PROBE_URL=, =_SIGN_IN_URL=). A present secret with a missing variable is a
+    hard failure of the test. The visible browser windows need a display on the
+    runner.
+  - The live Tier-2a test needs one runner variable
+    =AH_CRED_LIVE_<REF>_PROBE_URL= (optionally =..._PROBE_HEADER=) for each
+    soft ref that =ah ask= does not verify. These variables are not configured
+    anywhere.
+
+* Expected
+
+  =specs/Credential-Automation.md= §Testing Strategy (Tier 2a / Tier 2b) and
+  §M15 of =milestones/Credential-Automation.milestones.org=. Tier 2a decrypts
+  ONLY =soft_secret_refs= onto its runner. Tier 2b decrypts =hard_secret_refs=
+  only on a locked-down =cred-live= runner. That needs, on the infra side:
+
+  1. an age-encrypted =cred-live= roster with exactly the registry's
+     =secret_ref= names (=--print-secret-refs all= is the list);
+  2. a decrypt helper that decrypts the named refs into a given directory and
+     nothing else (the interface the workflow assumes, or a different one that
+     the workflow is then changed to call);
+  3. a =cred-live= runner whose agenix identity can decrypt the roster. Better:
+     a separate soft-only identity, so the Tier-2a runner cannot decrypt a hard
+     ref at all. Today the job's guard step only detects one after the fact.
+
+  The workflow's =soft= guard already fails closed if the helper ignores the
+  name list (any hard, unlisted or non-regular entry: shred + fail). Nothing
+  in agent-harbor has to change for that once the helper exists, unless its
+  interface differs.
+
+* Resolution path
+
+  - infra: add the roster, the helper and the runner profile. This half
+    belongs to infra. It was not filed there because this campaign does not
+    edit infra.
+  - agent-harbor: once infra lands, align the workflow with the real helper
+    interface. Correct the M0 note. Then do the M15 "Tier 2a LIVE run" and
+    Tier 2b deliverables.
+
+* Evidence
+
+  #+begin_example
+  cd infra && git log --all --oneline -S'cred-live'                          # no output
+  cd infra && git log --all --oneline -- modules/cred-live machines/ci/secrets/cred-live   # no output
+  cd agent-harbor && git log --all -S'cred-live-decrypt' --format='%h %s'    # a37b03691d (M15 scaffold)
+  #+end_example

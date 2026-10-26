@@ -109,14 +109,36 @@ pub fn extract_agy_live_state(
     transcript: &Path,
     database: Option<&Path>,
 ) -> Result<AgyLiveStateExtraction, AgyLiveStateError> {
-    let text = std::fs::read_to_string(transcript).map_err(|source| {
-        AgyLiveStateError::ReadTranscript {
+    // A conversation read from its trajectory store: its steps render as
+    // transcript records, filled from the transcript beside the store as the
+    // converter fills them (a cleared step's calls and output).
+    let text = if super::trajectory::AgyStoreKind::of_path(transcript).is_some() {
+        super::overlay::read_store_filled(transcript)
+            .map(|(read, _)| {
+                read.records
+                    .into_iter()
+                    .map(|record| record.json)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .map_err(|error| AgyLiveStateError::ReadTranscript {
+                path: transcript.to_path_buf(),
+                source: std::io::Error::other(error.to_string()),
+            })?
+    } else {
+        std::fs::read_to_string(transcript).map_err(|source| AgyLiveStateError::ReadTranscript {
             path: transcript.to_path_buf(),
             source,
-        }
-    })?;
+        })?
+    };
     let steps = parse_transcript_steps(&text);
     let mut warnings = Vec::new();
+    // Step statuses come from a SQLite store; a sealed `.pb` has none to
+    // query (its steps carry their status, already in the records).
+    let database = database.filter(|database| {
+        super::trajectory::AgyStoreKind::of_path(database)
+            != Some(super::trajectory::AgyStoreKind::Protobuf)
+    });
     let statuses = match database {
         Some(database) => match metadata::read_step_statuses(database) {
             Ok(statuses) => Some(statuses),
@@ -503,6 +525,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn transcript_liveness_rules() {
         let steps = parse_transcript_steps(&script().text());
         let items = live_items(&steps, None);
@@ -525,6 +548,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn database_status_wins_over_the_transcript() {
         let steps = parse_transcript_steps(&script().text());
         // The database says the live cron's announcement is DONE and the
@@ -560,6 +584,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_kill_before_the_schedule_does_not_end_it_and_multi_call_steps_pair_by_position() {
         let mut s = Script(Vec::new());
         s.call(
@@ -625,6 +650,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_failed_parallel_schedule_does_not_borrow_the_next_announcement() {
         let mut s = Script(Vec::new());
         s.push(
@@ -647,6 +673,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_extra_step_between_results_does_not_shift_the_pairing() {
         let mut s = Script(Vec::new());
         s.push(
@@ -679,6 +706,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn kills_count_only_for_their_own_task_and_only_after_the_call() {
         let mut s = Script(Vec::new());
         s.call(
@@ -724,6 +752,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn malformed_calls_and_results_are_handled() {
         let mut s = Script(Vec::new());
         // A nameless call keeps its position; a cron that is not
@@ -767,6 +796,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unannounced_or_unparseable_steps_are_not_live() {
         let mut s = Script(Vec::new());
         s.call("schedule", &[("CronExpression", json!("* * * * *"))]);
@@ -782,6 +812,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_ids_are_cut_at_the_end_of_the_token() {
         assert_eq!(
             task_id_after(
@@ -798,6 +829,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn extraction_reads_the_database_and_falls_back_with_a_warning() {
         let dir = tempfile::tempdir().unwrap();
         let transcript = dir.path().join("transcript_full.jsonl");

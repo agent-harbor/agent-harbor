@@ -204,6 +204,23 @@ pub fn recorded_agent_capability(agent_software: Option<&str>) -> ForegroundDeli
         .foreground_delivery()
 }
 
+/// The harness the takeover transport was verified against that the recorded
+/// agent (`agent_software`, the recorder's `--agent-software`) runs its
+/// commands through ([`ah_agents::command_trace_bridge::live_anti_halting::TAKEOVER_VERIFIED_HARNESSES`]),
+/// if it is one.
+#[must_use]
+pub fn takeover_harness(agent_software: Option<&str>) -> Option<&'static str> {
+    let named = agent_software.map(str::trim).filter(|name| !name.is_empty())?;
+    match named.parse::<AgentSoftware>().ok()? {
+        AgentSoftware::Claude => Some("claude_code"),
+        AgentSoftware::Codex => Some("codex"),
+        AgentSoftware::Gemini => Some("gemini_cli"),
+        AgentSoftware::Opencode => Some("opencode"),
+        AgentSoftware::Goose => Some("goose"),
+        _ => None,
+    }
+}
+
 /// Say once per process each `[anti_halting]` key that is set but not
 /// honoured (or unusable), with the milestone that honours it or why it is
 /// refused (`ah_command_trace_server::anti_halting::settings_notices`).
@@ -307,17 +324,46 @@ pub async fn setup_for_recording(
         agent_capability = %capability.basis,
         "stalls in the session's commands are delivered per [anti_halting.process_timeouts]"
     );
-    if config.process_timeouts.mode == ProcessTimeoutMode::AutoBackground {
-        info!(
+    // A new session is one of the entry points the spec names for the
+    // crash-recovery sweep: before this session starts taking commands over,
+    // anything a crashed predecessor left running is reaped.
+    #[cfg(unix)]
+    reap_orphaned_processes(SESSION_START_REAP_BUDGET);
+    let harness = takeover_harness(agent_software);
+    let mut setup = LiveAntiHaltingSetup::new(config, session_id)
+        .with_agent_capability(capability)
+        .with_takeover_harness(harness);
+    match setup.takeover_interposition() {
+        Ok(harness) => debug!(
             component = "ah-cli",
             operation = "live_anti_halting",
             session_id,
-            "[anti_halting.process_timeouts] mode = \"auto_background\": the in-band takeover \
-             is Agent Notification Channel M11 phase 2; until it lands, those stalls are \
-             delivered on the session's queue"
-        );
+            harness,
+            "a hung foreground command of this session can be taken over (auto_background): \
+             its commands run under ah-command-relay"
+        ),
+        Err(reason) => {
+            let level_is_info =
+                setup.config().process_timeouts.mode == ProcessTimeoutMode::AutoBackground;
+            if level_is_info {
+                info!(
+                    component = "ah-cli",
+                    operation = "live_anti_halting",
+                    session_id,
+                    "[anti_halting.process_timeouts] mode = \"auto_background\", but this \
+                     session's hung commands cannot be taken over ({reason}); they are delivered \
+                     on the session's queue"
+                );
+            } else {
+                debug!(
+                    component = "ah-cli",
+                    operation = "live_anti_halting",
+                    session_id,
+                    "the session's commands are not interposed on: {reason}"
+                );
+            }
+        }
     }
-    let mut setup = LiveAntiHaltingSetup::new(config, session_id).with_agent_capability(capability);
     match session_channel(session_id).await {
         Some(channel) => setup = setup.with_channel(channel.anti_halting_channel(session_id)),
         None => debug!(
@@ -371,6 +417,60 @@ async fn session_channel(session_id: &str) -> Option<ProgressChannel> {
     .await
 }
 
+/// How long the sweep at `ah` startup may spend. Every `ah` invocation runs
+/// it, so it is bounded to what a user cannot notice.
+///
+/// This is a **wall-clock** bound, not a start-work one: the sweep clamps
+/// every wait inside it to what is left of the budget, so the worst case an
+/// `ah` invocation pays after a crash is this plus the one step in flight
+/// when the budget expires (`ah_background_proc::REAP_BUDGET_OVERRUN`) —
+/// under a second in total. The ordinary case, where no Agent Harbor has
+/// crashed and the lease directory is empty, costs one `read_dir`.
+#[cfg(unix)]
+pub const CLI_STARTUP_REAP_BUDGET: std::time::Duration = ah_background_proc::STARTUP_REAP_BUDGET;
+
+/// How long the sweep at session initialization may spend. A session is about
+/// to start processes of its own, and five seconds of its startup is worth
+/// not leaving a crashed predecessor's tree running beside it; what the
+/// budget does not finish, the next sweep does.
+#[cfg(unix)]
+pub const SESSION_START_REAP_BUDGET: std::time::Duration =
+    ah_background_proc::SESSION_START_REAP_BUDGET;
+
+/// Reap the processes a crashed Agent Harbor left behind, spending at most
+/// `budget` (`ah_background_proc::reap_orphaned_leases`).
+///
+/// Called at `ah` startup and at session initialization — the entry points
+/// `specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees" item 3 names,
+/// the third (daemon startup) being an `ah` invocation itself. It is safe to
+/// run concurrently from several `ah` processes: each lease is reaped under
+/// an exclusive lock, and one already held is left to whoever holds it.
+#[cfg(unix)]
+pub fn reap_orphaned_processes(budget: std::time::Duration) {
+    let report = ah_background_proc::reap_orphaned_leases(budget);
+    if report.reaped == 0
+        && report.processes_terminated == 0
+        && report.owners_unreadable == 0
+        && report.from_other_boot == 0
+        && !report.budget_exhausted
+    {
+        return;
+    }
+    info!(
+        component = "ah-cli",
+        operation = "live_anti_halting",
+        leases_seen = report.leases_seen,
+        reaped = report.reaped,
+        incomplete = report.incomplete,
+        owners_unreadable = report.owners_unreadable,
+        from_other_boot = report.from_other_boot,
+        processes_terminated = report.processes_terminated,
+        budget_exhausted = report.budget_exhausted,
+        "swept the crash-recovery process leases of Agent Harbor instances that are no longer \
+         running"
+    );
+}
+
 /// `dir`, or — when relative — `dir` under the session's working tree (the
 /// process's working directory when the recording names none).
 fn anchored_evidence_dir(dir: &Path, repo: Option<&Path>) -> PathBuf {
@@ -398,6 +498,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_live_monitor_setup_follows_configuration_and_flags() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Resolve the session database into a scratch directory, never the
         // operator's: the channel is opened only on a database that exists.
         let home = tempfile::tempdir().expect("scratch AH_HOME");
@@ -523,6 +624,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_process_timeouts_resolve_through_the_configuration_chain() {
+        let _env = crate::test_env::EnvSnapshot::take();
         struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -633,5 +735,85 @@ mod tests {
             ProcessTimeoutMode::Auto
         );
         assert_eq!(setup.agent_capability(), &claude);
+    }
+
+    /// A session's commands run under the takeover transport's relay only
+    /// when a stall can be taken over: a mode other than `monitor`,
+    /// `[anti_halting.interactive_background]` enabled, and an agent whose
+    /// harness the transport was verified against (never Copilot CLI, Cursor,
+    /// an unnamed or unknown agent).
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_takeover_interposition_follows_the_mode_and_the_harness() {
+        use ah_agents::command_trace_bridge::live_anti_halting::TAKEOVER_VERIFIED_HARNESSES;
+
+        for (agent, harness) in [
+            ("claude", "claude_code"),
+            ("codex", "codex"),
+            ("gemini", "gemini_cli"),
+            ("opencode", "opencode"),
+            ("goose", "goose"),
+        ] {
+            assert_eq!(takeover_harness(Some(agent)), Some(harness), "{agent}");
+            assert!(TAKEOVER_VERIFIED_HARNESSES.contains(&harness), "{harness}");
+        }
+        for agent in [
+            None,
+            Some(""),
+            Some("copilot"),
+            Some("cursor"),
+            Some("qwen"),
+            Some("x"),
+        ] {
+            assert_eq!(takeover_harness(agent), None, "{agent:?}");
+        }
+
+        let setup = |settings: &str, agent: Option<&str>| {
+            let table: serde_json::Value = toml::from_str::<toml::Value>(settings)
+                .map_or(serde_json::Value::Null, |value| {
+                    serde_json::to_value(value).unwrap_or_default()
+                });
+            let settings = settings_from_resolved(&serde_json::json!({ "anti_halting": table }));
+            LiveAntiHaltingSetup::new(settings.to_monitor_config(), "ses_takeover")
+                .with_takeover_harness(takeover_harness(agent))
+        };
+        // The takeover transport (`ah-command-relay`) exists only on Unix;
+        // elsewhere every session is refused for that reason first.
+        if !cfg!(unix) {
+            assert_eq!(
+                setup("", Some("claude")).takeover_interposition(),
+                Err("the takeover transport is Unix-only".to_string())
+            );
+            return;
+        }
+        assert_eq!(
+            setup("", Some("claude")).takeover_interposition(),
+            Ok("claude_code")
+        );
+        assert_eq!(
+            setup(
+                "[process_timeouts]\nmode = \"auto_background\"\n",
+                Some("gemini")
+            )
+            .takeover_interposition(),
+            Ok("gemini_cli")
+        );
+        let refused = |setup: LiveAntiHaltingSetup, why: &str| {
+            let reason = setup.takeover_interposition().expect_err("not interposed");
+            assert!(reason.contains(why), "{reason}");
+        };
+        refused(
+            setup("[process_timeouts]\nmode = \"monitor\"\n", Some("claude")),
+            "monitor",
+        );
+        refused(
+            setup(
+                "[interactive_background]\nenabled = false\n",
+                Some("claude"),
+            ),
+            "enabled = false",
+        );
+        refused(setup("", Some("copilot")), "not one the takeover transport");
+        refused(setup("", None), "not one the takeover transport");
     }
 }

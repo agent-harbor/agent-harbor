@@ -3,11 +3,13 @@
 
 //! Request handlers
 
+pub mod account_limits;
 pub mod agentharborfs;
 pub mod analytics;
 pub mod api_key_session;
 pub mod bindings;
 pub mod branches;
+pub mod breakage_reports;
 pub mod capabilities;
 pub mod chat_history;
 mod chat_install_access;
@@ -22,6 +24,7 @@ pub mod chat_tools;
 pub mod chat_webhook;
 pub mod config_reload;
 pub mod context_files;
+pub mod history;
 // Credential-Automation M12: the local credentials REST API (health/metadata,
 // never plaintext; Refresh-now via M2+M5).
 pub mod credentials;
@@ -51,6 +54,7 @@ pub mod inbound_email;
 pub mod irc_oauth;
 pub mod linear_oauth;
 pub mod login;
+pub mod login_mailboxes;
 pub mod manager_agent;
 pub mod manager_channels;
 pub mod manager_thinking;
@@ -67,9 +71,12 @@ pub mod recording;
 pub mod recording_rpc;
 pub mod remote_view;
 pub mod repositories;
+pub mod session_continuation;
+pub mod session_import;
 // SC32 — RemoteRunningAgent REST endpoints (input/model/permissions).
 // `/sessions/{id}/stop` already exists; this module only adds the new ones.
 pub mod domain_approvals;
+pub mod endpoint_approvals;
 pub mod llm_proxy;
 pub mod operations;
 pub mod running_agent;
@@ -90,6 +97,7 @@ pub mod switch_os;
 pub mod tasks;
 pub mod telegram_branded;
 pub mod user;
+pub mod vault_enrollments;
 pub mod vault_objects;
 pub mod vm_sessions;
 pub mod voice;

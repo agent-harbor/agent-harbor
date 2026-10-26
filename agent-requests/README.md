@@ -26,6 +26,14 @@ agent-requests/
 - **tools.json** — the fixture. It is named for what it is: the **canonicalized
   set of tool definitions**, not the volatile request it was extracted from.
 
+`muse/1.4.8/` additionally holds `request.json` (the normalized full request
+body) and `models.json` (the minimal model catalog the binary accepts). Muse
+Code is closed source, so these are the recorded evidence of its provider wire
+shape; they come from `scripts/muse_capture_server.py capture` and are guarded
+by `test_muse_agent_request_fixtures_are_redacted`. See
+[`specs/3rd-Party-Agents/Muse.md`](../specs/3rd-Party-Agents/Muse.md)
+("Provider wire shape").
+
 ## Change-point corpus (rolling window)
 
 For each agent's rolling compatibility window (`nix/agent-versions.nix`), this is

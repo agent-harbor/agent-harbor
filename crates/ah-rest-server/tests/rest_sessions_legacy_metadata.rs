@@ -373,6 +373,8 @@ fn test_session_record(
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        priority: Default::default(),
+        governing_data_sources: Vec::new(),
     }
 }
 
@@ -832,6 +834,8 @@ async fn rest_show_and_list_reconcile_stale_sql_session_with_running_recording()
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
+            governing_data_sources: Vec::new(),
         })
         .await
         .expect("insert stale SQL session row");
@@ -992,6 +996,8 @@ async fn rest_task_detail_and_sessions_reconcile_stale_sql_session_with_running_
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: Default::default(),
+            governing_data_sources: Vec::new(),
         })
         .await
         .expect("insert stale SQL session row");

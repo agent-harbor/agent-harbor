@@ -39,6 +39,67 @@ A `@VERSION` other than `latest` is refused rather than dropped: a local launch
 runs the agent binary that is installed and cannot select a version, so
 silently ignoring the pin would hand the caller an agent it did not ask for.
 
+**Which priority.** `--priority <urgent|high|normal|low>` sets the new session's
+priority ([Inbox-Prioritization.md](../Inbox-Prioritization.md#session-priority)).
+It is precedence-participating: `--priority` > `AH_PRIORITY` > `[inbox]
+default-priority` ([Configuration.md](../Configuration.md#inbox-section)), and
+`normal` when none is set. `ah task`, `ah agent start` and the direct launchers
+take the same flag.
+
+The level is stored on the session's record, and the launch writes that record
+before the agent starts: a `--detach` launch registers the session before it
+spawns its child, and a recorded foreground launch (the default) registers it
+before its recorder starts, so either session can be changed afterwards with
+`ah session priority`. Two launch shapes create **no** session record of their
+own: a launch with `--no-record`, and `ah agent start`. Both validate every layer
+and refuse an invalid level, and both answer one question the same way — does
+something else hold the session record they run inside?
+
+- A recorder reports the session to a task manager (`AH_TASK_MANAGER_SOCKET`,
+  which `ah agent record` exports with the session's `AH_SESSION_ID`; or
+  `ah agent start --task-manager-socket`): this is how a local task manager and
+  the daemon's executor run every agent, as
+  `ah agent record … -- ah <agent> --no-record …`. The socket's owner created
+  the session with its level. When
+  the recorder reports to the local daemon and the daemon has no row for the
+  session yet — a bare `ah agent record --task-manager-socket <daemon socket>` —
+  the launch registers the row with its level before the agent starts. An
+  explicit `--priority` that the record does not carry is reported as not
+  applied; an inherited `AH_PRIORITY` or configured default is not.
+- A Direct API base URL, a detached launch's child, or the `--no-record` child
+  of a recorded launch: the remote server or the launcher created the record
+  with the level.
+- Otherwise — a `--no-record` launch or `ah agent start` run on its own — no
+  session list, inbox or `ah session priority` can see the session, so it cannot
+  store a level; when a layer set one the launch prints, on stderr,
+  `warning: session priority <level> (from <layer>) is not stored: …` and runs.
+
+### ah session priority
+
+```text
+ah session priority <SESSION_ID> <LEVEL> [OPTIONS]
+
+DESCRIPTION: Change a session's priority
+
+OPTIONS:
+  --remote-server <URL>       REST server to address (default: the local daemon)
+  --api-key <KEY>             API key for the REST server
+  --bearer-token <TOKEN>      Bearer token for the REST server
+  --team <TEAM>               Active team for the request
+
+ARGUMENTS:
+  SESSION_ID                  The session to change (an id prefix is accepted)
+  LEVEL                       urgent, high, normal or low
+```
+
+Sends `PATCH /api/v1/sessions/{id}` with `{ "priority": "<LEVEL>" }` and prints
+the new level (the updated session with the global `--json`). A change is
+recorded on the session's timeline as a `priority_changed` event (`from`, `to`,
+`by`) and broadcast over SSE, so every open view re-sorts; setting the level the
+session already has records nothing. An unknown level is refused before any
+request is sent. A fork or a child session took its parent's level when it was
+created and is not affected by later changes to the parent.
+
 ### ah session list
 
 ```text
@@ -145,6 +206,7 @@ ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
                                [--backlog <screen|N|none>] [--token <TOKEN>]
                                [--split <none|horizontal|vertical|auto>]
                                [--title <TITLE>] [--multiplexer <MULTIPLEXER>]
+                               [--connect-timeout <DURATION>]
 ah session attach --running [--executor <ID>] [--server <NAME|URL>]
                             [--split <MODE>] [--multiplexer <MULTIPLEXER>]
                             [--read-only] [--backlog <screen|N|none>]
@@ -179,6 +241,12 @@ OPTIONS
                          server that has none yet. Idempotent. `--split`
                          defaults to `none` here.
   --executor <ID>        With --running: only sessions placed on this executor.
+  --connect-timeout <DURATION>
+                         How long the first connection to the server keeps
+                         being retried while it fails transiently (see FIRST
+                         CONNECTION): `30s`, `2m`, `500ms`, or seconds; `0`
+                         tries once. Default 30s; also read from
+                         AH_ATTACH_CONNECT_TIMEOUT.
 
 DESCRIPTION
   Attach your terminal to a running session's live terminal, wherever that
@@ -226,6 +294,30 @@ BEHAVIOR
     client reconnects by itself, with backoff capped at 30 s, also across a
     restart of the server, and the reattach repaints the screen.
 
+FIRST CONNECTION
+  Reaching a fleet session takes two requests before anything is on the
+  screen: the server is asked whether it has the session, then the terminal
+  WebSocket is opened. While either fails in a way that may pass by itself,
+  it is retried with capped exponential backoff (200 ms doubling to 2 s),
+  under one deadline for both (--connect-timeout, default 30 s); each attempt
+  is bounded at 10 s. Transient means:
+
+  - nothing is listening yet (connection refused), or the connection was
+    reset, aborted or timed out — a server still starting, or a machine so
+    loaded that the first loopback handshake misses;
+  - a `5xx` answer, e.g. `503` from a server or proxy that is starting.
+
+  An answer is final and fails at once with its own message: `401` (naming
+  `ah login` and `api_key_file`, after one renewal of a stored session),
+  `403`, `404` for a session the server does not have, a credential that
+  cannot be produced, a malformed URL or a TLS failure. When the deadline
+  passes the last failure is reported, with the attempt count. This matters
+  most for an attachment placed in a multiplexer pane (PLACEMENT), which
+  runs where nobody may be looking: an attach that gave up on its first
+  attempt left a pane — or, on GNU screen, no window at all — with no
+  attachment in it. Whatever ends an attach with an error is also written
+  to the log (`AH_LOG_FILE`, or the configured log file).
+
 ATTACH IS NOT A LOG VIEWER
   Attach connects to the PTY the agent runs under: the agent's own full-screen
   TUI is repainted in your terminal and your keystrokes drive it.
@@ -247,7 +339,9 @@ PLACEMENT (--split, --running)
   named (or the default this command would have used). It never receives a
   credential, on its command line or in its environment: it authenticates as
   any `ah` you start does (the session `ah login` stored, or the catalog
-  entry's `api_key_file`). For that reason --api-key, --bearer-token and
+  entry's `api_key_file`). It uses the default first-connection deadline
+  (FIRST CONNECTION), or AH_ATTACH_CONNECT_TIMEOUT where the multiplexer
+  passes it on. For that reason --api-key, --bearer-token and
   --token are refused with --split and --running.
 
   A pane already attached to the session is focused instead of duplicated. It
@@ -415,9 +509,13 @@ ARGS
 OPTIONS
   --price-table <PATH>    Price with this table (TOML) instead of the one
                           built into the binary
-  --accounts-file <PATH>  The credentials registry (accounts.toml) to read
-                          plan-usage telemetry from; defaults to the
+  --accounts-file <PATH>  The credentials registry (accounts.toml) whose
+                          accounts the report lists; defaults to the
                           configured registry
+  --limits-db <PATH>      The daemon database whose account limits store
+                          holds the plan usage (each account's weekly
+                          window, else its 5-hour window); defaults to the
+                          daemon database
   --json                  (global) Print the report as JSON
 ```
 
@@ -603,10 +701,172 @@ DESCRIPTION
 ### ah session resume
 
 ```text
-ah session resume <SESSION_ID> [PROMPT]
+ah session resume <SESSION_ID> [OPTIONS] [-- <AGENT_ARGS>...]
+ah session resume --native <AGENT:NATIVE_ID> --executor <EXECUTOR>
+                  --non-interactive --message <TEXT> [OPTIONS]
 
 DESCRIPTION
-  Resume a paused session; if PROMPT is omitted, uses "Please continue".
+  Without --agent: ask the server to resume a paused or dormant session
+  (POST /api/v1/sessions/{id}/resume); --message is then delivered as the
+  next turn.
+
+  With --agent: resume the session's archived recording, imported or
+  recorded, on this machine, or with --executor on one of the enrolled
+  executors of the server (Fleet-Session-Archive.md §5). On this machine the
+  command downloads the session's events.ahr
+  (GET /api/v1/sessions/{id}/recording?format=ahr); installs a native session
+  for the agent in its own store under a fresh ID, never replacing one
+  ($CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl, or
+  $CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl); runs the
+  agent's resume (claude --resume <id>, codex resume <thread>; with
+  --non-interactive claude -p and codex exec resume) in the session's
+  working directory under `ah agent record --headless`, which follows the
+  installed transcript from its length at launch, so the continuation's new
+  turns are recorded as conversation events and its history is not
+  recorded again; and then registers the run on the server as a new session
+  whose continuesFrom is SESSION_ID
+  (POST /api/v1/sessions/{id}/continuations) and uploads its recording. It
+  prints the installed path, the read's coverage (events, covered sequence,
+  what was not imported, lossless or not), the resume command and the
+  continuation's session ID. An unknown SESSION_ID fails naming it; a
+  session without a recording, an unreachable server and a working
+  directory that does not exist here fail before anything is installed. A
+  failed agent still registers its continuation (status failed), and the
+  command then fails. When registering or uploading fails, the local
+  recording is kept and its path printed. The continuation belongs to
+  SESSION_ID's team (none for an organization-level session).
+
+  With --executor <EXECUTOR> other than `local`: the server places the
+  continuation on that enrolled executor
+  (POST /api/v1/sessions/{id}/continuations/launch), which runs the same
+  steps there over the enrollment control channel: it downloads the AHR
+  with its own credential for the continuation, installs the native session
+  in its own store, runs one non-interactive turn of the agent's resume
+  under `ah agent record` in a working directory it serves, and uploads the
+  continuation's recording. The command follows the continuation until it
+  ends and prints its session ID, status, the native session ID, the frames
+  uploaded and the executor's exit code. The run is unattended, so
+  --non-interactive and --message are required; --no-launch,
+  --target-version, --allow-missing-cwd and agent arguments are refused.
+  An executor that is not one of the caller's connected executors, or that
+  does not advertise sessions.resume (one built before it), is
+  refused naming it (with the connected ones listed) and nothing is
+  created; a refusal on the executor (resume_agent_unavailable: the agent
+  is not on its PATH; resume_source_refused; resume_source_unusable;
+  resume_unsupported; path_refused; session_identity_refused) ends the
+  continuation failed, and the command fails naming the executor and the
+  code. Only a single-user server with enrolled (BYO) executors places a
+  continuation; another answers 503.
+
+  With --native <AGENT:NATIVE_ID> (claude-code:<session-id> or
+  codex:<thread-id>; no SESSION_ID): resume, in place, an agent-native
+  session that Agent Harbor never recorded, on the enrolled executor
+  --executor names, whose store holds it (Fleet-Session-Archive.md §5,
+  "Native session in place"). The server places a continuation on that
+  executor (POST /api/v1/native-sessions/resume). The executor finds the
+  session in the agent's own store ($CLAUDE_CONFIG_DIR/projects, or
+  $CODEX_HOME/sessions) and refuses it when a live process owns it. Otherwise
+  it runs one non-interactive turn of the agent's own resume
+  (claude -p --resume <id>, codex exec resume <id>) in the working
+  directory the session recorded, under `ah agent record`, which follows the transcript
+  from its current length. The transcript grows in place, nothing is
+  installed, and the continuation's recording holds the new turns only. The
+  continuation continues no session of the server (no continuesFrom); its
+  label agentHarbor.continuation.nativeSource names the native session, and
+  it belongs to the caller's selected team. The command follows it as
+  --executor does above and prints the same fields. The native id must be a
+  lower-case hyphenated UUID. --executor must name an enrolled executor:
+  resuming a native session of this machine is not built (Federated Session
+  Search M5).
+  --non-interactive and --message are required, and --cwd,
+  --allow-missing-cwd, --target-version, --no-launch and agent arguments are
+  refused, each with why. An executor that does not advertise
+  sessions.resume with native in its sources (one built before it) is
+  refused naming it (409), and nothing is created. On the executor, a session
+  that its store does not hold ends the continuation failed with
+  resume_source_not_found, naming the id. A session that a live process owns
+  ends it failed with resume_source_in_use, naming the evidence: Claude Code's
+  live-session registry entry and its process, Codex's thread writer lock, a
+  process holding the transcript open, or a write less than 60 seconds ago.
+  The executor's other refusals are as above. The command fails naming the
+  executor and the code.
+
+ARGS
+  SESSION_ID   The session on the server (not with --native)
+
+OPTIONS
+  --server <NAME|URL>          The server (see ah login --server)
+  --remote-server <NAME|URL>   Agent Harbor REST service (as --server)
+  --api-key <KEY>              API key for Authorization: ApiKey
+  --bearer-token <TOKEN>       Bearer token for Authorization: Bearer
+  --team <TEAM>                Active team id (X-AH-Team)
+  --message <TEXT>             The next turn; with --agent, the first turn
+                               the resumed agent takes
+  --agent <claude-code|codex>  Resume the archived recording in this agent
+  --native <AGENT:NATIVE_ID>   Resume this agent-native session in place on
+                               the enrolled executor whose store holds it
+  --executor <EXECUTOR>        The executor that resumes the session:
+                               `local` (this machine, the default) or an
+                               enrolled executor's id, which the server asks
+                               over the enrollment control channel
+  --cwd <DIR>                  Working directory to resume in (default: the
+                               recording's)
+  --allow-missing-cwd          Accept a working directory that does not exist
+  --target-version <VERSION>   Agent version to stamp (default: the installed
+                               agent's)
+  --no-launch                  Install the session and print its resume
+                               command; launch and register nothing
+  --non-interactive            One non-interactive turn; needs --message
+  --json                       (global) Print the result as JSON
+```
+
+### ah session resume-ahr
+
+```text
+ah session resume-ahr <AHR_FILE> --agent <AGENT> [OPTIONS] [-- <AGENT_ARGS>...]
+
+DESCRIPTION
+  Resume a local AHR recording in an agent (the local form of
+  `ah session resume --agent`, Fleet-Session-Archive.md §5). The AHR is read
+  as `ah session export` reads it (each tool result joined to its call,
+  thinking and text kept apart) and written through the agent's session
+  writer in the import mode of its AhrImportCapability
+  (Agent-Session-Supervision.md §7.3):
+
+  - claude-code, codex (native): installed in the agent's own store under a
+    fresh ID (or --session-id), never replacing a session there; unless
+    --no-launch, the agent's resume is run in the session's working
+    directory under `ah agent record --headless`, recording the
+    continuation to --record-to (default
+    <AHR stem>.continuation-<id>.ahr beside the AHR).
+  - goose, opencode, gemini, qwen, grok (structured_context): the agent's
+    session file is written to --output (default: the AHR's directory,
+    <session-id>.<ext>); nothing is installed or launched, so --prompt,
+    --non-interactive, --record-to and agent arguments are refused.
+  - antigravity and the read-only formats are refused, naming the agents
+    that can resume an AHR.
+
+  An AHR without conversation events is refused. The result reports the
+  coverage of the read and whether it was lossless.
+
+ARGS
+  AHR_FILE   The recording (ah session import output, a recorded session's
+             events.ahr)
+
+OPTIONS
+  --agent <AGENT>              The agent to resume in
+  --session-id <ID>            Native session ID (default: a fresh UUID for
+                               claude-code and codex, else the source's)
+  --cwd <DIR>                  Working directory (default: the recording's)
+  --allow-missing-cwd          Accept a working directory that does not exist
+  --target-version <VERSION>   Agent version to stamp (default: the installed
+                               agent's)
+  --prompt <TEXT>              The first turn the resumed agent takes
+  --output <PATH>              Where a structured-context file is written
+  --no-launch                  Install and print the resume command only
+  --non-interactive            One non-interactive turn; needs --prompt
+  --record-to <PATH>           The continuation's recording
+  --json                       (global) Print the result as JSON
 ```
 
 ### ah session cancel
@@ -690,10 +950,11 @@ BEHAVIOR:
 ### ah session-file
 
 ```text
-ah session-file list <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--json]
-ah session-file inspect <PATH> [--agent <claude-code|codex|goose|opencode|grok>] [--events] [--json]
+ah session-file list <PATH> [--agent <AGENT>] [--json]
+ah session-file inspect <PATH> [--agent <AGENT>] [--events] [--json]
 ah session-file convert <INPUT> --to <claude-code|codex|goose|opencode|grok> --output <PATH> [--from <AGENT>] [--up-to-event-index <N>] [--message <TEXT>] [--target-version <VER>] [--overwrite] [--json]
 ah session-file inspect-ahr <AHR_FILE> [--events] [--limit <N>] [--json]
+ah session-file audit [--agents <AGENT,...>] [--root <DIR>] [--jobs <N>] [--file-timeout-secs <SECS>] [--json]
 ```
 
 DESCRIPTION
@@ -707,6 +968,31 @@ implementations. `inspect-ahr` decodes an Agent Harbor `.ahr` recording by
 path and replaces the debugging-only `just inspect-ahr` helper for normal CLI
 use.
 
+`AGENT` is one of `claude-code`, `codex`, `goose`, `opencode`, `grok`,
+`gemini`, `qwen`, `copilot`, `anti-gravity`, `cursor`, `copilot-chat`,
+`windsurf` and `zed`. Copilot, Cursor, Copilot Chat, Windsurf and Zed are
+read-only formats: they are sources of `convert`, never targets. A `zed`
+source is Zed's `threads/threads.db` or its legacy LMDB store
+`threads/threads-db.1.mdb/data.mdb`, each of which holds many threads (the
+most recently updated thread with messages is read), or a text thread
+`conversations/<title> - <n>.zed.json`
+([docs/research/Zed-Agent-Thread-Format.md](../../docs/research/Zed-Agent-Thread-Format.md)).
+A `copilot-chat` source is a VS Code (or
+Insiders) chat session, `User/workspaceStorage/<window>/chatSessions/<id>.json`
+or its `.jsonl` log, or `User/globalStorage/emptyWindowChatSessions/<id>.json`;
+discovery lists a session once, its log before its flat file
+([docs/research/VSCode-Copilot-Chat-Session-Format.md](../../docs/research/VSCode-Copilot-Chat-Session-Format.md)).
+It is not the Copilot CLI's `copilot` format. A `windsurf` source is a Cascade,
+`~/.codeium/windsurf/cascade/<id>.pb`
+([docs/research/Windsurf-Session-Format.md](../../docs/research/Windsurf-Session-Format.md)). A Cursor
+source is a CLI conversation store (`~/.cursor/chats/<hash>/<id>/store.db`),
+an agent transcript (`~/.cursor/projects/<slug>/agent-transcripts/<id>/<id>.jsonl`),
+or the IDE's `Cursor/User/globalStorage/state.vscdb`, whose most recently
+updated conversation with messages is read
+([docs/research/Cursor-Session-File-Format.md](../../docs/research/Cursor-Session-File-Format.md)).
+Discovery lists a conversation's transcript only when no readable store of the
+conversation is among the files found.
+
 For an AntiGravity source, `inspect` and `convert` also report the
 conversation's still-active scheduled and background work (`live_state`; see
 [`ah session migrate`](#ah-session-migrate) for the rules). `convert` gives
@@ -718,6 +1004,61 @@ the target agent resumes it, use [`ah session migrate`](#ah-session-migrate).
 `--target-version` defaults, for a Claude Code (Codex) target, to the
 installed `claude --version` (`codex --version`); there is no fixed
 placeholder version.
+
+`audit` dry-runs the import of
+[Fleet-Session-Archive.md](../Fleet-Session-Archive.md) §6 over every native
+session on the machine: it discovers the stores of every supported format,
+and for each session runs the parse, provenance, AHR conversion and
+index-text phases, counting the failures of each. It is read-only and
+prints only aggregates and structural signatures, never session content,
+file names or working directories. Options:
+
+- `--agents`: only these formats (comma-separated or repeated); default all.
+- `--root <DIR>`: read the stores under `DIR`, laid out as a home directory
+  (`DIR/.claude/projects`, `DIR/.codex/sessions`, …), instead of the user's;
+  `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `GEMINI_DIR`,
+  `XDG_DATA_HOME`, `LOCALAPPDATA` and Cursor's `CURSOR_CONFIG_DIR`,
+  `XDG_CONFIG_HOME`, `CURSOR_DATA_DIR` and `APPDATA` (which also place the VS
+  Code and Zed stores) are then ignored, and the Windows
+  per-user directories take their default places under `DIR`
+  (`%LOCALAPPDATA%` is `DIR\AppData\Local`, `%APPDATA%` is
+  `DIR\AppData\Roaming`).
+- `--jobs <N>` (default 4): sessions read at once, each in its own worker
+  process, so that a converter panic costs one session even in builds that
+  abort on panic.
+- `--file-timeout-secs <SECS>` (default 600): a session whose read and
+  conversion take longer is counted as a timeout.
+- `--json`: the report as one JSON document (schema
+  `ah.session-file-audit.v1`).
+
+Without `--root`, OpenCode's stores are read from `$XDG_DATA_HOME/opencode`
+when `XDG_DATA_HOME` is set, from `~/.local/share/opencode` (OpenCode's
+default on every platform), and on Windows also from
+`%LOCALAPPDATA%\opencode`, where OpenCode writes under the conventional
+`XDG_DATA_HOME=%LOCALAPPDATA%`, even when the audit runs without that setting
+(from a service, say); a directory reached twice is read once. A store that
+OpenCode wrote under some other `XDG_DATA_HOME` (a per-project value set by
+direnv, say) is read by running the audit with `XDG_DATA_HOME` set to that
+value.
+
+The report gives, per agent and agent version, sessions (and empty ones),
+files, bytes, records, the failures of each phase (refused sessions, rejected
+or malformed records, panics, conversion failures, timeouts, AHR event-count
+mismatches, provenance and index-text failures), and the records the AHR does
+not account for (`unknown`, `no-event`, `orphan-tool-result`), with the
+structural signature of each class. Records a converter deliberately does
+not convert are counted apart as `ignored`, each class under the
+converter's documented reason (`reason=<name>`), so that `unknown` is only
+what no converter recognises and `no-event` only what may have been lost.
+Agent Harbor's own test sessions found in
+the real stores are counted apart, files written within the last 60 seconds
+are left out as `active`, and every file under a store directory is counted
+by extension (an extension outside a fixed list of common ones as `<other>`).
+Store files that are no sessions (Claude Code's workflow journal, Grok's
+search index, Gemini CLI's project marker) are left out as
+`not-a-session:<what it is>`, and a Grok session directory with only a
+`summary.json` counts as a session, empty when the summary counts no message
+(Fleet-Session-Archive.md §6). The exit status is 0 whatever the audit finds.
 
 SUPPORTED NATIVE FORMATS
 `claude-code`, `codex`, `goose`, `opencode`, and `grok`. When `--agent`/`--from` is
@@ -915,6 +1256,8 @@ resume endpoint has no message body. Resume first, then use `ah session prompt`.
 
 **Resuming Agent-Native Sessions:**
 When `<SESSION_ID>` corresponds to an external agent-native session discovered via federated search (e.g. Claude Code or Codex), `ah session resume` routes the execution request to the target executor where the session file resides. It invokes the native agent with the existing session directory or attaches Agent Harbor's supervisor (`ah agent record`) to capture subsequent turns into AHR.
+
+The in-place form is built as `--native <agent>:<native-id> --executor <e>` (FSA7b of the Fleet Session Archive plan; [`ah session resume`](#ah-session-resume)): it names the native session and the executor that holds it, since routing a search hit to its executor is not built yet. A session the server holds a recording of, imported or recorded, resumes with `--agent`, on this machine or an enrolled executor.
 
 ### ah session search
 

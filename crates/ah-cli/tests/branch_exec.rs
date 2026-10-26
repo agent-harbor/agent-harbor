@@ -91,7 +91,12 @@ fn insulate(command: &mut Command) {
         .env_remove("AH_BRANCH_EPHEMERAL_OWNER")
         .env_remove("AH_BRANCH_PRE_CREATE")
         .env_remove("AH_BRANCH_POST_CREATE")
-        .env_remove("AH_BRANCH_TRUST_REPO_HOOKS");
+        .env_remove("AH_BRANCH_TRUST_REPO_HOOKS")
+        // The suite runner turns on the hook library's debug log
+        // (`scripts/run-test-suite.sh`). Request capture is on by default, so
+        // the launched agent carries the capture shim, and that log would land
+        // in the fake agent's `$(… 2>&1)` observations.
+        .env_remove("STACKABLE_HOOKS_LOG");
 }
 
 fn run_ah(args: &[&str]) -> Output {
@@ -1104,7 +1109,7 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
 /// where the agent ran and what it saw there.
 fn fake_agent(dir: &Path, observed: &Path, extra: &str) -> PathBuf {
     let script = dir.join("fake-claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &script,
         format!(
             "#!/bin/sh\n\
@@ -1119,9 +1124,6 @@ fn fake_agent(dir: &Path, observed: &Path, extra: &str) -> PathBuf {
         ),
     )
     .expect("write the fake agent");
-    let mut permissions = std::fs::metadata(&script).expect("stat").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&script, permissions).expect("chmod");
     script
 }
 
@@ -2463,4 +2465,830 @@ impl Drop for RemoveOnDrop {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The session row of a recorder-wrapped launch that re-runs itself in a view
+// ---------------------------------------------------------------------------
+//
+// An unrecorded launch under a bare `ah agent record` that reports to the local
+// daemon registers its own session row and must settle it when its agent ends
+// (`specs/CLI/server.md`, `ah agent start` → "Signals and exit status"). A
+// launch presented in a path-preserving branch view re-runs itself inside the
+// view and ends as the re-run did; the re-run finds the row already written
+// and adopts nothing, so the launch outside the view must settle it. It did
+// not: the row stayed `running` until the next daemon's startup sweep.
+//
+// Two shapes reach the re-run. A launch claiming a branch that is not the
+// directory it runs in (`--branch`, or an inherited branch:
+// `AgentStartArgs::enter_branch_view`) is staged without ZFS, in the same
+// unprivileged user and mount namespace as the cells above, and runs on any
+// Linux host with unprivileged user namespaces. A launch whose own isolated
+// working copy is a fresh ZFS clone (`settle_launch_workspace`) needs the
+// test dataset and the privileged ah-fs-snapshots-daemon.
+
+/// The daemon state a recorder-wrapped launch here reports to: its own
+/// `AH_HOME` (with `[inbox] default-priority = "high"`, so the row's level
+/// says the launch registered it), daemon database, PID file, sockets and
+/// tmux socket, on the host filesystem — outside the staged datasets, so the
+/// row is read after the namespace is gone. The daemon the recorder starts is
+/// stopped when this is dropped.
+struct RecordedLaunchState {
+    dir: PathBuf,
+}
+
+impl RecordedLaunchState {
+    fn new(dir: &Path) -> Self {
+        std::fs::create_dir_all(dir.join("sockets")).expect("create the launch's state");
+        std::fs::write(
+            dir.join("config.toml"),
+            "[inbox]\ndefault-priority = \"high\"\n",
+        )
+        .expect("write the user configuration");
+        Self {
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    /// What every process of the launch is given (after [`insulate`]).
+    fn apply(&self, command: &mut Command, session_id: &str) {
+        command
+            .env("AH_HOME", &self.dir)
+            .env("HOME", &self.dir)
+            .env("XDG_CONFIG_HOME", self.dir.join(".config"))
+            .env("AH_DAEMON_DB_PATH", self.dir.join("daemon.sqlite"))
+            .env("AH_DAEMON_PID_FILE", self.dir.join("server.pid"))
+            .env("AH_DAEMON_CONTROL_SOCK", self.dir.join("control.sock"))
+            .env("AH_SOCKET_DIR", self.dir.join("sockets"))
+            .env("TMUX_TEST_SOCKET", self.dir.join("tmux.sock"))
+            .env("SESSION_ID", session_id)
+            .env("TASK_MANAGER_SOCKET", self.task_manager_socket())
+            .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+            .env_remove("AH_TASK_MANAGER_SOCKET")
+            .env_remove("AH_SESSION_ID")
+            .env_remove("AH_PRIORITY")
+            .env_remove("AH_TMUX_SOCKET")
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .env_remove("IN_AGENT_SHELL");
+    }
+
+    /// The local daemon's task-manager socket, which the recorder reports to.
+    fn task_manager_socket(&self) -> PathBuf {
+        self.dir.join("sockets").join("task-manager.sock")
+    }
+
+    /// `(priority, status)` of `session_id`'s row, `None` without one.
+    fn row(&self, session_id: &str) -> Option<(String, String)> {
+        let path = self.dir.join("daemon.sqlite");
+        if !path.exists() {
+            return None;
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime for the database read");
+        runtime.block_on(async {
+            let database =
+                ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                    .await
+                    .unwrap_or_else(|error| panic!("open {}: {error}", path.display()));
+            let tenant =
+                match ah_local_db::SessionStore::tenant_id_for_session(database.pool(), session_id)
+                    .await
+                    .expect("read the session's tenant")
+                {
+                    Some(id) => ah_local_db::TenantContext::new(
+                        ah_local_db::TenantId::new(&id).expect("a tenant id"),
+                    ),
+                    None => ah_local_db::TenantContext::default(),
+                };
+            ah_local_db::SessionStore::new(database.pool(), &tenant)
+                .get(session_id)
+                .await
+                .expect("read the row")
+                .map(|row| (row.priority.as_str().to_string(), row.status))
+        })
+    }
+
+    /// The row once it is terminal: what a settled run reads. Panics when it
+    /// is still live 30 s after the launch ended, with nothing left to settle
+    /// it — the daemon that ran is still up, so no startup sweep would either.
+    /// (Within the test runner's 60 s, so the panic, not a timeout, reports
+    /// it.)
+    fn terminal_row(&self, session_id: &str, log: &mut FailureLog) -> (String, String) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let read = self.row(session_id);
+            if let Some((level, status)) = &read {
+                if ["completed", "failed", "cancelled", "stopped"].contains(&status.as_str()) {
+                    log.note(&format!("row {session_id}: {read:?}"));
+                    return (level.clone(), status.clone());
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                log.note(&format!("row {session_id} 30 s after the launch: {read:?}"));
+                panic!(
+                    "the row of session {session_id} is still {read:?} 30 s after the launch \
+                     ended, with nothing left to settle it"
+                );
+            }
+            // Waiting on nothing in particular: the launch has already ended.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
+impl RecordedLaunchState {
+    /// The pid the daemon PID file names (above 1), live or not.
+    fn pid_file_pid(&self) -> Option<libc::pid_t> {
+        std::fs::read_to_string(self.dir.join("server.pid"))
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|pid_file| pid_file["pid"].as_i64())
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+            .filter(|pid| *pid > 1)
+    }
+
+    /// The pid the daemon PID file names, when that process runs (exists and
+    /// is not a zombie): the daemon this state's recorder started, unless one
+    /// restarted since.
+    fn daemon_pid(&self) -> Option<u32> {
+        let pid = u32::try_from(self.pid_file_pid()?).ok()?;
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let state = stat[stat.rfind(')')? + 1..].split_whitespace().next()?;
+        (state != "Z" && state != "X").then_some(pid)
+    }
+}
+
+impl Drop for RecordedLaunchState {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid_file_pid() {
+            // SAFETY: plain signals to the daemon this cell's recorder started.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::path::Path::new(&format!("/proc/{pid}")).exists()
+                && std::time::Instant::now() < deadline
+            {
+                // Waiting on the daemon to exit.
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+/// A session id no other launch of this test binary uses.
+fn recorded_session_id() -> String {
+    format!(
+        "{:08x}-0000-4000-8000-{:012x}",
+        std::process::id(),
+        nanos() & 0xffff_ffff_ffff
+    )
+}
+
+/// The recorded launch staged in the branch view of [`STAGE_TWO_DATASETS`]:
+/// `recorded_launch ARGS…` runs `ah agent record --session-id $SESSION_ID
+/// --headless --task-manager-socket $TASK_MANAGER_SOCKET -- ah claude
+/// --no-record --no-sandbox ARGS…` with the branch's variables set as
+/// `ah <agent> --branch` exports them, from the source tree: the launch is
+/// outside the view and re-runs itself inside it.
+const STAGE_RECORDED_LAUNCH: &str = r#"
+recorded_launch() {
+  env AH_BRANCH_ID=nested-probe \
+    AH_BRANCH_PATH="$ws/repo" \
+    AH_BRANCH_EXEC_PATH="$BASE/clone/ws/repo" \
+    AH_CLAUDE_BINARY="$AGENT" \
+    "$AH" agent record --session-id "$SESSION_ID" --headless \
+      --task-manager-socket "$TASK_MANAGER_SOCKET" -- \
+      "$AH" claude --no-record --no-sandbox "$@"
+}
+"#;
+
+/// [`staged_branch_launch`] as a command, with the recorded launch's state
+/// and [`STAGE_RECORDED_LAUNCH`]; `scenario` runs after both.
+fn staged_recorded_launch(
+    base: &Path,
+    agent: &Path,
+    state: &RecordedLaunchState,
+    session_id: &str,
+    scenario: &str,
+) -> Command {
+    let mut command = Command::new("unshare");
+    insulate(&mut command);
+    state.apply(&mut command, session_id);
+    command
+        .args(["-Urm", "--propagation", "private", "sh", "-c"])
+        .arg(format!(
+            "{STAGE_TWO_DATASETS}\n{STAGE_RECORDED_LAUNCH}\n{scenario}"
+        ))
+        .env("BASE", base)
+        .env("AH", ah_bin())
+        .env("AGENT", agent)
+        .env("AFTER", base.join("after.txt"));
+    command
+}
+
+/// How a recorder-wrapped cell ends its agent once the agent runs in the
+/// branch's working copy and its row has been read `running`.
+#[derive(Clone, Copy, Debug)]
+enum AgentEnding {
+    /// The agent waits to be released (the cell creates its release file) and
+    /// then exits with this code.
+    Exits(i32),
+    /// The agent traps `SIGTERM` and exits 7; the cell sends `SIGTERM` to the
+    /// launch the recorder started.
+    Sigterm,
+}
+
+impl AgentEnding {
+    /// The agent's own exit code.
+    fn agent_code(self) -> i32 {
+        match self {
+            Self::Exits(code) => code,
+            Self::Sigterm => 7,
+        }
+    }
+
+    /// The end of the fake agent's script: mark `started`, then wait for
+    /// `release` (60 s at most, so a cell that never releases it cannot hang
+    /// the agent) and exit, or wait for `SIGTERM`, note it in `events` and exit
+    /// 7. Single-quoted paths: the cells' temporary directories hold no quote.
+    fn agent_script(self, started: &Path, release: &Path, events: &Path) -> String {
+        match self {
+            Self::Exits(code) => format!(
+                "echo started > '{started}'\n\
+                 n=0\n\
+                 while [ ! -e '{release}' ] && [ \"$n\" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done\n\
+                 exit {code}",
+                started = started.display(),
+                release = release.display(),
+            ),
+            Self::Sigterm => format!(
+                "trap 'echo term=received >> \"{events}\"; exit 7' TERM\n\
+                 echo started > '{started}'\n\
+                 sleep 30 &\n\
+                 wait",
+                started = started.display(),
+                events = events.display(),
+            ),
+        }
+    }
+}
+
+/// The files through which a cell and its fake agent meet, in `dir`.
+struct AgentSignals {
+    /// Written by the agent once it runs.
+    started: PathBuf,
+    /// Created by the cell to let an [`AgentEnding::Exits`] agent exit.
+    release: PathBuf,
+    /// Where a [`AgentEnding::Sigterm`] agent notes each `SIGTERM`.
+    events: PathBuf,
+}
+
+impl AgentSignals {
+    fn new(dir: &Path) -> Self {
+        Self {
+            started: dir.join("agent-started"),
+            release: dir.join("agent-release"),
+            events: dir.join("agent-events"),
+        }
+    }
+}
+
+/// What a recorder-wrapped cell observed, from the agent running to the row
+/// being terminal.
+#[derive(Debug)]
+struct RecordedRun {
+    /// The row once the agent runs, before it is let end.
+    row_while_running: Option<(String, String)>,
+    /// The daemon process its PID file named then (alive).
+    daemon_while_running: Option<u32>,
+    /// The row once it is terminal.
+    row: (String, String),
+    /// The daemon process the PID file names once the row is terminal (alive).
+    daemon_after: Option<u32>,
+    /// The recorder's exit code.
+    recorder_code: Option<i32>,
+    /// The recorder's output.
+    recorder_output: String,
+    /// What a [`AgentEnding::Sigterm`] agent noted.
+    agent_events: Option<String>,
+}
+
+impl RecordedRun {
+    /// The run settled its row in [`expected_status`] at the configured `high`, and nothing
+    /// else did: the daemon that ran while the agent did is the same live
+    /// process once the row is terminal, and still the one its PID file names,
+    /// so no daemon restart's startup sweep wrote the status. The recorder
+    /// reports the agent's own code (`specs/CLI/server.md`, "The launch ends
+    /// as its agent did": 0, or exit 1 after `Process exited with non-zero
+    /// status: N`).
+    fn assert_settled(&self, ending: AgentEnding, log: &FailureLog) {
+        let status = expected_status(ending);
+        assert_eq!(
+            self.row_while_running,
+            Some(("high".to_string(), "running".to_string())),
+            "vacuity: the launch registered its row and the run had not ended; see {}",
+            log.path().display()
+        );
+        let daemon = self.daemon_while_running.unwrap_or_else(|| {
+            panic!(
+                "vacuity: the recorder's daemon ran while the agent did; see {}",
+                log.path().display()
+            )
+        });
+        assert_eq!(
+            self.row,
+            ("high".to_string(), status.to_string()),
+            "the run settles its row {status} at its level; see {}",
+            log.path().display()
+        );
+        assert_eq!(
+            self.daemon_after,
+            Some(daemon),
+            "the daemon that ran while the agent did still runs and is the one its PID file \
+             names: no restart, so no startup sweep settled the row; see {}",
+            log.path().display()
+        );
+        match ending.agent_code() {
+            0 => assert_eq!(
+                self.recorder_code,
+                Some(0),
+                "the recorder reports the agent's success; see {}",
+                log.path().display()
+            ),
+            code => {
+                assert_eq!(
+                    self.recorder_code,
+                    Some(1),
+                    "the recorder reports the agent's failure; see {}",
+                    log.path().display()
+                );
+                let reported = format!("Process exited with non-zero status: {code}");
+                assert!(
+                    self.recorder_output.contains(&reported),
+                    "the recorder reports the agent's own code ({reported:?}): {}",
+                    self.recorder_output
+                );
+            }
+        }
+        if let AgentEnding::Sigterm = ending {
+            assert_eq!(
+                self.agent_events.as_deref(),
+                Some("term=received\n"),
+                "the SIGTERM sent to the launch reaches the agent once"
+            );
+        }
+    }
+}
+
+/// Wait (120 s at most) for the agent under `recorder` to mark `started`, or
+/// for `recorder` to end first; whether it did.
+fn await_agent(recorder: &mut std::process::Child, started: &Path) -> anyhow::Result<bool> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while !started.exists() && std::time::Instant::now() < deadline {
+        if recorder.try_wait()?.is_some() {
+            break;
+        }
+        // Waiting on the recorded launch to start its agent.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    Ok(started.exists())
+}
+
+/// What a cell read once its agent ran, before it let the agent end.
+#[derive(Default)]
+struct WhileRunning {
+    /// The row.
+    row: Option<(String, String)>,
+    /// The live daemon its PID file named.
+    daemon: Option<u32>,
+    /// The launch sent `SIGTERM` ([`AgentEnding::Sigterm`] only).
+    launch: Option<u32>,
+}
+
+/// With the agent running: read the row and the daemon, then end the agent as
+/// `ending` says — create the release file, or `SIGTERM` the launch
+/// `recorder` started (the `ah claude` run by its path; its re-run in the
+/// view runs as `/proc/self/exe`).
+fn observe_then_end(
+    state: &RecordedLaunchState,
+    session_id: &str,
+    recorder: Option<u32>,
+    ending: AgentEnding,
+    signals: &AgentSignals,
+    log: &mut FailureLog,
+) -> anyhow::Result<WhileRunning> {
+    let daemon = state.daemon_pid();
+    let row = state.row(session_id);
+    let launch = match ending {
+        AgentEnding::Exits(_) => {
+            std::fs::write(&signals.release, "go\n")?;
+            None
+        }
+        AgentEnding::Sigterm => {
+            let ah = ah_bin().to_string_lossy().into_owned();
+            let launch = recorder.and_then(|recorder| {
+                descendants(recorder).into_iter().find(|pid| {
+                    let argv = argv_of(*pid);
+                    argv.first() == Some(&ah) && argv.get(1).map(String::as_str) == Some("claude")
+                })
+            });
+            if let Some(launch) = launch {
+                // SAFETY: a plain signal to the launch this cell started.
+                unsafe { libc::kill(launch as libc::pid_t, libc::SIGTERM) };
+            }
+            launch
+        }
+    };
+    log.note(&format!(
+        "recorder {recorder:?}, daemon {daemon:?}, row {row:?}, signalled launch {launch:?}"
+    ));
+    Ok(WhileRunning {
+        row,
+        daemon,
+        launch,
+    })
+}
+
+/// One recorder-wrapped launch from the staged source tree, ended as `ending`
+/// says once its agent runs in the view, and what it left.
+fn staged_recorded_run(test: &str, ending: AgentEnding) -> anyhow::Result<RecordedRun> {
+    let mut log = FailureLog::new(SUITE, test);
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let state = RecordedLaunchState::new(&base.join("state"));
+    let session_id = recorded_session_id();
+    let signals = AgentSignals::new(&base);
+    let agent = fake_agent(
+        &base,
+        &base.join("observed.txt"),
+        &format!(
+            "echo \"head=$(git log -1 --format=%s 2>/dev/null)\"\n{}",
+            ending.agent_script(&signals.started, &signals.release, &signals.events)
+        ),
+    );
+    let mut staged = staged_recorded_launch(
+        &base,
+        &agent,
+        &state,
+        &session_id,
+        r#"
+cd "$ws/repo"
+recorded_launch "observe where you run" </dev/null >"$BASE/recorder.out" 2>&1 &
+echo "$!" > "$BASE/recorder.pid"
+status=0
+wait "$!" || status=$?
+echo "recorder_status=$status" > "$AFTER"
+"#,
+    )
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()?;
+    let started = await_agent(&mut staged, &signals.started)?;
+    let recorder: Option<u32> = std::fs::read_to_string(base.join("recorder.pid"))
+        .ok()
+        .and_then(|raw| raw.trim().parse().ok());
+    let while_running = if started {
+        observe_then_end(&state, &session_id, recorder, ending, &signals, &mut log)?
+    } else {
+        WhileRunning::default()
+    };
+    let out = staged.wait_with_output()?;
+    log.output(
+        &format!("recorder-wrapped launch in the staged view, ended by {ending:?}"),
+        &out,
+    );
+    let recorder_output = std::fs::read_to_string(base.join("recorder.out")).unwrap_or_default();
+    log.note(&format!(
+        "recorder output:\n{recorder_output}\nagent observed:\n{}",
+        std::fs::read_to_string(base.join("observed.txt")).unwrap_or_default()
+    ));
+    anyhow::ensure!(
+        started && (while_running.launch.is_some() || matches!(ending, AgentEnding::Exits(_))),
+        "vacuity: the agent started ({started}) under the recorded launch ({:?}); see {}",
+        while_running.launch,
+        log.path().display()
+    );
+    let host = observations(&base.join("after.txt"));
+    let seen = observations(&base.join("observed.txt"));
+    anyhow::ensure!(
+        seen.get("head").map(String::as_str) == Some("clone-only"),
+        "vacuity: the agent ran in the branch's clone, so the launch re-ran itself in the \
+         view ({host:?}, {seen:?}); see {}",
+        log.path().display()
+    );
+    let row = state.terminal_row(&session_id, &mut log);
+    let daemon_after = state.daemon_pid();
+    log.note(&format!(
+        "daemon once the row is terminal: {daemon_after:?}"
+    ));
+    let run = RecordedRun {
+        row_while_running: while_running.row,
+        daemon_while_running: while_running.daemon,
+        row,
+        daemon_after,
+        recorder_code: host.get("recorder_status").and_then(|code| code.parse().ok()),
+        recorder_output,
+        agent_events: std::fs::read_to_string(&signals.events).ok(),
+    };
+    run.assert_settled(ending, &log);
+    Ok(run)
+}
+
+/// The status a recorded run ended as `ending` settles its row in.
+fn expected_status(ending: AgentEnding) -> &'static str {
+    match ending {
+        AgentEnding::Exits(0) => "completed",
+        AgentEnding::Exits(_) => "failed",
+        AgentEnding::Sigterm => "stopped",
+    }
+}
+
+/// **A recorder-wrapped launch that re-runs itself inside a branch view
+/// settles its row `completed` when its agent succeeds.**
+///
+/// `ah agent record --session-id <id> --task-manager-socket <the daemon's> --
+/// ah claude --no-record`, from the source tree with the branch's variables
+/// set: the launch registers the row (at the configured `high`), finds itself
+/// outside the view and re-runs itself inside it
+/// (`AgentStartArgs::enter_branch_view`); the re-run finds the row and adopts
+/// nothing. Once the agent runs in the clone the row reads `running` and the
+/// daemon's PID file names a live process; the agent then exits 0, the
+/// recorder exits 0, and the row reads `completed` straight from the daemon
+/// database while that same daemon process still runs (so no restart's
+/// startup sweep wrote it). It used to stay `running`.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/CLI/server.md#signals-and-exit-status
+/// @spec specs/Inbox-Prioritization.md#lifecycle
+#[test]
+fn a_recorded_launch_rerun_in_a_branch_view_settles_completed() -> anyhow::Result<()> {
+    require_unshare!();
+    staged_recorded_run("recorded-view-rerun-completed", AgentEnding::Exits(0))?;
+    Ok(())
+}
+
+/// The same with an agent that exits 3: the row reads `failed`, the recorder
+/// reports `Process exited with non-zero status: 3` and exits 1, and the
+/// daemon is the same live process.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+fn a_recorded_launch_rerun_in_a_branch_view_settles_failed() -> anyhow::Result<()> {
+    require_unshare!();
+    staged_recorded_run("recorded-view-rerun-failed", AgentEnding::Exits(3))?;
+    Ok(())
+}
+
+/// The processes descending from `ancestor` (Linux `/proc`).
+fn descendants(ancestor: u32) -> Vec<u32> {
+    let parents: Vec<(u32, u32)> = std::fs::read_dir("/proc")
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+                .filter_map(|pid| {
+                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+                    let parent = stat[stat.rfind(')')? + 1..].split_whitespace().nth(1)?;
+                    Some((pid, parent.parse().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut found = vec![ancestor];
+    let mut at = 0;
+    while at < found.len() {
+        let parent = found[at];
+        found.extend(parents.iter().filter(|(_, p)| *p == parent).map(|(pid, _)| *pid));
+        at += 1;
+    }
+    found.remove(0);
+    found
+}
+
+/// `pid`'s argument vector, empty once it is gone.
+fn argv_of(pid: u32) -> Vec<String> {
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|raw| {
+            raw.split(|byte| *byte == 0)
+                .filter(|arg| !arg.is_empty())
+                .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// **A recorder-wrapped launch that re-runs itself inside a branch view and
+/// is sent `SIGTERM` settles its row `stopped`.**
+///
+/// The staged launch of [`a_recorded_launch_rerun_in_a_branch_view_settles_completed`],
+/// with an agent that traps `SIGTERM` and exits 7. `SIGTERM` to the launch the
+/// recorder started (the `ah claude` outside the view): the launch passes it
+/// on to its re-run (the agent receives it once), ends with the agent's 7 (the
+/// recorder reports `Process exited with non-zero status: 7` and exits 1),
+/// and the row reads `stopped` — the launch was told to stop, although the
+/// agent's own code does not say so — while the daemon that ran is the same
+/// live process.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+fn a_recorded_launch_rerun_in_a_branch_view_settles_stopped_on_sigterm() -> anyhow::Result<()> {
+    require_unshare!();
+    staged_recorded_run("recorded-view-rerun-sigterm", AgentEnding::Sigterm)?;
+    Ok(())
+}
+
+/// One recorder-wrapped `ah claude` whose isolated working copy is a fresh
+/// ZFS clone presented at the repository path — the launch re-runs itself in
+/// the clone's view (`AgentStartArgs::settle_launch_workspace`) and removes
+/// the clone afterwards — with `launch_args` selecting that working copy,
+/// ended as `ending` says once its agent runs. Checks what it left
+/// ([`RecordedRun::assert_settled`]) and that no dataset is left behind.
+///
+/// Skipped (`None`) unless this host has the ZFS test dataset and the
+/// privileged ah-fs-snapshots-daemon (`just create-test-filesystems`,
+/// `just start-ah-fs-snapshots-daemon`).
+fn zfs_recorded_run(
+    test: &str,
+    launch_args: &[&str],
+    ending: AgentEnding,
+) -> anyhow::Result<Option<RecordedRun>> {
+    let Some((dataset, repo, _repo_guard)) = zfs_test_repository(test)? else {
+        return Ok(None);
+    };
+    let daemon_socket = match reachable_daemon_socket() {
+        Ok(socket) => socket,
+        Err(reason) => {
+            eprintln!("skipping: {reason}");
+            return Ok(None);
+        }
+    };
+    let mut log = FailureLog::new(SUITE, test);
+    init_git_repo(&repo);
+    let datasets_before = zfs_datasets_mentioning(&dataset)?;
+    let bin = TempDir::new()?;
+    let state = RecordedLaunchState::new(&bin.path().join("state"));
+    let session_id = recorded_session_id();
+    let signals = AgentSignals::new(bin.path());
+    let agent = fake_agent(
+        bin.path(),
+        &bin.path().join("observed.txt"),
+        &ending.agent_script(&signals.started, &signals.release, &signals.events),
+    );
+    let mut command = ah();
+    state.apply(&mut command, &session_id);
+    command
+        .args([
+            "agent",
+            "record",
+            "--session-id",
+            &session_id,
+            "--headless",
+            "--task-manager-socket",
+            state.task_manager_socket().to_str().expect("UTF-8 socket path"),
+            "--",
+            ah_bin().to_str().expect("UTF-8 ah path"),
+            "claude",
+        ])
+        .args(launch_args)
+        .args(["--no-record", "--no-sandbox", "observe where you run"])
+        .current_dir(&repo)
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &daemon_socket)
+        .env("AH_CLAUDE_BINARY", &agent)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut recorder = command.spawn()?;
+    let started = await_agent(&mut recorder, &signals.started)?;
+    let while_running = if started {
+        observe_then_end(
+            &state,
+            &session_id,
+            Some(recorder.id()),
+            ending,
+            &signals,
+            &mut log,
+        )?
+    } else {
+        WhileRunning::default()
+    };
+    let out = recorder.wait_with_output()?;
+    log.output(
+        &format!("recorder-wrapped launch in its own ZFS clone, ended by {ending:?}"),
+        &out,
+    );
+    anyhow::ensure!(
+        started && (while_running.launch.is_some() || matches!(ending, AgentEnding::Exits(_))),
+        "vacuity: the agent started ({started}) under the recorded launch ({:?}); see {}",
+        while_running.launch,
+        log.path().display()
+    );
+    let row = state.terminal_row(&session_id, &mut log);
+    let daemon_after = state.daemon_pid();
+    log.note(&format!(
+        "daemon once the row is terminal: {daemon_after:?}"
+    ));
+    let run = RecordedRun {
+        row_while_running: while_running.row,
+        daemon_while_running: while_running.daemon,
+        row,
+        daemon_after,
+        recorder_code: out.status.code(),
+        recorder_output: format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+        agent_events: std::fs::read_to_string(&signals.events).ok(),
+    };
+    run.assert_settled(ending, &log);
+    let mut leaked = zfs_datasets_mentioning(&dataset)?;
+    leaked.retain(|name| !datasets_before.contains(name));
+    assert!(
+        leaked.is_empty(),
+        "the clone the launch prepared is removed: {leaked:?}"
+    );
+    Ok(Some(run))
+}
+
+/// Skip a ZFS cell this host cannot run.
+macro_rules! zfs_run_or_skip {
+    ($run:expr) => {
+        if $run?.is_none() {
+            ci_skip_tracker::skip!(
+                "needs the ZFS test dataset (`just create-test-filesystems`) and the \
+                 privileged ah-fs-snapshots-daemon (`just start-ah-fs-snapshots-daemon`)"
+            );
+        }
+    };
+}
+
+/// **A recorder-wrapped launch in its own ZFS clone settles its row
+/// `completed`**: `ah agent record … -- ah claude --fs-snapshots zfs
+/// --working-copy cow-overlay --no-record`, whose provider makes a clone the
+/// launch re-runs itself in (`settle_launch_workspace`). Once the agent runs
+/// the row reads `running` and the daemon's PID file names a live process;
+/// the agent then exits 0, the recorder exits 0, and the row reads
+/// `completed` while that same daemon process still runs. The row used to
+/// stay `running`.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @tag zfs
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+#[serial_test::file_serial(zfs_snapshot_lifecycle)]
+fn a_recorded_launch_in_its_own_zfs_clone_settles_completed() -> anyhow::Result<()> {
+    zfs_run_or_skip!(zfs_recorded_run(
+        "recorded_zfs_completed",
+        &["--fs-snapshots", "zfs", "--working-copy", "cow-overlay"],
+        AgentEnding::Exits(0)
+    ));
+    Ok(())
+}
+
+/// The same with an agent that exits 3: `failed`, the recorder reports the 3
+/// and exits 1, and the daemon is the same live process.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @tag zfs
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+#[serial_test::file_serial(zfs_snapshot_lifecycle)]
+fn a_recorded_launch_in_its_own_zfs_clone_settles_failed() -> anyhow::Result<()> {
+    zfs_run_or_skip!(zfs_recorded_run(
+        "recorded_zfs_failed",
+        &["--fs-snapshots", "zfs", "--working-copy", "cow-overlay"],
+        AgentEnding::Exits(3)
+    ));
+    Ok(())
+}
+
+/// The same with an agent that traps `SIGTERM` and exits 7, and `SIGTERM` to
+/// the launch the recorder started: the agent receives it once, the recorder
+/// reports the 7 and exits 1, the row reads `stopped`, and the daemon is the
+/// same live process.
+///
+/// @tag inbox-prioritization
+/// @tag integration
+/// @tag zfs
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+#[serial_test::file_serial(zfs_snapshot_lifecycle)]
+fn a_recorded_launch_in_its_own_zfs_clone_settles_stopped_on_sigterm() -> anyhow::Result<()> {
+    zfs_run_or_skip!(zfs_recorded_run(
+        "recorded_zfs_sigterm",
+        &["--fs-snapshots", "zfs", "--working-copy", "cow-overlay"],
+        AgentEnding::Sigterm
+    ));
+    Ok(())
 }

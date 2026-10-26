@@ -99,9 +99,6 @@ use tokio::sync::{Notify, broadcast, mpsc};
 use tokio::time::Duration;
 use tracing::{debug, error, info, trace, warn};
 
-#[cfg(unix)]
-static SESSION_SOCKET_BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
-
 /// Nonblocking external PTY masters report idle periods as `WouldBlock`.
 /// Bound the retry rate so a quiet remote agent does not consume a CPU core.
 #[cfg(unix)]
@@ -246,6 +243,11 @@ pub struct PassthroughRecorderConfig {
 
     /// Environment variables (KEY=VALUE pairs)
     pub env_vars: Vec<(String, String)>,
+
+    /// Whether this recording is **non-interactive** — see
+    /// [`crate::pty::PtyRecorderConfig::non_interactive`], whose contract
+    /// this carries into the passthrough recorder's own spawn paths.
+    pub non_interactive: bool,
 
     /// Working directory for the spawned child. When `None`, the child inherits
     /// the recorder process's current directory. This is carried on the
@@ -416,6 +418,7 @@ impl Default for PassthroughRecorderConfig {
             command: String::new(),
             args: Vec::new(),
             env_vars: Vec::new(),
+            non_interactive: false,
             cwd: None,
             session_socket_path: None,
             pty_cols: 120,
@@ -685,7 +688,17 @@ impl SessionSocket {
         max_bytes: usize,
         send_timeout_ms: u64,
     ) -> Result<Self> {
-        // Clean up any existing socket
+        // A socket file nobody serves is a leftover and is replaced; one that
+        // another live recorder serves is never taken over (or removed when
+        // this one exits). A recorder nested inside another recording — the
+        // command-trace shim's passthrough rewrite of an agent's command — is
+        // handed the enclosing recorder's socket in `AH_CMDTRACE_SESSION_SOCKET`.
+        if session_socket_is_served(path) {
+            anyhow::bail!(
+                "the session socket {} is served by another live recorder; refusing to take it over",
+                path.display()
+            );
+        }
         if path.exists() {
             let _ = std::fs::remove_file(path);
         }
@@ -893,43 +906,30 @@ impl Drop for SessionSocket {
     }
 }
 
+/// Whether another process is serving a session socket at `path` right now:
+/// a connection to it is accepted. A recorder never binds over, or removes, a
+/// socket that is served (`specs/ah-agent-record.md`, session sockets), so a
+/// nested recording cannot take its enclosing recorder's followers away.
 #[cfg(unix)]
-struct SessionSocketUmaskGuard {
-    previous: libc::mode_t,
+pub fn session_socket_is_served(path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
-#[cfg(unix)]
-impl SessionSocketUmaskGuard {
-    fn set(mask: libc::mode_t) -> Self {
-        // SAFETY: `umask` is process-global, so callers must serialize use and
-        // restore the returned value immediately after the synchronous bind.
-        let previous = unsafe { libc::umask(mask) };
-        Self { previous }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for SessionSocketUmaskGuard {
-    fn drop(&mut self) {
-        // SAFETY: Restores the process umask captured by `SessionSocketUmaskGuard::set`.
-        unsafe {
-            libc::umask(self.previous);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn bind_session_socket(path: &std::path::Path) -> Result<IpcListener> {
-    let _lock = SESSION_SOCKET_BIND_UMASK_LOCK
-        .lock()
-        .map_err(|_| anyhow::anyhow!("session socket umask lock poisoned"))?;
-    let _umask = SessionSocketUmaskGuard::set(0o177);
-    Ok(IpcListener::bind(path)?)
-}
-
+/// Named pipes (Windows) cannot be bound twice, so a served pipe already
+/// refuses a second listener; nothing needs probing.
 #[cfg(not(unix))]
+pub fn session_socket_is_served(_path: &std::path::Path) -> bool {
+    false
+}
+
+/// Bind the session socket owner-only (`0600`) from the moment it is
+/// reachable at `path`. Its parent may be shared, so a bind there followed by
+/// a `chmod` would leave a window in which another local user could connect;
+/// [`IpcListener::bind_owner_only`] closes it without narrowing the
+/// process-wide umask, which would also narrow every directory another thread
+/// creates meanwhile.
 fn bind_session_socket(path: &std::path::Path) -> Result<IpcListener> {
-    Ok(IpcListener::bind(path)?)
+    Ok(IpcListener::bind_owner_only(path)?)
 }
 
 #[cfg(unix)]
@@ -1719,6 +1719,7 @@ impl PassthroughRecorder {
             rows: config.pty_rows,
             env_vars: compose_recorder_env(config),
             cwd: config.cwd.clone(),
+            non_interactive: config.non_interactive,
             ..Default::default()
         };
 
@@ -1773,11 +1774,24 @@ impl PassthroughRecorder {
         use std::io::Read;
         use std::process::{Command, Stdio};
 
+        // The non-interactive defaults, as the PTY backend applies them in
+        // `PtyRecorder::build_pty_command`.
+        let mut args = config.args.clone();
+        let mut env = compose_recorder_env(config);
+        crate::non_interactive::apply_non_interactive_launch(
+            config.non_interactive,
+            &config.command,
+            &mut args,
+            &mut env,
+        );
         let mut cmd = Command::new(&config.command);
-        cmd.args(&config.args)
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // `Command` inherits this process's environment: withhold the vault
+        // unlock secret as the PTY backend does (Self-Hosted-Fleet.md § 3.6.5).
+        crate::pty::withhold_vault_secret_env(&mut cmd, &env);
         if let Some(cwd) = &config.cwd {
             // cwd and `$PWD` together: the recorded child is frequently a
             // Node/Bun agent CLI, which can resolve its project root from `$PWD`
@@ -1791,7 +1805,7 @@ impl PassthroughRecorder {
         // LD_PRELOAD/DYLD_INSERT_LIBRARIES, so `compose_recorder_env`'s
         // shim-injection path is a no-op on Windows — the MITM proxy
         // env still flows through unchanged.
-        for (key, value) in compose_recorder_env(config) {
+        for (key, value) in env {
             cmd.env(key, value);
         }
 
@@ -2074,10 +2088,28 @@ impl PassthroughRecorder {
 
         // Spawn handshake: send the SpawnRequest and await the SpawnAck before
         // building the recording session.
+        // The non-interactive defaults travel to the remote daemon in the
+        // spawn request, because the remote command-exec service spawns the
+        // child itself.
+        let mut remote_args = config.args.clone();
+        let mut remote_env = compose_recorder_env(&config);
+        // `|_| false`: the remote host's environment is not this process's.
+        // Honouring "never over the operator's own value" there can only
+        // mean the values carried in this request, which
+        // `apply_non_interactive_env_defaults_with` checks for itself; the
+        // local environment would answer a remote question with local facts
+        // (`apply_non_interactive_launch_with`).
+        crate::non_interactive::apply_non_interactive_launch_with(
+            config.non_interactive,
+            &config.command,
+            &mut remote_args,
+            &mut remote_env,
+            |_| false,
+        );
         let spawn_req = SpawnRequest::new(
             &config.command,
-            &config.args,
-            &compose_recorder_env(&config),
+            &remote_args,
+            &remote_env,
             config.cwd.as_deref().and_then(std::path::Path::to_str),
             config.pty_cols,
             config.pty_rows,
@@ -4130,6 +4162,10 @@ mod tests {
         let human = "shim-file-write:/workspace/out.txt:12";
         let label = ah_rest_api_contract::encode_fs_snapshot_moment_label(fs_id, Some(human));
 
+        // The recorder appends every PTY data event to this buffer in the same
+        // step that feeds it to the AHR pipeline, so seeing the line here
+        // proves the pipeline's byte anchor has moved past it.
+        let output = Arc::new(std::sync::Mutex::new(Vec::new()));
         let config = PassthroughRecorderConfig {
             command: "sh".to_string(),
             args: vec![
@@ -4137,6 +4173,7 @@ mod tests {
                 "printf 'line one\\r\\n'; sleep 30".to_string(),
             ],
             out_file: Some(ahr.clone()),
+            output_buffer: Some(Arc::clone(&output)),
             session_socket_grace_period_ms: 0,
             pty_cols: 80,
             pty_rows: 24,
@@ -4154,9 +4191,29 @@ mod tests {
                 let shutdown = recorder.shutdown_handle();
                 let task = tokio::task::spawn_local(async move { recorder.run().await });
 
-                // Let the `printf` output flow through the pipeline so the moment
-                // anchors past byte 0 (deterministic: the command sleeps 30s).
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                // Wait until the `printf` output has flowed through the pipeline
+                // so the moment anchors past byte 0. A fixed 400 ms sleep here
+                // lost the race whenever the full suite was starting dozens of
+                // other PTY children at the same moment: the moment was written
+                // before the child's first byte, at offset 0. The command sleeps
+                // 30 s after printing, so nothing else moves the anchor; the
+                // bound only turns a hang into a failure.
+                let started = std::time::Instant::now();
+                loop {
+                    if output
+                        .lock()
+                        .expect("output buffer lock")
+                        .windows(b"line one".len())
+                        .any(|window| window == b"line one")
+                    {
+                        break;
+                    }
+                    assert!(
+                        started.elapsed() < Duration::from_secs(20),
+                        "the child's output never reached the recorder"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 tx.send(RecorderSnapshotMoment {
                     label: injected_label,
                     ts_ns: Some(123_456),
@@ -4482,31 +4539,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     #[cfg(unix)]
     use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd};
-    #[cfg(unix)]
-    static UMASK_LOCK: Mutex<()> = Mutex::new(());
-
-    #[cfg(unix)]
-    struct UmaskGuard {
-        previous: libc::mode_t,
-    }
-
-    #[cfg(unix)]
-    impl UmaskGuard {
-        fn set(mode: libc::mode_t) -> Self {
-            let previous = unsafe { libc::umask(mode) };
-            Self { previous }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for UmaskGuard {
-        fn drop(&mut self) {
-            unsafe {
-                libc::umask(self.previous);
-            }
-        }
-    }
-
     /// Regression: session sockets are capability-bearing endpoints for PTY
     /// output and injected input. After the configured grace period expires,
     /// the socket must stop accepting stale followers and disappear from the
@@ -4565,8 +4597,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn session_socket_is_owner_only_even_with_permissive_umask() {
-        let _umask_lock = UMASK_LOCK.lock().expect("umask lock");
-        let _umask = UmaskGuard::set(0);
+        crate::permissive_umask_test::run_under_permissive_umask(
+            "passthrough_recorder::tests::session_socket_is_owner_only_even_with_permissive_umask",
+            session_socket_is_owner_only_under_the_current_umask,
+        );
+    }
+
+    #[cfg(unix)]
+    fn session_socket_is_owner_only_under_the_current_umask() {
         let mut log = TestLog::new("session_socket_is_owner_only_even_with_permissive_umask");
         let tmp_dir = tempfile::tempdir().expect("Failed to create temp dir");
         let socket_dir = tmp_dir.path().join("public-sessions");

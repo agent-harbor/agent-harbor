@@ -189,7 +189,7 @@ fn required_feature_matches() {
 #[test]
 fn canonical_catalog_exposes_documented_names() {
     let names: Vec<&str> = canonical::all().iter().map(|n| n.as_str()).collect();
-    assert_eq!(names.len(), 25);
+    assert_eq!(names.len(), 27);
     // Spot-check a handful of the catalog entries spanning groups.
     assert!(names.contains(&"browser.automation"));
     assert!(names.contains(&"desktop.rustdesk"));
@@ -200,4 +200,6 @@ fn canonical_catalog_exposes_documented_names() {
     assert!(names.contains(&"crypto.tpm2"));
     assert!(names.contains(&"network.egress_public"));
     assert!(names.contains(&"os.linux"));
+    assert!(names.contains(&"operations.program"));
+    assert!(names.contains(&"sessions.resume"));
 }

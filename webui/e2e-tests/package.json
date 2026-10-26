@@ -1,6 +1,6 @@
 {
   "name": "ah-webui-e2e-tests",
-  "version": "0.6.13",
+  "version": "0.6.16",
   "description": "End-to-end tests for the Agent Harbor WebUI using Playwright",
   "scripts": {
     "test": "node ../../node_modules/playwright/cli.js test",

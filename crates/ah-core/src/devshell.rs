@@ -158,6 +158,7 @@ mod tests {
 
     /// Verifies that devshell_names returns empty list when no flake.nix exists.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_devshell_names_no_flake() {
         let temp_dir = TempDir::new().unwrap();
         let names = devshell_names(temp_dir.path()).await.unwrap();
@@ -166,6 +167,7 @@ mod tests {
 
     /// Verifies regex parsing extracts devshell names from flake.nix content.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_devshell_names_regex_parsing() {
         let temp_dir = TempDir::new().unwrap();
         let flake_content = r#"
@@ -187,6 +189,7 @@ mod tests {
 
     /// Verifies that empty devShells attribute returns empty list.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_devshell_names_empty_flake() {
         let temp_dir = TempDir::new().unwrap();
         let flake_content = r#"
@@ -204,6 +207,7 @@ mod tests {
 
     /// Verifies that defined devshell names are correctly detected.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_devshell_validation_success() {
         let temp_dir = TempDir::new().unwrap();
         let flake_content = r#"
@@ -223,6 +227,7 @@ mod tests {
 
     /// Verifies that missing devshell names are not found in the list.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_devshell_validation_failure() {
         let temp_dir = TempDir::new().unwrap();
         let flake_content = r#"
@@ -241,6 +246,7 @@ mod tests {
 
     /// Verifies that missing flake.nix file returns empty devshell list.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_devshell_without_flake() {
         let temp_dir = TempDir::new().unwrap();
         // No flake.nix file

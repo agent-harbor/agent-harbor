@@ -425,12 +425,14 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn quote_arg_leaves_simple_tokens_alone() {
         assert_eq!(quote_arg("server"), "server");
         assert_eq!(quote_arg("--state-dir"), "--state-dir");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn quote_arg_wraps_paths_with_spaces_and_backslashes() {
         assert_eq!(
             quote_arg(r"C:\Program Files\ah\ah.exe"),
@@ -439,6 +441,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn quote_arg_doubles_trailing_backslashes_so_the_close_quote_survives() {
         // `C:\dir\` must not become `"C:\dir\"` — that escapes the
         // closing quote and CommandLineToArgvW swallows the next arg.
@@ -446,11 +449,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn quote_arg_escapes_embedded_quotes() {
         assert_eq!(quote_arg(r#"a"b"#), r#""a\"b""#);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn extended_length_prefix_is_stripped_from_a_plain_drive_path() {
         assert_eq!(
             strip_extended_length_prefix(r"\\?\D:\ah\target\debug\ah.exe"),
@@ -459,6 +464,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn extended_length_stripping_leaves_verbatim_unc_and_plain_paths_alone() {
         // Stripping `\\?\` from a verbatim UNC path would turn
         // `UNC\server\share` into a relative-looking path.
@@ -474,6 +480,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn service_state_tags_are_stable() {
         assert_eq!(ServiceState::NotInstalled.tag(), "not-installed");
         assert_eq!(ServiceState::Stopped.tag(), "stopped");
@@ -484,6 +491,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_running_and_start_pending_count_as_live() {
         assert!(ServiceState::Running.is_live());
         assert!(ServiceState::StartPending.is_live());
@@ -493,6 +501,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn spec_pins_state_dir_control_socket_and_pid_file() {
         let paths = EnrollmentPaths {
             state_dir: PathBuf::from("/var/lib/ah/enrollment-daemon"),
@@ -539,6 +548,7 @@ mod tests {
     /// @tag session-supervision
     /// @spec specs/Agent-Session-Supervision.md#9-daemon-and-service-lifecycle
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_supervision_current_service_enrollment_targets_enrollment_agent() {
         let paths = EnrollmentPaths {
             state_dir: PathBuf::from("/var/lib/ah/session-supervision-fixture"),
@@ -574,6 +584,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_spec_honours_an_explicit_service_name() {
         let paths = EnrollmentPaths {
             state_dir: PathBuf::from("/tmp/m12"),
@@ -591,6 +602,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn command_line_quotes_every_element() {
         let spec = ServiceSpec {
             name: "ah-enrollment-daemon".into(),

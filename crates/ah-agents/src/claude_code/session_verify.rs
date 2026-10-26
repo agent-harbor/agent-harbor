@@ -131,7 +131,7 @@ const NO_PROXY_HOSTS: &str = "127.0.0.1,localhost";
 /// (code.claude.com/docs/en/settings, "Settings files"): a
 /// `managed-settings.json` file and a `managed-settings.d/` directory of
 /// JSON drop-ins. On macOS, MDM-delivered preferences are also read
-/// ([`MANAGED_PREFERENCES_FILE`] under `/Library/Managed Preferences`).
+/// ([`ah_recorder::claude_code_settings::MANAGED_PREFERENCES_FILE`] under `/Library/Managed Preferences`).
 #[cfg(target_os = "macos")]
 const MANAGED_SETTINGS_DIRS: &[&str] = &["/Library/Application Support/ClaudeCode"];
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -700,100 +700,63 @@ fn is_routing_env_key(key: &str) -> bool {
 /// elsewhere, if it could: routing keys in its `env`, or a document that is
 /// not a JSON object (unknown content is treated as routing, failing safe).
 pub fn managed_settings_routing(text: &str) -> Option<String> {
-    let Ok(Value::Object(settings)) = serde_json::from_str::<Value>(text) else {
-        return Some("cannot be read as a JSON object".to_string());
-    };
-    let mut keys: Vec<&str> = settings
-        .get("env")
-        .and_then(Value::as_object)
-        .map(|env| env.keys().map(String::as_str).filter(|key| is_routing_env_key(key)).collect())
-        .unwrap_or_default();
-    if keys.is_empty() {
-        return None;
-    }
-    keys.sort_unstable();
-    Some(format!("set {} in env", keys.join(", ")))
+    ah_recorder::claude_code_settings::document_env_keys(text, &is_routing_env_key)
 }
 
-/// The managed settings files under `dirs` (`managed-settings.json` and the
-/// `managed-settings.d/*.json` drop-ins), and on macOS the MDM preferences
-/// under `managed_preferences` (the domain plist at the top and in each
-/// per-user directory, converted with `plutil`): the first that could route
+/// The managed settings documents under `dirs` and, on macOS, the MDM
+/// preferences under `managed_preferences`: the first that could route
 /// `claude` elsewhere, with why.
+///
+/// The enumeration and the fail-closed reading rules are
+/// [`ah_recorder::claude_code_settings`]'s, shared with the shell-pinning
+/// question `ah_recorder::agent_shell` asks of the same documents. Only the
+/// key test below is this module's. Keeping a second copy of the list is how
+/// a source goes missing from one of them.
 pub fn find_routing_managed_settings(
     dirs: &[PathBuf],
     managed_preferences: Option<&Path>,
 ) -> Option<(PathBuf, String)> {
-    let mut files = Vec::new();
-    for dir in dirs {
-        files.push(dir.join("managed-settings.json"));
-        let drop_ins = dir.join("managed-settings.d");
-        if let Ok(entries) = std::fs::read_dir(&drop_ins) {
-            let mut found: Vec<PathBuf> = entries
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
-                .collect();
-            found.sort();
-            files.extend(found);
-        } else if drop_ins.exists() {
-            return Some((drop_ins, "cannot be listed".to_string()));
-        }
-    }
-    for file in files {
-        if !file.exists() {
-            continue;
-        }
-        let reason = match std::fs::read_to_string(&file) {
-            Ok(text) => managed_settings_routing(&text),
-            Err(err) => Some(format!("cannot be read ({err})")),
-        };
-        if let Some(reason) = reason {
-            return Some((file, reason));
-        }
-    }
-    let preferences = managed_preferences?;
-    let mut plists = vec![preferences.join(MANAGED_PREFERENCES_FILE)];
-    if let Ok(entries) = std::fs::read_dir(preferences) {
-        let mut per_user: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path().join(MANAGED_PREFERENCES_FILE))
-            .collect();
-        per_user.sort();
-        plists.extend(per_user);
-    }
-    for plist in plists.into_iter().filter(|plist| plist.is_file()) {
-        let converted = std::process::Command::new("plutil")
-            .args(["-convert", "json", "-o", "-"])
-            .arg(&plist)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        let reason = match converted {
-            Ok(output) if output.status.success() => {
-                managed_settings_routing(&String::from_utf8_lossy(&output.stdout))
-            }
-            _ => Some("cannot be converted with plutil to be checked".to_string()),
-        };
-        if let Some(reason) = reason {
-            return Some((plist, reason));
-        }
-    }
-    None
+    let sources = ah_recorder::claude_code_settings::managed_sources(dirs, managed_preferences);
+    ah_recorder::claude_code_settings::find_env_key(&sources, &is_routing_env_key)
+        .map(|found| (found.source, found.reason))
 }
 
-/// The MDM preference domain of Claude Code, as a plist file name (only
-/// macOS has a managed-preferences directory to look in).
-const MANAGED_PREFERENCES_FILE: &str = "com.anthropic.claudecode.plist";
-
-/// [`find_routing_managed_settings`] on this machine's locations.
+/// [`find_routing_managed_settings`] on this machine's locations, plus the
+/// one administrator source whose path comes from the environment rather
+/// than from a fixed location: the cache of the settings the server
+/// delivered.
+///
+/// That cache is merged into `policySettings` at a **higher** tier than
+/// either of the two above (`C5` puts it at tier 0), and a routing key in
+/// its `env` reaches `claude` exactly as one in `managed-settings.json`
+/// does — a *verified* payload skips the `si` narrowing entirely, so
+/// `ANTHROPIC_BASE_URL` and the rest survive it. Leaving it out here would
+/// be the thin second copy of the enumeration
+/// `ah_recorder::claude_code_settings` exists to prevent.
 fn routing_managed_settings_on_this_machine() -> Option<(PathBuf, String)> {
     let dirs: Vec<PathBuf> = MANAGED_SETTINGS_DIRS.iter().map(PathBuf::from).collect();
     #[cfg(target_os = "macos")]
     let preferences = Some(Path::new("/Library/Managed Preferences"));
     #[cfg(not(target_os = "macos"))]
     let preferences: Option<&Path> = None;
-    find_routing_managed_settings(&dirs, preferences)
+    let from_env = |name: &str| std::env::var_os(name);
+    // An anchor for a `CLAUDE_CONFIG_DIR` that resolves to a relative path
+    // (`ah_recorder::claude_code_settings::config_dir`). It is deliberately
+    // *this* process's cwd and not the verification run's: that run sets
+    // `current_dir(request.cwd)` and an absolute `CLAUDE_CONFIG_DIR` of its
+    // own, so no relative `be()` of the ambient environment can reach the
+    // `claude` it launches, and `request.cwd` is not in scope here anyway.
+    // What the anchor buys is that an ambient empty or relative
+    // `CLAUDE_CONFIG_DIR` still names a directory this check can read,
+    // rather than an `Unresolvable` that would refuse every verification on
+    // the host. Reading a cache the child will not read is the same
+    // fail-closed over-read the rest of the enumeration already makes.
+    let cwd = std::env::current_dir().ok();
+    let remote =
+        ah_recorder::claude_code_settings::remote_managed_sources(&from_env, cwd.as_deref());
+    ah_recorder::claude_code_settings::find_env_key(&remote, &is_routing_env_key)
+        .map(|found| (found.source, found.reason))
+        .or_else(|| find_routing_managed_settings(&dirs, preferences))
 }
 
 /// Why `claude` cannot be verified safely on this machine, if it cannot:
@@ -869,14 +832,10 @@ pub fn verify_args(
 
 async fn hardening_flags(binary: &Path) -> ClaudeHardeningFlags {
     let mut command = crate::binary_resolver::agent_command(&binary.to_string_lossy());
-    command
-        .arg("--help")
-        .stdin(std::process::Stdio::null())
-        .env_clear()
-        .envs(passed_env())
-        .kill_on_drop(true);
-    match tokio::time::timeout(HELP_PROBE_TIMEOUT, command.output()).await {
-        Ok(Ok(output)) => ClaudeHardeningFlags::from_help(&format!(
+    command.arg("--help").env_clear().envs(passed_env());
+    // Bounded; a timed-out probe is killed with its process group.
+    match crate::installed_version::bounded_probe_output(command, HELP_PROBE_TIMEOUT).await {
+        Ok(output) => ClaudeHardeningFlags::from_help(&format!(
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
@@ -1100,6 +1059,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn markers_are_the_first_and_last_messages_with_text() {
         let lines = [
             json!({"type": "summary", "summary": "title"}).to_string(),
@@ -1135,6 +1095,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn requests_must_carry_both_markers_in_one_request() {
         let markers = SessionMarkers {
             first_message: "FIRST".into(),
@@ -1209,6 +1170,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hardening_flags_come_from_help_and_shape_the_command() {
         let help = "  --bare      Minimal mode\n  --strict-mcp-config  Only\n  --setting-sources <sources>  x\n  --settings <file-or-json>\n";
         let flags = ClaudeHardeningFlags::from_help(help);
@@ -1270,6 +1232,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn endpoint_records_requests_and_answers_streamed_and_plain() {
         let endpoint = VerifyEndpoint::start().await.unwrap();
         let url = endpoint.url.clone();
@@ -1325,7 +1288,9 @@ mod tests {
         endpoint.stop().await;
     }
 
-    /// The hardening part of the real `claude --help`.
+    /// The hardening part of the real `claude --help`. Only the Unix stand-in
+    /// below uses it.
+    #[cfg(unix)]
     const STAND_IN_HELP: &str =
         "  --bare  Minimal mode\n  --setting-sources <sources>  x\n  --settings <file-or-json>  y";
 
@@ -1338,18 +1303,16 @@ mod tests {
 
     #[cfg(unix)]
     fn stand_in_with_help(dir: &Path, name: &str, help: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join(name);
         std::fs::create_dir_all(&bin).unwrap();
         let path = bin.join("claude");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &path,
             format!(
                 "#!/bin/sh\ncase \"$1\" in --version) echo '2.1.300 (Claude Code)'; exit 0;; --help) printf '%s\\n' '{help}'; exit 0;; esac\n{body}\n"
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
 
@@ -1359,6 +1322,7 @@ mod tests {
     /// scrubbed environment, in the session's working directory.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(env)]
     async fn claude_outcomes_are_told_apart_and_the_environment_is_scrubbed() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("work");
@@ -1561,6 +1525,7 @@ mod tests {
     /// hanging `ah session migrate --verify`.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn a_hanging_claude_is_killed_at_the_timeout_and_fails_verification() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("work");
@@ -1626,6 +1591,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn proxied_hosts_are_reduced_to_the_host() {
         assert_eq!(
             proxied_host("CONNECT api.example.com:443 HTTP/1.1\r\nHost: x\r\n"),
@@ -1642,6 +1608,7 @@ mod tests {
     /// Managed settings that set routing, credentials or proxies in `env`, or
     /// that cannot be read, are found; harmless ones are not.
     #[test]
+    #[serial_test::parallel(env)]
     fn routing_managed_settings_are_found() {
         assert_eq!(
             managed_settings_routing(
@@ -1713,7 +1680,9 @@ mod tests {
                 find_routing_managed_settings(&dirs, Some(&preferences)),
                 None
             );
-            let plist = preferences.join("someone").join(MANAGED_PREFERENCES_FILE);
+            let plist = preferences
+                .join("someone")
+                .join(ah_recorder::claude_code_settings::MANAGED_PREFERENCES_FILE);
             std::fs::write(
                 &plist,
                 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict><key>env</key><dict>\
