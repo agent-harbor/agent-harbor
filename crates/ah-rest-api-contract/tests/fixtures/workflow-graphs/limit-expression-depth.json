@@ -1,0 +1,129 @@
+{
+  "description": "An expression nested deeper than the limit.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "condition",
+      "id": "c",
+      "test": {
+        "op": "not",
+        "arg": {
+          "op": "not",
+          "arg": {
+            "op": "not",
+            "arg": {
+              "op": "not",
+              "arg": {
+                "op": "not",
+                "arg": {
+                  "op": "not",
+                  "arg": {
+                    "op": "not",
+                    "arg": {
+                      "op": "not",
+                      "arg": {
+                        "op": "not",
+                        "arg": {
+                          "op": "not",
+                          "arg": {
+                            "op": "not",
+                            "arg": {
+                              "op": "not",
+                              "arg": {
+                                "op": "not",
+                                "arg": {
+                                  "op": "not",
+                                  "arg": {
+                                    "op": "not",
+                                    "arg": {
+                                      "op": "not",
+                                      "arg": {
+                                        "op": "not",
+                                        "arg": {
+                                          "op": "not",
+                                          "arg": {
+                                            "op": "not",
+                                            "arg": {
+                                              "op": "not",
+                                              "arg": {
+                                                "op": "not",
+                                                "arg": {
+                                                  "op": "not",
+                                                  "arg": {
+                                                    "op": "not",
+                                                    "arg": {
+                                                      "op": "not",
+                                                      "arg": {
+                                                        "op": "not",
+                                                        "arg": {
+                                                          "op": "not",
+                                                          "arg": {
+                                                            "op": "not",
+                                                            "arg": {
+                                                              "op": "not",
+                                                              "arg": {
+                                                                "op": "not",
+                                                                "arg": {
+                                                                  "op": "not",
+                                                                  "arg": {
+                                                                    "op": "not",
+                                                                    "arg": {
+                                                                      "op": "not",
+                                                                      "arg": {
+                                                                        "op": "not",
+                                                                        "arg": {
+                                                                          "op": "literal",
+                                                                          "value": true
+                                                                        }
+                                                                      }
+                                                                    }
+                                                                  }
+                                                                }
+                                                              }
+                                                            }
+                                                          }
+                                                        }
+                                                      }
+                                                    }
+                                                  }
+                                                }
+                                              }
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "whenTrue": {
+        "kind": "extension",
+        "id": "x",
+        "extension": "acme.x",
+        "version": "1"
+      }
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "limit_exceeded",
+        "field": "body.test.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg.arg",
+        "node": "c"
+      }
+    ]
+  }
+}

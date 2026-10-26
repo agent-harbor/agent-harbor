@@ -31,6 +31,7 @@ pub mod switch_os;
 pub mod types;
 pub mod validation;
 pub mod workflow;
+pub mod workflow_graph;
 
 pub use account_limits::*;
 pub use ah_domain_types::{

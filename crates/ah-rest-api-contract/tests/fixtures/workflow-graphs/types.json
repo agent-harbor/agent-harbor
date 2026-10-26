@@ -1,0 +1,219 @@
+{
+  "description": "Expression types where they are used: tests are boolean, items arrays, deadlines strings.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "count": {
+          "type": "integer"
+        },
+        "name": {
+          "type": "string"
+        },
+        "flag": {
+          "type": "boolean"
+        },
+        "list": {
+          "type": "array"
+        }
+      }
+    },
+    "body": {
+      "kind": "sequence",
+      "id": "main",
+      "steps": [
+        {
+          "kind": "condition",
+          "id": "c1",
+          "test": {
+            "op": "length",
+            "arg": {
+              "op": "ref",
+              "path": "input.list"
+            }
+          },
+          "whenTrue": {
+            "kind": "extension",
+            "id": "x1",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        },
+        {
+          "kind": "condition",
+          "id": "c2",
+          "test": {
+            "op": "and",
+            "args": [
+              {
+                "op": "ref",
+                "path": "input.count"
+              },
+              {
+                "op": "lt",
+                "left": {
+                  "op": "ref",
+                  "path": "input.name"
+                },
+                "right": {
+                  "op": "ref",
+                  "path": "input.count"
+                }
+              }
+            ]
+          },
+          "whenTrue": {
+            "kind": "extension",
+            "id": "x2",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        },
+        {
+          "kind": "condition",
+          "id": "c3",
+          "test": {
+            "op": "not",
+            "arg": {
+              "op": "length",
+              "arg": {
+                "op": "ref",
+                "path": "input.flag"
+              }
+            }
+          },
+          "whenTrue": {
+            "kind": "extension",
+            "id": "x3",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        },
+        {
+          "kind": "forEach",
+          "id": "f",
+          "items": {
+            "op": "ref",
+            "path": "input.count"
+          },
+          "as": "it",
+          "itemKey": "id",
+          "body": {
+            "kind": "extension",
+            "id": "x4",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        },
+        {
+          "kind": "wait",
+          "id": "w1",
+          "until": {
+            "on": "deadline",
+            "at": {
+              "op": "literal",
+              "value": 1700000000
+            }
+          }
+        },
+        {
+          "kind": "wait",
+          "id": "w2",
+          "until": {
+            "on": "event",
+            "event": "e",
+            "correlation": {
+              "op": "ref",
+              "path": "input.flag"
+            }
+          }
+        },
+        {
+          "kind": "condition",
+          "id": "c4",
+          "test": {
+            "op": "gt",
+            "left": {
+              "op": "ref",
+              "path": "input.flag"
+            },
+            "right": {
+              "op": "literal",
+              "value": 1
+            }
+          },
+          "whenTrue": {
+            "kind": "extension",
+            "id": "x5",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        }
+      ]
+    },
+    "policies": {
+      "completion": {
+        "kind": "outputPredicate",
+        "predicate": {
+          "op": "ref",
+          "path": "input.count"
+        }
+      }
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "type_mismatch",
+        "field": "body.steps[0].test",
+        "node": "c1"
+      },
+      {
+        "code": "type_mismatch",
+        "field": "body.steps[1].test.args[0]",
+        "node": "c2"
+      },
+      {
+        "code": "type_mismatch",
+        "field": "body.steps[1].test.args[1].right",
+        "node": "c2"
+      },
+      {
+        "code": "type_mismatch",
+        "field": "body.steps[2].test.arg",
+        "node": "c3"
+      },
+      {
+        "code": "type_mismatch",
+        "field": "body.steps[2].test.arg.arg",
+        "node": "c3"
+      },
+      {
+        "code": "type_mismatch",
+        "field": "body.steps[3].items",
+        "node": "f"
+      },
+      {
+        "code": "type_mismatch",
+        "field": "body.steps[4].until.at",
+        "node": "w1"
+      },
+      {
+        "code": "type_mismatch",
+        "field": "body.steps[5].until.correlation",
+        "node": "w2"
+      },
+      {
+        "code": "type_mismatch",
+        "field": "body.steps[6].test.left",
+        "node": "c4"
+      },
+      {
+        "code": "type_mismatch",
+        "field": "policies.completion.predicate"
+      }
+    ]
+  }
+}

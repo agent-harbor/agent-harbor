@@ -1,0 +1,129 @@
+{
+  "description": "Asset references against an asset bundle: changed bytes, missing files, bad paths and digests, duplicates, interpreters.",
+  "context": {
+    "assets": {
+      "scripts/ok.mjs": "console.log('ok');\n",
+      "scripts/changed.py": "print('changed')\n"
+    }
+  },
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "assets": [
+      {
+        "path": "scripts/ok.mjs",
+        "digest": "sha256:467ca0720ed2b19bc8810fa4b67f1afa14c81dee32defafdd2b827cb36edf734"
+      },
+      {
+        "path": "scripts/changed.py",
+        "digest": "sha256:bc1301140376ba45d85f23da83fcad2c78a9931fda9ca74e8e9696031b033e24"
+      },
+      {
+        "path": "scripts/missing.sh",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      },
+      {
+        "path": "../escape.mjs",
+        "digest": "sha256:00"
+      },
+      {
+        "path": "scripts/ok.mjs",
+        "digest": "sha256:467ca0720ed2b19bc8810fa4b67f1afa14c81dee32defafdd2b827cb36edf734"
+      },
+      {
+        "path": "scripts/run.txt",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "interpreter": "ruby"
+      },
+      {
+        "path": "scripts/notes.txt",
+        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        "requiredCapabilities": [
+          "os.linux",
+          "bad"
+        ]
+      }
+    ],
+    "body": {
+      "kind": "sequence",
+      "id": "s",
+      "steps": [
+        {
+          "kind": "script",
+          "id": "s1",
+          "asset": "scripts/ok.mjs"
+        },
+        {
+          "kind": "script",
+          "id": "s2",
+          "asset": "scripts/absent.mjs"
+        },
+        {
+          "kind": "script",
+          "id": "s3",
+          "asset": "scripts/notes.txt"
+        },
+        {
+          "kind": "script",
+          "id": "s4",
+          "asset": "scripts/run.txt"
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "asset_unavailable",
+        "field": "assets[1].digest"
+      },
+      {
+        "code": "asset_unavailable",
+        "field": "assets[2].path"
+      },
+      {
+        "code": "asset_invalid",
+        "field": "assets[3].digest"
+      },
+      {
+        "code": "asset_invalid",
+        "field": "assets[3].path"
+      },
+      {
+        "code": "asset_invalid",
+        "field": "assets[4].path"
+      },
+      {
+        "code": "asset_invalid",
+        "field": "assets[5].interpreter"
+      },
+      {
+        "code": "asset_unavailable",
+        "field": "assets[5].path"
+      },
+      {
+        "code": "asset_unavailable",
+        "field": "assets[6].path"
+      },
+      {
+        "code": "malformed",
+        "field": "assets[6].requiredCapabilities[1]"
+      },
+      {
+        "code": "asset_unavailable",
+        "field": "body.steps[1].asset",
+        "node": "s2"
+      },
+      {
+        "code": "asset_invalid",
+        "field": "body.steps[2].asset",
+        "node": "s3"
+      },
+      {
+        "code": "asset_invalid",
+        "field": "body.steps[3].asset",
+        "node": "s4"
+      }
+    ]
+  }
+}

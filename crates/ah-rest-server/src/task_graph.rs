@@ -43,11 +43,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-/// `GET /sdk` reports this as `limits.graphNodes`.
-pub const MAX_GRAPH_NODES: usize = 512;
+/// `GET /sdk` reports this as `limits.graphNodes`. One advertised ceiling
+/// bounds both graphs a task can submit: this session graph and a workflow
+/// graph definition ([`WORKFLOW_GRAPH_MAX_NODES`]).
+///
+/// [`WORKFLOW_GRAPH_MAX_NODES`]: ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_NODES
+pub const MAX_GRAPH_NODES: usize = ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_NODES;
 /// `GET /sdk` reports this as `limits.graphDepth`. Depth is the node count of
-/// the longest dependency chain, so a single node is depth 1.
-pub const MAX_GRAPH_DEPTH: usize = 32;
+/// the longest dependency chain, so a single node is depth 1; for a workflow
+/// graph definition it is the nesting depth of its nodes
+/// ([`WORKFLOW_GRAPH_MAX_DEPTH`]), under the same advertised number.
+///
+/// [`WORKFLOW_GRAPH_MAX_DEPTH`]: ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_DEPTH
+pub const MAX_GRAPH_DEPTH: usize = ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_DEPTH;
 
 /// Fields a node may NOT carry.
 ///

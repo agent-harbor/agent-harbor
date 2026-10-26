@@ -3414,6 +3414,7 @@ dependencies = [
  "jsonschema 0.29.1",
  "regex",
  "schemars 0.8.22",
+ "semver 1.0.28",
  "serde",
  "serde_bytes",
  "serde_json",
