@@ -5138,7 +5138,7 @@
 
 *** Outstanding Tasks
     - [ ] =just test-rust-package ah-rest-server account_limits_api=: pending (not run: snapshot daemon restart pending operator sudo).
-    - [ ] The =--scope= option of =ah servers proxy service-token mint= (AL17).
+    - [x] The =--scope= option of =ah servers proxy service-token mint= (AL17): delivered with AL17 (2026-10-26), =servers_proxy_cli_issues_lists_revokes_and_mints_service_token=.
 
 *** Modules to Study & Entry Points
     - =crates/llm-api-proxy/src/rate_limit_wait.rs= =SessionAccountLedger::record_switch=; =crates/llm-api-proxy/src/proxy.rs= (the failover that sets =active_account_name=).
@@ -5431,7 +5431,7 @@
 
 ** AL17: Executor and remote-proxy reporting
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL16
    :complexity: medium
    :END:
@@ -5445,21 +5445,125 @@
     the right device id, and duplicates are acked without new rows.
 
 *** Deliverables
-    - [ ] =PullRpcRequest::ReportAccountLimitObservations { executor_id, batch }= and its ack (with =clock_skew_ms=) in =crates/ah-executor-control-proto=; the executor-side sender in =crates/ah-cli/src/server/enrollment_pool.rs=; the server handler in =crates/ah-rest-server/src/enrollment/=.
-    - [ ] Remote proxy sink (c): =serve-remote= batches observations to the server with its proxy service token and the =account-limits:write= scope.
+    - [x] =PullRpcRequest::ReportAccountLimitObservations { executor_id, batch }= and its ack (with =clock_skew_ms=) in =crates/ah-executor-control-proto=; the executor-side sender in =crates/ah-cli/src/server/enrollment_pool.rs=; the server handler in =crates/ah-rest-server/src/enrollment/=. As implemented (Deviation 1): =ah_executor_control_proto::account_limits= (=ReportAccountLimitObservations {executor_id, batch}=, =AccountLimitObservationsReported {acked_through_seq, clock_skew_ms}=, =AccountLimitObservationsRefused {code, resume_after_seq?}=), carried as the =ah_connectivity::control_messages::ControlMessage= variants of the same names on a stream the executor opens; the sender =enrollment_pool::AccountLimitsReporting= (=PoolConfig::with_account_limits_reporting=; a push-only AL16 =SyncWorker= per connection over =QuicObservationsTransport=, cursor =executor:<enrollment>=), wired in =ah server enrollment-agent= (=AccountLimitsReporting::for_this_host=); the handler =ah_rest_server::enrollment::account_limits::report_executor_observations=, which the gateway (=agent::access_point::handle_executor_connection=) calls with the SVID's executor id and organization, and which stores through the REST route's own =handlers::account_limits::store_ingest_batch= (=IngestTarget::executor=).
+    - [x] Remote proxy sink (c): =serve-remote= batches observations to the server with its proxy service token and the =account-limits:write= scope. =LimitBook::set_reporter= / =RemoteProxyServer::set_limit_reporter=, fed from =observe_upstream_response= (not for a 401/403); the sink is sink (b)'s buffer over a new =IngestPoster= seam (=IngestBufferSink::with_poster=, =impl IngestPoster for remote::ServerClient=), which renumbers above =resume_after_seq= on =409 local_seq_conflict= (the AL16 review's gap for a proxy service token's device) and logs one warning when the server refuses the token. Device =proxy:<service token id>= (Deviation 2).
+    - [x] (AL15's outstanding task) =ah servers proxy service-token mint --scope account-limits:write= (repeatable, any other value refused by the parser); =specs/CLI/server.md=.
 
 *** Verification
     - test_name: e2e_enrolled_executor_reports_observations_over_quic
       file: crates/ah-rest-server/tests/account_limits_executor_report.rs
       description: An enrolled test executor records proxy observations for a session. They reach the server store with device_id = executor id. A replayed batch is acked with no new rows.
-      status: pending
+      status: passing (2026-10-26; the production =EnrollmentPool= with a bootstrap payload and a real SVID over mTLS QUIC, the production gateway handler over the server's SQLite store, the proxy's real recorder (=DaemonDatabaseSink=) writing two responses' unified headers; the server's four history rows are the executor's ids and numbers under the executor id, both latest rows the newer reading; the executor's database restored from a =VACUUM INTO= copy taken before the delivery reports the same batch again, is acknowledged, and leaves the rows and latest rows unchanged)
+      falsifying_mutation: the gateway's =ReportAccountLimitObservations= arm disabled: the test times out "until the server holds every observation" (verified 2026-10-26).
+      allowed_mocks: the executor's connector presents a test SVID of a throwaway CA (justified in the file header); no provider.
+    - test_name: an_executor_report_is_stored_once_under_its_svid_on_sqlite, an_executor_report_is_stored_once_under_its_svid_on_postgres
+      file: crates/ah-rest-server/tests/account_limits_executor_report.rs
+      description: Added. The server half on both backends: a report claiming another executor (=executor_mismatch=), no database (=unavailable=), a malformed or out-of-order batch (=bad_request=) store nothing; a batch is stored under the SVID's executor and acknowledged with its last number; a replay is acknowledged without a row; a new observation under a stored number is =local_seq_conflict= with =resume_after_seq= 2, and renumbered it is stored once.
+      status: passing (2026-10-26, PostgreSQL through scripts/with-ephemeral-postgres.sh)
+      falsifying_mutation: the =executor_mismatch= check disabled: the SQLite leg is red (verified 2026-10-26).
     - test_name: e2e_remote_proxy_reports_limit_headers_to_server
       file: crates/llm-api-proxy/tests/serve_remote.rs
       description: serve-remote, the server and the fixture provider as separate processes. A proxied request's unified headers become a server window with device_id proxy:<registration>. A token without the scope is refused.
-      status: pending
+      status: passing (2026-10-26; =serve-remote= is a separate process, the server (=RestHarness=) and the provider simulator run in the test process on their own loopback ports and are reached only over sockets (Deviation 3); the window is the server's latest row with =proxy:<token id>=, the token the registration names; a restarted proxy's reading (numbered from 1 again) is stored above the first after the =409=; a proxy with an unscoped token serves its request, logs the refusal and stores nothing; no token in either proxy's log)
+      falsifying_mutation: (1) =serve-remote= not given the reporter: times out "for the proxy's window on the server"; (2) the =409= renumbering disabled: times out "for the restarted proxy's reading"; (3) the server's =account-limits:write= check disabled: times out "for the unscoped proxy's refusal" (each verified 2026-10-26).
+    - test_name: a_restarted_sink_renumbers_above_the_receivers_sequence
+      file: crates/llm-api-proxy/src/account_limits.rs
+      description: Added. A sink numbering from 1 against a receiver holding 1-5 moves its two observations to 6 and 7, in order, counts no refusal, and numbers the next one 8 (a scripted receiver with the server's numbering rule, justified in the test).
+      status: passing (2026-10-26)
+    - test_name: report_and_answers_round_trip, account_limit_report_messages_round_trip_without_a_tenant
+      file: crates/ah-executor-control-proto/src/account_limits.rs, crates/ah-connectivity/src/control_messages.rs
+      description: Added. The wire names of the report and its answers; the control messages carry no tenant.
+      status: passing (2026-10-26)
+    - test_name: servers_proxy_cli_issues_lists_revokes_and_mints_service_token
+      file: crates/ah-cli/tests/servers_proxy_cli.rs
+      description: Extended (AL15's =--scope= task). The real =ah= mints a token with =--scope account-limits:write=; =tokens list --kind service= lists the scope; an unknown scope is refused; the scoped token's empty batch is acknowledged (200) and the unscoped one's is 403.
+      status: passing (2026-10-26)
     - test_name: just test-rust-package ah-rest-server account_limits_executor_report
       description: The executor reporting test.
-      status: pending
+      status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest, PostgreSQL included)
+
+*** Status
+    Partially completed (2026-10-26): every deliverable is implemented and
+    every automated verification passes under cargo nextest, with the
+    falsifying mutations above. Outstanding: the just-recipe leg (this
+    worktree's snapshot daemon is not running and its restart needs
+    operator sudo) and the live steps.
+
+    - *Deviations.*
+      1. The report is not a =PullRpcRequest= variant. =PullRpcRequest= is
+         the server → executor envelope: the server opens the stream and
+         the executor's =pull_rpc_dispatcher= answers it, so an executor
+         cannot send one. Executor-initiated requests are =ControlMessage=s
+         on a stream the executor opens (=RedeemCredentials=,
+         =IssueRecordingUploadToken=), and the report is one more. Its
+         payload types live in =ah-executor-control-proto= as the
+         deliverable asks; the batch is the REST route's
+         =AccountLimitObservationsBatch= as a JSON value, so the protocol
+         crate stays free of the REST contract (as =RecordingRpcPayload=).
+         The executor id the message carries is only a claim, compared with
+         the SVID as =Heartbeat='s is.
+      2. =proxy:<registration>= is =proxy:<service token id>=: a
+         registration row is per organization and records the token that
+         pushed it (=llm_proxy_registrations.service_token_id=), and AL15
+         already stores a service token's batches under =proxy:<token id>=.
+         The test asserts the registration names that token.
+      3. "Separate processes": the proxy is one; the server and the
+         provider simulator run in the test process (the server is
+         =RestHarness=, as in =server_introspection_verifier.rs=), each on
+         its own loopback port and reached by the proxy only over HTTP(S).
+         No server binary is available to a test of =llm-api-proxy=.
+      4. Only =ah server enrollment-agent= (a fleet executor's
+         operator-installed multiplexer) reports. A workstation's own
+         daemon, even self-enrolled, sends its observations to a server only
+         when its user configuration names a =sync-server= (AL16): reporting
+         them over the fleet connection would publish them without that
+         opt-in, and twice under two device ids where both are set.
+      5. The reporting worker is AL16's =SyncWorker= with a push-only
+         transport (=SyncTransport::pulls=, default =true=): an executor
+         shows no dashboard, so it never pulls. The REST handler's storage
+         was factored into =store_ingest_batch= so the executor's reports
+         are stored, corrected, acknowledged and conflict-checked by the
+         same code.
+      The spec was amended (§ Rank 1 sink (c) "As implemented", §
+      Multi-device synchronization "Who observes" and "Executor → server"
+      "As implemented", the Implementation Status row).
+    - Regression runs (2026-10-26, cargo nextest inside =scripts/nix-env.sh=,
+      =AH_TEST_RESOURCE_GUARD=1=): =ah-executor-control-proto= and
+      =ah-connectivity= =--lib=, 47 passed; =llm-api-proxy= =--lib= with
+      =serve_remote=, =account_limits_recording=,
+      =server_introspection_verifier=, =remote_account_selection= and
+      =remote_injection=, 727 passed; =ah-rest-server= =account_limits_api=,
+      =account_limits_executor_report=, =llm_proxy_tokens=,
+      =data_endpoint_auth=, =account_limits_scheduler=,
+      =account_limits_auto_refresh=, =account_limits_breakage=,
+      =credentials_api=, =oss_named_api_keys=, =oss_api_key_session= and the
+      library's account-limits, enrollment, data-auth, OpenAPI and sync
+      tests, through =scripts/with-ephemeral-postgres.sh= (no snapshot
+      daemon, no run-test-suite.sh), 165 passed; =ah-cli=
+      =enrollment_pool_multiplexer=, =servers_proxy_cli=,
+      =account_limits_sync=, =enrollment_daemon_reconnect=,
+      =fleet_connect_m3=, =access_point_executor_features=, the workstation
+      tests of =executor_gateway_org_lease= and the library's
+      enrollment-pool, account-limits, servers-proxy and access-point
+      tests, 104 passed. clippy =-D warnings= of
+      =ah-executor-control-proto=, =ah-connectivity=, =ah-rest-server= and
+      =llm-api-proxy= (all targets) and =ah-cli= (library, binaries,
+      =servers_proxy_cli=, =enrollment_pool_multiplexer=), clean.
+    - Weak spots. The executor reports the observations of its host's
+      device id from its daemon database; whether the sessions an
+      =enrollment-agent= runs record into that database on a real executor
+      (their user, their database path) is checked only live (below). An
+      executor id is not namespaced: a named REST client could bind the
+      same id before the executor reports, and their rows would share a
+      device (executor ids and the hex device ids of REST clients do not
+      collide in practice). The executor reports nothing while its
+      connection is down and catches up on the next one; its cursor and
+      skew live beside an AL16 cursor of the same database when both exist,
+      and the store corrects new own observations by the most recent one.
+
+*** Outstanding Tasks
+    - [ ] =just test-rust-package ah-rest-server account_limits_executor_report=: pending (not run: snapshot daemon restart pending operator sudo).
+    - [ ] The NEEDS-LIVE steps below.
 
 *** Manual steps required
     NEEDS-LIVE (the operator): run one agent session on an enrolled executor
@@ -5468,9 +5572,28 @@
     window whose device is that executor. If the remote proxy is in use,
     windows show device =proxy:…=.
 
+    As implemented (2026-10-26):
+    1. The executor must run =ah server enrollment-agent= of this build
+       (the reporting is wired there); its log says nothing when reporting
+       works, and "account limits: no device id" or "the database does not
+       open" when it cannot. Run one agent session on it.
+    2. On the server host, =ah credentials status --json= (or the WebUI's
+       Account limits page) lists the account's window with =device_id= the
+       executor id within a few seconds; on the workstation it appears after
+       the next AL16 pull (=sync-server= set).
+    3. For the remote proxy, mint its token with
+       =ah servers proxy --server <name> service-token mint --name <proxy>
+       --scope account-limits:write --output <file>=, put the file on the
+       proxy host (mode 0600) and restart =serve-remote= with it. A proxied
+       request's window then shows =device_id= =proxy:<token id>= (the id
+       =ah servers proxy tokens list --kind service= shows). A proxy still
+       on an unscoped token logs once "the Agent Harbor server refuses this
+       proxy's limit observations".
+
 *** Modules to Study & Entry Points
     - =crates/ah-executor-control-proto/src/lib.rs= =PullRpcRequest= (=Heartbeat= for the shape); specs/Executor-Enrollment.md §4, §6.3.
     - =crates/llm-api-proxy/src/remote/server_verifier.rs= (the proxy-to-server calls), =src/remote/injection.rs= =UpstreamCredential::account_name=.
+    - As implemented: =crates/ah-executor-control-proto/src/account_limits.rs=, =crates/ah-rest-server/src/enrollment/account_limits.rs=, =crates/ah-cli/src/server/enrollment_pool.rs= (=AccountLimitsReporting=), =crates/ah-cli/src/agent/access_point.rs= (the follow-up stream loop), =crates/llm-api-proxy/src/account_limits.rs= (=IngestPoster=), =crates/llm-api-proxy/src/remote/selection.rs= (=LimitBook::report=).
 
 ** AL18: History retention tiers, the history route and --history (deferrable)
    :PROPERTIES:

@@ -150,6 +150,16 @@ pub enum ServiceTokenCommand {
         /// No expiry when omitted.
         #[arg(long = "ttl", value_name = "DURATION")]
         ttl: Option<String>,
+        /// What the proxy may do beyond introspection and registration.
+        /// Repeatable. `account-limits:write`: report the limit windows of the
+        /// responses it serves (`POST /api/v1/account-limits/observations:batch`).
+        #[arg(
+            long = "scope",
+            value_name = "SCOPE",
+            value_parser = [ah_local_db::ACCOUNT_LIMITS_WRITE_SCOPE],
+            action = clap::ArgAction::Append
+        )]
+        scopes: Vec<String>,
     },
 }
 
@@ -537,7 +547,13 @@ impl ServersProxyArgs {
                 Ok(())
             }
             ProxyCommand::ServiceToken {
-                command: ServiceTokenCommand::Mint { name, output, ttl },
+                command:
+                    ServiceTokenCommand::Mint {
+                        name,
+                        output,
+                        ttl,
+                        scopes,
+                    },
             } => {
                 let expires_in_seconds = ttl
                     .as_deref()
@@ -553,9 +569,9 @@ impl ServersProxyArgs {
                         &IssueServiceTokenRequest {
                             name,
                             expires_in_seconds,
-                            // `account-limits:write` is minted by the remote
-                            // proxy's limit reporting (Account Limits AL17).
-                            scopes: Vec::new(),
+                            // `account-limits:write` lets the remote proxy
+                            // report limit windows (Account Limits AL17).
+                            scopes,
                         },
                     )
                     .await

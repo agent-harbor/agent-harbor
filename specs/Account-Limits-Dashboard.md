@@ -84,7 +84,7 @@ wait-out, which today read the merged snapshot.
 | Browser collectors                                      | ⚠     | Claude (DOM) exists but is unverified; AL13 reworks it. The Gemini browser source was removed by AL12b: its request shape was not served by the provider, and Gemini is read by the Code Assist collector                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Observation ingest endpoint and proxy buffer sink       | ⚠     | AL15 implemented (pulled ahead for AL2c): `POST /api/v1/account-limits/observations:batch` and sink (b) (`IngestBufferSink`); sandboxed launches record through it (AL2c). The `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Server sync (workstation daemons)                       | ⚠     | AL16 implemented: the device daemon's sync worker (`ah_rest_server::account_limits::sync`, started by `ah-cli`'s `daemon::account_limits_sync`) pushes in `local_seq` order, applies each acknowledged skew to its own rows and re-merges them, and pulls `GET /api/v1/account-limits/sync/windows`; a named per-client API key binds the device id it names (migration `20261025000300`); `sync_status` in the list, the SSE stream, the CLI note and the WebUI line. The review added the `local_seq_conflict` answer and renumbering, one device per named key (migration `20261025000400`) and the refreshed rows. The live step on the operator's server and workstation is pending                                                              |
-| Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Executor and remote-proxy reporting                     | ⚠     | AL17 implemented: an enrolled executor reports its observations as `ReportAccountLimitObservations` control messages over its SVID-authenticated QUIC connection (`ah_executor_control_proto::account_limits`; the push-only sync worker of `ah server enrollment-agent`; the gateway answers through `ah_rest_server::enrollment::account_limits`), stored under the executor id; `serve-remote` reports every proxied response's windows as sink (c) with its service token (`account-limits:write`, `ah servers proxy service-token mint --scope`), stored under `proxy:<service token id>`, and renumbers after a `409 local_seq_conflict`. The `just` recipe leg and the live steps have not run yet.                                            |
 | History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Agent screens (the agents' own usage screens)           | ⚠     | AL19 implemented: `ah_account_limits::{variants, screens}` (the variant framework, the pure parsers and the collection-mode allow-lists), `raw-tls-mitm-launch --collection-mode`, the `agent_screen` collector in the daemon (off by default: `agent-screen-enabled`), `refused_requests` in the collector state, the fixture agent `mock-agent-usage`. The `just` recipe legs and the live step have not run yet                                                                                                                                                                                                                                                                                                                                    |
 | Agent limit messages (passive agent output)             | ☐      | AL19b (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
@@ -1072,11 +1072,33 @@ trait, with three implementations:
   retried, so it never holds back the session's later observations.
 - **(c) The server ingest endpoint (AL17).** Used by the remote proxy
   (`serve-remote`). It authenticates with its proxy service token, extended
-  with an `account-limits:write` scope. Until it lands, the remote proxy
-  keeps the windows it parses in an in-memory limit book that only its own
-  account selection and wait-out read
+  with an `account-limits:write` scope. The remote proxy keeps the windows
+  it parses in an in-memory limit book that its own account selection and
+  wait-out read
   ([Remote-LLM-Proxy-Account-Selection.md § Telemetry and health](Remote-LLM-Proxy-Account-Selection.md#telemetry-and-health),
-  decision Q38).
+  decision Q38), and hands the same windows to the server.
+
+  **As implemented (AL17).** A `serve-remote` linked to a server
+  (`--token-verifier server:<URL> --server-service-token-file <FILE>`)
+  reports the windows of every response it serves, except one that refused
+  the credential, through the bounded buffer of sink (b)
+  (`IngestBufferSink::with_poster` over `remote::ServerClient`) to the
+  server's `POST /api/v1/account-limits/observations:batch`, with the
+  service token it introspects and registers with. The server stores them
+  under the device `proxy:<service token id>`: the token that pushes the
+  proxy's registration (`llm_proxy_registrations.service_token_id`) is the
+  proxy's identity, so "registration id" in § Multi-device synchronization
+  is that token's id. The token is minted with the scope by
+  `ah servers proxy service-token mint --scope account-limits:write`; a
+  token without it is refused `403`, the buffer drops and counts the
+  batch as for any permanent refusal, and the proxy logs one warning naming
+  the scope. The buffer numbers its observations from 1 in every process,
+  and the server keeps a service token's device's numbers, so a restarted
+  proxy's first batch is `409 local_seq_conflict`: the buffer moves every
+  observation it holds above `resume_after_seq`, by one offset so their
+  order is kept, numbers later ones after them, and posts again in the same
+  flush (the gap the AL16 review recorded). The base-URL `proxy` keeps sink
+  (a).
 
 Every observation names the account the proxy actually injected for that
 response: `ProviderCredentialState.active_account_name` at the time the
@@ -2234,7 +2256,8 @@ Serves: AL-AREQ5.
 - Every observation carries `device_id`. On an enrolled executor that is its
   executor id. On a workstation it is its device identity
   ([Executor-Enrollment.md §2.4.3](Executor-Enrollment.md)). For the remote
-  proxy it is `proxy:<registration id>`.
+  proxy it is `proxy:<registration id>`: the id of the service token that
+  pushes the proxy's registration (AL17, sink (c) above).
 
 **Transport.**
 
@@ -2330,6 +2353,48 @@ Serves: AL-AREQ5.
   (`crates/ah-local-db/src/event_spool.rs`,
   `crates/ah-rest-server/src/gateway_event_ingest.rs`), applied to a small
   idempotent payload.
+
+  **As implemented (AL17).** `PullRpcRequest` is the server → executor
+  envelope (the server opens a stream and the executor's dispatcher
+  answers), so the report is not one of its variants: it is the
+  executor-initiated control message `ReportAccountLimitObservations
+{executor_id, batch}` on a bidirectional stream the executor opens on its
+  enrollment connection, as `RedeemCredentials` and
+  `IssueRecordingUploadToken` are, answered on the same stream with
+  `AccountLimitObservationsReported {acked_through_seq, clock_skew_ms}` or
+  `AccountLimitObservationsRefused {code, resume_after_seq?}`. The payload
+  types are `ah_executor_control_proto::account_limits` (the batch is the
+  REST route's `AccountLimitObservationsBatch` as a JSON value, so the
+  protocol crate stays free of the REST contract); the control-message
+  variants are in `ah_connectivity::control_messages`. Its rules:
+  - **Identity.** The gateway (`ah-cli`'s `agent::access_point`) passes
+    the connection's SVID-proven executor id and organization to
+    `ah_rest_server::enrollment::account_limits::report_executor_observations`,
+    which stores the batch under `device_id` = the executor id exactly as
+    the REST route stores a posted one (one transaction, the ack after the
+    commit, the skew estimated per device, a replayed id stored once, the
+    `local_seq` conflict). The `executor_id` the message carries is only
+    the executor's claim, as `Heartbeat`'s is: one that differs from the
+    SVID is refused `executor_mismatch`. The other refusals are
+    `bad_request`, `unavailable` (a gateway without a database) and
+    `internal`; the reason is logged to `ah_audit`, never told to the peer.
+  - **The sender.** `ah server enrollment-agent` (the operator-installed
+    multiplexer of a fleet executor) gives its pool
+    `enrollment_pool::AccountLimitsReporting`: the executor's durable
+    database (the daemon database, where its epoch fence lives and its
+    sessions' proxies record) and this host's device id. While an
+    enrollment is connected, the push-only `SyncWorker` of AL16 (its
+    transport answers `pulls() = false`: an executor shows no dashboard)
+    sends that device's observations after its cursor
+    (`account_limit_sync_cursors`, server id `executor:<enrollment>`), a
+    round every 5 s and a backoff after a failure; the cursor moves only
+    after an acknowledgement, so a report lost with its connection is sent
+    again on the next one. A `local_seq_conflict` renumbers the
+    unacknowledged observations above `resume_after_seq`, as on a
+    workstation. A workstation's own daemon does not report this way, even
+    when it is self-enrolled: it sends its observations to a server only
+    when its user configuration names a `sync-server` (AL16).
+
 - **Remote proxy → server.** The same batch endpoint, with the proxy service
   token (sink (c) above).
 

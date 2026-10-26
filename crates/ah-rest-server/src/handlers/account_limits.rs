@@ -1363,7 +1363,7 @@ pub async fn post_account_limits_item(
 
 /// Where an admitted batch goes: the organization, the observing device,
 /// which accounts it may write, and whether its clock is this database's.
-struct IngestTarget {
+pub(crate) struct IngestTarget {
     org_id: String,
     device_id: String,
     /// `None` writes any account (a proxy service token: the remote proxy
@@ -1389,9 +1389,33 @@ async fn ingest_observations(
         ah_rest_api_contract::AccountLimitObservationsConflict,
     >,
 > {
-    let count = batch.observations.len();
+    check_batch_size(&batch)?;
+    let target = ingest_target(state, caller, tenant, headers).await?;
+    store_ingest_batch(&state.db, &target, batch).await
+}
+
+impl IngestTarget {
+    /// An enrolled executor (milestone AL17): the observations of the
+    /// executor whose SVID authenticated the QUIC connection, stored under its
+    /// executor id in its organization. Like the remote proxy it may write any
+    /// account of the organization: the sessions placed on it use the
+    /// organization's accounts.
+    pub(crate) fn executor(org_id: &str, executor_id: &str) -> Self {
+        Self {
+            org_id: org_id.to_string(),
+            device_id: executor_id.to_string(),
+            allowed_accounts: None,
+            own_device: false,
+        }
+    }
+}
+
+/// Refuse a batch of more than 500 observations or refreshed rows.
+fn check_batch_size(
+    batch: &ah_rest_api_contract::AccountLimitObservationsBatch,
+) -> ServerResult<()> {
     for (what, len) in [
-        ("observations", count),
+        ("observations", batch.observations.len()),
         ("refreshed rows", batch.refreshed.len()),
     ] {
         if len > ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH {
@@ -1401,8 +1425,29 @@ async fn ingest_observations(
             )));
         }
     }
-    let target = ingest_target(state, caller, tenant, headers).await?;
-    let store = AccountLimitStore::for_database(&state.db);
+    Ok(())
+}
+
+/// Validate, correct and store a batch for an admitted `target`, then
+/// acknowledge it (`specs/Account-Limits-Dashboard.md` § Multi-device
+/// synchronization, "Batch payload" and "Clock skew"). The REST route and an
+/// executor's QUIC report (milestone AL17, [`crate::enrollment::account_limits`])
+/// share it, so both store a batch in one transaction, acknowledge it only
+/// after the commit, estimate the sender's clock skew the same way and answer
+/// a device that restarted its numbering with the same conflict.
+pub(crate) async fn store_ingest_batch(
+    db: &ah_local_db::Database,
+    target: &IngestTarget,
+    batch: ah_rest_api_contract::AccountLimitObservationsBatch,
+) -> ServerResult<
+    Result<
+        ah_rest_api_contract::AccountLimitObservationsAck,
+        ah_rest_api_contract::AccountLimitObservationsConflict,
+    >,
+> {
+    check_batch_size(&batch)?;
+    let count = batch.observations.len();
+    let store = AccountLimitStore::for_database(db);
     let received_at = now_ms();
 
     // The device's clock skew: none for this device; otherwise the smoothed
@@ -1436,7 +1481,7 @@ async fn ingest_observations(
         }
         last_seq = Some(upload.local_seq);
         let observation = observation_from_upload(upload, &target.device_id, clock_skew_ms)?;
-        writable(&target, &observation.values.account_id)?;
+        writable(target, &observation.values.account_id)?;
         let local_seq = (!target.own_device).then_some(upload.local_seq);
         observations.push((observation, local_seq));
     }
@@ -1448,7 +1493,7 @@ async fn ingest_observations(
     let mut refreshed = Vec::with_capacity(batch.refreshed.len());
     for upload in &batch.refreshed {
         let observation = observation_from_upload(upload, &target.device_id, 0)?;
-        writable(&target, &observation.values.account_id)?;
+        writable(target, &observation.values.account_id)?;
         refreshed.push(observation.values);
     }
     // Milestone AL16 review: a different observation of this device already

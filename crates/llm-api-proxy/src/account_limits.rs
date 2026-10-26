@@ -22,7 +22,12 @@
 //!   `POST /api/v1/account-limits/observations:batch` on its token-only
 //!   session listener. A capture wrapper that runs inside a sandbox, where
 //!   the daemon database is hidden, records this way (milestone AL2c);
-//! * (c) the remote proxy's server ingest (AL17) comes later.
+//! * **(c)** (milestone AL17): the same buffer flushed to the Agent Harbor
+//!   server's `POST /api/v1/account-limits/observations:batch` by the remote
+//!   proxy (`serve-remote`), with its service token and the
+//!   `account-limits:write` scope ([`IngestBufferSink::with_poster`] over
+//!   [`crate::remote::ServerClient`]); the server stores the observations
+//!   under the device `proxy:<service token id>`.
 //!
 //! The parse runs on the response path (it is a few map lookups); the write
 //! is spawned off it. A sink failure is logged at debug level and never
@@ -166,10 +171,10 @@ impl AccountLimitSink for DaemonDatabaseSink {
     }
 }
 
-/// The most observations [`IngestBufferSink`] holds while the session
-/// listener does not take them. A session's proxy produces a few
-/// observations per response, so this is minutes of traffic with the
-/// listener down; beyond it the oldest are dropped and counted.
+/// The most observations [`IngestBufferSink`] holds while its receiver does
+/// not take them. A session's proxy produces a few observations per
+/// response, so this is minutes of traffic with the receiver down; beyond it
+/// the oldest are dropped and counted.
 pub const INGEST_BUFFER_CAPACITY: usize = 2_000;
 
 /// How long one flush to the session listener may take. The listener is on
@@ -178,34 +183,140 @@ pub const INGEST_BUFFER_CAPACITY: usize = 2_000;
 /// wait separately ([`AccountLimitRecorder::drain`]).
 const INGEST_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Sink (b): a bounded buffer of this proxy's observations, flushed to the
-/// daemon's ingest route on its session listener with the session's token
-/// (`specs/Account-Limits-Dashboard.md` § "Rank 1: passive recording in the
-/// proxy", "Sink"; milestones AL15 and AL2c).
-///
-/// [`AccountLimitSink::record`] appends to the buffer, numbering each
-/// observation with this sink's own `local_seq`, then flushes everything
-/// buffered in batches of at most 500, in order. The daemon acknowledges a
-/// batch only after committing it, with the batch's last `local_seq`; only
-/// then are those observations dropped from the buffer. A failed flush keeps
-/// them for the next record. When the buffer is full the oldest observations
-/// are dropped, and counted ([`IngestBufferSink::dropped`]). The daemon takes
-/// the device from the token and numbers the observations in its own
-/// device's sequence, so this sink's numbers only drive the
-/// acknowledgements.
-///
-/// The token is the session's credential: it is never logged, and `Debug`
+/// How often one flush renumbers its buffer after a `409 local_seq_conflict`
+/// before it gives up until the next flush: once is enough against a
+/// receiver that answers as specified (every new number is above its own).
+const MAX_RENUMBERS_PER_FLUSH: usize = 2;
+
+/// How the receiver of an ingest batch answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestAnswer {
+    /// Committed (or already stored): the acknowledgement.
+    Acked(ah_rest_api_contract::AccountLimitObservationsAck),
+    /// `409 local_seq_conflict`: the receiver stores other observations of
+    /// this sender's device under the batch's numbers (the sender restarted
+    /// its numbering); nothing was stored. The sender renumbers above
+    /// `resume_after_seq` and posts again.
+    SequenceTaken {
+        /// The receiver's highest `local_seq` of the device.
+        resume_after_seq: i64,
+    },
+    /// Any other HTTP status the receiver answered with.
+    Status(u16),
+}
+
+/// Where an [`IngestBufferSink`] posts its batches: the daemon's session
+/// listener (sink (b)) or the Agent Harbor server (sink (c),
+/// [`crate::remote::ServerClient`]). An `Err` is a transport failure (the
+/// receiver unreachable or slow), retried with the next flush.
+pub trait IngestPoster: Send + Sync + fmt::Debug {
+    /// Post `batch` to `POST /api/v1/account-limits/observations:batch`.
+    fn post<'a>(
+        &'a self,
+        batch: &'a ah_rest_api_contract::AccountLimitObservationsBatch,
+    ) -> BoxFuture<'a, anyhow::Result<IngestAnswer>>;
+}
+
+/// Read an ingest answer: the acknowledgement of a success, the conflict
+/// body of a `409`, otherwise the status.
+pub async fn read_ingest_answer(response: reqwest::Response) -> anyhow::Result<IngestAnswer> {
+    let status = response.status();
+    if status.is_success() {
+        let ack: ah_rest_api_contract::AccountLimitObservationsAck =
+            response.json().await.context("read the ingest acknowledgement")?;
+        return Ok(IngestAnswer::Acked(ack));
+    }
+    if status == reqwest::StatusCode::CONFLICT {
+        // Only the specified body asks for renumbering; any other 409 is a
+        // refusal like the rest.
+        if let Ok(conflict) =
+            response.json::<ah_rest_api_contract::AccountLimitObservationsConflict>().await
+        {
+            if conflict.reason == ah_rest_api_contract::ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT {
+                return Ok(IngestAnswer::SequenceTaken {
+                    resume_after_seq: conflict.resume_after_seq,
+                });
+            }
+        }
+    }
+    Ok(IngestAnswer::Status(status.as_u16()))
+}
+
+/// Sink (b)'s receiver: the daemon's session listener, authenticated with
+/// the session's limit-ingest token. The token is never logged, and `Debug`
 /// does not render it.
-pub struct IngestBufferSink {
+struct SessionListenerPoster {
     endpoint: String,
     token: String,
     client: reqwest::Client,
+}
+
+impl fmt::Debug for SessionListenerPoster {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionListenerPoster")
+            .field("endpoint", &self.endpoint)
+            .field("token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl IngestPoster for SessionListenerPoster {
+    fn post<'a>(
+        &'a self,
+        batch: &'a ah_rest_api_contract::AccountLimitObservationsBatch,
+    ) -> BoxFuture<'a, anyhow::Result<IngestAnswer>> {
+        Box::pin(async move {
+            let response = self
+                .client
+                .post(&self.endpoint)
+                .header(
+                    reqwest::header::AUTHORIZATION,
+                    format!("AhSessionToken {}", self.token),
+                )
+                .json(batch)
+                .send()
+                .await
+                // reqwest's error names the URL, never the header.
+                .context("post limit observations to the session listener")?;
+            read_ingest_answer(response).await
+        })
+    }
+}
+
+/// Sinks (b) and (c): a bounded buffer of this proxy's observations, flushed
+/// to an ingest route (`specs/Account-Limits-Dashboard.md` § "Rank 1:
+/// passive recording in the proxy", "Sink"; milestones AL15, AL2c and AL17):
+/// the daemon's session listener with the session's token
+/// ([`IngestBufferSink::new`]), or the Agent Harbor server with the remote
+/// proxy's service token ([`IngestBufferSink::with_poster`] over
+/// [`crate::remote::ServerClient`]).
+///
+/// [`AccountLimitSink::record`] appends to the buffer, numbering each
+/// observation with this sink's own `local_seq`, then flushes everything
+/// buffered in batches of at most 500, in order. The receiver acknowledges a
+/// batch only after committing it, with the batch's last `local_seq`; only
+/// then are those observations dropped from the buffer. A failed flush keeps
+/// them for the next record. When the buffer is full the oldest observations
+/// are dropped, and counted ([`IngestBufferSink::dropped`]).
+///
+/// The daemon takes the device from the session token and numbers the
+/// observations in its own device's sequence, so for sink (b) these numbers
+/// only drive the acknowledgements. The server keeps the numbers of a
+/// service token's device (`proxy:<token id>`), which this sink restarts at 1
+/// whenever its process starts; the server then answers
+/// `409 local_seq_conflict` with its highest number, and the sink moves every
+/// buffered observation above it, by one offset so their order is kept, and
+/// numbers later ones after them (milestone AL17, the gap the AL16 review
+/// recorded).
+pub struct IngestBufferSink {
+    poster: Arc<dyn IngestPoster>,
     capacity: usize,
     buffer: std::sync::Mutex<IngestBuffer>,
-    /// One flush at a time, so batches reach the daemon in `local_seq` order.
+    /// One flush at a time, so batches reach the receiver in `local_seq`
+    /// order.
     flushing: tokio::sync::Mutex<()>,
     dropped: std::sync::atomic::AtomicU64,
-    /// Observations the listener refused for good ([`Self::rejected`]).
+    /// Observations the receiver refused for good ([`Self::rejected`]).
     rejected: std::sync::atomic::AtomicU64,
 }
 
@@ -218,8 +329,7 @@ struct IngestBuffer {
 impl fmt::Debug for IngestBufferSink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IngestBufferSink")
-            .field("endpoint", &self.endpoint)
-            .field("token", &"<redacted>")
+            .field("poster", &self.poster)
             .field("capacity", &self.capacity)
             .field("dropped", &self.dropped())
             .field("rejected", &self.rejected())
@@ -253,10 +363,21 @@ impl IngestBufferSink {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .context("build the ingest client")?;
-        Ok(Self {
-            endpoint,
-            token: token.trim().to_string(),
-            client,
+        Ok(Self::with_poster(
+            Arc::new(SessionListenerPoster {
+                endpoint,
+                token: token.trim().to_string(),
+                client,
+            }),
+            capacity,
+        ))
+    }
+
+    /// A sink posting through `poster`, buffering at most `capacity`
+    /// observations.
+    pub fn with_poster(poster: Arc<dyn IngestPoster>, capacity: usize) -> Self {
+        Self {
+            poster,
             capacity: capacity.max(1),
             buffer: std::sync::Mutex::new(IngestBuffer {
                 entries: std::collections::VecDeque::new(),
@@ -265,7 +386,7 @@ impl IngestBufferSink {
             flushing: tokio::sync::Mutex::new(()),
             dropped: std::sync::atomic::AtomicU64::new(0),
             rejected: std::sync::atomic::AtomicU64::new(0),
-        })
+        }
     }
 
     /// How many observations the buffer dropped because it was full.
@@ -273,15 +394,25 @@ impl IngestBufferSink {
         self.dropped.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// How many observations the listener refused for good (a `4xx` other
-    /// than `408` and `429`) and the buffer therefore dropped.
+    /// How many observations the receiver refused for good (a `4xx` other
+    /// than `408` and `429`, and a `409` that is not a `local_seq` conflict)
+    /// and the buffer therefore dropped.
     pub fn rejected(&self) -> u64 {
         self.rejected.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// How many observations wait for the listener.
+    /// How many observations wait for the receiver.
     pub fn pending(&self) -> usize {
         self.buffer.lock().map(|buffer| buffer.entries.len()).unwrap_or(0)
+    }
+
+    /// The `local_seq` of the oldest buffered observation and the next one
+    /// this sink numbers (for tests and diagnostics).
+    pub fn sequence(&self) -> (Option<i64>, i64) {
+        self.buffer
+            .lock()
+            .map(|buffer| (buffer.entries.front().map(|(seq, _)| *seq), buffer.next_seq))
+            .unwrap_or((None, 0))
     }
 
     fn lock_buffer(&self) -> anyhow::Result<std::sync::MutexGuard<'_, IngestBuffer>> {
@@ -320,19 +451,41 @@ impl IngestBufferSink {
         Ok(())
     }
 
+    /// Move every buffered observation, and the next number, above
+    /// `resume_after_seq` by one offset, so their order is kept and no two
+    /// share a number. Returns how many moved.
+    fn renumber_above(&self, resume_after_seq: i64) -> anyhow::Result<usize> {
+        let mut buffer = self.lock_buffer()?;
+        let Some(first) = buffer.entries.front().map(|(seq, _)| *seq) else {
+            return Ok(0);
+        };
+        let offset = resume_after_seq.saturating_add(1).saturating_sub(first);
+        if offset <= 0 {
+            return Ok(0);
+        }
+        for (seq, _) in buffer.entries.iter_mut() {
+            *seq = seq.saturating_add(offset);
+        }
+        buffer.next_seq = buffer.next_seq.saturating_add(offset);
+        Ok(buffer.entries.len())
+    }
+
     /// Post everything buffered, oldest first, in batches of at most 500.
-    /// Stops at the first failure that may pass (the listener unreachable or
+    /// Stops at the first failure that may pass (the receiver unreachable or
     /// slow, a `5xx`, `408` or `429`), keeping the rest for the next flush. A
-    /// batch the listener refuses for good (any other `4xx`: a malformed
-    /// observation, an account the token may not write, a token whose launch
-    /// has ended) is dropped and counted ([`Self::rejected`]), and the flush
-    /// goes on: retried, it would be refused again, and at the head of the
-    /// buffer it would hold back every later observation of the session
-    /// until the buffer overflowed. The refusal is still returned, after the
-    /// rest is flushed, so the recorder logs it.
+    /// `409 local_seq_conflict` renumbers the buffer above the receiver's
+    /// sequence and posts again. A batch the receiver refuses for good (any
+    /// other `4xx`: a malformed observation, an account the token may not
+    /// write, a token whose launch has ended or that lacks the
+    /// `account-limits:write` scope) is dropped and counted
+    /// ([`Self::rejected`]), and the flush goes on: retried, it would be
+    /// refused again, and at the head of the buffer it would hold back every
+    /// later observation until the buffer overflowed. The refusal is still
+    /// returned, after the rest is flushed, so the recorder logs it.
     pub async fn flush(&self) -> anyhow::Result<()> {
         let _flushing = self.flushing.lock().await;
         let mut refusal: Option<anyhow::Error> = None;
+        let mut renumbered = 0;
         loop {
             let batch: Vec<(i64, WindowObservation)> = {
                 let buffer = self.lock_buffer()?;
@@ -352,51 +505,56 @@ impl IngestBufferSink {
                     .iter()
                     .map(|(seq, observation)| observation_upload(*seq, observation))
                     .collect(),
-                // Sink (b) keeps no latest rows, so it refreshes none (AL16).
+                // These sinks keep no latest rows, so they refresh none (AL16).
                 refreshed: Vec::new(),
             };
-            let response = self
-                .client
-                .post(&self.endpoint)
-                .header(
-                    reqwest::header::AUTHORIZATION,
-                    format!("AhSessionToken {}", self.token),
-                )
-                .json(&body)
-                .send()
-                .await
-                // reqwest's error names the URL, never the header.
-                .context("post limit observations to the session listener")?;
-            let status = response.status();
-            if is_permanent_refusal(status) {
-                let removed = self.remove_through(last_seq)?;
-                let total = self
-                    .rejected
-                    .fetch_add(removed, std::sync::atomic::Ordering::Relaxed)
-                    .saturating_add(removed);
-                debug!(
-                    %status,
-                    removed,
-                    total,
-                    "account limits: the session listener refused a batch for good; dropped it"
-                );
-                refusal = Some(anyhow::anyhow!(
-                    "the session listener refused {removed} limit observations: {status}"
-                ));
-                continue;
+            match self.poster.post(&body).await? {
+                IngestAnswer::Acked(ack) => {
+                    if ack.acked_through_seq < last_seq {
+                        anyhow::bail!(
+                            "the receiver acknowledged {} of a batch through {last_seq}",
+                            ack.acked_through_seq
+                        );
+                    }
+                    self.remove_through(ack.acked_through_seq)?;
+                }
+                IngestAnswer::SequenceTaken { resume_after_seq }
+                    if renumbered < MAX_RENUMBERS_PER_FLUSH =>
+                {
+                    renumbered += 1;
+                    let moved = self.renumber_above(resume_after_seq)?;
+                    debug!(
+                        resume_after_seq,
+                        moved,
+                        "account limits: the receiver holds other observations under this \
+                         sink's numbers (a restarted proxy); renumbered the buffer above them"
+                    );
+                }
+                IngestAnswer::SequenceTaken { .. } => {
+                    anyhow::bail!(
+                        "the receiver still refuses this sink's numbers after renumbering"
+                    );
+                }
+                IngestAnswer::Status(status) if is_permanent_refusal(status) => {
+                    let removed = self.remove_through(last_seq)?;
+                    let total = self
+                        .rejected
+                        .fetch_add(removed, std::sync::atomic::Ordering::Relaxed)
+                        .saturating_add(removed);
+                    debug!(
+                        status,
+                        removed,
+                        total,
+                        "account limits: the receiver refused a batch for good; dropped it"
+                    );
+                    refusal = Some(anyhow::anyhow!(
+                        "the receiver refused {removed} limit observations: HTTP {status}"
+                    ));
+                }
+                IngestAnswer::Status(status) => {
+                    anyhow::bail!("the receiver refused the limit observations: HTTP {status}");
+                }
             }
-            if !status.is_success() {
-                anyhow::bail!("the session listener refused the limit observations: {status}");
-            }
-            let ack: ah_rest_api_contract::AccountLimitObservationsAck =
-                response.json().await.context("read the ingest acknowledgement")?;
-            if ack.acked_through_seq < last_seq {
-                anyhow::bail!(
-                    "the session listener acknowledged {} of a batch through {last_seq}",
-                    ack.acked_through_seq
-                );
-            }
-            self.remove_through(ack.acked_through_seq)?;
         }
     }
 
@@ -413,13 +571,12 @@ impl IngestBufferSink {
     }
 }
 
-/// Whether the session listener's `status` refuses a batch for good: a
-/// client error, except `408 Request Timeout` and `429 Too Many Requests`,
-/// which say "later" (RFC 9110 § 15.5.9, RFC 6585 § 4).
-fn is_permanent_refusal(status: reqwest::StatusCode) -> bool {
-    status.is_client_error()
-        && status != reqwest::StatusCode::REQUEST_TIMEOUT
-        && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+/// Whether the receiver's `status` refuses a batch for good: a client error,
+/// except `408 Request Timeout` and `429 Too Many Requests`, which say
+/// "later" (RFC 9110 § 15.5.9, RFC 6585 § 4). A `409` reaches here only
+/// without the `local_seq_conflict` body ([`read_ingest_answer`]).
+fn is_permanent_refusal(status: u16) -> bool {
+    (400..500).contains(&status) && status != 408 && status != 429
 }
 
 impl AccountLimitSink for IngestBufferSink {
@@ -1511,6 +1668,68 @@ mod ingest_buffer_tests {
             .map(|(seq, _)| *seq)
             .collect();
         assert_eq!(seqs, vec![3, 4, 5], "numbering continues across drops");
+    }
+
+    /// A receiver that keeps the server's numbering rule for one device
+    /// (milestone AL17): a batch whose first number it already holds is
+    /// `409 local_seq_conflict` with its highest number; any other is
+    /// stored and acknowledged. It stands in for the server here only to pin
+    /// the sink's renumbering arithmetic; the real server's answer is
+    /// exercised end to end by `tests/serve_remote.rs`
+    /// (`e2e_remote_proxy_reports_limit_headers_to_server`).
+    #[derive(Debug, Default)]
+    struct NumberingReceiver {
+        stored: std::sync::Mutex<Vec<i64>>,
+    }
+
+    impl IngestPoster for NumberingReceiver {
+        fn post<'a>(
+            &'a self,
+            batch: &'a ah_rest_api_contract::AccountLimitObservationsBatch,
+        ) -> BoxFuture<'a, anyhow::Result<IngestAnswer>> {
+            Box::pin(async move {
+                let mut stored = self.stored.lock().expect("receiver");
+                let highest = stored.iter().copied().max().unwrap_or(0);
+                let first = batch.observations.first().map(|upload| upload.local_seq);
+                if first.is_some_and(|first| first <= highest) {
+                    return Ok(IngestAnswer::SequenceTaken {
+                        resume_after_seq: highest,
+                    });
+                }
+                stored.extend(batch.observations.iter().map(|upload| upload.local_seq));
+                Ok(IngestAnswer::Acked(
+                    ah_rest_api_contract::AccountLimitObservationsAck {
+                        acked_through_seq: batch
+                            .observations
+                            .last()
+                            .map_or(0, |upload| upload.local_seq),
+                        clock_skew_ms: 0,
+                    },
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_restarted_sink_renumbers_above_the_receivers_sequence() {
+        let receiver = Arc::new(NumberingReceiver::default());
+        receiver.stored.lock().expect("receiver").extend([1, 2, 3, 4, 5]);
+        // A sink that starts from 1, as every new proxy process does.
+        let sink = IngestBufferSink::with_poster(receiver.clone(), 10);
+        sink.record(vec![observation(1), observation(2)])
+            .await
+            .expect("renumbered and stored");
+        assert_eq!(
+            *receiver.stored.lock().expect("receiver"),
+            vec![1, 2, 3, 4, 5, 6, 7],
+            "moved above the receiver's 5, in order"
+        );
+        assert_eq!(sink.pending(), 0);
+        assert_eq!(sink.rejected(), 0, "a conflict is not a refusal");
+        // Later observations are numbered after the moved ones.
+        sink.record(vec![observation(3)]).await.expect("stored");
+        assert_eq!(receiver.stored.lock().expect("receiver").last(), Some(&8));
+        assert_eq!(sink.sequence(), (None, 9));
     }
 
     #[test]

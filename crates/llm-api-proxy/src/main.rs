@@ -1763,6 +1763,17 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
             }
             (None, None) => return Err("serve-remote needs a --public-name".into()),
         };
+        // Account Limits AL17, sink (c): the limit windows of every response
+        // this proxy serves go to the same server, with the same service
+        // token, which needs the `account-limits:write` scope for them.
+        let reporter: Arc<dyn llm_api_proxy::account_limits::AccountLimitSink> = Arc::new(
+            llm_api_proxy::account_limits::IngestBufferSink::with_poster(
+                client.clone(),
+                llm_api_proxy::account_limits::INGEST_BUFFER_CAPACITY,
+            ),
+        );
+        server.set_limit_reporter(reporter);
+        tracing::info!("serve-remote reports the limit windows it parses to the server");
         tracing::info!(%advertised, "pushing the CA fingerprint report to the Agent Harbor server");
         let tracker = Arc::new(llm_api_proxy::remote::CustodyTracker::new());
         let custody = tracker.snapshot(&credentials_config).await;

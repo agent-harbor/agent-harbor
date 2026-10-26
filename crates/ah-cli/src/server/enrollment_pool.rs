@@ -44,6 +44,7 @@ use tracing::{info, warn};
 use crate::enroll::bootstrap_token::{
     BootstrapTokenIdentity, compatible_org_id, decode_bootstrap_token_identity,
 };
+use ah_connectivity::control_messages::ControlMessage;
 use ah_enroll_config::{EnrollmentEntry, EnrollmentRegistry, EnrollmentState};
 
 /// Per-enrollment runtime telemetry surfaced via `ah enroll status`
@@ -478,6 +479,10 @@ pub struct PoolConfig {
     /// the *repeat* that is throttled, which is what keeps a persistently
     /// revoked device from hammering the mint endpoint.
     pub remint_backoff: BackoffPolicy,
+    /// Account Limits AL17: report this host's limit observations to each
+    /// enrollment's server while it is connected ([`AccountLimitsReporting`]).
+    /// `None` (the default) reports nothing.
+    pub account_limits: Option<AccountLimitsReporting>,
 }
 
 impl PoolConfig {
@@ -488,6 +493,7 @@ impl PoolConfig {
             heartbeat: HeartbeatPolicy::production(),
             remint: None,
             remint_backoff: BackoffPolicy::production(),
+            account_limits: None,
         }
     }
 
@@ -504,6 +510,13 @@ impl PoolConfig {
     /// Install the §2.4.1 revocation recovery for every enrollment in this pool.
     pub fn with_revocation_recovery(mut self, remint: Arc<dyn RevocationRecovery>) -> Self {
         self.remint = Some(remint);
+        self
+    }
+
+    /// Report the limit observations `reporting` names over every
+    /// enrollment's connection (Account Limits AL17).
+    pub fn with_account_limits_reporting(mut self, reporting: AccountLimitsReporting) -> Self {
+        self.account_limits = Some(reporting);
         self
     }
 
@@ -1125,6 +1138,7 @@ async fn run_enrollment_task(
                         live: &live,
                         agent_results: &agent_results,
                         features: &features,
+                        account_limits: config.account_limits.as_ref(),
                     },
                     config.heartbeat,
                 )
@@ -1557,6 +1571,8 @@ struct DriveHandles<'a> {
     live: &'a Arc<RwLock<Option<LiveConnection>>>,
     agent_results: &'a Arc<crate::server::agent_result_retention::AgentResultRetention>,
     features: &'a Arc<FeatureAdvertiser>,
+    /// Account Limits AL17: the reporting this pool was configured with.
+    account_limits: Option<&'a AccountLimitsReporting>,
 }
 
 async fn drive_connection(
@@ -1573,6 +1589,7 @@ async fn drive_connection(
         live,
         agent_results,
         features,
+        account_limits,
     } = handles;
     // SC3 / LR4: derive the Hello payload from the bootstrap.json if
     // present (vm_id, org_id, project_id are pinned there by the
@@ -1786,6 +1803,12 @@ async fn drive_connection(
             }
         }
     });
+
+    // Account Limits AL17: report this host's limit observations while this
+    // connection is up; the worker stops with it (the handle is dropped on
+    // every return path) and the next connection resumes from the cursor.
+    let _account_limits_reporter =
+        account_limits.map(|reporting| reporting.spawn(name, conn, &hello_ident.executor_id));
 
     let mut ticker = tokio::time::interval(heartbeat.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2125,7 +2148,7 @@ async fn send_hello_and_await_ack(
     ident: &HelloIdentity,
     features: Vec<ah_domain_types::executor_features::FeatureDescriptor>,
 ) -> Result<HelloOutcome> {
-    use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
+    use ah_connectivity::control_messages::{AuthzContext, Hello};
     use anyhow::Context;
 
     let mut authz = AuthzContext::new(ident.org_id.clone());
@@ -2201,6 +2224,243 @@ async fn send_hello_and_await_ack(
             std::mem::discriminant(&other)
         ),
     }
+}
+
+// =============================================================================
+// Account Limits AL17: executor → server limit reporting
+// =============================================================================
+
+/// How long one report may take before the round counts as failed (the
+/// connection is up but the gateway does not answer).
+const ACCOUNT_LIMITS_REPORT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The largest answer to a report the executor reads.
+const ACCOUNT_LIMITS_REPORT_ANSWER_MAX_BYTES: usize = 64 * 1024;
+
+/// Account Limits AL17 (`specs/Account-Limits-Dashboard.md` § Multi-device
+/// synchronization, "Executor → server"): what an enrollment needs to report
+/// the limit observations of the sessions it runs to its server.
+///
+/// The sessions' proxies record into this host's database
+/// (`--account-limits-database`, sink (a)) under this host's device id. While
+/// an enrollment is connected, a worker
+/// ([`ah_rest_server::account_limits::sync::SyncWorker`], push only) sends
+/// that device's observations numbered after the last acknowledgement, in
+/// batches of at most 500, as [`ControlMessage::ReportAccountLimitObservations`]
+/// on streams of the enrollment's SVID-authenticated connection. The server
+/// stores them under the SVID's executor id, acknowledges each batch after
+/// its commit with its estimate of this executor's clock skew, and the
+/// worker moves the cursor (`account_limit_sync_cursors`, server id
+/// `executor:<enrollment>`) only then: a report lost with its connection is
+/// sent again on the next one, and the server stores a replayed observation
+/// once. An executor that lost its database is told where the server's
+/// numbering stands (`local_seq_conflict`) and renumbers above it.
+///
+/// [`ControlMessage::ReportAccountLimitObservations`]: ah_connectivity::control_messages::ControlMessage::ReportAccountLimitObservations
+#[derive(Clone)]
+pub struct AccountLimitsReporting {
+    /// The database the sessions' proxies record into.
+    pub database: Arc<ah_local_db::Database>,
+    /// The organization of that database's rows (a device database's
+    /// default).
+    pub org_id: String,
+    /// This host's device id: the device of the rows to report.
+    pub device_id: String,
+}
+
+impl AccountLimitsReporting {
+    /// Report the observations `device_id` recorded in `database`.
+    pub fn new(database: Arc<ah_local_db::Database>, device_id: impl Into<String>) -> Self {
+        Self {
+            database,
+            org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+            device_id: device_id.into(),
+        }
+    }
+
+    /// The reporting of this host: the executor's durable database (the
+    /// daemon database, where its epoch fence lives and its sessions'
+    /// proxies record) and this host's device id. `None` (logged) when
+    /// either cannot be resolved: the executor then serves on and reports
+    /// nothing.
+    pub async fn for_this_host() -> Option<Self> {
+        let device_id = match crate::daemon::account_limits_import::daemon_device_id() {
+            Ok(device_id) => device_id,
+            Err(error) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    error = %format!("{error:#}"),
+                    "account limits: no device id; this executor reports no limit observations"
+                );
+                return None;
+            }
+        };
+        let path = ah_server::recorder::default_daemon_db_path();
+        if let Some(parent) = path.parent() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    error = %error,
+                    "account limits: no database directory; this executor reports no limit \
+                     observations"
+                );
+                return None;
+            }
+        }
+        match ah_local_db::Database::open_sqlite_path(&path, &Default::default()).await {
+            Ok(database) => Some(Self::new(Arc::new(database), device_id)),
+            Err(error) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    error = %error,
+                    "account limits: the database does not open; this executor reports no limit \
+                     observations"
+                );
+                None
+            }
+        }
+    }
+
+    /// The cursor name of enrollment `name`.
+    fn server_id(name: &str) -> String {
+        format!("executor:{name}")
+    }
+
+    /// Start the push-only worker for one connection of enrollment `name`.
+    /// Dropping the handle stops it.
+    fn spawn(
+        &self,
+        name: &str,
+        conn: &quinn::Connection,
+        executor_id: &str,
+    ) -> ah_rest_server::account_limits::sync::SyncWorkerHandle {
+        use ah_rest_server::account_limits::sync::{
+            SyncStatusHandle, SyncTarget, SyncWorker, SyncWorkerDeps, TargetResolution,
+            spawn_sync_worker,
+        };
+        let target = SyncTarget {
+            server_id: Self::server_id(name),
+            transport: Arc::new(QuicObservationsTransport {
+                conn: conn.clone(),
+                executor_id: executor_id.to_string(),
+            }),
+        };
+        spawn_sync_worker(SyncWorker::new(SyncWorkerDeps {
+            database: self.database.clone(),
+            org_id: self.org_id.clone(),
+            device_id: self.device_id.clone(),
+            targets: Arc::new(move || TargetResolution::Target(target.clone())),
+            clock: Arc::new(|| chrono::Utc::now().timestamp_millis()),
+            // Nobody reads an executor's state: it shows no dashboard.
+            status: SyncStatusHandle::default(),
+        }))
+    }
+}
+
+/// The executor's reports, over one enrollment connection.
+struct QuicObservationsTransport {
+    conn: quinn::Connection,
+    executor_id: String,
+}
+
+#[async_trait]
+impl ah_rest_server::account_limits::sync::SyncTransport for QuicObservationsTransport {
+    async fn post_batch(
+        &self,
+        _device_id: &str,
+        batch: &ah_rest_api_contract::AccountLimitObservationsBatch,
+    ) -> std::result::Result<
+        ah_rest_api_contract::AccountLimitObservationsAck,
+        ah_rest_server::account_limits::sync::SyncError,
+    > {
+        use ah_executor_control_proto::account_limits::{
+            BAD_REQUEST_CODE, EXECUTOR_MISMATCH_CODE, LOCAL_SEQ_CONFLICT_CODE, UNAVAILABLE_CODE,
+        };
+        use ah_rest_server::account_limits::sync::SyncError;
+        let report = ah_executor_control_proto::ReportAccountLimitObservations {
+            executor_id: self.executor_id.clone(),
+            batch: serde_json::to_value(batch)
+                .map_err(|error| SyncError::Local(format!("encode the batch: {error}")))?,
+        };
+        let answer = tokio::time::timeout(
+            ACCOUNT_LIMITS_REPORT_TIMEOUT,
+            report_account_limit_observations(&self.conn, &report),
+        )
+        .await
+        .map_err(|_| SyncError::Unreachable)?
+        .map_err(|error| {
+            tracing::debug!(
+                component = "ah-enrollment-pool",
+                error = %format!("{error:#}"),
+                "account limits: the report did not reach the server"
+            );
+            SyncError::Unreachable
+        })?;
+        match answer {
+            ControlMessage::AccountLimitObservationsReported(reported) => {
+                Ok(ah_rest_api_contract::AccountLimitObservationsAck {
+                    acked_through_seq: reported.acked_through_seq,
+                    clock_skew_ms: reported.clock_skew_ms,
+                })
+            }
+            ControlMessage::AccountLimitObservationsRefused(refused) => {
+                match (refused.code.as_str(), refused.resume_after_seq) {
+                    (LOCAL_SEQ_CONFLICT_CODE, Some(resume_after_seq)) => {
+                        Err(SyncError::SequenceTaken { resume_after_seq })
+                    }
+                    (code, _) => Err(SyncError::Refused {
+                        // The REST status of the same answer, for the log.
+                        status: match code {
+                            BAD_REQUEST_CODE => 400,
+                            EXECUTOR_MISMATCH_CODE => 403,
+                            UNAVAILABLE_CODE => 503,
+                            _ => 500,
+                        },
+                        device_identity: code == EXECUTOR_MISMATCH_CODE,
+                    }),
+                }
+            }
+            other => Err(SyncError::Local(format!(
+                "unexpected answer {:?}",
+                std::mem::discriminant(&other)
+            ))),
+        }
+    }
+
+    async fn pull(
+        &self,
+        _changed_since: Option<i64>,
+    ) -> std::result::Result<
+        ah_rest_api_contract::AccountLimitsSyncWindows,
+        ah_rest_server::account_limits::sync::SyncError,
+    > {
+        // Never called: `pulls` is false.
+        Err(ah_rest_server::account_limits::sync::SyncError::NotConfigured)
+    }
+
+    fn pulls(&self) -> bool {
+        false
+    }
+}
+
+/// Send `report` on a fresh stream of `conn` and read the gateway's answer.
+async fn report_account_limit_observations(
+    conn: &quinn::Connection,
+    report: &ah_executor_control_proto::ReportAccountLimitObservations,
+) -> Result<ControlMessage> {
+    use anyhow::Context as _;
+    let (mut send, mut recv) = conn.open_bi().await.context("open a report stream")?;
+    let encoded = serde_json::to_vec(&ControlMessage::ReportAccountLimitObservations(
+        report.clone(),
+    ))
+    .context("encode the report")?;
+    send.write_all(&encoded).await.context("send the report")?;
+    send.finish().context("finish the report")?;
+    let answer = recv
+        .read_to_end(ACCOUNT_LIMITS_REPORT_ANSWER_MAX_BYTES)
+        .await
+        .context("read the report's answer")?;
+    serde_json::from_slice::<ControlMessage>(&answer).context("decode the report's answer")
 }
 
 // =============================================================================

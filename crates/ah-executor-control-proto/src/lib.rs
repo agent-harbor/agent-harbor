@@ -8,7 +8,9 @@
 //! REST handlers send into the executor (via the enrollment daemon's QUIC
 //! connection) when they need data that lives on the executor side — diffs,
 //! branch state, file contents, recorder logs, plus the executor-initiated
-//! `Heartbeat` and `Goodbye` signals.
+//! `Heartbeat` and `Goodbye` signals. The executor's account-limit reports
+//! ([`account_limits`], Account Limits AL17) travel as control messages on
+//! streams the executor opens, since these envelopes flow server → executor.
 //!
 //! ## Wire format
 //!
@@ -35,7 +37,12 @@
 
 use std::{fmt, io, sync::Arc, time::Duration};
 
+pub mod account_limits;
 pub mod workspace;
+pub use account_limits::{
+    AccountLimitObservationsRefused, AccountLimitObservationsReported,
+    ReportAccountLimitObservations,
+};
 pub use workspace::{
     MaterializePurpose, WorkspaceEntry, WorkspaceEntryKind, WorkspaceExpectation,
     WorkspaceInspection, WorkspaceOp, WorkspaceResult, WorkspaceScope,

@@ -308,7 +308,17 @@ impl EnrollmentAgentArgs {
         // identity material is missing still surface a clear error in
         // `ah enroll status`; the daemon stays up so siblings continue
         // to heartbeat.
-        let pool_config = PoolConfig::new(Arc::new(ProductionConnector::new()));
+        let mut pool_config = PoolConfig::new(Arc::new(ProductionConnector::new()));
+        // Account Limits AL17: a fleet executor reports the limit
+        // observations of the sessions it runs to each enrollment's server.
+        // Only this operator-installed multiplexer does: a workstation's own
+        // daemon sends its observations to a server only when its user
+        // configuration names a `sync-server` (AL16).
+        if let Some(reporting) =
+            crate::server::enrollment_pool::AccountLimitsReporting::for_this_host().await
+        {
+            pool_config = pool_config.with_account_limits_reporting(reporting);
+        }
         let state = Arc::new(DaemonState::new_with_config(pool_config));
 
         // LR1: resolve the idle-shutdown policy. The `--idle-shutdown`

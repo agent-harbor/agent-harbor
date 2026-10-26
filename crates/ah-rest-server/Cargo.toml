@@ -413,6 +413,9 @@ ci-skip-tracker = { workspace = true }
 # speaking SMTP directly instead of going through Mailpit's
 # `POST /send` rewrite path).
 lettre = { workspace = true }
+# Account Limits AL17: the executor-report test records its observations
+# with the proxy's real limit recorder (already linked through ah-cli).
+llm-api-proxy = { workspace = true }
 # Email-Channel M1: low-level mail parser used by the cfdkim signer
 # API surface in tests.
 mailparse = "0.14"

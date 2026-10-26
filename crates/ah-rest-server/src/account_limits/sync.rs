@@ -187,6 +187,13 @@ pub trait SyncTransport: Send + Sync {
     /// `GET /api/v1/account-limits/sync/windows?changed_since=…`.
     async fn pull(&self, changed_since: Option<i64>)
     -> Result<AccountLimitsSyncWindows, SyncError>;
+
+    /// Whether a round pulls the merged state after its push. An enrolled
+    /// executor only reports (milestone AL17): it shows no dashboard, so its
+    /// transport answers `false` and [`Self::pull`] is never called on it.
+    fn pulls(&self) -> bool {
+        true
+    }
 }
 
 /// The server a round synchronizes with.
@@ -581,6 +588,9 @@ impl SyncWorker {
             report.batches += 1;
         }
 
+        if !target.transport.pulls() {
+            return Ok(report);
+        }
         let since = cursor.last_pulled_cursor.as_deref().and_then(|text| text.parse::<i64>().ok());
         let pulled = target.transport.pull(since).await?;
         for window in &pulled.windows {

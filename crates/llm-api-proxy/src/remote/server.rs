@@ -628,6 +628,16 @@ impl RemoteProxyServer {
         self.shared.current().ca.metadata().clone()
     }
 
+    /// Report the limit windows of every response the listener serves to
+    /// `reporter` (sink (c): the server ingest, milestone AL17). Set once; a
+    /// second call is ignored and returns `false`.
+    pub fn set_limit_reporter(
+        &self,
+        reporter: Arc<dyn crate::account_limits::AccountLimitSink>,
+    ) -> bool {
+        self.shared.accounts.book.set_reporter(reporter)
+    }
+
     /// Hand every CA the listener serves to `sink`: the current one now, and
     /// each one a rotation reload switches to. Set once; a second call is
     /// ignored and returns `false`.

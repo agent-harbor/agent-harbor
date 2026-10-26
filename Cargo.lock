@@ -3543,6 +3543,7 @@ dependencies = [
  "jsonwebtoken 10.4.0",
  "lettre",
  "libc",
+ "llm-api-proxy",
  "mailparse",
  "mime_guess",
  "mock-agent",
