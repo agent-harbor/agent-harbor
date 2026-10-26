@@ -2342,20 +2342,36 @@ async fn e2e_a_stale_account_is_refreshed_without_a_flag() {
     let snapshot = next_json_line(&mut lines, &mut log).await;
     assert_eq!(snapshot["event"], "snapshot");
 
+    // The daemon's scheduler refreshes the stale account as soon as it
+    // starts, which can be before the watch reads its snapshot: then the
+    // snapshot already holds the provider's reading and no update follows
+    // (AL16 review: waiting for an update made this test fail whenever the
+    // refresh won that race, about one run in five under parallel load).
+    let provider_window_in_snapshot = snapshot["data"]["accounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|account| account["account_id"] == "claude:work-a")
+        .flat_map(|account| account["windows"].as_array().into_iter().flatten())
+        .find(|window| window["source"] == "provider_api")
+        .cloned();
     let mut events = Vec::new();
-    let refreshed = loop {
-        let line = next_json_line(&mut lines, &mut log).await;
-        let is_update = line["event"] == "window_updated"
-            && line["data"]["account_id"] == "claude:work-a"
-            && line["data"]["window"]["source"] == "provider_api";
-        events.push(line["event"].as_str().unwrap_or_default().to_string());
-        if line["event"] == "refresh_started" || line["event"] == "refresh_finished" {
-            assert_eq!(line["data"]["trigger"], "stale", "{line}");
-        }
-        if is_update {
-            break line;
-        }
-        assert!(events.len() < 50, "no provider reading after {events:?}");
+    let refreshed = match provider_window_in_snapshot {
+        Some(window) => serde_json::json!({ "event": "snapshot", "data": { "window": window } }),
+        None => loop {
+            let line = next_json_line(&mut lines, &mut log).await;
+            let is_update = line["event"] == "window_updated"
+                && line["data"]["account_id"] == "claude:work-a"
+                && line["data"]["window"]["source"] == "provider_api";
+            events.push(line["event"].as_str().unwrap_or_default().to_string());
+            if line["event"] == "refresh_started" || line["event"] == "refresh_finished" {
+                assert_eq!(line["data"]["trigger"], "stale", "{line}");
+            }
+            if is_update {
+                break line;
+            }
+            assert!(events.len() < 50, "no provider reading after {events:?}");
+        },
     };
     assert_eq!(
         refreshed["data"]["window"]["freshness"], "fresh",
