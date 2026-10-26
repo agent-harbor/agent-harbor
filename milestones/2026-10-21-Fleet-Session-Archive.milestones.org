@@ -2,8 +2,8 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 next on gpu-server-002; this host (nixos-ci-bare-002) continues with FSA7b, which adds ResumeSource::Native to the ResumeAgent request
-:last_updated: 2026-10-25
+:next_steps: FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 next on gpu-server-002; FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
+:last_updated: 2026-10-26
 :current_milestone: FSA5
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
 :END:
@@ -3918,7 +3918,8 @@ Review of the follow-up fix (2026-10-25):
   lacks, and keeps per-file state, so a re-run uploads only grown or
   rewritten sessions.
   - It applies the exclusions of Fleet-Session-Archive.md §3 and the
-    60-second quiet rule.
+    60-second quiet rule. §3's ledger leaves out a transcript followed
+    for an in-place resume (FSA7b), so such a session is still imported.
   - Uploads are resumable.
   - Bandwidth and IO are bounded, so it does not starve the agents running
     on the host.
@@ -4704,25 +4705,283 @@ All three were built in Round 2 (Implementation Details).
 
 ** FSA7b: Resume a native session in place on its executor
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: FSA7
 :complexity: large
 :END:
 
 *** Deliverables
-- [ ] =ah session resume --native <agent>:<native-id> --executor <e>=, as
+- [x] =ah session resume --native <agent>:<native-id> --executor <e>=, as
   Fleet-Session-Archive.md §5 and Federated-Session-Search.md §7.1
   describe. The server asks the executor, over the enrollment control
   channel, to run the agent's own resume in the session's cwd, wrapped in
   =ah agent record=. The executor refuses a session that a live process
   owns.
-- [ ] Federated-Session-Search.md §7.1 Implementation Status updated.
+- [x] Federated-Session-Search.md §7.1 Implementation Status updated.
 
 *** Verification
-- test_name: just test-rust-package-focused ah-rest-server --test native_resume_on_executor
+- test_name: just test-rust-package-focused ah-cli --test native_resume_on_executor
   file: Justfile
   description: A test server with one enrolled test executor holding a synthetic Claude session resumes it in place under ah agent record; a session owned by a live process is refused; an unknown id fails with the id named
-  status: pending
+  status: passing 2026-10-26 (review rerun on origin/agents 47bd3b48c plus the three FSA7b commits, dev shell, MemoryMax=31G, AH_TEST_REQUIRE_REAL_CLAUDE=1 and AH_TEST_REQUIRE_REAL_CODEX=1, Claude Code 2.1.272 and Codex 0.154.0 from the dev shell's PATH); 4 tests run, 4 passed, none skipped. The review added the fourth, an_enrolled_executor_resumes_a_codex_session_in_place (the same in place with the real codex, and the thread refused while a real codex holds its writer lock). Implementation round: 3 of 3 on the uncommitted working copy on b2c224fa5 (its note named Claude Code 2.1.300; the dev shell's is 2.1.272)
+  amended: 2026-10-26, the test lives in ah-cli, not ah-rest-server, for FSA7's reason: the real hub and enrolled executor are processes of the ah binary, which ah-cli builds, and their harness (common/oss_hub_harness.rs) is ah-cli's. The route's REST-only refusals are unit tests in ah-rest-server (handlers::session_continuation)
+  falsifying_mutation: the executor's ownership check bypassed failed refusals_name_the_native_session_and_run_nothing (the live-owned session was resumed); Claude Code's registry rule removed failed it too (the recent-write rule refused instead, without naming the owning process); the hub's sessions.resume/native requirement removed failed it (the archived-only executor was placed and answered resume_source_not_found instead of a 409); --follow-native-session not passed failed an_enrolled_executor_resumes_a_native_session_in_place (no user turn among the recorded agent events). Each file restored from a copy and checked identical with cmp. Review (2026-10-26), each re-applied by sed to a copy, the file restored and checked with cmp and sha256sum: the executor's ownership check bypassed failed 2 of 4 (refusals_name_the_native_session_and_run_nothing, an_enrolled_executor_resumes_a_codex_session_in_place); Codex's writer-lock rule removed failed 1 of 4 (the Codex test: the open-descriptor rule refused instead, not naming the lock); Claude Code's registry rule removed failed 1 of 4 (the refusals test); the hub's native requirement removed failed 1 of 4 (the refusals test); --follow-native-session not passed failed 2 of 4 (both in-place tests)
+
+*** Implementation Details
+The flow (Fleet-Session-Archive.md §5, "Native session in place"):
+- *Client.* =ah session resume --native <agent>:<id> --executor <e>
+  --non-interactive --message <turn>= (=SESSION_ID= is then absent; =--native=
+  and =--agent= are one clap group, and the agent-only flags require one of
+  them). =NativeSessionRef::parse= takes =claude-code= or =codex= and a
+  lower-case hyphenated UUID. =check_native_options= refuses, each with why,
+  =--executor local= or none (resuming a native session of this machine
+  through the server is not built), =--cwd=, =--allow-missing-cwd=,
+  =--target-version=, =--no-launch=, agent arguments, and a missing
+  =--non-interactive= / =--message=. It then posts and follows the
+  continuation exactly as the archived =--executor= path does (=post_launch=,
+  =follow_continuation=, =report_remote_result= are now shared).
+- *Hub.* =POST /api/v1/native-sessions/resume=
+  (=handlers::session_continuation::resume_native_session=;
+  =NativeSessionResumeRequest= / =Response= in the contract) validates the
+  fields (shared =validate_launch_fields=; the native id must be a canonical
+  UUID, =400=), answers =503= off a single-user BYO hub (shared
+  =require_executor_placement=), replays a known =continuation_id= when its
+  =nativeSource= label matches (=409= otherwise), and places the continuation
+  with =choose_executor= requiring =sessions.resume= with =native= in its
+  sources, so an FSA7 executor (=["archived"]=) gets =409= naming it and the
+  capability, nothing created. The continuation has no =continues_from=, the
+  label =agentHarbor.continuation.nativeSource= = =<agent>:<id>= (in the
+  served session and the launch parameters), the caller's selected team, and
+  the request =ResumeAgent= with =ResumeSource::Native { native_session_id }=
+  and no =cwd=. Placement, journaled dispatch and =record_resume_outcome= are
+  FSA7's, unchanged.
+- *Executor.* =archived_resume_executor::resume_agent_here= now dispatches on
+  the source; its steps were split into reusable helpers
+  (=require_agent_binary=, =hub_target=, =check_resume_cwd=,
+  =upload_continuation=, =resume_workdir=), which the archived path keeps
+  using with the same codes. =native_resume_executor::resume_native_here=:
+  locate the transcript in the store the daemon's environment names
+  (=ClaudeSessionStore::existing_sessions= filtered to =<id>.jsonl=,
+  =CodexSessionStore::existing_rollouts=; none is =resume_source_not_found=
+  naming id, agent, executor and store layout; several or a symlink is
+  =resume_source_unusable=); read it (=read_native_session=) and require the
+  declared id, a recorded absolute cwd and, for Claude Code, the transcript in
+  that cwd's project; =check_resume_cwd= (served roots, existence, account);
+  take the lease =$AH_HOME/native-resume-locks/<agent>-<id>.lock= (=flock=,
+  held for the run); refuse a live owner (=resume_source_in_use=); run
+  =resume_argv= (shared with the archived path) under
+  =run_launch_under_record= with =--follow-native-session <transcript>=;
+  upload. The executor advertises =sources: ["archived", "native"]=.
+- *Ownership* (=ah_agents::native_session_owner::live_owner=), in order:
+  Claude Code's =sessions/<pid>.json= registry (live pid, Linux start time
+  equal to =procStart=, an entry from another =pidDomain= counted as live);
+  Codex's =thread-writer-locks/<thread>.lock= (shared, non-blocking probe on a
+  read-only open); a process with the transcript open (Linux =/proc/*/fd=);
+  a write within 60 s. Both registry and lock layouts were confirmed on this
+  host with temporary homes (Claude Code 2.1.300 writes the registry entry
+  for =-p --resume= runs with the resumed session id and removes it on exit;
+  Codex 0.162.1 holds an exclusive =FLOCK= on the thread's lock and keeps the
+  rollout open). Only structural fields of the real registry were looked at
+  (key names, that =procStart= is =/proc/<pid>/stat= field 22 and
+  =pidDomain= is =linux:<machine-id>:pid:[ns]=); no value was recorded.
+- *Gateway.* =resume_source_not_found= and =resume_source_in_use= are
+  terminal in =command_dispatch_worker.rs=.
+
+Tests:
+- =crates/ah-cli/tests/native_resume_on_executor.rs= (3, new; the
+  Verification entry): a real hub process, real enrolled executor processes,
+  the real client and the real =claude= against the scenario mock LLM.
+  =an_enrolled_executor_resumes_a_native_session_in_place= (feature
+  advertised; continuation completed, placed on the executor, no
+  continuesFrom, nativeSource label; the request carries the history before
+  the probe; the same transcript grew, its prefix unchanged, no other session
+  in the store; the uploaded recording holds the new turn and not the
+  history). =refusals_name_the_native_session_and_run_nothing= (an
+  archived-only executor, made so by a manifest override of the attribute,
+  =409= with no session created; an unknown id =resume_source_not_found=
+  naming it; a real =claude -p --resume= of the session waiting on a silent
+  endpoint is the live owner, refused =resume_source_in_use= naming its
+  registered pid; no agent turn was taken for either refused probe).
+  =the_client_refuses_what_an_in_place_resume_cannot_do= (ten malformed
+  invocations refused before any server is asked).
+- =crates/ah-cli/tests/common/executor_resume_harness.rs= (new): the world,
+  client runner, executor enrollment and hub queries moved out of
+  =archived_resume_on_executor.rs=, which now uses it; its feature assertion
+  now expects =["archived", "native"]=.
+- Unit: =native_session_owner= (6: registry live / other session / malformed
+  / reused pid / exited pid; foreign PID domain; Codex lock held / released /
+  absent and not created; open descriptor; recent write; the stat parser),
+  =native_resume_executor= (4: store lookup and its refusals, recorded cwd
+  and project, the lease, the id form), =session_continuation=
+  (=a_native_session_id_is_a_canonical_uuid=), the proto and contract round
+  trips extended with the native source and request.
+- Falsifying mutations of the unit tests (files restored and checked with
+  cmp): =procStart= comparison removed failed
+  =the_claude_registry_names_a_live_owner_only= (a reused pid); the Codex
+  =WouldBlock= branch answering =None= failed
+  =a_held_codex_writer_lock_owns_the_thread=; the lease's =try_lock= replaced
+  by =Ok= failed =one_resume_of_a_session_at_a_time=.
+
+Runs (2026-10-26, dev shell, =MemoryMax=31G=, working copy on agents
+b2c224fa5, =AH_TEST_REQUIRE_REAL_CLAUDE=1=, =AH_TEST_REQUIRE_REAL_CODEX=1=):
+
+| Run | Result |
+|-+-|
+| ah-cli =native_resume_on_executor= | 3/3 |
+| ah-cli =archived_resume_on_executor= | 2/2 |
+| ah-cli =session_resume_archived= | 9/9 |
+| ah-cli =durable_execution_m5= | 18/18 |
+| ah-cli =cli_help_snapshots= | 2/2 |
+| ah-cli =cli_doc_flag_parity= | 3/3 (2/3 before the reflow below) |
+| ah-cli =--lib= (=native_resume=, =archived_resume=, =session_resume=, =resume=, =pull_rpc=, =command_dispatch=, =agent_result_retention=, =session_=) | 527/527 |
+| ah-rest-server =session_continuation_api= | 5/5 |
+| ah-rest-server =--lib session_continuation= | 3/3 |
+| ah-executor-control-proto | 13/13 |
+| ah-rest-api-contract | 310/310 |
+| ah-agents =native_session_owner= | 6/6 |
+
+- Clippy =-D warnings= on ah-executor-control-proto, ah-rest-api-contract,
+  ah-agents, ah-rest-server and ah-cli (lib, bins, tests): clean. prek on
+  every changed and new file: clean (rustfmt and prettier reformatted once;
+  cspell refused "journaled" in the spec, reworded).
+- After the formatters, the final rerun: =native_resume_on_executor= 3/3,
+  =archived_resume_on_executor= 2/2, =cli_doc_flag_parity= 3/3,
+  =cli_help_snapshots= 2/2, ah-cli =--lib= (=native_resume=,
+  =archived_resume=, =session_resume=) 11/11, =session_continuation_api= 5/5,
+  ah-rest-server =--lib session_continuation= 3/3, ah-agents
+  =native_session_owner= 6/6.
+- Not run: the whole ah-rest-server and ah-agents crates (only their
+  touched modules and suites above).
+- The first =cli_doc_flag_parity= run failed on this change's own spec
+  text: a wrapped =claude -p --resume= put =--resume= at the start of a line
+  of the =ah session resume= block, which the test reads as a documented
+  flag; the line was reflowed.
+
+Spec amendments (section: what it now says; why):
+- Fleet-Session-Archive.md §5 "Native session in place": the built design in
+  five steps (route and placement, the continuation's link and label and
+  team, the request, the executor's locate/read/ownership/run/upload with
+  their codes, the outcome and the client's refusals), the definition of
+  "Owned by a live process" (the four rules, their order, what is skipped,
+  the snapshot limit and the lease), and "Import of a resumed session" (the
+  turns land twice after a later import, and FSA6's ledger must not list a
+  followed resumed transcript as an Agent Harbor recording). "Executor
+  targeting" step 2 now says FSA7b added the source. §7 anchors list the new
+  code; Implementation Status: ✓. Why: the deliverable; the spec had one
+  paragraph and did not say what continues what, how the session is found,
+  or what "owned by a live process" means.
+- Federated-Session-Search.md §7.1 Implementation Status (◐) and the table
+  row (✓): what is built, and that the local form and routing from a search
+  hit are not. Why: the deliverable.
+- Executor-Enrollment.md §6.3 =ResumeAgent= and the §6.8 catalog row: the
+  =native= source, its executor steps and the two new codes; =sources:
+  ["archived", "native"]=. Why: new wire surface.
+- REST-Service/API.md: =POST /api/v1/native-sessions/resume= and its coverage
+  row. CLI/session.md: =ah session resume --native=, its refusals and the
+  agent-native paragraph. AHR-Event-Fusion.md, Native Session Ownership
+  Invariant item 4: the followed transcript may also be an existing native
+  session resumed in place after the ownership check. Why: new commands and
+  routes; the follow exception said "installed" only.
+- =tests/unified-e2e/complete-rest-coverage.yaml= lists the route.
+
+*Review (2026-10-26).* The diff was read against the deliverable, the
+pre-FSA7b text of Fleet-Session-Archive.md §5 and Federated-Session-Search.md
+§7.1 (at b2c224fa5), and the rules above; every claim was rerun. Findings and
+fixes:
+- *Codex was accepted but not verified end to end.* The CLI and hub took
+  =codex:<thread>= and the owner check had a Codex rule, but only Claude
+  Code ran through a real hub and executor. Added
+  =an_enrolled_executor_resumes_a_codex_session_in_place=: a Codex thread
+  (the synthetic fixture converted by the real =ah session import= and
+  written by the real =ah session resume-ahr --agent codex --no-launch=) in
+  the executor's =CODEX_HOME= is resumed in place by the real =codex= (its
+  history in the Responses API =input= before the probe, the rollout grown
+  in place, no other rollout, the new turn and not the history in the
+  recording), then refused as =resume_source_in_use= naming the writer lock
+  while a real =codex exec resume= of the thread waits on a silent endpoint.
+  Codex 0.154.0, the dev shell's, also takes =thread-writer-locks/<thread>.lock=
+  (checked with a temporary =CODEX_HOME=); the spec now says 0.154 and 0.162.
+  =codex_executor_env= joined the harness.
+- *Hard links and paths out of the store were not refused.* The executor
+  refused a symlinked transcript only; the agent would have appended to a
+  file another name shares. =check_transcript_is_the_stores_own= now
+  requires one link and the canonical path inside the canonical store root
+  (a linked store root still works); unit-tested
+  (=sessions_are_found_in_the_agents_own_store_only=,
+  =a_transcript_outside_the_store_is_refused=).
+- *A pid hidden by =/proc= counted as dead.* On Linux an unreadable
+  =/proc/<pid>/stat= (a =hidepid= mount) made a registered process not live,
+  erring toward resuming. It now falls back to =kill(pid, 0)=, so an
+  existing process counts (=unix_pid_exists=, shared with other Unixes).
+- *Scope (point 3).* The pre-FSA7b specs gave FSA7b the remote form with the
+  executor named only (Federated-Session-Search.md §7.1: "FSA7b ... builds
+  remote resume in place"; Fleet-Session-Archive.md §5: =--native ...
+  --executor <e>=). The local-daemon form and resuming from a search hit
+  were never FSA7b's: the Federated Session Search plan's M5 ("route to
+  executor, locate native session file") holds them. The implementation's
+  spec text presented them as gaps of this deliverable; §7.1, §5 step 5 and
+  CLI/session.md now say they belong to that M5.
+- *FSA6 (point 4).* The §5 sentence that the ledger "must not list a
+  followed, resumed transcript" was correct but stated in §5 only, and
+  ambiguous: an archived resume also follows a transcript, whose history is
+  on the server. The exception now lives in §3 "Exclusions", where FSA6's
+  ledger is specified (in-place: not listed; installed from an archive:
+  listed; the launcher says which), and §5 points to it. FSA6's deliverable
+  bullet now names it as part of §3's exclusions, adding no scope.
+- *Spec formatting.* prettier had folded §5 step 4's sub-list into one
+  paragraph and split =--follow-native-session= across lines; rewritten as a
+  list.
+- Confirmed as claimed: the native id is a canonical UUID at the CLI, the hub
+  (=400=) and the executor; the probes only read the agent stores (the Codex
+  lock opened read-only, never created; =existing_sessions= and
+  =existing_rollouts= only read directories); the lease is a local binding
+  released on every return; both new codes are terminal in the gateway; an
+  entry of another PID domain and a write within 60 s refuse; the tests use
+  temporary homes only (the executor's =HOME=, =CLAUDE_CONFIG_DIR= and, for
+  Codex, =CODEX_HOME= are under the test root); =cli_doc_flag_parity= and
+  =cli_help_snapshots= pass (no help snapshot covers =session resume=).
+
+Review runs (2026-10-26, origin/agents 47bd3b48c plus the three FSA7b
+commits, dev shell, =MemoryMax=31G=, =AH_TEST_REQUIRE_REAL_CLAUDE=1=,
+=AH_TEST_REQUIRE_REAL_CODEX=1=):
+
+| Run | Result |
+|-+-|
+| ah-cli =native_resume_on_executor=, =archived_resume_on_executor=, =session_resume_archived=, =durable_execution_m5=, =cli_help_snapshots=, =cli_doc_flag_parity= | 38/38 (4+2+9+18+2+3) |
+| ah-cli =--lib= (the implementation round's eight filters) | 528/528 |
+| ah-executor-control-proto | 13/13 |
+| ah-rest-api-contract | 310/310 |
+| ah-rest-server, whole crate | 2832/2837: the live devcontainer test; the two agent-output e2e tests (time of day, issues/2026-10-26-the-agent-output-e2e-tests-fail-after-15-00-utc.org); the two server dependency-task counts (new issue, below). The four also fail on a clean origin/agents 47bd3b48c worktree |
+| ah-agents, whole crate (mock-agent built) | 1820/1822: the 2 sandbox network tests (known baseline) |
+| clippy =-D warnings=, the five changed crates, all targets | clean |
+
+Mutations (review; sed on the file, restored from a copy, =cmp= and
+=sha256sum -c= identical afterwards): the five in the Verification entry,
+plus the hard-link check removed (failed
+=sessions_are_found_in_the_agents_own_store_only=) and the store-containment
+check removed (failed =a_transcript_outside_the_store_is_refused=).
+
+Issue filed: issues/2026-10-26-server-dependency-task-count-tests-miss-the-history-retention-task.org
+(pushed on its own, 6f9e42660).
+
+*** Key Source Files
+- crates/ah-cli/src/server/native_resume_executor.rs - the executor side: locate, read, lease, ownership, run, upload
+- crates/ah-agents/src/native_session_owner.rs - =live_owner=, the four ownership rules
+- crates/ah-cli/src/server/archived_resume_executor.rs - =resume_agent_here= dispatch and the shared helpers; =session_resume_feature= sources
+- crates/ah-rest-server/src/handlers/session_continuation.rs - =resume_native_session=, =POST /api/v1/native-sessions/resume=
+- crates/ah-rest-api-contract/src/recording.rs - =NativeSessionResumeRequest= / =Response=, =CONTINUATION_NATIVE_SOURCE_LABEL=
+- crates/ah-executor-control-proto/src/lib.rs - =ResumeSource::Native=, =RESUME_SOURCE_NATIVE=, =RESUME_SOURCE_NOT_FOUND_CODE=, =RESUME_SOURCE_IN_USE_CODE=
+- crates/ah-cli/src/session_resume_archived.rs - =NativeSessionRef=, =resume_native_session=, =resume_argv=, =run_launch_under_record=
+- crates/ah-cli/src/session_cmd.rs - =--native=
+- crates/ah-cli/tests/native_resume_on_executor.rs - FSA7b verification
+- crates/ah-cli/tests/common/executor_resume_harness.rs - shared executor-resume test world
+
+*** Outstanding Tasks
+None for the deliverables. Outside FSA7b, and stated in the specs: resuming
+a native session of the machine that runs the command and resuming from a
+federated search hit (Federated Session Search plan M5); the resume on an
+executor whose sessions run as another account (=resume_unsupported=, as for
+the archived resume).
 
 ** FSA8: Fleet backfill and periodic import
 :PROPERTIES:
