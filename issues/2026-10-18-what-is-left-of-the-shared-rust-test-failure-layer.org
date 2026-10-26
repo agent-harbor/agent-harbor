@@ -1145,3 +1145,69 @@
     What is cheap and worth doing regardless: the gate currently reports this as a test
     failure. Exit 78 from the resource guard should be distinguishable at a glance from a
     red suite, because three times in this campaign it has not been.
+
+* 2026-10-26, run 40318704437: what the fixes did, including the one that backfired
+
+  First run carrying all of this campaign's fixes. =lint= *success* for the second run
+  running. =test-matrix= success, so both heavy legs finally expanded and reported.
+
+** Confirmed in CI
+
+   - *rustdesk, 5 -> 0.* The 30 s marker deadline holds; none of the five appear.
+   - *=bwrap=, 1 -> 0.* =sub_session_reporting_launch_contract= is gone from the linux leg.
+     Declaring the prerequisite kept the assertion, which a skip would have dropped.
+   - The darwin =ah-agents= four cleared *without being touched*, which supports reading
+     them as load-dependent rather than deterministic -- and means they will come back.
+
+** The devshell override backfired on darwin, and I sized it from the wrong number
+
+   | leg    | before                                     | after                        |
+   |--------+--------------------------------------------+------------------------------|
+   | linux  | 5 killed at 60 s                           | pass, not even flagged slow  |
+   | darwin | 39.892 s and 52.680 s, PASSING inside 60 s | all four killed at 300.016 s |
+
+   The darwin leg went 666 s -> 1919 s, and the whole +21 min is those four timeouts.
+
+   The cause is the =test-group = { max-threads = 1 }= half, not the budget. Capping the
+   group moved these tests from mid-run (9030, 9357 on darwin; 9673-9676 on linux) to the
+   very end (17076-17080), where store pressure from the completed suite peaks and auto-GC
+   is likeliest to hold the big lock. Serializing them to the worst moment in the run is the
+   opposite of what it was meant to do. The group is removed; the budget stays.
+
+   The deeper error is what I sized the budget from. I measured 0.26 s per test on an
+   unloaded 32-core NixOS host and wrote that these tests "are not slow". The darwin leg
+   had *already* recorded 39.892 s and 52.680 s for two of them, in a log I had read. A
+   local timing plus an inference about GC locks was treated as a measured mechanism; the
+   honest claim was only ever "their assertions are trivial, their wall time is the host's".
+
+** And a caution that undercuts several attributions in this file
+
+   The same linux suite took *2219 s* on run 40068765958 and *421 s* on run 40318704437 --
+   5x, same shard, same filter. Its timeout count went 7 -> 0 in the process, which is far
+   more than any change of mine could do. So the linux devshell "fix" above is not
+   attributable to the override either; it is consistent with a less contended host.
+
+   Single-run before/after pairs on this fleet cannot establish that a timeout change fixed
+   anything. Where this file claims one did, read it as "consistent with", not "caused".
+
+** Corrected: =a_stopped_leftover= is deterministic, not load-dependent
+
+   Three independent runs: *25.009 s, 25.093 s, 25.101 s*, against a 10 s bound, while
+   passing in 0.03 s locally. A 0.1 s spread across three CI runs is not contention -- it
+   reliably waits out the 15 s =term_grace= and then some. Earlier in this file I offered
+   "either a real defect or a saturated host"; the spread rules out the second. It is
+   reproducible on CI and should be debugged there rather than widened.
+
+** Still failing on linux (4)
+
+   =only_processes_in_other_mount_namespaces...= (=/proc hidepid=, answered),
+   =anti_halting::...on_stuck_process= (30 s =check_until_decided= vs a degraded ladder),
+   =a_stopped_leftover...= (above), and =ah-agents
+   agy_session::live_source::tests::presence_lock_is_live_only_while_another_holder_has_it=,
+   which this file already carries as uncharacterized.
+
+** Still failing on darwin (1, new)
+
+   =ah-background-proc control::tests::every_operation_round_trips_over_the_socket=, at
+   =control.rs:780=: =matches!(answers.first(), Some(ControlAnswer::Background { session_id,
+   .. }) if session_id == "ses_control")=. New this run; not investigated.
