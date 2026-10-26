@@ -172,7 +172,7 @@ fn used_percent_suffix(text: &str) -> Result<f64, FieldClass> {
 }
 
 /// A reset time as `wUt` prints it: `[<Mon> <D>, [<YYYY>, ]]<clock> (<zone>)`.
-fn parse_reset(text: &str, clock: &ScreenClock) -> Result<i64, FieldClass> {
+pub(crate) fn parse_reset(text: &str, clock: &ScreenClock) -> Result<i64, FieldClass> {
     let (when, zone) = text
         .trim()
         .rsplit_once(" (")

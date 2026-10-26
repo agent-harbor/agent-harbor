@@ -187,6 +187,10 @@ similar = "2.5"
 
 # Time handling
 chrono = { workspace = true }
+# The host's IANA zone name, which the passive agent-output collector checks
+# a limit message's named zone against (milestone AL19b; already in the tree
+# through chrono).
+iana-time-zone = "0.1.65"
 
 # CLI parsing
 clap = { workspace = true }

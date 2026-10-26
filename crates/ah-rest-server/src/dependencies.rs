@@ -4629,6 +4629,30 @@ impl DefaultServerDependencies {
             builder.build()
         };
         cache_warmth.watch_store(&session_store_trait);
+        // Milestone AL19b: the passive agent-output collector records the
+        // agents' limit messages from session output, on a device daemon
+        // only (it has a device id to record them under) and never on the
+        // hosted plane, whose logins cannot reach the account-limit tables.
+        if !real_hosted {
+            if let Some(device_id) = config.account_limits_device_id.clone() {
+                use crate::account_limits::agent_output::{
+                    AgentLimitMessageObserver, LocalMessageClock, ObserverDeps,
+                };
+                use crate::account_limits::breakage::{BreakageOutbox, DaemonOutbox};
+                let breakage = config
+                    .breakage_reports
+                    .clone()
+                    .map(|service| Arc::new(DaemonOutbox(service)) as Arc<dyn BreakageOutbox>);
+                AgentLimitMessageObserver::new(ObserverDeps {
+                    database: Arc::clone(&db),
+                    org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                    device_id,
+                    clock: Arc::new(LocalMessageClock),
+                    breakage,
+                })
+                .watch_store(&session_store_trait);
+            }
+        }
         let credentials = crate::registry_credentials_provider::provider_for(&config, &db);
         let state = AppState {
             db,

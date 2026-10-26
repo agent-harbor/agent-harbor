@@ -200,6 +200,32 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
             collection_paths: AGENT_SCREEN_PATHS,
             variants: &["tui_model_usage_v1", "tui_model_no_usage_v1", "tui_auth_v1"],
         },
+        // The agents' limit messages, read passively from session output by
+        // the daemon (milestone AL19b; `ah_account_limits::text`, whose
+        // `MessageSurface::variant_ids` lists the same ids per surface). Only
+        // an anchored message that does not parse is reported.
+        SurfaceSpec {
+            id: "anthropic.claude_code_limit_message",
+            provider: "anthropic",
+            collection_paths: AGENT_SCREEN_PATHS,
+            variants: &["hit_your_limit_v1"],
+        },
+        SurfaceSpec {
+            id: "openai_chatgpt.codex_limit_message",
+            provider: "openai-chatgpt",
+            collection_paths: AGENT_SCREEN_PATHS,
+            variants: &[
+                "usage_limit_at_v2",
+                "usage_limit_in_v1",
+                "model_usage_limit_v1",
+            ],
+        },
+        SurfaceSpec {
+            id: "google_code_assist.gemini_cli_limit_message",
+            provider: "google-code-assist",
+            collection_paths: AGENT_SCREEN_PATHS,
+            variants: &["usage_limit_reached_v1"],
+        },
         // The browser collector's pages (milestones AL13 and AL24;
         // `ah_account_limits::browser_pages::BrowserService`, whose
         // `variant_ids` lists the same ids per surface): the in-page JSON
