@@ -161,6 +161,10 @@ fn screen_window_script(cwd: Option<&std::path::Path>, command: &str) -> String 
 /// `<number>\t<title>` line per window (screen expands `\t`/`\n` itself).
 const SCREEN_WINDOW_LIST_FORMAT: &str = "%n\\t%t\\n";
 
+/// How long [`ScreenMultiplexer::tag_pane`] keeps setting a window's title
+/// until the window listing shows it.
+const SCREEN_TITLE_SETTLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Parse output of `screen -Q windows` with [`SCREEN_WINDOW_LIST_FORMAT`]
 /// into `(number, title)` pairs. Titles may contain spaces.
 fn parse_window_records(output: &str) -> Vec<(String, String)> {
@@ -691,23 +695,50 @@ impl Multiplexer for ScreenMultiplexer {
     /// opened by [`Multiplexer::open_window`] is known by the title it was
     /// given, which already identifies it and is kept
     /// ([`Multiplexer::pane_markers_replace_window_titles`]).
+    ///
+    /// The window's program may rename it with the title escape sequence
+    /// (`ESC k <name> ESC \\`), which many shell prompts emit: a split's
+    /// window runs the user's shell, and on a loaded machine that shell
+    /// printed its first prompt only after the marker was set, so the window
+    /// lost the marker and the placement was not found again. Dynamic titles
+    /// are therefore turned off for the marked window first (`dynamictitle
+    /// off`, GNU screen 5.0+; an older screen refuses it and only the
+    /// confirmation below applies), and the title is set again until the
+    /// window listing shows it (bounded by [`SCREEN_TITLE_SETTLE_TIMEOUT`]).
     fn tag_pane(&self, pane: &PaneId, key: &str, value: &str) -> Result<(), MuxError> {
         let title = pane_marker_name(key, value)?;
         let session_name = std::env::var("STY").unwrap_or_default();
         if session_name.is_empty() || !is_screen_window_number(pane) {
             return Err(MuxError::NotAvailable("screen"));
         }
-        let mut command = screen_command();
-        command
-            .arg("-S")
-            .arg(&session_name)
-            .arg("-p")
-            .arg(pane)
-            .arg("-X")
-            .arg("title")
-            .arg(escape_screen_command_arg(&title));
-        screen_checked_output(command, "title window")?;
-        Ok(())
+        let window_command = |args: &[&str]| {
+            let mut command = screen_command();
+            command.arg("-S").arg(&session_name).arg("-p").arg(pane).arg("-X").args(args);
+            command
+        };
+        if let Err(error) =
+            screen_checked_output(window_command(&["dynamictitle", "off"]), "dynamictitle off")
+        {
+            debug!(%error, pane, "screen kept dynamic titles on (older than 5.0?)");
+        }
+        let escaped = escape_screen_command_arg(&title);
+        let deadline = std::time::Instant::now() + SCREEN_TITLE_SETTLE_TIMEOUT;
+        loop {
+            screen_checked_output(window_command(&["title", &escaped]), "title window")?;
+            let shown = self.window_records()?.is_some_and(|records| {
+                records.iter().any(|(number, shown)| number == pane && *shown == title)
+            });
+            if shown {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(MuxError::CommandFailed(format!(
+                    "screen window {pane} did not keep the title {title:?} within \
+                     {SCREEN_TITLE_SETTLE_TIMEOUT:?}"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
 
     /// Windows of `$STY` whose title is the marker; each is reported as
@@ -1033,7 +1064,7 @@ impl TestMultiplexer for ScreenMultiplexer {
 mod tests {
     use std::{thread, time::Duration};
 
-    use ci_skip_tracker::skip_in_ci;
+    use ci_skip_tracker::{skip_in_ci, skip_void};
     use serial_test::serial;
 
     use super::*;
@@ -1259,6 +1290,73 @@ mod tests {
             name
         );
         None
+    }
+
+    /// Regression (Self-Hosted-Fleet M6): a split's window runs the user's
+    /// shell, whose prompt may rename the window with the title escape
+    /// sequence; on a loaded machine that happened after the marker was set,
+    /// the placement lost its marker and was not found again. A marked window
+    /// keeps the marker whatever its program prints afterwards.
+    #[test]
+    #[serial]
+    fn test_screen_tag_pane_survives_a_title_escape_sequence() {
+        let name = format!("tag-esc-{}", std::process::id());
+        let Some(sty) = start_session(&name) else {
+            skip_void!("GNU screen is not available");
+        };
+        let previous = env::var("STY").ok();
+        env::set_var("STY", &sty);
+        let mux = ScreenMultiplexer;
+        let emitted = std::env::temp_dir().join(format!("ah-screen-title-{}", std::process::id()));
+        let _ = std::fs::remove_file(&emitted);
+        let before = mux.window_numbers();
+        // A window whose program renames it once the marker is (normally)
+        // already set, as a slow shell's first prompt does.
+        let script = format!(
+            "sleep 2; printf '\\033kclobbered\\033\\\\'; touch {}; exec sleep 60",
+            emitted.display()
+        );
+        let mut command = screen_command();
+        command.args(["-S", &sty, "-X", "screen", "sh", "-c", &script]);
+        screen_checked_output(command, "open the test window").expect("open a window");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let window = loop {
+            let new: Vec<String> = mux.window_numbers().difference(&before).cloned().collect();
+            if let [window] = new.as_slice() {
+                break window.clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the test window never listed"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let result = mux.tag_pane(&window, "ah_attach_session", "s1");
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !emitted.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Give screen the moment it takes to process the escape sequence.
+        std::thread::sleep(Duration::from_millis(500));
+        let tagged = mux.find_tagged_panes("ah_attach_session", "s1");
+        let printed = emitted.exists();
+        let mut kill = screen_command();
+        kill.args(["-S", &sty, "-p", &window, "-X", "kill"]);
+        let _ = screen_output(kill, "kill the test window");
+        stop_session(&sty);
+        let _ = std::fs::remove_file(&emitted);
+        match previous {
+            Some(value) => env::set_var("STY", value),
+            None => env::remove_var("STY"),
+        }
+        result.expect("tag the window");
+        assert!(printed, "the window must have printed its title sequence");
+        let tagged = tagged.expect("list the marked windows");
+        assert_eq!(
+            tagged.iter().map(|pane| pane.pane.as_str()).collect::<Vec<_>>(),
+            vec![window.as_str()],
+            "the window must keep its marker after renaming itself"
+        );
     }
 
     /// Stop and kill the screen session

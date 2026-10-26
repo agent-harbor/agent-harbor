@@ -156,7 +156,7 @@ fn presented_cookies(headers: &HeaderMap) -> Vec<(String, String)> {
 /// any (the consent page's notion of "signed in").
 pub(crate) fn cookie_account(state: &AppState, headers: &HeaderMap) -> Option<String> {
     let cookies = presented_cookies(headers);
-    state.with_soft_probe(|probe| {
+    let scripted = state.with_soft_probe(|probe| {
         probe
             .acceptance
             .cookies
@@ -165,7 +165,11 @@ pub(crate) fn cookie_account(state: &AppState, headers: &HeaderMap) -> Option<St
                 cookies.iter().any(|(n, v)| *n == accepted.name && *v == accepted.value)
             })
             .map(|accepted| accepted.account.clone())
-    })
+    });
+    // A browser that signed in through the mock account pages (the M17
+    // enrollment fixture) is signed in here too: one mock provider, one
+    // session, so a profile signed in for enrollment can also mint.
+    scripted.or_else(|| crate::enrollment::session(state, headers).map(|(_, user)| user))
 }
 
 /// `POST /api/soft-credentials`.

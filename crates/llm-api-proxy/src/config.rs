@@ -34,6 +34,12 @@ pub struct ProxyConfig {
     /// backends with health checking and optional session affinity.
     #[serde(default)]
     pub backends: Option<BackendsConfig>,
+
+    /// Provider overload absorption (`specs/Halt-Discovery.md` § "Provider
+    /// overload absorption"): the retry budget and stream hold-back the
+    /// proxy applies to OpenAI Responses traffic.
+    #[serde(default)]
+    pub overload: crate::overload::OverloadPolicy,
 }
 
 impl Default for ProxyConfig {
@@ -127,6 +133,7 @@ impl Default for ProxyConfig {
             security: SecurityConfig::default(),
             scenario: ScenarioConfig::default(),
             backends: None,
+            overload: crate::overload::OverloadPolicy::default(),
         }
     }
 }

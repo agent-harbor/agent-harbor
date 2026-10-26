@@ -659,6 +659,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_selector_chooses_the_directory_and_issue_is_the_default() {
         let show = |name: &str, selector: &str, entry: Option<usize>| {
             ShowArgs {
@@ -734,6 +735,7 @@ mod tests {
     /// @tag notifications
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_show_selectors_are_mutually_exclusive_and_optional() {
         use clap::Parser;
 
@@ -783,6 +785,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn an_artifact_selector_validates_the_name_it_was_given() {
         let selector = |issue: Option<&str>, milestone: Option<&str>| ArtifactSelector {
             issue: issue.map(str::to_string),
@@ -807,6 +810,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn the_confirming_session_comes_from_the_flag_or_the_environment() {
         let env = || Some("ses_from_environment".to_string());
         assert_eq!(

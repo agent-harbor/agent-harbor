@@ -1,0 +1,45 @@
+#+TITLE: An adopted session row is not settled by a macOS sandbox launch
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-23
+  :observed_in: agent-harbor @ 9b36dfdcee plus the uncommitted M0 work of the Inbox Prioritization plan (code reading)
+  :area: crates/ah-cli/src/agent/start.rs (the macOS arm of the local sandbox, =ah_macos_launcher::launch_in_sandbox=)
+  :END:
+
+* Observed
+
+  An unrecorded =ah agent start= under a bare =ah agent record= that reports to the local
+  daemon registers its own session row (an /adopted/ row, M0 of
+  [[file:../milestones/2026-10-14-Inbox-Prioritization.milestones.org][Inbox Prioritization]])
+  and must settle it when its agent ends. With =--sandbox= on macOS, =launch_in_sandbox=
+  applies the Seatbelt profile to the launch process itself and =exec=s the agent, so
+  nothing runs after the agent to settle the row. The row stays =running= until the next
+  daemon's startup sweep reads it as =stopped=.
+
+  The launches that re-run themselves settle the row from how the re-run ended: the Linux
+  =--sandbox= relaunch into a delegated scope, and a launch presented in a path-preserving
+  branch view (a =cow-overlay= ZFS or Btrfs clone, =--branch=, or an inherited branch). Both
+  go through =crate::agent::launch_wait::RerunOutcome=.
+
+* Expected
+
+  [[file:../specs/CLI/server.md][CLI/server.md]], =ah agent start= → "Signals and exit
+  status": a launch with an adopted row settles it =completed=, =failed= or =stopped=. The
+  spec lists the macOS sandbox as not settled yet, pointing here.
+
+* Evidence
+
+  Code reading. The macOS path could not be compiled or run on the Linux host the rest of
+  the work was done on. A macOS test would follow
+  =e2e_cli_recorder_wrapped_sandboxed_agent_start_settles_completed= (and its =failed= and
+  =SIGTERM= twins) in =tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs=,
+  which are =cfg(target_os = "linux")= today.
+
+* Suggested direction
+
+  With an adopted row, spawn the agent through a private re-exec of =ah= that applies the
+  Seatbelt profile in a fresh single-threaded process and =exec=s the agent, and wait for it
+  through =LaunchWait= (so the launch keeps its =exec=-equivalent signals and exit status).
+  The launch then settles the row as every spawn-and-wait launch does.

@@ -396,6 +396,7 @@ mod tests {
 
     fn request() -> CreateTaskRequest {
         CreateTaskRequest {
+            priority: None,
             execution_profile: None,
             budget: None,
             org_id: None,

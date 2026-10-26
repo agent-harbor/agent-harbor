@@ -1231,6 +1231,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
+        SessionEvent::PriorityChanged(_) => "priority_changed",
     }
 }
 
@@ -1385,6 +1386,9 @@ fn event_label(event: &SessionEvent) -> String {
             let to = String::from_utf8_lossy(&event.to_account);
             let reason = String::from_utf8_lossy(&event.reason);
             format!("Account switched to {to} ({reason})")
+        }
+        SessionEvent::PriorityChanged(event) => {
+            format!("Priority changed: {} -> {}", event.from, event.to)
         }
     }
 }
@@ -2693,6 +2697,7 @@ fn legacy_internal_session_from_summary(
                 events: format!("/api/v1/sessions/{session_id}/events"),
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
+            priority: Default::default(),
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -3731,6 +3736,8 @@ pub async fn create_session(
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        priority: Default::default(),
+        governing_data_sources: Vec::new(),
     };
 
     // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
@@ -3819,6 +3826,7 @@ pub async fn create_session(
                 events: format!("/api/v1/sessions/{}/events", session_id),
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
+            priority: Default::default(),
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -4869,6 +4877,10 @@ async fn create_hosted_session_branch(
             events: format!("/api/v1/sessions/{}/events", child_session_id),
             logs: format!("/api/v1/sessions/{}/logs", child_session_id),
         },
+        // A branch inherits its parent's priority at creation and is
+        // independent afterwards (`specs/Inbox-Prioritization.md`, Session
+        // Priority).
+        priority: parent.session.priority,
     };
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
@@ -5390,6 +5402,9 @@ async fn create_session_branch_from_request(
             events: format!("/api/v1/sessions/{}/events", child_session_id),
             logs: format!("/api/v1/sessions/{}/logs", child_session_id),
         },
+        // A fork inherits its parent's priority at creation and is independent
+        // afterwards (`specs/Inbox-Prioritization.md`, Session Priority).
+        priority: parent.session.priority,
     };
 
     let mut child_events = vec![status_event];
@@ -8432,14 +8447,92 @@ fn strip_diff_prefix(path: &str) -> String {
         .to_string()
 }
 
-/// Update a session (placeholder)
+/// Update the client-changeable fields of a session: today, its priority.
+///
+/// `PATCH /api/v1/sessions/{id}` with `{ "priority": "high" }`
+/// (`specs/Inbox-Prioritization.md`, Session Priority). A change is recorded
+/// as a `priority_changed` timeline event and broadcast over SSE, so every open
+/// view re-sorts; setting the level the session already has changes nothing
+/// and records nothing. An unknown level, an unknown field or an empty body is
+/// a `400` and leaves the session untouched.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/sessions/{id}",
+    params(("id" = String, Path, description = "Session to update")),
+    request_body = UpdateSessionRequest,
+    responses(
+        (status = 200, description = "The session after the update", body = Session),
+        (status = 400, description = "Unknown priority level, unknown field or nothing to update"),
+        (status = 404, description = "No such session for this tenant"),
+        (status = 409, description = "The session has no record that can store a priority")
+    ),
+    tag = "sessions"
+)]
 pub async fn update_session(
     Extension(tenant_ctx): Extension<TenantContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> ServerResult<Json<Session>> {
+    body: Result<Json<UpdateSessionRequest>, axum::extract::rejection::JsonRejection>,
+) -> ServerResult<Json<SessionView>> {
+    // Authorization first: a caller who may not see the session learns
+    // nothing about which bodies it would have accepted.
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    Err(ServerError::NotImplemented("Session updates".to_string()))
+    // axum answers a body it cannot deserialize with 422; this endpoint's
+    // contract is 400 for an unknown level, the same as every other invalid
+    // request here.
+    let Json(request) = body.map_err(|rejection| ServerError::BadRequest(rejection.body_text()))?;
+    let Some(priority) = request.priority else {
+        return Err(ServerError::BadRequest(
+            "nothing to update: the body names no field (supported: priority)".to_string(),
+        ));
+    };
+
+    let previous = state
+        .session_store
+        .set_session_priority(&session_id, priority)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("failed to store the session priority: {error:#}"))
+        })?
+        // `require_tenant_session` above found the session, so a store that
+        // holds no record of it means it is reconstructed from a recording (a
+        // direct local launch): there is no session record to keep a level on.
+        .ok_or_else(|| {
+            ServerError::Conflict(format!(
+                "session {session_id} has no session record that can store a priority; it is \
+                 reconstructed from its recording"
+            ))
+        })?;
+
+    if previous != priority {
+        // Who made the change, as the timeline should show it: the
+        // authenticated user when the request carried one.
+        let by = principal
+            .and_then(|Extension(principal)| principal.user_id)
+            .filter(|user_id| !user_id.trim().is_empty())
+            .unwrap_or_else(|| "user".to_string());
+        state
+            .session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::priority_changed(
+                    previous,
+                    priority,
+                    &by,
+                    Utc::now().timestamp_millis() as u64,
+                ),
+            )
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!(
+                    "priority changed but its timeline event was not recorded: {error:#}"
+                ))
+            })?;
+    }
+
+    let updated = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    Ok(Json(SessionView::new(updated.session)))
 }
 
 /// Delete/cancel a session
@@ -13437,6 +13530,7 @@ mod tests {
                 events: format!("/api/v1/sessions/{id}/events"),
                 logs: format!("/api/v1/sessions/{id}/logs"),
             },
+            priority: Default::default(),
         }
     }
 

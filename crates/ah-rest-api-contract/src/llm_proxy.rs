@@ -73,6 +73,12 @@ pub struct IssueServiceTokenRequest {
     /// Optional lifetime in seconds (at least 3600); no expiry when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_in_seconds: Option<u64>,
+    /// What the proxy may do beyond introspection and registration. The one
+    /// scope is `account-limits:write` (post limit observations to
+    /// `POST /api/v1/account-limits/observations:batch`,
+    /// `specs/Account-Limits-Dashboard.md` § REST API). None when omitted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 /// A newly issued token. `token` appears in this response only; the server
@@ -143,6 +149,10 @@ pub struct LlmProxyTokenSummary {
     /// Whether the token is usable now: not revoked, not expired, device not
     /// revoked.
     pub active: bool,
+    /// A service token's scopes (`account-limits:write`); empty for device
+    /// tokens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
 }
 
 /// `GET /api/v1/llm-proxy/tokens`.

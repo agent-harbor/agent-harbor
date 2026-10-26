@@ -175,21 +175,113 @@ fn combine_sandbox_execution_and_cgroup_cleanup<T>(
 /// argv, environment, current directory, standard streams, signals, and
 /// command status. The private marker is consumed by the inner invocation, so
 /// it cannot recurse and is never inherited by the sandboxed workload.
+///
+/// A process that relaunches itself does not return from here: it exits with
+/// the relaunched command's status ([`DelegatedRelaunchEnd::exit`]). A caller
+/// that must act on how the relaunch ended first uses
+/// [`acquire_delegated_scope`].
 #[cfg(target_os = "linux")]
 pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
-    acquire_delegated_cgroup_root_handing_over(&[])
+    match acquire_delegated_scope(None, &[])? {
+        DelegatedScope::Entered(root) => Ok(root),
+        DelegatedScope::Relaunched(end) => end.exit(),
+    }
 }
 
-/// [`acquire_delegated_cgroup_root`], handing `handover` to the relaunched
-/// invocation as extra environment entries when this is the outer one: state
-/// the outer invocation already computed that the inner one must not compute
-/// again (the session's assembled prompt,
+/// Whether [`acquire_delegated_scope`] will relaunch this process into a new
+/// scope rather than enter the one it already runs in.
+#[cfg(target_os = "linux")]
+pub(crate) fn relaunches_into_delegated_scope() -> bool {
+    std::env::var_os(DELEGATED_SCOPE_ENV).is_none()
+}
+
+/// What [`acquire_delegated_scope`] did.
+#[cfg(target_os = "linux")]
+pub(crate) enum DelegatedScope {
+    /// This process runs in its delegated scope, whose root this is.
+    Entered(PathBuf),
+    /// This process relaunched itself into a scope, and the relaunch has
+    /// ended; the process ends as it did ([`DelegatedRelaunchEnd::exit`]).
+    Relaunched(DelegatedRelaunchEnd),
+}
+
+/// How a relaunch into a delegated scope ended, and what this process must
+/// reproduce (`relaunch_in_delegated_scope`).
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RelaunchEnded {
+    /// The relaunched command exited with this code.
+    Exited(i32),
+    /// It died by this signal without this process being told to stop.
+    Signalled(libc::c_int),
+    /// This process received this stop signal and terminated the scope with
+    /// it.
+    Stopped(libc::c_int),
+}
+
+/// The end of a relaunch, with this process's delegation signal handlers,
+/// which stay registered until it exits ([`Self::exit`]).
+#[cfg(target_os = "linux")]
+pub(crate) struct DelegatedRelaunchEnd {
+    pub(crate) ended: RelaunchEnded,
+    handlers: Vec<signal_hook::SigId>,
+}
+
+#[cfg(target_os = "linux")]
+impl DelegatedRelaunchEnd {
+    /// How the relaunch ended, as the rule every re-run site settles a
+    /// session row by reads it (`crate::agent::launch_wait::RerunOutcome`):
+    /// its wait status — the relaunched command's code or signal, or for a
+    /// stop the signal this process terminated the scope with — and that stop
+    /// signal.
+    pub(crate) fn outcome(&self) -> crate::agent::launch_wait::RerunOutcome {
+        use std::os::unix::process::ExitStatusExt as _;
+        let (status, stop_signal) = match self.ended {
+            RelaunchEnded::Exited(code) => (std::process::ExitStatus::from_raw(code << 8), None),
+            RelaunchEnded::Signalled(signal) => (std::process::ExitStatus::from_raw(signal), None),
+            RelaunchEnded::Stopped(signal) => {
+                (std::process::ExitStatus::from_raw(signal), Some(signal))
+            }
+        };
+        crate::agent::launch_wait::RerunOutcome {
+            status,
+            stop_signal,
+        }
+    }
+
+    /// End this process as the relaunch did ([`Self::outcome`]): with its
+    /// exit code, or by its signal (the relaunched command's, or the stop
+    /// signal this process was sent) under the default action, a core-dumping
+    /// one without a core of this process's own
+    /// (`crate::agent::launch_wait::exit_like`).
+    pub(crate) fn exit(self) -> ! {
+        let status = self.outcome().status;
+        for handler in self.handlers {
+            signal_hook::low_level::unregister(handler);
+        }
+        crate::agent::launch_wait::exit_like(status)
+    }
+}
+
+/// [`acquire_delegated_cgroup_root`], returning how a relaunch ended instead
+/// of exiting like it. `early` holds stop signals this process received
+/// before the relaunch installed its own handlers (a launch with an adopted
+/// session row handles them from before it registered the row); one waiting
+/// there is acted on as if it had arrived during the relaunch.
+///
+/// `handover` is handed to the relaunched invocation as extra environment
+/// entries when this is the outer one: state the outer invocation already
+/// computed that the inner one must not compute again (the session's
+/// assembled prompt,
 /// `crate::agent::prompt_assembly::PROMPT_SNAPSHOT_HANDOFF_ENV`). The entries
 /// are set on the relaunch command only, never in this process's environment.
 #[cfg(target_os = "linux")]
-pub(crate) fn acquire_delegated_cgroup_root_handing_over(
+pub(crate) fn acquire_delegated_scope(
+    early: Option<
+        &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::launch_wait::ReceivedSignal>,
+    >,
     handover: &[(std::ffi::OsString, std::ffi::OsString)],
-) -> Result<PathBuf> {
+) -> Result<DelegatedScope> {
     let expected_scope = match std::env::var_os(DELEGATED_SCOPE_ENV) {
         Some(value) => {
             std::env::remove_var(DELEGATED_SCOPE_ENV);
@@ -197,7 +289,9 @@ pub(crate) fn acquire_delegated_cgroup_root_handing_over(
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("{DELEGATED_SCOPE_ENV} is not valid UTF-8"))?
         }
-        None => return relaunch_in_delegated_scope(handover),
+        None => {
+            return relaunch_in_delegated_scope(early, handover).map(DelegatedScope::Relaunched);
+        }
     };
 
     validate_scope_leaf(&expected_scope)?;
@@ -207,11 +301,11 @@ pub(crate) fn acquire_delegated_cgroup_root_handing_over(
             anyhow::anyhow!("cgroup {} has no delegated parent", current.display())
         })?;
         require_scope_leaf(root, &expected_scope)?;
-        return Ok(root.to_path_buf());
+        return Ok(DelegatedScope::Entered(root.to_path_buf()));
     }
 
     require_scope_leaf(&current, &expected_scope)?;
-    move_only_self_to_supervisor(&current)
+    move_only_self_to_supervisor(&current).map(DelegatedScope::Entered)
 }
 
 /// Let a launcher that this process re-runs (inside a path-preserving branch
@@ -266,8 +360,11 @@ fn systemd_run_needs_expand_environment_off(systemd_run: &Path) -> bool {
 
 #[cfg(target_os = "linux")]
 fn relaunch_in_delegated_scope(
+    mut early: Option<
+        &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::launch_wait::ReceivedSignal>,
+    >,
     handover: &[(std::ffi::OsString, std::ffi::OsString)],
-) -> Result<PathBuf> {
+) -> Result<DelegatedRelaunchEnd> {
     use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     use std::os::unix::process::ExitStatusExt as _;
     use std::sync::Arc;
@@ -332,7 +429,12 @@ fn relaunch_in_delegated_scope(
         })?;
 
     loop {
-        let signal = pending_signal.swap(0, Ordering::SeqCst) as libc::c_int;
+        let mut signal = pending_signal.swap(0, Ordering::SeqCst) as libc::c_int;
+        if signal == 0 {
+            if let Some(Ok(received)) = early.as_mut().map(|early| early.try_recv()) {
+                signal = received.signal;
+            }
+        }
         if signal != 0 {
             terminate_delegated_scope(&systemctl, &scope_leaf, signal)?;
 
@@ -347,12 +449,10 @@ fn relaunch_in_delegated_scope(
                 child.kill().context("failed to stop delegated systemd-run client")?;
                 child.wait().context("failed to reap delegated systemd-run client")?;
             }
-            for &handler in &signal_handlers {
-                signal_hook::low_level::unregister(handler);
-            }
-            signal_hook::low_level::emulate_default_handler(signal)
-                .with_context(|| format!("failed to reproduce signal {signal}"))?;
-            unreachable!("terminating default signal handler returned");
+            return Ok(DelegatedRelaunchEnd {
+                ended: RelaunchEnded::Stopped(signal),
+                handlers: signal_handlers,
+            });
         }
 
         if let Some(status) = child.try_wait().context("failed to wait for systemd-run")? {
@@ -365,16 +465,19 @@ fn relaunch_in_delegated_scope(
             } else {
                 wait_for_delegated_scope_collection(&systemctl, &scope_leaf)?;
             }
+            let ended = match (status.code(), status.signal()) {
+                (Some(code), _) => Some(RelaunchEnded::Exited(code)),
+                (None, Some(signal)) => Some(RelaunchEnded::Signalled(signal)),
+                (None, None) => None,
+            };
+            if let Some(ended) = ended {
+                return Ok(DelegatedRelaunchEnd {
+                    ended,
+                    handlers: signal_handlers,
+                });
+            }
             for &handler in &signal_handlers {
                 signal_hook::low_level::unregister(handler);
-            }
-            if let Some(code) = status.code() {
-                std::process::exit(code);
-            }
-            if let Some(signal) = status.signal() {
-                signal_hook::low_level::emulate_default_handler(signal)
-                    .with_context(|| format!("failed to reproduce systemd-run signal {signal}"))?;
-                unreachable!("terminating default signal handler returned");
             }
             return Err(anyhow::anyhow!(
                 "systemd-run returned an unclassifiable process status {status}"
@@ -907,6 +1010,14 @@ pub struct SandboxRunArgs {
     #[arg(long = "detach")]
     #[serde(skip)]
     pub detach: bool,
+
+    /// Start the job's workspace as a writable branch of this starting point
+    /// instead of the current directory (implies `--via-daemon`; the same id
+    /// `ah task --from-snapshot` takes). The daemon needs a snapshot provider
+    /// that can branch (AgentHarborFS, ZFS, Btrfs).
+    #[arg(long = "from-snapshot", value_name = "STARTING_POINT_ID")]
+    #[serde(skip)]
+    pub from_snapshot: Option<String>,
 
     /// Job lifetime in seconds for `--via-daemon`/`--detach` (server default
     /// when omitted); the job is destroyed when it elapses.
@@ -1820,6 +1931,16 @@ impl SandboxRunArgs {
                 env_vars.push((key.to_string(), val));
             }
         }
+        // The branch view of a store-backed session; a session without one
+        // must not inherit a stale value. On Linux the sandbox binds the
+        // branch view over the workspace, so inside it the workspace path is
+        // the branch view (the view's own mount point is not visible there).
+        env_vars.retain(|(k, _)| k != "AGENTHARBORFS_INTERPOSE_BRANCH_VIEW");
+        if let Ok(view) = std::env::var("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW") {
+            #[cfg(target_os = "linux")]
+            let view = std::env::var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT").unwrap_or(view);
+            env_vars.push(("AGENTHARBORFS_INTERPOSE_BRANCH_VIEW".to_string(), view));
+        }
 
         #[cfg(target_os = "linux")]
         let result: Result<()> = {
@@ -2053,6 +2174,14 @@ impl SandboxRunArgs {
                 }
             }
 
+            // SDS7: `ah sandbox run` grants no data source, so every configured
+            // directory source is hidden from what it runs.
+            let data_source_hidden = crate::agent::data_source_grant::directory_exposure(
+                &crate::data_access_cmd::configured_data_access_policy(),
+                &[],
+                &[],
+            )?
+            .hidden;
             // Use the new SandboxArgs struct instead of deprecated function
             let mut sandbox = create_sandbox(SandboxArgs {
                 allow_network,
@@ -2068,6 +2197,16 @@ impl SandboxRunArgs {
                 static_mode: effective_config.effective_mode() == SandboxMode::Static,
                 blacklist: &blacklist,
                 ipc_endpoint_dirs: &ipc_endpoint_dirs,
+                data_source_hidden: &data_source_hidden,
+                data_source_read_only: &[],
+                // A sandbox job: the daemon names its own database here, as
+                // it does for the drain, because the launcher's environment
+                // is the REST caller's. An interactive launch resolves its
+                // daemon from its own environment.
+                agent_harbor_daemon_dir: notification_drain_database
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .filter(|dir| dir.is_absolute()),
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -4678,6 +4817,19 @@ pub struct SandboxArgs<'a> {
     /// (see [`ah_endpoint_dirs_from_env`]): carried into the sandbox and
     /// sealed read-only in every posture.
     pub ipc_endpoint_dirs: &'a [PathBuf],
+    /// SDS7: the directory data sources the session is not granted, hidden in
+    /// every posture (`sandbox_fs::FilesystemConfig::hidden_paths`).
+    pub data_source_hidden: &'a [PathBuf],
+    /// SDS7: the granted directory data sources exposed read-only, bound
+    /// read-only onto themselves so a writable area around them cannot
+    /// re-open them (`sandbox_fs::FilesystemConfig::readonly_bind_mounts`).
+    pub data_source_read_only: &'a [PathBuf],
+    /// The directory of the Agent Harbor daemon this launch belongs to, for a
+    /// launcher whose environment no longer names it: that daemon's state is
+    /// hidden and its step-up factor file protected
+    /// (`sandbox_core::Sandbox::with_agent_harbor_daemon_dir`). `None`
+    /// resolves it from this process's environment.
+    pub agent_harbor_daemon_dir: Option<&'a Path>,
 }
 
 /// Environment variables naming an Agent Harbor socket a sandboxed workload
@@ -4693,6 +4845,17 @@ pub(crate) const AH_ENDPOINT_ENV_VARS: &[&str] = &[
     // only the endpoint directories named here stay visible in its directory.
     "AH_RECORDER_IPC_SOCKET",
     "AH_NOTIFICATION_SOCKET",
+    // The headless safety-prompt gate (milestone S4 of
+    // specs/Agent-Safety-Prompts.md § "The headless surface cannot be a server
+    // inside the sandbox"). The party that answers a headless safety prompt
+    // runs OUTSIDE the sandbox, because the evidence it reads lives at a path
+    // the sandboxed agent must never learn; what runs inside is a relay that
+    // copies bytes, and this is the endpoint it copies them to. The variable
+    // itself crosses because `crate::agent::start::SANDBOX_SAFETY_PATH_ENV_VARS`
+    // names it; this list is
+    // what makes its DIRECTORY visible, read-only, so `connect(2)` can reach
+    // the socket inode while nothing inside can bind one in its place.
+    "AH_SAFETY_PROMPT_SOCKET",
 ];
 
 /// The directories of the endpoints [`AH_ENDPOINT_ENV_VARS`] name in this
@@ -4917,6 +5080,15 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
 
     fs_config.ipc_endpoint_dirs =
         args.ipc_endpoint_dirs.iter().map(|p| p.to_string_lossy().to_string()).collect();
+    fs_config.hidden_paths = args
+        .data_source_hidden
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    for path in args.data_source_read_only {
+        let path = path.to_string_lossy().to_string();
+        fs_config.readonly_bind_mounts.push((path.clone(), path));
+    }
     // Every posture hides the host's `/run`, where the fs-snapshots daemon
     // listens. An agent's snapshot hooks run `ah agent fs snapshot` inside
     // its dynamic-posture sandbox, so that posture carries the daemon's
@@ -4950,7 +5122,9 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         }
     }
 
-    sandbox = sandbox.with_filesystem(fs_config);
+    sandbox = sandbox
+        .with_filesystem(fs_config)
+        .with_agent_harbor_daemon_dir(args.agent_harbor_daemon_dir.map(Path::to_path_buf));
 
     Ok(sandbox)
 }
@@ -4979,7 +5153,18 @@ pub fn create_sandbox_from_args(
         overlay,
         working_dir,
         &ah_endpoint_dirs_from_env(),
+        // The deprecated entry point has no grant: every directory source
+        // is hidden.
+        &crate::agent::data_source_grant::directory_exposure(
+            &crate::data_access_cmd::configured_data_access_policy(),
+            &[],
+            &[],
+        )?
+        .hidden,
+        &[],
         acquire_delegated_cgroup_root()?,
+        SandboxMode::Dynamic,
+        None,
     )
 }
 
@@ -5006,7 +5191,9 @@ fn host_default_resources(
 /// `ah agent start` acquires delegation before it scrubs recorder-owned
 /// environment variables. Passing the root through avoids re-executing the
 /// command after those values have been removed while retaining the same
-/// mandatory cgroup policy as [`create_sandbox_from_args`].
+/// mandatory cgroup policy as [`create_sandbox_from_args`]. For the same
+/// reason it passes `agent_harbor_daemon_dir`, the daemon directory it
+/// resolved before the scrub ([`SandboxArgs::agent_harbor_daemon_dir`]).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_sandbox_from_args_with_cgroup_root(
@@ -5019,7 +5206,11 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     overlay: &[PathBuf],
     working_dir: Option<&Path>,
     ipc_endpoint_dirs: &[PathBuf],
+    data_source_hidden: &[PathBuf],
+    data_source_read_only: &[PathBuf],
     delegated_cgroup_root: PathBuf,
+    mode: SandboxMode,
+    agent_harbor_daemon_dir: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
     let (cgroup, tmpfs_size) =
         host_default_resources(delegated_cgroup_root, &SandboxHostCapacity::detect())?;
@@ -5034,11 +5225,25 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         working_dir,
         tmpfs_size: Some(&tmpfs_size),
         cgroup,
-        // `ah agent start` runs interactive agents that keep state under
-        // $HOME; they use the dynamic posture (spec §5.4.1, last paragraph).
-        static_mode: false,
+        // The posture `ah agent start` builds. It defaults to DYNAMIC, and
+        // for the reason this comment carried before it was a parameter:
+        // interactive agents keep state under `$HOME`, and the dynamic
+        // posture lets them (spec §5.4.1, last paragraph).
+        //
+        // Milestone S4 of specs/Agent-Safety-Prompts.md made it a parameter
+        // because the dynamic posture does NOT remount the host's root
+        // read-only, which makes the safety-prompt gate's third condition not
+        // merely unmet but *unsatisfiable* there — the probe reports a
+        // writable host view and every prompt parks, correctly. A session that
+        // wants Agent Harbor to answer those prompts has to ask for the
+        // static posture (`--sandbox-mode static`), and then live with a
+        // sealed `$HOME`.
+        static_mode: mode == SandboxMode::Static,
         blacklist: &[],
         ipc_endpoint_dirs,
+        data_source_hidden,
+        data_source_read_only,
+        agent_harbor_daemon_dir,
     })
 }
 
@@ -8012,6 +8217,70 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
+    /// How the Linux `--sandbox` relaunch ended reads, for the session row
+    /// its launch registered, by the rule every re-run site shares
+    /// (`crate::agent::launch_wait::RerunOutcome`): the relaunched command's
+    /// code or signal is the wait status the launch ends by, and only a stop
+    /// this launch was sent (and terminated the scope with) is a stop — the
+    /// relaunched copy dying by a signal of its own is `failed`.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag unit
+    /// @spec specs/CLI/server.md#signals-and-exit-status
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_sandbox_relaunch_reads_as_a_rerun_outcome() {
+        use crate::session_priority::AdoptedRunEnd;
+        use std::os::unix::process::ExitStatusExt as _;
+        for (ended, signal, code, stop, end) in [
+            (
+                RelaunchEnded::Exited(0),
+                None,
+                Some(0),
+                None,
+                AdoptedRunEnd::Succeeded,
+            ),
+            (
+                RelaunchEnded::Exited(3),
+                None,
+                Some(3),
+                None,
+                AdoptedRunEnd::Failed,
+            ),
+            (
+                RelaunchEnded::Signalled(libc::SIGKILL),
+                Some(libc::SIGKILL),
+                None,
+                None,
+                AdoptedRunEnd::Failed,
+            ),
+            (
+                RelaunchEnded::Stopped(libc::SIGTERM),
+                Some(libc::SIGTERM),
+                None,
+                Some(libc::SIGTERM),
+                AdoptedRunEnd::Stopped,
+            ),
+        ] {
+            let outcome = DelegatedRelaunchEnd {
+                ended,
+                handlers: Vec::new(),
+            }
+            .outcome();
+            assert_eq!(
+                (
+                    outcome.status.signal(),
+                    outcome.status.code(),
+                    outcome.stop_signal
+                ),
+                (signal, code, stop),
+                "{ended:?}"
+            );
+            assert_eq!(outcome.run_end(), end, "{ended:?}");
+        }
+    }
+
     struct FailureLog(PathBuf);
 
     impl Drop for FailureLog {
@@ -8054,6 +8323,7 @@ mod tests {
             branch_id: None,
             via_daemon: false,
             detach: false,
+            from_snapshot: None,
             ttl: None,
             job_name: None,
             labels: Vec::new(),
@@ -8071,6 +8341,7 @@ mod tests {
     /// the release correctly from real `--version` output.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn systemd_major_version_parses_real_version_banners() {
         for (banner, expected) in [
             ("systemd 258 (258.7)\n+PAM +AUDIT", Some(258)),
@@ -8091,6 +8362,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_macos_chroot_staging_dir_is_stable_for_launch_daemon() {
         assert_eq!(
             default_macos_chroot_staging_dir(),
@@ -8115,6 +8387,7 @@ mod tests {
     /// than an owner, since "compiles" is not the same as "correct", and then
     /// the remaining transport-tuning values, so every field is pinned.
     #[test]
+    #[serial_test::parallel(env)]
     fn external_pty_relay_config_is_a_relay_not_an_owner() {
         let socket = PathBuf::from("/tmp/ah-sandbox-session-relay.sock");
         let output_buffer = Arc::new(Mutex::new(Vec::new()));
@@ -8236,6 +8509,7 @@ mod tests {
     /// ablation measurement).
     #[cfg(target_os = "windows")]
     #[test]
+    #[serial_test::parallel(env)]
     fn env_value_is_disabled_accepts_exactly_the_documented_off_spellings() {
         for off in [
             "0", "false", "off", "no", "disabled", "FALSE", " Off ", "DISABLED",
@@ -8268,6 +8542,7 @@ mod tests {
     /// (`e2e_windows_sandbox_roots_on_two_drives_run_like_one`).
     #[cfg(target_os = "windows")]
     #[test]
+    #[serial_test::parallel(env)]
     fn every_redirected_drive_is_pointed_at_a_view_of_itself() {
         let mount = Path::new(r"C:\Users\u\AppData\Local\AgentHarbor\agentharborfs");
         let id = "00000000000000ab";
@@ -8324,6 +8599,7 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    #[serial_test::parallel(env)]
     fn interpose_safety_net_sanitizes_cleanup_token_with_path_separators() {
         // `cleanup_token` from ah-fs-snapshots agentharborfs paths on Windows commonly
         // contains `:` and `\` (e.g. `agentharborfs:fuse:branch-xyz:D:\Users\...`).
@@ -8351,6 +8627,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agentharborfs_interpose_shim_lookup_accepts_package_lib_dir() {
         let tmp = tempfile::tempdir().expect("temp package root");
         let lib = tmp.path().join("lib");
@@ -8370,6 +8647,7 @@ mod tests {
     /// resolve through the same package layout as the AgentHarborFS shim, and must
     /// NOT be confused with it — they are separate DLLs with disjoint hooks.
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_interpose_shim_lookup_is_distinct_from_agentharborfs_shim() {
         let tmp = tempfile::tempdir().expect("temp package root");
         let lib = tmp.path().join("lib");
@@ -8401,6 +8679,7 @@ mod tests {
     /// variable is spelled `Path` — the Windows default outside MSYS — must
     /// not hand the child a second, `PATH=<ah dir>`-only entry.
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_path_prepend_updates_the_parents_own_spelling_once() {
         let mut env_vars = vec![
             (
@@ -8436,6 +8715,7 @@ mod tests {
     /// spelling), the sandbox must not lengthen `PATH` with a duplicate — it
     /// moves the entry to the front instead.
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_path_prepend_moves_an_existing_entry_instead_of_duplicating_it() {
         let host = r"C:/ah-targets/t\debug\deps;C:/ah-targets/t\debug\;C:\WINDOWS\system32";
         let mut env_vars = vec![("PATH".to_string(), host.to_string())];
@@ -8454,6 +8734,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn path_prepend_keeps_unix_semantics() {
         // Case matters on Unix, an empty entry (current directory) is kept,
         // and a `Path` variable is a different variable.
@@ -8481,6 +8762,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_path_entry_identity_keeps_drive_roots_distinct_from_drive_relative() {
         assert_eq!(path_list_entry_key(r"C:\", true), r"c:\");
         assert_ne!(
@@ -8494,6 +8776,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn child_pwd_tracks_sandbox_working_dir() {
         let mut env_vars = vec![
             ("PATH".to_string(), "/bin".to_string()),
@@ -8515,6 +8798,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_defaults_enable_containers_and_host_kvm_policy() {
         let args = sandbox_run_args_for_test();
         let effective = args.build_effective_config(None);
@@ -8543,6 +8827,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_explicit_container_and_kvm_overrides_are_preserved() {
         let mut args = sandbox_run_args_for_test();
         args.allow_containers = Some("no".to_string());
@@ -8557,6 +8842,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_explicit_allow_vms_false_prevents_default_kvm() {
         let mut args = sandbox_run_args_for_test();
         args.allow_vms = Some("no".to_string());
@@ -8572,6 +8858,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_allow_kvm_implies_allow_vms() {
         let mut args = sandbox_run_args_for_test();
         args.allow_vms = Some("no".to_string());
@@ -8588,6 +8875,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_clap_accepts_documented_allow_vms_flag() {
         #[derive(clap::Parser)]
         struct Wrapper {
@@ -8681,6 +8969,7 @@ mod tests {
     /// Ablation: change `ErrorChain`'s `write!(f, "{:#}", …)` back to `"{}"` and
     /// the `wrapped.contains(...)` assertions below fail immediately.
     #[test]
+    #[serial_test::parallel(env)]
     fn error_chain_renders_every_cause_that_plain_display_drops() {
         let log = std::env::temp_dir().join(format!(
             "ah-sandbox-error-chain-{}-{}.log",
@@ -8751,6 +9040,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepared_sandbox_workspace_keeps_provider_alive_until_cleanup() {
         let log = std::env::temp_dir().join(format!(
             "ah-sandbox-provider-lifetime-{}-{}.log",
@@ -8801,6 +9091,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_completion_reports_retryable_workspace_cleanup_failure() {
         let log = std::env::temp_dir().join(format!(
             "ah-sandbox-cleanup-composition-{}-{}.log",
@@ -8843,6 +9134,7 @@ mod tests {
     /// @tag unit
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_rw_paths_are_handed_to_the_view_planner() {
         use crate::branch_context::MountEntry;
         let mount = |point: &str, source: &str| MountEntry {
@@ -8883,6 +9175,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_bool_flag() {
         assert!(parse_bool_flag("yes").unwrap());
         assert!(parse_bool_flag("true").unwrap());
@@ -8895,6 +9188,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn cgroup_limit_translation_is_exact_and_disables_swap() {
         let log = std::env::temp_dir().join(format!(
             "ah-cgroup-limit-translation-{}-{}.log",
@@ -8938,6 +9232,7 @@ mod tests {
     /// budget instead of 256 MiB.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_start_sandbox_gets_host_relative_resource_defaults() {
         let (cgroup, tmpfs_size) =
             host_default_resources(PathBuf::from("/delegated"), &incident_host())
@@ -8955,6 +9250,7 @@ mod tests {
     /// the configuration file or from flags — win over them.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_resolves_host_defaults_and_keeps_explicit_values() {
         let args = sandbox_run_args_for_test();
         let resolved = args.resolved_config(None, &incident_host());
@@ -8994,6 +9290,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn cgroup_delegation_marker_rejects_forged_paths() {
         let log = std::env::temp_dir().join(format!(
             "ah-cgroup-marker-validation-{}-{}.log",
@@ -9018,6 +9315,7 @@ mod tests {
     /// Tests session server forwards PTY resize and signal frames.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn session_server_forwards_control_frames() {
         use ah_core::task_manager_wire::TaskManagerMessage;
         use std::os::unix::net::UnixStream;
@@ -9065,6 +9363,7 @@ mod tests {
     /// Tests command rewrite substitutes sandbox tools for SIP binaries.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn rewrite_command_uses_sandbox_tools_for_sip_binary() {
         let temp = tempfile::tempdir().unwrap();
         let tools_bin = temp.path().join("bin");
@@ -9084,6 +9383,7 @@ mod tests {
     /// Tests command rewrite preserves non-SIP binaries unchanged.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn rewrite_command_leaves_non_sip_binary_intact() {
         let temp = tempfile::tempdir().unwrap();
         let homebrew_bin = temp.path().join("homebrew").join("bin");
@@ -9102,6 +9402,7 @@ mod tests {
     /// Tests sandbox tools discovery finds bundle in nix store.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn discover_sandbox_tools_dir_finds_nix_store_bundle() {
         // Skip if no sandbox-tools package is present (e.g., CI without nix store)
         if !std::path::Path::new("/nix/store").exists() {
@@ -9124,6 +9425,7 @@ mod tests {
     /// sandbox-tools directory placed adjacent to the binary, as in a macOS
     /// app bundle layout (Contents/Resources/cli/ah-arm64 + Contents/Resources/sandbox-tools/).
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "macos")]
     fn discover_sandbox_tools_dir_via_relative_path() {
         // Create a temp directory mimicking the macOS app bundle layout:
@@ -9169,6 +9471,7 @@ mod tests {
     /// already had an actionable sentence. Which of the two an operator saw
     /// depended on an internal detail they cannot observe.
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_agentharborfs_request_failure_reports_the_unavailable_sentence() {
         let cause = ah_fs_snapshots::Error::provider(
             "start a new AgentHarborFS daemon: failed to launch AgentHarborFS interpose \
@@ -9199,6 +9502,7 @@ mod tests {
     /// crate source dir.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_workspace_agentharborfs() {
         // Test the new --fs-provider and --agentharborfs-socket flags
         // This test exercises the end-to-end sandbox command with AgentHarborFS provider
@@ -9348,6 +9652,7 @@ mod tests {
     /// @tag unit
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_declared_session_gets_a_drain_endpoint_for_each_reader() {
         use crate::notification_drain::{
             DrainReader, ENV_NOTIFICATION_DRAIN_SOCKET, ENV_NOTIFICATION_MONITOR_SOCKET,

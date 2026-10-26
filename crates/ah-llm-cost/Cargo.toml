@@ -24,6 +24,13 @@ thiserror = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
+# The plan-state flip test parses recorded Claude subscription headers with the
+# account-limits header table and reads the account's overage window as a
+# `RateLimitInfo` through `LimitSnapshotSource::draws_on_usage_credits`, as
+# the REST server will. Dev-only: the library itself stays free of the
+# credentials stack.
+ah-account-limits = { workspace = true }
+ah-credentials = { workspace = true }
 # The opt-in `live_cost_predicted_hit_billed_as_hit` test talks to the real
 # provider APIs; it is the only consumer of an HTTP client here.
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }

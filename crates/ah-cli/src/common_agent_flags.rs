@@ -456,6 +456,13 @@ pub struct CommonAgentFlags {
     )]
     pub auto_answer: Option<Vec<AutoAnswerCategory>>,
 
+    /// Priority of the session this launch creates: urgent, high, normal or
+    /// low. Precedence-participating like `--auto-answer` (no clap default):
+    /// `--priority` > `AH_PRIORITY` > `[inbox] default-priority`; `normal` when
+    /// none is set. See `specs/Inbox-Prioritization.md`.
+    #[arg(long = "priority", value_enum, value_name = "LEVEL")]
+    pub priority: Option<ah_domain_types::SessionPriority>,
+
     /// Add an Extra to the effective set for this launch, as
     /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
     /// per-task EX13 option overrides). Repeatable. Resolved AFTER the config
@@ -826,6 +833,8 @@ impl CommonAgentFlags {
         };
 
         Ok(AgentStartArgs {
+            sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+            session_state_dir: None,
             agent: effective_agent,
             account: self.account,
             accounts_strategy: self.accounts_strategy,
@@ -890,6 +899,7 @@ impl CommonAgentFlags {
             session_id: std::env::var("AH_SESSION_ID").ok(),
             task_executor: self.task_executor,
             auto_answer: self.auto_answer,
+            priority: self.priority,
             nodejs_interpreter: "auto".to_string(),
             with_desktop: self.desktop,
             allow_desktop_sharing: self.allow_desktop_sharing,
@@ -898,11 +908,16 @@ impl CommonAgentFlags {
             without_extras: self.without_extras,
             role_with_extras: self.role_with_extras,
             role_without_extras: self.role_without_extras,
+            data_sources: Vec::new(),
+            data_sources_write: Vec::new(),
+            directory_exposure: Default::default(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: mcp_servers,
             monitor_bootstrap: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            adopted_session_row: None,
+            launch_stop_signals: None,
             remote_llm_proxy: None,
             // The launcher sets these from its own arguments after `--`.
             passthrough_args: Vec::new(),
@@ -1587,6 +1602,7 @@ mod tests {
     /// the launch has no agent command line to put them on, and the refusal
     /// never echoes them (they may hold a credential).
     #[test]
+    #[serial_test::parallel(env)]
     fn passthrough_args_are_refused_only_without_an_agent_command_line() {
         let args = vec!["--api-key".to_string(), "test-secret-value".to_string()];
         let local = PassthroughRoute::default();
@@ -1662,6 +1678,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_non_interactive_launch_with_no_prompt_is_accepted_not_rejected() {
         // The supported state: non-interactive, no prompt, an ACP-capable
         // agent, monitoring on, local, not cloud.
@@ -1793,6 +1810,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_an_empty_start_adopts_the_agent_shell_clause_and_a_prompted_launch_does_not() {
         let in_an_agent_shell = DetachInputs {
             in_agent_shell: true,
@@ -1888,6 +1906,7 @@ mod tests {
     /// @spec specs/Auto-Daemonization.md
     /// @spec specs/Configuration.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_detach_precedence_chain_is_resolved_in_one_place() {
         let base = DetachInputs {
             stdout_is_terminal: true,
@@ -2021,6 +2040,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/Auto-Daemonization.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_auto_policy_is_a_parameter_each_command_supplies() {
         // ONE environment: an agent shell, with stdout a pipe, and no flag, no
         // `AH_DETACH_AGENTS` and no `agents.detach` anywhere.
@@ -2139,6 +2159,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/Auto-Daemonization.md
     #[test]
+    #[serial_test::parallel(env)]
     fn the_coordinate_block_is_one_runnable_line_per_follow_up() {
         let block = detach_coordinates("ses_01JD8Z");
         let lines: Vec<&str> = block.lines().collect();
@@ -2188,6 +2209,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn the_coordinate_payload_carries_the_same_facts_as_the_block() {
         let payload: serde_json::Value =
             serde_json::from_str(&detach_coordinates_json("ses_01JD8Z"))
@@ -2314,11 +2336,13 @@ mod tests {
             no_sudo_daemon: false,
             allow_dynamic_domains: false,
             mcp: McpConvenienceFlags::default(),
+            priority: None,
             native_bypass: NativeSandboxBypassFlags::default(),
         }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn llm_api_url_is_passed_through_unchanged() {
         let mut f = default_flags();
         f.llm_api = Some("http://high-mem-server.local:18081/v1".to_string());
@@ -2330,6 +2354,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn llm_api_builtin_alias_resolves() {
         let mut f = default_flags();
         f.llm_api = Some("ollama".to_string());
@@ -2338,6 +2363,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn llm_api_user_preset_wins_and_fills_model() {
         use ah_config_types::llm_provider::LlmProviderPreset;
         let presets = vec![
@@ -2355,6 +2381,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn llm_api_explicit_model_beats_preset_model() {
         use ah_config_types::llm_provider::LlmProviderPreset;
         let presets =
@@ -2367,6 +2394,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn llm_api_unknown_alias_errors() {
         let mut f = default_flags();
         f.llm_api = Some("definitely-not-a-provider".to_string());
@@ -2378,12 +2406,14 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mcp_flags_default_produces_no_servers() {
         let flags = McpConvenienceFlags::default();
         assert!(flags.to_mcp_servers().is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mcp_flags_github_produces_github_server() {
         let flags = McpConvenienceFlags {
             github: true,
@@ -2406,6 +2436,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mcp_flags_multiple_produces_multiple_servers() {
         let flags = McpConvenienceFlags {
             github: true,
@@ -2426,6 +2457,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_mode_claude_produces_acp_agent() {
         let mut flags = default_flags();
         flags.acp = true;
@@ -2438,6 +2470,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_mode_codex_produces_acp_agent() {
         let mut flags = default_flags();
         flags.acp = true;
@@ -2450,6 +2483,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_mode_copilot_returns_error() {
         let mut flags = default_flags();
         flags.acp = true;
@@ -2466,6 +2500,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_mode_gemini_returns_error() {
         let mut flags = default_flags();
         flags.acp = true;
@@ -2474,6 +2509,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_mode_opencode_produces_acp_agent() {
         let mut flags = default_flags();
         flags.acp = true;
@@ -2491,6 +2527,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_mode_goose_produces_acp_agent() {
         let mut flags = default_flags();
         flags.acp = true;
@@ -2505,6 +2542,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_mode_grok_produces_acp_agent() {
         let mut flags = default_flags();
         flags.acp = true;
@@ -2515,6 +2553,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_model_flag_overrides_generic_model() {
         let mut flags = default_flags();
         flags.model = Some("generic-model".to_string());
@@ -2524,6 +2563,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_mode_amp_returns_error() {
         let mut flags = default_flags();
         flags.acp = true;
@@ -2531,6 +2571,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_mode_cursor_returns_error() {
         let mut flags = default_flags();
         flags.acp = true;
@@ -2538,6 +2579,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_mode_qwen_returns_error() {
         let mut flags = default_flags();
         flags.acp = true;
@@ -2549,6 +2591,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloud_flag_maps_codex_to_cloud_codex() {
         let mut flags = default_flags();
         flags.cloud = true;
@@ -2557,6 +2600,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloud_flag_maps_copilot_to_cloud_copilot() {
         let mut flags = default_flags();
         flags.cloud = true;
@@ -2565,6 +2609,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloud_flag_maps_cursor_to_cloud_cursor() {
         let mut flags = default_flags();
         flags.cloud = true;
@@ -2573,6 +2618,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloud_flag_maps_gemini_to_jules() {
         let mut flags = default_flags();
         flags.cloud = true;
@@ -2581,6 +2627,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloud_flag_errors_for_unsupported_agent() {
         let mut flags = default_flags();
         flags.cloud = true;
@@ -2588,6 +2635,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloud_and_acp_flags_combined() {
         let mut flags = default_flags();
         flags.cloud = true;
@@ -2603,6 +2651,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_enabled_by_default() {
         let flags = default_flags();
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
@@ -2610,6 +2659,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn launcher_grok_sandbox_on_by_default() {
         let flags = default_flags();
         let args = flags.into_agent_start_args(AgentSoftware::Grok).unwrap();
@@ -2625,6 +2675,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_disabled_with_no_sandbox_flag() {
         let mut flags = default_flags();
         flags.no_sandbox = true;
@@ -2636,6 +2687,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_disabled_when_native_sandbox_bypass_flag_is_passed() {
         use clap::Parser;
 
@@ -2677,6 +2729,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn working_copy_defaults_to_in_place_and_upgrades_on_from_snapshot() {
         let flags = default_flags();
         let args = flags.into_agent_start_args(AgentSoftware::Claude).unwrap();
@@ -2701,6 +2754,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mcp_servers_passed_through_to_agent_start_args() {
         let mut flags = default_flags();
         flags.mcp.github = true;
@@ -2714,6 +2768,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn allow_network_flag_propagated() {
         let mut flags = default_flags();
         flags.allow_network = Some(true);
@@ -2726,6 +2781,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn allow_containers_flag_propagated() {
         let mut flags = default_flags();
         flags.allow_containers = Some(true);
@@ -2738,6 +2794,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn allow_vms_flag_propagated() {
         let mut flags = default_flags();
         flags.allow_vms = Some(false);
@@ -2750,6 +2807,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn allow_kvm_flag_propagated() {
         let mut flags = default_flags();
         flags.allow_kvm = Some(true);
@@ -2762,6 +2820,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_type_propagated() {
         let mut flags = default_flags();
         flags.sandbox_type = "vm".to_string();
@@ -2773,6 +2832,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn web_flag_sets_allow_web_search() {
         let mut flags = default_flags();
         flags.web = true;
@@ -2788,7 +2848,9 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::serial(env)]
     fn session_id_not_set_by_default() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Temporarily remove env vars that into_agent_start_args now reads
         let saved = std::env::var("AH_SESSION_ID").ok();
         std::env::remove_var("AH_SESSION_ID");
@@ -2807,7 +2869,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn task_manager_socket_not_set_by_default() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Temporarily remove env vars that into_agent_start_args now reads
         let saved = std::env::var("AH_TASK_MANAGER_SOCKET").ok();
         std::env::remove_var("AH_TASK_MANAGER_SOCKET");
@@ -2826,6 +2890,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cwd_flag_propagated() {
         let mut flags = default_flags();
         flags.cwd = Some(PathBuf::from("/tmp/test"));
@@ -2838,6 +2903,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn home_isolation_flag_propagated() {
         let mut flags = default_flags();
         flags.home_isolation = HomeIsolationMode::Host;
@@ -2850,6 +2916,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_monitoring_flag_propagated() {
         let mut flags = default_flags();
         flags.no_monitoring = true;
@@ -2861,6 +2928,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn model_flag_propagated() {
         let mut flags = default_flags();
         flags.model = Some("gpt-4o".to_string());
@@ -2873,6 +2941,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn llm_api_flag_propagated() {
         let mut flags = default_flags();
         flags.llm_api = Some("http://localhost:8080".to_string());
@@ -2885,6 +2954,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn non_interactive_recording_is_headless() {
         let mut flags = default_flags();
         flags.non_interactive = true;
@@ -2896,6 +2966,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_viewer_recording_is_headless() {
         let mut flags = default_flags();
         flags.no_viewer = true;
@@ -2907,6 +2978,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn interactive_recording_keeps_viewer_by_default() {
         let flags = default_flags();
 
@@ -2917,6 +2989,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn interactive_recording_without_a_terminal_is_headless() {
         let flags = default_flags();
 
@@ -2931,6 +3004,7 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_flag_propagated() {
         let mut flags = default_flags();
         flags.desktop = Some("test-session".to_string());
@@ -2943,6 +3017,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_flag_auto_default() {
         let mut flags = default_flags();
         flags.desktop = Some("auto".to_string());
@@ -2951,6 +3026,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_flag_none_when_not_set() {
         let flags = default_flags();
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
@@ -2961,6 +3037,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_flag_stored_on_common_flags() {
         // --browser is stored on CommonAgentFlags but doesn't map to
         // AgentStartArgs yet (placeholder for future browser profile support).
@@ -2973,6 +3050,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prompt_not_set_by_common_flags() {
         // Prompt is set by the caller (launcher macro), not by CommonAgentFlags
         let flags = default_flags();
@@ -2992,6 +3070,7 @@ mod tests {
     /// and produce a per-invocation override that, when merged onto a base
     /// config, overrides scalars and appends the CLI-declared secret sources.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cli_secret_shield_flags_parse() {
         use ah_config_types::secret_shielding::{
             SecretShieldMode, SecretShieldingConfig, SecretSource,

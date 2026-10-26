@@ -387,6 +387,7 @@ mod tests {
 
     /// Verifies editor discovery respects the EDITOR environment variable.
     #[test]
+    #[serial_test::serial(env)]
     fn test_discover_editor_with_env_var() {
         // Test with EDITOR set
         env::set_var("EDITOR", "vim");
@@ -537,6 +538,7 @@ mod tests {
     /// observe the file in the state the real editor would see it.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn editor_sees_a_named_file_that_already_holds_the_hint() {
         use std::os::unix::fs::PermissionsExt;
 

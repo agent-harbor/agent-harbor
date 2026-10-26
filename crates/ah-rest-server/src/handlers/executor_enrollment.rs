@@ -247,7 +247,10 @@ fn device_fingerprint(org_id: &str, device_id: &ah_device_id::DeviceId) -> Strin
 ///
 /// It routes through [`tenant_scoped_executor_id`] so the operator flow and the
 /// self-enroll flow share one tenant-namespacing rule.
-fn device_scoped_executor_id(org_id: &str, device_id: &ah_device_id::DeviceId) -> String {
+pub(crate) fn device_scoped_executor_id(
+    org_id: &str,
+    device_id: &ah_device_id::DeviceId,
+) -> String {
     tenant_scoped_executor_id(org_id, &device_fingerprint(org_id, device_id))
 }
 

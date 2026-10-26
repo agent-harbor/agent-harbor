@@ -512,7 +512,7 @@
 *** Deliverables
     - [X] =getUsageInfo(): Promise<UsageRecord>= added to =ChatServiceAdapter= base class.
     - [X] Claude adapter scrapes =/settings/usage=, emits =UsageRecord { messages_used, messages_limit, window_seconds, window_reset_at, model_breakdown }=.
-    - [X] Gemini adapter scrapes =v1internal:retrieveUserQuota= via authenticated fetch, emits the same shape.
+    - [X] Gemini adapter scrapes =v1internal:retrieveUserQuota= via authenticated fetch, emits the same shape. (Superseded 2026-10-23: the request shape did not exist and was removed by Account-Limits-Dashboard AL12b; see that milestone.)
     - [X] UsageRecord schema defined in shared TypeScript types and mirrored in =crates/ah-credentials/= as Rust.
     - [X] =ah browser run-script --service claude --output-dir /tmp/u path/to/adapter-test.ts= reproduces the scrape end-to-end.
     - [X] DOM-drift detection: when expected selectors are missing, the adapter raises a typed error rather than silently returning zeros.
@@ -523,13 +523,13 @@
       status: passing fixture-backed
       file: crates/ah-cli/tests/browser_instance.rs
 
-    - test_name: e2e_usage_gemini_adapter_returns_window
-      description: Runs the Gemini adapter against a production-shaped fixture profile/API response and asserts the returned UsageRecord has messages_used >= 0 and window_seconds > 0. Live authenticated provider profile verification was not run in this environment.
-      status: passing fixture-backed
+    - test_name: e2e_usage_gemini_adapter_makes_no_quota_request
+      description: Replaced 2026-10-23 by Account-Limits-Dashboard AL12b (the old test, e2e_usage_gemini_adapter_returns_window, passed only because its fixture served the request shape the adapter made, which Google does not serve). Asserts that =--service gemini= fails with the typed USAGE_SOURCE_UNAVAILABLE and that the fixture origin never sees a request for the quota path.
+      status: pending (needs a browser; see Account-Limits-Dashboard AL12b)
       file: crates/ah-cli/tests/browser_instance.rs
 
     - test_name: e2e_usage_adapter_dom_drift_typed_error
-      description: Mutates/removes expected Claude DOM and Gemini quota fields before the adapter runs; verifies the adapter raises USAGE_DOM_DRIFT, not a silent zero.
+      description: Mutates/removes expected Claude DOM fields (the Gemini leg was removed by Account-Limits-Dashboard AL12b) before the adapter runs; verifies the adapter raises USAGE_DOM_DRIFT, not a silent zero.
       status: passing
       file: crates/ah-cli/tests/browser_instance.rs
 
@@ -570,7 +570,7 @@
 *** Key Source Files
     - electron-app/src/main/browser-automation/adapters/types.ts — shared TypeScript =UsageRecord= and JSON helper.
     - electron-app/src/main/browser-automation/adapters/usage.ts — shared parsing/building/drift utilities.
-    - electron-app/src/main/browser-automation/adapters/claude/usage.ts and gemini/usage.ts — provider collectors.
+    - electron-app/src/main/browser-automation/adapters/claude/usage.ts — the Claude collector. (=gemini/usage.ts= was removed on 2026-10-23 by Account-Limits-Dashboard AL12b: its cookie =GET= of =/v1internal:retrieveUserQuota= is not an API Google serves; the daemon's =google_code_assist.retrieve_user_quota= collector reads Gemini quota.)
     - crates/ah-credentials/src/types.rs — Rust =UsageRecord= mirror and TS/Rust schema round-trip test.
     - crates/ah-cli/src/browser.rs and browser_usage_runtime.js — service shortcut packaging for usage debug scripts.
     - crates/ah-cli/tests/browser_instance.rs — required CLI/RPC-shaped usage e2e tests.
@@ -578,7 +578,7 @@
 
 *** Verification Notes
     - =just test-rust-single e2e_usage_claude_adapter_returns_window= passes with a deterministic Claude Settings > Usage fixture.
-    - =just test-rust-single e2e_usage_gemini_adapter_returns_window= passes with a deterministic Gemini quota API fixture.
+    - =e2e_usage_gemini_adapter_returns_window= was replaced by =e2e_usage_gemini_adapter_makes_no_quota_request= (Account-Limits-Dashboard AL12b).
     - =just test-rust-single e2e_usage_adapter_dom_drift_typed_error= passes for Claude DOM drift and Gemini quota-body drift.
     - =just test-rust-single test_usage_record_schema_round_trip= passes by serializing from TypeScript through =tsx= and deserializing the same JSON into the Rust struct.
     - =yarn --cwd electron-app test --project=unit src/main/browser-automation/adapters/__tests__/usage-adapters.test.ts= passes all three direct adapter tests.

@@ -604,6 +604,7 @@ pub fn entry(name: &str, remote: &str) -> ah_enroll_config::EnrollmentEntry {
         // `fleet_reconcile.rs`.
         source: ah_enroll_config::EnrollmentSource::Operator,
         last_error: None,
+        operations_config: None,
     }
 }
 

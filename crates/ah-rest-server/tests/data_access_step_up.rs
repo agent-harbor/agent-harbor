@@ -37,7 +37,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use ah_config_types::data_sources::{
     DataAccessPolicy, HumanAccess, LLM_CHAT_HISTORY_SOURCE, ReadBudget, SESSION_HISTORY_SOURCE,
-    SourceAccessPolicy,
+    SourceAccessPolicy, SourceAgentPolicy,
 };
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{
@@ -180,9 +180,12 @@ fn policy_with(budget: ReadBudget, human_access: HumanAccess) -> DataAccessPolic
         masking: true,
         read_budget: budget,
     };
+    // SDS7: agent sessions read only sources the configuration offers them.
     DataAccessPolicy::default()
         .with_source(LLM_CHAT_HISTORY_SOURCE, source)
         .with_source(SESSION_HISTORY_SOURCE, source)
+        .with_agent_policy(LLM_CHAT_HISTORY_SOURCE, SourceAgentPolicy::granted())
+        .with_agent_policy(SESSION_HISTORY_SOURCE, SourceAgentPolicy::granted())
 }
 
 fn budget(sessions: u64, snippets: u64) -> ReadBudget {
@@ -1367,5 +1370,6 @@ fn sample_task_request() -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }

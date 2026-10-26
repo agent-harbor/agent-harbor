@@ -396,6 +396,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn panic_locations_keep_only_the_last_two_components() {
         assert_eq!(
             short_location(
@@ -409,6 +410,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn worker_messages_round_trip_as_tagged_json_lines() {
         let message = WorkerMessage::Panic {
             location: "a/b.rs:1".into(),

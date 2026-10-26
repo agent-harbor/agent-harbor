@@ -1070,6 +1070,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_poll_interval_is_a_tenth_of_the_threshold_within_bounds() {
         assert_eq!(
             slow_poll_interval(Duration::from_secs(15 * 60)),
@@ -1095,6 +1096,7 @@ mod tests {
     /// With no enclosing session there is nobody to notify, so the detector is
     /// a pass-through and publishes nothing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn with_no_channel_the_detector_only_awaits_the_work() {
         let outcome =
             with_slow_detector(None, "review", "run_x", Duration::from_millis(1), async {
@@ -1107,6 +1109,7 @@ mod tests {
     /// Work that is already complete wins the race, so a fast run publishes
     /// nothing even when the threshold is zero-ish.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn completed_work_wins_the_race_against_the_timer() {
         let outcome =
             with_slow_detector(None, "review", "run_x", MIN_SLOW_POLL, async { "done" }).await;
@@ -1135,6 +1138,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_recipient_resolver_prefers_an_enclosing_session_over_the_runs_own() {
         // 1. No source: nobody to tell.
         assert_eq!(
@@ -1289,6 +1293,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_an_unresolvable_recipient_is_logged_rather_than_silent() {
         // The premise: a resolvable recipient does not complain.
         let resolvable = CapturedLog::default();
@@ -1404,6 +1409,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn an_unpaired_supervisor_database_is_not_honoured() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let own = tempfile::tempdir().expect("temp AH_HOME");
         let other = tempfile::tempdir().expect("temp foreign ledger");
         let own_database = own.path().join("daemon.sqlite");
@@ -1513,6 +1519,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn the_supervisor_channel_exporter_carries_the_pair_and_forwards_an_existing_one() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let home = tempfile::tempdir().expect("temp AH_HOME");
         let _db = EnvGuard::unset("AH_DAEMON_DB_PATH");
         let _home = EnvGuard::set("AH_HOME", &home.path().to_string_lossy());
@@ -1603,6 +1610,7 @@ mod tests {
     /// through the real `open` path, once per queue entry, and a channel whose
     /// recipient records no workspace mirrors nothing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn published_session_kinds_reach_the_recipients_workspace_feed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("daemon.sqlite");
@@ -1664,6 +1672,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag safety-prompts
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_open_admits_a_parked_safety_prompt() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("daemon.sqlite");

@@ -392,7 +392,10 @@ mod tests {
     const ENDPOINT: &str = "http://127.0.0.1:4723";
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn describe_only_when_no_isolated_route_is_selected() {
+        // The native posture (GuiAssert, the Linux default, always runs).
+        super::super::substrate::select_native_for_tests();
         // The default posture on every platform and in CI: the server must not
         // start driving a desktop just because a tool was called.
         let request = DesktopToolRequest::Shared(DesktopRequest::GetTree {
@@ -409,7 +412,9 @@ mod tests {
     /// The same for the macOS-local tool: adding `desktop_windows` must not
     /// have added a verb that runs where every other one describes.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn desktop_windows_is_describe_only_without_an_isolated_route() {
+        super::super::substrate::select_native_for_tests();
         let request = DesktopToolRequest::Windows(WindowsToolRequest {
             app: None,
             focused: false,
@@ -430,6 +435,7 @@ mod tests {
     /// its "this request" placeholder — non-empty, and useless. A non-emptiness
     /// assertion could not see that, and did not.
     #[test]
+    #[serial_test::parallel(env)]
     fn unexecuted_variants_are_named_rather_than_silently_succeeding() {
         let request = DesktopRequest::Scroll {
             x: None,
@@ -449,6 +455,7 @@ mod tests {
     /// `Ok(json!({}))`, and that edit compiles perfectly. So the check is on
     /// the returned *error* — the compiler has nothing to say here.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn unimplemented_variants_still_fail_closed() {
         let request = DesktopRequest::Scroll {
             x: None,
@@ -486,6 +493,7 @@ mod tests {
     /// bail arm, whose message this asserts against.
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn list_apps_is_executed_rather_than_named() {
         let value = execute_routed(&DesktopRequest::ListApps, None, ENDPOINT)
             .await
@@ -521,6 +529,7 @@ mod tests {
     /// field, or read Launch Services itself — fails here.
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn list_apps_through_mcp_matches_the_cli_provider_call() {
         // The MCP read is *bracketed* by two CLI reads, and the bracketing pair
         // must agree before the comparison is believed.
@@ -583,6 +592,7 @@ mod tests {
     /// would produce.
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn desktop_windows_reaches_the_macos_substrate() {
         let request = DesktopToolRequest::Windows(WindowsToolRequest {
             app: None,
@@ -616,6 +626,7 @@ mod tests {
     /// interval a bracket closes and a pre-settled pair does not.
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn windows_through_mcp_matches_the_cli_provider_call() {
         type Listing = Result<Vec<super::super::macos_substrate::WindowInfo>, String>;
 
@@ -681,6 +692,7 @@ mod tests {
     /// with — and it is the same precondition the two filter tests below hold.
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn desktop_windows_applies_the_app_filter_it_was_given() {
         let Some(all) = settled_unfiltered_listing().await else {
             return;
@@ -794,6 +806,7 @@ mod tests {
     /// a defect in the code it is measuring.
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn desktop_windows_applies_the_focused_filter_it_was_given() {
         let Some(all) = settled_unfiltered_listing().await else {
             return;
@@ -899,8 +912,9 @@ mod tests {
     /// claiming something it had not shown.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    #[serial_test::serial(env, desktop_remote_view_registry, desktop_session_env)]
     fn the_remote_view_verbs_run_without_an_isolated_route() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{RegistryDirGuard, SessionsDirGuard};
 
         let _surfaces = RegistryDirGuard::new();
@@ -939,8 +953,9 @@ mod tests {
     /// here.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    #[serial_test::serial(env, desktop_remote_view_registry, desktop_session_env)]
     fn the_remote_view_payloads_are_the_cli_verbs_own() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
         };
@@ -1026,8 +1041,9 @@ mod tests {
     /// way to reintroduce it.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    #[serial_test::serial(env, desktop_remote_view_registry, desktop_session_env)]
     fn a_session_nickname_resolves_to_its_id_through_mcp() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{RegistryDirGuard, SessionsDirGuard};
 
         let _surfaces = RegistryDirGuard::new();
@@ -1062,8 +1078,9 @@ mod tests {
     /// valid one.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    #[serial_test::serial(env, desktop_remote_view_registry, desktop_session_env)]
     fn the_servers_own_session_never_substitutes_for_the_requests() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
         };
@@ -1143,6 +1160,7 @@ mod tests {
     /// skipped with its reason when it is not — does not.
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn desktop_windows_applies_the_workspace_filter_it_was_given() {
         const IMPOSSIBLE: &str = "/ah-no-such-workspace-6b1e02d4/never";
 

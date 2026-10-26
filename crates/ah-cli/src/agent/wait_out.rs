@@ -105,6 +105,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn precedence_is_flag_then_environment_then_config_then_default() {
         let config = serde_json::json!({
             "credentials": { "switching": { "wait-out-session-limit-up-to": "20m" } }
@@ -152,6 +153,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn malformed_values_name_their_origin() {
         let flag = resolve_wait_out_threshold(Some("soon"), None, None).unwrap_err();
         assert!(

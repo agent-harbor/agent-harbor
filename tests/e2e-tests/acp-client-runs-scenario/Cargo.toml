@@ -653,3 +653,18 @@ harness = true
 name = "claude_safety_prompt_catalogue"
 path = "tests/claude_safety_prompt_catalogue.rs"
 harness = true
+
+# Milestone S4 verification: the layered-safety real-agent scenario test.
+# The path is the one the milestone names.
+[[test]]
+name = "claude_safety_prompts_layered"
+path = "tests/claude_safety_prompts_layered.rs"
+harness = true
+
+# Milestone S4 measurement: whether Claude Code consults
+# `--permission-prompt-tool` for the bypass-immune `dangerousRemoval` circuit
+# breaker. The answer decides whether the headless relay is worth building.
+[[test]]
+name = "claude_headless_permission_prompt_tool"
+path = "tests/claude_headless_permission_prompt_tool.rs"
+harness = true

@@ -12,11 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
     ControlResponse, GetInitialTasksResponse, LaunchCommandsResponse, LaunchTaskResponse,
-    MintUiCredentialRequest, MintUiCredentialResponse, OpenSessionSocketTunnelResponse,
-    PrepareSessionResponse, PrepareWorkspaceResponse, ReconcileFleetResponse,
-    RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
-    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse, TaskEventPush,
-    UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
+    MintSessionCapabilityRequest, MintSessionCapabilityResponse, MintUiCredentialRequest,
+    MintUiCredentialResponse, OpenSessionSocketTunnelResponse, PrepareSessionResponse,
+    PrepareWorkspaceResponse, ReconcileFleetResponse, RegisterExternalSessionResponse,
+    SaveDraftResponse, SendPromptResponse, SetMcpConfigPathResponse, StopTaskResponse,
+    SubscribeAckResponse, TaskEventPush, UI_CREDENTIAL_CONNECTION_GUI_TOKEN,
+    UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -405,27 +406,103 @@ impl UiCredentialMinter {
     }
 }
 
-/// The connection-bound GUI tokens minted on one control-socket connection.
-/// Dropping it revokes them: the connection loop owns it, so they are revoked
-/// however the loop ends (the peer closed or died, a read failed, a tunnel
-/// took the stream over, or the task was cancelled). Only the tokens' digests
-/// are kept, as in the store itself.
+/// Mints the limit-ingest capability of a session's capture wrapper (Account
+/// Limits Dashboard AL2c, `MintSessionCapability`): `(session_id,
+/// limit_accounts, binding)` to the token, the session listener's URL and,
+/// for a connection-bound token, its lease; or the refusal. `release` ends a
+/// connection-bound token and returns how many remain live; the connection
+/// loop calls it for each lease when the connection closes. `mint` is called
+/// only after [`authorize_ui_credential_peer`] accepted the peer.
+#[derive(Clone)]
+pub struct SessionCapabilityMinter {
+    mint: Arc<SessionMintFn>,
+    release: Arc<SessionReleaseFn>,
+}
+
+/// What [`SessionCapabilityMinter`]'s mint returns: the token, the session
+/// listener's URL, and the lease of a connection-bound token.
+pub struct MintedSessionCapability {
+    /// The token. Never logged.
+    pub token: String,
+    /// `http://127.0.0.1:<port>/api/v1`.
+    pub session_url: String,
+    /// `Some` for a connection-bound token.
+    pub lease: Option<ah_rest_server::sdk_auth::LimitIngestLease>,
+}
+
+/// [`SessionCapabilityMinter`]'s mint.
+type SessionMintFn = dyn Fn(
+        &str,
+        &[String],
+        ah_rest_server::sdk_auth::LimitIngestBinding,
+    ) -> Result<MintedSessionCapability, String>
+    + Send
+    + Sync
+    + 'static;
+/// [`SessionCapabilityMinter`]'s release: lease to the remaining count.
+type SessionReleaseFn =
+    dyn Fn(&ah_rest_server::sdk_auth::LimitIngestLease) -> usize + Send + Sync + 'static;
+
+impl SessionCapabilityMinter {
+    /// A minter over `mint` and `release` (see the type's documentation).
+    pub fn new(
+        mint: impl Fn(
+            &str,
+            &[String],
+            ah_rest_server::sdk_auth::LimitIngestBinding,
+        ) -> Result<MintedSessionCapability, String>
+        + Send
+        + Sync
+        + 'static,
+        release: impl Fn(&ah_rest_server::sdk_auth::LimitIngestLease) -> usize + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            mint: Arc::new(mint),
+            release: Arc::new(release),
+        }
+    }
+}
+
+/// The connection-bound credentials minted on one control-socket connection:
+/// GUI tokens and limit-ingest leases. Dropping it revokes them: the
+/// connection loop owns it, so they are revoked however the loop ends (the
+/// peer closed or died, a read failed, a tunnel took the stream over, or the
+/// task was cancelled). Only the tokens' digests and the leases' ids are
+/// kept, never a token.
 struct ConnectionBoundCredentials {
     minter: Option<UiCredentialMinter>,
     ids: Vec<ah_rest_server::data_auth::UiSecretId>,
+    session_minter: Option<SessionCapabilityMinter>,
+    ingest_leases: Vec<ah_rest_server::sdk_auth::LimitIngestLease>,
 }
 
 impl ConnectionBoundCredentials {
-    fn new(minter: Option<UiCredentialMinter>) -> Self {
+    fn new(
+        minter: Option<UiCredentialMinter>,
+        session_minter: Option<SessionCapabilityMinter>,
+    ) -> Self {
         Self {
             minter,
             ids: Vec::new(),
+            session_minter,
+            ingest_leases: Vec::new(),
         }
     }
 }
 
 impl Drop for ConnectionBoundCredentials {
     fn drop(&mut self) {
+        if let Some(minter) = self.session_minter.as_ref() {
+            for lease in self.ingest_leases.drain(..) {
+                let live = (minter.release)(&lease);
+                tracing::info!(
+                    target: "ah_audit",
+                    event = "session_capability_released",
+                    live,
+                    "released a session limit-ingest capability as its control connection closed"
+                );
+            }
+        }
         let Some(minter) = self.minter.as_ref() else {
             return;
         };
@@ -457,6 +534,7 @@ impl Drop for ConnectionBoundCredentials {
 pub struct ControlPeer {
     peer: ah_ipc::PeerProcess,
     ui_minter: Option<UiCredentialMinter>,
+    session_minter: Option<SessionCapabilityMinter>,
 }
 
 impl ControlPeer {
@@ -465,13 +543,29 @@ impl ControlPeer {
         Self {
             peer: ah_ipc::PeerProcess::unknown(),
             ui_minter: None,
+            session_minter: None,
         }
     }
 
     /// A connection from `peer`, minting UI credentials with `ui_minter` for
     /// a peer that [`authorize_ui_credential_peer`] accepts.
     pub fn new(peer: ah_ipc::PeerProcess, ui_minter: Option<UiCredentialMinter>) -> Self {
-        Self { peer, ui_minter }
+        Self {
+            peer,
+            ui_minter,
+            session_minter: None,
+        }
+    }
+
+    /// Also mint the limit-ingest capability of a session's capture wrapper
+    /// (`MintSessionCapability`, Account Limits Dashboard AL2c) with
+    /// `minter`, for a peer that [`authorize_ui_credential_peer`] accepts.
+    pub fn with_session_capability_minter(
+        mut self,
+        minter: Option<SessionCapabilityMinter>,
+    ) -> Self {
+        self.session_minter = minter;
+        self
     }
 }
 
@@ -511,6 +605,92 @@ pub fn authorize_ui_credential_peer(peer: &ah_ipc::PeerProcess) -> Result<(), St
         ah_ipc::CodeSignatureAttestation::Unknown(reason) => Err(format!(
             "the peer's code signature could not be checked: {reason}"
         )),
+    }
+}
+
+/// The most accounts one `MintSessionCapability` may name: a session's
+/// launch account and its permitted alternates, never a registry dump.
+const MAX_SESSION_CAPABILITY_ACCOUNTS: usize = 64;
+
+/// Answer a `MintSessionCapability` for `control_peer` (Account Limits
+/// Dashboard AL2c). The peer must attest unsandboxed, exactly as for a UI
+/// credential: a sandboxed agent reaches the control socket, and a token
+/// naming accounts of its choosing would let it write their limits. A
+/// connection-bound token's lease is recorded in `bound`, which releases it
+/// when the connection ends.
+fn mint_session_capability(
+    request: &MintSessionCapabilityRequest,
+    control_peer: &ControlPeer,
+    bound: &mut ConnectionBoundCredentials,
+) -> MintSessionCapabilityResponse {
+    let refuse = |reason: String| {
+        warn!(
+            target: "ah_audit",
+            event = "session_capability_refused",
+            reason = %reason,
+            "refused a session limit-ingest capability on the control socket"
+        );
+        MintSessionCapabilityResponse {
+            request_id: request.request_id,
+            ok: false,
+            token: Vec::new(),
+            session_url: Vec::new(),
+            error: reason.into_bytes(),
+        }
+    };
+    let Ok(session_id) = std::str::from_utf8(&request.session_id) else {
+        return refuse("the session id is not UTF-8".to_string());
+    };
+    if request.limit_accounts.is_empty()
+        || request.limit_accounts.len() > MAX_SESSION_CAPABILITY_ACCOUNTS
+    {
+        return refuse(format!(
+            "a session capability names 1 to {MAX_SESSION_CAPABILITY_ACCOUNTS} accounts"
+        ));
+    }
+    let mut accounts = Vec::with_capacity(request.limit_accounts.len());
+    for account in &request.limit_accounts {
+        match std::str::from_utf8(account) {
+            Ok(account) if !account.trim().is_empty() => accounts.push(account.trim().to_string()),
+            _ => return refuse("an account is empty or not UTF-8".to_string()),
+        }
+    }
+    if let Err(reason) = authorize_ui_credential_peer(&control_peer.peer) {
+        return refuse(reason);
+    }
+    let Some(minter) = control_peer.session_minter.as_ref() else {
+        return refuse(
+            "this daemon mints no session capabilities (it has no session listener)".to_string(),
+        );
+    };
+    let binding = if request.bind_to_connection {
+        ah_rest_server::sdk_auth::LimitIngestBinding::Connection
+    } else {
+        ah_rest_server::sdk_auth::LimitIngestBinding::Detached
+    };
+    match (minter.mint)(session_id, &accounts, binding) {
+        Ok(minted) => {
+            if let Some(lease) = minted.lease {
+                bound.ingest_leases.push(lease);
+            }
+            tracing::info!(
+                target: "ah_audit",
+                event = "session_capability_minted",
+                session_id,
+                accounts = ?accounts,
+                bound_to_connection = request.bind_to_connection,
+                peer_pid = ?control_peer.peer.pid(),
+                "minted a session limit-ingest capability on the control socket"
+            );
+            MintSessionCapabilityResponse {
+                request_id: request.request_id,
+                ok: true,
+                token: minted.token.into_bytes(),
+                session_url: minted.session_url.into_bytes(),
+                error: Vec::new(),
+            }
+        }
+        Err(reason) => refuse(reason),
     }
 }
 
@@ -609,7 +789,10 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
     let next_subscription_id = Arc::new(AtomicU64::new(1));
     // Revokes this connection's connection-bound UI tokens when the loop
     // ends, by any path (it is dropped with this function's frame).
-    let mut bound_credentials = ConnectionBoundCredentials::new(control_peer.ui_minter.clone());
+    let mut bound_credentials = ConnectionBoundCredentials::new(
+        control_peer.ui_minter.clone(),
+        control_peer.session_minter.clone(),
+    );
 
     loop {
         let req = match read_request(&mut reader).await {
@@ -629,6 +812,13 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         if let ControlRequest::MintUiCredential(r) = &req {
             let response = mint_ui_credential(r, &control_peer, &mut bound_credentials);
             send(&writer, ControlResponse::MintUiCredential(response)).await;
+            continue;
+        }
+        // Account Limits AL2c: likewise for a capture wrapper's limit-ingest
+        // capability, which only an attested unsandboxed launcher obtains.
+        if let ControlRequest::MintSessionCapability(r) = &req {
+            let response = mint_session_capability(r, &control_peer, &mut bound_credentials);
+            send(&writer, ControlResponse::MintSessionCapability(response)).await;
             continue;
         }
 
@@ -1265,6 +1455,20 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             )
             .await;
         }
+        ControlRequest::MintSessionCapability(r) => {
+            // Answered by the connection loop, which knows the peer.
+            send(
+                &writer,
+                ControlResponse::MintSessionCapability(MintSessionCapabilityResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    token: Vec::new(),
+                    session_url: Vec::new(),
+                    error: b"session capabilities are minted only by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
         ControlRequest::ReconcileFleet(r) => {
             // Fleet Connect M2 (Auto-Daemonization.md §_Automatic fleet
             // enrollment_ step 2). The reconciler itself lives in `ah-cli`;
@@ -1367,7 +1571,7 @@ mod ui_credential_tests {
     }
 
     fn no_bound() -> ConnectionBoundCredentials {
-        ConnectionBoundCredentials::new(None)
+        ConnectionBoundCredentials::new(None, None)
     }
 
     #[cfg(target_os = "linux")]
@@ -1573,7 +1777,7 @@ mod ui_credential_tests {
     /// The task manager of the connection-binding tests. A `MintUiCredential`
     /// is answered by the connection loop and never reaches it.
     #[cfg(target_os = "linux")]
-    struct NoTaskManager;
+    pub(super) struct NoTaskManager;
 
     #[async_trait::async_trait]
     #[cfg(target_os = "linux")]
@@ -1629,5 +1833,200 @@ mod ui_credential_tests {
         ) -> Vec<ah_core::task_manager::TaskLaunchCommand> {
             Vec::new()
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod session_capability_tests {
+    //! Account Limits Dashboard AL2c: the control socket mints a capture
+    //! wrapper's limit-ingest capability only for an attested unsandboxed
+    //! peer, only with a minter, and only for one to 64 named accounts; a
+    //! connection-bound one dies with the connection that minted it. The
+    //! minter is the daemon's wiring (`ah-cli`'s
+    //! `session_capability_minter_for`) over a real issuer, repeated because
+    //! `ah-server` cannot depend on `ah-cli`, so the minted token is checked
+    //! as the session listener checks it. The real daemon end to end is
+    //! `crates/ah-cli/tests/account_limits_capture_launch.rs`.
+    use super::*;
+    use ah_rest_server::sdk_auth::SdkTokenIssuer;
+
+    const SESSION_URL: &str = "http://127.0.0.1:41733/api/v1";
+
+    fn minter(issuer: Arc<SdkTokenIssuer>) -> SessionCapabilityMinter {
+        let releaser = Arc::clone(&issuer);
+        SessionCapabilityMinter::new(
+            move |session_id, accounts, binding| {
+                let grant = issuer
+                    .mint_limit_ingest_token(session_id, accounts, binding)
+                    .map_err(|error| error.to_string())?;
+                Ok(MintedSessionCapability {
+                    token: grant.token,
+                    session_url: SESSION_URL.to_string(),
+                    lease: grant.lease,
+                })
+            },
+            move |lease| releaser.release_limit_ingest_lease(lease),
+        )
+    }
+
+    fn request(accounts: &[&str], bind_to_connection: bool) -> MintSessionCapabilityRequest {
+        MintSessionCapabilityRequest {
+            request_id: 5,
+            session_id: b"agent-start-al2c-fixture".to_vec(),
+            limit_accounts: accounts.iter().map(|account| account.as_bytes().to_vec()).collect(),
+            bind_to_connection,
+        }
+    }
+
+    fn no_bound() -> ConnectionBoundCredentials {
+        ConnectionBoundCredentials::new(None, None)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_attested_peer_gets_a_token_naming_only_its_accounts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let _client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let issuer = Arc::new(SdkTokenIssuer::new_ephemeral());
+        let control_peer = ControlPeer::new(ah_ipc::PeerProcess::of_unix_stream(&server), None)
+            .with_session_capability_minter(Some(minter(Arc::clone(&issuer))));
+
+        let mut bound = no_bound();
+        let minted = mint_session_capability(
+            &request(&["claude:work-fixture"], false),
+            &control_peer,
+            &mut bound,
+        );
+        assert!(minted.ok, "{minted:?}");
+        assert_eq!(minted.request_id, 5);
+        assert_eq!(minted.session_url, SESSION_URL.as_bytes().to_vec());
+        assert!(
+            bound.ingest_leases.is_empty(),
+            "a detached token has no lease to release"
+        );
+        let claims = issuer
+            .validate_session_capability(std::str::from_utf8(&minted.token).expect("utf-8"))
+            .expect("the session listener accepts it");
+        assert_eq!(claims.sid, "agent-start-al2c-fixture");
+        assert_eq!(
+            claims.limit_accounts,
+            vec!["claude:work-fixture".to_string()]
+        );
+        assert!(claims.sources.is_empty(), "it grants no data source");
+        assert!(claims.jti.is_none());
+
+        for refused in [
+            request(&[], false),
+            request(&["  "], true),
+            request(
+                &vec!["claude:work-fixture"; MAX_SESSION_CAPABILITY_ACCOUNTS + 1],
+                true,
+            ),
+        ] {
+            let reply = mint_session_capability(&refused, &control_peer, &mut bound);
+            assert!(!reply.ok && reply.token.is_empty(), "{reply:?}");
+        }
+        assert!(bound.ingest_leases.is_empty(), "a refusal leases nothing");
+
+        let without_minter = ControlPeer::new(ah_ipc::PeerProcess::of_unix_stream(&server), None);
+        let reply = mint_session_capability(
+            &request(&["claude:work-fixture"], true),
+            &without_minter,
+            &mut bound,
+        );
+        assert!(!reply.ok && reply.token.is_empty());
+    }
+
+    /// A peer the kernel did not describe gets nothing, even with a minter,
+    /// and leases nothing.
+    #[tokio::test]
+    async fn an_unattested_peer_gets_no_session_capability() {
+        let issuer = Arc::new(SdkTokenIssuer::new_ephemeral());
+        let control_peer = ControlPeer::new(ah_ipc::PeerProcess::unknown(), None)
+            .with_session_capability_minter(Some(minter(issuer)));
+        let mut bound = no_bound();
+        let reply = mint_session_capability(
+            &request(&["claude:work-fixture"], true),
+            &control_peer,
+            &mut bound,
+        );
+        assert!(!reply.ok, "{reply:?}");
+        assert!(reply.token.is_empty());
+        assert!(bound.ingest_leases.is_empty());
+    }
+
+    /// The launcher's lifetime is the token's: a connection-bound
+    /// limit-ingest token minted through the real connection loop validates
+    /// while the connection is open and nowhere once it closes (the launcher
+    /// exited or died), while a detached one minted on the same connection
+    /// keeps working until it expires.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_bound_ingest_token_dies_with_its_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&path).expect("bind");
+        let issuer = Arc::new(SdkTokenIssuer::new_ephemeral());
+
+        let client = tokio::net::UnixStream::connect(&path).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let control_peer = ControlPeer::new(ah_ipc::PeerProcess::of_unix_stream(&server), None)
+            .with_session_capability_minter(Some(minter(Arc::clone(&issuer))));
+        let served = tokio::spawn(serve_daemon_control_socket(
+            Arc::new(super::ui_credential_tests::NoTaskManager),
+            server,
+            None,
+            None,
+            None,
+            control_peer,
+        ));
+        let mut client: BoxedIpcStream = Box::new(client);
+        let accounts = ["claude:work-fixture".to_string()];
+        let bound = crate::rpc::client::request_session_capability_on_stream(
+            &mut client,
+            "agent-start-al2c-fixture",
+            &accounts,
+            true,
+        )
+        .await
+        .expect("the daemon mints for this process");
+        let detached = crate::rpc::client::request_session_capability_on_stream(
+            &mut client,
+            "agent-start-al2c-fixture",
+            &accounts,
+            false,
+        )
+        .await
+        .expect("the daemon mints for this process");
+        assert_eq!(bound.session_url, SESSION_URL);
+        assert!(
+            issuer.validate_session_capability(&bound.token).is_ok(),
+            "live while the connection is open"
+        );
+
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(10), served)
+            .await
+            .expect("the loop ends when the peer closes")
+            .expect("join")
+            .expect("the loop ends cleanly");
+        let refusal = issuer
+            .validate_session_capability(&bound.token)
+            .expect_err("revoked when the connection closed");
+        assert!(
+            refusal.to_string().contains("launch has ended"),
+            "{refusal}"
+        );
+        let claims = issuer
+            .validate_session_capability(&detached.token)
+            .expect("a detached token outlives the connection");
+        let lifetime = claims.exp as i64 - chrono::Utc::now().timestamp();
+        assert!(
+            lifetime <= ah_rest_server::sdk_auth::LIMIT_INGEST_DETACHED_TTL_SECS,
+            "a detached token expires within a day: {lifetime} s"
+        );
     }
 }

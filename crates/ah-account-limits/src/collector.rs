@@ -27,6 +27,7 @@ use async_trait::async_trait;
 use crate::model::{
     CredentialFacts, CredentialKindFact, LimitProvider, LimitSource, WindowKind, WindowObservation,
 };
+use crate::variants::VariantError;
 
 /// A collector's stable id, the `collector` column of
 /// `account_limit_collector_state` (`anthropic.oauth_usage`, …).
@@ -48,30 +49,46 @@ impl fmt::Display for CollectorId {
 
 /// A collector's cost rank (spec § Collectors). A more expensive collector
 /// runs only when no cheaper one has produced a fresh observation of the
-/// account. Ranks 1 and 3 are passive (they record whatever traffic or
-/// output passes) and are never scheduled; they are listed so that the order
-/// is the spec's.
+/// account. The passive collectors (the proxy's recording, an agent's printed
+/// limit messages) record whatever traffic or output passes and are never
+/// scheduled; they are listed so that the order is the spec's. The variants'
+/// order is the cost order (`Ord`); [`CollectorRank::number`] is the spec's
+/// rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CollectorRank {
     /// Rank 1: the proxy's header and body recording.
-    Passive = 1,
+    Passive,
     /// Rank 2: one small authenticated HTTPS call to a provider usage API.
-    ProviderApi = 2,
-    /// Rank 3: an agent's printed limit message.
-    AgentOutput = 3,
+    ProviderApi,
+    /// Rank 3, passive: an agent's printed limit message.
+    AgentOutput,
+    /// Rank 3, active: a headless agent process reading its own usage screen
+    /// (milestone AL19).
+    AgentScreen,
     /// Rank 4: a headless browser session on the account's profile.
-    BrowserPage = 4,
+    BrowserPage,
 }
 
 impl CollectorRank {
     /// The rank's spelling in `credentials.account-limits.collectors`
-    /// (`provider_api`, `browser_page`), for the scheduled ranks; `None` for
-    /// the passive ranks, which no configuration turns off.
+    /// (`provider_api`, `agent_screen`, `browser_page`), for the scheduled
+    /// ranks; `None` for the passive ranks, which no configuration turns off.
     pub fn config_name(self) -> Option<&'static str> {
         match self {
             CollectorRank::ProviderApi => Some("provider_api"),
+            CollectorRank::AgentScreen => Some("agent_screen"),
             CollectorRank::BrowserPage => Some("browser_page"),
             CollectorRank::Passive | CollectorRank::AgentOutput => None,
+        }
+    }
+
+    /// The spec's rank number (1-4).
+    pub fn number(self) -> u8 {
+        match self {
+            CollectorRank::Passive => 1,
+            CollectorRank::ProviderApi => 2,
+            CollectorRank::AgentOutput | CollectorRank::AgentScreen => 3,
+            CollectorRank::BrowserPage => 4,
         }
     }
 
@@ -80,7 +97,7 @@ impl CollectorRank {
         match self {
             CollectorRank::Passive => LimitSource::ProxyHeader,
             CollectorRank::ProviderApi => LimitSource::ProviderApi,
-            CollectorRank::AgentOutput => LimitSource::AgentOutput,
+            CollectorRank::AgentOutput | CollectorRank::AgentScreen => LimitSource::AgentOutput,
             CollectorRank::BrowserPage => LimitSource::BrowserPage,
         }
     }
@@ -154,6 +171,25 @@ pub struct AccountRef {
     /// states it. A collector does not use an expired rotating credential
     /// ([`CollectError::CredentialExpiredAwaitingAgentRefresh`]).
     pub access_expires_at_ms: Option<i64>,
+    /// The OAuth scopes the stored access credential was granted, when the
+    /// credential states them (Claude Code's `claudeAiOauth.scopes`); `None`
+    /// when it does not. A collector whose endpoint requires a scope does not
+    /// call with a credential known to lack it.
+    pub oauth_scopes: Option<Vec<String>>,
+    /// The Google Cloud project a Gemini CLI login is configured to use
+    /// (Gemini CLI reads it from `GOOGLE_CLOUD_PROJECT` or
+    /// `GOOGLE_CLOUD_PROJECT_ID`), when the stored credential states one;
+    /// `None` otherwise. An identifier, not a credential: the Code Assist
+    /// collector names it in `loadCodeAssist` and falls back to it when the
+    /// service names no project of its own.
+    pub google_cloud_project: Option<String>,
+    /// The Agent Harbor browser profile the registry names for the account
+    /// (`accounts.toml` `browser_profile`), when it names one: the profile
+    /// the rank-4 browser collector reads the provider's usage page in
+    /// (milestone AL13). A profile name, not a credential: the session lives
+    /// in that profile, enrolled by Agent Harbor itself, and never leaves
+    /// it.
+    pub browser_profile: Option<String>,
 }
 
 impl AccountRef {
@@ -169,6 +205,14 @@ impl AccountRef {
     /// Whether the access credential has expired at `now_ms`.
     pub fn access_expired(&self, now_ms: i64) -> bool {
         self.access_expires_at_ms.is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
+    }
+
+    /// Whether the access credential is known to lack the OAuth `scope`:
+    /// false when the credential states no scopes (nothing is known).
+    pub fn lacks_oauth_scope(&self, scope: &str) -> bool {
+        self.oauth_scopes
+            .as_ref()
+            .is_some_and(|scopes| !scopes.iter().any(|granted| granted == scope))
     }
 }
 
@@ -191,6 +235,11 @@ pub struct CollectedLimits {
     /// A throttling hint the provider sent with a successful answer
     /// (`Retry-After`): no call before it has passed.
     pub retry_after: Option<Duration>,
+    /// The id of the known variant the answer was read through (spec
+    /// § Collector health, "Variant recognition", rule 6), stored as the
+    /// collector's `last_variant`; `None` when nothing was parsed (a page
+    /// with no limit source).
+    pub variant: Option<&'static str>,
 }
 
 /// Why a collection produced nothing (spec § Collectors). The provider
@@ -200,7 +249,8 @@ pub enum CollectError {
     /// The account is signed out (a login page, or no session).
     #[error("the account is signed out")]
     SignedOut,
-    /// The provider refused the credential (401/403, or revoked).
+    /// The provider refused the credential (a 401, or revoked). A usage
+    /// endpoint's 403 is [`CollectError::NoUsageScope`] instead.
     #[error("the provider refused the account's credential")]
     Invalid,
     /// The provider throttled the call (429, or a `Retry-After`).
@@ -209,16 +259,33 @@ pub enum CollectError {
         /// How long the provider asked to wait, when it said.
         retry_after: Option<Duration>,
     },
-    /// The response no longer has the shape the parser knows (the existing
-    /// `USAGE_DOM_DRIFT` generalized).
-    #[error("the {surface} response does not have the known shape")]
+    /// The response no longer has a shape the parser knows (the existing
+    /// `USAGE_DOM_DRIFT` generalized; spec § Collector health, "Variant
+    /// recognition"): no known variant matched, or the recognised one did
+    /// not parse in full. Built by [`CollectError::drift`] or
+    /// [`CollectError::unknown_variant`]; identifiers only.
+    #[error(
+        "the {surface} response does not have a known shape ({error_class}, variant {variant})"
+    )]
     Drift {
         /// The collector id or page that drifted.
         surface: &'static str,
+        /// The recognised variant's id, or `unknown`
+        /// ([`crate::variants::UNKNOWN_VARIANT`]).
+        variant: &'static str,
+        /// `unknown_variant`, or the failed parse's field class
+        /// (`missing_field`, `type_mismatch`, `out_of_range`).
+        error_class: &'static str,
     },
     /// The collector does not support this account.
     #[error("the collector does not support this account")]
     Unsupported,
+    /// The provider answered that the credential may not read this endpoint
+    /// (a 403: the credential lacks the scope the endpoint requires). Not a
+    /// verdict on the credential, which may still be valid for inference:
+    /// it is never recorded as invalid or signed out.
+    #[error("the account's credential may not read this collector's endpoint")]
+    NoUsageScope,
     /// The stored access token has expired and only its agent may refresh it
     /// (spec § Rank 2: a collector never refreshes a rotating credential).
     #[error("the stored access credential has expired; its agent refreshes it")]
@@ -233,6 +300,27 @@ pub enum CollectError {
 }
 
 impl CollectError {
+    /// The drift of `surface` that `error` describes.
+    pub fn drift(surface: &'static str, error: &VariantError) -> Self {
+        CollectError::Drift {
+            surface,
+            variant: error.variant(),
+            error_class: error.error_class(),
+        }
+    }
+
+    /// A drift of `surface` that no known variant matched: an answer that is
+    /// not a usage body at all (a redirect, an oversized body, a capture of
+    /// no known form).
+    pub fn unknown_variant(surface: &'static str) -> Self {
+        CollectError::drift(
+            surface,
+            &VariantError::UnknownVariant {
+                matched: Vec::new(),
+            },
+        )
+    }
+
     /// The typed code stored as `last_error_code`, never a body.
     pub fn code(&self) -> &'static str {
         match self {
@@ -241,12 +329,27 @@ impl CollectError {
             CollectError::Throttled { .. } => "throttled",
             CollectError::Drift { .. } => "drift",
             CollectError::Unsupported => "unsupported",
+            CollectError::NoUsageScope => "no_usage_scope",
             CollectError::CredentialExpiredAwaitingAgentRefresh => {
                 "credential_expired_awaiting_agent_refresh"
             }
             CollectError::Transport { code } => code,
         }
     }
+}
+
+/// A request a collection refused locally instead of sending it to the
+/// provider (spec § Rank 3, active, "No model quota"): its host, its path
+/// template (`crate::screens::request_path_template`, no query string) and
+/// how often. Never a body, a header or a query.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct RefusedRequest {
+    /// The origin host.
+    pub host: String,
+    /// The path template.
+    pub path: String,
+    /// How many requests to it were refused.
+    pub count: u64,
 }
 
 /// One active collector (spec § Collectors).
@@ -265,6 +368,17 @@ pub trait AccountLimitCollector: Send + Sync {
     /// in-flight call and a bounded rate per host and device.
     fn host(&self, account: &AccountRef) -> String;
 
+    /// How many requests one collection of `account` sends to [`Self::host`]
+    /// at most. The per-host cap bounds *calls* to a provider host (spec §
+    /// Refresh scheduler, "at most 6 calls per minute per host"), so the
+    /// scheduler takes this many of the host's slots for one collection. The
+    /// default is one; a collector whose collection is several requests
+    /// (Code Assist's `loadCodeAssist` then `retrieveUserQuota`) says so.
+    fn calls_per_collection(&self, account: &AccountRef) -> usize {
+        let _ = account;
+        1
+    }
+
     /// The account-wide windows a collection of `account` produces, as
     /// `(kind, scope)`. When a fresh rank-1 observation of each already
     /// exists the scheduler skips the call (spec § Refresh scheduler, rule
@@ -272,6 +386,24 @@ pub trait AccountLimitCollector: Send + Sync {
     fn expected_windows(&self, account: &AccountRef) -> Vec<(WindowKind, String)> {
         let _ = account;
         Vec::new()
+    }
+
+    /// The least time between two collections of one account, whatever the
+    /// adaptive interval or a manual refresh asks for; `None` (the default)
+    /// for none. The agent-screen collector waits 15 minutes (spec § Rank 3,
+    /// active, "Paced"); the scheduler applies it with its injected clock.
+    fn min_spacing(&self) -> Option<Duration> {
+        None
+    }
+
+    /// The requests the last collection of `account` had refused locally
+    /// (collection mode's default-deny), by host and path template, or
+    /// `None` when this collector reports none (the default). The scheduler
+    /// asks after every collection, whatever its outcome, and stores the
+    /// answer as the collector's `refused_requests`.
+    fn take_refused_requests(&self, account: &AccountRef) -> Option<Vec<RefusedRequest>> {
+        let _ = account;
+        None
     }
 
     /// Collect `account`'s limits. Never logs in, never prompts, never opens
@@ -306,6 +438,9 @@ mod tests {
             credential_kind: Some(CredentialKindFact::RotatingToken),
             headers,
             access_expires_at_ms: Some(1_000),
+            oauth_scopes: None,
+            google_cloud_project: None,
+            browser_profile: None,
         };
         let printed = format!("{account:?}");
         assert!(
@@ -315,6 +450,16 @@ mod tests {
         assert!(printed.contains("authorization: <redacted>"));
         assert!(account.access_expired(1_000));
         assert!(!account.access_expired(999));
+        assert!(
+            !account.lacks_oauth_scope("user:profile"),
+            "no stated scopes: nothing is known"
+        );
+        let scoped = AccountRef {
+            oauth_scopes: Some(vec!["user:inference".into()]),
+            ..account
+        };
+        assert!(scoped.lacks_oauth_scope("user:profile"));
+        assert!(!scoped.lacks_oauth_scope("user:inference"));
     }
 
     /// Every error's code is a fixed identifier.
@@ -331,6 +476,28 @@ mod tests {
         assert_eq!(
             CollectError::CredentialExpiredAwaitingAgentRefresh.code(),
             "credential_expired_awaiting_agent_refresh"
+        );
+        assert_eq!(CollectError::NoUsageScope.code(), "no_usage_scope");
+        // A drift names the variant and the class, never anything read.
+        assert_eq!(
+            CollectError::unknown_variant("anthropic.oauth_usage"),
+            CollectError::Drift {
+                surface: "anthropic.oauth_usage",
+                variant: "unknown",
+                error_class: "unknown_variant",
+            }
+        );
+        let parse = CollectError::drift(
+            "openrouter.key",
+            &VariantError::Parse {
+                variant: "v1",
+                class: crate::variants::FieldClass::MissingField,
+            },
+        );
+        assert_eq!(parse.code(), "drift");
+        assert_eq!(
+            parse.to_string(),
+            "the openrouter.key response does not have a known shape (missing_field, variant v1)"
         );
     }
 }

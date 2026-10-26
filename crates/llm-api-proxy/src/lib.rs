@@ -7,6 +7,7 @@ pub mod account_limits;
 pub mod anti_halting;
 pub mod backends;
 pub mod browser_backend;
+pub mod collection_mode;
 pub mod compaction;
 pub mod config;
 pub mod converters;
@@ -19,6 +20,7 @@ pub mod converters;
 #[cfg(unix)]
 pub mod credential_broker;
 pub mod cursor_proto;
+pub mod device_ca;
 pub mod error;
 pub mod expected_events;
 pub mod metrics;
@@ -29,6 +31,7 @@ pub mod monitor_bootstrap;
 pub mod notification_injection;
 pub mod notification_socket;
 pub mod openai_responses_types;
+pub mod overload;
 pub mod pattern_backstop;
 pub mod proxy;
 /// RAR5: the wait-out policy, client hold limits, session binding and the

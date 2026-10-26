@@ -119,6 +119,7 @@ pub async fn append_recording(
 ) -> Result<Json<RecordingAppendResponse>, Response> {
     authorize_recording_upload(
         &state.db,
+        &tenant_ctx,
         upload_auth.as_ref().map(|Extension(auth)| auth),
         &session_id,
     )
@@ -300,6 +301,7 @@ pub async fn finalize_recording(
 ) -> Result<Json<RecordingFinalizeResponse>, Response> {
     authorize_recording_upload(
         &state.db,
+        &tenant_ctx,
         upload_auth.as_ref().map(|Extension(auth)| auth),
         &session_id,
     )

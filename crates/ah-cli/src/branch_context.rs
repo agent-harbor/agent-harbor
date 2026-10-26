@@ -1001,26 +1001,12 @@ pub fn inherited_branch_view() -> Option<BranchView> {
 ///
 /// A signal death is re-raised on ourselves rather than turned into an exit
 /// code, so the caller's shell reports "Terminated"/"Killed" for a command run
-/// through `ah branch exec` exactly as it would for the command run directly.
-#[cfg(unix)]
+/// through `ah branch exec` exactly as it would for the command run directly
+/// — a core-dumping signal too, without a core dump of this process's own.
+/// The one rule every Agent Harbor launcher that stands in for its command
+/// ends by: `crate::agent::launch_wait::exit_like`.
 pub fn exit_like(status: std::process::ExitStatus) -> ! {
-    use std::os::unix::process::ExitStatusExt;
-
-    if let Some(signal) = status.signal() {
-        // Restore the default disposition first: re-raising a signal we are
-        // ignoring or handling would not kill us, and we would then report a
-        // success we did not have.
-        unsafe {
-            libc::signal(signal, libc::SIG_DFL);
-            libc::raise(signal);
-        }
-    }
-    std::process::exit(status.code().unwrap_or(1))
-}
-
-#[cfg(not(unix))]
-pub fn exit_like(status: std::process::ExitStatus) -> ! {
-    std::process::exit(status.code().unwrap_or(1))
+    crate::agent::launch_wait::exit_like(status)
 }
 
 /// Run `argv` inside the branch at the recorded provider cwd and never come back.
@@ -1132,8 +1118,10 @@ impl std::error::Error for SpawnFailure {
 }
 
 /// Run the launcher that called this — the running `ah`, with this process's
-/// own arguments — inside the path-preserving view of a branch, and return its
-/// exit status.
+/// own arguments — inside the path-preserving view of a branch, and return how
+/// it ended: its exit status, and the stop signal this process received before
+/// it ended, which the caller settles a session row it registered by
+/// (`crate::agent::launch_wait::RerunOutcome`).
 ///
 /// This is how `ah <agent> --branch` (and an agent launch whose prepared
 /// workspace is a clone) puts the *whole* launch inside the view: the re-run
@@ -1160,13 +1148,13 @@ impl std::error::Error for SpawnFailure {
 /// launch is not started at all and is reported as killed by that signal, and
 /// one that arrives after the agent exited cuts the leftovers' `SIGTERM` grace
 /// short instead of killing this process.
-pub async fn reexec_in_bound_view(
+pub(crate) async fn reexec_in_bound_view(
     branch_id: &str,
     exec_path: &Path,
     source_path: &Path,
     args: Vec<OsString>,
     hold: &TerminationHold,
-) -> Result<std::process::ExitStatus> {
+) -> Result<crate::agent::launch_wait::RerunOutcome> {
     let mut argv: Vec<OsString> = vec![OsString::from("/proc/self/exe")];
     argv.extend(args);
     // The re-run is started to die with this process, but it `exec`s the agent
@@ -1190,7 +1178,10 @@ pub async fn reexec_in_bound_view(
                 signal,
                 "termination requested before the branch view started"
             );
-            return Ok(std::os::unix::process::ExitStatusExt::from_raw(signal));
+            return Ok(crate::agent::launch_wait::RerunOutcome {
+                status: std::os::unix::process::ExitStatusExt::from_raw(signal),
+                stop_signal: Some(signal),
+            });
         }
         let leftovers = leftovers::SessionLeftovers::adopt();
         let status = run_in_bound_view(
@@ -1211,6 +1202,15 @@ pub async fn reexec_in_bound_view(
             },
         )
         .await;
+        // Whether this process was told to stop before the session ended: a
+        // signal received while `sandbox-core` forwarded it to the re-run
+        // (`termination_signal_received_while_forwarding`; the re-run's own
+        // status does not say so — an agent that traps `SIGTERM` exits with a
+        // code of its own), else one the hold recorded before the forwarding
+        // started or after it ended. Read now, before the leftovers' teardown,
+        // during which a signal only makes the teardown hurry.
+        let stop_signal = sandbox_core::process::termination_signal_received_while_forwarding()
+            .or_else(|| hold.requested());
         let remaining = leftovers.stop(hold).await;
         if !remaining.is_empty() {
             // A user-facing report (`specs/Logging-Guidelines.md`, "CLI user
@@ -1223,7 +1223,10 @@ pub async fn reexec_in_bound_view(
                 );
             }
         }
-        status
+        status.map(|status| crate::agent::launch_wait::RerunOutcome {
+            status,
+            stop_signal,
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1237,6 +1240,10 @@ pub async fn reexec_in_bound_view(
             &mut |_| {},
         )
         .await
+        .map(|status| crate::agent::launch_wait::RerunOutcome {
+            status,
+            stop_signal: None,
+        })
     }
 }
 
@@ -1414,6 +1421,7 @@ mod tests {
     /// the two path spellings carry the same value, which is what keeps every
     /// pre-existing `AH_BRANCH_EXEC_PATH` reader correct.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_env_exports_spec_names_and_legacy_aliases() {
         let exec = Path::new("/tmp/ah-zfs-clones/clone/repo");
         let ctx = BranchContext::at_provider_path("branch-1", exec, "zfs", Some("task-42"));
@@ -1437,6 +1445,7 @@ mod tests {
     /// clone. A snapshot resolves the provider path, so conflating them would
     /// snapshot the branch's parent dataset.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_env_separates_visible_and_provider_paths_in_a_bound_view() {
         let exec = Path::new("/tmp/ah-zfs-clones/clone/repo");
         let source = Path::new("/srv/repo");
@@ -1470,6 +1479,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_launcher_attaching_to_a_branch_works_at_the_visible_path() {
         let bound = BranchView::BoundOverSourcePath {
             exec_path: PathBuf::from("/tmp/ah-zfs-clones/clone/repo"),
@@ -1520,6 +1530,7 @@ mod tests {
     /// `mountinfo` is parsed by field position, with its octal escapes undone,
     /// so a mount point with a space in it is still the right path.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mountinfo_is_parsed_with_escapes_and_optional_fields() {
         let text = "\
 36 1 0:30 / / rw,relatime shared:1 - zfs zfs_root/root rw,xattr
@@ -1545,6 +1556,7 @@ garbage line without separator
     /// @tag ah-cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_zfs_clone_is_bound_over_the_whole_source_dataset() {
         let binding = plan_view_binding(
             Path::new("/tmp/ah-zfs-clones/clone/u/m/dev/runquota"),
@@ -1569,6 +1581,7 @@ garbage line without separator
     /// inside (or containing) the repository is ever carried: the repository is
     /// exactly what the branch replaces.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_live_paths_are_carried_only_outside_the_repository() {
         let live = [
             PathBuf::from("/home/u/.agent-harbor"),
@@ -1599,6 +1612,7 @@ garbage line without separator
     /// is neither in the clone nor carriable without sending the command's
     /// writes to the host. The view is refused, naming the mount.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_mount_inside_the_repository_refuses_the_view() {
         let mut mounts = zfs_home_host();
         mounts.push(mount(
@@ -1633,6 +1647,7 @@ garbage line without separator
     /// @tag unit
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_non_utf8_mount_point_is_kept_exactly_and_refused_not_dropped() {
         use std::os::unix::ffi::OsStrExt;
         let mut text = b"94 36 0:51 / /home rw shared:40 - zfs zfs_root/root/home rw\n\
@@ -1686,6 +1701,7 @@ garbage line without separator
     /// @tag ah-cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_rw_paths_keep_persisting_to_the_host() {
         let exec = Path::new("/tmp/ah-zfs-clones/clone/u/m/dev/runquota");
         let source = Path::new("/home/u/m/dev/runquota");
@@ -1736,6 +1752,7 @@ garbage line without separator
     /// @tag unit
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_branch_at_its_provider_path_is_confirmed_by_fingerprint_not_name() {
         let root = tempfile::TempDir::new().expect("temp root");
         let working_copy = root.path().join("worktree");
@@ -1779,6 +1796,7 @@ garbage line without separator
     /// mounted at `/` cannot be bound over in place, and a working copy that is
     /// a bind of a subtree exposes no dataset root.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_only_a_dataset_clone_widens_the_bind() {
         let narrow = |exec: &str, source: &str, mounts: &[MountEntry]| {
             let binding = plan_view_binding(Path::new(exec), Path::new(source), mounts, &[], &[])
@@ -1815,6 +1833,7 @@ garbage line without separator
     /// different directories are outside (the visible path is the source), and
     /// a provider path this process cannot see is unverifiable — never assumed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_view_presence_compares_inodes_not_names() {
         let root = tempfile::TempDir::new().expect("temp root");
         let source = root.path().join("source");
@@ -1851,6 +1870,7 @@ garbage line without separator
     /// switch snapshotting *off* rather than say "unknown". It is removed, as is
     /// any other unrecognized value.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_env_clears_snapshot_provider_for_non_spec_providers() {
         for provider in ["none", "disable", "pending", "weird"] {
             let ctx = BranchContext::at_provider_path("branch-1", Path::new("/w"), provider, None);
@@ -1869,6 +1889,7 @@ garbage line without separator
     /// variables are *removed* — an inherited path from an outer branch would
     /// otherwise point the hook at the wrong workspace.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_env_pre_create_has_no_path() {
         let ctx = BranchContext::before_allocation("branch-1", None);
         let env = branch_env(&ctx);
@@ -1880,6 +1901,7 @@ garbage line without separator
 
     /// Shell conventions, so `ah branch exec` and `sh -c` agree.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_spawn_errors_map_to_shell_codes() {
         use std::io::{Error, ErrorKind};
         assert_eq!(
@@ -1900,6 +1922,7 @@ garbage line without separator
     /// Linux; a worktree never does, because a worktree's `.git` file points back
     /// into the very repository the bind would cover.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_plans_a_bound_view_only_where_it_is_correct() {
         let source = tempfile::TempDir::new().expect("temp source repo");
         let source_path = source.path();
@@ -1966,8 +1989,9 @@ garbage line without separator
     /// @tag unit
     #[cfg(target_os = "linux")]
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     fn test_every_ah_store_in_the_default_layout_is_carried_across_a_home_view() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let base = tempfile::TempDir::new().expect("base");
         let dataset = base.path().canonicalize().expect("canonical base");
         let home = dataset.join("home");

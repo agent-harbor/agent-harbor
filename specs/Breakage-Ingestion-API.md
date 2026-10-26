@@ -1,11 +1,20 @@
-<!-- cspell:ignore SvqdetaN Svqdeta xQwErTy speUIDYP aeiouy ahbr Sybil pseudonymity pseudonymously unlinkable triager triagers reidentify allowlisted HMAC hmac previewable refusable hosters -->
+<!-- cspell:ignore SvqdetaN Svqdeta xQwErTy speUIDYP aeiouy ahbr Sybil pseudonymity pseudonymously unlinkable triager triagers reidentify allowlisted HMAC hmac previewable refusable hosters SQLSTATE -->
 
 # Breakage Ingestion API
 
 > **Status:** ✓ Implemented: the report contract in
 > `crates/ah-breakage-report` (BI1: closed types, registry, validator,
 > detectors; BI1b: field path builder, event builder, fingerprint, hourly
-> aggregation) | ☐ Planned: BI2-BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
+> aggregation); the ingest service in `platform/crates/ah-breakage-ingest`
+> (BI2: registration, authentication, storage, grouping; BI2b: the ingest
+> rate limits and the `ah-auth` keyed limiter); BI3 (the operator triage
+> REST and the `ah-breakage-triage` CLI); BI4 (retention, epoch key
+> destruction, the regression rule, metrics); BI5 (the client runtime behind
+> the `client` feature); BI5b (the daemon's outbox routes and
+> `ah breakage-reports`, implemented and reviewed on `agents` @ `88eb4d8e0`;
+> its test binaries pass there); BI6 (the admin WebUI triage page,
+> implemented, reviewed and landed as platform `agents` @ `50a7ef9`, pinned
+> here) | ☐ Planned: BI7. Milestones BI1-BI7 (with BI1b, BI2b, BI5b) in
 > [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The code
 > this spec builds on was read on `agents` @ `e500fafa8` (`agent-harbor`) and
@@ -78,19 +87,21 @@ It has four parts:
 
 ## Implementation Status
 
-| Component                                                              | Status | Notes                                                                     |
-| ---------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------- |
-| Report contract: types, registry, validator, detectors                 | ✓      | BI1: `crates/ah-breakage-report` (see [Implementation](#implementation))  |
-| Field path builder, fingerprint and aggregation (`ah-breakage-report`) | ✓      | BI1b: `crates/ah-breakage-report` (see [Implementation](#implementation)) |
-| Ingest service: registration, ingest, storage, grouping                | ☐      | BI2                                                                       |
-| Ingest rate limits (`ah-auth` keyed limiter)                           | ☐      | BI2b                                                                      |
-| Operator triage REST and the triage CLI                                | ☐      | BI3                                                                       |
-| Retention jobs, regression reopening and service metrics               | ☐      | BI4                                                                       |
-| Client runtime: configuration, consent gate, outbox, sender, local log | ☐      | BI5                                                                       |
-| Daemon outbox route and `ah breakage-reports`                          | ☐      | BI5b                                                                      |
-| Admin WebUI triage page                                                | ☐      | BI6                                                                       |
-| End-to-end check and production deployment                             | ☐      | BI7                                                                       |
-| Account limits wiring (owned by the account limits campaign)           | ☐      | AL22                                                                      |
+| Component                                                              | Status | Notes                                                                                                                    |
+| ---------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------ |
+| Report contract: types, registry, validator, detectors                 | ✓      | BI1: `crates/ah-breakage-report` (see [Implementation](#implementation))                                                 |
+| Field path builder, fingerprint and aggregation (`ah-breakage-report`) | ✓      | BI1b: `crates/ah-breakage-report` (see [Implementation](#implementation))                                                |
+| Ingest service: registration, ingest, storage, grouping                | ✓      | BI2: `platform/crates/ah-breakage-ingest` (see [Implementation](#implementation))                                        |
+| Ingest rate limits (`ah-auth` keyed limiter)                           | ✓      | BI2b: `platform/crates/ah-breakage-ingest/src/limits.rs`, `ah-auth` (platform agents @ 1b69ced)                          |
+| Operator triage REST and the triage CLI                                | ✓      | BI3: `platform/crates/ah-breakage-ingest/src/triage/`, `src/triage_cli.rs` (platform agents @ 809e4d7)                   |
+| Retention jobs, regression reopening and service metrics               | ✓      | BI4: `src/retention.rs`, `src/regression.rs`, `src/metrics.rs` (platform agents @ bcb2def)                               |
+| Client runtime: configuration, consent gate, outbox, sender, local log | ✓      | BI5: `crates/ah-breakage-report/src/client/`, `ah-config-types/src/breakage_reports.rs`                                  |
+| Daemon outbox route and `ah breakage-reports`                          | ✓      | BI5b: `ah-rest-server/src/handlers/breakage_reports.rs`, `ah-cli/src/breakage_reports_cmd.rs`                            |
+| Admin WebUI triage page                                                | ✓      | BI6: `platform/src/admin/BreakageGroup*Page.tsx`, `viewmodel/admin-breakage-vm.ts`, `webui/admin` (platform @ `50a7ef9`) |
+| End-to-end check: the client runtime against the real service          | ✓      | BI7: `platform/crates/ah-breakage-ingest/tests/client_e2e_pg.rs` (see [Key Integration Tests](#key-integration-tests))   |
+| Deployment module (units, logins, front proxy, retention timer)        | ✓      | BI7: `nix/nixos-modules/ah-breakage-ingest.nix` (see [Deployment](#deployment))                                          |
+| Production deployment, live checks, default endpoint                   | ☐      | BI7 NEEDS-LIVE steps; the default endpoint waits on Open Question 1                                                      |
+| Account limits wiring (owned by the account limits campaign)           | ☐      | AL22                                                                                                                     |
 
 ## Goals `[status:proposed]`
 
@@ -293,9 +304,10 @@ new `agent-harbor` crate, `crates/ah-breakage-report`.**
     The migrations are versioned and append-only, in the style of
     `platform/crates/ah-billing/migrations/postgres/` with its checksum
     manifest (`crates/ah-billing/tests/fixtures/migration_checksums.sha384`).
-    `platform/scripts/hooks/check-migrations-append-only.py` hard-codes the
-    ah-billing roots and manifest today, so BI2 adds the new crate's root and
-    manifest to it.
+    `platform/scripts/hooks/check-migrations-append-only.py` governs the new
+    crate's root beside the ah-billing roots, and the crate pins its files in
+    its own manifest (`crates/ah-breakage-ingest/tests/fixtures/migration_checksums.sha384`,
+    BI2).
 - The triage routes belong to the **operator plane**
   ([Operator-Console-PRD.md](../platform/specs/Operator-Console-PRD.md) §1:
   separate origin, operator audience, `/operator/v1/*`). The PRD's
@@ -734,16 +746,32 @@ pointer, the body, a prefix of it, or its hash.
 The client IP is used only in memory, for the per-IP rate limits. The limiter
 is keyed by `HMAC-SHA-256(process key, ip)`, with a random key generated at
 process start and never persisted, so not even the limiter's memory holds an
-address, and an entry lives only as long as the longest window (one day).
+address, and an entry lives only as long as its limit's longest window (a
+minute for the request limit, a day for the registration limits), plus at
+most the minute between two sweeps.
 The IP is never written to the database, never logged by the service, and
 never part of a metric label.
+
+What the HMAC covers decides what one client is. An IPv4 client is its full
+address. An IPv6 client is its `/64` prefix (the first 8 octets): a `/64` is
+the smallest block assigned to one subscriber's link, and a host on it can
+pick any of 2^64 interface identifiers (privacy addresses, RFC 8981), so a
+limit keyed by the full IPv6 address could be escaped by rotating them. An
+IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is the IPv4 client it maps. The
+two inputs differ in length (4 and 8 octets), so no IPv4 client shares a key
+with an IPv6 one.
 
 The address is the TCP peer's (`ConnectInfo`, as the platform's other public
 limits use). Behind the front proxy every peer is the proxy, so the service
 takes the client address from `X-Forwarded-For` only when the peer is in its
 configured `trusted-proxies` list, and otherwise uses the peer. Without that
 rule the per-IP limits would either throttle the whole fleet as one address
-or trust an address any client can forge.
+or trust an address any client can forge. From a trusted peer the client is
+the right-most `X-Forwarded-For` entry that is not itself a trusted proxy
+(several header lines form one list, in order); an entry that is not an
+address, an empty entry, or a header line that is not visible ASCII, met
+before such an entry, makes the peer the client, so a client cannot hide the
+entry its proxy appended and surface one of its own.
 
 The ingest routes run with request logging that omits the client address
 and every request header, and the deployment configures the front proxy to
@@ -795,7 +823,9 @@ Serves: BI-AREQ2, BI-AREQ3, BI-AREQ4.
   `occurrences` and `client`. It is validated by the same
   rules (pre-flight) before it is accepted into the outbox.
 - A self-hosted AH server (`ah server start`) is an installation too, with
-  `component = "server"`, when its operator opts in on that host.
+  `component = "server"`, when its operator opts in on that host. As
+  implemented (BI5b), only the device daemon installs an outbox; a server's
+  outbox routes answer `503`, so this leg is still open.
 
 ### Builder
 
@@ -920,11 +950,12 @@ dry-run = false
 # subsystems = ["account-limits"]
 ```
 
-`enabled`, `endpoint` and `subsystems` are registered as
+`enabled`, `dry-run`, `endpoint` and `subsystems` are registered as
 **security-critical keys** (`security_critical_keys!` in
 `crates/ah-config-types/src/policy_floor.rs`). Under ordinary precedence the
 repository scopes rank above the user scope, so a repository's
-`.agents/config.toml` could otherwise turn reporting on, or point the
+`.agents/config.toml` could otherwise turn reporting on (directly, or with
+`dry-run = false` over the operator's `dry-run = true`), or point the
 endpoint (and with it the installation token) at its own server. The
 declarations use the macro's existing lattices:
 
@@ -932,18 +963,30 @@ declarations use the macro's existing lattices:
   `AbsentFloor::SafeValueIsTheDefault`, so an untrusted (repository) scope
   can turn reporting off but its `true` is clamped to the trusted scopes'
   value;
+- `dry-run`: `Monotonicity::BoolSafe(true)` with
+  `AbsentFloor::LowerScopeStands` (its default `false` is not the safe
+  value), so an untrusted scope can turn a dry run on, never off over a
+  trusted `true` (added in BI5; the first draft named three keys);
 - `endpoint`: `Monotonicity::TrustedScopesOnly`, so an untrusted scope's
   value is ignored (reported as `UntrustedValueIgnored`) and the trusted
   value, or the compiled-in default, stands;
-- `subsystems`: `Monotonicity::GrowIsRelaxing`, so an untrusted scope may
-  only remove entries.
+- `subsystems`: `Monotonicity::GrowIsRelaxing` with
+  `AbsentFloor::LowerScopeStands` (the default is every registered subsystem,
+  the widest list), so an untrusted scope may only remove entries.
+
+Until the hosted ingest origin is decided (Open Question 1), there is no
+compiled-in endpoint (`ah_config_types::breakage_reports::DEFAULT_ENDPOINT`
+is `None`): without a trusted `endpoint` the gate answers `no_endpoint` and
+nothing is sent. The client accepts only an `https://` endpoint, or
+`http://` to a loopback host, without credentials, query or fragment.
 
 The floor is not applied by the generic configuration loader: each consumer
 of a security-critical key resolves it through
 `policy_floor::apply_policy_floor` with the per-scope history, as
 `crates/ah-credentials/src/config.rs` and `crates/ah-cli/src/security_floor.rs`
-do. The client's `ConsentGate` is that consumer for these three keys, and no
-other code reads them.
+do. The client's `ConsentGate` is that consumer for these four keys
+(through `ah_config_types::breakage_reports::resolve_breakage_reports`), and
+no other code reads them.
 
 **Administrator force-off.** The administrator pins the key in the system
 file (or the organization's database layer, which uses the same
@@ -966,7 +1009,8 @@ force-on: consent is per operator and cannot be given by an administrator.
 reporting in that process, in the style of `AH_DISABLE_KEYCHAIN_FALLBACK`. It
 is read by hand: the automatic `AH_*` mapping (`env_overlay` in
 `crates/config-core/src/env.rs`) does not map nested keys. It can only
-disable. `DO_NOT_TRACK=1` is honored the same way.
+disable. `DO_NOT_TRACK=1` is honored the same way (any value other than
+empty, `0` or `false`; Open Question 5).
 
 ### `ah breakage-reports`
 
@@ -1084,7 +1128,12 @@ Revocation:
   recomputing the reporter hashes of the current and previous epoch, marks it
   `revoked`, and returns only whether it found one; the service answers that
   installation's later requests `403 installation_revoked`. The maintainers
-  and the triage login never see an installation id or an epoch key;
+  and the triage login never see an installation id or an epoch key. "The
+  current and previous epoch" are, in the function, the two most recent
+  epochs whose key still exists: keys are destroyed 30 days after their epoch
+  ends, so at any time in epoch `n` only `n` and `n - 1` hold one, and the
+  database needs no clock of the service's. A second revocation of the same
+  installation keeps the first one's time and cause;
 - by inactivity: an installation with no report for 180 days is deleted. Its
   next request gets `401 installation_unknown`, and a client whose consent is
   still valid re-registers.
@@ -1112,6 +1161,14 @@ Serves: BI-AREQ4, BI-AREQ8.
   instantiation (this service keys it by the HMAC of the address, see
   [IP addresses](#ip-addresses)), and a `check` that returns the time until the oldest entry
   leaves the window, which becomes `Retry-After`.
+- The per-IP limits key IPv6 clients by their `/64` and IPv4 clients by the
+  full address (see [IP addresses](#ip-addresses)).
+- The per-IP limiter's memory is bounded: each of its two logs (every
+  request; accepted registrations) holds at most 200,000 clients between
+  sweeps, and a request from a client a full log does not know answers `429`
+  with `Retry-After` until the next sweep (at most a minute) instead of
+  growing the map. Only more distinct clients than that within one minute
+  reach the cap; the clients already tracked keep their own budgets.
 - The per-IP limits are per process. With several replicas the effective
   limit is multiplied by the replica count. That is acceptable for a
   pre-auth shield whose state must not be persisted (see
@@ -1125,6 +1182,18 @@ Serves: BI-AREQ4, BI-AREQ8.
   clients.
 - A duplicate counts against the per-installation hourly and daily limits
   like any other request, so resending cannot be used to probe for free.
+- A report refused by the hourly or daily limit changes no counter (its
+  transaction rolls back), so the full window stays exactly full until it
+  ends, and `Retry-After` is the time to the end of that hour or day of the
+  service clock (the day when both are full). A report refused by the
+  new-group limit still counts as a request, like a duplicate: otherwise a
+  client at that limit could learn for free whether a shape already has a
+  group (known shapes are accepted, unknown ones refused). A report to an
+  existing group is never refused by the new-group limit.
+- The per-IP registration limits count only registrations whose body
+  passed its checks; a refused body creates nothing and costs only the
+  request limit. A per-IP `Retry-After` is the time until enough recorded
+  requests leave their window, rounded up to whole seconds.
 
 ### Responses
 
@@ -1167,20 +1236,27 @@ Serves: BI-AREQ1, BI-AREQ4, BI-AREQ5, BI-AREQ7, BI-AREQ9.
 mirroring the platform's role model at a smaller scale:
 
 - `breakage_owner` (NOLOGIN) owns the tables and the `SECURITY DEFINER`
-  revocation function, and runs migrations;
+  revocation function; migrations run as a migration login that is a member
+  of it (see [Implementation](#implementation));
 - `breakage_ingest` (LOGIN): `SELECT, INSERT, UPDATE, DELETE` on
   `breakage_installations` (`DELETE` for opt-out); `SELECT, INSERT, UPDATE`
   on the group, daily, reporter, raw-report and rejection tables; `SELECT,
 INSERT` on `breakage_reporter_epochs` (it creates the epoch covering a
-  report's hour when none exists); nothing on the notes;
+  report's hour when none exists); `SELECT, INSERT, UPDATE` on
+  `breakage_metric_counters` and `EXECUTE` on
+  `breakage_record_automatic_status_change` (BI4); nothing on the notes,
+  nothing on the audit log itself;
 - `breakage_triage` (LOGIN): `SELECT` on the group, daily, reporter, note and
   rejection tables; `UPDATE` on the group status and issue columns; `INSERT`
-  on notes; `EXECUTE` on the revocation function; **nothing** on
+  on notes; `SELECT, INSERT, UPDATE` on `breakage_request_idempotency`
+  (BI3); `SELECT` on `breakage_metric_counters` (BI4); `EXECUTE` on the
+  revocation function; **nothing** on
   `breakage_installations`, `breakage_reporter_epochs` or `breakage_reports`,
   so the maintainers' plane can read neither a secret hash, an installation
   id nor an epoch key;
 - the retention worker connects as `breakage_owner` through a separate
-  maintenance login used only by the job.
+  maintenance login used only by the job (a member of `breakage_owner`; the
+  job issues `SET ROLE breakage_owner`, BI4).
 
 The ingest and triage processes use different logins (see
 [Running the service](#running-the-service)), so a defect in the public
@@ -1233,7 +1309,8 @@ CREATE TABLE breakage_groups (
     reporters_by_epoch JSONB NOT NULL DEFAULT '{}',  -- {"<epoch>": {"all": n, "established": n}}, folded in at key destruction
     fixed_in_version   TEXT,                -- set when resolving, optional
     ignored_until      TIMESTAMPTZ,
-    issue_url          TEXT CHECK (issue_url IS NULL OR issue_url ~ '^https://[^?#\s]{1,500}$'),
+    issue_url          TEXT CHECK (issue_url IS NULL OR (issue_url ~ '^https://[^?#[:space:]]+$'
+                                          AND char_length(issue_url) BETWEEN 9 AND 508)),
     regression_count   INTEGER NOT NULL DEFAULT 0,
     first_seen_at      TIMESTAMPTZ NOT NULL,  -- earliest window_start (whole hour)
     last_seen_at       TIMESTAMPTZ NOT NULL,  -- latest window_start (whole hour)
@@ -1379,6 +1456,16 @@ stateDiagram-v2
 An `ignored` group never reopens while `ignored_until` is in the future or
 unset; when `ignored_until` passes, the next report moves it to `open`.
 
+As implemented (BI4): both automatic changes run in the accept transaction
+of an accepted report (never a duplicate), under the group's row lock, at
+the service clock's whole hour, with `status_changed_by = NULL`; "passes"
+means `ignored_until <= now`; a reopened group loses `ignored_until`, a
+regressed one keeps `fixed_in_version`. Each writes one
+`breakage_status_change` audit row through the `SECURITY DEFINER` function
+`breakage_record_automatic_status_change`, under the fixed actor
+`system:breakage-ingest`, with `"automatic": true` and the rule
+(`regression` or `ignored_until_passed`) in the detail.
+
 ## Triage surface
 
 Serves: BI-AREQ1, BI-AREQ5, BI-AREQ8.
@@ -1413,6 +1500,73 @@ allow; `422` for an invalid body, including `reason_required` (revoke
 without `X-AH-Reason`), `invalid_issue_url` and `invalid_version`
 (`fixed_in_version` must match the `app_version` grammar).
 
+The details, as implemented (BI3):
+
+- **`401` reasons:** `operator_credential_missing` (no `Authorization:
+Bearer`), `operator_credential_invalid` (a bad, expired or foreign-issuer
+  token, a tenant-audience token, an installation token) and
+  `tenant_credential_refused` (the tenant session cookie, even beside a valid
+  operator token), each with `WWW-Authenticate: Bearer realm="operator"`.
+  The credential is checked before anything else, so an unauthenticated
+  request learns nothing about a group, a hash or a body.
+- **Other `422` reasons:** `invalid_body` (a member missing, unknown, of the
+  wrong type or outside its rules, with its `pointer`: `fixed_in_version`
+  without `status: resolved`, `ignored_until` without `status: ignored` or not
+  an RFC 3339 time in the future, a note of 0 or more than 4000 characters,
+  only white space or with a control character other than a line break or
+  tab, an empty patch), `invalid_reason` (`X-AH-Reason` repeated, not UTF-8,
+  over 500 characters or with a control character), `invalid_query` (an
+  unknown, repeated single-valued or invalid parameter) and `invalid_cursor`.
+  `400 malformed_json`, `413 body_too_large` (16 KiB) and `415
+unsupported_media_type` as on the ingest origin. No answer echoes a value.
+- **The list:** `status` may repeat (any of them); the other filters are exact
+  matches; `app_version` matches groups with that version in their daily
+  breakdown; `seen_since` (RFC 3339) compares with the latest reported hour.
+  Every sort is descending (`first_seen`: the newest breakages first), ties
+  broken by the group id, also descending. `limit` is 1 to 100 (default 50).
+  `next_cursor` is a keyset cursor (the last row's sort value and id), so a
+  group created or re-counted between two pages neither repeats a row nor
+  skips one; a cursor is bound to its sort.
+- **`PATCH` semantics:** resolving sets `fixed_in_version` (or clears it),
+  ignoring sets `ignored_until` (or clears it: never reopens by itself),
+  reopening clears `fixed_in_version`, any other change clears
+  `ignored_until`. `issue_url: null` clears the link. A request for exactly
+  the state the group is already in is a `200` no-op that audits nothing,
+  so a retried request is harmless; any other change to the current status
+  is `409`. `X-AH-Reason` is optional here and on notes (recorded when
+  given), required on a revocation.
+- **Revocation:** `POST …/reporters/{reporter_hash}:revoke` takes the hash as
+  32 lower-case hex digits and an optional body `{ "cause": "abuse" |
+"operator_request" }` (default `abuse`, the installation row's
+  `revoke_reason`); the free-text justification is `X-AH-Reason`, stored in
+  the audit row. It answers `200 { "revoked": true }`, also when the
+  installation was already revoked.
+- **The detail** carries at most 1000 rows each of the daily breakdown (the
+  latest days), notes and status changes (the latest, shown oldest first)
+  and reporters.
+- **`Idempotency-Key`.** Every write (`PATCH` and its `POST` fallback, a
+  note, a revocation) accepts it, optionally (no triage write moves money),
+  following Platform-API.md § Idempotency keys and the record of
+  Enterprise-Control-Plane.md §1.7: the key is 1 to 255 visible ASCII
+  characters, given once (otherwise `422 invalid_idempotency_key`), scoped to
+  the operator (`sub`), the operation (`PATCH` for a group change by either
+  method) and the canonical path. The first successful write records, in its
+  own transaction, SHA-256 of the canonical body (the typed request
+  re-serialized, so member order and white space do not matter; a
+  revocation's defaulted cause counts as given) and of `X-AH-Reason`, and
+  its response. A retry with the same key and payload within 24 hours
+  replays that status and body and writes nothing (no second note, no
+  second audit row; a replayed group change answers the group as it was
+  then, even if it has moved since); the same key with another body or
+  reason is `409 idempotency_key_reused_with_different_payload`; after 24
+  hours the key starts a new write. Refusals are not recorded. The record is
+  written in the write's own transaction rather than as the platform's
+  committed `in_progress` claim: each triage write is one short transaction,
+  and a concurrent retry with the same key waits at its record insert for
+  the first to commit, then rolls its own write back and replays, so no
+  claim lease or reclaim is needed. The key is never logged or echoed; the
+  request log's outcome of a replay is `replayed`.
+
 Authentication is the platform's operator credential: an
 `Authorization: Bearer` token whose audience is `ah_auth::OPERATOR_AUDIENCE`,
 validated with `ah_auth::validate_operator_token`, with a tenant session
@@ -1436,7 +1590,8 @@ Permissions:
 - The PRD's roles are not in code yet (`OperatorClaims` carries `sub`,
   `email`, `aud`, `iss`, `mfa` and no role). Until they are, any valid
   operator token grants `breakage.read`, and `breakage.triage` and
-  `breakage.revoke` require `mfa = true`.
+  `breakage.revoke` require `mfa = true` (`Permission::granted_by`, the one
+  place the mapping will change).
 - When the roles land, the mapping proposed for the PRD's role table is:
   `breakage.read` for every operator role; `breakage.triage` for
   `sre_operator` and `op_admin`; `breakage.revoke` as a JIT scope with a
@@ -1461,8 +1616,16 @@ There is no platform admin CLI, and the `ah` CLI has no operator commands
 (the operator plane is unavailable in local mode, Operator-Console-PRD.md §1).
 So the triage CLI is a second binary of the platform crate,
 `ah-breakage-triage`, an HTTP client of the routes above. It reads the
-operator token from `AH_OPERATOR_TOKEN` or a file named by
-`--token-file`, never from a flag value.
+operator token from a file named by `--token-file` or, without one, from
+`AH_OPERATOR_TOKEN`, never from a flag value. It sends the token only to the
+configured origin (`--endpoint` or `AH_BREAKAGE_TRIAGE_ENDPOINT`), which must
+be `https` unless it is a loopback address, and follows no redirect. Its
+logic is the library module `triage_cli` (`run` over injected standard input
+and output, returning errors), so the binary only parses arguments. As
+implemented, the filter and value options belong to their commands (`list
+--status …`, `resolve <id> --fixed-in …`, `ignore <id> --until …`), `list`
+takes every REST filter, follows `next_cursor` up to `--limit` groups
+(default 100), and a global `--reason` sends `X-AH-Reason` with a change.
 
 ```
 ah-breakage-triage <COMMAND>
@@ -1508,6 +1671,72 @@ with the operator bearer token. The deployment therefore routes
 rule on the front proxy), rather than the UI calling a second origin, which
 would need CORS on the triage listener.
 
+As implemented (BI6):
+
+- **The seam.** The pages take a `BreakageTriageApi`, a slice declared beside
+  `AdminApi` in `platform/src/admin/types.ts` (`listBreakageGroups`,
+  `getBreakageGroup`, `updateBreakageGroup`, `addBreakageNote`,
+  `breakageOperatorCapabilities`), and `AdminPlaneApi` is the union the admin
+  artifact's client satisfies. `AdminApi` itself is unchanged, so the tenant
+  tree's `/admin/*` shells, which inject the tenant `apiClient`, keep
+  compiling. The wire types (`BreakageGroupSummary`, `BreakageGroupDetail`,
+  `BreakageGroupQuery`, `BreakageGroupPatch`, …) are in
+  `js-libs/rest-client/src/types.ts`, beside the M12 admin types, mirroring
+  `triage/model.rs` member for member; the open-source stub
+  (`js-libs/platform-contract/src/admin/index.tsx`) mirrors the slice and
+  exports the two pages as "available on Agent Harbor Cloud" notices, so the
+  admin artifact still builds without the submodule.
+- **Routes.** `webui/admin/src/AdminApp.tsx` mounts `/breakage` and
+  `/breakage/:groupId` under `Router base="/admin"`. The pages' links are
+  relative to the router base (`basePath`, default `/breakage`).
+- **The list.** A status checkbox per status (any of them), exact-match text
+  filters for subsystem, provider, collection path, surface, error class and
+  version, a "seen since" UTC day, the four descending sorts, and a "Load
+  more" button that follows `next_cursor` (25 groups a page; the pager drops
+  an id it already holds and discards an answer to a superseded query).
+- **The detail.** The closed-vocabulary fields, the changed fields, the
+  counts (occurrences as "at least N", reports, distinct and established
+  reporters), a per-version chart of daily occurrences (the breakdown summed
+  per day and version, every day between the first and the last shown), the
+  notes, the status history, and the reporter hashes when the service sends
+  them (only with `breakage.revoke`). The controls are exactly the
+  maintainer edges of the lifecycle: acknowledge, resolve (with an optional
+  fixed-in version, checked against the `app_version` grammar), ignore (with
+  an optional UTC day, which must be in the future) and reopen. Each write
+  sends an `Idempotency-Key` (a UUID), kept until the change succeeds, so
+  resubmitting a change whose answer was lost replays it.
+- **Permissions in the UI.** The client decodes (does not verify) the
+  operator token's payload, and the controls follow `Permission::granted_by`:
+  without `mfa = true` they are disabled with the reason ("Changing a group
+  needs the breakage.triage permission, which requires an operator token
+  issued after multi-factor authentication …"). A `403` from the service
+  disables them with the same reason, whatever the token said: the service
+  stays the only authority.
+- **Rendering.** Every server value is rendered as a text node or an
+  attribute value; no markup is built from data. The only link built from a
+  group is its issue link, rendered only when it passes the service's own
+  rule (`https://`, no query or fragment, visible ASCII) and opened with
+  `noopener noreferrer`. The client sends no cookie (`credentials: 'omit'`),
+  never caches (`cache: 'no-store'`), follows no redirect, and its errors
+  name only the status and the problem's reason.
+- **Not in BI6.** Editing the issue link, the revoke action and the
+  rejections view have REST and CLI routes but no page yet.
+- **Development and tests.** `webui/admin/vite.config.ts` reproduces the
+  path rule on its dev and preview servers when `BREAKAGE_TRIAGE_SERVER_URL`
+  names the triage process. `webui/e2e-tests/start-servers.sh`, when the
+  platform submodule is present, re-runs itself inside
+  `scripts/with-ephemeral-postgres.sh`, migrates the database, starts
+  `serve-ingest` (with the JWT secret and the triage login removed from its
+  environment) and `serve-triage` (with a JWT secret generated for the run
+  and handed to the Playwright process alone, never exported to the other
+  servers the harness starts),
+  seeds three groups through the ingest routes
+  (`webui/e2e-tests/seed-breakage-ingest.mjs`: three registered
+  installations, seven reports), and serves the admin artifact on its own
+  loopback origin with the path rule (a RegExp key, `^/operator/v1/breakage/`,
+  so nothing outside the prefix is forwarded). `just webui-build-mock` builds
+  `ah-breakage-ingest`.
+
 ### Running the service
 
 The binary `ah-breakage-ingest` has two subcommands, `serve-ingest` and
@@ -1519,12 +1748,103 @@ The binary `ah-breakage-ingest` has two subcommands, `serve-ingest` and
   `breakage_triage` login and the platform JWT secret, on an internal origin
   only.
 
+As implemented (BI3): `serve-triage` listens on `BREAKAGE_TRIAGE_LISTEN`
+(default `127.0.0.1:8091`), connects with the URL in
+`BREAKAGE_TRIAGE_DATABASE_URL`, and validates operator tokens under
+`AH_JWT_SECRET` (at least 32 bytes) and `AH_JWT_ISSUER` (required), the
+variables `ah-platform-access-point` reads; it refuses to start without them.
+`serve-ingest` refuses to start when `AH_JWT_SECRET` or
+`BREAKAGE_TRIAGE_DATABASE_URL` is set at all, naming the variable and never
+its value. `GET /metrics` (BI4) is the one triage route that takes no
+operator credential, so a scraper needs no short-lived operator token; it
+serves counts under closed-vocabulary labels only. That is sound only
+because the triage listener is internal: it binds loopback by default, and
+a deployment that binds it elsewhere must keep it off every public network
+(an unauthenticated scrape also costs a read of the counters table and a
+count of the groups). A deployment that mounts the exported triage router on
+a reachable origin (below) must not expose `/metrics` there: it routes that
+path to an internal-only listener or blocks it at the proxy.
+`openapi --triage` prints the triage origin's document.
+
 One process with two listeners would put the platform's token-signing secret
 in the address space of a public, unauthenticated endpoint. Both routers are
 also exported, so a later deployment can mount the triage router elsewhere
 (for example on the operator console's origin). The retention job is a third
 subcommand, `retention`, run hourly by the deployment's scheduler with the
-maintenance login.
+maintenance login (BI4: URL in `BREAKAGE_RETENTION_DATABASE_URL`, batch
+size `BREAKAGE_RETENTION_BATCH_SIZE`, default 1000; one run, then exit; a
+run that finds another holding the lock exits successfully having done
+nothing). Two more subcommands exist since BI2: `migrate` applies the pending
+migrations with the migration login, and `openapi` prints the ingest
+origin's OpenAPI document.
+
+### Deployment
+
+As implemented (BI7): the NixOS module
+`nix/nixos-modules/ah-breakage-ingest.nix`
+(`services.agent-harbor.breakage-ingest`, exported as
+`nixosModules.ah-breakage-ingest` and imported by `nixosModules.default`),
+the same pattern as the access point and the admin API, deploys the service
+on one host:
+
+- four systemd units, each as its own system user: `agent-harbor-breakage-migrate`
+  (`migrate`, a oneshot ordered before the rest), `agent-harbor-breakage-ingest`
+  (`serve-ingest`, on loopback behind the front proxy), `agent-harbor-breakage-triage`
+  (`serve-triage`, on loopback or an internal address; an unspecified
+  address is refused at evaluation) and `agent-harbor-breakage-retention`
+  (`retention`, run by an hourly timer with `Persistent = true`). The
+  ingest unit's environment holds no JWT secret, no triage login and no
+  secrets file of another unit; only the triage unit reads the platform
+  JWT secret, from its own EnvironmentFile outside the Nix store;
+- the database (`database.createLocally`, the default): a dedicated
+  database on the host's PostgreSQL owned by the migration login
+  (`breakage_migrator`, `CREATEROLE`, not a superuser), `CONNECT` revoked
+  from `PUBLIC`, the maintenance login (`breakage_retention`, a member of
+  `breakage_owner`) created after the migrations, and all four logins
+  authenticated by peer credentials over the UNIX socket, each system user
+  mapped to exactly one role in `pg_ident.conf`. No database password
+  exists. With a managed PostgreSQL each unit reads its URL from its own
+  EnvironmentFile instead;
+- the public ingest origin (`frontProxy.ingest`, nginx): the HTTPS vhost
+  (`onlySSL`) has exact locations for the three ingest routes and `404` for
+  everything else (no triage route, no `/metrics`), `X-Forwarded-For`
+  replaced by the peer address, `trusted-proxies` the loopback addresses,
+  and an access log whose format records time, method, path without the
+  query string, status, sizes and duration: no client address, no
+  forwarded-for header, no other header. nginx's error log has no format
+  and every request-level message carries `client: <address>`, so the
+  origin's error log records only `emerg`. Plain HTTP for the same name is
+  a second vhost with the same logging that serves only the ACME HTTP-01
+  challenge and a redirect to HTTPS. It is not `forceSSL`, because nixpkgs
+  renders that redirect as a `server` block without the vhost's
+  `extraConfig`, which nginx's default `combined` access log (client
+  address, request line with the query string) would then cover. Without a
+  front proxy `trusted-proxies` is left unset rather than empty, which
+  `serve-ingest` refuses;
+- the internal operator origin (`frontProxy.triage`): bound only to the
+  listed internal addresses, `allow` for the operator networks and
+  `deny all`, `/operator/v1/breakage/` to the triage listener, and `404` for
+  `/metrics` and everything else; a local scraper reads `/metrics` from the
+  loopback listener.
+
+`nix/nixos-modules/tests/ah-breakage-ingest-eval-test.nix` checks all of
+this at evaluation time. The module has no option for the `ingest_paused`
+switch of [Responses](#responses): the binary offers no way to throw it on a
+running service (it is an in-process flag only tests set), recorded as
+platform issue
+`issues/2026-10-24-the-breakage-ingest-pause-switch-cannot-be-thrown-in-production.md`. The module names no host: the ingest origin's name
+is [Open Question 1](#open-questions), and the default endpoint compiled
+into release builds (`ah_config_types::breakage_reports::DEFAULT_ENDPOINT`)
+stays `None` until it is decided, so a release build sends nothing until
+the operator configures an endpoint. No build-time mechanism sets it: the
+spec does not say how a release build would name the origin, and a value
+injected by the build environment would be a second, unreviewed way to move
+the endpoint, which the policy floor exists to prevent. There is no
+`pkgs.ah-breakage-ingest` yet, for the reason recorded at
+`ah-admin-api-binary` in `nix/packages.nix` (the crate's registry
+dependencies are in the platform lock, and `inputs.platform` follows the
+platform's `dev`); a deployment passes the binary it built from the
+platform workspace as `package`.
 
 ## Retention and deletion
 
@@ -1545,6 +1865,17 @@ Serves: BI-AREQ9, BI-AREQ7.
 A retention job in `ah-breakage-ingest` runs hourly, deletes in bounded
 batches, and is idempotent. It takes an injected clock, so its tests advance
 time rather than wait.
+
+As implemented (BI4): "kept N days after `d`" means deleted by the first
+run on day `d + N` or later. When an epoch's key is destroyed the job also
+deletes that epoch's remaining raw reports (received at most 7 days after
+the epoch ended, so the 30-day rule alone would keep them up to 7 days past
+the key), which keeps the 60-day bound on linking two reports for raw reports too.
+Expired `breakage_request_idempotency` records (24 hours, BI3) are deleted
+at `expires_at`. An idle installation that the maintainers had revoked is
+counted with cause `revoked`, every other idle one with `idle`. A run holds
+a session advisory lock, so two replicas never sweep at once; every
+statement is also correct without it.
 
 **Opt-out** deletes the installation row immediately. Its past reporter
 hashes stay until their epoch key is destroyed, but without the installation
@@ -1577,11 +1908,26 @@ carry client text:
 - `breakage_ingest_request_duration_seconds` (histogram)
 - `breakage_retention_deleted_rows_total{table}`
 
+As implemented (BI4): the ingest and triage processes are separate and
+ingest may run as several replicas, so the counters live in the database
+table `breakage_metric_counters` (sample, label set, value). Each ingest
+replica accumulates its increments in memory and adds them every 15
+seconds and at shutdown; the retention job adds its counts in the
+transaction that deleted the rows; `breakage_groups_total` is counted at
+scrape time. Labels are built only from `&'static str` values (route
+templates, never paths; the registry's own ids, never the report's
+strings), and the table's `CHECK` limits label values to
+`[A-Za-z0-9_.:/+-]`. `breakage_rate_limited_total{limit}` uses
+`ip_requests`, `ip_registrations`, `installation_reports` and
+`installation_new_groups`.
+
 The service logs request ids, routes, statuses, latencies and dispositions.
 It never logs a body, a request header (so never a token), an IP, a reporter
-hash or a refused value; the HTTP tracing layer is configured without header
-or URI-query capture, and the privacy tests scan the captured log for the
-fixture markers and for the test installation's token.
+hash or a refused value: the request log is the service's own middleware,
+which records the matched route template rather than the URI and no header
+at all (no generic HTTP tracing layer is used), and the privacy tests scan
+the captured log for the fixture markers and for the test installation's
+token, its secret and its id.
 
 ## Threat model
 
@@ -1736,8 +2082,461 @@ BI1b adds, in the same crate:
   `SystemClock`, `ReportingClient` (grammar-checked client fields),
   `round_occurrences`, `format_window_start`; see [Aggregation](#aggregation).
 
-Features: `default` (pure), `utoipa`, `test-registry`, and `client`, empty
-until BI5.
+Features: `default` (pure), `utoipa`, `test-registry`, and `client` (BI5,
+below).
+
+The ingest service (BI2) is `platform/crates/ah-breakage-ingest`, a member of
+the platform workspace, with `ah-breakage-report` (feature `utoipa`) and
+`ah-db-migrations` as path dependencies on this repository. Its integration
+tests enable `test-registry` as a dev-dependency feature, which Cargo's
+resolver applies to test builds only, so the production binary refuses
+`breakage-selftest`.
+
+- `src/ingest.rs`: `ingest_router(state)` (the three routes of
+  [Endpoints](#endpoints), a Problem+JSON 404 fallback) and `IngestState`
+  (the store, an injected `ah_breakage_report::Clock`, and the
+  `ingest_paused` switch, `set_paused`; since BI2b also the `IpLimiter`,
+  `with_ip_limiter`). A report is checked in this order: the per-IP
+  request limit (`429`, BI2b), the pause switch (`503`), the media type (`415`; `application/json` with
+  any parameters), the body size while it is read (`413`; up front from
+  `Content-Length`, while streaming otherwise), the validator over the bytes
+  (`400`, `422`), the installation token (`401`, `403`), the accept
+  transaction with the per-installation limits (`202`, `429`). Validation precedes authentication: a refusal depends
+  on the bytes alone and costs no credential lookup, and the validator is
+  the same open code the client runs. Reviewed for BI2: this lets a client
+  without a token learn the validator's verdict on any bytes, which the
+  open-source validator already gives anyone offline, so it is no oracle;
+  and it lets such a client add one to a refusal counter per request, which
+  registration (free, unauthenticated) would allow anyway. Both are bounded
+  by BI2b's pre-authentication per-IP limit, which sits in front of every
+  check. Every refusal of a report, `413` and
+  `400` included, increments `breakage_rejections_daily` for its reason; a
+  failure to count is logged without content and does not change the
+  answer. Refusals of the registration body use the validator's reasons
+  (`malformed_json`, `unknown_field` at `""`, `missing_field`,
+  `invalid_type` and `schema_version_unsupported` at `/schema_version`) and
+  are not counted, since the counters are about reports.
+- `src/problem.rs`: `Problem` (`type`, `title`, `status`, `detail`,
+  `request_id`, and `pointer` on `422` only) and `IngestError`, with fixed
+  titles and details per reason; a `401` carries
+  `WWW-Authenticate: Bearer realm="breakage-reports"` (RFC 6750 §3) and a
+  `503` `Retry-After: 300`.
+- `src/token.rs`: `InstallationToken` (`ahbr1.<id>.<secret>`: 32
+  lower-case hex digits and 43 base64url characters, parsed strictly: one
+  spelling per token), `InstallationId`
+  (128 bits from the OS RNG, stored as a `uuid` without version bits) and
+  `InstallationSecret` (256 bits; the stored value is `SHA-256` of its 32
+  bytes, compared with `subtle` in constant time). None of them prints its
+  value through `Debug`.
+- `src/store.rs`: `BreakageStore` over a pool of the `breakage_ingest`
+  login. `register`, `authenticate` (an `AuthenticatedInstallation` with
+  private fields; a revoked installation is reported only after its secret
+  matched), `delete_installation` (idempotent; the secret must match; a
+  revoked installation may delete itself), `count_rejection` and `accept`,
+  which takes only a `ValidatedReport` and runs the transaction of
+  [Grouping and aggregation](#grouping-and-aggregation). Its details:
+  - the request counters update first and lock the installation row; they
+    re-check that the installation still exists and is not revoked;
+  - reporter epoch `n` covers `[n, n + 1) × 30 days` from the Unix epoch;
+    the epoch containing `window_start` is created on demand with a random
+    key (`INSERT … ON CONFLICT DO NOTHING`, then read, so concurrent
+    creators agree);
+  - the reporter hash is `HMAC-SHA-256(epoch key, installation id bytes)`
+    truncated to 16 bytes;
+  - `breakage_group_daily.day` and `breakage_group_reporters.first_seen_on`
+    are the date of `window_start`; `breakage_reports.received_on`, the
+    installation's dates and the counters' hour are the service clock's;
+  - **established** is `received day - registered_on >= 4`: the row holds a
+    date, so a registration happened at the latest just before the midnight
+    ending `registered_on`, and 72 hours later is the midnight starting
+    day 4. This never counts a younger installation as established, at the
+    cost of up to a day's delay;
+  - `accept` returns `InstallationUsage` (reports this hour and day,
+    duplicates included, and new groups today), the value BI2b's
+    per-installation limits compare against; the regression rule's place
+    (BI4) is marked in the transaction.
+    `StoreError` displays only an error's kind, SQLSTATE and constraint, never
+    a server message (which can quote a value).
+- `src/request_log.rs`: the request id (a random UUID, also in
+  `x-request-id`; a client's id is never taken) and the one log line per
+  request: id, method (an extension method is logged as `other`), the
+  matched route template (`unmatched` otherwise, never the URI), status,
+  latency and outcome (a disposition or a reason code). No header, address,
+  query, body or pointer. It replaces a generic HTTP tracing layer.
+- `src/db.rs`: the embedded migration set (`POSTGRES_MIGRATOR`, tracking
+  table `ah_schema_migrations`), `migrate(url)` under SQLx's migration
+  advisory lock, and `connect_pool` (lazy, bounded acquire timeout).
+- `migrations/postgres/20261023000001_genesis.{up,down}.sql`: the schema of
+  [Schema sketch](#schema-sketch) with added `CHECK`s (whole hours on
+  stored hours, non-negative counts, the key/destruction pairing of
+  epochs), `breakage_audit_log` with its immutability trigger, and
+  `breakage_revoke_reporter(bytea, text)` (`SECURITY DEFINER`, owned by
+  `breakage_owner`, `EXECUTE` for `breakage_triage` only), whose body raises
+  `feature_not_supported` until BI3 replaces it with a new migration
+  (`20261023000002_triage_plane`, below), which also replaces this file's
+  `issue_url` `CHECK`. The migration creates the three roles when missing (tolerating their
+  concurrent creation by another database on the cluster; the two logins
+  without a password, which the deployment sets), hands every object to
+  `breakage_owner`, revokes `PUBLIC` and grants exactly
+  [Database and roles](#database-and-roles), plus `SELECT, INSERT` on
+  `breakage_audit_log` for `breakage_triage` (BI3 writes its audit rows; no
+  role may update or delete them). It therefore runs as a superuser or as a
+  migration login that owns the database and holds `CREATEROLE` (or is
+  already a member of `breakage_owner` when an administrator created the
+  roles): since PostgreSQL 16 a role's creator holds only the `ADMIN` option
+  on it, so a non-superuser migrator grants itself membership in
+  `breakage_owner` before handing it the objects. A login with neither is
+  refused before any table exists (`test_bi2_migrates_as_a_createrole_database_owner_pg`).
+  `breakage_owner` itself is `NOLOGIN`: it owns, it does not connect. The
+  down migration leaves the cluster-wide roles in place.
+- `src/limits.rs` (BI2b): the limit values of
+  [Rate limits and suppression](#rate-limits-and-suppression), `IpLimiter`
+  and `ClientKey`. `IpLimiter` holds a 256-bit key from the OS RNG, drawn
+  when it is built and never persisted or exposed, and two
+  `ah_auth::KeyedRateLimiter<ClientKey>` logs behind one mutex (a poisoned
+  lock fails the request closed): every request (60 per minute) and
+  accepted registration bodies (3 per hour and 10 per day, checked together
+  so a request refused by one is recorded by neither). A sweep at most a
+  minute apart drops each log's entries older than its own longest window,
+  and each log holds at most `MAX_TRACKED_KEYS` (200,000) clients, a new
+  client of a full log answering `429` until the next sweep.
+  `ClientKey` is `HMAC-SHA-256(key, client octets)`: the IPv4 address
+  (IPv4-mapped IPv6 included) or the IPv6 `/64` prefix; its `Debug` prints
+  nothing. The
+  layer `per_ip_limit` sits inside the request-id layer and in front of
+  every route and the fallback, so a `429` is logged like any other answer;
+  it hands the handlers the `ClientKey`, never the address. The client
+  address is the `ConnectInfo` peer; when the peer is in `trusted_proxies`
+  (exact addresses), it is the right-most `X-Forwarded-For` entry that is
+  not a trusted proxy (several header lines form one list; an entry may
+  carry a port), and the peer when there is none or an unparsable entry, an
+  empty one or a non-ASCII line is reached first. A router served without
+  `ConnectInfo` answers `500`. `tracked_keys()` lists the HMACs held, for
+  audits and tests.
+  The `ah-auth` side: `KeyedRateLimiter<K: Hash + Eq>` with `RateLimiter`
+  the `IpAddr` alias (every existing caller and test unchanged),
+  `check` / `check_limits` returning `RateLimitExceeded { retry_after }`,
+  `now()`, `keys()`, `len()` / `is_empty()` / `contains_key()` (for a
+  caller's memory cap) and `with_clock(ManualClock)` (several limiters on
+  one test clock).
+- The per-installation limits (BI2b) run in `accept`: after the counters
+  update, a report beyond 40 in the hour or 200 in the day returns
+  `AuthError::RateLimited` and rolls back; before the group insert, a
+  report whose group does not exist from an installation that created 20
+  groups today commits the counters only and returns the same error. Both
+  answer `429 rate_limited` with `Retry-After` (`IngestError::RateLimited`,
+  title and detail fixed). A `429` is not counted in
+  `breakage_rejections_daily`, whose reasons are the validator's.
+- `src/openapi.rs`: the OpenAPI 3.1 document (`ingest_openapi()`), with the
+  report types, the bodies, `Problem` and the `installation_token` bearer
+  scheme. The ingest origin does not serve it.
+- `src/main.rs`: the binary, `serve-ingest` (`BREAKAGE_INGEST_LISTEN`, the
+  URL from `BREAKAGE_INGEST_DATABASE_URL`, served with `ConnectInfo` for
+  the per-IP limits, `--trusted-proxies` / `BREAKAGE_INGEST_TRUSTED_PROXIES`
+  a comma-separated list of exact proxy addresses, draining on SIGTERM or
+  SIGINT), `migrate` (URL from `BREAKAGE_MIGRATE_DATABASE_URL`) and `openapi`.
+  URLs are read from the environment only. Log filter `info` by default.
+
+The triage plane (BI3), in the same crate (landed as platform `agents` @
+`809e4d7`):
+
+- `ah-auth`: `operator::require_operator_bearer(headers, &base_jwt)` and
+  `OperatorAuthError` (`TenantSessionCookie`, `MissingBearer`,
+  `InvalidToken`): the boundary check that was `require_operator`'s body,
+  moved without a change of behaviour (the same cookie parsing, the exact
+  `Bearer` prefix, the operator configuration derived from the platform's).
+  `ah-platform-api`'s `admin_handlers::require_operator` calls it and maps
+  each variant to the message it answered before. `ah-auth` gains the `http`
+  crate (already in the lock) for `HeaderMap`.
+- `src/triage/mod.rs`: `triage_router(state)` (the routes of
+  [Operator REST](#operator-rest), the `POST` fallback on a group, the
+  `:revoke` segment split in the handler because a route segment cannot mix a
+  capture and a literal), `TriageState` (the `TriageStore`, the platform
+  `JwtConfig`, an injected `Clock`; its `Debug` prints neither), `Permission`
+  with `granted_by`, the query, `X-AH-Reason` and body parsing (16 KiB, read
+  while streaming). The order is credential, permission, request values,
+  store. The request log is the ingest origin's middleware: route template,
+  status, outcome; never a note, a reason, a URL or a header.
+- `src/triage/model.rs`: `GroupStatus` and `maintainer_may_move` (exactly the
+  maintainer edges of [Lifecycle](#lifecycle)), `SortKey`, `RevokeCause`,
+  the request and response bodies (`ToSchema`; the CLI deserializes the same
+  types) and their validation (`is_valid_issue_url`, stricter than the
+  column's `CHECK`, never looser).
+- `src/triage/store.rs`: `TriageStore` over the `breakage_triage` login. Each
+  write and its `breakage_audit_log` row run in one transaction; a status
+  change runs under the group's row lock (`SELECT … FOR UPDATE`). Distinct
+  reporters and the hashes shown count epochs `epoch_of(now) - 1` and later.
+  No query names the installation, epoch or raw report table. A write with
+  an `Idempotency-Key` (`IdempotentRequest`) looks up a live record first and
+  replays it (`WriteOutcome::Replayed`), otherwise records its response in
+  `breakage_request_idempotency` before committing, and rolls back and
+  replays when a concurrent request with the key committed first.
+- `src/triage/cursor.rs`: the keyset cursor (base64url without padding of the list
+  name, the sort value and the id), `src/triage/error.rs`: `TriageError` with
+  fixed titles and details per reason, through the ingest origin's shared
+  `problem_response`.
+- `src/triage_cli.rs` and `src/bin/ah-breakage-triage.rs`: the CLI
+  (`Cli`, `run`, `TriageClient`, `OperatorToken` whose `Debug` is redacted,
+  `CliError`); `reqwest` moves from a dev-dependency to a dependency and
+  `chrono` is added, both already in the lock, so `platform/Cargo.lock`
+  gains two dependency edges and no package, and the parent's `Cargo.lock`
+  (which resolves `ah-auth` for `ah-rest-server`) gains the `ah-auth` to
+  `http` edge.
+- `src/main.rs`: `serve-triage` and the refusal in `serve-ingest` (see
+  [Running the service](#running-the-service)); `openapi --triage`
+  (`triage_openapi()` in `src/openapi.rs`, with the `operator_token` bearer
+  scheme).
+- `migrations/postgres/20261023000002_triage_plane.{up,down}.sql`: the real
+  body of `breakage_revoke_reporter(bytea, text)` (`CREATE OR REPLACE`, which
+  keeps the owner and the grants; HMAC-SHA-256 with the built-in `sha256()`,
+  RFC 2104 pads over the zero-padded 32-byte key, `uuid_send(id)` as the id
+  bytes, so no extension; a malformed hash or cause raises SQLSTATE `22023`);
+  a replacement of the genesis `CHECK` on `breakage_groups.issue_url`, which
+  could never pass: `{1,500}` exceeds PostgreSQL's repetition limit of 255,
+  so every non-`NULL` link raised `invalid regular expression` (the schema
+  sketch above shows the replacement); the index
+  `breakage_audit_log (target, id)` behind a group's status history;
+  `breakage_request_idempotency` (operator, operation, canonical path, key,
+  body and reason hashes, the response, creation and expiry; a group write's
+  row references its group `ON DELETE CASCADE`, so a group's retention also
+  removes the stored responses quoting its notes; owned by `breakage_owner`,
+  `SELECT, INSERT, UPDATE` for `breakage_triage` only); and the function's
+  `search_path` pinned as `pg_catalog, public, pg_temp`, because without
+  `pg_temp` named last PostgreSQL searches the caller's temporary tables
+  first, and the triage login could shadow the epoch and installation tables
+  with its own. The checksum manifest gains the two lines and its pinned
+  hash moves.
+
+Retention, epochs, the regression rule and the metrics (BI4), in the same
+crate (landed as platform `agents` @ `bcb2def`):
+
+- `src/regression.rs`: `automatic_transition` (the pure rule of
+  [Lifecycle](#lifecycle)), `AutomaticTransition` (`Regressed`, `Reopened`),
+  `REGRESSION_GRACE_SECONDS`, and `compare_release_versions`, SemVer 2.0.0
+  §11 precedence over the release grammar (no new dependency): a
+  pre-release precedes its release, the tags compare in ASCII order
+  (`alpha` < `beta` < `dev` < `rc`), and `rc` < `rc.1` < `rc.10`. So a group
+  fixed in `0.8.0` does not regress on any `0.8.0-*` report. A stored
+  `fixed_in_version` outside the grammar falls back to the grace branch.
+- `src/store.rs`: step 5 of `accept` returns the group's lifecycle fields
+  under its row lock, and step 5a applies the rule
+  (`AcceptOutcome::transition`); `AuthError::RateLimited` gains `limit`.
+- `src/retention.rs`: `RetentionJob` (`new(pool)`, `with_clock`,
+  `with_batch_size`, `run` → `RetentionRun::{Completed(RetentionReport),
+Skipped}`), the periods as constants, `RETENTION_LOCK_KEY` (a session
+  advisory lock on a connection detached from the pool, after
+  `SET ROLE breakage_owner`). Each statement deletes at most a batch by
+  row id (a TID scan over `= ANY(ARRAY(...))`) and restates its condition; the
+  epoch fold deletes reporter rows and adds their counts to
+  `reporters_by_epoch."<epoch>"` in one statement, then the epoch's raw
+  reports go, then the key.
+- `src/metrics.rs`: `IngestMetrics` (the in-memory increments; `flush`
+  keeps them on failure), the ingest router's counting middleware (outside
+  the per-IP layer), `Route`, `RateLimitKind`, `DeletionCause`,
+  `render_exposition` and `FLUSH_INTERVAL` (15 s); the triage router serves
+  `GET /metrics` (`triage::METRICS_PATH`).
+- `src/main.rs`: the `retention` subcommand; `serve-ingest` flushes the
+  metrics periodically and after draining.
+- `migrations/postgres/20261023000003_retention_metrics.{up,down}.sql`:
+  `breakage_metric_counters` (owned by `breakage_owner`; `SELECT, INSERT,
+UPDATE` for `breakage_ingest`, `SELECT` for `breakage_triage`; label
+  character set `CHECK`) and `breakage_record_automatic_status_change(uuid,
+text, text, text, timestamptz)` (`SECURITY DEFINER`, `search_path`
+  `pg_catalog, public, pg_temp`, `EXECUTE` for `breakage_ingest` only),
+  which writes the audit row of an automatic change only for one of the two
+  automatic edges, at a whole hour, of a group whose stored state is that
+  edge's result. The checksum manifest gains two lines and its pinned hash
+  moves.
+
+The client runtime (BI5), behind the `client` feature (measured on
+`agents` @ `19a13bf3e` plus BI5, reviewed). The feature
+adds the optional dependencies `ah-config-types`, `reqwest`, `tokio` and
+`rand` and nothing else; `uuid` was not needed, since the installation id is
+the service's to draw:
+
+- `ah-config-types/src/breakage_reports.rs`: `BreakageReportsConfig` (the
+  section, in `config-core`'s `SchemaRoot` and the published schema),
+  `BreakageReportsLayer::from_layer_document` (one `config_core::ResolvedLayer`
+  with its loaded tier), `resolve_breakage_reports(layers, enforced)` (the
+  four keys through `apply_policy_floor`; for a pinned key, or a pinned
+  `breakage-reports` table, only the lowest layer naming it is read, so the
+  pin binds even on unmasked layers) and `DEFAULT_ENDPOINT` (`None`).
+  `policy_floor.rs` declares the four keys.
+- `src/client/gate.rs`: `ConsentGate` (`new(layers, enforced,
+kill_switches)`, `decide(receipt)`), `GateDecision` (`mode`, `endpoints`,
+  `subsystems`, `resolved`), `GateMode` (`Send`, `DryRun`, `Off(OffReason)`),
+  `OffReason` (`kill_switch`, `do_not_track`, `enforced_off`, `not_enabled`,
+  `no_consent`, `consent_outdated`, `no_endpoint`, `invalid_endpoint`, in that
+  order of precedence), `KillSwitches` (`from_process_env`, `from_lookup`),
+  `SubsystemFilter` and `Endpoints` (the three routes below the configured
+  report route). A dry run needs no consent receipt, since nothing leaves the
+  host.
+- `src/client/consent.rs`: `CONSENT_TEXT`, `CONSENT_TEXT_VERSION` (1) and
+  `ConsentReceipt` (version and date; one for another version reads as
+  `consent_outdated`).
+- `src/client/credential.rs`: `InstallationToken` (the service's strict
+  grammar, `Debug` redacted, no `Display`, its value read only by the
+  transport), `InstallationRecord` (`token`, `consent`, `stopped`),
+  `InstallationStore` (`installation.json`: a `0700` directory, an exclusively
+  created `0600` temporary file renamed into place, a group- or
+  world-readable file narrowed back to `0600` on read and a widened
+  directory back to `0700` on write, 64 KiB read cap),
+  `StoppedReason` and `default_state_dir`. The stop reason is persisted so a
+  restart does not resend with a refused credential.
+- `src/client/local_log.rs`: `LocalLog` (`append`, `read_lines`, `delete`):
+  the report bytes are copied into the line, not re-serialized; outcomes
+  `accepted`, `duplicate`, `dry_run`, `dropped_queue_full`,
+  `retry_exhausted`, `subsystem_not_allowed`, or a reason code (anything
+  else from the network becomes `unrecognized_reason`); rotation to
+  `log.jsonl.1` before a line would pass 1 MiB.
+- `src/client/outbox.rs`: `Outbox` (the `HourlyAggregator` with the
+  `ReportingClient` and the injected timer; `record` applies the subsystem
+  filter, `preview` returns the canonical bytes of the unsent reports).
+- `src/client/sender.rs`: `Sender` (`decide`, `run_cycle`: sleep to the hour
+  boundary, close the window there so `preview` is final, sleep 0-600 s,
+  decide, `drain`), `register_installation`, `opt_out` (`OptOutReport`,
+  `ServiceDeletion`, `NotDeletedReason`) and `backoff_delay`: uniform in
+  `[max(60, upper / 2), upper]`, `upper = min(120 · 2^retry, 3600)` seconds,
+  which keeps every wait between 1 minute and 1 hour with equal jitter. The
+  24-hour budget covers every retry of one report, `Retry-After` waits
+  included; a `Retry-After` is honoured between 1 minute and 24 hours, so
+  `Retry-After: 0` cannot turn one report into a request every 2 seconds.
+  A transient failure of the re-registration (`429`, `5xx`, no
+  answer) is retried like the report; another refusal stops as
+  `installation_unknown`. A status the spec does not list (a redirect, which
+  is never followed, or `404`) is dropped as `http_<status>`. Every body is
+  validated again at send time. Before every request, and again after each
+  answer, the installation file is read back: if it is gone (an opt-out
+  while a report was being retried), holds another token, is stopped or
+  lacks a current consent receipt, the drain ends (`withdrawn`) with no
+  further request, log line, re-registration or write, so a withdrawal is
+  honoured within one wait and a late save cannot recreate a deleted
+  credential. `opt_out` deletes the local file even when it is malformed or
+  not a regular file.
+- `src/client/transport.rs`: `HttpTransport` (`reqwest`, rustls, no
+  redirects, 10 s connect and 30 s request timeouts, 16 KiB answer cap; only
+  the problem's reason code is read). A loopback endpoint is reached without
+  any proxy, so an `HTTP_PROXY` never sees the token over plain `http://`;
+  other endpoints honour the environment's proxy settings, which see only
+  the TLS tunnel.
+- `src/client/time.rs`: `Timer` (`now_unix`, `sleep`), `SystemTimer`,
+  `RandomSource` (`up_to`), `OsRandom`.
+
+The daemon's outbox and `ah breakage-reports` (BI5b, on `agents` @
+`88eb4d8e0` plus BI5b, reviewed; the BI5b test binaries below pass there):
+
+- `ah-breakage-report/src/builder.rs`: the event's wire form,
+  `BreakageEvent::to_json_bytes` and `from_json_bytes`: the report's members
+  without `client`, `window_start` and `occurrences`, plus the optional
+  `component_version` and `changed_fields_truncated`. Reading one applies
+  what the service applies to a report: the 8 KiB cap, strict JSON (a
+  repeated member is refused), a closed member set, then the real validator
+  over the builder's probe report. Nothing is repaired (unsorted or
+  duplicate changed fields and a `component_version` the builder would drop
+  are refused), and the `Rejection`'s pointer is into the event.
+- `ah-breakage-report/src/client/service.rs`: `OutboxService` (one per
+  daemon: the `Outbox` behind a mutex, the `InstallationStore`, a
+  `GateSource`): `submit` (an event's wire form into the outbox under the
+  last gate's subsystem allow-list; a refused event is not counted),
+  `preview` (the gate rebuilt, an hour that has ended closed, the exact
+  bodies, the open keys and drop counters), `run_sender` (forever
+  `Sender::run_cycle_with`, with the gate rebuilt at the moment of deciding,
+  after the hour and the 0-10 minute waits, so a force-off or opt-out during
+  the wait counts) and `closed_gate` (what a gate source returns when the
+  configuration cannot be read: off). `Sender::run_cycle` is now
+  `run_cycle_with` over a fixed gate; the sender still reads the
+  installation file before each request.
+- `ah-rest-server/src/handlers/breakage_reports.rs`:
+  `POST /api/v1/breakage-reports/outbox` (`202 {outcome}`: `new_key`, `counted`,
+  `overflow`, `clock_out_of_range`, `subsystem_not_allowed`; `422` with the
+  reason code and pointer in the detail, never the value; `400` for a body
+  that is not JSON; `413` above the cap; a 16 KiB extractor limit) and
+  `GET /api/v1/breakage-reports/preview`
+  (`{mode, off_reason, reports, open_keys, stats}`, each report a JSON string holding the exact bytes,
+  so that re-encoding the answer cannot change them). Both answer `503`
+  where no outbox is installed (`ServerConfig::breakage_reports`, `None` by
+  default), and are mounted on the open server only.
+- `ah-rest-server/src/data_auth.rs`: `is_breakage_reports_route` and
+  `authorize_breakage_reports_route`, run first by the data-auth layer: the
+  GUI token, a REST credential when REST authentication is configured (the
+  tenant middleware validates it) and the WebUI cookie for `GET` only; a
+  session capability token or an SDK token is `403`; no credential, an
+  unknown scheme, an unknown GUI token or an unverifiable REST credential is
+  `401`; a multi-tenant deployment has no outbox.
+- `ah-cli/src/breakage_reports_cmd.rs`: `Commands::BreakageReports`
+  (`status`, `enable [--yes]`, `disable [--keep-log]`,
+  `preview [--example]`, `log`; `--json` is the global flag).
+  `preview --example` prints the [Example](#example) dated the hour it is
+  printed in and validated against the system clock: the example's own
+  fixed `window_start` would be refused as `timestamp_out_of_range` 7 days
+  later. Every other member is the example's.
+  `gate_from_config`
+  builds the `ConsentGate` from `ConfigResult::effective` (every layer's
+  section with its tier) and `Provenance::enforced`, the same way for the
+  command and the daemon. `enable` refuses a pinned `enabled = false` with
+  "cannot change 'breakage-reports.enabled': it is enforced by system
+  configuration" before showing the text, registering or writing anything;
+  without `--yes` it asks `[y/N]` on a terminal and refuses when stdin is
+  not one; an installation that is not stopped is kept (its receipt
+  renewed), otherwise a new one is registered; then the user file gets
+  `enabled = true`. `disable` runs `opt_out`, then writes `enabled = false`
+  (not when the key is pinned) and says whether the service row was
+  deleted. `status --json` reports `state` (`on`, `dry_run`, `off`,
+  `stopped`) and `reason` (an `OffReason` or a `StoppedReason`), the
+  resolved keys, the consent receipt and the running daemon's outbox.
+  `preview` asks the running daemon (`GET …/preview` with a
+  connection-bound GUI token; a daemon is never started for it) and prints
+  each body on its own line on stdout, the summary on stderr.
+  `daemon_outbox_service` and `spawn_daemon_sender` are the daemon's: the
+  device daemon (`UnifiedServerConfig::account_limits_scheduler`, the flag
+  that already marks it) installs the service with `Component::Daemon`,
+  this build's version and OS family, a gate source that reloads the
+  configuration (`load_config`) and fails closed, and runs the sender on a
+  detached task. Servers install none.
+
+The admin WebUI triage page (BI6; details in [WebUI page](#webui-page)):
+
+- `platform/src/viewmodel/admin-breakage-vm.ts`: `buildGroupQuery` (the
+  filter form to a `BreakageGroupQuery`), `BreakageGroupPager` (paging over
+  `next_cursor`), `allowedActions` and `ACTION_TARGET` (the maintainer
+  edges), `triageControls` (enabled, or disabled with the reason),
+  `buildStatusPatch` (the `PATCH` body), `noteError`, `IdempotencyKeys`,
+  `buildVersionChart`, `occurrencesLabel`, `isSafeIssueUrl`,
+  `problemMessage`.
+- `platform/src/admin/BreakageGroupsPage.tsx`, `BreakageGroupDetailPage.tsx`,
+  `BreakageStatusBadge.tsx`; the `BreakageTriageApi` and `AdminPlaneApi`
+  seam in `types.ts`, exported from `index.ts`; stories in
+  `platform/src/stories/admin/Breakage*.stories.tsx` over the invented data
+  and in-memory API of `breakage-fixtures.ts`.
+- `webui/admin/src/adminApiClient.ts`: the triage slice over
+  `/operator/v1/breakage/*` on the admin origin (`BreakageRequestError`
+  carries the status and the problem's reason); `AdminApp.tsx`: the two
+  routes; `vite.config.ts`: the dev and preview path rule.
+- `js-libs/rest-client/src/types.ts`: the wire types;
+  `js-libs/platform-contract/src/admin/index.tsx`: the open-source stubs.
+
+The end-to-end check and the deployment (BI7; details in
+[Deployment](#deployment)):
+
+- `platform/crates/ah-breakage-ingest/tests/client_e2e_pg.rs`: the client
+  runtime of `ah-breakage-report` (a dev-dependency with `client`, beside
+  `utoipa` and `test-registry`; the production binary never links it)
+  against the real ingest router over an ephemeral PostgreSQL. One
+  `SharedClock` is both the service's `Clock` and the client's `Timer`.
+- `nix/nixos-modules/ah-breakage-ingest.nix`
+  (`services.agent-harbor.breakage-ingest`) and its evaluation test
+  `nix/nixos-modules/tests/ah-breakage-ingest-eval-test.nix` (the flake
+  check `ah-breakage-ingest-eval-test`); the module is in
+  `nixosModules.default` and exported as `nixosModules.ah-breakage-ingest`.
+  `platform/specs/Platform-Deployment-Topology.md` lists the service
+  (component 9) and its secret.
+- The local database URLs put the role in the `user` parameter
+  (`postgresql:///breakage?host=/run/postgresql&user=breakage_ingest`):
+  sqlx 0.8 parses the URL with the `url` crate, which refuses
+  `postgresql://role@/db` (`EmptyHost`: credentials with an empty host).
+  The access point's documented example and the admin API VM test use that
+  form; recorded as
+  `issues/2026-10-24-the-documented-unix-socket-database-url-of-the-access-point-is-refused-by-sqlx.org`.
 
 ## Key Integration Tests
 
@@ -1762,7 +2561,11 @@ All in `crates/ah-breakage-report/tests/`, run with
   `test_bi1_registry_account_limits_entry_matches_the_model`.
 - `dependency_closure.rs`:
   `test_bi1_default_features_reach_no_network_or_credentials` (since BI1b it
-  also requires `sha2` in the closure),
+  also requires `sha2` in the closure; since BI5b, when workspace members
+  enable `client`, `cargo metadata` unifies it into the graph, so taint is
+  computed with the crate's own optional edges removed, and a name also
+  declared non-optional is never treated as optional; a temporary
+  non-optional `ah-credentials` makes it fail with 92 violations),
   `test_bi1_sources_name_no_io_or_network_api`.
 - `builder.rs` (BI1b): `test_bi1b_builder_output_always_validates` (5,000
   seeded cases of arbitrary parser-side keys, dynamic markers, array
@@ -1774,6 +2577,239 @@ All in `crates/ah-breakage-report/tests/`, run with
   `test_bi1b_shape_fingerprint_and_group_key_are_canonical` (golden vectors
   for the example and the empty list, computed independently).
 - `aggregate.rs` (BI1b): `test_bi1b_aggregation_is_bounded_per_hour`.
+- `dependency_closure.rs` (BI5): `test_bi5_client_feature_is_the_only_path_to_network`
+  (the manifest's split, the client closure reaching the HTTP stack only
+  through the optional dependencies and never `ah-credentials`, the client
+  sources only under the gated `src/client/`).
+
+The client runtime's (BI5), run with
+`just test-rust-package ah-breakage-report --features client` (the two files
+declare `required-features = ["client"]`), against the loopback fixture
+server of `tests/client_common/mod.rs` (the real validator, scripted
+statuses; justified there, see [Tests and fixtures](#tests-and-fixtures)):
+
+- `client_gate.rs`: `test_bi5_nothing_is_sent_without_consent` (`enabled =
+false`, no receipt, an outdated receipt, `AH_DISABLE_BREAKAGE_REPORTS`,
+  `DO_NOT_TRACK=1`, a dry run, the administrator's pin and a repository's
+  `enabled = true` through the real `config-core` loader: no request, the
+  reports kept for `preview`; then a repository endpoint receives nothing
+  while the trusted one gets every report, the positive control).
+- `client_sender.rs`: `test_bi5_sender_handles_each_status`,
+  `test_bi5_preview_matches_sent_bytes_and_log` (also the rotation at 1 MiB
+  and the 0-10 minute delay of `run_cycle`),
+  `test_bi5_installation_credential_is_private`,
+  `test_bi5_opt_out_deletes_locally_and_works_offline` (also an opt-out
+  during a retry: no request, log line or write after it).
+- `crates/ah-config-types/tests/breakage_reports_floor.rs`:
+  `test_bi5_repo_scope_cannot_enable_or_redirect`.
+
+The daemon's outbox and the command's (BI5b; passing on `agents` @
+`88eb4d8e0` plus BI5b, 2026-10-24, each binary run alone with
+`just test-rust-package-focused <crate> --test <binary>`), against
+the same loopback fixture server (included by path; justified in each
+file's header):
+
+- `crates/ah-rest-server/tests/breakage_reports_outbox.rs`, run with
+  `just test-rust-package ah-rest-server -E 'binary(breakage_reports_outbox)'`:
+  `test_bi5b_daemon_outbox_route_validates_events` (the real server and
+  data-auth layer: a GUI token's event accepted, then counted; a synthetic
+  secret in a field path `422 secret_detected` with no outbox entry and no
+  echo; an unregistered surface `422`, a non-JSON body `400`; a session
+  capability token `403`; no credential, an unknown scheme, a forged GUI
+  token and an unverifiable `Bearer` `401`; the WebUI cookie on the `POST` `403`, with or without
+  `Sec-Fetch-Site: same-origin`, and `200` on the preview; the preview's own
+  refusals; a
+  scan of the captured server log for the secret's marker, with a positive
+  control), `test_bi5b_preview_bytes_equal_sent_bytes` (events posted
+  through the route, the preview after the hour, one sender cycle with the
+  gate rebuilt from the real configuration files: the bodies the fixture
+  received equal the previewed bytes, the real validator accepted each, and
+  the local log holds them).
+- `crates/ah-cli/tests/breakage_reports_cli.rs` (the real `ah` binary in a
+  private namespace), run with
+  `just test-rust-package ah-cli -E 'binary(breakage_reports_cli)'`:
+  `test_bi5b_cli_enable_refused_when_enforced` (a pinned `enabled = false`:
+  `enable --yes` fails with the enforced message, no receipt, no request,
+  no write; `status --json` names `enforced_off`; the same namespace
+  without the pin enables, the positive control),
+  `test_bi5b_cli_enable_disable_round_trip` (`enable` without `--yes` off a
+  terminal refuses; `enable --yes` registers once, writes the `0600` file
+  in a `0700` directory with consent text version 1, sets `enabled`;
+  `status` is `on`; `log` prints the log; `disable` sends `DELETE self`
+  with the token, removes the file and the log and sets `enabled = false`;
+  with the fixture stopped, `disable` still removes the local state and
+  says the service-side installation was not deleted; neither token appears
+  in any command's output or in any file left in the namespace).
+- `ah-breakage-report/src/builder.rs` unit test
+  `wire_form_round_trips_and_refuses_what_build_would_repair`.
+
+The ingest service's (BI2), in `platform/crates/ah-breakage-ingest/tests/`, run
+with `just test-rust-package ah-breakage-ingest` against an ephemeral
+Postgres (each `*_pg` test creates, migrates and drops its own database and
+fails, rather than skips, without `DATABASE_URL`):
+
+- `ingest_pg.rs`: `test_bi2_accepts_groups_and_counts_reports_pg`,
+  `test_bi2_same_natural_key_is_duplicate_pg`,
+  `test_bi2_established_needs_four_registration_days_pg`.
+- `privacy_pg.rs`: `test_bi2_refused_reports_persist_and_log_nothing_pg`
+  (the forbidden classes of [Test obligations](#test-obligations), each
+  refused by the service with its reason and pointer; no table but the
+  refusal counter changes and that counter rises by one; a scan of the
+  captured log and a `pg_dump` finds none of the markers, the token, its
+  secret or the installation id; vacuity guards for both scans and for the
+  accept path).
+- `schema_pg.rs`: `test_bi2_schema_has_no_identifying_columns_pg`,
+  `test_bi2_migrates_as_a_createrole_database_owner_pg`.
+- `installations_pg.rs`: `test_bi2_installation_token_lifecycle_pg`.
+- `http.rs`: `test_bi2_body_limit_and_media_type` (against an unreachable
+  database, so these answers provably need none),
+  `test_bi2_openapi_document_lists_the_ingest_routes`.
+- `migration_policy.rs`: the checksum pins, forward-only numbering, and the
+  agreement of the platform hook's `--checksum` with the Rust normalizer.
+
+The triage plane's (BI3), same crate and recipe:
+
+- `triage_pg.rs`: `test_bi3_triage_lifecycle_and_filters_pg` (groups seeded
+  through the ingest router; every filter and sort; pages of 2 equal one page
+  for each sort, and a group created between pages neither repeats nor skips
+  a row; the lifecycle with its refusals; notes; issue links up to the
+  longest the `CHECK` stores; the detail; refusal counts; no list or write
+  response holds an installation id, a secret hash, a group key or a
+  reporter hash), `test_bi3_triage_refuses_tenant_credentials_and_non_mfa_writes_pg`
+  (every route with no credential, an installation token, a tenant JWT,
+  another platform's operator JWT and the tenant cookie; reads without `mfa`,
+  every write `403`; nothing changed), `test_bi3_mutations_are_audited_without_note_text_pg`
+  (one row per mutation with its detail, none for a refusal, the note's text
+  only in the notes table and never in the audit or service log, the log
+  append-only for the superuser and the triage login),
+  `test_bi3_revoke_by_reporter_hash_pg` (the shown hashes equal an
+  independent HMAC, the revoked installation answers `403
+installation_revoked` and the others report on, `reporter_not_found`,
+  `reason_required`, a second revocation keeps the first, the triage login
+  is refused the installation, epoch and raw report tables, two newer epochs
+  retire a hash, and temporary tables shadowing the epoch and installation
+  tables are not read by the definer function),
+  `test_bi3_idempotency_key_replays_writes_pg` (a retried note with the same
+  key is stored and audited once and answered with the first response, also
+  for a differently spelled equal body; another body or reason `409
+idempotency_key_reused_with_different_payload`; keys per operator and per
+  path; 8 concurrent retries write one note; malformed keys `422`; a keyed
+  group change replays after the group moved on, also by the `POST`
+  fallback; a revocation retry audits once; after 24 hours the key starts
+  anew; the key is never logged; deleting a group deletes its records).
+- `triage_cli_pg.rs`: `test_bi3_triage_cli_against_real_service_pg` (the real
+  binary with a clean environment: `list --json` with filters, `show`, `ack`,
+  `resolve --fixed-in`, `note` from stdin, `link`, the token from a file and
+  from `AH_OPERATOR_TOKEN`, failures as exit status 1 with the reason, no
+  token flag, no plain http off loopback, the token in no argument and no
+  output; the writes audited; the library entry point in process).
+- `processes.rs`: `test_bi3_ingest_process_holds_no_jwt_secret` (the real
+  binary), `test_bi3_triage_openapi_document_lists_the_triage_routes`.
+- `ah-auth`'s `operator::tests::test_require_operator_bearer_boundary`, and
+  `ah-platform-api`'s `admin_plane_boundary` suite, unmodified.
+
+BI4's, same crate and recipe:
+
+- `retention_pg.rs`: `test_bi4_retention_deletes_on_schedule_pg` (each
+  period at the day before and the day it is due, every run repeated to
+  prove idempotence, the metrics equal to what was deleted),
+  `test_bi4_epoch_key_destruction_unlinks_reporters_pg` (the fold with a
+  batch of one, the key `NULL`, no dump byte holding an old hash, no
+  remaining key recomputing one, the revocation function not finding it, a
+  new hash in the new epoch), `test_bi4_retention_runs_once_at_a_time_pg`
+  (a held lock skips, two concurrent replicas delete and count each row
+  once, the ingest login cannot run the job).
+- `regression_pg.rs`: `test_bi4_regression_rule_reopens_only_matching_reports_pg`
+  (both branches of the rule, the grace, `ignored_until`, the audit rows,
+  the function refusing forged calls and the triage login).
+- `metrics_pg.rs`: `test_bi4_metrics_carry_no_content_pg` (expected values
+  after real traffic; every name and label value in its closed vocabulary;
+  no marker, token, id, hash, key, address or version in the exposition).
+- `schema_pg.rs` extended with the new table, grants and function.
+
+BI6's (measured 2026-10-24 on agent-harbor `agents` @ `d5cc40385` plus the
+BI6 changes, with platform at the tree landed as `agents` @ `50a7ef9`; the
+review re-ran each one there after its fixes):
+
+- `platform/src/viewmodel/__tests__/admin-breakage-vm.test.ts`, run by
+  webui/app's vitest from `webui/app` (`npx vitest run` with the file's
+  path): "admin breakage view model filters, sorts and pages groups" (blank
+  filters left out, statuses in lifecycle order, `seen_since` as the start
+  of the day; paging follows `next_cursor` with the same filters and sort,
+  drops a repeated id, stops on the last page, and discards a late answer to
+  a superseded query; a refusal kept with its reason); "admin breakage view model maps a status change
+  to the PATCH body along the lifecycle edges" (the edges, the fixed-in
+  version grammar, the future ignore-until day, one idempotency key per
+  change kept until it succeeds, the note rules); "admin breakage view model disables the controls
+  with the reason for an operator without mfa" (also after a service
+  `403`); "admin breakage view model labels occurrence sums 'at least'" (and the chart's per-day,
+  per-version sums with gap days); "admin breakage view model renders only https issue links the
+  service accepts". The one stand-in, for `listBreakageGroups`, is justified
+  in the file header. 5 passed.
+- `webui/e2e-tests/tests/admin/e2e_admin_breakage_triage.spec.ts`, run from
+  `webui/e2e-tests` with `./start-servers.sh` and the spec's path, no mocks:
+  `e2e_admin_breakage_triage_flow` (the seeded groups, each sum "at least";
+  the provider filter; the group's counts, reporter counts and per-version
+  chart; resolve with fixed-in `0.7.4`; a note; both writes carrying an
+  `Idempotency-Key`; the list's status and status filter reflecting the
+  change; the service's stored state) and
+  `e2e_admin_breakage_controls_disabled_without_mfa` (the reason shown,
+  every control disabled, no reporter hashes, and the service refusing the
+  same write `403 permission_denied`): 2 passed. With `--repeat-each=2` and
+  `--workers=1`, which makes the second run find the group resolved and
+  reopen it first, 4 passed. Removing the `Idempotency-Key` header from the
+  client makes the flow test fail. The review's run, after its fixes: 2
+  passed; `e2e_admin_hosted_auth_boundary` 2 passed; `just
+webui-admin-build` (the bundle carries the real pages) and `just
+webui-storybook-build` (the five breakage stories) built.
+- Review fixes: the run's operator-token secret reached every server the
+  harness started after the breakage stack (it was exported to the shell);
+  it is now passed to the Playwright run alone. The dev-server path rule
+  matched any path starting with `/operator/v1/breakage`; it now forwards
+  only `/operator/v1/breakage/…`. Found alongside, not fixed here: the M12
+  customer links double the `/admin` prefix in the admin artifact
+  (`platform/issues/2026-10-24-admin-customer-links-double-the-admin-prefix-in-the-admin-artifact.md`).
+
+BI7's (measured 2026-10-24 on agent-harbor `agents` @ `123df81da` with
+platform `agents` @ `50a7ef9`, both plus the uncommitted BI7 changes, macOS;
+re-measured in review with the test landed as platform `agents` @ `1c92a3a`
+and the review's changes to the module):
+
+- `platform/crates/ah-breakage-ingest/tests/client_e2e_pg.rs`,
+  `test_bi7_client_runtime_against_real_service_pg`, run by
+  `just test-platform-package ah-breakage-ingest`: registration through
+  `register_installation` (the real store authenticates the token); one
+  `Sender::run_cycle` over an outbox holding twelve `breakage-selftest`
+  events and one `account-limits` event, with the service paused by its own
+  switch (`IngestState::set_paused`): the first request is answered
+  `503 ingest_paused`, the sender waits exactly the `Retry-After` (300 s on the
+  injected clock, during which the pause is lifted), resends, and delivers
+  both reports in three requests, 2 s apart; the triage store shows the two
+  groups (the selftest one with occurrences at least 10), the local log two
+  `accepted` lines. A restarted client that aggregated the same events
+  builds the same bytes and gets `duplicate` twice; no count changes.
+  `opt_out` deletes the installation: `BreakageStore::authenticate` answers
+  unknown, the row is gone, a request with the old token is
+  `401 installation_unknown`, the group counts stay, and the captured service log
+  holds neither the token nor its secret. Nothing is mocked; the shared clock
+  and the seeded generator are justified in the file header. Passed, and
+  51/51 for the crate. Negative control: with the pause not set, the test
+  fails on the request count (`(2, 0, 2, None)` against `(2, 0, 3, None)`).
+- `test_bi7_cli_preview_example_validates_now` and
+  `test_bi7_example_report_is_dated_the_hour_it_is_printed_in` in
+  `crates/ah-cli/tests/breakage_reports_cli.rs` cover the `preview --example`
+  fix: passed (4/4 for the file) on a Linux host, and both failed with the
+  fixed hour restored.
+- `nix/nixos-modules/tests/ah-breakage-ingest-eval-test.nix`, evaluated
+  with `nix eval` for `x86_64-linux` (no Linux builder was used, so the
+  check derivation itself was not built): no findings, and the whole
+  system of the test's proxy configuration instantiates
+  (`system.build.toplevel.drvPath`). Negative control: putting
+  `$remote_addr` in the log format, appending to `X-Forwarded-For`, dropping
+  the operator origin's `deny all`, removing the unspecified-listener
+  refusal and running retention as the ingest user each produce their
+  finding; in review, `forceSSL` in place of `onlySSL` produces four
+  findings and the plain-HTTP vhost without its log configuration one.
 
 ## Assumptions
 
@@ -1794,7 +2830,11 @@ All in `crates/ah-breakage-report/tests/`, run with
    on the product's domain, and the front proxy in front of it must drop the
    client address from its logs. Proposed: a dedicated subdomain for the
    ingest origin, separate from the platform API origin, so its logging
-   policy can differ.
+   policy can differ. Until it is decided, `DEFAULT_ENDPOINT` stays `None`
+   and the deployment module takes the name as `frontProxy.ingest.domain`
+   (see [Deployment](#deployment)). If the origin is served through the
+   Cloudflare edge, the edge's own request logs are a second place a client
+   address could be kept, which the decision must also cover.
 2. **Decision Needed: operator token issuance before the Operator Console.**
    Nothing issues operator-audience tokens in production today
    (`create_operator_token` is called only from tests). Options:
@@ -1837,7 +2877,8 @@ All in `crates/ah-breakage-report/tests/`, run with
 
 ## Planned Changes
 
-All of this document except BI1 and BI1b is planned work. The milestones in
+All of this document except BI1, BI1b, BI2, BI2b, BI3, BI4, BI5, BI5b, BI6
+and the BI7 end-to-end test and deployment module is planned work. The milestones in
 [2026-10-23-Breakage-Ingestion-API.milestones.org](../milestones/2026-10-23-Breakage-Ingestion-API.milestones.org)
 implement it in dependency order:
 
@@ -1847,15 +2888,17 @@ implement it in dependency order:
    builder, the fingerprint and the aggregation (BI1b, implemented). No
    network.
 2. **The service (BI2-BI4).** Ingest with registration, authentication,
-   storage and grouping (BI2); the rate limits (BI2b); operator triage REST
-   and the triage CLI (BI3); retention, epoch rotation, the regression rule
-   and metrics (BI4).
+   storage and grouping (BI2, implemented); the rate limits (BI2b,
+   implemented); operator triage REST and the triage CLI (BI3, implemented);
+   retention, epoch rotation, the regression rule and metrics (BI4, implemented).
 3. **The client (BI5, BI5b).** Configuration keys and the policy floor, the
-   consent gate, the outbox, the sender and the local log (BI5); the
-   daemon's outbox route and `ah breakage-reports` (BI5b).
+   consent gate, the outbox, the sender and the local log (BI5,
+   implemented); the daemon's outbox route and
+   `ah breakage-reports` (BI5b).
 4. **The WebUI page (BI6).**
 5. **End to end and deployment (BI7).** The client runtime against the real
-   service, and the live deployment checks.
+   service and the deployment module (implemented), and the live deployment
+   checks (pending, with the default endpoint of Open Question 1).
 
 The account limits wiring (drift detail, status detail, the scheduler, the
 proxy recorder and the browser collector) is milestone AL22 of the account

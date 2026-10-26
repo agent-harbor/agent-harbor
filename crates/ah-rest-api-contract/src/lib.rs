@@ -32,7 +32,9 @@ pub mod validation;
 pub mod workflow;
 
 pub use account_limits::*;
-pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
+pub use ah_domain_types::{
+    AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel, SessionPriority,
+};
 pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
@@ -175,6 +177,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionOption,
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
+            SessionPriorityChangedEvent,
+            ah_domain_types::SessionPriority,
+            UpdateSessionRequest,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,
@@ -589,6 +594,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountCredentialFactor,
             account_limits::AccountCredentialFacts,
             account_limits::AccountLimitCollector,
+            account_limits::AccountLimitRefusedRequest,
             account_limits::AccountLimits,
             account_limits::AccountCredentialSummary,
             account_limits::AgentCredentialSummary,
@@ -596,7 +602,16 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::HardCredentialSummary,
             account_limits::AccountLimitsList,
             account_limits::AccountLimitWindowUpdated,
-            account_limits::AccountCredentialsUpdated
+            account_limits::AccountCredentialsUpdated,
+            account_limits::AccountLimitObservationsBatch,
+            account_limits::AccountLimitObservationUpload,
+            account_limits::AccountLimitObservationsAck,
+            account_limits::AccountLimitsRefreshRequest,
+            account_limits::AccountLimitsRefreshAccepted,
+            account_limits::AccountLimitsRefreshSkipped,
+            account_limits::AccountLimitsRefreshRefused,
+            account_limits::AccountLimitsRefreshStarted,
+            account_limits::AccountLimitsRefreshFinished
         ))
     )]
     struct ApiDoc;

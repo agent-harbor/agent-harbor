@@ -1644,6 +1644,7 @@ mod tests {
 
     /// Verify format_size across representative breakpoints.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_size() {
         assert_eq!(format_size(0), "0 B");
         assert_eq!(format_size(512), "512 B");
@@ -1654,12 +1655,14 @@ mod tests {
 
     /// Verify format_age handles various timestamp formats.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_age_unknown() {
         assert_eq!(format_age("not-a-timestamp"), "unknown");
     }
 
     /// Verify format_text produces the empty-set message.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_text_empty() {
         let output = format_text(&[]);
         assert_eq!(output, "No starting points found.\n");
@@ -1667,6 +1670,7 @@ mod tests {
 
     /// Verify format_json produces valid JSON with expected top-level keys.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_json_empty() {
         let json_str = format_json(&[]).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
@@ -1676,6 +1680,7 @@ mod tests {
 
     /// Verify format_bytes across representative breakpoints (binary prefixes).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_bytes() {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(512), "512 B");
@@ -1686,6 +1691,7 @@ mod tests {
 
     /// Verify format_status_text produces the empty-cache message.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_status_text_empty() {
         use ah_domain_types::starting_point::StorageStats;
 
@@ -1706,6 +1712,7 @@ mod tests {
     /// the "time:space:predictability" format. Also checks that invalid
     /// formats (wrong number of components, non-numeric values) are rejected.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_cost_weights_from_cli() {
         // Valid format: three colon-separated floats.
         let (t, s, p) = parse_cost_weights("2.5:0.3:4.0").unwrap();

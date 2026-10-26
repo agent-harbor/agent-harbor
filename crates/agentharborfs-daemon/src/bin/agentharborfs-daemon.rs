@@ -118,8 +118,109 @@ struct Cli {
     #[arg(long = "branch-dir", value_name = "PATH", requires = "lower_dir")]
     branch_dirs: Vec<PathBuf>,
 
+    /// Mount the branch view of this daemon's core here (Linux; FUSE): the
+    /// session's branch is served at `<PATH>/branches/<id>/`, which the
+    /// sandbox binds over the workspace, so what the shim does not reach
+    /// reaches the core through the mount
+    /// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md` § The interpose
+    /// transport). Requires `--backstore-mode Persistent`.
+    #[arg(long = "branch-view", value_name = "PATH")]
+    branch_view: Option<PathBuf>,
+
     #[command(flatten)]
     logging: CliLoggingArgs,
+}
+
+#[cfg(target_os = "linux")]
+static BRANCH_VIEW: Mutex<Option<agentharborfs_fuse_host::branch_view::BranchView>> =
+    Mutex::new(None);
+
+/// `SIGTERM` / `SIGINT` (how the session supervisor stops the daemon) is a
+/// clean stop: a persistent store commits what changed since its last
+/// commit and the branch view is unmounted, so nothing written before the
+/// stop is lost (`AgentHarborFS-Persistence.md` § Transactions and
+/// durability: clean shutdown commits).
+#[cfg(unix)]
+fn stop_cleanly_on_signal(core: Arc<agentharborfs_core::FsCore>) {
+    let mut signals = match signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+    ]) {
+        Ok(signals) => signals,
+        Err(e) => {
+            error!(
+                component = COMPONENT,
+                "Refusing to start: cannot handle SIGTERM: {e}"
+            );
+            std::process::exit(1);
+        }
+    };
+    thread::spawn(move || {
+        if let Some(signal) = signals.forever().next() {
+            info!(
+                component = COMPONENT,
+                signal, "AgentHarborFS Daemon: stopping"
+            );
+            #[cfg(target_os = "linux")]
+            drop(BRANCH_VIEW.lock().unwrap().take());
+            let code = match core.commit() {
+                Ok(()) => 0,
+                Err(e) => {
+                    error!(component = COMPONENT, "final commit failed: {e:?}");
+                    1
+                }
+            };
+            std::process::exit(code);
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn mount_branch_view(
+    daemon: &Arc<Mutex<AgentHarborFsDaemon>>,
+    mount_point: &std::path::Path,
+    backstore_mode: &str,
+) -> agentharborfs_fuse_host::branch_view::BranchView {
+    if backstore_mode != "Persistent" {
+        error!(
+            component = COMPONENT,
+            "Refusing to start: --branch-view requires --backstore-mode Persistent"
+        );
+        std::process::exit(1);
+    }
+    let core = daemon.lock().unwrap().core().shared();
+    let config = core.config().clone();
+    match agentharborfs_fuse_host::branch_view::BranchView::mount(core, config, mount_point) {
+        Ok(view) => {
+            info!(
+                component = COMPONENT,
+                mount_point = %mount_point.display(),
+                "AgentHarborFS Daemon: branch view mounted"
+            );
+            view
+        }
+        Err(e) => {
+            error!(
+                component = COMPONENT,
+                mount_point = %mount_point.display(),
+                "Refusing to start: cannot mount the branch view: {e}"
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_branch_view(
+    _daemon: &Arc<Mutex<AgentHarborFsDaemon>>,
+    _mount_point: &std::path::Path,
+    _backstore_mode: &str,
+) {
+    error!(
+        component = COMPONENT,
+        "Refusing to start: --branch-view is only available on Linux"
+    );
+    std::process::exit(1);
 }
 
 fn main() {
@@ -154,6 +255,16 @@ fn main() {
                 root,
                 prefer_native_snapshots: cli.prefer_native_snapshots,
             }
+        }
+        "Persistent" => {
+            let Some(root) = cli.backstore_root.as_ref().map(PathBuf::from) else {
+                error!(
+                    component = COMPONENT,
+                    "--backstore-mode Persistent requires --backstore-root"
+                );
+                std::process::exit(1);
+            };
+            agentharborfs_core::config::BackstoreMode::Persistent { root }
         }
         "RamDisk" => {
             let size_mb = cli.backstore_size_mb as u32;
@@ -253,6 +364,20 @@ fn main() {
         );
         std::process::exit(1);
     }
+
+    // The branch view serves the same core, so it is mounted before any
+    // client can reach the daemon and lives as long as the daemon does.
+    #[cfg(target_os = "linux")]
+    if let Some(mount_point) = &cli.branch_view {
+        let view = mount_branch_view(&daemon, mount_point, &cli.backstore_mode);
+        *BRANCH_VIEW.lock().unwrap() = Some(view);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if let Some(mount_point) = &cli.branch_view {
+        mount_branch_view(&daemon, mount_point, &cli.backstore_mode);
+    }
+    #[cfg(unix)]
+    stop_cleanly_on_signal(daemon.lock().unwrap().core().shared());
 
     info!(
         component = COMPONENT,

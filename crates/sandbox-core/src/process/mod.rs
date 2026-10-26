@@ -80,6 +80,7 @@ pub mod workload_observation;
 /// delaying the reported outcome.
 const SETUP_LOG_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
+pub use forward_signals::termination_signal_received_while_forwarding;
 pub use pinned::PinnedDirectory;
 pub use supervised::{SandboxOutput, SandboxedChild};
 
@@ -175,6 +176,10 @@ struct LaunchOptions {
     /// [`SLIRP_HOST_ADDR`]; empty (the default) keeps the host's loopback
     /// out of reach (see [`ProcessManager::with_host_loopback_ports`]).
     host_loopback_ports: Vec<u16>,
+    /// The directory of the Agent Harbor daemon this launch belongs to (see
+    /// [`ProcessManager::with_agent_harbor_daemon_dir`]); `None` resolves it
+    /// from this process's environment.
+    agent_harbor_daemon_dir: Option<std::path::PathBuf>,
     /// Opt-in process attribution marker for trusted pre-retirement reporting.
     observation_marker: Option<(String, String)>,
 }
@@ -189,6 +194,10 @@ struct PreparedLaunch {
     /// Compiled cBPF instructions of the syscall filter to install.
     #[serde(with = "sock_filter_serde")]
     syscall_filter: Option<Vec<nix::libc::sock_filter>>,
+    /// Agent Harbor's configuration and step-up factor files, which the
+    /// workload must not change (see [`ProcessManager::protect_agent_harbor_config`]).
+    /// Empty for a launch without the full sandbox mount tree.
+    protected_config: ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
 }
 
 /// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
@@ -1271,6 +1280,22 @@ impl ProcessManager {
         self
     }
 
+    /// Name the directory of the Agent Harbor daemon this launch belongs to:
+    /// the one holding its database and its step-up factor file, whose
+    /// sensitive entries the sandbox hides and whose factor file it protects
+    /// (see [`Self::protect_agent_harbor_config`]).
+    ///
+    /// Without it the directory is resolved from this process's environment
+    /// as the daemon resolves it (`AH_DAEMON_DB_PATH`, `AH_HOME`, the data
+    /// directory). A launcher whose environment no longer says which daemon it
+    /// talks to must name it: `ah agent start` removes `AH_HOME` and
+    /// `AH_DAEMON_DB_PATH` from its own environment before it launches, and a
+    /// sandbox job's launcher runs with the REST caller's environment.
+    pub fn with_agent_harbor_daemon_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.launch_options.agent_harbor_daemon_dir = dir;
+        self
+    }
+
     /// Install the deny-risky seccomp filter (kernel keyring, `bpf`,
     /// `io_uring`, `ptrace`, the mount and namespace APIs, module loading,
     /// ...) on the workload immediately before it execs: the filter the
@@ -1587,6 +1612,23 @@ impl ProcessManager {
             }
         }
 
+        // SDS7 review: the user's Agent Harbor configuration and the step-up
+        // factor file of the launch's daemon are sealed in every posture of
+        // the full sandbox tree. A path-preserving branch view is not a
+        // sandbox (see [`MountNamespaceScope`]) and seals nothing.
+        if self.namespace_config.as_ref().is_some_and(|c| c.mount_ns)
+            && self.mount_namespace_scope == MountNamespaceScope::Sandbox
+        {
+            let daemon_dir = self.launch_options.agent_harbor_daemon_dir.as_deref();
+            if let Some(dir) = daemon_dir.filter(|dir| !dir.is_absolute()) {
+                return Err(Error::Config(format!(
+                    "the Agent Harbor daemon directory must be absolute, got {}",
+                    dir.display()
+                )));
+            }
+            prepared.protected_config = fs_policy::host_protected_config(daemon_dir);
+        }
+
         Ok(prepared)
     }
 
@@ -1639,6 +1681,15 @@ impl ProcessManager {
         }
 
         let prepared = self.prepare_launch()?;
+        // Create the protected paths that do not exist yet, as the caller,
+        // before forking: the sandbox can only protect an existing path, and
+        // a missing configuration directory or factor file is precisely what
+        // the workload would create. Fail closed.
+        prepared.protected_config.ensure_exist().map_err(|e| {
+            Error::Execution(format!(
+                "cannot protect Agent Harbor's configuration from the sandbox: {e}"
+            ))
+        })?;
 
         // Fail closed BEFORE forking: a requested network namespace needs `ip`
         // to bring up loopback, and requested internet access needs
@@ -2442,7 +2493,7 @@ impl ProcessManager {
 
         // Hide Agent Harbor's own state: databases, key files, recordings and
         // the vault (`Sensitive-Data-Sources.md` § "Session availability").
-        self.hide_agent_harbor_state(child_env, &mounted_overlays)?;
+        self.hide_agent_harbor_state(child_env, &prepared.protected_config, &mounted_overlays)?;
 
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
         // by mounting empty tmpfs filesystems over them. When `allow_containers` is
@@ -2705,6 +2756,11 @@ impl ProcessManager {
         // be writable.
         self.hide_planned_paths(&plan, &mounted_overlays)?;
         self.apply_sealing(&plan, &mounted_overlays)?;
+        // The one exception: Agent Harbor's configuration is sealed after
+        // everything else, so that no writable area re-opened above (a
+        // workspace at `$HOME`, a `--mount-rw ~/.config`) re-opens it. What
+        // it mounts is read-only, or a bind that copies the sealed flags.
+        self.protect_agent_harbor_config(&prepared.protected_config)?;
 
         Ok(())
     }
@@ -2860,13 +2916,45 @@ impl ProcessManager {
     fn hide_agent_harbor_state(
         &self,
         child_env: &ChildEnv,
+        protected: &ah_domain_types::agent_harbor_state::AgentHarborProtectedConfig,
         mounted_overlays: &[std::path::PathBuf],
     ) -> Result<()> {
         use ah_domain_types::agent_harbor_state::{
-            StatePlatform, agent_harbor_sensitive_paths_on_host,
+            StatePlatform, agent_harbor_sensitive_paths_on_host, entries_of_state_root,
         };
         let lookup = |key: &str| child_env.get(key).map(std::ffi::OsStr::to_os_string);
-        let paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        let mut paths = agent_harbor_sensitive_paths_on_host(StatePlatform::Linux, &lookup);
+        // The state of the daemon this launch belongs to, as the launcher
+        // resolved it (`ProcessManager::with_agent_harbor_daemon_dir`): the
+        // workload's environment may not name that daemon, because
+        // `ah agent start` removes `AH_HOME` and `AH_DAEMON_DB_PATH` before
+        // it launches.
+        if let Some(daemon_dir) =
+            protected.daemon_step_up_factors.as_deref().and_then(std::path::Path::parent)
+        {
+            for entry in entries_of_state_root(daemon_dir) {
+                if !paths.contains(&entry) {
+                    paths.push(entry);
+                }
+            }
+        }
+        // SDS7: the directory data sources this session is not granted are
+        // hidden the same way and with the same failure rule
+        // (`sandbox_fs::FilesystemConfig::hidden_paths`).
+        if let Some(fs) = self.filesystem_config.as_ref() {
+            for hidden in &fs.hidden_paths {
+                let hidden = std::path::PathBuf::from(hidden);
+                if !hidden.is_absolute() {
+                    return Err(Error::Execution(format!(
+                        "refusing to hide the relative path {}",
+                        hidden.display()
+                    )));
+                }
+                if !paths.contains(&hidden) {
+                    paths.push(hidden);
+                }
+            }
+        }
         let mut carry = self.sandbox_mount_targets();
         carry.extend(mounted_overlays.iter().cloned());
         let mut hidden = 0usize;
@@ -4158,6 +4246,7 @@ mod tests {
             static_mode: false,
             ipc_endpoint_dirs: Vec::new(),
             readonly_bind_mounts: Vec::new(),
+            hidden_paths: Vec::new(),
         };
         let refused = |manager: ProcessManager| matches!(manager.prepare_launch(), Err(Error::Config(m)) if m.contains("pinned bind"));
         assert!(refused(with_ns().with_pinned_bind(&pinned)));

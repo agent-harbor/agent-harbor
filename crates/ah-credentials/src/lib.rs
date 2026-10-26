@@ -11,6 +11,7 @@
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
 pub mod account_limits;
+pub mod amp_login;
 pub mod cdp_enrollment;
 pub mod cdp_login;
 pub mod cdp_mint;
@@ -18,10 +19,12 @@ pub mod claude;
 pub mod claude_email_login;
 pub mod config;
 pub mod crypto;
+pub mod cursor_login;
 pub mod custody;
 pub mod email_imap_source;
 pub mod email_link;
 pub mod enrollment;
+pub mod enrollment_progress;
 pub mod error;
 pub mod forwarding_setup;
 pub mod google_login;
@@ -37,6 +40,8 @@ pub mod login_mail_channel;
 pub mod login_mailboxes;
 pub mod login_posture;
 pub mod login_sender_profiles;
+pub mod opencode_login;
+pub mod outbound_guard;
 pub mod profile_safe;
 pub mod projection;
 pub mod provider_headers;
@@ -45,6 +50,7 @@ pub mod proxy_store;
 pub mod references;
 pub mod refresh;
 pub mod registry;
+pub mod remote_policy;
 pub mod reset;
 pub mod rotation;
 pub mod routing;
@@ -142,7 +148,7 @@ pub use selection::{
     ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
     plan_concentrate_to_unlock, plan_reset_spend, reset_spend_priority, score_account,
     select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
-    select_permitted_fallback,
+    select_assignments_with_tiers, select_permitted_fallback,
 };
 pub use two_factor::{
     AuthenticatorChallengeHook, AutonomyLevel, AutonomyPolicy, FactorMetadata, LoginRequest,

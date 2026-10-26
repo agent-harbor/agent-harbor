@@ -979,6 +979,7 @@ fn create_live_task_request(
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 

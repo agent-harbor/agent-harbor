@@ -1066,20 +1066,23 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
 # `*args` reach nextest one-for-one with their quoting intact, so a multi-term
 # filter works: `just test-rust-package ah-rest-server -E 'test(a) | test(b)'`
 # (see `quote-args` at the top of this file).
+#
+# A LINE recipe, not a `#!/usr/bin/env bash` one: a shebang recipe bypasses
+# `set shell` (`scripts/nix-env.sh`), so run from a terminal outside the dev
+# shell it found the user's own cargo but not the dev shell's PostgreSQL, and
+# `with-ephemeral-postgres.sh` refused with "'initdb' not found on PATH" while
+# `test-rust-package-focused` (a line recipe) passed. `"$1"` is `pkg`; the
+# caller's `*args` are `"${@:2}"`.
 [doc("Run one package's tests in either workspace (pre-builds the helper binaries)")]
 [positional-arguments]
 test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # "$1" is `pkg`; what remains is the caller's `*args`.
-    shift
     if [ -f "{{commercial-manifest}}" ] && \
        cargo metadata --no-deps --format-version 1 --manifest-path "{{commercial-manifest}}" 2>/dev/null \
-         | python3 -c 'import json,sys; sys.exit(0 if "{{pkg}}" in [p["name"] for p in json.load(sys.stdin)["packages"]] else 1)'; then
-      echo "{{pkg}} is a commercial platform crate — running it there."
-      exec just test-platform-package "{{pkg}}" "$@"
-    fi
-    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$({{quote-args}})"
+         | python3 -c 'import json,sys; sys.exit(0 if "{{pkg}}" in [p["name"] for p in json.load(sys.stdin)["packages"]] else 1)'; then \
+      echo "{{pkg}} is a commercial platform crate — running it there."; \
+      exec just test-platform-package "{{pkg}}" "${@:2}"; \
+    fi; \
+    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$(shift; {{quote-args}})"
 
 # Fleet-Connect M13: the two-machine acceptance gate.
 #
@@ -1236,24 +1239,27 @@ list-sandbox-repository-boundary-zfs-tests:
 test-gosti-binding *args: clean-ci-skipped-tests
     AH_REQUIRE_GOSTI_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-vm --profile single --test t_ah_creates_vm_via_gosti --test gosti_crud_contract --lib -E "binary(t_ah_creates_vm_via_gosti) | binary(gosti_crud_contract) | test(/^backends::gosti::/)"'"$({{quote-args}})"
 
-# GuiAssert Desktop Substrate GA3 gate (specs/Computer-Use/GuiAssert-Substrate.md
+# GuiAssert Desktop Substrate GA3/GA4 gate (specs/Computer-Use/GuiAssert-Substrate.md
 # § Correctness gate): the `ah-desktop-guiassert` binding's unit tests and its
 # contract tests against the Nix-pinned `guiassert-fixture` (CLI and
-# `guiassert serve`), then `ah-cli`'s substrate-selection test
-# (`test_ah_desktop_substrate_defaults_to_native`). AH_REQUIRE_GUIASSERT_FIXTURE=1
-# turns a missing `guiassert-fixture` into a failure instead of a recorded skip.
+# `guiassert serve`; on Linux also the X11 scroll test against the real
+# `guiassert` on a private Xvfb), the `ah-screen-activity` building blocks over
+# the vision verbs, then `ah-cli`'s substrate-selection test
+# (`e2e_linux_desktop_substrate_default_is_guiassert`). AH_REQUIRE_GUIASSERT_FIXTURE=1
+# turns a missing `guiassert-fixture` (or, on Linux, `guiassert` / `Xvfb`) into a
+# failure instead of a recorded skip.
 #
 # Unlike `test-gosti-binding` there is no ephemeral Postgres: nothing here opens
 # a database, mounts AgentHarborFS or takes a snapshot — the tests spawn only the
-# GuiAssert binary (and `ah` with the mock desktop backend). The run still goes
-# through scripts/run-test-suite.sh, because every nextest run in this repo does
-# (its resource guard refuses a bare `cargo nextest`). The two packages run as
-# two nextest invocations so only `ah-cli`'s one test binary is built, not its
-# whole integration suite. `--no-tests=fail`: a renamed test cannot turn the gate
-# into a run of nothing.
+# GuiAssert binaries (a private Xvfb for the X11 case, and `ah` with the mock
+# desktop backend). The run still goes through scripts/run-test-suite.sh,
+# because every nextest run in this repo does (its resource guard refuses a bare
+# `cargo nextest`). `ah-cli` runs in a second nextest invocation so only its one
+# test binary is built, not its whole integration suite. `--no-tests=fail`: a
+# renamed test cannot turn the gate into a run of nothing.
 [positional-arguments]
 test-guiassert-binding *args: clean-ci-skipped-tests
-    AH_REQUIRE_GUIASSERT_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-desktop-guiassert --profile single --no-tests=fail "$@" && CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-cli --profile single --no-tests=fail --test desktop_substrate_selection "$@"' bash "$@"
+    AH_REQUIRE_GUIASSERT_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-desktop-guiassert -p ah-screen-activity --profile single --no-tests=fail "$@" && CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-cli --profile single --no-tests=fail --test desktop_substrate_selection "$@"' bash "$@"
 
 # Active Proxy M0 mutation gate. Run every generated semantic mutant in the
 # M0 architecture contract, cost harness, fixture, and report CLI. The
@@ -3926,6 +3932,10 @@ webui-build-mock:
     # launcher's preflight would report the binary missing.
     CARGO_TARGET_DIR="{{target_dir}}" cargo build \
         --manifest-path "{{commercial-manifest}}" -p ah-admin-api --bin ah-admin-api
+    # The breakage ingest + triage service (BI6): start-servers.sh runs its
+    # serve-ingest and serve-triage processes for the admin breakage spec.
+    CARGO_TARGET_DIR="{{target_dir}}" cargo build \
+        --manifest-path "{{commercial-manifest}}" -p ah-breakage-ingest --bin ah-breakage-ingest
     cargo build -p ah-cli --bin ah
 
 # Exercise E2E harness path resolution, lock cleanup, and browser provisioning
@@ -6141,12 +6151,32 @@ start-rest-server-multi-tenant:
 # the M1/M4-style multi-bind INSERT regression guard + durable_execution_m9/m11)
 # and the `ah-cli` durable_execution_* tests, which run the same stores against
 # the configured Postgres when DATABASE_URL is a Postgres URL.
+#
+# Build scope: the packages and test targets are named explicitly. A bare
+# `cargo nextest run -E <filter>` builds the workspace's default members
+# (`default-members = ["crates/ah-cli"]`) and only then filters, which had two
+# consequences, both measured on the Durable-HA Postgres CI job:
+#   * no `ah-local-db` test was ever built, so its whole `package(ah-local-db)`
+#     arm matched nothing ("48 tests across 9 binaries (260 binaries skipped)",
+#     all of them `ah-cli`) and the `*_pg` corpus this gate exists for never ran;
+#   * every one of `ah-cli`'s ~270 test binaries was compiled and linked to run
+#     9 of them: on a cold ephemeral runner that overran the job's 45-minute
+#     timeout, and in other runs an unrelated binary failing to link
+#     (`scheduled_task_cli`, `starting_points_capture`: `ld returned 139`)
+#     failed the gate.
+# The `--test` list is derived from the same file-name prefixes the filterset
+# names, so a new `durable_execution_*` file is picked up without editing this
+# recipe; the filterset stays the selection of record.
 [positional-arguments]
 test-durable-ha-pg *args:
     "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
         env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
-        cargo nextest run \
+        cargo nextest run -p ah-local-db -p ah-cli \
+            $(cd "{{root-dir}}" && for f in \
+                crates/ah-local-db/tests/{durable_execution_,test_postgres,scheduled_tasks_integration,executor_features,test_channel_messages,test_tenant}*.rs \
+                crates/ah-cli/tests/{durable_execution_,local_refresh_m8,remote_refresh_m9}*.rs; do \
+                [ -f "$f" ] && printf -- '--test %s ' "$(basename "$f" .rs)"; done) \
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
             "$@"
 
@@ -8214,6 +8244,21 @@ computer-use-linux-substrate:
 # Exercise real pointer and semantic input in an AH-managed headless Sway session
 computer-use-linux-pointer:
     tests/computer-use/e2e_linux_click_scroll_drag_roundtrip.sh
+
+# GuiAssert GS15 e2e_ah_computer_use_suite_on_guiassert_backend (GA5a): the Linux
+# computer-use suite (tests/computer-use/e2e_linux_*) on the default substrate,
+# GuiAssert on Linux, in private linux-sway and linux-xvfb GuiAssert sessions.
+# Arguments go to the script (--sessions, --only, --substrate native for the
+# native opt-out).
+[positional-arguments]
+computer-use-guiassert-linux *args:
+    tests/computer-use/run_linux_computer_use_suite.sh "$@"
+
+# Arguments go to the script (--sessions, --with-native, --evidence).
+# GuiAssert GS13 consumer leg: Linux computer-use scenarios on the GuiAssert substrate
+[positional-arguments]
+computer-use-guiassert-parity-linux *args:
+    tests/computer-use/parity_linux_guiassert_substrate.sh "$@"
 
 # Run the unified E2E test
 [positional-arguments]

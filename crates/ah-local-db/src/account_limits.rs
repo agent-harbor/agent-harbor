@@ -194,8 +194,33 @@ pub struct CollectorStateRow {
     pub last_outcome: Option<CollectorOutcome>,
     /// A typed error code, never a provider response body.
     pub last_error_code: Option<String>,
+    /// What the collector's last run had refused locally, by host and path
+    /// template (the agent-screen collector's collection mode; milestone
+    /// AL19). Empty for every other collector.
+    pub refused_requests: Vec<ah_account_limits::RefusedRequest>,
+    /// The id of the known variant the collector's last parsed answer
+    /// matched, or `unknown` when none did (spec § Collector health,
+    /// "Variant recognition", rule 6; milestone AL24). `None` until a run
+    /// parsed an answer. A registry variant id, never text of an answer.
+    pub last_variant: Option<String>,
     /// When the row was last written.
     pub updated_at_ms: i64,
+}
+
+/// A device's ingest progress on this database (`account_limit_sync_devices`,
+/// milestone AL15): written by the ingest route with each batch of the
+/// device's observations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceIngestProgress {
+    /// The device (from its credential, never from a payload).
+    pub device_id: String,
+    /// The highest `local_seq` of the device's observations stored here.
+    pub last_ingested_local_seq: i64,
+    /// The smoothed clock skew of the device, this database's clock minus
+    /// the device's, in milliseconds.
+    pub clock_skew_ms: i64,
+    /// The last batch's arrival.
+    pub last_seen_at_ms: Option<i64>,
 }
 
 /// Store over the account limits tables.
@@ -217,7 +242,42 @@ const FACTS_COLUMNS: &str = "account_id, device_id, signed_in, credential_kind, 
 
 const COLLECTOR_COLUMNS: &str = "account_id, collector, next_due_at_ms, last_attempt_at_ms, \
      last_success_at_ms, consecutive_failures, backoff_until_ms, last_outcome, \
-     last_error_code, updated_at_ms";
+     last_error_code, updated_at_ms, refused_requests, last_variant";
+
+/// Whether `variant` may be stored as `last_variant`: the breakage
+/// registry's variant grammar `^[a-z][a-z0-9_]{0,23}$`, `unknown` included.
+/// The column holds identifiers only, so nothing else is written.
+fn storable_variant(variant: &str) -> bool {
+    variant == ah_account_limits::variants::UNKNOWN_VARIANT
+        || ah_account_limits::variants::is_variant_id(variant)
+}
+
+/// The largest `refused_requests` list stored: a run refusing more distinct
+/// requests keeps the most frequent ones.
+pub const MAX_REFUSED_REQUESTS: usize = 32;
+
+/// `refused_requests` as stored: `NULL` for none, else a JSON array.
+fn refused_requests_json(refused: &[ah_account_limits::RefusedRequest]) -> Result<Option<String>> {
+    if refused.is_empty() {
+        return Ok(None);
+    }
+    let mut refused = refused.to_vec();
+    refused.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.cmp(b)));
+    refused.truncate(MAX_REFUSED_REQUESTS);
+    serde_json::to_string(&refused)
+        .map(Some)
+        .map_err(|error| crate::Error::generic(format!("account limits refused_requests: {error}")))
+}
+
+/// A stored `refused_requests` value.
+fn refused_requests_of(stored: Option<String>) -> Result<Vec<ah_account_limits::RefusedRequest>> {
+    match stored {
+        None => Ok(Vec::new()),
+        Some(text) => serde_json::from_str(&text).map_err(|error| {
+            crate::Error::generic(format!("account limits refused_requests row: {error}"))
+        }),
+    }
+}
 
 /// Map a model parse error of a stored value to a store error.
 fn stored<T>(result: std::result::Result<T, ah_account_limits::ModelError>) -> Result<T> {
@@ -317,6 +377,8 @@ fn collector_row(row: &sqlx::any::AnyRow) -> Result<CollectorStateRow> {
         last_outcome: optional(row.try_get("last_outcome")?, CollectorOutcome::parse)?,
         last_error_code: row.try_get("last_error_code")?,
         updated_at_ms: row.try_get("updated_at_ms")?,
+        refused_requests: refused_requests_of(row.try_get("refused_requests")?)?,
+        last_variant: row.try_get("last_variant")?,
     })
 }
 
@@ -452,186 +514,100 @@ impl<'a> AccountLimitStore<'a> {
         local_seq: Option<i64>,
         now_ms: i64,
     ) -> Result<RecordOutcome> {
-        let values = &observation.values;
-        let key = WindowKey::of(values);
         let mut tx = self.pool.begin().await?;
-
-        // Write first: take the SQLite writer lock (and the PostgreSQL row
-        // lock, when the row exists) before reading anything.
-        let lock = portable_conn(
-            tx.as_mut(),
-            "UPDATE account_limit_windows SET updated_at_ms = updated_at_ms \
-             WHERE org_id = ? AND account_id = ? AND window_kind = ? AND scope = ?",
-        );
-        sqlx::query(&lock)
-            .bind(org_id)
-            .bind(key.account_id)
-            .bind(key.window_kind.as_str())
-            .bind(key.scope)
-            .execute(tx.as_mut())
-            .await?;
-
-        let seen = portable_conn(
-            tx.as_mut(),
-            "SELECT 1 AS seen FROM account_limit_observations \
-             WHERE org_id = ? AND observation_id = ?",
-        );
-        if sqlx::query(&seen)
-            .bind(org_id)
-            .bind(values.observation_id.as_str())
-            .fetch_optional(tx.as_mut())
-            .await?
-            .is_some()
-        {
-            tx.commit().await?;
-            return Ok(RecordOutcome::AlreadyRecorded);
-        }
-
-        let future_skew = is_future_skewed(values.observed_at_ms, now_ms);
-
-        let current_sql = portable_conn(
-            tx.as_mut(),
-            &format!(
-                "SELECT {VALUE_COLUMNS}, updated_at_ms FROM account_limit_windows \
-                 WHERE org_id = ? AND account_id = ? AND window_kind = ? AND scope = ?"
-            ),
-        );
-        let current = sqlx::query(&current_sql)
-            .bind(org_id)
-            .bind(key.account_id)
-            .bind(key.window_kind.as_str())
-            .bind(key.scope)
-            .fetch_optional(tx.as_mut())
-            .await?
-            .as_ref()
-            .map(latest_row)
-            .transpose()?;
-
-        let duplicate = !future_skew
-            && current
-                .as_ref()
-                .is_some_and(|current| same_window_values(&current.values, values));
-        let append = if duplicate {
-            let newest_sql = portable_conn(
-                tx.as_mut(),
-                "SELECT MAX(observed_at_ms) AS newest FROM account_limit_observations \
-                 WHERE org_id = ? AND account_id = ? AND window_kind = ? AND scope = ? \
-                   AND future_skew = 0",
-            );
-            let newest: Option<i64> = sqlx::query(&newest_sql)
-                .bind(org_id)
-                .bind(key.account_id)
-                .bind(key.window_kind.as_str())
-                .bind(key.scope)
-                .fetch_one(tx.as_mut())
-                .await?
-                .try_get("newest")?;
-            newest.is_none_or(|newest| {
-                values.observed_at_ms.saturating_sub(newest) >= HISTORY_DEDUP_PERIOD_MS
-            })
-        } else {
-            true
-        };
-
-        let appended_local_seq = if append {
-            let local_seq = match local_seq {
-                Some(local_seq) => local_seq,
-                None => next_local_seq_on(tx.as_mut(), org_id, &values.device_id).await?,
-            };
-            let insert = portable_conn(
-                tx.as_mut(),
-                &format!(
-                    "INSERT INTO account_limit_observations \
-                       (org_id, {VALUE_COLUMNS}, observed_at_raw_ms, reset_basis, local_seq, \
-                        received_at_ms, future_skew) \
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                             ?, ?, ?, ?, ?)"
-                ),
-            );
-            bind_values(sqlx::query(&insert).bind(org_id), values)
-                .bind(observation.observed_at_raw_ms)
-                .bind(observation.reset_basis.as_str())
-                .bind(local_seq)
-                .bind(now_ms)
-                .bind(i64::from(future_skew))
-                .execute(tx.as_mut())
-                .await?;
-            Some(local_seq)
-        } else {
-            None
-        };
-
-        let latest = match &current {
-            _ if future_skew => LatestChange::HeldBack,
-            None => {
-                let insert = portable_conn(
-                    tx.as_mut(),
-                    &format!(
-                        "INSERT INTO account_limit_windows (org_id, {VALUE_COLUMNS}, \
-                           updated_at_ms) \
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-                         ON CONFLICT (org_id, account_id, window_kind, scope) DO NOTHING"
-                    ),
-                );
-                let inserted = bind_values(sqlx::query(&insert).bind(org_id), values)
-                    .bind(now_ms)
-                    .execute(tx.as_mut())
-                    .await?
-                    .rows_affected();
-                if inserted != 1 {
-                    return Err(lost_race("an account limit window"));
-                }
-                LatestChange::Inserted
-            }
-            Some(current) if replaces(&current.values, values) => {
-                // The whole row becomes the incoming observation, so the row
-                // is always exactly one observation's values.
-                let replace = portable_conn(
-                    tx.as_mut(),
-                    "UPDATE account_limit_windows SET agent = ?, limit_provider = ?, \
-                       label = ?, used_percent = ?, used = ?, limit_value = ?, unit = ?, \
-                       status = ?, reset_at_ms = ?, window_seconds = ?, observed_at_ms = ?, \
-                       source = ?, source_detail = ?, device_id = ?, observation_id = ?, \
-                       updated_at_ms = ? \
-                     WHERE org_id = ? AND account_id = ? AND window_kind = ? AND scope = ?",
-                );
-                sqlx::query(&replace)
-                    .bind(values.agent.as_str())
-                    .bind(values.limit_provider.as_str())
-                    .bind(values.label.as_deref())
-                    .bind(values.used_percent)
-                    .bind(values.used)
-                    .bind(values.limit_value)
-                    .bind(values.unit.as_deref())
-                    .bind(values.status.as_str())
-                    .bind(values.reset_at_ms)
-                    .bind(values.window_seconds)
-                    .bind(values.observed_at_ms)
-                    .bind(values.source.as_str())
-                    .bind(values.source_detail.as_deref())
-                    .bind(values.device_id.as_str())
-                    .bind(values.observation_id.as_str())
-                    .bind(now_ms)
-                    .bind(org_id)
-                    .bind(key.account_id)
-                    .bind(key.window_kind.as_str())
-                    .bind(key.scope)
-                    .execute(tx.as_mut())
-                    .await?;
-                if duplicate {
-                    LatestChange::Refreshed
-                } else {
-                    LatestChange::Replaced
-                }
-            }
-            Some(_) => LatestChange::Kept,
-        };
-
+        let outcome =
+            record_observation_on(tx.as_mut(), org_id, observation, local_seq, now_ms).await?;
         tx.commit().await?;
-        Ok(RecordOutcome::Recorded {
-            latest,
-            appended_local_seq,
+        Ok(outcome)
+    }
+
+    /// Record a batch of window observations of `org_id`, received at
+    /// `now_ms`, in **one** transaction (milestone AL15: the ingest route
+    /// acknowledges a batch only once all of it is committed). Each
+    /// observation is recorded as [`AccountLimitStore::record_observation`]
+    /// records it, `local_seq` included (`None` numbers it as this device's).
+    ///
+    /// `device` is the progress of the device whose batch this is
+    /// (`account_limit_sync_devices`), written in the same transaction: its
+    /// `last_ingested_local_seq` only grows, and its smoothed clock skew is
+    /// replaced. `None` writes no progress (the daemon's own device, whose
+    /// clock is this database's).
+    ///
+    /// The outcomes are in the order of `observations`. A transaction that
+    /// loses a unique-key race is rolled back and retried whole, up to
+    /// [`WRITE_ATTEMPTS`] times, so a batch is never half stored.
+    pub async fn record_batch(
+        &self,
+        org_id: &str,
+        observations: &[(WindowObservation, Option<i64>)],
+        device: Option<&DeviceIngestProgress>,
+        now_ms: i64,
+    ) -> Result<Vec<RecordOutcome>> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self.record_batch_once(org_id, observations, device, now_ms).await {
+                Err(error) if attempt < WRITE_ATTEMPTS && is_retryable(&error) => {
+                    tracing::debug!(attempt, %error, "account limit batch lost a race; retrying");
+                }
+                Ok(outcomes) => {
+                    for ((observation, _), outcome) in observations.iter().zip(&outcomes) {
+                        if *outcome != RecordOutcome::AlreadyRecorded {
+                            self.announce(org_id, &observation.values.account_id);
+                        }
+                    }
+                    return Ok(outcomes);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn record_batch_once(
+        &self,
+        org_id: &str,
+        observations: &[(WindowObservation, Option<i64>)],
+        device: Option<&DeviceIngestProgress>,
+        now_ms: i64,
+    ) -> Result<Vec<RecordOutcome>> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(device) = device {
+            // Write first (the SQLite writer lock), as every write here does.
+            write_device_progress_on(tx.as_mut(), org_id, device, now_ms).await?;
+        }
+        let mut outcomes = Vec::with_capacity(observations.len());
+        for (observation, local_seq) in observations {
+            outcomes.push(
+                record_observation_on(tx.as_mut(), org_id, observation, *local_seq, now_ms).await?,
+            );
+        }
+        tx.commit().await?;
+        Ok(outcomes)
+    }
+
+    /// The ingest progress of `device_id` in `org_id`
+    /// (`account_limit_sync_devices`), or `None` before its first batch.
+    pub async fn device_ingest_progress(
+        &self,
+        org_id: &str,
+        device_id: &str,
+    ) -> Result<Option<DeviceIngestProgress>> {
+        let sql = portable(
+            self.pool,
+            "SELECT device_id, last_ingested_local_seq, clock_skew_ms, last_seen_at_ms \
+             FROM account_limit_sync_devices WHERE org_id = ? AND device_id = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql).bind(org_id).bind(device_id).fetch_optional(self.pool).await?;
+        row.map(|row| {
+            Ok(DeviceIngestProgress {
+                device_id: row.try_get("device_id")?,
+                last_ingested_local_seq: row.try_get("last_ingested_local_seq")?,
+                clock_skew_ms: row.try_get("clock_skew_ms")?,
+                last_seen_at_ms: row.try_get("last_seen_at_ms")?,
+            })
         })
+        .transpose()
     }
 
     /// Record the output of a one-time import (the `accounts.toml` snapshot,
@@ -736,16 +712,47 @@ impl<'a> AccountLimitStore<'a> {
         facts: &CredentialFacts,
         now_ms: i64,
     ) -> Result<bool> {
+        self.merge_credential_facts(org_id, &facts.account_id, &facts.device_id, now_ms, |_| {
+            Some(facts.clone())
+        })
+        .await
+    }
+
+    /// Store what `merge` makes of the stored facts of `account_id` on
+    /// `device_id` (`None` when there are none), inside the transaction that
+    /// holds that row locked. A writer that changes some facts and keeps the
+    /// rest (the refresh scheduler recording a plan tier or a sign-in
+    /// verdict) therefore cannot overwrite a concurrent writer's change of
+    /// the others (AL6's recomputation) with a copy it read earlier
+    /// (milestone AL12b review). `merge` answers `None` to write nothing, and
+    /// runs again when the write is retried. What it answers must be facts of
+    /// `account_id` on `device_id`; they are stored unless the stored facts
+    /// win the merge (`ah_account_limits::facts_replace`). Returns whether
+    /// they were stored.
+    pub async fn merge_credential_facts<F>(
+        &self,
+        org_id: &str,
+        account_id: &str,
+        device_id: &str,
+        now_ms: i64,
+        mut merge: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(Option<&CredentialFacts>) -> Option<CredentialFacts> + Send,
+    {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self.upsert_credential_facts_once(org_id, facts, now_ms).await {
+            match self
+                .merge_credential_facts_once(org_id, account_id, device_id, now_ms, &mut merge)
+                .await
+            {
                 Err(error) if attempt < WRITE_ATTEMPTS && is_retryable(&error) => {
                     tracing::debug!(attempt, %error, "credential facts write lost a race; retrying");
                 }
                 Ok(stored) => {
                     if stored {
-                        self.announce(org_id, &facts.account_id);
+                        self.announce(org_id, account_id);
                     }
                     return Ok(stored);
                 }
@@ -754,12 +761,17 @@ impl<'a> AccountLimitStore<'a> {
         }
     }
 
-    async fn upsert_credential_facts_once(
+    async fn merge_credential_facts_once<F>(
         &self,
         org_id: &str,
-        facts: &CredentialFacts,
+        account_id: &str,
+        device_id: &str,
         now_ms: i64,
-    ) -> Result<bool> {
+        merge: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(Option<&CredentialFacts>) -> Option<CredentialFacts> + Send,
+    {
         let mut tx = self.pool.begin().await?;
         let lock = portable_conn(
             tx.as_mut(),
@@ -768,8 +780,8 @@ impl<'a> AccountLimitStore<'a> {
         );
         sqlx::query(&lock)
             .bind(org_id)
-            .bind(facts.account_id.as_str())
-            .bind(facts.device_id.as_str())
+            .bind(account_id)
+            .bind(device_id)
             .execute(tx.as_mut())
             .await?;
         let current_sql = portable_conn(
@@ -781,13 +793,23 @@ impl<'a> AccountLimitStore<'a> {
         );
         let current = sqlx::query(&current_sql)
             .bind(org_id)
-            .bind(facts.account_id.as_str())
-            .bind(facts.device_id.as_str())
+            .bind(account_id)
+            .bind(device_id)
             .fetch_optional(tx.as_mut())
             .await?
             .as_ref()
             .map(facts_row)
             .transpose()?;
+        let Some(facts) = merge(current.as_ref()) else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        if facts.account_id != account_id || facts.device_id != device_id {
+            return Err(crate::Error::Generic(
+                "merged credential facts name another account or device".to_string(),
+            ));
+        }
+        let facts = &facts;
         if let Some(current) = &current {
             if !facts_replace(current, facts) {
                 tx.commit().await?;
@@ -927,7 +949,7 @@ impl<'a> AccountLimitStore<'a> {
             self.pool,
             &format!(
                 "INSERT INTO account_limit_collector_state (org_id, {COLLECTOR_COLUMNS}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (org_id, account_id, collector) DO UPDATE SET \
                    next_due_at_ms = excluded.next_due_at_ms, \
                    last_attempt_at_ms = excluded.last_attempt_at_ms, \
@@ -936,10 +958,18 @@ impl<'a> AccountLimitStore<'a> {
                    backoff_until_ms = excluded.backoff_until_ms, \
                    last_outcome = excluded.last_outcome, \
                    last_error_code = excluded.last_error_code, \
-                   updated_at_ms = excluded.updated_at_ms"
+                   updated_at_ms = excluded.updated_at_ms, \
+                   refused_requests = excluded.refused_requests, \
+                   last_variant = excluded.last_variant"
             ),
         )
         .await?;
+        let refused_requests = refused_requests_json(&state.refused_requests)?;
+        if state.last_variant.as_deref().is_some_and(|variant| !storable_variant(variant)) {
+            return Err(crate::Error::generic(
+                "account limits last_variant is not a variant id".to_string(),
+            ));
+        }
         sqlx::query(&sql)
             .bind(org_id)
             .bind(state.account_id.as_str())
@@ -952,11 +982,239 @@ impl<'a> AccountLimitStore<'a> {
             .bind(state.last_outcome.map(|outcome| outcome.as_str()))
             .bind(state.last_error_code.as_deref())
             .bind(state.updated_at_ms)
+            .bind(refused_requests)
+            .bind(state.last_variant.as_deref())
             .execute(self.pool)
             .await?;
         self.announce(org_id, &state.account_id);
         Ok(())
     }
+}
+
+/// Record one window observation on `conn`, inside the caller's transaction
+/// ([`AccountLimitStore::record_observation`] and
+/// [`AccountLimitStore::record_batch`] own the transaction). Its first
+/// statement is a write, so on SQLite the transaction takes the writer lock
+/// before it reads anything.
+async fn record_observation_on(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    observation: &WindowObservation,
+    local_seq: Option<i64>,
+    now_ms: i64,
+) -> Result<RecordOutcome> {
+    let values = &observation.values;
+    let key = WindowKey::of(values);
+    // Write first: take the SQLite writer lock (and the PostgreSQL row
+    // lock, when the row exists) before reading anything.
+    let lock = portable_conn(
+        &mut *conn,
+        "UPDATE account_limit_windows SET updated_at_ms = updated_at_ms \
+         WHERE org_id = ? AND account_id = ? AND window_kind = ? AND scope = ?",
+    );
+    sqlx::query(&lock)
+        .bind(org_id)
+        .bind(key.account_id)
+        .bind(key.window_kind.as_str())
+        .bind(key.scope)
+        .execute(&mut *conn)
+        .await?;
+
+    let seen = portable_conn(
+        &mut *conn,
+        "SELECT 1 AS seen FROM account_limit_observations \
+         WHERE org_id = ? AND observation_id = ?",
+    );
+    if sqlx::query(&seen)
+        .bind(org_id)
+        .bind(values.observation_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await?
+        .is_some()
+    {
+        return Ok(RecordOutcome::AlreadyRecorded);
+    }
+
+    let future_skew = is_future_skewed(values.observed_at_ms, now_ms);
+
+    let current_sql = portable_conn(
+        &mut *conn,
+        &format!(
+            "SELECT {VALUE_COLUMNS}, updated_at_ms FROM account_limit_windows \
+             WHERE org_id = ? AND account_id = ? AND window_kind = ? AND scope = ?"
+        ),
+    );
+    let current = sqlx::query(&current_sql)
+        .bind(org_id)
+        .bind(key.account_id)
+        .bind(key.window_kind.as_str())
+        .bind(key.scope)
+        .fetch_optional(&mut *conn)
+        .await?
+        .as_ref()
+        .map(latest_row)
+        .transpose()?;
+
+    let duplicate = !future_skew
+        && current
+            .as_ref()
+            .is_some_and(|current| same_window_values(&current.values, values));
+    let append = if duplicate {
+        let newest_sql = portable_conn(
+            &mut *conn,
+            "SELECT MAX(observed_at_ms) AS newest FROM account_limit_observations \
+             WHERE org_id = ? AND account_id = ? AND window_kind = ? AND scope = ? \
+               AND future_skew = 0",
+        );
+        let newest: Option<i64> = sqlx::query(&newest_sql)
+            .bind(org_id)
+            .bind(key.account_id)
+            .bind(key.window_kind.as_str())
+            .bind(key.scope)
+            .fetch_one(&mut *conn)
+            .await?
+            .try_get("newest")?;
+        newest.is_none_or(|newest| {
+            values.observed_at_ms.saturating_sub(newest) >= HISTORY_DEDUP_PERIOD_MS
+        })
+    } else {
+        true
+    };
+
+    let appended_local_seq = if append {
+        let local_seq = match local_seq {
+            Some(local_seq) => local_seq,
+            None => next_local_seq_on(&mut *conn, org_id, &values.device_id).await?,
+        };
+        let insert = portable_conn(
+            &mut *conn,
+            &format!(
+                "INSERT INTO account_limit_observations \
+                   (org_id, {VALUE_COLUMNS}, observed_at_raw_ms, reset_basis, local_seq, \
+                    received_at_ms, future_skew) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+                         ?, ?, ?, ?, ?)"
+            ),
+        );
+        bind_values(sqlx::query(&insert).bind(org_id), values)
+            .bind(observation.observed_at_raw_ms)
+            .bind(observation.reset_basis.as_str())
+            .bind(local_seq)
+            .bind(now_ms)
+            .bind(i64::from(future_skew))
+            .execute(&mut *conn)
+            .await?;
+        Some(local_seq)
+    } else {
+        None
+    };
+
+    let latest = match &current {
+        _ if future_skew => LatestChange::HeldBack,
+        None => {
+            let insert = portable_conn(
+                &mut *conn,
+                &format!(
+                    "INSERT INTO account_limit_windows (org_id, {VALUE_COLUMNS}, \
+                       updated_at_ms) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ON CONFLICT (org_id, account_id, window_kind, scope) DO NOTHING"
+                ),
+            );
+            let inserted = bind_values(sqlx::query(&insert).bind(org_id), values)
+                .bind(now_ms)
+                .execute(&mut *conn)
+                .await?
+                .rows_affected();
+            if inserted != 1 {
+                return Err(lost_race("an account limit window"));
+            }
+            LatestChange::Inserted
+        }
+        Some(current) if replaces(&current.values, values) => {
+            // The whole row becomes the incoming observation, so the row
+            // is always exactly one observation's values.
+            let replace = portable_conn(
+                &mut *conn,
+                "UPDATE account_limit_windows SET agent = ?, limit_provider = ?, \
+                   label = ?, used_percent = ?, used = ?, limit_value = ?, unit = ?, \
+                   status = ?, reset_at_ms = ?, window_seconds = ?, observed_at_ms = ?, \
+                   source = ?, source_detail = ?, device_id = ?, observation_id = ?, \
+                   updated_at_ms = ? \
+                 WHERE org_id = ? AND account_id = ? AND window_kind = ? AND scope = ?",
+            );
+            sqlx::query(&replace)
+                .bind(values.agent.as_str())
+                .bind(values.limit_provider.as_str())
+                .bind(values.label.as_deref())
+                .bind(values.used_percent)
+                .bind(values.used)
+                .bind(values.limit_value)
+                .bind(values.unit.as_deref())
+                .bind(values.status.as_str())
+                .bind(values.reset_at_ms)
+                .bind(values.window_seconds)
+                .bind(values.observed_at_ms)
+                .bind(values.source.as_str())
+                .bind(values.source_detail.as_deref())
+                .bind(values.device_id.as_str())
+                .bind(values.observation_id.as_str())
+                .bind(now_ms)
+                .bind(org_id)
+                .bind(key.account_id)
+                .bind(key.window_kind.as_str())
+                .bind(key.scope)
+                .execute(&mut *conn)
+                .await?;
+            if duplicate {
+                LatestChange::Refreshed
+            } else {
+                LatestChange::Replaced
+            }
+        }
+        Some(_) => LatestChange::Kept,
+    };
+
+    Ok(RecordOutcome::Recorded {
+        latest,
+        appended_local_seq,
+    })
+}
+
+/// Write a device's ingest progress on `conn` (inside the caller's
+/// transaction): `last_ingested_local_seq` only grows; the clock skew and the
+/// last contact are replaced.
+async fn write_device_progress_on(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    device: &DeviceIngestProgress,
+    now_ms: i64,
+) -> Result<()> {
+    let sql = portable_conn(
+        conn,
+        "INSERT INTO account_limit_sync_devices \
+           (org_id, device_id, last_ingested_local_seq, clock_skew_ms, last_seen_at_ms, \
+            updated_at_ms) \
+         VALUES (?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (org_id, device_id) DO UPDATE SET \
+           last_ingested_local_seq = CASE \
+             WHEN excluded.last_ingested_local_seq > account_limit_sync_devices.last_ingested_local_seq \
+             THEN excluded.last_ingested_local_seq \
+             ELSE account_limit_sync_devices.last_ingested_local_seq END, \
+           clock_skew_ms = excluded.clock_skew_ms, \
+           last_seen_at_ms = excluded.last_seen_at_ms, \
+           updated_at_ms = excluded.updated_at_ms",
+    );
+    sqlx::query(&sql)
+        .bind(org_id)
+        .bind(device.device_id.as_str())
+        .bind(device.last_ingested_local_seq.max(0))
+        .bind(device.clock_skew_ms)
+        .bind(device.last_seen_at_ms)
+        .bind(now_ms)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 /// [`AccountLimitStore::next_local_seq`] on a borrowed connection, so the

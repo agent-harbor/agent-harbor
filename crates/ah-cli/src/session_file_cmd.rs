@@ -58,12 +58,7 @@ use ah_core::{
     AgentSessionWriter, AgentType, FileModificationType, ObservedEvent, ObservedEventKind,
     ObservedEventTimeline, SessionFileContent, SessionMetadata, ToolResult,
 };
-use ah_recorder::format::{
-    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_SESSION_INFO,
-    EVENT_TAG_SUB_AGENT_END, EVENT_TAG_SUB_AGENT_START, EVENT_TAG_TERMINAL_COMMAND,
-    EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent,
-};
-use ah_recorder::{AhrEvent, AhrReader, AhrWriter, Record, WriterConfig};
+use ah_recorder::{AhrEvent, AhrReader, Record};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus, WorkspaceStatus};
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
@@ -71,6 +66,11 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 use crate::rest_cli::{print_json, write_stderr_line, write_stdout, write_stdout_line};
+use crate::session_import::{
+    ConversionMode, ConvertedSession, IMPORT_EXTENSION_FIELD, ImportOptions, ImportProvenance,
+    ImportStats, NATIVE_RECORD, SESSION_INFO_RECORD, convert_native_session, local_host_name,
+    sub_agent_transcripts, write_frames_to_ahr,
+};
 
 const MAX_DISCOVERY_FILES: usize = 20_000;
 
@@ -398,6 +398,16 @@ pub struct NativeSessionImportResult {
     pub output_bytes: u64,
     pub output_mime_type: &'static str,
     pub checksum: String,
+    /// Where the session came from (Fleet-Session-Archive.md Goal 3).
+    pub provenance: ImportProvenance,
+    pub mode: ConversionMode,
+    /// Re-importing a grown file yields the frames written now, then more.
+    pub prefix_stable: bool,
+    pub stats: ImportStats,
+    pub warnings: Vec<String>,
+    /// The sub-agent transcripts imported as sessions of their own.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sub_agents: Vec<NativeSessionImportResult>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -531,7 +541,13 @@ pub(crate) struct NativeSessionRead {
     /// What the source says about its own ID and working directory.
     pub(crate) identity: SourceIdentity,
     /// The AntiGravity conversation database, when there is one.
-    agy_database: Option<PathBuf>,
+    pub(crate) agy_database: Option<PathBuf>,
+    /// The session of a SQLite store holding many (Goose `sessions.db`,
+    /// OpenCode `opencode.db`) that the read was pinned to; `None` when it
+    /// was not pinned (the store's most recently updated session is read).
+    /// The import pipeline reads the same session's records
+    /// ([`crate::session_import::convert_native_read`]).
+    pub(crate) sqlite_session_id: Option<String>,
 }
 
 /// How [`read_native_session`] reads one input.
@@ -1048,6 +1064,31 @@ pub fn format_convert_result(result: &NativeSessionConvertResult) -> String {
     )
 }
 
+/// The text result of one import: a line per recording written (the session,
+/// then each sub-agent), with its provenance.
+pub fn format_import_result(result: &NativeSessionImportResult) -> String {
+    let mut text = String::new();
+    for result in std::iter::once(result).chain(result.sub_agents.iter()) {
+        let provenance = &result.provenance;
+        let parent = provenance
+            .parent_native_session_id
+            .as_deref()
+            .map(|parent| format!(", parent {parent}"))
+            .unwrap_or_default();
+        text.push_str(&format!(
+            "{} -> {} ({} session {}{parent}, {} events, {} raw native records, {} bytes)\n",
+            result.input.display(),
+            result.output.display(),
+            result.from.as_str(),
+            provenance.native_session_id,
+            result.output_events,
+            result.stats.raw_records,
+            result.output_bytes
+        ));
+    }
+    text
+}
+
 /// Export an AHR recording as a native session file. The session's ID and
 /// working directory follow R3/R4 ([`SessionIdentityArgs`]); without
 /// `output` the file is written next to the recording as
@@ -1113,44 +1154,107 @@ pub async fn export_ahr_to_native_session_file(
     Ok(prepared.into_result(output))
 }
 
+/// Import the native session file at `input` as a local AHR recording,
+/// detecting its format when `source_agent` is `None`.
+///
+/// See [`import_native_session_file_to_ahr_with`].
 pub async fn import_native_session_file_to_ahr(
     input: &Path,
     source_agent: Option<SessionFileAgent>,
     output: Option<&Path>,
 ) -> Result<NativeSessionImportResult> {
-    let session = read_native_session(
-        input,
-        NativeReadOptions {
-            source_agent,
-            ..NativeReadOptions::default()
-        },
-    )
-    .await?;
+    let options = ImportOptions {
+        source_agent,
+        ..ImportOptions::default()
+    };
+    import_native_session_file_to_ahr_with(input, &options, output).await
+}
+
+/// Import the native session file at `input` as a local AHR recording
+/// (`specs/Fleet-Session-Archive.md` §3, §6), and each of its sub-agent
+/// transcripts as a recording of its own.
+///
+/// The recording is written to `output`, by default `<stem>.ahr` next to
+/// the input. A sub-agent transcript `<file>.jsonl` is written to
+/// `<output without .ahr>.subagents/<file>.ahr`. No existing file is
+/// overwritten: every output path is checked before anything is written.
+pub async fn import_native_session_file_to_ahr_with(
+    input: &Path,
+    options: &ImportOptions,
+    output: Option<&Path>,
+) -> Result<NativeSessionImportResult> {
     let output = output
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_native_import_output_filename(input));
-    if output.exists() {
-        bail!(
-            "refusing to overwrite existing AHR output {}; choose a different --output path",
-            output.display()
-        );
+    // One origin for the session and its sub-agents.
+    let options = ImportOptions {
+        origin_host: Some(options.origin_host.clone().unwrap_or_else(local_host_name)),
+        ..options.clone()
+    };
+    let session = convert_native_session(input, &options).await?;
+    let sub_options = ImportOptions {
+        source_agent: Some(session.provenance.agent),
+        ..options.clone()
+    };
+    let mut sub_agents = Vec::new();
+    for transcript in sub_agent_transcripts(session.provenance.agent, input)? {
+        let sub_output = sub_agent_output_path(&output, &transcript);
+        let converted = convert_native_session(&transcript, &sub_options).await?;
+        sub_agents.push((transcript, sub_output, converted));
+    }
+    for path in std::iter::once(&output).chain(sub_agents.iter().map(|(_, path, _)| path)) {
+        if path.exists() {
+            bail!(
+                "refusing to overwrite existing AHR output {}; choose a different --output path",
+                path.display()
+            );
+        }
     }
 
-    let output_events = write_timeline_to_ahr(&session.timeline, &output)?;
-    let output_bytes = std::fs::metadata(&output)
-        .with_context(|| format!("failed to stat imported AHR {}", output.display()))?
-        .len();
+    let mut result = write_import_result(input, output, session)?;
+    for (transcript, sub_output, converted) in sub_agents {
+        result.sub_agents.push(write_import_result(&transcript, sub_output, converted)?);
+    }
+    Ok(result)
+}
+
+/// Write `session` to `output` and describe the result.
+fn write_import_result(
+    input: &Path,
+    output: PathBuf,
+    session: ConvertedSession,
+) -> Result<NativeSessionImportResult> {
+    write_frames_to_ahr(&session.frames, &output)?;
+    for warning in &session.warnings {
+        let _ = write_stderr_line(format!("warning: {warning}"));
+    }
     let output_content = std::fs::read(&output)
         .with_context(|| format!("failed to read imported AHR {}", output.display()))?;
     Ok(NativeSessionImportResult {
-        input: session.path,
+        input: input.to_path_buf(),
         output,
-        from: session.source_agent,
-        output_events,
-        output_bytes,
+        from: session.provenance.agent,
+        output_events: session.frames.len(),
+        output_bytes: output_content.len() as u64,
         output_mime_type: "application/vnd.agent-harbor.ahr",
         checksum: SessionFileContent::compute_checksum(&output_content),
+        provenance: session.provenance,
+        mode: session.mode,
+        prefix_stable: session.prefix_stable,
+        stats: session.stats,
+        warnings: session.warnings,
+        sub_agents: Vec::new(),
     })
+}
+
+/// Where a sub-agent transcript of a session imported to `parent_output` is
+/// written: `<parent_output without .ahr>.subagents/<transcript stem>.ahr`.
+fn sub_agent_output_path(parent_output: &Path, transcript: &Path) -> PathBuf {
+    let parent_stem = parent_output.file_stem().and_then(|stem| stem.to_str()).unwrap_or("session");
+    let stem = transcript.file_stem().and_then(|stem| stem.to_str()).unwrap_or("sub-agent");
+    parent_output
+        .with_file_name(format!("{parent_stem}.subagents"))
+        .join(format!("{stem}.ahr"))
 }
 
 fn default_native_import_output_filename(input: &Path) -> PathBuf {
@@ -1160,93 +1264,6 @@ fn default_native_import_output_filename(input: &Path) -> PathBuf {
         .filter(|stem| !stem.is_empty())
         .unwrap_or("session");
     input.with_file_name(format!("{file_name}.ahr"))
-}
-
-/// Whether `timeline` holds a `SessionInfo` event that names the session
-/// (a session ID or a cwd: [`ObservedEventKind::names_session`]).
-/// [`write_timeline_to_ahr`] writes one of its own, from the timeline's
-/// session, when it does not. A `SessionInfo` that carries only metadata,
-/// such as a Claude Code PR link, does not count: without this rule, a
-/// Claude Code transcript (whose records carry no header) with a PR link
-/// would lose its session ID and cwd in the AHR.
-pub(crate) fn timeline_names_session(timeline: &ObservedEventTimeline) -> bool {
-    timeline.events.iter().any(|event| event.kind.names_session())
-}
-
-pub(crate) fn write_timeline_to_ahr(
-    timeline: &ObservedEventTimeline,
-    output: &Path,
-) -> Result<usize> {
-    let mut writer = AhrWriter::create(output, WriterConfig::default())
-        .with_context(|| format!("failed to create imported AHR {}", output.display()))?;
-    let mut event_idx: u32 = 0;
-
-    if !timeline_names_session(timeline) {
-        let session_info = ObservedEventKind::SessionInfo {
-            session_id: timeline.session.session_id.clone(),
-            cwd: timeline.session.cwd.to_string_lossy().to_string(),
-            metadata: serde_json::json!({
-                "model": timeline.session.model,
-                "provider": timeline.session.provider,
-            }),
-        };
-        append_observed_kind_to_ahr(
-            &mut writer,
-            event_idx,
-            datetime_to_ns(Utc::now()),
-            &session_info,
-        )?;
-        event_idx += 1;
-    }
-
-    for event in &timeline.events {
-        append_observed_kind_to_ahr(
-            &mut writer,
-            event_idx,
-            datetime_to_ns(event.started_at),
-            &event.kind,
-        )?;
-        event_idx += 1;
-    }
-    // One sync for the whole file. The import writes a complete timeline
-    // that nothing reads while it is written, so a block and a sync per
-    // event (what a live recording needs) only cost time: a ~1 GB Codex
-    // rollout took longer than the audit's 600 s per session (FSA2 round F).
-    writer
-        .finalize()
-        .with_context(|| format!("failed to finalize imported AHR {}", output.display()))?;
-    Ok(event_idx as usize)
-}
-
-fn append_observed_kind_to_ahr(
-    writer: &mut AhrWriter,
-    event_idx: u32,
-    timestamp_ns: u64,
-    kind: &ObservedEventKind,
-) -> Result<()> {
-    writer
-        .append_record(Record::AgentEvent(RecAgentEvent::new(
-            timestamp_ns,
-            event_idx,
-            event_kind_tag(kind),
-            serde_json::to_vec(kind).context("serialize observed event for AHR import")?,
-        )))
-        .context("append observed event to imported AHR")
-}
-
-fn event_kind_tag(kind: &ObservedEventKind) -> u8 {
-    match kind {
-        ObservedEventKind::ToolExecution { .. } => EVENT_TAG_TOOL_EXECUTION,
-        ObservedEventKind::FileModification { .. } => EVENT_TAG_FILE_MODIFICATION,
-        ObservedEventKind::TerminalCommand { .. } => EVENT_TAG_TERMINAL_COMMAND,
-        ObservedEventKind::AgentMessage { .. } | ObservedEventKind::LlmRequest { .. } => {
-            EVENT_TAG_AGENT_MESSAGE
-        }
-        ObservedEventKind::UserMessage { .. } => EVENT_TAG_USER_MESSAGE,
-        ObservedEventKind::SessionInfo { .. } => EVENT_TAG_SESSION_INFO,
-        ObservedEventKind::SubAgentStart { .. } => EVENT_TAG_SUB_AGENT_START,
-        ObservedEventKind::SubAgentEnd { .. } => EVENT_TAG_SUB_AGENT_END,
-    }
 }
 
 /// The observed timeline of the AHR recording at `path`: what this host's
@@ -1339,6 +1356,9 @@ fn ahr_agent_event_payload_to_observed_kind(
     event_kind_tag: u8,
     payload: &[u8],
 ) -> Result<Option<ObservedEventKind>> {
+    if let Some(imported) = imported_payload_to_observed_kind(payload) {
+        return Ok(imported);
+    }
     if let Ok(event) = serde_json::from_slice::<SessionEvent>(payload) {
         return Ok(rest_session_event_to_observed_kind(event));
     }
@@ -1357,6 +1377,40 @@ fn ahr_agent_event_payload_to_observed_kind(
         "AHR agent event tag {} has a payload that is neither REST SessionEvent JSON nor ObservedEventKind JSON",
         event_kind_tag
     )
+}
+
+/// What a payload that `ah session import` wrote with its extension object
+/// ([`crate::session_import`]) means to the timeline: `Some(Some(_))` for
+/// session information, `Some(None)` for a native record carried raw (which
+/// is not conversation content), and `None` for any other payload, which is
+/// decoded as usual. Without this, both would read as `[info]` and `[debug]`
+/// agent messages.
+fn imported_payload_to_observed_kind(payload: &[u8]) -> Option<Option<ObservedEventKind>> {
+    // Only payloads that mention the key are parsed twice.
+    let key = IMPORT_EXTENSION_FIELD.as_bytes();
+    if !payload.windows(key.len()).any(|window| window == key) {
+        return None;
+    }
+    let value = serde_json::from_slice::<serde_json::Value>(payload).ok()?;
+    let extension = value.get(IMPORT_EXTENSION_FIELD)?.as_object()?;
+    match extension.get("record").and_then(|record| record.as_str())? {
+        SESSION_INFO_RECORD => {
+            let text = |key: &str| {
+                extension
+                    .get(key)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            Some(Some(ObservedEventKind::SessionInfo {
+                session_id: text("native_session_id"),
+                cwd: text("cwd"),
+                metadata: serde_json::Value::Object(extension.clone()),
+            }))
+        }
+        NATIVE_RECORD => Some(None),
+        _ => None,
+    }
 }
 
 fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEventKind> {
@@ -1456,7 +1510,8 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::LinkSpans(_)
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
-        | SessionEvent::SessionAccountSwitched(_) => None,
+        | SessionEvent::SessionAccountSwitched(_)
+        | SessionEvent::PriorityChanged(_) => None,
     }
 }
 
@@ -1473,10 +1528,6 @@ fn ns_to_datetime(ts_ns: u64) -> DateTime<Utc> {
     let secs = (ts_ns / 1_000_000_000).min(i64::MAX as u64) as i64;
     let nanos = (ts_ns % 1_000_000_000) as u32;
     DateTime::<Utc>::from_timestamp(secs, nanos).unwrap_or_else(Utc::now)
-}
-
-fn datetime_to_ns(timestamp: DateTime<Utc>) -> u64 {
-    timestamp.timestamp_nanos_opt().unwrap_or_default() as u64
 }
 
 /// Why [`read_native_session`] refused an input, for callers that classify
@@ -1778,6 +1829,7 @@ pub(crate) async fn read_native_session(
         results_with_call_outside_file,
         identity,
         agy_database,
+        sqlite_session_id: options.sqlite_session_id.map(str::to_string),
     })
 }
 
@@ -1825,6 +1877,7 @@ impl NativeSessionRead {
             results_with_call_outside_file: Vec::new(),
             identity,
             agy_database: None,
+            sqlite_session_id: None,
         }
     }
 }
@@ -1840,7 +1893,7 @@ impl NativeSessionRead {
 }
 
 /// Report skipped lines once (R2), instead of one warning per line.
-fn warn_skipped_lines(session: &NativeSessionRead) {
+pub(crate) fn warn_skipped_lines(session: &NativeSessionRead) {
     if session.skipped_lines > 0 {
         let _ = write_stderr_line(format!(
             "warning: skipped {} line(s) of {} that failed to parse",
@@ -1884,16 +1937,16 @@ pub(crate) fn reads_jsonl(agent: SessionFileAgent, path: &Path) -> bool {
 
 /// Line counts from [`scan_jsonl_input`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct JsonlScan {
-    non_empty_lines: usize,
+pub(crate) struct JsonlScan {
+    pub(crate) non_empty_lines: usize,
     /// Non-empty lines that are not a JSON object.
-    bad_lines: usize,
+    pub(crate) bad_lines: usize,
 }
 
 /// Sniff a JSONL input before parsing it (R2): refuse a SQLite database, a
 /// file whose first non-empty line is not a JSON object, and a file where
 /// more than half of the non-empty lines are not JSON objects.
-fn scan_jsonl_input(
+pub(crate) fn scan_jsonl_input(
     path: &Path,
     agent: SessionFileAgent,
     agy_data_dirs: &[PathBuf],
@@ -2004,7 +2057,7 @@ fn wrong_input_hint(path: &Path, agent: SessionFileAgent, agy_data_dirs: &[PathB
     )
 }
 
-async fn create_watcher(
+pub(crate) async fn create_watcher(
     path: &Path,
     source_agent: Option<SessionFileAgent>,
 ) -> Result<(Box<dyn SessionFileWatcher>, SessionFileAgent)> {
@@ -3502,7 +3555,11 @@ impl SessionFileAgent {
 mod tests {
     use super::*;
     use ah_core::{ObservedEventKind, ToolResult};
-    use ah_recorder::format::{RecData, RecInput, RecMark};
+    use ah_recorder::format::{
+        EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent,
+        RecData, RecInput, RecMark,
+    };
+    use ah_recorder::{AhrWriter, WriterConfig};
     use std::io::Write as _;
     use tempfile::TempDir;
 
@@ -3510,6 +3567,7 @@ mod tests {
     /// produces, for every agent that has a writer (Copilot is read-only), so
     /// the two cannot drift apart again (they did for Goose and OpenCode).
     #[test]
+    #[serial_test::parallel(env)]
     fn default_extension_is_the_writers_file_extension() {
         let version = TargetVersion {
             version: "1.2.3".to_string(),
@@ -3655,6 +3713,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn converts_claude_session_file_to_codex_with_existing_infrastructure() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join(".claude/projects/-tmp-session-file-cli-test/session.jsonl");
@@ -3717,6 +3776,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn converts_claude_session_file_to_antigravity_with_existing_infrastructure() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join(".claude/projects/-tmp-session-file-cli-test/session.jsonl");
@@ -3775,6 +3835,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn converts_antigravity_session_file_to_claude_with_existing_infrastructure() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join(
@@ -3834,6 +3895,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn discovers_known_native_session_files_under_directory() {
         let temp = TempDir::new().expect("temp dir");
         let claude = temp.path().join(".claude/projects/proj/session.jsonl");
@@ -3860,6 +3922,7 @@ mod tests {
     /// not refused with `no-events`: the untyped header names the session,
     /// and its bare items become messages and paired tool executions.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_codex_rollout_without_session_meta_is_read() -> Result<()> {
         let log = SessionFileTestLog::new("codex-legacy-pre-session-meta")?;
         let temp = TempDir::new().context("create legacy Codex fixture")?;
@@ -3941,6 +4004,7 @@ mod tests {
     /// timeline and its `SessionInfo` all carry it; the injected
     /// `<user_instructions>` are not a user prompt.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_codex_environment_context_names_the_cwd() -> Result<()> {
         let log = SessionFileTestLog::new("codex-legacy-environment-context-cwd")?;
         let temp = TempDir::new().context("create legacy Codex fixture")?;
@@ -4012,6 +4076,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn copilot_events_jsonl_is_discoverable_readable_and_explicitly_read_only() -> Result<()>
     {
         let log = SessionFileTestLog::new("copilot-native-read-only")?;
@@ -4122,6 +4187,7 @@ mod tests {
     /// R2: a SQLite file, a non-JSON first line and a mostly unparseable file
     /// are refused by the sniff; a few bad lines are only counted.
     #[test]
+    #[serial_test::parallel(env)]
     fn jsonl_sniff_refuses_sqlite_non_json_and_mostly_bad_input() {
         let temp = TempDir::new().expect("temp dir");
         let write = |name: &str, bytes: &[u8]| {
@@ -4170,6 +4236,7 @@ mod tests {
     /// <https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_character_encoding>)
     /// is JSONL like any other; a BOM later in the file is a bad line.
     #[test]
+    #[serial_test::parallel(env)]
     fn jsonl_sniff_reads_past_a_leading_bom_only() {
         let temp = TempDir::new().expect("temp dir");
         let path = temp.path().join("bom.jsonl");
@@ -4186,6 +4253,7 @@ mod tests {
 
     /// R2: AntiGravity's sniff refusal points at what R1 accepts.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_sniff_refusal_names_the_accepted_transcripts() {
         let temp = TempDir::new().expect("temp dir");
         let path = temp.path().join("notes.txt");
@@ -4200,6 +4268,7 @@ mod tests {
 
     /// R2: formats whose native store is SQLite are exempt from sniffing.
     #[test]
+    #[serial_test::parallel(env)]
     fn sqlite_native_stores_are_exempt_from_jsonl_sniffing() {
         assert!(!reads_jsonl(
             SessionFileAgent::Opencode,
@@ -4236,6 +4305,7 @@ mod tests {
     /// session no store holds. With `--agent opencode` it also leaves out the
     /// message and part files of the JSON storage, which are no sessions.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_listing_shows_each_session_once() -> Result<()> {
         let log = SessionFileTestLog::new("opencode-listing-dedup")?;
         let temp = TempDir::new()?;
@@ -4301,6 +4371,7 @@ mod tests {
     /// under `transcript_full.jsonl`; one with only `transcript.jsonl` is
     /// listed as a lossy fallback.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_discovery_reports_each_conversation_once_preferring_the_full_transcript() {
         let temp = TempDir::new().expect("temp dir");
         let brain = temp.path().join(".gemini/antigravity-cli/brain");
@@ -4353,6 +4424,7 @@ mod tests {
     /// from outside the backup (the most recently modified copy). Before the
     /// fix only `brain/` transcripts were listed.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_discovery_lists_store_only_conversations_once_across_roots() -> Result<()> {
         let log = SessionFileTestLog::new("agy-store-discovery-once-across-roots")?;
         let temp = TempDir::new().expect("temp dir");
@@ -4428,6 +4500,7 @@ mod tests {
     /// with only another agent's files yields nothing, and the convert error
     /// names what the agent accepts (T7).
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_agent_discovery_excludes_other_agents_and_names_accepted_files() {
         let temp = TempDir::new().expect("temp dir");
         let codex = temp.path().join(".codex/sessions/2026/06/17/rollout-2026-06-17-x.jsonl");
@@ -4459,6 +4532,7 @@ mod tests {
     /// tool output; AntiGravity's positional IDs pair the second call of a
     /// multi-call step with its result too.
     #[test]
+    #[serial_test::parallel(env)]
     fn tool_results_complete_their_calls_in_the_timeline() {
         let event = |entry_type: SessionEntryType| {
             SessionFileEvent::new(
@@ -4520,6 +4594,7 @@ mod tests {
     /// there are calls ahead, so a duplicate result is unpaired instead of
     /// taking a later call's own result, and AntiGravity never waits.
     #[test]
+    #[serial_test::parallel(env)]
     fn early_results_wait_only_for_calls_still_ahead() {
         let event = |entry_type: SessionEntryType| {
             SessionFileEvent::new(
@@ -4620,6 +4695,7 @@ mod tests {
     /// not an orphan, since its call converted. A result whose ID no call of
     /// the events has is still an orphan.
     #[test]
+    #[serial_test::parallel(env)]
     fn f_further_results_of_a_converted_call_are_its_outputs() {
         let event = |entry_type: SessionEntryType| {
             SessionFileEvent::new(
@@ -4687,27 +4763,29 @@ mod tests {
     /// synced the file after each one, so a Codex rollout of ~400,000
     /// records (~1 GB) took longer than the audit's 600 s per session on a
     /// ZFS host and was counted as a timeout, its conversion unverified. A
-    /// complete timeline is written in ordinary size-bounded blocks and
-    /// synced once, at the end; every event still reads back.
+    /// complete conversion is written in ordinary size-bounded blocks and
+    /// synced once, at the end; every frame still reads back. (Since FSA3
+    /// the import writes its frames through
+    /// [`crate::session_import::write_frames_to_ahr`].)
     #[test]
+    #[serial_test::parallel(env)]
     fn f_an_imported_timeline_is_written_in_batched_blocks() -> Result<()> {
-        let mut timeline = sample_timeline(AgentType::Codex);
-        for index in 0..500 {
-            timeline.push_event(ObservedEvent::new(
-                format!("message-{index}"),
-                ObservedEventKind::AgentMessage {
-                    content: format!("message {index}"),
-                    is_thinking: false,
-                },
-                3 + index,
-            ));
-        }
+        let frames: Vec<crate::session_import::ImportFrame> = (0..504u32)
+            .map(|index| crate::session_import::ImportFrame {
+                seq: index + 1,
+                timestamp_ns: 1_000 + u64::from(index),
+                kind_tag: EVENT_TAG_AGENT_MESSAGE,
+                payload: serde_json::to_vec(&SessionEvent::thought(
+                    format!("message {index}"),
+                    None,
+                    1,
+                ))
+                .expect("serialize a thought"),
+            })
+            .collect();
         let temp = TempDir::new()?;
         let output = temp.path().join("batched.ahr");
-        let written = write_timeline_to_ahr(&timeline, &output)?;
-        // The three sample events, the 500 messages and the identity
-        // `SessionInfo` the writer adds.
-        assert_eq!(written, 504, "every event is written");
+        crate::session_import::write_frames_to_ahr(&frames, &output)?;
         let mut reader = AhrReader::new(&output)?;
         let (mut blocks, mut events) = (0, 0);
         while let Some(block) = reader.read_next_block()? {
@@ -4724,6 +4802,7 @@ mod tests {
     /// the later call would take a result that is not its own and lose its
     /// own. The early result is kept apart; the later call keeps its result.
     #[test]
+    #[serial_test::parallel(env)]
     fn results_without_an_id_never_wait() {
         let event = |entry_type: SessionEntryType| {
             SessionFileEvent::new(
@@ -4821,6 +4900,7 @@ mod tests {
     /// first. Before the fix the result completed no call (an orphan whose
     /// output was dropped) and the call kept an empty result.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class8_a_call_later_in_the_file_pairs_with_its_result() -> Result<()> {
         let log = SessionFileTestLog::new("class8-call-later-in-the-file")?;
         let session = read_claude_fixture("tool-result-before-its-call.jsonl", &log).await?;
@@ -4858,6 +4938,7 @@ mod tests {
     /// outside this file, in the parent's record its
     /// `sourceToolAssistantUUID` names, and is no longer an orphan.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class8_a_result_whose_call_is_in_another_file_is_kept() -> Result<()> {
         let log = SessionFileTestLog::new("class8-call-in-another-file")?;
         let session = read_claude_fixture("subagent-result-of-a-parent-call.jsonl", &log).await?;
@@ -4928,6 +5009,7 @@ mod tests {
     /// record it names, and is no longer an unexplained orphan. Before the
     /// fix it was an orphan without provenance.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn fsa2m_a_result_whose_call_record_is_outside_the_file_says_so() -> Result<()> {
         let log = SessionFileTestLog::new("fsa2m-call-record-outside-the-file")?;
         let session =
@@ -4993,6 +5075,7 @@ mod tests {
     ///   known;
     /// - the file's last line has no newline, so the same.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn fsa2m_a_result_whose_call_record_is_not_provably_absent_stays_an_orphan() -> Result<()>
     {
         let log = SessionFileTestLog::new("fsa2m-call-record-not-provably-absent")?;
@@ -5058,6 +5141,7 @@ mod tests {
     /// was a known Claude Code record type it was refused with "parsed no
     /// events" (`read:no-events` in the audit).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn fsa2w_a_metadata_only_transcript_with_an_agent_setting_is_an_empty_session()
     -> Result<()> {
         let log = SessionFileTestLog::new("fsa2w-metadata-only-agent-setting")?;
@@ -5122,6 +5206,7 @@ mod tests {
     /// the fix the reader kept only the first call and the first result, and
     /// dropped the thinking and both texts.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn c2_every_block_of_a_multi_block_record_converts() -> Result<()> {
         let log = SessionFileTestLog::new("c2-multi-block-records")?;
         let session = read_claude_fixture("multi-block-records.jsonl", &log).await?;
@@ -5153,6 +5238,7 @@ mod tests {
     /// gives every block a record of its own and leaves out thinking, which
     /// it never writes; the calls keep their results and their failure.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn c2_multi_block_records_survive_a_claude_code_round_trip() -> Result<()> {
         let log = SessionFileTestLog::new("c2-multi-block-round-trip")?;
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -5245,6 +5331,7 @@ mod tests {
     /// (`class10_a_pr_link_reaches_the_ahr_beside_the_sessions_identity`).
     /// Before this round the prompt was an `Unknown` event and was lost.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class10_a_queued_prompt_converts_and_survives_a_round_trip() -> Result<()> {
         let log = SessionFileTestLog::new("class10-queued-command")?;
         let session = read_claude_fixture("queued-command.jsonl", &log).await?;
@@ -5286,8 +5373,8 @@ mod tests {
     /// as a metadata-only `SessionInfo` that carries the PR URL, and reading
     /// the AHR back keeps it. The session's identity is not displaced: the
     /// AHR still opens with the `SessionInfo` that names the session's ID
-    /// and cwd, which the writer adds because no event of a Claude Code
-    /// timeline names the session. Before the review the link was an
+    /// and cwd (since FSA3, the import's first session-information frame,
+    /// which holds what the first record states). Before the review the link was an
     /// `Unknown` event and the PR URL was in no AHR event; without the
     /// writer's rule, the link would have suppressed the identity header.
     ///
@@ -5295,6 +5382,7 @@ mod tests {
     /// own header), so a conversion back to a Claude Code transcript does
     /// not carry the link; the AHR is the archive that keeps it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class10_a_pr_link_reaches_the_ahr_beside_the_sessions_identity() -> Result<()> {
         let log = SessionFileTestLog::new("class10-pr-link-ahr")?;
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -5317,7 +5405,18 @@ mod tests {
             .map(|event| &event.kind)
             .filter(|kind| matches!(kind, ObservedEventKind::SessionInfo { .. }))
             .collect();
-        assert_eq!(session_infos.len(), 2, "{}", log.hint());
+        // Since FSA3 the import writes session information whenever a record
+        // reveals or changes a field (the model, say), so the count is not
+        // two; what matters is that the identity comes first and the link is
+        // there once, on a `SessionInfo` of its own.
+        assert!(session_infos.len() >= 2, "{}", log.hint());
+        assert!(
+            session_infos
+                .first()
+                .is_some_and(|kind| kind.linked_pull_request_url().is_none()),
+            "the identity is not displaced by the link; {}",
+            log.hint()
+        );
         assert!(
             matches!(
                 timeline.events.first().map(|event| &event.kind),
@@ -5352,6 +5451,7 @@ mod tests {
     /// writer. The system prompt and the encrypted reasoning convert to
     /// nothing. Before this round the search was an `Unknown` event.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class10_a_grok_backend_tool_call_converts_and_survives_a_round_trip() -> Result<()> {
         let log = SessionFileTestLog::new("class10-grok-backend-tool-call")?;
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -5400,6 +5500,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_agent_directory_discovery_ignores_unrelated_files() {
         let temp = TempDir::new().expect("temp dir");
         let session = temp.path().join("session.jsonl");
@@ -5420,6 +5521,7 @@ mod tests {
     /// not the workflow tool's journal beside it, whether an agent is named
     /// or inferred from the path.
     #[test]
+    #[serial_test::parallel(env)]
     fn class9_discovery_leaves_out_the_claude_workflow_journal() {
         let temp = TempDir::new().expect("temp dir");
         let projects = temp.path().join(".claude/projects");
@@ -5450,6 +5552,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn convert_command_accepts_explicit_source_format_for_one_file() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join("source.jsonl");
@@ -5488,6 +5591,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn summarizes_empty_ahr_file() {
         let temp = TempDir::new().expect("temp dir");
         let ahr = temp.path().join("empty.ahr");
@@ -5504,6 +5608,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn summarizes_raw_ahr_records_that_do_not_decode_to_events() {
         let temp = TempDir::new().expect("temp dir");
         let ahr = temp.path().join("raw-only/events.ahr");
@@ -5531,6 +5636,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn raw_record_json_omits_input_and_output_payloads() {
         let input_record = Record::Input(RecInput::new(10, b"typed-secret".to_vec()));
         let data_record = Record::Data(RecData::new(20, 5, b"terminal output".to_vec()));
@@ -5555,6 +5661,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_rest_recording_json_as_binary_ahr() {
         let temp = TempDir::new().expect("temp dir");
         let ahr_json = temp.path().join("recording.json");
@@ -5574,6 +5681,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn exports_binary_ahr_session_events_to_codex_session_file() {
         let temp = TempDir::new().expect("temp dir");
         let ahr = temp.path().join("recordings/session-abc/events.ahr");
@@ -5692,6 +5800,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn imports_native_codex_session_file_to_binary_ahr() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join("source.rollout.jsonl");
@@ -5758,7 +5867,11 @@ mod tests {
         )
         .await
         .expect("export imported AHR");
-        assert_eq!(roundtrip.input_events, result.output_events);
+        // Every frame but the native records carried raw is a timeline event.
+        assert_eq!(
+            roundtrip.input_events as u64,
+            result.output_events as u64 - result.stats.raw_records
+        );
         let roundtrip_text = std::fs::read_to_string(roundtrip_native).expect("read roundtrip");
         assert!(roundtrip_text.contains("Please inspect this repository"));
         assert!(roundtrip_text.contains("I will inspect the repository."));
@@ -5766,6 +5879,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn import_native_session_refuses_to_overwrite_existing_ahr() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join("source.rollout.jsonl");
@@ -5793,6 +5907,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn export_rejects_raw_ahr_without_native_timeline_events() {
         let temp = TempDir::new().expect("temp dir");
         let ahr = temp.path().join("recordings/raw-only/events.ahr");

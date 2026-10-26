@@ -341,6 +341,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_register_and_start() {
         let mut mgr = AppiumManager::new();
         let status = mgr.register(test_config("sess-1"));
@@ -357,6 +358,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_crash_detection() {
         let mut mgr = AppiumManager::new();
         mgr.register(test_config("sess-2"));
@@ -376,6 +378,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_recovery_preserves_session_id_and_increments_restart_count() {
         let mut mgr = AppiumManager::new();
         mgr.register(test_config("sess-3"));
@@ -394,6 +397,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_recovery_reuses_port() {
         let mut mgr = AppiumManager::new();
         mgr.register(AppiumConfig {
@@ -408,6 +412,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_multiple_crashes_and_recoveries() {
         let mut mgr = AppiumManager::new();
         mgr.register(test_config("sess-multi"));
@@ -423,6 +428,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_stop_and_remove() {
         let mut mgr = AppiumManager::new();
         mgr.register(test_config("sess-stop"));
@@ -442,6 +448,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_status_on_missing_session() {
         let mgr = AppiumManager::new();
         assert!(mgr.status("nonexistent").is_none());
@@ -449,6 +456,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_start_already_running_is_error() {
         let mut mgr = AppiumManager::new();
         mgr.register(test_config("sess-dup"));
@@ -457,6 +465,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_recover_when_not_crashed_is_error() {
         let mut mgr = AppiumManager::new();
         mgr.register(test_config("sess-notcrashed"));
@@ -465,6 +474,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_simulate_crash_on_non_running_returns_false() {
         let mut mgr = AppiumManager::new();
         mgr.register(test_config("sess-notstarted"));
@@ -477,6 +487,7 @@ mod tests {
     /// Core e2e-style test: create -> start -> read OK -> crash -> recover
     /// -> read OK again -> session_id unchanged.
     #[test]
+    #[serial_test::parallel(env)]
     fn e2e_linux_appium_crash_recovery_preserves_session() {
         let mut mgr = AppiumManager::new();
 
@@ -540,6 +551,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_appium_config_serde_roundtrip() {
         let config = test_config("serde-test");
         let json = serde_json::to_string(&config).unwrap();
@@ -548,6 +560,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_appium_status_serde_roundtrip() {
         let status = AppiumStatus {
             session_id: "serde-status".to_string(),
@@ -614,6 +627,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_default_driver_is_novawindows() {
         // Asserts the default *selection*, plus the two names that selection
         // has to survive as: Agent Harbor's JSON wire value and Appium's own
@@ -637,6 +651,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_npm_driver_variant_is_pinned_at_an_exact_version_with_an_integrity_hash() {
         // Walks AppiumDriver::ALL so a variant added later cannot skip the
         // pin. For each npm-distributed driver: the lockfile that variant
@@ -694,6 +709,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_and_nix_lockfiles_pin_the_same_appium() {
         // The Windows drivers live in their own lockfile so that a Darwin or
         // Linux Nix build does not fetch their closure. The cost of that split
@@ -721,6 +737,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_pin_declares_both_drivers_and_matches_the_enum() {
         // Ties scripts/appium-windows/package.json's agentHarbor block to this
         // enum in both directions: every Windows variant must appear under its
@@ -784,6 +801,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_windows_driver_pin_names_the_winappdriver_it_bridges_to() {
         // appium-windows-driver contains no automation binary: it drives
         // Microsoft's WinAppDriver, which is not an npm artifact. So whenever
@@ -858,6 +876,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_appium_lockfile_leaves_nothing_unhashed() {
         // The offline guarantee this pin buys: `npm ci` can verify every
         // download. An entry may legitimately carry no integrity of its own
@@ -900,6 +919,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_appium_pin_never_asks_npm_to_resolve_a_floating_version() {
         // Every direct dependency of the Windows pin is an exact version.
         // A `^`/`~`/`*`/`latest` here would mean the committed lockfile is not

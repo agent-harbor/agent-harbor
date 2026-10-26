@@ -301,6 +301,13 @@
             "format": "int64",
             "description": "Last successful run (Unix milliseconds)."
           },
+          "last_variant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of the known variant the collector's last parsed answer\nmatched (a breakage-registry variant id such as `v1` or\n`claude_dom_meters_v1`), or `unknown` when none did; `null` until a\nrun parsed an answer (spec § Collector health, \"Variant\nrecognition\", rule 6; milestone AL24). Never text of an answer."
+          },
           "next_due_at_ms": {
             "type": [
               "integer",
@@ -308,6 +315,205 @@
             ],
             "format": "int64",
             "description": "Next scheduled run."
+          },
+          "refused_requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitRefusedRequest"
+            },
+            "description": "What the collector's last run refused locally instead of sending to\nthe provider, by host and path template (the agent-screen collector's\ncollection mode, milestone AL19); empty for every other collector.\nNever a body, a header or a query string."
+          }
+        }
+      },
+      "AccountLimitObservationUpload": {
+        "type": "object",
+        "description": "One window observation of a batch: the window fields of\n[`AccountLimitWindow`] as the observer recorded them, with its\n`observation_id`, `local_seq`, raw observation time and reset basis. It\nholds no token, cookie or response body.",
+        "required": [
+          "observation_id",
+          "local_seq",
+          "account_id",
+          "agent",
+          "limit_provider",
+          "window_kind",
+          "status",
+          "observed_at_raw_ms",
+          "reset_basis",
+          "source"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "`<agent>:<name>`."
+          },
+          "agent": {
+            "type": "string",
+            "description": "The agent's canonical spelling (`claude`, `codex`, …)."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider's name for the window."
+          },
+          "limit_provider": {
+            "type": "string",
+            "description": "Who enforces the limit (`anthropic`, `openai-chatgpt`, …)."
+          },
+          "limit_value": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The limit in `unit`."
+          },
+          "local_seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The sender's sequence number, strictly increasing per sender."
+          },
+          "observation_id": {
+            "type": "string",
+            "description": "The observation's ULID (26 Crockford base-32 characters); a replayed\nid is stored once."
+          },
+          "observed_at_raw_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the sender observed it, on its own clock (Unix milliseconds)."
+          },
+          "reset_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Absolute reset time (Unix milliseconds) on the sender's clock when\n`reset_basis` is `relative`, on the provider's otherwise."
+          },
+          "reset_basis": {
+            "type": "string",
+            "description": "`absolute` or `relative`."
+          },
+          "scope": {
+            "type": "string",
+            "description": "`\"\"` for the account-wide window."
+          },
+          "source": {
+            "type": "string",
+            "description": "`proxy_header`, `proxy_body`, `provider_api`, …"
+          },
+          "source_detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Header family or endpoint path, never a query string."
+          },
+          "status": {
+            "type": "string",
+            "description": "`ok`, `warning`, `limited` or `unknown`."
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`messages`, `requests`, `tokens`, `credits`, `usd`, …"
+          },
+          "used": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Used amount in `unit`."
+          },
+          "used_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Used share, 0-100."
+          },
+          "window_kind": {
+            "type": "string",
+            "description": "`rolling_5h`, `weekly`, `daily`, `monthly`, `per_minute`, `credits`,\n`overage` or `other`."
+          },
+          "window_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Window length in seconds."
+          }
+        }
+      },
+      "AccountLimitObservationsAck": {
+        "type": "object",
+        "description": "Reply to `POST /account-limits/observations:batch`, sent only after the\nwhole batch is committed.",
+        "required": [
+          "acked_through_seq",
+          "clock_skew_ms"
+        ],
+        "properties": {
+          "acked_through_seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The highest `local_seq` of the batch; every observation at or below\nit is stored (or was already). The sender drops them from its buffer."
+          },
+          "clock_skew_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The sender's current clock skew as the server estimates it (server\nclock minus sender clock, smoothed, in milliseconds)."
+          }
+        }
+      },
+      "AccountLimitObservationsBatch": {
+        "type": "object",
+        "description": "`POST /account-limits/observations:batch`: window observations from a\ndevice or a proxy, in its `local_seq` order (milestone AL15).\n\nThe device that observed them is taken from the request's credential,\nnever from the payload, so an element has no `device_id`.",
+        "required": [
+          "sent_at_ms",
+          "observations"
+        ],
+        "properties": {
+          "observations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitObservationUpload"
+            },
+            "description": "At most [`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`] observations."
+          },
+          "sent_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The sender's clock when it sent the batch (Unix milliseconds); the\nserver estimates the sender's clock skew from it."
+          }
+        }
+      },
+      "AccountLimitRefusedRequest": {
+        "type": "object",
+        "description": "One request a collection refused locally (spec § Collectors, \"Rank 3,\nactive: the agents' own usage screens\").",
+        "required": [
+          "host",
+          "path",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many requests to it the run refused.",
+            "minimum": 0
+          },
+          "host": {
+            "type": "string",
+            "description": "The origin host."
+          },
+          "path": {
+            "type": "string",
+            "description": "The path template: the path without its query, identifiers replaced\nby `{id}`."
           }
         }
       },
@@ -588,6 +794,200 @@
                 "description": "The order; `availability` when omitted."
               }
             ]
+          }
+        }
+      },
+      "AccountLimitsRefreshAccepted": {
+        "type": "object",
+        "description": "`202` reply to a refresh POST: the refresh runs in the background, and\neach account's `refresh_started` and `refresh_finished` events carry\n`refresh_id`.",
+        "required": [
+          "refresh_id",
+          "accounts"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The accounts being refreshed."
+          },
+          "refresh_id": {
+            "type": "string",
+            "description": "The refresh's id. A POST for an account whose refresh is still running\nanswers that refresh's id rather than starting another."
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitsRefreshSkipped"
+            },
+            "description": "The accounts not refreshed, and why (a refresh of all accounts only)."
+          }
+        }
+      },
+      "AccountLimitsRefreshFinished": {
+        "type": "object",
+        "description": "SSE `refresh_finished`: a manual refresh of `account_id` has ended. Its\nwindows reach subscribers as `window_updated` events.",
+        "required": [
+          "refresh_id",
+          "account_id",
+          "outcome",
+          "windows",
+          "now_ms"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "The account."
+          },
+          "collector": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The collector called, when one was."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A fixed detail code, when the outcome has one."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The server time of the event (Unix milliseconds)."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "How it ended ([`refresh_reason`]: `ok`, or why it made no reading)."
+          },
+          "refresh_id": {
+            "type": "string",
+            "description": "The refresh ([`AccountLimitsRefreshAccepted::refresh_id`])."
+          },
+          "until_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When a refusal ends (Unix milliseconds), when it has a known end."
+          },
+          "windows": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Windows recorded.",
+            "minimum": 0
+          }
+        }
+      },
+      "AccountLimitsRefreshRefused": {
+        "type": "object",
+        "description": "`409` reply to `POST /account-limits/{account_id}/refresh`: nothing was\ncalled.",
+        "required": [
+          "reason"
+        ],
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A fixed detail code, when the reason has one."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why ([`refresh_reason`])."
+          },
+          "until_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the reason ends (Unix milliseconds), when it has a known end."
+          }
+        }
+      },
+      "AccountLimitsRefreshRequest": {
+        "type": "object",
+        "description": "Body of `POST /account-limits/{account_id}/refresh` and\n`POST /account-limits/refresh`. Every field is optional, and an empty body\nis the same as `{}`.",
+        "properties": {
+          "allow_browser": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Allow the browser collectors. Reserved: no browser collector exists\nbefore milestone AL13, so it changes nothing yet."
+          },
+          "collectors": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Only these collector ids (`anthropic.oauth_usage`, …)."
+          }
+        }
+      },
+      "AccountLimitsRefreshSkipped": {
+        "type": "object",
+        "description": "An account a refresh of all accounts did not start, and why.",
+        "required": [
+          "account_id",
+          "reason"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "The account."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A fixed detail code, when the reason has one."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why ([`refresh_reason`])."
+          },
+          "until_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the reason ends (Unix milliseconds), when it has a known end."
+          }
+        }
+      },
+      "AccountLimitsRefreshStarted": {
+        "type": "object",
+        "description": "SSE `refresh_started`: a manual refresh of `account_id` is starting.",
+        "required": [
+          "refresh_id",
+          "account_id",
+          "now_ms"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "The account."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The server time of the event (Unix milliseconds)."
+          },
+          "refresh_id": {
+            "type": "string",
+            "description": "The refresh ([`AccountLimitsRefreshAccepted::refresh_id`])."
           }
         }
       },
@@ -3537,6 +3937,16 @@
             },
             "description": "Credential references released to the run."
           },
+          "dataSources": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Sensitive data sources the run may read (SDS7); absent: none."
+          },
           "materializationCredentials": {
             "type": "array",
             "items": {
@@ -4551,6 +4961,17 @@
               "null"
             ],
             "description": "Parent session ID for event fan-out.\nWhen set, events from sessions created for this task are automatically\nwrapped in SubAgent events and broadcast to the parent session."
+          },
+          "priority": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionPriority",
+                "description": "The priority of the sessions this task creates\n(`specs/Inbox-Prioritization.md`, Session Priority).\n\n`None` means the caller did not choose one: a session started by\nanother session (`parentSessionId`) then inherits its parent's level,\nand any other session starts at `normal`. The CLI always sends the level\nit resolved from `--priority`, `AH_PRIORITY` and `[inbox]\ndefault-priority`. An unknown level is rejected when the body is parsed."
+              }
+            ]
           },
           "project_id": {
             "type": [
@@ -8084,6 +8505,13 @@
           "name": {
             "type": "string",
             "description": "Name of the proxy the token is for (1-128 characters)."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "What the proxy may do beyond introspection and registration. The one\nscope is `account-limits:write` (post limit observations to\n`POST /api/v1/account-limits/observations:batch`,\n`specs/Account-Limits-Dashboard.md` § REST API). None when omitted."
           }
         },
         "additionalProperties": false
@@ -9078,6 +9506,13 @@
             ],
             "format": "date-time",
             "description": "Revocation time, if revoked."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "A service token's scopes (`account-limits:write`); empty for device\ntokens."
           },
           "token_id": {
             "type": "string",
@@ -12485,6 +12920,10 @@
                 },
                 "description": "Parent session IDs for DAG topology.\n\nSessions form a directed acyclic graph (DAG):\n- Empty for root sessions or parallel-start sessions\n- Single entry for simple branching (e.g., manager spawns implementation)\n- Multiple entries for merge nodes (e.g., supervisor merges impl + reviews)"
               },
+              "priority": {
+                "$ref": "#/components/schemas/SessionPriority",
+                "description": "The session's user-set priority (`specs/Inbox-Prioritization.md`,\nSession Priority). Always serialized; a payload from an older server\nthat omits it reads as `normal`."
+              },
               "project_id": {
                 "type": [
                   "string",
@@ -14577,6 +15016,29 @@
               }
             ],
             "description": "Session-lifecycle: the session was re-bound to another account\n(`RAR4` resume/migration fallbacks, `RAR5` runtime switching)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionPriorityChangedEvent",
+                "description": "The session's user-set priority changed. Appended last so the SSZ\nunion indices of every earlier variant are unchanged. See\n`specs/Inbox-Prioritization.md`."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "priority_changed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The session's user-set priority changed. Appended last so the SSZ\nunion indices of every earlier variant are unchanged. See\n`specs/Inbox-Prioritization.md`."
           }
         ]
       },
@@ -15943,6 +16405,51 @@
             "format": "int64",
             "description": "Unix timestamp",
             "minimum": 0
+          }
+        }
+      },
+      "SessionPriority": {
+        "type": "string",
+        "description": "How soon the user wants a session handled.\n\nThe variants are declared **most urgent first**, and the ordering is derived\nfrom that declaration: `Urgent > High > Normal > Low`. Sorting a list in\ndescending order therefore puts `Urgent` first, which is the order the inbox\nshows. The declaration order is load-bearing (the ordering and the SSZ tag\nboth read it), so a new level must be inserted at its rank.",
+        "enum": [
+          "urgent",
+          "high",
+          "normal",
+          "low"
+        ]
+      },
+      "SessionPriorityChangedEvent": {
+        "type": "object",
+        "description": "Session event: the session's user-set priority changed\n(`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle).\n\nPersisted on the timeline and broadcast over SSE so every open view\n(dashboard, inbox, TUI) re-sorts without polling. Emitted only for an\nactual change: setting a session to the level it already has records\nnothing.",
+        "required": [
+          "from",
+          "to",
+          "by",
+          "timestamp"
+        ],
+        "properties": {
+          "by": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Who changed it: the authenticated user id, or the surface (`user`)\nwhen the request carried no user identity. UTF-8 encoded for SSZ\ncompatibility."
+          },
+          "from": {
+            "$ref": "#/components/schemas/SessionPriority",
+            "description": "The level before the change."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in milliseconds.",
+            "minimum": 0
+          },
+          "to": {
+            "$ref": "#/components/schemas/SessionPriority",
+            "description": "The level after the change."
           }
         }
       },
@@ -18252,6 +18759,13 @@
             },
             "description": "$\\text{EffectiveProviders}(S)$, or `null` when unrestricted."
           },
+          "governing_data_sources": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            },
+            "description": "SDS7: the data sources whose content is in the session's transcript,\nwith the LLM governance each imposed; an `--allow-account-switch`\nalternate must satisfy every one."
+          },
           "history_exposed_repositories": {
             "type": "array",
             "items": {
@@ -19373,6 +19887,24 @@
           }
         ],
         "description": "Request body for `PUT /api/v1/user/preferences`.\n\nThe struct is flattened so the JSON body is the same shape as\n`UserPreferences` itself (no wrapper key)."
+      },
+      "UpdateSessionRequest": {
+        "type": "object",
+        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange. Today that is only the priority.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
+        "properties": {
+          "priority": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionPriority",
+                "description": "The new priority. Recorded as a `priority_changed` timeline event and\nbroadcast over SSE when it differs from the current level."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "UserPreferences": {
         "type": "object",

@@ -184,6 +184,7 @@ import type {
   CreateLoginResponse,
   LoginSurfaceViewerQuery,
   LoginSurfaceResponse,
+  LoginEnrollmentStatusResponse,
   LoginCapabilitiesResponse,
   SubmitSuggestionRequest,
   SubmitSuggestionResponse,
@@ -312,6 +313,10 @@ import type {
   AccountLimitsEvent,
   AccountLimitsList,
   AccountLimitsQuery,
+  AccountLimitsRefreshAccepted,
+  AccountLimitsRefreshRefused,
+  AccountLimitsRefreshRequest,
+  AccountLimitsRefreshResult,
 } from './types.js';
 
 /**
@@ -1768,12 +1773,54 @@ export class ApiClient {
     listen('snapshot');
     listen('window_updated');
     listen('credentials_updated');
+    listen('refresh_started');
+    listen('refresh_finished');
     eventSource.onerror = () => {
       if (eventSource.readyState === EventSource.CLOSED) {
         console.error('Account limits stream closed');
       }
     };
     return eventSource;
+  }
+
+  /**
+   * Asks the daemon for a manual refresh (AL11): of one account
+   * (`POST /api/v1/account-limits/{account_id}/refresh`), or of every account
+   * (`POST /api/v1/account-limits/refresh`) when `accountId` is omitted. It
+   * resolves when the refresh is accepted (`202`, its progress arrives as
+   * `refresh_started` and `refresh_finished` events) or refused (`409`, with
+   * the reason and when it ends); other failures throw `ApiClientError`.
+   *
+   * It sends `X-AH-Requested-With: webui`, which the daemon requires before
+   * the WebUI's session cookie may authenticate a refresh
+   * (`specs/Account-Limits-Dashboard.md` § Open Questions 1, Option A).
+   */
+  async refreshAccountLimits(
+    accountId?: string,
+    request: AccountLimitsRefreshRequest = {},
+  ): Promise<AccountLimitsRefreshResult> {
+    const endpoint =
+      accountId === undefined
+        ? '/account-limits/refresh'
+        : `/account-limits/${encodeURIComponent(accountId)}/refresh`;
+    const response = await this.fetchResponse(
+      endpoint,
+      {
+        method: 'POST',
+        body: JSON.stringify(request),
+        headers: { 'X-AH-Requested-With': 'webui' },
+      },
+      true,
+    );
+    if (response.status === 409) {
+      const refused = JSON.parse(await response.text()) as AccountLimitsRefreshRefused;
+      return { status: 'refused', refused };
+    }
+    if (!response.ok) {
+      throw await ApiClientError.fromResponse(response);
+    }
+    const accepted = JSON.parse(await response.text()) as AccountLimitsRefreshAccepted;
+    return { status: 'accepted', accepted };
   }
 
   // ===========================================================================
@@ -5809,6 +5856,23 @@ export class ApiClient {
    */
   async getLoginCapabilities(provider: string): Promise<LoginCapabilitiesResponse> {
     return this.request(`/login-capabilities/${encodeURIComponent(provider)}`);
+  }
+
+  /**
+   * Reads the enrollment step of a login request: which requested hard
+   * credentials (passkey / TOTP / email channel / setup-token) are pending,
+   * established or failed, and the command that runs them.
+   *
+   * Backed by `GET /api/v1/login-requests/{id}/enrollment`. Metadata only. The
+   * ceremonies are not started from the server: they run on the host that holds
+   * the account's browser profile and vault, in a window the developer sees, so
+   * the WebUI shows the returned `command` and polls this for progress. See
+   * `specs/Hard-Credential-Enrollment-and-Transfer.md` §1.5.2.
+   *
+   * @param requestId - Login request id
+   */
+  async getLoginEnrollment(requestId: string): Promise<LoginEnrollmentStatusResponse> {
+    return this.request(`/login-requests/${requestId}/enrollment`);
   }
 
   /**

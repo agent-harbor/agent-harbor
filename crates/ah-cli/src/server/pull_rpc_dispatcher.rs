@@ -124,9 +124,10 @@ pub async fn dispatch_fenced_with_redeemer(
     if let Err(envelope) = fence.check(&fenced.fencing).await {
         return PullRpcResponse::Error(envelope);
     }
-    // Durable-Execution-State-and-HA M5 (§4): the non-idempotent verb
-    // (`ExecuteAgent`) runs behind the executor-local command journal so a
-    // crash-then-redelivery cannot double-execute an irreversible side effect.
+    // Durable-Execution-State-and-HA M5 (§4): the non-idempotent verbs
+    // (`ExecuteAgent`, `ExecuteOperation`) run behind the executor-local
+    // command journal so a crash-then-redelivery cannot double-execute an
+    // irreversible side effect.
     // The journal key is the RPC's `operation_id` (== the gateway's
     // `command_id`). Idempotent verbs keep their original behaviour (the journal
     // gate is not on their path). The gate runs AFTER the epoch fence passes.
@@ -680,6 +681,30 @@ pub trait LocalServices: Send + Sync {
             op.name()
         )))
     }
+
+    /// Run a durable task operation's pinned program
+    /// ([`PullRpcRequest::ExecuteOperation`]). Production wires
+    /// [`crate::server::operation_runner::OperationRunner`]; the default is
+    /// `not_implemented`, and an executor without it never advertises
+    /// `operations.program`, so it is never sent one.
+    async fn execute_operation(
+        &self,
+        request: ah_executor_control_proto::OperationExecutionRequest,
+    ) -> Result<ah_executor_control_proto::OperationExitPayload, PullRpcError> {
+        let _ = request;
+        Err(PullRpcError::not_implemented(
+            "execute_operation not implemented in this LocalServices",
+        ))
+    }
+
+    /// Stop an operation execution's program
+    /// ([`PullRpcRequest::CancelOperation`]).
+    async fn cancel_operation(&self, session_id: &str) -> Result<(), PullRpcError> {
+        let _ = session_id;
+        Err(PullRpcError::not_implemented(
+            "cancel_operation not implemented in this LocalServices",
+        ))
+    }
 }
 
 /// LR3: borrowed view of the [`PullRpcRequest::ExecuteAgent`] payload
@@ -1054,6 +1079,18 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
             Ok(result) => PullRpcResponse::Workspace { result },
             Err(e) => PullRpcResponse::Error(e),
         },
+        PullRpcRequest::ExecuteOperation(request) => {
+            match services.execute_operation(request).await {
+                Ok(p) => PullRpcResponse::OperationExited(p),
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
+        PullRpcRequest::CancelOperation { session_id } => {
+            match services.cancel_operation(&session_id).await {
+                Ok(()) => PullRpcResponse::Ack,
+                Err(e) => PullRpcResponse::Error(e),
+            }
+        }
     }
 }
 
@@ -1600,6 +1637,7 @@ mod tests {
     /// reference that reaches the unfenced path all fail with
     /// `credentials_refused` and never run the agent without its credentials.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_credential_reference_is_redeemed_before_the_agent_runs_or_the_run_is_refused() {
         let log = create_test_log("credential-reference-redemption");
         let db = ah_local_db::Database::open_in_memory().await.expect("in-memory db");
@@ -1752,6 +1790,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_get_session_diff_returns_fixture() {
         let svc = MockBranchService::new();
         svc.install_session_diff(
@@ -1783,6 +1822,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_read_session_file_returns_fixture() {
         let svc = MockBranchService::new();
         svc.install_session_file(
@@ -1816,6 +1856,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_unknown_session_returns_not_found() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1832,6 +1873,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_stream_session_events_returns_not_implemented() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1850,6 +1892,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_heartbeat_records_call() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1864,6 +1907,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_goodbye_records_call() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1883,6 +1927,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_write_branch_file_round_trips_bytes() {
         let svc = MockBranchService::new();
         use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -1908,6 +1953,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_execute_agent_preserves_host_session_id() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1944,6 +1990,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_until_peer_open_cancels_execute_agent_on_peer_close() {
         let log_path = create_test_log("dispatch-cancels-execute-agent-on-peer-close");
         let svc = BlockingExecuteAgentService::default();
@@ -1985,6 +2032,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pull_rpc_activity_stays_active_until_execute_agent_finishes() {
         let log_path = create_test_log("pull-rpc-activity-execute-agent");
         let activity = Arc::new(Mutex::new(EnrollmentActivity::default()));

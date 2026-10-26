@@ -389,11 +389,17 @@ fn wait_for_running_interpose(
                             && process.argv.get(1).is_some_and(|arg| arg == socket_path)
                             && argument_value(&process.argv, "--lower-dir")
                                 == Some(workspace.as_os_str())
+                            // A store-backed session: the persistent store
+                            // and the branch view mounted inside it
+                            // (AgentHarborFS-Persistence.md § The interpose
+                            // transport).
                             && argument_value(&process.argv, "--backstore-mode")
-                                == Some(std::ffi::OsStr::new("HostFs"))
+                                == Some(std::ffi::OsStr::new("Persistent"))
                             && backstores.first().is_some_and(|backstore| {
                                 argument_value(&process.argv, "--backstore-root")
                                     == Some(backstore.as_os_str())
+                                    && argument_value(&process.argv, "--branch-view")
+                                        == Some(backstore.join("branch-view").as_os_str())
                             })
                     });
 
@@ -1368,5 +1374,121 @@ fn linux_sandbox_agentharborfs_interpose_can_execute_overlay_created_binary() {
         log_path.display()
     );
 
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+}
+
+/// A freestanding static program (no dynamic loader, so the interpose shim
+/// is never loaded into it) that creates `static-made.txt` in its working
+/// directory with raw syscalls and exits 0. x86-64 assembly, so only the
+/// x86-64 test below builds it.
+#[cfg(target_arch = "x86_64")]
+const STATIC_WRITER: &str = r#"
+/* SPDX-License-Identifier: AGPL-3.0-only */
+static long sys3(long n, long a, long b, long c) {
+  long r;
+  __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c) : "rcx", "r11", "memory");
+  return r;
+}
+static long sys4(long n, long a, long b, long c, long d) {
+  long r;
+  register long r10 __asm__("r10") = d;
+  __asm__ volatile("syscall" : "=a"(r) : "a"(n), "D"(a), "S"(b), "d"(c), "r"(r10) : "rcx", "r11", "memory");
+  return r;
+}
+__attribute__((used, noreturn)) static void start_main(void) {
+  static const char name[] = "static-made.txt";
+  static const char text[] = "written by a static binary\n";
+  /* openat(AT_FDCWD, name, O_WRONLY|O_CREAT|O_TRUNC, 0644) */
+  long fd = sys4(257, -100, (long)name, 01 | 0100 | 01000, 0644);
+  long code = 1;
+  if (fd >= 0 && sys3(1, fd, (long)text, sizeof text - 1) == (long)(sizeof text - 1)) code = 0;
+  sys3(60, code, 0, 0);
+  __builtin_unreachable();
+}
+__asm__(".globl _start\n.type _start,@function\n_start:\n"
+        "  xor %rbp,%rbp\n  and $-16,%rsp\n  call start_main\n");
+"#;
+
+#[cfg(target_arch = "x86_64")]
+fn build_static_writer(dir: &Path) -> Option<PathBuf> {
+    let src = dir.join("static_writer.c");
+    let bin = dir.join("static-writer");
+    std::fs::write(&src, STATIC_WRITER).ok()?;
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let out = Command::new(&cc)
+        .args(["-static", "-nostdlib", "-fno-pie", "-no-pie", "-O0", "-o"])
+        .arg(&bin)
+        .arg(&src)
+        .output()
+        .ok()?;
+    out.status.success().then_some(bin)
+}
+
+/// What the interpose shim does not reach reaches AgentHarborFS through the
+/// branch view the sandbox binds over the workspace
+/// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md` § The interpose
+/// transport, items 2-4): a static binary's raw-syscall write lands in the
+/// branch, where a shim-hooked shell then reads it, and never on the host;
+/// `exec` of a file the sandbox made runs it from the branch.
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn linux_sandbox_agentharborfs_interpose_static_binary_and_exec_go_through_the_branch() {
+    let build_dir = tempfile::tempdir().expect("tempdir");
+    let Some(static_writer) = build_static_writer(build_dir.path()) else {
+        ci_skip_tracker::record_skipped_test(
+            "linux_sandbox_agentharborfs_interpose_static_binary_and_exec_go_through_the_branch",
+            "no C compiler that links a freestanding static binary",
+        );
+        return;
+    };
+    let daemon = ensure_agentharborfs_daemon();
+    let ah = ah_binary_path();
+    let workspace = fresh_git_workspace();
+    let ws_path = workspace.path();
+    std::fs::copy(&static_writer, ws_path.join("static-writer")).expect("stage the static binary");
+    let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
+
+    let bash_cmd = "\
+        set -euo pipefail; \
+        ./static-writer; \
+        cat static-made.txt; \
+        printf '#!/bin/sh\\necho exec-from-the-branch\\n' > made-tool; \
+        chmod +x made-tool; \
+        ./made-tool";
+    let (rc, stdout, stderr) = run_sandbox(
+        &ah,
+        ws_path,
+        "agentharborfs-interpose",
+        bash_cmd,
+        daemon.socket_path(),
+    );
+    let log_path = write_sandbox_output_log(
+        "linux_sandbox_agentharborfs_interpose_static_binary_and_exec_go_through_the_branch",
+        &stdout,
+        &stderr,
+    );
+    assert_eq!(
+        rc,
+        0,
+        "the sandboxed commands failed ({rc}); log: {}",
+        log_path.display()
+    );
+    assert!(
+        stdout.contains("written by a static binary"),
+        "the shell did not see the static binary's write; log: {}",
+        log_path.display()
+    );
+    assert!(
+        stdout.contains("exec-from-the-branch"),
+        "the file made in the sandbox did not run; log: {}",
+        log_path.display()
+    );
+    for name in ["static-made.txt", "made-tool"] {
+        assert!(
+            !ws_path.join(name).exists(),
+            "ISOLATION VIOLATION: {name} reached the host workspace; log: {}",
+            log_path.display()
+        );
+    }
     let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
 }

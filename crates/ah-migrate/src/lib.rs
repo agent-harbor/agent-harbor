@@ -389,11 +389,20 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   INSERT, UPDATE and DELETE. Its text key has no sequence. The two
 ///   tenant-less login tables it keys (`inbound_login_addresses`,
 ///   `inbound_login_requests`) carry no `org_id` and are not tenant relations.
+/// * `imported_sessions`: the imported sessions' provenance and native-file
+///   check values (Fleet-Session-Archive.md §3; migration
+///   `20261024000500_imported_sessions`). `ImportedSessions` registers a
+///   session (INSERT), reads it by key or session id (SELECT), stores its
+///   new native-file values (UPDATE), and the recording routes read it to
+///   admit an executor's `session_import` token, each in the owning org's
+///   signed tenant transaction. Nothing deletes a row but the cascade of its
+///   session's deletion, so the request role gets no DELETE. Its text key has
+///   no sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 15] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 16] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("cloud_image_intents", "SELECT"),
     ("conversation_dispatches", "SELECT, INSERT, UPDATE"),
@@ -405,6 +414,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 15] = [
     ("execution_profile_revisions", "SELECT, INSERT"),
     ("fs_snapshots", "SELECT, INSERT, DELETE"),
     ("image_gc_reconciliation_runs", "SELECT"),
+    ("imported_sessions", "SELECT, INSERT, UPDATE"),
     (
         "inbound_login_mailbox_owners",
         "SELECT, INSERT, UPDATE, DELETE",
@@ -554,7 +564,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///   `account_limit_sync_devices`: refresh and synchronization bookkeeping.
 ///
 /// Per-session prompt snapshots (Enabled-Practices.md "Prompt assembly";
-/// migration `20261023000100_session_prompt_snapshots`), written and read by
+/// migration `20261025000100_session_prompt_snapshots`), written and read by
 /// the local task executor, which a hosted deployment does not run (hosted
 /// sessions are placed on organization executors):
 ///

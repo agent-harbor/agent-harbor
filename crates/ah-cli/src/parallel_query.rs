@@ -762,6 +762,7 @@ mod tests {
     // because the review dispatch invoked the removed `gh copilot explain`
     // extension instead of the standalone `copilot` CLI. Guard the argv mapping.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_copilot_uses_standalone_cli_not_removed_gh_extension() {
         let (command, args) =
             agent_cli_invocation("copilot", "review this bundle", None, &unconfigured())
@@ -809,6 +810,7 @@ mod tests {
     /// would put the loaded MCP server list and the token usage into the file
     /// it was generating.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_copilot_answer_is_read_out_of_its_json_stream() {
         let stream = concat!(
             r#"{"type":"session.mcp_servers_loaded","data":{"servers":[]}}"#,
@@ -830,6 +832,7 @@ mod tests {
     /// names" into "the provider answered nothing", which is the same failure
     /// M30 named: a recoverable format surprise reported as an absent provider.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unreadable_copilot_stream_is_returned_rather_than_emptied() {
         let raw = "not json at all\n";
         assert_eq!(agent_answer("copilot", raw.to_string()), raw);
@@ -837,6 +840,7 @@ mod tests {
 
     /// Every other agent's stdout IS its answer and must not be touched.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_non_copilot_answer_is_passed_through_unchanged() {
         let raw = r#"{"type":"assistant.message","data":{"content":"x"}}"#;
         assert_eq!(agent_answer("claude", raw.to_string()), raw);
@@ -848,6 +852,7 @@ mod tests {
     // the real provider with the user's own credentials — so the mapping is
     // pinned here, agent by agent, against `ah-agents`' session launchers.
     #[test]
+    #[serial_test::parallel(env)]
     fn each_agent_is_pinned_through_its_own_base_url_variable() {
         let endpoint = AgentLlmEndpoint {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
@@ -933,6 +938,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_proxy_key_reaches_every_variable_the_agent_reads() {
         let endpoint = AgentLlmEndpoint {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
@@ -974,6 +980,7 @@ mod tests {
     /// started and the proxy only ever saw the placeholder — making
     /// bring-your-own-key-through-the-proxy impossible by construction.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_exported_credential_survives_the_dispatch_and_the_agent_stays_pinned() {
         let endpoint = AgentLlmEndpoint {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
@@ -1026,6 +1033,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_cli_invocation_known_and_unknown() {
         assert_eq!(
             agent_cli_invocation("claude", "q", None, &unconfigured()).unwrap().0,
@@ -1084,6 +1092,7 @@ mod tests {
     /// test believing its provider is mocked while it is billing someone — so
     /// the override is asserted here rather than trusted.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_proxied_codex_dispatch_declares_the_provider_on_the_command_line() {
         let endpoint = AgentLlmEndpoint {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
@@ -1133,6 +1142,7 @@ mod tests {
     /// only a fallback (specs/Configuration.md: "Native choices must not be
     /// displaced by a policy `--model` argument").
     #[test]
+    #[serial_test::parallel(env)]
     fn unproxied_dispatch_leaves_native_model_choices_untouched() {
         let native = unconfigured();
         std::fs::create_dir_all(native.home_dir.join(".codex")).unwrap();
@@ -1178,6 +1188,7 @@ mod tests {
     /// the proxy — harmless — while an agent that is dispatched with neither
     /// is unpinned and unwatched.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_dispatchable_agent_is_a_pinnable_agent() {
         let endpoint = AgentLlmEndpoint {
             base_url: "http://127.0.0.1:8080/v1".to_string(),
@@ -1238,6 +1249,7 @@ mod tests {
 
     /// A base URL with TOML-significant characters is quoted, not interpolated.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_codex_provider_base_url_is_quoted_as_a_toml_string() {
         assert_eq!(toml_string_literal("http://h/v1"), "\"http://h/v1\"");
         assert_eq!(

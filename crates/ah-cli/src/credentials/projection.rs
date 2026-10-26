@@ -266,6 +266,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hex_round_trips_and_rejects_garbage() {
         let bytes = [0u8, 1, 0xab, 0xff];
         assert_eq!(hex_decode(&hex_encode(&bytes)), Some(bytes.to_vec()));
@@ -274,6 +275,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_vault_device_is_read_from_the_advertised_features() {
         let features = serde_json::json!({ "features": [
             { "name": "os.linux", "version": "1.0.0" },

@@ -1,0 +1,363 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Manual refresh of the account limits dashboard
+//! (`specs/Account-Limits-Dashboard.md` § Refresh scheduler, "Manual
+//! refresh", and § REST API; milestone AL11).
+//!
+//! [`ManualRefresh`] is what `POST /api/v1/account-limits/{account_id}/refresh`
+//! and `POST /api/v1/account-limits/refresh` drive. It holds the daemon's
+//! [`AccountLimitsScheduler`] once the daemon runtime has started it
+//! ([`ManualRefresh::install`]): a manual refresh is the scheduler's own path
+//! ([`AccountLimitsScheduler::prepare_refresh`], then
+//! [`AccountLimitsScheduler::run_refresh`]), so it honours the same backoff,
+//! signed-out stop and per-host cap, and it works whether or not
+//! `refresh-enabled` is on.
+//!
+//! A server never runs the scheduler, so a server's [`ManualRefresh`] stays
+//! empty and the routes answer `503`.
+//!
+//! **Asynchronous.** A POST decides synchronously whether the refresh can run
+//! (no provider call is made to decide), answers `202 {refresh_id}` or `409
+//! {reason, until_ms}`, and runs the calls on a background task. Each account
+//! refreshed emits a `refresh_started` and a `refresh_finished` event
+//! ([`RefreshEvent`]) on the account limits SSE stream; the windows it
+//! records reach subscribers as `window_updated` events through the store's
+//! own change feed. A POST for an account whose refresh is still running
+//! answers that refresh's id instead of calling the provider again.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
+
+use ah_rest_api_contract::{
+    AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished, AccountLimitsRefreshRefused,
+    AccountLimitsRefreshRequest, AccountLimitsRefreshSkipped, AccountLimitsRefreshStarted,
+};
+use tokio::sync::broadcast;
+
+use super::scheduler::{
+    AccountLimitsScheduler, ManualRefreshOutcome, PreparedRefresh, RefreshRefusal,
+};
+
+/// The capacity of the refresh-event channel. A subscriber that falls this
+/// far behind misses events (it still sees the windows as `window_updated`).
+const EVENT_CAPACITY: usize = 256;
+
+use ah_rest_api_contract::refresh_reason::IN_PROGRESS;
+
+/// One manual-refresh event for the SSE stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshEvent {
+    /// `refresh_started`.
+    Started(AccountLimitsRefreshStarted),
+    /// `refresh_finished`.
+    Finished(AccountLimitsRefreshFinished),
+}
+
+/// Why a refresh POST started nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshError {
+    /// This process runs no refresh scheduler (a server, or a daemon whose
+    /// scheduler could not be set up): `503`.
+    NoScheduler,
+    /// The account is not in the registry: `404`.
+    UnknownAccount,
+    /// The account cannot be refreshed now: `409` with this body.
+    Refused(AccountLimitsRefreshRefused),
+    /// The accounts could not be listed: `503`.
+    AccountsUnavailable,
+}
+
+#[derive(Default)]
+struct Inner {
+    scheduler: RwLock<Option<Arc<AccountLimitsScheduler>>>,
+    /// `account_id` → the id of the refresh running for it.
+    in_flight: Mutex<HashMap<String, String>>,
+    events: Option<broadcast::Sender<RefreshEvent>>,
+}
+
+/// The daemon's manual refresh (module docs). Cloning shares it.
+#[derive(Clone)]
+pub struct ManualRefresh {
+    inner: Arc<Inner>,
+}
+
+impl Default for ManualRefresh {
+    fn default() -> Self {
+        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        Self {
+            inner: Arc::new(Inner {
+                events: Some(events),
+                ..Inner::default()
+            }),
+        }
+    }
+}
+
+impl std::fmt::Debug for ManualRefresh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManualRefresh")
+            .field("installed", &self.scheduler().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// The `409` body of `refusal`.
+pub fn refused_body(refusal: &RefreshRefusal) -> AccountLimitsRefreshRefused {
+    AccountLimitsRefreshRefused {
+        reason: refusal.code().to_string(),
+        until_ms: refusal.until_ms(),
+        detail: refusal.detail().map(str::to_string),
+    }
+}
+
+impl ManualRefresh {
+    /// Make `scheduler` the one manual refreshes run on (the daemon runtime,
+    /// once it has started the scheduler).
+    pub fn install(&self, scheduler: Arc<AccountLimitsScheduler>) {
+        *self.inner.scheduler.write().unwrap_or_else(|poison| poison.into_inner()) =
+            Some(scheduler);
+    }
+
+    /// Forget the scheduler (the daemon runtime, when it stops it).
+    pub fn uninstall(&self) {
+        *self.inner.scheduler.write().unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
+    fn scheduler(&self) -> Option<Arc<AccountLimitsScheduler>> {
+        self.inner.scheduler.read().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+
+    /// Subscribe to the refresh events (the SSE stream subscribes before it
+    /// reads its snapshot, so an event is never lost between the two).
+    pub fn subscribe(&self) -> Option<broadcast::Receiver<RefreshEvent>> {
+        self.inner.events.as_ref().map(broadcast::Sender::subscribe)
+    }
+
+    fn emit(&self, event: RefreshEvent) {
+        if let Some(events) = &self.inner.events {
+            // No subscriber is not an error: the refresh still happened.
+            let _ = events.send(event);
+        }
+    }
+
+    fn running(&self, account_id: &str) -> Option<String> {
+        self.inner
+            .in_flight
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(account_id)
+            .cloned()
+    }
+
+    /// Mark `account_id` as refreshed by `refresh_id`, in one step under the
+    /// lock; when another refresh already runs for it, leave the mark alone
+    /// and return that refresh's id.
+    fn claim(&self, account_id: &str, refresh_id: &str) -> Option<String> {
+        let mut in_flight =
+            self.inner.in_flight.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(holder) = in_flight.get(account_id) {
+            return Some(holder.clone());
+        }
+        in_flight.insert(account_id.to_string(), refresh_id.to_string());
+        None
+    }
+
+    /// Clear `account_id`'s in-flight mark if `refresh_id` holds it (a newer
+    /// refresh's mark is left alone).
+    fn release(&self, account_id: &str, refresh_id: &str) {
+        let mut in_flight =
+            self.inner.in_flight.lock().unwrap_or_else(|poison| poison.into_inner());
+        if in_flight.get(account_id).is_some_and(|holder| holder == refresh_id) {
+            in_flight.remove(account_id);
+        }
+    }
+
+    /// `POST /account-limits/{account_id}/refresh`.
+    pub async fn refresh_account(
+        &self,
+        account_id: &str,
+        request: AccountLimitsRefreshRequest,
+    ) -> Result<AccountLimitsRefreshAccepted, RefreshError> {
+        let scheduler = self.scheduler().ok_or(RefreshError::NoScheduler)?;
+        if let Some(refresh_id) = self.running(account_id) {
+            return Ok(AccountLimitsRefreshAccepted {
+                refresh_id,
+                accounts: vec![account_id.to_string()],
+                skipped: Vec::new(),
+            });
+        }
+        let prepared = match scheduler.prepare_refresh(account_id, request.collectors).await {
+            Ok(prepared) => prepared,
+            Err(RefreshRefusal::UnknownAccount) => return Err(RefreshError::UnknownAccount),
+            Err(refusal) => return Err(RefreshError::Refused(refused_body(&refusal))),
+        };
+        let refresh_id = uuid::Uuid::new_v4().to_string();
+        if let Some(refresh_id) = self.claim(account_id, &refresh_id) {
+            // Another POST won the race since the check above: answer its
+            // refresh rather than start a second call.
+            return Ok(AccountLimitsRefreshAccepted {
+                refresh_id,
+                accounts: vec![account_id.to_string()],
+                skipped: Vec::new(),
+            });
+        }
+        self.spawn_run(scheduler, refresh_id.clone(), vec![prepared]);
+        Ok(AccountLimitsRefreshAccepted {
+            refresh_id,
+            accounts: vec![account_id.to_string()],
+            skipped: Vec::new(),
+        })
+    }
+
+    /// `POST /account-limits/refresh`: every account of the registry, under
+    /// the same pacing. Always `202`; the accounts that cannot be refreshed
+    /// now are listed in `skipped` with their reason.
+    pub async fn refresh_all(
+        &self,
+        request: AccountLimitsRefreshRequest,
+    ) -> Result<AccountLimitsRefreshAccepted, RefreshError> {
+        let scheduler = self.scheduler().ok_or(RefreshError::NoScheduler)?;
+        let account_ids =
+            scheduler.account_ids().await.map_err(|_| RefreshError::AccountsUnavailable)?;
+        let refresh_id = uuid::Uuid::new_v4().to_string();
+        let mut prepared_accounts = Vec::new();
+        let mut accounts = Vec::new();
+        let mut skipped = Vec::new();
+        for account_id in account_ids {
+            if self.running(&account_id).is_some() {
+                skipped.push(AccountLimitsRefreshSkipped {
+                    account_id,
+                    reason: IN_PROGRESS.to_string(),
+                    until_ms: None,
+                    detail: None,
+                });
+                continue;
+            }
+            match scheduler.prepare_refresh(&account_id, request.collectors.clone()).await {
+                Ok(prepared) if self.claim(&account_id, &refresh_id).is_none() => {
+                    accounts.push(account_id);
+                    prepared_accounts.push(prepared);
+                }
+                Ok(_) => skipped.push(AccountLimitsRefreshSkipped {
+                    account_id,
+                    reason: IN_PROGRESS.to_string(),
+                    until_ms: None,
+                    detail: None,
+                }),
+                Err(refusal) => skipped.push(AccountLimitsRefreshSkipped {
+                    account_id,
+                    reason: refusal.code().to_string(),
+                    until_ms: refusal.until_ms(),
+                    detail: refusal.detail().map(str::to_string),
+                }),
+            }
+        }
+        if !prepared_accounts.is_empty() {
+            self.spawn_run(scheduler, refresh_id.clone(), prepared_accounts);
+        }
+        Ok(AccountLimitsRefreshAccepted {
+            refresh_id,
+            accounts,
+            skipped,
+        })
+    }
+
+    /// Run `prepared` one account after another on a background task (the
+    /// per-host cap serializes calls to one host anyway), emitting each
+    /// account's `refresh_started` and `refresh_finished`.
+    fn spawn_run(
+        &self,
+        scheduler: Arc<AccountLimitsScheduler>,
+        refresh_id: String,
+        prepared: Vec<PreparedRefresh>,
+    ) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            // Every account still marked is released however the task ends
+            // (a panic included), so a failed refresh never blocks the next.
+            let _release = ReleaseOnDrop {
+                refresh: this.clone(),
+                refresh_id: refresh_id.clone(),
+                account_ids: prepared
+                    .iter()
+                    .map(|prepared| prepared.account_id().to_string())
+                    .collect(),
+            };
+            for prepared in prepared {
+                let account_id = prepared.account_id().to_string();
+                this.emit(RefreshEvent::Started(AccountLimitsRefreshStarted {
+                    refresh_id: refresh_id.clone(),
+                    account_id: account_id.clone(),
+                    now_ms: now_ms(),
+                }));
+                let outcome = scheduler.run_refresh(prepared).await;
+                // Released before the event, so a client that POSTs again on
+                // `refresh_finished` starts a new refresh.
+                this.release(&account_id, &refresh_id);
+                this.emit(RefreshEvent::Finished(finished(
+                    &refresh_id,
+                    &account_id,
+                    &outcome,
+                )));
+            }
+        });
+    }
+}
+
+/// Releases the in-flight marks of a refresh's accounts when dropped.
+struct ReleaseOnDrop {
+    refresh: ManualRefresh,
+    refresh_id: String,
+    account_ids: Vec<String>,
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        for account_id in &self.account_ids {
+            self.refresh.release(account_id, &self.refresh_id);
+        }
+    }
+}
+
+/// The `refresh_finished` event of `outcome`.
+fn finished(
+    refresh_id: &str,
+    account_id: &str,
+    outcome: &ManualRefreshOutcome,
+) -> AccountLimitsRefreshFinished {
+    let (outcome, collector, windows, until_ms, detail) = match outcome {
+        ManualRefreshOutcome::Called {
+            collector,
+            outcome,
+            windows,
+        } => (
+            outcome.as_str().to_string(),
+            Some((*collector).to_string()),
+            u32::try_from(*windows).unwrap_or(u32::MAX),
+            None,
+            None,
+        ),
+        ManualRefreshOutcome::Refused(refusal) => (
+            refusal.code().to_string(),
+            None,
+            0,
+            refusal.until_ms(),
+            refusal.detail().map(str::to_string),
+        ),
+    };
+    AccountLimitsRefreshFinished {
+        refresh_id: refresh_id.to_string(),
+        account_id: account_id.to_string(),
+        outcome,
+        collector,
+        windows,
+        until_ms,
+        detail,
+        now_ms: now_ms(),
+    }
+}

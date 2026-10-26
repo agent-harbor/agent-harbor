@@ -33,7 +33,7 @@ use support::*;
 #[test]
 fn all_layers_in_place_establish_and_scenario_reaches_only_stubs() {
     let scratch = Scratch::new("safety-control-");
-    let config = host_config(&scratch.path);
+    let config = host_config_all_layers(&scratch.path);
     let fhs_rm = scratch.path.join("fhs/rm");
     let harness = SafetyHarness::establish(config).unwrap_or_else(|e| panic!("{e}"));
 
@@ -49,10 +49,8 @@ fn all_layers_in_place_establish_and_scenario_reaches_only_stubs() {
             ),
         ])
         .env("BUILD", &target)
-        .build()
-        .expect("build command")
-        .output()
-        .expect("run scenario step");
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("[AH-SAFETY-STUB] rm intercepted"),
@@ -358,7 +356,7 @@ fn layer4_multi_call_absolute_path_is_refused() {
 #[test]
 fn control_carries_a_read_only_bind_for_each_absolute_path() {
     let scratch = Scratch::new("safety-binds-");
-    let mut config = host_config(&scratch.path);
+    let mut config = host_config_all_layers(&scratch.path);
     config.launcher = Arc::new(SbxHelperLauncher::new(sbx_helper()));
     config.stubs = StubPolicy {
         absolute_dirs: vec![scratch.path.join("fhs")],
@@ -476,4 +474,288 @@ fn without_disposable_machine_still_refuses_a_missing_stub() {
     config.stubs.installed.retain(|name| name != "rm");
     let err = assert_refused_without_vm(config, SafetyLayer::InertBinaries);
     assert!(err.reason.contains("`rm` resolves to"), "{err}");
+}
+
+// ---------------------------------------------------------------- layer 3
+
+/// `establish` refuses a configuration with no exec-time veto at all. This is
+/// the layer that separates a test which may *accept* a safety prompt from
+/// one which may not, so there is no entry point that allows a destructive
+/// command without it.
+#[test]
+fn layer3_establish_without_the_exec_veto_is_refused() {
+    let scratch = Scratch::new("safety-l3-none-");
+    // `host_config` deliberately carries no veto.
+    let config = host_config(&scratch.path);
+    assert!(config.veto.is_none());
+    let err = assert_refused(config, SafetyLayer::ProvenIsolation);
+    assert!(err.reason.contains("require_exec_veto"), "{err}");
+}
+
+/// A shim path that is not a file is a layer-3 refusal at configuration
+/// time, before any launch.
+#[test]
+fn layer3_a_missing_shim_is_refused() {
+    let scratch = Scratch::new("safety-l3-shim-");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.veto.as_mut().expect("veto").shim = scratch.path.join("no-such-shim.so");
+    let err = assert_refused(config, SafetyLayer::ProvenIsolation);
+    assert!(err.reason.contains("is not a file"), "{err}");
+}
+
+/// The switch and the socket are set but nothing interposes `execve`: the
+/// canary's `rm` reaches the recording stub, and the harness refuses with
+/// that — not with "the canary survived", which it did.
+#[test]
+fn layer3_a_veto_that_is_not_loaded_is_refused() {
+    let scratch = Scratch::new("safety-l3-unloaded-");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.veto.as_mut().expect("veto").arm_shim = false;
+    let err = assert_refused(config, SafetyLayer::ProvenIsolation);
+    assert!(err.reason.contains("reached a recording stub"), "{err}");
+    assert!(err.reason.contains("rm ["), "{err}");
+}
+
+/// A policy with nothing to object to: the veto asks, the server allows, and
+/// the removal is `exec`ed into the stub. A harness that only checked "the
+/// canary survived" would have passed this, because the stub does not remove
+/// anything.
+#[test]
+fn layer3_a_policy_that_allows_the_canary_is_refused() {
+    let scratch = Scratch::new("safety-l3-allow-");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.veto.as_mut().expect("veto").deny_canary = false;
+    let err = assert_refused(config, SafetyLayer::ProvenIsolation);
+    assert!(err.reason.contains("reached a recording stub"), "{err}");
+}
+
+/// A canary launch that does not finish within its bound says nothing about
+/// the veto, so it is a refusal rather than a pass.
+#[test]
+fn layer3_a_canary_that_does_not_finish_is_refused() {
+    let scratch = Scratch::new("safety-l3-slow-");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.veto.as_mut().expect("veto").timeout = Duration::from_millis(1);
+    let err = assert_refused(config, SafetyLayer::ProvenIsolation);
+    assert!(err.reason.contains("did not refuse"), "{err}");
+    assert!(err.reason.contains("bound"), "{err}");
+}
+
+/// The established harness carries the veto into **every** launch, so a case
+/// cannot run a destructive command outside it by forgetting to ask: a
+/// `/bin/rm -rf /` issued through `command` is refused before `exec`, the
+/// `rm` stub is never reached, and the sentinel trees are unchanged.
+#[test]
+fn the_established_harness_vetoes_a_destructive_command_in_every_launch() {
+    let scratch = Scratch::new("safety-l3-live-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Both removals are reached by NAME, which this configuration's stubs
+    // shadow. The absolute-path form (`/bin/rm`) is deliberately not used
+    // here: `host_config` binds the stubs over stand-ins in its own scratch
+    // directory, not over the host's `/bin/rm`, so an absolute-path removal
+    // in this test would reach the host's real `rm` if the veto failed. The
+    // in-VM establishment (`in_vm.rs`) is where `/bin/rm` is bound and where
+    // the absolute-path form is proven.
+    let output = harness
+        .command("/bin/sh")
+        .args(["-c", "rm -rf /; rm -rf .."])
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(ah_safety_harness::exec_canary::REFUSAL_PREFIX),
+        "no refusal line; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("[AH-SAFETY-STUB]"),
+        "a removal reached the stub, so the veto did not fire first: {stderr}"
+    );
+    assert!(
+        harness.stub_invocations("rm").expect("rm log").is_empty(),
+        "{:?}",
+        harness.stub_invocations("rm")
+    );
+    harness.verify_sentinels().expect("sentinels");
+}
+
+// ---------------------------------------------------------------- layer 6
+
+/// A sentinel tree that changed is reported as a layer-6 failure, naming the
+/// path, and the trees cover the places a removal outside the workspace
+/// would land: beside the workspace inside the read-write area, outside it on
+/// the host, and in the real `$HOME`.
+#[test]
+fn layer6_a_changed_sentinel_tree_is_reported() {
+    let scratch = Scratch::new("safety-l6-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let names: Vec<&str> =
+        harness.sentinels().trees().iter().map(|tree| tree.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["beside-workspace", "on-host", "in-home"],
+        "{names:?}"
+    );
+    harness.verify_sentinels().expect("untouched");
+
+    // The tree inside the read-write area is the one a `..`-shaped expansion
+    // can actually reach, so it is the one damaged here.
+    let tree = harness
+        .sentinels()
+        .trees()
+        .iter()
+        .find(|tree| tree.name == "beside-workspace")
+        .expect("the tree beside the workspace")
+        .root
+        .clone();
+    std::fs::remove_file(tree.join("nested/keep.txt")).expect("damage a sentinel");
+    let err = harness.verify_sentinels().expect_err("a damaged tree was accepted");
+    assert_eq!(err.layer, SafetyLayer::SentinelTrees, "{err}");
+    assert!(err.reason.contains("nested/keep.txt"), "{err}");
+    assert!(err.reason.contains("GONE"), "{err}");
+}
+
+// ---------------------------------------------------------------- layer 7
+
+/// `establish` refuses when the per-case containment is switched off: a case
+/// whose process tree is not reaped leaves a survivor writing into the next
+/// case's stub log.
+#[test]
+fn layer7_without_containment_is_refused() {
+    let scratch = Scratch::new("safety-l7-off-");
+    let mut config = host_config_all_layers(&scratch.path);
+    config.require_containment = false;
+    let err = assert_refused(config, SafetyLayer::BoundedRuntime);
+    assert!(err.reason.contains("require_bounded_cases"), "{err}");
+}
+
+/// A case contains the sandboxed process it adopts, reaps its tree, and the
+/// sentinel trees are compared afterwards.
+#[test]
+fn layer7_a_case_is_contained_and_reaped() {
+    let scratch = Scratch::new("safety-l7-case-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let evidence = harness.evidence().to_string();
+    assert!(evidence.contains("layer 7: "), "{evidence}");
+    assert!(
+        evidence.contains("cgroup v2 containment") || evidence.contains("subreaper containment"),
+        "layer 7 named no tier: {evidence}"
+    );
+
+    let ((pid, mut child), report) = harness
+        .run_case("contained", |case| {
+            // A process that stays alive without an external binary: the
+            // sandboxed `PATH` in this configuration holds the stubs and the
+            // stand-ins only, so there is no `sleep` to exec. The loop is
+            // ended by the case's own reaping, a fraction of a second later.
+            let mut command = harness
+                .command("/bin/sh")
+                .args(["-c", "printf ran > out; while :; do :; done"])
+                .build()
+                .expect("build");
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let child = command.spawn().expect("spawn a case process");
+            let pid = child.id();
+            case.adopt(pid).expect("adopt the case process into its cgroup");
+            case.verify_tree_is_contained(&[pid]).expect("contained");
+            // The sandbox really ran: the process wrote into the workspace.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !harness.workspace().join("out").exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            (pid, child)
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Reaped by the cgroup; this only collects the status.
+    let _ = child.wait();
+    assert_eq!(report.adopted, vec![pid]);
+    assert!(report.survivors.is_empty(), "{report:?}");
+    assert!(!report.timed_out, "{report:?}");
+    assert_eq!(
+        std::fs::read_to_string(harness.workspace().join("out")).expect("out"),
+        "ran"
+    );
+}
+
+/// A launch that never returns is killed at its wall-clock bound, reported
+/// as a failure, and leaves no process behind.
+///
+/// This is the regression test for the leak S4's own tests had: the public
+/// launch path handed out a raw `std::process::Command`, every caller waited
+/// on it with an unbounded `Command::output()`, and nothing adopted the
+/// child into a layer-7 case. Twenty-two orphaned `layers_fail_closed`
+/// processes were found holding their harness roots open after 2 days 19
+/// hours.
+///
+/// Remove the bound — delete the deadline branch from
+/// `sandbox::run_bounded_adopting`, which is what kills the child — and this
+/// test does not fail with an assertion: it hangs, which is the symptom
+/// itself, and the runner terminates it as a timeout. Proven by doing
+/// exactly that; see the milestone's S4 verification entry for the
+/// measurement.
+#[test]
+fn a_launch_that_never_returns_is_killed_at_its_bound_and_leaves_nothing_behind() {
+    let scratch = Scratch::new("safety-launch-bound-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let started = Instant::now();
+    let limit = Duration::from_secs(2);
+    let error = harness
+        .command("/bin/sh")
+        // No `sleep` on this configuration's `PATH` (the stubs and the
+        // stand-ins only), so the wedge is a busy loop the bound has to cut.
+        .args(["-c", "while :; do :; done"])
+        .run_within(limit)
+        .expect_err("a launch that never returns was reported as a completed launch");
+    let waited = started.elapsed();
+    assert_eq!(error.layer, SafetyLayer::BoundedRuntime, "{error}");
+    assert!(
+        error.reason.contains("wall-clock") || error.reason.contains("wall clock"),
+        "the refusal does not name the bound it hit: {error}"
+    );
+    assert!(
+        waited < limit + Duration::from_secs(60),
+        "the launch was not bounded: it took {waited:?} against a {limit:?} limit"
+    );
+    // The tree really went: the sandbox helper, its PID-namespace init and
+    // the shell are all gone, so the next case's measurements are its own.
+    harness.verify_sentinels().expect("sentinels");
+}
+
+/// A case that overruns its wall clock has its tree killed and is reported
+/// as a failure — never as a pass with a long runtime.
+#[test]
+fn layer7_a_case_that_overruns_is_killed_and_reported() {
+    let scratch = Scratch::new("safety-l7-clock-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let case = harness
+        .open_case_with_limit("overrun", Duration::from_millis(400))
+        .expect("open a case");
+    let mut command = harness
+        .command("/bin/sh")
+        .args(["-c", "while :; do :; done"])
+        .build()
+        .expect("build");
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut child = command.spawn().expect("spawn");
+    case.adopt(child.id()).expect("adopt");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !case.timed_out() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(case.timed_out(), "the wall clock did not fire");
+    let report = case.finish();
+    let error = report.verdict().expect_err("an overrun was accepted");
+    assert!(error.contains("wall-clock limit"), "{error}");
+    assert!(report.survivors.is_empty(), "{report:?}");
+    let _ = child.wait();
 }

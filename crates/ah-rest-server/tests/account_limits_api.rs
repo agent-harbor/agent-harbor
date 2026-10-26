@@ -17,7 +17,11 @@
 //!
 //! # Mocks
 //!
-//! None. UI credentials are minted from the server's own `UiAuth` store (the
+//! Only the provider, in the manual-refresh tests (AL11): `ah-cred-test-server`
+//! replaces `api.anthropic.com` (no real accounts in CI, external determinism,
+//! blast radius on the operator's accounts), and the production refresh
+//! scheduler and Anthropic usage collector call it. Nothing else is mocked.
+//! UI credentials are minted from the server's own `UiAuth` store (the
 //! store the control socket mints into; the control socket's peer checks are
 //! tested against a real daemon in `crates/ah-cli/tests/daemon_rest.rs`), and
 //! session capability tokens from the server's own issuer, for a session
@@ -30,16 +34,23 @@ mod failure_log;
 
 use std::{collections::HashMap, pin::Pin, sync::Arc, time::Duration};
 
+use ah_account_limits::AnthropicOauthUsageCollector;
 use ah_account_limits::{
     CollectorOutcome, CredentialFacts, CredentialKindFact, FactorFact, LimitProvider, LimitSource,
     ObservationId, RefreshUrgencyFact, ResetBasis, SignedInState, VerifyResultFact, WindowKind,
     WindowObservation, WindowStatus, WindowValues,
 };
+use ah_config_types::account_limits::AccountLimitsSettings;
 use ah_credentials::{Account, CredentialsConfig, kind::CredentialKind, types::AccountRegistry};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::{AccountLimitStore, CollectorStateRow, DEFAULT_TENANT_ID, Database, PoolConfig};
 use ah_rest_api_contract::{
     CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+};
+use ah_rest_server::account_limits::manual::ManualRefresh;
+use ah_rest_server::account_limits::scheduler::{
+    AccountLimitsScheduler, DatabaseSessionActivity, FixedJitter, RegistryAccountSource,
+    SchedulerDeps, SettingsSource, SystemClock,
 };
 use ah_rest_server::{
     Server, ServerConfig,
@@ -48,7 +59,7 @@ use ah_rest_server::{
         UiCredentialKind,
     },
     dependencies::DefaultServerDependencies,
-    sdk_auth::SdkTokenIssuer,
+    sdk_auth::{LimitIngestBinding, SdkTokenIssuer},
 };
 use futures::{Stream, StreamExt as _};
 use reqwest::{StatusCode, header};
@@ -76,6 +87,9 @@ const SECRET_MARKERS: [&str; 5] = [
 
 /// The device the "proxy" observes from.
 const PROXY_DEVICE: &str = "dev-al3-proxy-fixture";
+
+/// The device a manual refresh observes from (AL11).
+const REFRESH_DEVICE: &str = "dev-al11-daemon-fixture";
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -157,7 +171,9 @@ async fn seed_registry(credentials: &CredentialsConfig) {
                 "accessToken": SECRET_MARKERS[0],
                 "refreshToken": SECRET_MARKERS[1],
                 "expiresAt": 4_102_444_800_000_u64,
-                "scopes": ["user:inference"]
+                // A `claude /login` grant always includes `user:profile`,
+                // which the usage collector requires (AL12).
+                "scopes": ["user:inference", "user:profile"]
             }}),
         ),
         (
@@ -283,6 +299,8 @@ async fn seed_removed_account_facts_and_collector(db: &Database, now: i64) {
                 last_outcome: Some(CollectorOutcome::Ok),
                 last_error_code: None,
                 updated_at_ms: now,
+                refused_requests: Vec::new(),
+                last_variant: None,
             },
         )
         .await
@@ -415,6 +433,8 @@ async fn seed_store(db: &Database, now: i64) {
                 last_outcome: Some(CollectorOutcome::Ok),
                 last_error_code: None,
                 updated_at_ms: now,
+                refused_requests: Vec::new(),
+                last_variant: Some("v1".into()),
             },
         )
         .await
@@ -428,6 +448,22 @@ async fn start_server(api_key: Option<&str>) -> RunningServer {
 /// A server whose registry facts are derived on `facts_device` (AL6), when
 /// given; `None` derives nothing, as the AL3 tests expect.
 async fn start_server_with(api_key: Option<&str>, facts_device: Option<&str>) -> RunningServer {
+    start_server_full(api_key, facts_device, None).await
+}
+
+/// A server like a device daemon's (AL11): its manual refresh runs on a real
+/// refresh scheduler, with `refresh-enabled` off (the default settings), the
+/// registry's accounts, and the production Anthropic usage collector pointed
+/// at `provider_url`.
+async fn start_server_with_refresh(provider_url: &str) -> RunningServer {
+    start_server_full(None, None, Some(provider_url)).await
+}
+
+async fn start_server_full(
+    api_key: Option<&str>,
+    facts_device: Option<&str>,
+    provider_url: Option<&str>,
+) -> RunningServer {
     let temp = tempfile::tempdir().expect("tempdir");
     let credentials = CredentialsConfig {
         storage_path: Some(temp.path().join("credentials")),
@@ -438,19 +474,43 @@ async fn start_server_with(api_key: Option<&str>, facts_device: Option<&str>) ->
     let credentials_for_test = credentials.clone();
 
     let database_path = temp.path().join("daemon.sqlite");
+    let manual_refresh = ManualRefresh::default();
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("addr"),
         database_path: database_path.to_string_lossy().to_string(),
         recordings_dir: Some(temp.path().join("recordings")),
-        credential_registry: Some(credentials),
+        credential_registry: Some(credentials.clone()),
         account_limits_device_id: facts_device.map(str::to_string),
         api_key: api_key.map(str::to_string),
+        account_limits_manual_refresh: manual_refresh.clone(),
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone())
         .await
         .expect("dependencies");
     let (state, _abort_handles) = deps.into_state_with_abort_handles();
+    if let Some(provider_url) = provider_url {
+        // What the daemon runtime installs (`crate::daemon::account_limits_scheduler`
+        // in ah-cli), over this server's own database.
+        let disabled: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+        let scheduler = AccountLimitsScheduler::new(SchedulerDeps {
+            database: Arc::clone(&state.db),
+            org_id: DEFAULT_TENANT_ID.to_string(),
+            device_id: REFRESH_DEVICE.to_string(),
+            settings: disabled,
+            accounts: Arc::new(RegistryAccountSource::new(credentials)),
+            sessions: Arc::new(DatabaseSessionActivity::new(
+                Arc::clone(&state.db),
+                DEFAULT_TENANT_ID,
+            )),
+            collectors: vec![Arc::new(AnthropicOauthUsageCollector::with_base_url(
+                provider_url,
+            ))],
+            clock: Arc::new(SystemClock),
+            jitter: Arc::new(FixedJitter(0.0)),
+        });
+        manual_refresh.install(Arc::new(scheduler));
+    }
 
     // The "proxy process": its own database handle on the migrated file.
     let proxy_db = Database::open_sqlite_path(&database_path, &PoolConfig::default())
@@ -804,7 +864,8 @@ async fn e2e_account_limits_list_and_account_over_rest() {
             "last_outcome": "ok",
             "last_success_at_ms": server.seeded_at_ms - 30 * MINUTE_MS,
             "next_due_at_ms": server.seeded_at_ms + 30 * MINUTE_MS,
-            "backoff_until_ms": null
+            "backoff_until_ms": null,
+            "last_variant": "v1"
         }])
     );
 
@@ -909,6 +970,94 @@ async fn e2e_account_limits_list_and_account_over_rest() {
 /// a server that holds no registry still lists every account the store
 /// knows (spec § REST API, "Which accounts are listed"; AL6's review left
 /// this to AL7).
+/// Milestone AL24 (spec § Collector health, "Variant recognition", rule 6):
+/// `collectors[]` of the list and of the one-account route carry
+/// `last_variant`, `null` for a collector that never parsed an answer, and
+/// the TypeScript client's type declares the field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_rest_lists_last_variant() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "rest_lists_last_variant");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+    // A second collector of the same account: drifted on an unknown variant.
+    AccountLimitStore::for_database(&server.proxy_db)
+        .upsert_collector_state(
+            DEFAULT_TENANT_ID,
+            &CollectorStateRow {
+                account_id: "codex:work-b".into(),
+                collector: "browser_page".into(),
+                next_due_at_ms: None,
+                last_attempt_at_ms: Some(server.seeded_at_ms),
+                last_success_at_ms: None,
+                consecutive_failures: 1,
+                backoff_until_ms: None,
+                last_outcome: Some(CollectorOutcome::Drift),
+                last_error_code: Some("drift".into()),
+                updated_at_ms: server.seeded_at_ms,
+                refused_requests: Vec::new(),
+                last_variant: Some("unknown".into()),
+            },
+        )
+        .await
+        .expect("seed the drifted collector");
+    let variants = |account: &Value| -> Vec<(String, Value)> {
+        let mut rows: Vec<(String, Value)> = account["collectors"]
+            .as_array()
+            .expect("collectors")
+            .iter()
+            .map(|collector| {
+                assert!(
+                    collector.as_object().is_some_and(|row| row.contains_key("last_variant")),
+                    "every collector row names its variant: {collector}"
+                );
+                (
+                    collector["collector"].as_str().expect("collector").to_string(),
+                    collector["last_variant"].clone(),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    };
+    let expected = vec![
+        ("browser_page".to_string(), Value::from("unknown")),
+        ("openai-chatgpt-usage".to_string(), Value::from("v1")),
+    ];
+
+    let list = get_json(&http, &server.url(""), &auth).await;
+    log.record(format_args!("list: {list:#}"));
+    assert_eq!(variants(find(&list, "codex:work-b")), expected);
+    let account = get_json(&http, &server.url("/codex%3Awork-b"), &auth).await;
+    log.record(format_args!("account: {account:#}"));
+    assert_eq!(variants(&account), expected);
+
+    // The removed account's collector never parsed an answer: `null`.
+    let removed = AccountLimitStore::for_database(&server.proxy_db)
+        .collector_states(DEFAULT_TENANT_ID)
+        .await
+        .expect("collector states")
+        .into_iter()
+        .find(|row| row.account_id == REMOVED_ACCOUNT)
+        .expect("the removed account's row");
+    assert_eq!(removed.last_variant, None);
+
+    // The TypeScript client's `AccountLimitCollector` declares the field.
+    let types = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../js-libs/rest-client/src/types.ts"),
+    )
+    .expect("read the TypeScript client's types");
+    let start = types
+        .find("export interface AccountLimitCollector {")
+        .expect("the TypeScript AccountLimitCollector type");
+    let body = &types[start..start + types[start..].find("\n}").expect("the type's end")];
+    assert!(
+        body.contains("last_variant?: string | null;"),
+        "the TypeScript type has last_variant: {body}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_account_removed_from_the_registry_leaves_the_dashboard() {
     let server = start_server(None).await;
@@ -1435,9 +1584,13 @@ async fn e2e_account_limits_responses_contain_no_secret_bytes() {
 /// control state, which only `MockServerDependencies` (the `mock_server`
 /// binary) sets; `DefaultServerDependencies`, which the daemon and every real
 /// server use, leaves it unset. This proves the real server does not answer
-/// them, whoever asks, and that its rows survive a "reset". The second half
-/// is the control: the same requests against the mock server succeed, so the
-/// 404s are not an artefact of a misspelled path.
+/// them, whoever asks, and that its rows survive a "reset". The seed carries
+/// a refresh script (AL11b), which on the mock server writes a credential and
+/// installs a refresh scheduler: on the real server the stored credential is
+/// unchanged after the seed and the reset, and no scheduler answers its
+/// refresh routes. The second half is the control: the same requests against
+/// the mock server succeed (the script stores its credential and the reset
+/// removes it), so the 404s are not an artefact of a misspelled path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
     let server = start_server(None).await;
@@ -1445,7 +1598,22 @@ async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
     let http = client();
     let gui = format!("AhUiToken {}", server.gui_token());
     let before = get_json(&http, &server.url(""), &gui).await;
-    let seed = serde_json::json!({ "windows": [], "credentials": [] });
+    // The seed carries a refresh script (AL11b): on the mock server it writes
+    // a credential into the registry and installs a refresh scheduler, so on
+    // a real server it must reach neither.
+    let seed = serde_json::json!({
+        "windows": [],
+        "credentials": [],
+        "registry": [{ "agent": "claude", "name": "work-a" }],
+        "refresh": {
+            "answers": { "claude:work-a": [{ "outcome": "ok", "windows": [] }] },
+        },
+    });
+    let work_a = account("work-a", AgentSoftware::Claude);
+    let stored_before =
+        ah_credentials::storage::read_account_credentials(&server.credentials, &work_a, None)
+            .await
+            .expect("the fixture credential");
 
     for authorization in [None, Some(gui.as_str())] {
         let requests = [
@@ -1492,10 +1660,39 @@ async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
         before["accounts"].to_string().matches("\"window_kind\"").count(),
         "every window is still there"
     );
+    // Neither the seed nor the reset touched the stored credential. The
+    // values are compared, never printed: they hold the secret markers.
+    let stored_after =
+        ah_credentials::storage::read_account_credentials(&server.credentials, &work_a, None)
+            .await
+            .expect("the fixture credential survives the reset");
+    assert!(
+        stored_after == stored_before,
+        "the stored credential of claude:work-a changed"
+    );
+    // And no refresh scheduler was installed: this server runs none, so its
+    // refresh routes still answer 503.
+    for route in ["/claude%3Awork-a/refresh", "/refresh"] {
+        let (status, _) = post_refresh(&http, &server.url(route), &gui).await;
+        log.record(format_args!("real server POST {route}: {status}"));
+        assert_eq!(
+            status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{route}: a refresh scheduler was installed"
+        );
+    }
 
-    // Control: the mock server mounts the same routes.
+    // Control: the mock server mounts the same routes, and the same seed
+    // scripts a refresh there. Its registry is a temporary directory, as the
+    // `mock_server` binary's is.
+    let mock_registry_dir = tempfile::tempdir().expect("tempdir");
+    let mock_registry = CredentialsConfig {
+        storage_path: Some(mock_registry_dir.path().join("credentials")),
+        ..CredentialsConfig::default()
+    };
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("addr"),
+        credential_registry: Some(mock_registry.clone()),
         ..ServerConfig::default()
     };
     let deps = ah_rest_server::mock_dependencies::MockServerDependencies::new(config.clone())
@@ -1530,7 +1727,7 @@ async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
         .expect("redeem request");
     log.record(format_args!("mock server redeem: {}", redeemed.status()));
     assert_eq!(redeemed.status(), StatusCode::SEE_OTHER);
-    let (status, _, _) = read(
+    let (status, body, _) = read(
         http.post(format!("{mock_base}/__mock__/account-limits"))
             .json(&seed)
             .send()
@@ -1539,6 +1736,17 @@ async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "the mock server seeds");
+    let seeded: Value = serde_json::from_str(&body).expect("JSON");
+    assert_eq!(
+        seeded["refresh_accounts"], 1,
+        "the mock server scripted the refresh"
+    );
+    assert!(
+        ah_credentials::storage::read_account_credentials(&mock_registry, &work_a, None)
+            .await
+            .is_ok(),
+        "the mock server stored the scripted credential"
+    );
     let (status, _, _) = read(
         http.delete(format!("{mock_base}/__mock__/account-limits"))
             .send()
@@ -1547,6 +1755,12 @@ async fn e2e_mock_account_limits_routes_are_absent_from_the_real_server() {
     )
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT, "the mock server resets");
+    assert!(
+        ah_credentials::storage::read_account_credentials(&mock_registry, &work_a, None)
+            .await
+            .is_err(),
+        "the mock server's reset removed the scripted credential"
+    );
     mock_handle.abort();
 }
 
@@ -1605,6 +1819,7 @@ fn sample_task_request() -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 
@@ -1711,4 +1926,812 @@ async fn e2e_registry_change_updates_credential_facts_over_sse() {
     assert_eq!(facts["access_expires_at_ms"], new_expiry_ms);
     assert_eq!(facts["source"], "credential_metadata");
     assert!(written.elapsed() <= Duration::from_secs(10));
+}
+
+// ---------------------------------------------------------------------------
+// Ingest: POST /api/v1/account-limits/observations:batch (milestone AL15)
+// ---------------------------------------------------------------------------
+
+/// The daemon's own device: the device a session token's observations are
+/// stored under.
+const INGEST_DAEMON_DEVICE: &str = "dev-al15-daemon-fixture";
+
+/// One invented upload for `account_id`, numbered `local_seq`, observed at
+/// `observed_at_raw_ms` with `used_percent`.
+fn upload(
+    account_id: &str,
+    local_seq: i64,
+    observed_at_raw_ms: i64,
+    used_percent: f64,
+) -> ah_rest_api_contract::AccountLimitObservationUpload {
+    let agent = account_id.split_once(':').map(|(agent, _)| agent).unwrap_or_default();
+    ah_rest_api_contract::AccountLimitObservationUpload {
+        observation_id: ObservationId::generate(observed_at_raw_ms).as_str().to_string(),
+        local_seq,
+        account_id: account_id.to_string(),
+        agent: agent.to_string(),
+        limit_provider: "anthropic".to_string(),
+        window_kind: "rolling_5h".to_string(),
+        scope: String::new(),
+        label: None,
+        used_percent: Some(used_percent),
+        used: None,
+        limit_value: None,
+        unit: None,
+        status: "ok".to_string(),
+        reset_at_ms: Some(observed_at_raw_ms + 3 * HOUR_MS),
+        window_seconds: Some(18_000),
+        observed_at_raw_ms,
+        reset_basis: "absolute".to_string(),
+        source: "proxy_header".to_string(),
+        source_detail: Some("anthropic-ratelimit-unified".to_string()),
+    }
+}
+
+fn batch(
+    sent_at_ms: i64,
+    observations: Vec<ah_rest_api_contract::AccountLimitObservationUpload>,
+) -> ah_rest_api_contract::AccountLimitObservationsBatch {
+    ah_rest_api_contract::AccountLimitObservationsBatch {
+        sent_at_ms,
+        observations,
+    }
+}
+
+/// POST `body` to the ingest route with `authorization` (none when empty).
+async fn post_batch(
+    server: &RunningServer,
+    authorization: &str,
+    body: &ah_rest_api_contract::AccountLimitObservationsBatch,
+) -> (StatusCode, String, Option<String>) {
+    let mut request = client().post(server.url("/observations:batch")).json(body);
+    if !authorization.is_empty() {
+        request = request.header(header::AUTHORIZATION, authorization);
+    }
+    read(request.send().await.expect("post a batch")).await
+}
+
+fn ack(body: &str) -> ah_rest_api_contract::AccountLimitObservationsAck {
+    serde_json::from_str(body).unwrap_or_else(|error| panic!("an ack: {error}: {body}"))
+}
+
+/// Store a proxy service token for `org_id` with `scopes`, as
+/// `POST /api/v1/llm-proxy/service-tokens` does, and return its value and id.
+async fn service_token(db: &Database, scopes: &str) -> (String, String) {
+    use sha2::Digest as _;
+    let value = format!(
+        "ahps_al15-invented-service-token-{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let digest = hex::encode(sha2::Sha256::digest(value.as_bytes()));
+    let token_id = uuid::Uuid::now_v7().to_string();
+    ah_local_db::LlmProxyStore::new(db.pool())
+        .insert_service_token(&ah_local_db::NewProxyToken {
+            token_id: &token_id,
+            org_id: DEFAULT_TENANT_ID,
+            kind: ah_local_db::ProxyTokenKind::Service,
+            token_sha256: &digest,
+            device_id: None,
+            label: Some("al15-proxy"),
+            user_id: None,
+            created_at: now_ms(),
+            expires_at: None,
+            scopes,
+        })
+        .await
+        .expect("store a service token");
+    (value, token_id)
+}
+
+/// How many history rows `device_id` has.
+async fn history_rows_of(db: &Database, device_id: &str) -> i64 {
+    let sql = ah_local_db::dialect::portable(
+        db.pool(),
+        "SELECT COUNT(*) AS n FROM account_limit_observations WHERE device_id = ?",
+    )
+    .await
+    .expect("portable");
+    use sqlx::Row as _;
+    sqlx::query(&sql)
+        .bind(device_id)
+        .fetch_one(db.pool())
+        .await
+        .expect("count history rows")
+        .try_get::<i64, _>("n")
+        .expect("n")
+}
+
+/// AL15: a batch of 500 from a proxy (its service token carries
+/// `account-limits:write`) is stored whole, under the device its credential
+/// names (`proxy:<token id>`, never a payload field), and acknowledged after
+/// commit with its last `local_seq` and the sender's clock skew; the
+/// observation times are corrected by that skew. Replaying the batch adds no
+/// row and is acknowledged alike. A batch of 501 is refused, and so is a
+/// batch out of `local_seq` order, before anything is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_observations_batch_is_idempotent_and_acks_after_commit() {
+    let server = start_server(None).await;
+    let (token, token_id) = service_token(&server.proxy_db, "account-limits:write").await;
+    let authorization = format!("Bearer {token}");
+    let device = format!("proxy:{token_id}");
+    // The sender's clock runs 30 s behind the server's.
+    let behind_ms = 30_000;
+    let sent_at = now_ms() - behind_ms;
+    let observations: Vec<_> = (1..=500)
+        .map(|seq| {
+            upload(
+                "claude:idle",
+                seq,
+                sent_at - 600_000 + seq,
+                (seq % 100) as f64,
+            )
+        })
+        .collect();
+    let full = batch(sent_at, observations.clone());
+
+    let (status, body, _) = post_batch(&server, &authorization, &full).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let first = ack(&body);
+    assert_eq!(first.acked_through_seq, 500);
+    assert!(
+        (behind_ms..behind_ms + 15_000).contains(&first.clock_skew_ms),
+        "the skew is the server's clock minus the sender's: {first:?}"
+    );
+    assert_eq!(history_rows_of(&server.proxy_db, &device).await, 500);
+    // Times are corrected by the skew; the raw time is kept.
+    let last = AccountLimitStore::new(server.proxy_db.pool())
+        .latest_windows(DEFAULT_TENANT_ID, Some("claude:idle"))
+        .await
+        .expect("read the window")
+        .into_iter()
+        .find(|row| row.values.window_kind == WindowKind::Rolling5h)
+        .expect("the 5-hour window");
+    assert_eq!(
+        last.values.device_id, device,
+        "the device comes from the credential"
+    );
+    assert_eq!(
+        last.values.observed_at_ms,
+        observations[499].observed_at_raw_ms + first.clock_skew_ms
+    );
+
+    // Replay: a no-op, acknowledged the same way.
+    let (status, body, _) = post_batch(&server, &authorization, &full).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ack(&body).acked_through_seq, 500);
+    assert_eq!(history_rows_of(&server.proxy_db, &device).await, 500);
+
+    // 501 are refused, and nothing of them is stored.
+    let mut too_many = observations.clone();
+    too_many.push(upload("claude:idle", 501, sent_at, 1.0));
+    for (seq, element) in too_many.iter_mut().enumerate() {
+        element.local_seq = 1_000 + seq as i64;
+        element.observation_id = ObservationId::generate(sent_at).as_str().to_string();
+    }
+    let (status, body, _) = post_batch(&server, &authorization, &batch(now_ms(), too_many)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Out of order is refused whole too.
+    let unordered = vec![
+        upload("claude:idle", 2_001, sent_at, 1.0),
+        upload("claude:idle", 2_000, sent_at, 2.0),
+    ];
+    let (status, body, _) = post_batch(&server, &authorization, &batch(now_ms(), unordered)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(history_rows_of(&server.proxy_db, &device).await, 500);
+
+    // The device's progress and smoothed skew are recorded.
+    let progress = AccountLimitStore::new(server.proxy_db.pool())
+        .device_ingest_progress(DEFAULT_TENANT_ID, &device)
+        .await
+        .expect("read the device's progress")
+        .expect("the device has progress");
+    assert_eq!(progress.last_ingested_local_seq, 500);
+    assert!(progress.last_seen_at_ms.is_some());
+}
+
+/// Record that `session_id` was launched on `work-a` and failed over to
+/// `work-b`, exactly as the proxy's ledger does
+/// (`SessionAccountLedger::record_switch`: the row's binding and lineage, and
+/// a durable `SessionAccountSwitched`).
+async fn launch_on_work_a_and_fail_over_to_work_b(db: &Database, session_id: &str) {
+    let tenant = ah_local_db::TenantContext::default();
+    let sessions = ah_local_db::SessionStore::for_database(db, &tenant);
+    let mut affinity = ah_domain_types::SessionAccountAffinity::default();
+    affinity.bind(
+        "work-a".to_string(),
+        Some("anthropic".to_string()),
+        ah_domain_types::AccountLineageReason::Initial,
+        1_000,
+    );
+    assert!(
+        sessions
+            .record_account_affinity(session_id, &affinity)
+            .await
+            .expect("bind the launch account"),
+        "the session row exists"
+    );
+    let previous = sessions
+        .record_account_switch(
+            session_id,
+            "work-b",
+            Some("anthropic"),
+            ah_domain_types::AccountLineageReason::RateLimit,
+            2_000,
+        )
+        .await
+        .expect("switch to work-b");
+    assert_eq!(previous.as_deref(), Some("work-a"));
+    ah_local_db::SessionEventStore::for_database(db, DEFAULT_TENANT_ID)
+        .append_account_event(
+            ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
+            session_id,
+            &ah_domain_types::SessionAccountEvent::SessionAccountSwitched {
+                from_account: previous,
+                to_account: "work-b".to_string(),
+                provider: Some("anthropic".to_string()),
+                reason: ah_domain_types::AccountLineageReason::RateLimit,
+            },
+            2_000,
+        )
+        .await
+        .expect("record SessionAccountSwitched");
+}
+
+/// AL15: a session token (one the executor mints, granting no data source)
+/// may write observations for the accounts its session's ledger shows: the
+/// launch account `work-a` and the failover account `work-b`
+/// (`SessionAccountSwitched`). `work-c`, which the session never served, is
+/// refused with `403`, and nothing of that batch is stored. The writes are
+/// stored under the daemon's own device, not one the payload names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_session_token_writes_only_accounts_the_ledger_shows() {
+    let server = start_server_with(None, Some(INGEST_DAEMON_DEVICE)).await;
+    launch_on_work_a_and_fail_over_to_work_b(&server.proxy_db, &server.agent_session_id).await;
+    let authorization = format!("AhSessionToken {}", server.session_token(&[]));
+    let now = now_ms();
+
+    for (seq, account) in [(1, "claude:work-a"), (2, "claude:work-b")] {
+        let (status, body, _) = post_batch(
+            &server,
+            &authorization,
+            &batch(now, vec![upload(account, seq, now, 50.0)]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{account}: {body}");
+        assert_eq!(ack(&body).acked_through_seq, seq);
+        assert_eq!(
+            ack(&body).clock_skew_ms,
+            0,
+            "the daemon's own device has no skew"
+        );
+        let rows = AccountLimitStore::new(server.proxy_db.pool())
+            .latest_windows(DEFAULT_TENANT_ID, Some(account))
+            .await
+            .expect("read the window");
+        let row = rows
+            .iter()
+            .find(|row| row.values.window_kind == WindowKind::Rolling5h)
+            .unwrap_or_else(|| panic!("{account} was written: {rows:#?}"));
+        assert_eq!(row.values.device_id, INGEST_DAEMON_DEVICE);
+        assert_eq!(
+            row.values.observed_at_ms, now,
+            "no skew correction for this device"
+        );
+    }
+
+    let before = history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await;
+    let mixed = vec![
+        upload("claude:work-a", 3, now, 51.0),
+        upload("claude:work-c", 4, now, 10.0),
+    ];
+    let (status, body, _) = post_batch(&server, &authorization, &batch(now, mixed)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("claude:work-c"), "{body}");
+    assert_eq!(
+        history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await,
+        before,
+        "a refused batch stores nothing"
+    );
+}
+
+/// AL2c: a direct launch's capture wrapper holds a token the daemon minted
+/// for a session it has no row for. Its `limit_accounts` claim is its
+/// ledger: it writes `claude:work-a`, not `claude:work-b`, and, granting no
+/// data source, it reads nothing. Bound to the launcher's control
+/// connection, it is refused once its lease is released (the launch ended).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_limit_ingest_token_without_a_session_row_writes_only_its_named_accounts() {
+    let server = start_server_with(None, Some(INGEST_DAEMON_DEVICE)).await;
+    let grant = server
+        .sdk_tokens
+        .mint_limit_ingest_token(
+            "agent-start-al2c-no-row",
+            &["claude:work-a".to_string()],
+            LimitIngestBinding::Connection,
+        )
+        .expect("mint a limit-ingest token");
+    let lease = grant.lease.clone().expect("a connection-bound token has a lease");
+    let authorization = format!("AhSessionToken {}", grant.token);
+    let now = now_ms();
+    let (status, body, _) = post_batch(
+        &server,
+        &authorization,
+        &batch(now, vec![upload("claude:work-a", 1, now, 12.0)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body, _) = post_batch(
+        &server,
+        &authorization,
+        &batch(now, vec![upload("claude:work-b", 2, now, 12.0)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body, _) = read(
+        client()
+            .get(server.url(""))
+            .header(header::AUTHORIZATION, &authorization)
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    // It reads nothing: a data read needs a granted source and a live
+    // session row, and this token has neither.
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "it reads nothing: {body}");
+    // Another daemon's token is not this daemon's.
+    let foreign = SdkTokenIssuer::new_ephemeral()
+        .mint_limit_ingest_token(
+            "agent-start-al2c-no-row",
+            &["claude:work-a".to_string()],
+            LimitIngestBinding::Detached,
+        )
+        .expect("mint")
+        .token;
+    let (status, body, _) = post_batch(
+        &server,
+        &format!("AhSessionToken {foreign}"),
+        &batch(now, vec![upload("claude:work-a", 3, now, 12.0)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+
+    // The launch ended: the daemon released the token's lease as the
+    // launcher's control connection closed (`ah_server::rpc::server`). The
+    // same token is refused from then on, and stores nothing.
+    let stored_before = history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await;
+    assert!(stored_before > 0, "the live token stored its observation");
+    assert_eq!(server.sdk_tokens.release_limit_ingest_lease(&lease), 0);
+    let (status, body, _) = post_batch(
+        &server,
+        &authorization,
+        &batch(now, vec![upload("claude:work-a", 4, now + 1, 13.0)]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(body.contains("launch has ended"), "{body}");
+    assert_eq!(
+        history_rows_of(&server.proxy_db, INGEST_DAEMON_DEVICE).await,
+        stored_before
+    );
+}
+
+/// AL15: the ingest admits only a session, proxy or device credential. A GUI
+/// token (a human's read credential), a service token without
+/// `account-limits:write`, and no credential at all are refused; a REST
+/// credential is refused while no REST credential names a device (AL16), so
+/// the device is never taken from the payload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_observations_batch_refuses_ui_unscoped_and_deviceless_credentials() {
+    let server = start_server(Some(API_KEY)).await;
+    let now = now_ms();
+    let body = batch(now, vec![upload("claude:work-a", 1, now, 5.0)]);
+    let (unscoped, _) = service_token(&server.proxy_db, "").await;
+    for (label, authorization, expected) in [
+        (
+            "GUI token",
+            format!("AhUiToken {}", server.gui_token()),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "unscoped service token",
+            format!("Bearer {unscoped}"),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "unknown service token",
+            "Bearer ahps_al15-not-issued".to_string(),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "REST API key",
+            format!("ApiKey {API_KEY}"),
+            StatusCode::FORBIDDEN,
+        ),
+        ("no credential", String::new(), StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, response, _) = post_batch(&server, &authorization, &body).await;
+        assert_eq!(status, expected, "{label}: {response}");
+    }
+    let (status, response, _) = post_batch(&server, &format!("ApiKey {API_KEY}"), &body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(response.contains("device_identity_required"), "{response}");
+    assert_eq!(
+        AccountLimitStore::new(server.proxy_db.pool())
+            .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+            .await
+            .expect("read")
+            .iter()
+            .filter(|row| row.values.observed_at_ms == now)
+            .count(),
+        0,
+        "nothing was written"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// `ah-cred-test-server` as `api.anthropic.com`, on loopback.
+struct UsageProvider {
+    state: ah_cred_test_server::AppState,
+    url: String,
+    task: JoinHandle<()>,
+}
+
+impl UsageProvider {
+    async fn start() -> Self {
+        let state =
+            ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+        let (address, task) = ah_cred_test_server::serve(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            state.clone(),
+        )
+        .await
+        .expect("serve the usage fixture");
+        Self {
+            state,
+            url: format!("http://{address}"),
+            task,
+        }
+    }
+
+    fn calls(&self) -> u64 {
+        self.state.usage_calls().get("anthropic").copied().unwrap_or(0)
+    }
+
+    /// Answer `/api/oauth/usage` with the fixture body, its resets moved so
+    /// the windows are current (the stock body's resets are fixed dates,
+    /// which a real clock passes): the 5-hour window to `five_hour_reset_ms`,
+    /// the weekly windows to three days from now.
+    ///
+    /// The 5-hour reset must be the seeded proxy reading's (`seed_store`:
+    /// `seeded_at_ms + 3 h`). The merge rule orders readings by window
+    /// instance, `floor(reset_at / 5 h)`, before observation time, so a reset
+    /// an hour earlier than the seeded one falls in the previous instance
+    /// whenever a 5-hour boundary of the epoch lies between the two (one hour
+    /// in five), and the older proxy reading then stays the latest.
+    fn answer_with_current_windows(&self, five_hour_reset_ms: i64) {
+        let mut body = ah_cred_test_server::usage::anthropic_usage_body();
+        let five_hour_reset = chrono::DateTime::from_timestamp_millis(five_hour_reset_ms)
+            .expect("a representable reset")
+            .to_rfc3339();
+        let in_three_days = (chrono::Utc::now() + chrono::Duration::days(3)).to_rfc3339();
+        body["five_hour"]["resets_at"] = five_hour_reset.into();
+        for key in ["seven_day", "seven_day_opus", "seven_day_sonnet"] {
+            body[key]["resets_at"] = in_three_days.clone().into();
+        }
+        self.state
+            .set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
+                ah_cred_test_server::usage::UsageFixture::Anthropic,
+                ah_cred_test_server::usage::UsageReply::json(body),
+            ));
+    }
+}
+
+impl Drop for UsageProvider {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// `POST <url>` with `authorization` and an empty body.
+async fn post_refresh(
+    http: &reqwest::Client,
+    url: &str,
+    authorization: &str,
+) -> (StatusCode, Value) {
+    let (status, body, _) = read(
+        http.post(url)
+            .header(header::AUTHORIZATION, authorization)
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    let json = serde_json::from_str(&body).unwrap_or(Value::Null);
+    (status, json)
+}
+
+/// The next `refresh_finished` of `refresh_id` on `events`, after its
+/// `refresh_started`.
+async fn refresh_finished(events: &mut SseReader, refresh_id: &str, log: &mut FailureLog) -> Value {
+    let mut started = false;
+    loop {
+        let frame = events
+            .next_event(Duration::from_secs(30))
+            .await
+            .unwrap_or_else(|| panic!("no refresh_finished for {refresh_id}"));
+        log.record(format_args!("{}", frame.raw));
+        let data = || frame_json(&frame);
+        match frame.event.as_deref() {
+            Some("refresh_started") if data()["refresh_id"] == refresh_id => started = true,
+            Some("refresh_finished") if data()["refresh_id"] == refresh_id => {
+                assert!(started, "refresh_started precedes refresh_finished");
+                return data();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// With `refresh-enabled` off, a manual refresh over REST reaches the usage
+/// fixture: `202 {refresh_id}`, then `refresh_started` and `refresh_finished`
+/// on the event stream, and the account's windows are the provider's
+/// (`provider_api`). A 429 with `Retry-After` backs the collector off, and a
+/// refresh during the backoff answers `409 {reason: "backoff", until_ms}` and
+/// calls nothing. An account no collector supports answers `409
+/// no_collector`; the all-accounts POST lists every account it skipped with
+/// its reason; a server with no scheduler answers `503`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_manual_refresh_over_rest() {
+    let provider = UsageProvider::start().await;
+    let server = start_server_with_refresh(&provider.url).await;
+    let mut log = FailureLog::new("account_limits_api", "manual_refresh_over_rest");
+    provider.answer_with_current_windows(server.seeded_at_ms + 3 * HOUR_MS);
+    let http = client();
+    let gui = format!("AhUiToken {}", server.gui_token());
+    let mut events = SseReader::open(&http, &server.url("/events"), &gui).await;
+    let snapshot = events.next_event(Duration::from_secs(10)).await.expect("snapshot");
+    assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
+
+    // A refresh with unattended refresh off.
+    let before = now_ms();
+    let (status, accepted) =
+        post_refresh(&http, &server.url("/claude%3Awork-a/refresh"), &gui).await;
+    log.record(format_args!("first refresh: {status} {accepted}"));
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let refresh_id = accepted["refresh_id"].as_str().expect("refresh_id").to_string();
+    assert_eq!(accepted["accounts"], serde_json::json!(["claude:work-a"]));
+    let finished = refresh_finished(&mut events, &refresh_id, &mut log).await;
+    assert_eq!(finished["account_id"], "claude:work-a");
+    assert_eq!(finished["outcome"], "ok", "{finished}");
+    assert_eq!(finished["collector"], "anthropic.oauth_usage");
+    assert!(finished["windows"].as_u64().unwrap_or(0) >= 5, "{finished}");
+    assert_eq!(provider.calls(), 1, "one call to the provider");
+
+    let account = get_json(&http, &server.url("/claude%3Awork-a"), &gui).await;
+    let five_hour = account["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .find(|window| window["window_kind"] == "rolling_5h" && window["source"] == "provider_api")
+        .unwrap_or_else(|| panic!("a provider_api 5-hour window: {account}"));
+    assert_eq!(five_hour["used_percent"], 31.0);
+    assert_eq!(five_hour["device_id"], REFRESH_DEVICE);
+    assert!(five_hour["observed_at_ms"].as_i64().unwrap_or(0) >= before);
+    let collector = account["collectors"]
+        .as_array()
+        .expect("collectors")
+        .iter()
+        .find(|collector| collector["collector"] == "anthropic.oauth_usage")
+        .unwrap_or_else(|| panic!("the collector's row: {account}"));
+    assert_eq!(collector["last_outcome"], "ok");
+    // Milestone AL24: the production collector read the fixture's body
+    // through its known variant, and the row says which.
+    assert_eq!(collector["last_variant"], "v1");
+
+    // The provider throttles: the refresh ends `throttled`, and backs off.
+    provider
+        .state
+        .set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
+            ah_cred_test_server::usage::UsageFixture::Anthropic,
+            ah_cred_test_server::usage::UsageReply::throttled(300),
+        ));
+    let throttled_at = now_ms();
+    let (status, accepted) =
+        post_refresh(&http, &server.url("/claude%3Awork-a/refresh"), &gui).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let refresh_id = accepted["refresh_id"].as_str().expect("refresh_id").to_string();
+    let finished = refresh_finished(&mut events, &refresh_id, &mut log).await;
+    assert_eq!(finished["outcome"], "throttled", "{finished}");
+    assert_eq!(
+        provider.calls(),
+        1,
+        "the throttled call (counts reset by the script)"
+    );
+
+    // During the backoff: 409 with its end, and no call.
+    let (status, refused) =
+        post_refresh(&http, &server.url("/claude%3Awork-a/refresh"), &gui).await;
+    log.record(format_args!("during backoff: {status} {refused}"));
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "backoff");
+    let until_ms = refused["until_ms"].as_i64().expect("until_ms");
+    assert!(
+        (throttled_at + 299_000..=now_ms() + 300_000).contains(&until_ms),
+        "Retry-After 300 s from the throttled call: {until_ms}"
+    );
+    assert_eq!(provider.calls(), 1, "a refused refresh calls nothing");
+
+    // No collector supports a Codex account yet (AL12b).
+    let (status, refused) = post_refresh(&http, &server.url("/codex%3Awork-b/refresh"), &gui).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "no_collector");
+    let (status, _) = post_refresh(&http, &server.url("/claude%3Anobody/refresh"), &gui).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "an account not in the registry"
+    );
+
+    // All accounts: what cannot run now is listed with its reason.
+    let (status, all) = post_refresh(&http, &server.url("/refresh"), &gui).await;
+    log.record(format_args!("all: {status} {all}"));
+    assert_eq!(status, StatusCode::ACCEPTED, "{all}");
+    let skipped = |account_id: &str| {
+        all["skipped"]
+            .as_array()
+            .expect("skipped")
+            .iter()
+            .find(|skipped| skipped["account_id"] == account_id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{account_id} skipped: {all}"))
+    };
+    assert_eq!(skipped("claude:work-a")["reason"], "backoff");
+    assert_eq!(skipped("claude:work-a")["until_ms"], until_ms);
+    assert_eq!(skipped("codex:work-b")["reason"], "no_collector");
+    assert_eq!(skipped("gemini:api-key")["reason"], "no_collector");
+    assert_eq!(skipped("codex:quiet")["reason"], "credential_unavailable");
+    assert_eq!(skipped("codex:quiet")["detail"], "credential_missing");
+    let accounts: Vec<&str> = all["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(!accounts.contains(&"claude:work-a"), "{all}");
+    let refresh_id = all["refresh_id"].as_str().expect("refresh_id").to_string();
+    for account_id in &accounts {
+        // Each account the POST started finishes on the stream.
+        let finished = refresh_finished(&mut events, &refresh_id, &mut log).await;
+        assert!(accounts.contains(&finished["account_id"].as_str().unwrap_or("")));
+        log.record(format_args!("{account_id}: {finished}"));
+    }
+
+    // A server runs no scheduler: 503.
+    let plain = start_server(None).await;
+    let gui = format!("AhUiToken {}", plain.gui_token());
+    let (status, _) = post_refresh(&http, &plain.url("/claude%3Awork-a/refresh"), &gui).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _) = post_refresh(&http, &plain.url("/refresh"), &gui).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// The refresh POSTs' cookie rule (spec § Open Questions 1, Option A behind
+/// `OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS`): the WebUI cookie is
+/// accepted with `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With:
+/// webui`, and refused without either; a GUI token is accepted; the cookie
+/// still cannot post to any other data endpoint route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_refresh_post_cookie_rule() {
+    let provider = UsageProvider::start().await;
+    let server = start_server_with_refresh(&provider.url).await;
+    let mut log = FailureLog::new("account_limits_api", "refresh_post_cookie_rule");
+    let http = client();
+    let code = server.ui_auth.mint(UiCredentialKind::LoginCode).expect("login code");
+    let secret = server
+        .ui_auth
+        .exchange_login_code(&code)
+        .expect("exchange")
+        .expect("a WebUI session");
+    let cookie = format!("ah_ui_session={secret}");
+    let url = server.url("/codex%3Awork-b/refresh");
+
+    let attempt = |site: Option<&'static str>, requested_with: Option<&'static str>| {
+        let mut request = http.post(&url).header(header::COOKIE, &cookie);
+        if let Some(site) = site {
+            request = request.header("sec-fetch-site", site);
+        }
+        if let Some(value) = requested_with {
+            request = request.header("x-ah-requested-with", value);
+        }
+        request
+    };
+    // Accepted: the refresh is decided (Codex has no collector: 409), which
+    // proves the request got past authentication.
+    let (status, body, _) =
+        read(attempt(Some("same-origin"), Some("webui")).send().await.expect("request")).await;
+    log.record(format_args!("cookie with both: {status} {body}"));
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    for (site, requested_with, what) in [
+        (Some("same-origin"), None, "without X-AH-Requested-With"),
+        (None, Some("webui"), "without Sec-Fetch-Site"),
+        (
+            Some("same-site"),
+            Some("webui"),
+            "from another loopback origin",
+        ),
+        (Some("cross-site"), Some("webui"), "from another site"),
+        (
+            Some("same-origin"),
+            Some("other"),
+            "with another X-AH-Requested-With",
+        ),
+    ] {
+        let (status, body, problem) =
+            read(attempt(site, requested_with).send().await.expect("request")).await;
+        log.record(format_args!("cookie {what}: {status} {body}"));
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "cookie {what}: {body}");
+        assert_eq!(
+            problem.as_deref(),
+            Some("https://docs.example.com/errors/data-auth-required"),
+            "{what}"
+        );
+    }
+    // The all-accounts route follows the same rule.
+    let (status, body, _) = read(
+        http.post(server.url("/refresh"))
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "same-origin")
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "all accounts without the header: {body}"
+    );
+    let (status, body, _) = read(
+        http.post(server.url("/refresh"))
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-ah-requested-with", "webui")
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "all accounts with both: {body}"
+    );
+
+    // The GUI token needs neither header.
+    let gui = format!("AhUiToken {}", server.gui_token());
+    let (status, body) = post_refresh(&http, &url, &gui).await;
+    assert_eq!(status, StatusCode::CONFLICT, "GUI token: {body}");
+
+    // The rule opens the refresh routes only: the ingest still refuses the
+    // cookie with both headers.
+    let (status, body, _) = read(
+        http.post(server.url("/observations:batch"))
+            .header(header::COOKIE, &cookie)
+            .header("sec-fetch-site", "same-origin")
+            .header("x-ah-requested-with", "webui")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body("{\"observations\": []}")
+            .send()
+            .await
+            .expect("request"),
+    )
+    .await;
+    assert!(
+        matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+        "the ingest refuses the cookie: {status} {body}"
+    );
 }

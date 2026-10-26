@@ -510,6 +510,7 @@ mod tests {
     /// after the wait only when it still holds the address (or cannot be
     /// read).
     #[test]
+    #[serial_test::parallel(env)]
     fn osc52_copy_goes_to_a_terminal_only_and_clears_when_unchanged() {
         let sequence = Osc52::set(ADDRESS);
         assert!(sequence.starts_with("\x1b]52;c;") && sequence.ends_with('\x07'));
@@ -559,6 +560,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn verify_options_are_validated() {
         let plan = plan_verify(&[], None, None, None).expect("defaults");
         assert_eq!(plan.sender_domains, ["mail.anthropic.com"]);

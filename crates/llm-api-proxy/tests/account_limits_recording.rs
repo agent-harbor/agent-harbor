@@ -871,6 +871,7 @@ impl Mitm {
             monitor_bootstrap: None,
             notification_injector: None,
             task_tracker: None,
+            collection_mode: None,
         })
         .await
         .expect("bind the MITM");
@@ -1385,6 +1386,8 @@ try:
     status = received.split(b"\r\n", 1)[0].decode("latin-1")
 except Exception as error:
     status = type(error).__name__ + ": " + str(error)
+with open(marker + ".env", "w") as f:
+    f.write(json.dumps(sorted(k for k in os.environ if k.startswith("AH_ACCOUNT_LIMITS_INGEST"))))
 with open(marker + ".tmp", "w") as f:
     f.write(status)
 os.rename(marker + ".tmp", marker)
@@ -1402,6 +1405,27 @@ struct DrainedLaunch {
 
 impl DrainedLaunch {
     fn start(dir: &Path, provider_url: &str, database: &Path) -> Self {
+        Self::start_with(
+            dir,
+            provider_url,
+            &[format!("--account-limits-database={}", database.display())],
+            &[],
+            "work-drain",
+            CREDENTIAL_WORK_DRAIN,
+        )
+    }
+
+    /// The launch with the limit recorder's sink option `sink_args` (sink (a)
+    /// or (b)), the extra wrapper environment `env`, attributing to
+    /// `account`, whose `credential` the stand-in presents.
+    fn start_with(
+        dir: &Path,
+        provider_url: &str,
+        sink_args: &[String],
+        env: &[(&str, String)],
+        account: &str,
+        credential: &str,
+    ) -> Self {
         let script = dir.join("stand-in-agent.py");
         std::fs::write(&script, STAND_IN_AGENT_PY).expect("write the stand-in agent");
         let marker = dir.join("agent-finished");
@@ -1428,16 +1452,17 @@ impl DrainedLaunch {
             .args(["--route", &format!("api.anthropic.test={provider_url}")])
             .args(["--child-env-template", "ANTHROPIC_BASE_URL={mitm_url}"])
             .arg("--inject-node-extra-ca")
-            .arg(format!("--account-limits-database={}", database.display()))
+            .args(sink_args)
             .arg(format!("--account-limits-device-id={DEVICE}"))
             .arg("--account-limits-agent=claude")
-            .arg("--credential-account=work-drain")
+            .arg(format!("--credential-account={account}"))
             .arg("--")
             .arg("python3")
             .arg(&script)
             .arg(&marker)
-            .arg(CREDENTIAL_WORK_DRAIN)
+            .arg(credential)
             .arg(STAND_IN_EXIT_CODE.to_string())
+            .envs(env.iter().map(|(name, value)| (*name, value.as_str())))
             .env("RUST_LOG", "info,llm_api_proxy=debug")
             .stdout(std::fs::File::create(dir.join("proxy.stdout")).expect("stdout file"))
             .stderr(std::fs::File::create(dir.join("proxy.stderr")).expect("stderr file"))
@@ -1621,4 +1646,268 @@ async fn raw_mitm_launch_drains_the_last_limit_write_before_it_exits() {
         !stored.contains(CREDENTIAL_WORK_DRAIN),
         "a stored row holds a credential"
     );
+}
+
+// ---------------------------------------------------------------------------
+// AL15: sink (b), the buffer flushed to the daemon's session listener
+// ---------------------------------------------------------------------------
+
+/// The invented credential of the ingest account.
+const CREDENTIAL_WORK_INGEST: &str = "invented-oauth-credential-work-ingest";
+
+/// The daemon's own device id in the ingest test: the device a session
+/// token's observations are stored under, whatever the wrapper was told.
+const DAEMON_DEVICE: &str = "device-test-al15-daemon";
+
+/// A real daemon REST server, in process, serving its token-only session
+/// listener (`BoundServer::with_session_listener`, as `ah daemon` serves
+/// it), over a SQLite daemon database at `database`.
+struct Daemon {
+    session_url: String,
+    sdk_tokens: std::sync::Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Daemon {
+    async fn start(database: &Path) -> Self {
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("addr"),
+            database_path: database.to_string_lossy().to_string(),
+            recordings_dir: Some(database.with_file_name("recordings")),
+            account_limits_device_id: Some(DAEMON_DEVICE.to_string()),
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let deps =
+            ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
+                .await
+                .expect("daemon dependencies");
+        let (state, _abort) = deps.into_state_with_abort_handles();
+        let sdk_tokens = std::sync::Arc::clone(&state.sdk_tokens);
+        let server = ah_rest_server::Server::with_state(config, state).await.expect("server");
+        let bound = server.bind().await.expect("bind");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let session_url = format!("http://{}/api/v1", listener.local_addr().expect("addr"));
+        let bound = bound.with_session_listener(listener);
+        let task = tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+        Self {
+            session_url,
+            sdk_tokens,
+            task,
+        }
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// AL15 (and AL2c's wrapper half): a real `raw-tls-mitm-launch` given
+/// `--account-limits-ingest` and no database records the unified limit
+/// headers of its agent's response through the daemon's token-only session
+/// listener, with a limit-ingest token the daemon's own issuer minted: the
+/// window lands in the daemon store under the daemon's device. The agent
+/// never sees the two ingest variables. With the listener down, the agent's
+/// response and the launch's exit code are unchanged, and nothing is stored.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_proxy_buffer_sink_flushes_to_session_listener() {
+    let dir = TestDir::new("ingest");
+    let database = dir.path().join("daemon.sqlite");
+    let now = now_secs();
+    let script = |utilization: f64| {
+        let mut script = InferenceScript::default();
+        script.by_credential.insert(
+            CREDENTIAL_WORK_INGEST.to_string(),
+            InferenceReply::ok(unified_headers(&[UnifiedWindow {
+                label: "5h",
+                utilization,
+                reset_unix_secs: now + 3_600,
+                status: "allowed",
+            }]))
+            .for_account("work-ingest"),
+        );
+        script
+    };
+    let provider = Provider::start(script(0.31)).await;
+    let daemon = Daemon::start(&database).await;
+    let account = "claude:work-ingest";
+    let token = daemon
+        .sdk_tokens
+        .mint_limit_ingest_token(
+            "agent-start-al15-ingest",
+            &[account.to_string()],
+            ah_rest_server::sdk_auth::LimitIngestBinding::Detached,
+        )
+        .expect("mint a limit-ingest token")
+        .token;
+    let ingest = |url: &str| {
+        vec![
+            (
+                ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV,
+                url.to_string(),
+            ),
+            (
+                ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV,
+                token.clone(),
+            ),
+        ]
+    };
+    let sink = ["--account-limits-ingest".to_string()];
+
+    // ---- the listener is up: the window reaches the daemon store ----
+    let first = dir.path().join("up");
+    std::fs::create_dir_all(&first).expect("create the run directory");
+    let mut launch = DrainedLaunch::start_with(
+        &first,
+        &provider.url,
+        &sink,
+        &ingest(&daemon.session_url),
+        "work-ingest",
+        CREDENTIAL_WORK_INGEST,
+    );
+    let status = launch.agent_finished().await;
+    assert!(
+        status.contains(" 200 "),
+        "the agent's request succeeded: {status}"
+    );
+    assert_eq!(launch.exit_code().await, Some(STAND_IN_EXIT_CODE));
+    let seen: Vec<String> = serde_json::from_str(
+        &std::fs::read_to_string(first.join("agent-finished.env")).expect("the agent's env"),
+    )
+    .expect("json");
+    assert!(
+        seen.is_empty(),
+        "the agent inherited the ingest capability: {seen:?}"
+    );
+    let rows = wait_for_windows(&database, account, |rows| {
+        has_kind(rows, WindowKind::Rolling5h)
+    })
+    .await;
+    let five_hour = window(&rows, WindowKind::Rolling5h, "");
+    assert_close(five_hour.values.used_percent, 31.0);
+    assert_eq!(five_hour.values.source, LimitSource::ProxyHeader);
+    assert_eq!(
+        five_hour.values.device_id, DAEMON_DEVICE,
+        "the daemon stamps its own device, not the one the wrapper was told"
+    );
+    assert_eq!(provider.calls().get("work-ingest"), Some(&1));
+
+    // ---- the listener is down: the agent is unaffected, nothing lands ----
+    let history_before = history_len(&database, account, WindowKind::Rolling5h).await;
+    provider.state.set_inference_script(script(0.66));
+    let closed = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/api/v1")
+    };
+    let second = dir.path().join("down");
+    std::fs::create_dir_all(&second).expect("create the run directory");
+    let mut launch = DrainedLaunch::start_with(
+        &second,
+        &provider.url,
+        &sink,
+        &ingest(&closed),
+        "work-ingest",
+        CREDENTIAL_WORK_INGEST,
+    );
+    let status = launch.agent_finished().await;
+    assert!(
+        status.contains(" 200 "),
+        "the response is unaffected: {status}"
+    );
+    assert_eq!(launch.exit_code().await, Some(STAND_IN_EXIT_CODE));
+    assert_eq!(
+        provider.calls().get("work-ingest"),
+        Some(&1),
+        "the second script counts afresh"
+    );
+    assert_eq!(
+        history_len(&database, account, WindowKind::Rolling5h).await,
+        history_before,
+        "nothing reached the store while the listener was down"
+    );
+    assert_no_credential_stored(&database).await;
+}
+
+/// Sink (b) against the real daemon's session listener: a batch the daemon
+/// refuses for good does not block the session's later observations. The
+/// token names `claude:work-ingest`; an observation for another account is
+/// refused (`403`, the account is not the session's), and the next
+/// observation, for the token's own account, still reaches the daemon store.
+/// Kept at the head of the buffer, the refused batch would be posted (and
+/// refused) again with every later one until the buffer overflowed, so the
+/// session would record nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ingest_buffer_sink_drops_a_refused_batch_and_keeps_recording() {
+    use llm_api_proxy::account_limits::{AccountLimitSink as _, IngestBufferSink};
+    let dir = TestDir::new("ingest-refused");
+    let database = dir.path().join("daemon.sqlite");
+    let daemon = Daemon::start(&database).await;
+    let account = "claude:work-ingest";
+    let token = daemon
+        .sdk_tokens
+        .mint_limit_ingest_token(
+            "agent-start-al15-refused",
+            &[account.to_string()],
+            ah_rest_server::sdk_auth::LimitIngestBinding::Detached,
+        )
+        .expect("mint a limit-ingest token")
+        .token;
+    let sink = IngestBufferSink::new(&daemon.session_url, token, 100).expect("the sink");
+    let observed_at = now_secs() * 1_000;
+    let observation =
+        |account_id: &str, used_percent: f64, salt: u8| ah_account_limits::WindowObservation {
+            values: ah_account_limits::WindowValues {
+                account_id: account_id.to_string(),
+                agent: "claude".to_string(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: WindowKind::Rolling5h,
+                scope: String::new(),
+                label: Some("5h".to_string()),
+                used_percent: Some(used_percent),
+                used: None,
+                limit_value: None,
+                unit: None,
+                status: WindowStatus::Ok,
+                reset_at_ms: Some(observed_at + 3_600_000),
+                window_seconds: Some(18_000),
+                observed_at_ms: observed_at,
+                source: LimitSource::ProxyHeader,
+                source_detail: Some("anthropic-ratelimit-unified".to_string()),
+                device_id: DEVICE.to_string(),
+                observation_id: ah_account_limits::ObservationId::derived(observed_at, &[salt]),
+            },
+            observed_at_raw_ms: observed_at,
+            reset_basis: ah_account_limits::ResetBasis::Absolute,
+        };
+
+    let refused = sink
+        .record(vec![observation("claude:work-not-the-sessions", 40.0, 1)])
+        .await
+        .expect_err("the daemon refuses an account the token does not name");
+    assert!(refused.to_string().contains("403"), "{refused:#}");
+    assert_eq!(
+        (sink.pending(), sink.rejected(), sink.dropped()),
+        (0, 1, 0),
+        "the refused batch is dropped and counted, not kept"
+    );
+
+    sink.record(vec![observation(account, 52.0, 2)])
+        .await
+        .expect("the next batch is acknowledged");
+    assert_eq!(sink.pending(), 0);
+    let rows = wait_for_windows(&database, account, |rows| {
+        has_kind(rows, WindowKind::Rolling5h)
+    })
+    .await;
+    assert_close(
+        window(&rows, WindowKind::Rolling5h, "").values.used_percent,
+        52.0,
+    );
+    assert_no_credential_stored(&database).await;
 }

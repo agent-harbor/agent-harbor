@@ -1,0 +1,10 @@
+{
+  "buckets": [
+    {"modelId": "fixture-model-pro", "tokenType": "REQUESTS",
+     "remainingFraction": 0.75, "remainingAmount": "750",
+     "resetTime": "2026-10-25T16:00:00Z"},
+    {"modelId": "fixture-model-flash", "tokenType": "REQUESTS",
+     "remainingFraction": 0.1, "resetTime": "2026-10-25T16:00:00Z"},
+    {"modelId": "fixture-model-lite", "remainingFraction": 1}
+  ]
+}

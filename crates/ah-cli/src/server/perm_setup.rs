@@ -236,6 +236,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_with_finds_all_three_groups() {
         let g = GroupIds::resolve_with(|name| match name {
             GROUP_AH_ENROLL => Some(1500),
@@ -250,6 +251,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_with_reports_first_missing_group() {
         let err = GroupIds::resolve_with(|name| match name {
             GROUP_AH_ENROLL => Some(1500),
@@ -265,6 +267,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn perm_target_maps_match_2_3_1_table() {
         let g = GroupIds {
             daemon: 1500,
@@ -309,6 +312,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn recording_backend_captures_each_apply() {
         let backend = RecordingPermBackend::new();
         let groups = GroupIds {

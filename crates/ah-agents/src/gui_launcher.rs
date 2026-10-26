@@ -46,8 +46,10 @@ const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub struct DesktopWindow {
     /// Owning application name.
     pub app: String,
-    /// Window title.
-    #[serde(default)]
+    /// Window title (empty when the window has none: the GuiAssert
+    /// substrate, the Linux default, reports an untitled window's title as
+    /// `null`).
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub title: String,
     /// `AXDocument`-style workspace identity, when the application publishes it.
     #[serde(default)]
@@ -58,6 +60,14 @@ pub struct DesktopWindow {
     /// `[x, y, width, height]` in screen coordinates.
     #[serde(default)]
     pub bounds: Option<[f64; 4]>,
+}
+
+/// Deserialize a string that may be `null` as the empty string.
+fn null_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Why window verification failed.
@@ -306,6 +316,23 @@ mod tests {
             focused: true,
             bounds: None,
         }
+    }
+
+    /// `ah desktop windows --json` on the GuiAssert substrate: camelCase
+    /// fields of its own beside these, `bounds` as `[x, y, w, h]`, and a
+    /// `null` title for an untitled window, which must parse.
+    #[test]
+    fn parses_a_guiassert_window_listing() {
+        let listed: Vec<DesktopWindow> = serde_json::from_str(
+            r#"[{"id":"5","pid":4711,"app":"cursor","appId":"org.invented.Editor",
+                 "title":null,"document":null,"bounds":[0,0,1280,800],
+                 "display":"HEADLESS-1","layer":0,"onScreen":true,"focused":true,
+                 "minimized":false}]"#,
+        )
+        .expect("a GuiAssert window listing parses");
+        assert_eq!(listed[0].title, "");
+        assert_eq!(listed[0].bounds, Some([0.0, 0.0, 1280.0, 800.0]));
+        assert!(listed[0].focused);
     }
 
     /// AXDocument is authoritative and must match the full path.

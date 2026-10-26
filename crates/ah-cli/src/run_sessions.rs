@@ -62,7 +62,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_core::db::DatabaseManager;
@@ -96,6 +96,9 @@ pub fn reviewer_child_session_id(run_id: &str, reviewer: &str) -> String {
 /// Handle on the caller's session database, for one review run.
 pub struct RunSessions {
     db: DatabaseManager,
+    /// The database file `db` is open on, so a later handle on the same run
+    /// can be opened on the same file ([`Self::database_path`]).
+    database_path: PathBuf,
     run_id: String,
     /// The reviewers registered as this run's children.
     ///
@@ -140,6 +143,9 @@ pub struct LaunchRunDescriptor<'a> {
     pub agent: Option<AgentSoftware>,
     /// The run's workers, if it has any at registration time.
     pub workers: &'a [String],
+    /// The priority the run's session starts at
+    /// (`specs/Inbox-Prioritization.md`, Session Priority).
+    pub priority: ah_domain_types::SessionPriority,
 }
 
 impl RunSessions {
@@ -176,6 +182,7 @@ impl RunSessions {
         match DatabaseManager::with_path(&url).await {
             Ok(db) => Some(Self {
                 db,
+                database_path: path.clone(),
                 run_id: run_id.to_string(),
                 reviewers: std::sync::Mutex::new(Vec::new()),
             }),
@@ -201,6 +208,7 @@ impl RunSessions {
         match DatabaseManager::with_path(&url).await {
             Ok(db) => Some(Self {
                 db,
+                database_path: path.to_path_buf(),
                 run_id: run_id.to_string(),
                 reviewers: std::sync::Mutex::new(Vec::new()),
             }),
@@ -217,6 +225,24 @@ impl RunSessions {
     #[must_use]
     pub fn run_id(&self) -> &str {
         &self.run_id
+    }
+
+    /// The database file this handle writes.
+    ///
+    /// [`Self::open`] resolves it from the environment (`AH_DAEMON_DB_PATH`,
+    /// `AH_HOME`), which a launch scrubs before it starts its agent
+    /// (`crate::agent::start` `INTERNAL_ENV_VARS`); a handle reopened after
+    /// that must use this path, or it opens another database.
+    #[must_use]
+    pub fn database_path(&self) -> &Path {
+        &self.database_path
+    }
+
+    /// The database this handle writes, for a test that has to put a row in a
+    /// state no registrar writes (an unreadable one).
+    #[cfg(test)]
+    pub(crate) fn database_for_tests(&self) -> &DatabaseManager {
+        &self.db
     }
 
     /// Register the run as a session whose id is the run id.
@@ -240,6 +266,8 @@ impl RunSessions {
             workspace_provider: None,
             agent: Some(agent),
             workers: reviewers,
+            // `ah review` takes no `--priority`; its run starts at the default.
+            priority: ah_domain_types::SessionPriority::default(),
         })
         .await;
     }
@@ -327,6 +355,7 @@ impl RunSessions {
             workspace_path: Some(repo_root.to_string_lossy().to_string()),
             agent_config: agent.and_then(agent_config_json),
             runtime_config: Some(run_runtime_config(descriptor)),
+            priority: descriptor.priority,
             ..blank_record(&self.run_id)
         };
         self.upsert(&record, "the run's parent session").await;
@@ -723,6 +752,16 @@ impl RunSessions {
         }
     }
 
+    /// Mark the run `stopped`: it was stopped from outside (a signal asked the
+    /// process that owns it to terminate) before it could reach an outcome of
+    /// its own — the status `ah session stop` and the daemon's startup sweep
+    /// write for the same fact. Its children are settled first, as for
+    /// [`Self::finish_run`] with released resources.
+    pub async fn stop_run(&self) {
+        self.settle_unfinished_reviewers(true).await;
+        self.set_status(&self.run_id.clone(), "stopped", true).await;
+    }
+
     /// Settle every registered reviewer whose row does not yet tell the truth.
     ///
     /// Reads each child's current status rather than tracking it in memory,
@@ -823,6 +862,19 @@ impl RunSessions {
     /// The run's own session `status`, or `None` when it cannot be read.
     pub async fn run_status(&self) -> Option<String> {
         self.current_status(&self.run_id.clone()).await
+    }
+
+    /// The level stored on the run's own session row: `Ok(None)` when the run
+    /// has no row, an error when the row could not be read.
+    ///
+    /// The two are kept apart, unlike [`Self::current_status`], because a
+    /// caller registers the row when it is absent, and that registration is a
+    /// full upsert: reading a failed lookup as "absent" would overwrite a row
+    /// that exists (`crate::session_priority::settle_unrecorded_launch_priority`).
+    pub async fn run_priority(&self) -> anyhow::Result<Option<ah_domain_types::SessionPriority>> {
+        let tenant = self.session_tenant(&self.run_id).await?;
+        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        Ok(sessions.get(&self.run_id).await?.map(|record| record.priority))
     }
 
     async fn session_tenant(&self, session_id: &str) -> anyhow::Result<TenantContext> {
@@ -1126,6 +1178,8 @@ pub(crate) fn blank_record(id: &str) -> SessionRecord {
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        priority: Default::default(),
+        governing_data_sources: Vec::new(),
     }
 }
 
@@ -1143,6 +1197,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn selected_model_metadata_survives_database_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let log = std::env::temp_dir().join(format!(
@@ -1173,6 +1228,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_metadata_records_git_origin_branch_and_commit() {
         let log_path = std::env::temp_dir().join(format!(
             "launch_metadata_records_git_origin_branch_and_commit-{}.log",
@@ -1267,6 +1323,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_child_id_names_its_run_and_its_role() {
         let id =
             reviewer_child_session_id("6f1e5b0e-0000-4000-8000-000000000001", "security-injection");
@@ -1282,6 +1339,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_child_id_is_a_valid_report_id() {
         // The same character class `ah session report` admits, so a child id is
         // usable everywhere the parent id is.
@@ -1291,6 +1349,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_terminal_outcome_round_trips_through_the_status_column() {
         for outcome in [
             TerminalOutcome::Succeeded,
@@ -1308,6 +1367,7 @@ mod tests {
 
     // Real SQLite and Git: terminal capture must use the persisted session tenant.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn terminal_capture_uses_session_tenant() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path().join("workspace");
@@ -1382,6 +1442,7 @@ mod tests {
     /// @tag ah-cli
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_review_registrar_delegates_to_the_shared_spawn_path() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000002";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
@@ -1485,6 +1546,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/Task-Resource-Management.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_run_cannot_go_terminal_over_a_reviewer_still_claiming_to_run() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000003";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
@@ -1569,6 +1631,7 @@ mod tests {
     /// @tag ah-cli
     /// @spec specs/Communication-Channels.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_cli_run_records_the_cli_as_its_task_origin() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000006";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
@@ -1611,6 +1674,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/Task-Resource-Management.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn settling_the_children_does_not_overwrite_a_verdict_a_reviewer_reported() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000004";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
@@ -1707,6 +1771,7 @@ mod tests {
     /// @spec specs/Agent-Session-Supervision.md
     /// @spec specs/Task-Resource-Management.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_finish_reviewer_transitions_each_child_independently() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000005";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
@@ -1854,6 +1919,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_task_prompt_states_the_scope_without_quoting_the_material() {
         let prompt = review_task_prompt(
             "Codebase review over all tracked files\nTracked files: 4212",
@@ -1862,6 +1928,79 @@ mod tests {
         assert_eq!(
             prompt,
             "ah review: Codebase review over all tracked files (2 reviewers)"
+        );
+    }
+
+    /// `stop_run` marks the run `stopped` with an end time, and settles its
+    /// children first as a run with released resources does: a reviewer still
+    /// `running` becomes `cancelled`, one that reported keeps its verdict.
+    ///
+    /// Real SQLite, read back through a second connection.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag unit
+    /// @spec specs/CLI/server.md#signals-and-exit-status
+    /// @spec specs/Task-Resource-Management.md
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_stop_run_stops_the_run_after_its_children() {
+        let run_id = "6f1e5b0e-0000-4000-8000-0000000000b1";
+        let directory = tempfile::tempdir().expect("a temp dir for the session database");
+        let path = directory.path().join("daemon.sqlite");
+        let runs = RunSessions::with_database_path(&path, run_id)
+            .await
+            .expect("open the session database");
+        let reviewers = vec!["security".to_string(), "idioms".to_string()];
+        let workspace = directory.path().join("checkout");
+        runs.register_run(
+            "stopped from outside",
+            &workspace,
+            AgentSoftware::Claude,
+            &reviewers,
+        )
+        .await;
+        runs.register_reviewers(&reviewers, &workspace, AgentSoftware::Claude).await;
+        runs.finish_reviewer("idioms", TerminalOutcome::Succeeded).await;
+
+        let database =
+            ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("reopen the ledger");
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::new(database.pool(), &tenant);
+        let read = |id: String| {
+            let store = &store;
+            async move {
+                let row = store
+                    .get(&id)
+                    .await
+                    .expect("read a session row")
+                    .unwrap_or_else(|| panic!("{id} must have been registered"));
+                (row.status, row.ended_at)
+            }
+        };
+        let (before, ended_before) = read(run_id.to_string()).await;
+        assert_eq!(
+            (before.as_str(), ended_before),
+            ("running", None),
+            "vacuity: the run is live before it is stopped"
+        );
+        let idioms = read(reviewer_child_session_id(run_id, "idioms")).await.0;
+
+        runs.stop_run().await;
+
+        let (status, ended_at) = read(run_id.to_string()).await;
+        assert_eq!(status, "stopped");
+        assert!(ended_at.is_some(), "a stopped run records when it ended");
+        assert_eq!(
+            read(reviewer_child_session_id(run_id, "security")).await.0,
+            session_status_for(TerminalOutcome::Cancelled),
+            "a reviewer the stopped run never let finish is cancelled"
+        );
+        assert_eq!(
+            read(reviewer_child_session_id(run_id, "idioms")).await.0,
+            idioms,
+            "a reviewer that reported keeps its verdict"
         );
     }
 }

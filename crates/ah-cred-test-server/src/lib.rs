@@ -31,6 +31,7 @@
 //! counterpart verifies against. No secret material is ever written by this
 //! crate.
 
+pub mod browser_usage;
 pub mod claude_login;
 pub mod consent;
 pub mod enrollment;
@@ -150,6 +151,9 @@ pub struct AppState {
     /// The per-provider vendor login fixtures (Credential-Automation M2;
     /// [`crate::vendor`]).
     vendor: Arc<Mutex<crate::vendor::VendorState>>,
+    /// The browser usage-page fixtures (Account Limits Dashboard AL13;
+    /// [`crate::browser_usage`]).
+    browser_usage: Arc<Mutex<crate::browser_usage::BrowserUsageState>>,
 }
 
 impl AppState {
@@ -157,6 +161,9 @@ impl AppState {
         Self {
             consent: Arc::new(Mutex::new(crate::consent::ConsentState::default())),
             vendor: crate::vendor::new_state(),
+            browser_usage: Arc::new(Mutex::new(
+                crate::browser_usage::BrowserUsageState::default(),
+            )),
             inner: Arc::new(Mutex::new(Inner {
                 config,
                 mint_count: 0,
@@ -231,6 +238,14 @@ impl AppState {
         self.with_inference(|inference| inference.calls.clone())
     }
 
+    /// Run a closure with mutable access to the browser usage-page state.
+    pub(crate) fn with_browser_usage<R>(
+        &self,
+        f: impl FnOnce(&mut crate::browser_usage::BrowserUsageState) -> R,
+    ) -> R {
+        f(&mut self.browser_usage.lock().expect("browser usage lock"))
+    }
+
     /// Run a closure with mutable access to the usage fixture state.
     pub(crate) fn with_usage<R>(&self, f: impl FnOnce(&mut crate::usage::UsageState) -> R) -> R {
         let mut inner = self.inner.lock().expect("state lock");
@@ -238,13 +253,36 @@ impl AppState {
     }
 
     /// Script the usage endpoints (`GET /api/oauth/usage`,
-    /// `GET /backend-api/wham/usage`, `POST /v1internal:retrieveUserQuota`)
-    /// and reset their call counts.
+    /// `GET /backend-api/wham/usage`, `POST /v1internal:retrieveUserQuota`,
+    /// `POST /v1internal:loadCodeAssist`) and reset their call counts (the
+    /// token endpoints' counts too) and recorded requests.
     pub fn set_usage_script(&self, script: crate::usage::UsageScript) {
         self.with_usage(|usage| {
             usage.script = script;
             usage.calls.clear();
+            usage.last_headers.clear();
+            usage.last_bodies.clear();
         });
+    }
+
+    /// The body of the last request `fixture` received, for the endpoints
+    /// that take one (the Gemini RPCs): parsed JSON, or a JSON string of the
+    /// raw text when it was not JSON. `None` before its first.
+    pub fn usage_request_body(
+        &self,
+        fixture: crate::usage::UsageFixture,
+    ) -> Option<serde_json::Value> {
+        self.with_usage(|usage| usage.last_bodies.get(fixture.as_str()).cloned())
+    }
+
+    /// The headers of the last request `fixture` received (names, and values
+    /// only of the non-secret client headers,
+    /// [`crate::usage::RECORDED_HEADER_VALUES`]); `None` before its first.
+    pub fn usage_request_headers(
+        &self,
+        fixture: crate::usage::UsageFixture,
+    ) -> Option<Vec<crate::usage::RecordedHeader>> {
+        self.with_usage(|usage| usage.last_headers.get(fixture.as_str()).cloned())
     }
 
     /// How many requests each usage endpoint received, by
@@ -363,6 +401,11 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/chat/completions",
             post(inference::openai_chat_completions),
         )
+        .route("/v1/responses", post(inference::openai_responses))
+        .route(
+            "/backend-api/codex/responses",
+            post(inference::openai_responses),
+        )
         .route("/api/inference/script", post(inference::set_script))
         .route("/api/inference/calls", get(inference::calls))
         // CLI-token consent page + organization-identifying probe (M20 CM3).
@@ -376,9 +419,32 @@ pub fn build_router(state: AppState) -> Router {
         // (Account Limits Dashboard AL8).
         .route("/api/oauth/usage", get(usage::anthropic_usage))
         .route("/backend-api/wham/usage", get(usage::chatgpt_usage))
-        .route("/v1internal:retrieveUserQuota", post(usage::gemini_quota))
+        // GitHub Copilot and OpenRouter (Account Limits Dashboard AL14).
+        .route("/copilot_internal/user", get(usage::copilot_user))
+        .route("/api/v1/key", get(usage::openrouter_key))
+        // The Code Assist RPCs (`/v1internal:<method>`). The router reads a
+        // `:` in a path as the start of a parameter, so one route takes every
+        // `/v1internal…` path and `usage::code_assist_rpc` dispatches on the
+        // method name.
+        .route(
+            "/v1internal:rpc",
+            post(usage::code_assist_rpc).get(usage::code_assist_rpc_get),
+        )
         .route("/api/usage/script", post(usage::set_script))
         .route("/api/usage/calls", get(usage::calls))
+        // The providers' OAuth token endpoints, which only count their calls:
+        // collectors must never refresh (Account Limits Dashboard AL12 and
+        // AL12b).
+        .route("/v1/oauth/token", post(usage::anthropic_oauth_token))
+        .route("/oauth/token", post(usage::openai_oauth_token))
+        .route("/token", post(usage::google_oauth_token))
+        // Copilot's token exchange and GitHub's OAuth token endpoint, which
+        // only count their calls (AL14).
+        .route(
+            "/copilot_internal/v2/token",
+            get(usage::github_copilot_token).post(usage::github_copilot_token),
+        )
+        .route("/login/oauth/access_token", post(usage::github_oauth_token))
         // Soft-credential warm-start probe + login-ceremony witness
         // (Credential-Automation M15 Tier 2a hermetic counterpart).
         .route(
@@ -391,6 +457,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(enrollment::routes())
         // Per-provider vendor login fixtures (Credential-Automation M2).
         .merge(vendor::routes())
+        // Browser usage pages (Account Limits Dashboard AL13).
+        .merge(browser_usage::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             soft_probe::count_login_ceremonies,

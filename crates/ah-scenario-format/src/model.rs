@@ -2068,6 +2068,18 @@ pub struct ErrorData {
     pub message: String,
     pub details: Option<serde_yaml::Value>,
     pub retry_after_seconds: Option<u32>,
+    /// The provider's machine-readable error code (`error.code` on the
+    /// OpenAI wire, e.g. `server_is_overloaded`, `context_length_exceeded`).
+    /// Omitted from the payload when absent.
+    #[serde(default)]
+    pub code: Option<String>,
+    /// Deliver the error inside a `200` stream instead of as an HTTP error
+    /// status. For an OpenAI Responses streaming client this is a
+    /// `response.failed` event that follows whatever output the same
+    /// `llmResponse` scripts before the `error` element (none: the failure
+    /// arrives before any output). Other formats ignore it.
+    #[serde(default)]
+    pub in_stream: bool,
 }
 
 /// Object-based user input entry with relative time offset.

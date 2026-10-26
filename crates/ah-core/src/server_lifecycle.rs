@@ -961,6 +961,7 @@ mod tests {
 
     /// Tests ServerLifecycle default values.
     #[test]
+    #[serial_test::serial(env)]
     fn test_server_lifecycle_defaults() {
         let _lock = ENV_LOCK.lock().expect("env lock");
         let _env = RestPortEnvGuard::set(None);
@@ -971,6 +972,7 @@ mod tests {
 
     /// Tests ServerLifecycle honors AH_REST_PORT when no explicit port is set.
     #[test]
+    #[serial_test::serial(env)]
     fn test_server_lifecycle_uses_rest_port_env() {
         let _lock = ENV_LOCK.lock().expect("env lock");
         let _env = RestPortEnvGuard::set(Some("3104"));
@@ -980,6 +982,7 @@ mod tests {
 
     /// Tests invalid AH_REST_PORT values fall back to the default port.
     #[test]
+    #[serial_test::serial(env)]
     fn test_server_lifecycle_ignores_invalid_rest_port_env() {
         let _lock = ENV_LOCK.lock().expect("env lock");
         let _env = RestPortEnvGuard::set(Some("not-a-port"));
@@ -989,6 +992,7 @@ mod tests {
 
     /// Tests ServerLifecycle with custom port.
     #[test]
+    #[serial_test::serial(env)]
     fn test_server_lifecycle_with_port() {
         let _lock = ENV_LOCK.lock().expect("env lock");
         let _env = RestPortEnvGuard::set(Some("3104"));
@@ -1089,6 +1093,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(env)]
     async fn test_ensure_server_running_uses_healthy_requested_port_without_pid_file() {
         let _lock = ASYNC_ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();

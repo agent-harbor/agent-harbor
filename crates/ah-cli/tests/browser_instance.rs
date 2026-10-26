@@ -1476,9 +1476,16 @@ fn e2e_usage_claude_adapter_returns_window() {
     );
 }
 
+/// Account Limits Dashboard AL12b (closes the 2026-10-21 Gemini quota
+/// issue): the browser usage runtime has no Gemini source. Its former one, a
+/// cookie-authenticated `GET /v1internal:retrieveUserQuota` against the
+/// Gemini origin, is not an API Google serves, and the daemon's
+/// `google_code_assist.retrieve_user_quota` collector makes the real call.
+/// `--service gemini` fails with the typed `USAGE_SOURCE_UNAVAILABLE` and
+/// the fixture origin never sees a request for the quota path.
 #[test]
-fn e2e_usage_gemini_adapter_returns_window() {
-    let env = TestEnv::new("e2e_usage_gemini_adapter_returns_window");
+fn e2e_usage_gemini_adapter_makes_no_quota_request() {
+    let env = TestEnv::new("e2e_usage_gemini_adapter_makes_no_quota_request");
     env.create_profile("default", &["https://gemini.google.com".to_string()]);
     let server = UsageFixtureServer::start(UsageFixtureMode::Normal);
     let script_path = env._tmp.path().join("gemini-adapter-test.ts");
@@ -1505,13 +1512,22 @@ fn e2e_usage_gemini_adapter_returns_window() {
         ],
         &[("AH_BROWSER_USAGE_BASE_URL", server.base_url.as_str())],
     );
-    env.assert_success("gemini usage", &output);
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "gemini usage fails with a typed error"
+    );
     let envelope = env.parse_json_stdout(&output);
-    let usage = &envelope["result"]["payload"];
-    assert_eq!(usage["provider"], "gemini");
-    assert_eq!(usage["messages_used"].as_u64().expect("messages_used"), 7);
-    assert!(usage["window_seconds"].as_u64().unwrap() > 0);
-    assert_eq!(usage["model_breakdown"][0]["model"], "gemini-2.5-pro");
+    assert_eq!(envelope["status"], "error", "envelope: {envelope}");
+    assert_eq!(
+        envelope["error"]["code"], "USAGE_SOURCE_UNAVAILABLE",
+        "envelope: {envelope}"
+    );
+    let requested = server.requested_paths();
+    assert!(
+        requested.iter().all(|path| !path.contains("retrieveUserQuota")),
+        "no request for the quota path: {requested:?}"
+    );
 }
 
 #[test]
@@ -1526,7 +1542,10 @@ fn e2e_usage_adapter_dom_drift_typed_error() {
     )
     .expect("usage script");
 
-    for service in ["claude", "gemini"] {
+    // Gemini has no browser usage source any more (AL12b): only Claude can
+    // drift here.
+    let service = "claude";
+    {
         let output = env.output_env(
             service,
             &[
@@ -1757,12 +1776,16 @@ enum UsageFixtureMode {
 
 struct UsageFixtureServer {
     base_url: String,
+    /// The path of every request received, in order.
+    requested: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl UsageFixtureServer {
     fn start(mode: UsageFixtureMode) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind usage fixture");
         let addr = listener.local_addr().expect("local addr");
+        let requested = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requested.clone();
         thread::spawn(move || {
             for stream in listener.incoming().take(16) {
                 let Ok(mut stream) = stream else {
@@ -1777,6 +1800,9 @@ impl UsageFixtureServer {
                     .next()
                     .and_then(|line| line.split_whitespace().nth(1))
                     .unwrap_or("/");
+                if let Ok(mut log) = log.lock() {
+                    log.push(path.to_string());
+                }
                 let (content_type, body) = match (path, mode) {
                     ("/settings/usage", UsageFixtureMode::Normal) => (
                         "text/html",
@@ -1786,6 +1812,9 @@ impl UsageFixtureServer {
                         "text/html",
                         r#"<!doctype html><title>Usage</title><main data-testid="usage-page">No usage meters here</main>"#,
                     ),
+                    // The retired Gemini browser source's shape (AL12b): kept so
+                    // that a runtime which fetched it again would get an
+                    // answer, and the request log would show it.
                     ("/v1internal:retrieveUserQuota", UsageFixtureMode::Normal) => (
                         "application/json",
                         r#"{"quota":{"messages_used":7,"messages_limit":25,"window_seconds":18000,"window_reset_at":"2026-06-19T12:30:00Z","tier":"ai-pro","model_breakdown":[{"model":"gemini-2.5-pro","messages_used":7,"messages_limit":25,"window_seconds":18000,"window_reset_at":"2026-06-19T12:30:00Z"}]}}"#,
@@ -1809,6 +1838,12 @@ impl UsageFixtureServer {
         });
         Self {
             base_url: format!("http://{addr}"),
+            requested,
         }
+    }
+
+    /// The paths requested so far.
+    fn requested_paths(&self) -> Vec<String> {
+        self.requested.lock().map(|paths| paths.clone()).unwrap_or_default()
     }
 }

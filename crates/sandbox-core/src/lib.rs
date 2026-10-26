@@ -74,6 +74,8 @@ pub struct Sandbox {
     launcher_lifecycle: bool,
     /// See [`Sandbox::with_host_loopback_ports`].
     host_loopback_ports: Vec<u16>,
+    /// See [`Sandbox::with_agent_harbor_daemon_dir`].
+    agent_harbor_daemon_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for Sandbox {
@@ -135,6 +137,7 @@ impl Sandbox {
             mount_namespace_scope: process::MountNamespaceScope::default(),
             launcher_lifecycle: false,
             host_loopback_ports: Vec::new(),
+            agent_harbor_daemon_dir: None,
         }
     }
 
@@ -170,6 +173,7 @@ impl Sandbox {
             mount_namespace_scope: process::MountNamespaceScope::default(),
             launcher_lifecycle: false,
             host_loopback_ports: Vec::new(),
+            agent_harbor_daemon_dir: None,
         }
     }
 
@@ -305,6 +309,13 @@ impl Sandbox {
     /// only these (see [`process::ProcessManager::with_host_loopback_ports`]).
     pub fn with_host_loopback_ports(mut self, ports: Vec<u16>) -> Self {
         self.host_loopback_ports = ports;
+        self
+    }
+
+    /// Name the directory of the Agent Harbor daemon this launch belongs to
+    /// (see [`process::ProcessManager::with_agent_harbor_daemon_dir`]).
+    pub fn with_agent_harbor_daemon_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.agent_harbor_daemon_dir = dir;
         self
     }
 
@@ -517,6 +528,8 @@ impl Sandbox {
         }
         process_manager =
             process_manager.with_host_loopback_ports(self.host_loopback_ports.clone());
+        process_manager =
+            process_manager.with_agent_harbor_daemon_dir(self.agent_harbor_daemon_dir.clone());
 
         // Pass filesystem configuration to the process manager for bind mounts.
         // This is critical for ZFS/Btrfs/Git snapshot providers that create mounts

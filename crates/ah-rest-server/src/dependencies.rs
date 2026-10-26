@@ -106,8 +106,10 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// never deleted (no DELETE). Neither has a sequence. The login-mailbox owner
 /// rows are set up, rotated, updated with their pending login's profile and
 /// revoked by the `/api/v1/login-mailboxes` routes (all four privileges, no
-/// sequence).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
+/// sequence). Imported sessions are registered, read and given new
+/// native-file values by the import route and read by the recording routes
+/// (no DELETE: only their session's deletion cascades to them; no sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 16] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
@@ -119,6 +121,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
     ("image_gc_reconciliation_runs", "SELECT", ""),
+    ("imported_sessions", "INSERT,SELECT,UPDATE", ""),
     (
         "inbound_login_mailbox_owners",
         "DELETE,INSERT,SELECT,UPDATE",
@@ -143,7 +146,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
 /// the open server only (`handlers::llm_proxy`). So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the per-session prompt snapshots
-/// (`20261023000100_session_prompt_snapshots`, Enabled-Practices EP2), which
+/// (`20261025000100_session_prompt_snapshots`, Enabled-Practices EP2), which
 /// the local task executor writes and a hosted deployment does not run. The
 /// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
@@ -4349,10 +4352,15 @@ impl DefaultServerDependencies {
             // `execution_contracts`, `workspaces` or `team_members`.
             .with_admission_database(Arc::clone(&db))
             // SDS5: every locally launched session gets its capability token.
-            .with_session_capabilities(crate::data_auth::SessionCapabilities::new(
-                Arc::clone(&sdk_tokens),
-                config.session_listener_addr,
-            ))
+            // SDS7: its token lists the contract's `data-sources` grant, limited
+            // to the sources the configuration offers to agents.
+            .with_session_capabilities(
+                crate::data_auth::SessionCapabilities::new(
+                    Arc::clone(&sdk_tokens),
+                    config.session_listener_addr,
+                )
+                .with_data_access_policy(config.data_access_policy.clone()),
+            )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
             #[cfg(feature = "test-support")]

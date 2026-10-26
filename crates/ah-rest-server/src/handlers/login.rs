@@ -15,6 +15,7 @@
 //! - POST   /api/v1/tasks/{id}/login-requests      - Create task-linked login request
 //! - GET    /api/v1/login-requests                 - List login requests
 //! - GET    /api/v1/login-requests/{id}            - Get login request details
+//! - GET    /api/v1/login-requests/{id}/enrollment - Enrollment step status (metadata only)
 //! - POST   /api/v1/login-requests/{id}/transition - Complete/withdraw/expire
 
 use crate::error::{ServerError, ServerResult};
@@ -26,10 +27,11 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::{
     CreateLoginRequest, CreateLoginResponse, EnrollFactor, IssuedTokenCapability,
-    KeepSignedInCapability, LoginAutonomy, LoginCapabilitiesResponse, LoginPurpose,
-    LoginRequest as LoginRequestResponse, LoginRequestFilterQuery, LoginRequestLinks,
-    LoginRequestListResponse, LoginStatus as ContractLoginStatus, LoginSurfaceResponse,
-    LoginSurfaceViewerQuery, TransitionLoginRequest, TransitionLoginResponse,
+    KeepSignedInCapability, LoginAutonomy, LoginCapabilitiesResponse, LoginEnrollmentFactorStatus,
+    LoginEnrollmentStatusResponse, LoginPurpose, LoginRequest as LoginRequestResponse,
+    LoginRequestFilterQuery, LoginRequestLinks, LoginRequestListResponse,
+    LoginStatus as ContractLoginStatus, LoginSurfaceResponse, LoginSurfaceViewerQuery,
+    TransitionLoginRequest, TransitionLoginResponse,
 };
 use axum::{
     Extension, Json,
@@ -219,6 +221,17 @@ fn persist_enrollment_intent(record: &LoginRequestRecord, request: &CreateLoginR
         return; // plain session-only login — nothing to enroll
     }
     let dir = ah_credentials::enrollment::default_intent_dir();
+    // The metadata-only progress record the enrollment-status route serves.
+    if let Err(e) = ah_credentials::enrollment_progress::persist_progress(
+        &dir,
+        &ah_credentials::enrollment_progress::EnrollmentProgress::for_intent(&intent),
+    ) {
+        tracing::warn!(
+            request_id = %intent.request_id,
+            error = %e,
+            "failed to persist enrollment progress (non-fatal)"
+        );
+    }
     match ah_credentials::enrollment::persist_intent(&dir, &intent) {
         Ok(_) => tracing::info!(
             request_id = %intent.request_id,
@@ -803,6 +816,94 @@ pub async fn get_login_request(
         .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
 
     Ok(Json(record_to_response(&record)))
+}
+
+/// The enrollment step of a login request: which requested hard credentials
+/// are pending, established or failed, and the command that runs them.
+///
+/// GET /api/v1/login-requests/{id}/enrollment
+///
+/// The ceremonies are deliberately not started from here. They need the
+/// account's Agent Browser Profile, the fleet vault passphrase and a window
+/// the developer sees, which belong to the host the developer is at, not to
+/// this server (which may be remote); see `specs/Hard-Credential-Enrollment-
+/// and-Transfer.md` § 1.5.2. The page shows
+/// `ah credentials enroll --request <id>` and polls this route.
+///
+/// The record is metadata only (factor kinds and states). It is served to the
+/// tenant that raised the request: the request is fetched through the
+/// tenant-scoped store (another tenant gets `404`), and a progress record
+/// naming a different owner is treated as absent.
+pub async fn get_login_enrollment(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(login_id): Path<String>,
+) -> ServerResult<Json<LoginEnrollmentStatusResponse>> {
+    use ah_credentials::enrollment_progress::{
+        EnrollmentFactorKind, EnrollmentProgress, FactorState, load_progress,
+    };
+
+    let id = parse_login_id(&login_id)?;
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant_ctx);
+    store
+        .get(id)
+        .await?
+        .ok_or_else(|| ServerError::LoginNotFound(login_id.clone()))?;
+    let canonical_id = id.0.to_string();
+
+    let dir = ah_credentials::enrollment::default_intent_dir();
+    let progress = match load_progress(&dir, &canonical_id) {
+        Ok(Some(progress)) => Some(progress),
+        // A request raised before progress records existed: derive the
+        // all-pending record from its intent.
+        Ok(None) => load_enrollment_intent(&canonical_id)
+            .as_ref()
+            .map(EnrollmentProgress::for_intent),
+        Err(e) => {
+            tracing::warn!(request_id = %canonical_id, error = %e, "unreadable enrollment progress");
+            None
+        }
+    };
+    let owned = progress.filter(|progress| {
+        progress.owner.is_empty() || progress.owner == tenant_ctx.org_id().as_str()
+    });
+    let Some(progress) = owned else {
+        return Ok(Json(LoginEnrollmentStatusResponse {
+            request_id: canonical_id,
+            state: "none".to_string(),
+            provider: String::new(),
+            command: None,
+            factors: Vec::new(),
+        }));
+    };
+
+    let complete = progress.is_complete();
+    let factors = progress
+        .requested
+        .iter()
+        .map(|kind| LoginEnrollmentFactorStatus {
+            factor: match kind {
+                EnrollmentFactorKind::Passkey => "passkey",
+                EnrollmentFactorKind::Totp => "totp",
+                EnrollmentFactorKind::EmailChannel => "email_channel",
+                EnrollmentFactorKind::SetupToken => "setup_token",
+            }
+            .to_string(),
+            status: match progress.state_of(*kind) {
+                FactorState::Pending => "pending",
+                FactorState::Established => "established",
+                FactorState::Failed => "failed",
+            }
+            .to_string(),
+        })
+        .collect();
+    Ok(Json(LoginEnrollmentStatusResponse {
+        command: (!complete).then(|| format!("ah credentials enroll --request {canonical_id}")),
+        request_id: canonical_id,
+        state: if complete { "complete" } else { "pending" }.to_string(),
+        provider: progress.provider,
+        factors,
+    }))
 }
 
 /// Resolve the login surface a **viewer** should present, decided by the

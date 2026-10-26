@@ -587,6 +587,7 @@ mod tests {
     /// and a provenance with no secret sources arrives empty rather than
     /// fabricated.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_declared_sources_carry_their_scope_and_class() {
         let prov = provenance_with(&[(
             Scope::User,
@@ -619,6 +620,7 @@ mod tests {
     /// A source declared by two scopes is attributed to the **least trusted** of
     /// them, whichever order the history arrives in.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_attribution_takes_the_least_trusted_declaring_scope() {
         let declaration = json!([{ "from-files": ["~/.ssh/id_rsa"] }]);
         for order in [
@@ -649,6 +651,7 @@ mod tests {
     /// a consent question — asserted without a database, because the point is
     /// that the database is never consulted for it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn t_an_untrusted_escaping_source_is_the_floors_verdict() {
         let db = ah_local_db::connection::Database::open_in_memory().await.expect("db");
         let store = HookConsentStore::new(db.pool());
@@ -690,6 +693,7 @@ mod tests {
     /// `drop_unconsented_sources` cuts the source from the declared lists, counts
     /// what it cut, and leaves a consented sibling in the same group alone.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_dropping_cuts_the_source_and_keeps_its_siblings() {
         use ah_config_types::secret_shielding::{SecretShieldMode, SecretSource};
 
@@ -764,7 +768,9 @@ mod tests {
     /// dropped" means the unconsented escaping source survives — a broken
     /// database granting consent to everything.
     #[test]
+    #[serial_test::serial(env)]
     fn t_a_broken_consent_store_yields_missing_not_granted() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // A database path that cannot be opened: a file under a path component
         // that is itself a regular file.
         let dir = tempfile::tempdir().expect("tempdir");
@@ -802,6 +808,7 @@ mod tests {
 
     /// The per-invocation `--shield-from` exemption, and its control.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_a_cli_declared_source_is_exempt_and_a_config_declared_one_is_not() {
         use ah_config_types::secret_shielding::{SecretShieldMode, SecretSource};
 

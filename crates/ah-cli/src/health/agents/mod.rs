@@ -106,12 +106,14 @@ mod tests {
     use super::get_agents_to_check;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn none_supported_agent_skips_agent_probes() {
         let agents = vec!["none".to_string()];
         assert!(get_agents_to_check(Some(&agents)).is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_agent_health_checks_include_grok() {
         let agents = get_agents_to_check(None);
         assert!(
@@ -121,6 +123,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_agent_health_checks_include_agy() {
         let agents = get_agents_to_check(None);
         assert!(

@@ -208,6 +208,12 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.to_account),
             bytes_to_string(&evt.reason)
         )),
+        ApiSessionEvent::PriorityChanged(evt) => agent_chunk(&format!(
+            "[priority] {} -> {} (by {})",
+            evt.from,
+            evt.to,
+            bytes_to_string(&evt.by)
+        )),
     };
 
     SessionNotification {
@@ -729,6 +735,16 @@ pub fn task_event_to_notification(
                 serde_json::to_value(&api).unwrap_or_else(|_| json!({ "type": event.kind() })),
             )
         }
+        CoreSessionEvent::PriorityChanged { from, to, by, ts } => (
+            agent_chunk(&format!("[priority] {from} -> {to} (by {by})")),
+            json!({
+                "type": "priority_changed",
+                "from": from,
+                "to": to,
+                "by": by,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {
@@ -1264,6 +1280,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "type": "link_spans",
             "source": evt.source,
             "spanCount": evt.spans.len(),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::PriorityChanged(evt) => json!({
+            "type": "priority_changed",
+            "from": evt.from,
+            "to": evt.to,
+            "by": bytes_to_string(&evt.by),
             "timestamp": evt.timestamp,
         }),
     }

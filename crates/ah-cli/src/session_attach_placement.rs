@@ -155,6 +155,7 @@ async fn ensure_attachable(
     rest: &RestTargetArgs,
     server: Option<&str>,
     session_id: &str,
+    connect_timeout: std::time::Duration,
 ) -> Result<()> {
     if crate::session_cmd::discover_session_socket(session_id, None).is_ok() {
         return Ok(());
@@ -163,7 +164,8 @@ async fn ensure_attachable(
         Some(server) => {
             let target = rest.client_for_server(server, config)?;
             let origin = target.base_url().as_str().trim_end_matches('/').to_string();
-            if !session_exists_in_fleet(&target, session_id, &origin).await? {
+            let mut backoff = crate::session_attach::FirstConnectBackoff::new(connect_timeout);
+            if !session_exists_in_fleet(&target, session_id, &origin, &mut backoff).await? {
                 bail!("the server at {origin} has no session {session_id}");
             }
         }
@@ -229,7 +231,15 @@ pub async fn attach_placed(
     refuse_credentials_on_the_command_line(args)?;
     let session_id = args.session_id.as_deref().context("--split needs a session id")?;
     let server = attach_server_choice(config, &args.rest);
-    ensure_attachable(config, &args.rest, server.as_deref(), session_id).await?;
+    ensure_attachable(
+        config,
+        &args.rest,
+        server.as_deref(),
+        session_id,
+        args.connect_timeout
+            .unwrap_or(crate::session_attach::DEFAULT_FIRST_CONNECT_DEADLINE),
+    )
+    .await?;
 
     let mux = user_multiplexer(config, args.multiplexer.clone())?;
     let ah = std::env::current_exe().context("resolve this ah binary for the pane")?;
@@ -370,6 +380,7 @@ mod tests {
     /// The pane runs the plain attach addressed at the server the user named,
     /// quoted for a shell, and nothing that could carry a credential.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_pane_runs_the_plain_attach_with_the_server() {
         let command = pane_attach_command(
             Path::new("/opt/ah dir/ah"),
@@ -399,6 +410,7 @@ mod tests {
     /// Without a server the pane resolves the session locally, as this
     /// terminal would have.
     #[test]
+    #[serial_test::parallel(env)]
     fn without_a_server_the_pane_attaches_locally() {
         let command = pane_attach_command(Path::new("/bin/ah"), None, false, None, "s-1");
         assert_eq!(command, "/bin/ah session attach -- s-1");
@@ -406,6 +418,7 @@ mod tests {
 
     /// A hostile session id stays one argument.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_hostile_session_id_is_one_argument() {
         let command = pane_attach_command(Path::new("/bin/ah"), None, false, None, "x; rm -rf ~ #");
         let argv = shell_words::split(&command).expect("valid");
@@ -413,6 +426,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn split_spellings_map_onto_split_modes() {
         assert_eq!(SplitMode::from(AttachSplit::None), SplitMode::None);
         assert_eq!(
@@ -440,6 +454,7 @@ mod tests {
     /// An explicit credential or share token is refused rather than dropped
     /// silently or put on the pane's command line.
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_credentials_are_refused() {
         for extra in [
             &["--split", "none", "--api-key", "k", "s-1"][..],
@@ -459,6 +474,7 @@ mod tests {
     /// otherwise, `--executor` only with `--running`, `--title` only with a
     /// single placement.
     #[test]
+    #[serial_test::parallel(env)]
     fn flags_parse_as_specified() {
         use clap::Parser;
         #[derive(clap::Parser)]

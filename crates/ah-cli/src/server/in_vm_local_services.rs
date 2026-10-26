@@ -268,6 +268,11 @@ pub struct InVmLocalServices {
     /// ([`crate::server::executor_workspace`]). Shared by every clone, so the
     /// compare-and-set of a write holds across the connection's streams.
     pub workspace: Arc<crate::server::executor_workspace::ExecutorWorkspaceState>,
+    /// Runs task operations' pinned programs (`ExecuteOperation`) when this
+    /// executor offers them (`operations.program`); `None` refuses them as
+    /// `not_implemented`, and such an executor never advertises the
+    /// capability.
+    pub operation_runner: Option<Arc<crate::server::operation_runner::OperationRunner>>,
 }
 
 impl std::fmt::Debug for InVmLocalServices {
@@ -439,6 +444,16 @@ impl InVmLocalServices {
 
     pub fn with_vm_id(mut self, vm_id: String) -> Self {
         self.vm_id = Some(vm_id);
+        self
+    }
+
+    /// Run task operations' pinned programs with `runner`
+    /// (`ExecuteOperation`, `CancelOperation`).
+    pub fn with_operation_runner(
+        mut self,
+        runner: Arc<crate::server::operation_runner::OperationRunner>,
+    ) -> Self {
+        self.operation_runner = Some(runner);
         self
     }
 
@@ -4352,7 +4367,8 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::LoginRequired(_)
         | RestSessionEvent::SessionWaitingForRateLimitReset(_)
         | RestSessionEvent::SessionRateLimitWaitCompleted(_)
-        | RestSessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::SessionAccountSwitched(_)
+        | RestSessionEvent::PriorityChanged(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
@@ -4383,6 +4399,30 @@ impl LocalServices for InVmLocalServices {
             op,
         )
         .await
+    }
+
+    async fn execute_operation(
+        &self,
+        request: ah_executor_control_proto::OperationExecutionRequest,
+    ) -> Result<ah_executor_control_proto::OperationExitPayload, PullRpcError> {
+        match self.operation_runner.as_ref() {
+            Some(runner) => runner.execute(request).await,
+            None => Err(PullRpcError::not_implemented(
+                "execute_operation: this executor does not run operation programs",
+            )),
+        }
+    }
+
+    async fn cancel_operation(&self, session_id: &str) -> Result<(), PullRpcError> {
+        match self.operation_runner.as_ref() {
+            Some(runner) => {
+                runner.cancel(session_id);
+                Ok(())
+            }
+            None => Err(PullRpcError::not_implemented(
+                "cancel_operation: this executor does not run operation programs",
+            )),
+        }
     }
 
     async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
@@ -6690,6 +6730,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: Some(tracker.clone()),
+        collection_mode: None,
     };
 
     let proxy = TlsMitmProxy::bind(config).await.context("SC21 A1: bind TlsMitmProxy")?;
@@ -7610,6 +7651,7 @@ mod tests {
     /// A hosted `manager-harness` task placed on this executor runs the harness
     /// against the hosted API with the credentials its command carried.
     #[test]
+    #[serial_test::parallel(env)]
     fn manager_harness_launch_runs_the_harness_against_the_hosted_api() {
         let log = create_test_log("manager-harness-launch");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7662,6 +7704,7 @@ mod tests {
     /// Without its API, its token, its task or an installed script, nothing is
     /// spawned, and the refusal names what is missing.
     #[test]
+    #[serial_test::parallel(env)]
     fn manager_harness_launch_refuses_an_incomplete_command() {
         let dir = tempfile::tempdir().expect("tempdir");
         let script = dir.path().join("cli.js");
@@ -7814,6 +7857,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn final_ahr_upload_skips_records_already_sent_by_live_tailer() {
         let log_path = create_test_log("final_ahr_upload_skips_live_prefix");
         let sink = RecordingAhrSink::default();
@@ -7868,6 +7912,7 @@ mod tests {
     ///
     /// Pure-function helpers are still unit-testable.
     #[test]
+    #[serial_test::parallel(env)]
     fn resolves_agent_binary_basename() {
         let resolved = resolve_agent_binary("codex");
         // Either /usr/local/bin/codex (when present in the sandbox)
@@ -7876,6 +7921,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_native_session_watch_root_uses_actual_agent_home() {
         let root = vm_native_session_watch_root(Path::new("/home/agent"), AgentSoftware::Claude)
             .expect("Claude should have a VM native session root");
@@ -7888,6 +7934,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_native_session_watch_root_supports_grok_managed_home() {
         let log_path = create_test_log("vm_native_session_watch_root_supports_grok_managed_home");
         let root = vm_native_session_watch_root(Path::new("/home/agent"), AgentSoftware::Grok)
@@ -7903,7 +7950,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn vm_copilot_monitoring_uses_real_roots_and_exact_events_file() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = create_test_log("vm_copilot_monitoring_roots-and-file-filter");
         let home = tempfile::tempdir().expect("temp guest home");
         let ah_home = tempfile::tempdir().expect("temp guest AH_HOME");
@@ -7978,7 +8027,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn vm_native_session_watch_root_supports_antigravity_managed_and_explicit_homes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = create_test_log(
             "vm_native_session_watch_root_supports_antigravity_managed_and_explicit_homes",
         );
@@ -8035,6 +8086,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_antigravity_discovery_requires_workspace_history_proof() {
         let log_path = create_test_log("vm_antigravity_discovery_requires_workspace_history_proof");
         let temp = tempfile::tempdir().expect("temp AntiGravity discovery fixture");
@@ -8207,6 +8259,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_antigravity_session_file_accepts_both_transcripts_in_the_brain_layout() {
         let log_path = create_test_log(
             "vm_antigravity_session_file_accepts_both_transcripts_in_the_brain_layout",
@@ -8246,6 +8299,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_antigravity_discovery_prefers_full_transcript_and_falls_back_to_lossy() {
         use ah_agents::agy_session::source::{TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME};
 
@@ -8316,6 +8370,7 @@ mod tests {
     /// the events come from the full transcript only, or from the pinned
     /// lossy one when the live phase already forwarded it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_antigravity_snapshot_replay_uploads_one_transcript_per_conversation() {
         use ah_agents::agy_session::source::{TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME};
         use ah_agents::session_watchers::SessionEntryType;
@@ -8397,6 +8452,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_snapshot_command_forwards_pinned_paths() {
         let log_path = create_test_log("native_session_snapshot_command_forwards_pinned_paths");
         // The second path looks like a flag: it must still round-trip as a
@@ -8447,7 +8503,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn vm_native_session_watch_root_for_ah_codex_uses_managed_codex_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path =
             create_test_log("vm_native_session_watch_root_for_ah_codex_uses_managed_home");
         let home = tempfile::tempdir().expect("temp home");
@@ -8481,7 +8539,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn vm_native_session_watch_root_for_raw_codex_honors_codex_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path =
             create_test_log("vm_native_session_watch_root_for_raw_codex_honors_codex_home");
         let home = tempfile::tempdir().expect("temp home");
@@ -8511,7 +8571,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn vm_native_session_watch_root_for_ah_codex_host_mode_honors_codex_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = create_test_log(
             "vm_native_session_watch_root_for_ah_codex_host_mode_honors_codex_home",
         );
@@ -8550,6 +8612,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_events_command_wraps_reader_as_agent() {
         let _log = create_test_log("native-session-events-drop-privs-command");
         let session_root = Path::new("/home/agent/.claude/projects");
@@ -8614,6 +8677,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_upload_guard_drop_aborts_worker_task_and_signals_stop() {
         let log_path =
             create_test_log("native_session_upload_guard_drop_aborts_worker_task_and_signals_stop");
@@ -8661,6 +8725,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn native_session_upload_guard_stop_waits_for_final_replay_worker() {
         let log_path =
             create_test_log("native_session_upload_guard_stop_waits_for_final_replay_worker");
@@ -8731,6 +8796,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn live_ahr_upload_guard_drop_aborts_worker_task_and_signals_stop() {
         let log_path =
             create_test_log("live_ahr_upload_guard_drop_aborts_worker_task_and_signals_stop");
@@ -8780,6 +8846,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     async fn native_session_events_child_kill_on_drop_kills_os_process() {
         let log_path = create_test_log("native_session_events_child_kill_on_drop_kills_os_process");
@@ -8815,6 +8882,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn native_session_root_waits_past_slow_first_agent_write() {
         let log_path = create_test_log("native_session_root_waits_past_slow_first_agent_write");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -8855,6 +8923,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_final_replay_uploads_existing_unseen_entries() {
         use ah_agents::session_watchers::SessionEntryType;
 
@@ -8950,6 +9019,7 @@ mod tests {
     /// every time; one that stops the watcher at the end of its input and
     /// drains the channel until it closes keeps the record.
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn native_session_final_replay_delivers_records_released_at_stop() {
         use ah_agents::session_watchers::SessionEntryType;
 
@@ -9028,6 +9098,7 @@ mod tests {
     /// record, not only by the record's offset, and a second replay over the
     /// same seen set delivers nothing again.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_replay_delivers_every_event_of_a_multi_block_record() {
         use ah_agents::session_watchers::SessionEntryType;
 
@@ -9137,6 +9208,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_replay_skips_stale_codex_rollouts_before_upload_cutoff() {
         use ah_agents::session_watchers::SessionEntryType;
 
@@ -9246,6 +9318,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_replay_pins_matching_opencode_sqlite_session() {
         let log_path = create_test_log("native_session_replay_pins_opencode_sqlite_session");
         let temp = tempfile::tempdir().expect("create OpenCode replay root");
@@ -9426,6 +9499,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_replay_waits_until_delayed_watcher_is_caught_up() {
         let log_path = create_test_log("native_session_replay_waits_for_caught_up");
         let temp = tempfile::tempdir().expect("create delayed replay fixture");
@@ -9490,6 +9564,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_replay_accepts_grok_uuid_v7_and_rejects_unproven_path() {
         let log_path = create_test_log("native_session_replay_filters_grok_session_identity");
         let temp = tempfile::tempdir().expect("create Grok replay root");
@@ -9620,6 +9695,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_replay_filters_codex_rollouts_by_expected_cwd() {
         use ah_agents::session_watchers::SessionEntryType;
 
@@ -9729,6 +9805,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn native_session_event_snapshot_lines_include_path_and_event() {
         use ah_agents::session_watchers::SessionEntryType;
 
@@ -9805,6 +9882,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_file_event_encodes_reconstructable_ahr_payload() {
         use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
         use ah_core::observed_events::AgentType;
@@ -9846,6 +9924,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_tool_result_payload_is_bounded_before_ahr_upload() {
         use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
         use ah_core::observed_events::AgentType;
@@ -9899,6 +9978,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_vm_upload_correlates_antigravity_tool_identity() {
         use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
         use ah_core::observed_events::AgentType;
@@ -9978,6 +10058,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_file_metadata_is_not_uploaded_as_rest_events() {
         use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
         use ah_core::observed_events::AgentType;
@@ -10017,6 +10098,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_agent_args_codex_disables_inner_sandbox() {
         let plan = build_agent_arg_plan("codex", None, Some("hello"), true);
         assert_eq!(
@@ -10034,6 +10116,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_agent_args_codex_with_model() {
         let plan = build_agent_arg_plan("/usr/local/bin/codex", Some("gpt-5"), Some("hi"), true);
         assert_eq!(
@@ -10052,6 +10135,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_agent_args_claude_non_interactive_uses_print_and_stdin_prompt() {
         let plan = build_agent_arg_plan("claude", None, Some("hello"), true);
         assert_eq!(
@@ -10063,6 +10147,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_agent_args_gemini_non_interactive_uses_stdin_prompt() {
         let plan = build_agent_arg_plan("gemini", Some("gemini-2.5-pro"), Some("hello"), true);
         assert_eq!(
@@ -10074,6 +10159,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_acp_client_arg_plan_runs_acp_command_through_bridge() {
         let log_path = create_test_log("build-acp-client-arg-plan");
         let session_home = PathBuf::from("/home/agent");
@@ -10118,6 +10204,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_agent_cmd_is_rejected_for_non_acp_agent_requests() {
         let log_path = create_test_log("acp-agent-cmd-non-acp-rejected");
         let request = ExecuteAgentRequest {
@@ -10151,6 +10238,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_non_interactive_launch_env_trusts_workspace() {
         let mut env = vec![
             (
@@ -10179,6 +10267,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_env_overrides_leave_interactive_and_other_agents_unchanged() {
         let mut interactive = Vec::new();
         apply_agent_launch_env_overrides(&mut interactive, "gemini", false);
@@ -10196,6 +10285,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_agent_args_other_dash_prefixed_prompt_inserts_sentinel() {
         let plan = build_agent_arg_plan("goose", None, Some("-not-a-flag"), true);
         assert_eq!(plan.args, vec!["--", "-not-a-flag"]);
@@ -10203,6 +10293,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wrap_agent_command_with_prompt_stdin_keeps_prompt_out_of_argv() {
         let (program, args) = wrap_agent_command_with_prompt_stdin(
             "claude".to_string(),
@@ -10223,6 +10314,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn read_regular_file_no_follow_reads_workspace_regular_file() {
         let log_path = create_test_log("read_regular_file_no_follow_reads_workspace_regular_file");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -10246,6 +10338,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn read_workspace_file_helper_payload_reads_regular_file() {
         let log_path = create_test_log("read_workspace_file_helper_payload_reads_regular_file");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -10273,6 +10366,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn read_regular_file_no_follow_rejects_leaf_symlink() {
         let log_path = create_test_log("read_regular_file_no_follow_rejects_leaf_symlink");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -10296,6 +10390,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn read_workspace_file_helper_payload_rejects_leaf_symlink() {
         let log_path = create_test_log("read_workspace_file_helper_payload_rejects_symlink");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -10320,6 +10415,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_blocks_leaf_symlink_on_portable_helper() {
         let log_path =
             create_test_log("reject_symlinks_in_workspace_path_blocks_leaf_symlink_on_portable");
@@ -10345,6 +10441,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_blocks_intermediate_symlink_on_portable_helper() {
         let log_path = create_test_log(
             "reject_symlinks_in_workspace_path_blocks_intermediate_symlink_on_portable",
@@ -10372,6 +10469,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_accepts_plain_relative_file_for_portable_helper() {
         let log_path =
             create_test_log("reject_symlinks_in_workspace_path_accepts_plain_relative_file");
@@ -10390,6 +10488,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_rejects_traversal_components_on_portable_helper() {
         let log_path =
             create_test_log("reject_symlinks_in_workspace_path_rejects_traversal_components");
@@ -10406,6 +10505,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nix_develop_wrapper_uses_project_shell_for_flake_workspace() {
         let workspace = tempfile::tempdir().expect("temp workspace");
         std::fs::write(workspace.path().join("flake.nix"), "{}").expect("write flake marker");
@@ -10438,6 +10538,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nix_develop_wrapper_prefers_cached_devshell_exec() {
         let workspace = tempfile::tempdir().expect("temp workspace");
         std::fs::write(workspace.path().join("flake.nix"), "{}").expect("write flake marker");
@@ -10466,6 +10567,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_agent_detection_sees_agent_inside_cached_devshell_prompt_wrapper() {
         let _log = create_test_log(
             "native_session_agent_detection_sees_agent_inside_cached_devshell_prompt_wrapper",
@@ -10501,6 +10603,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_session_agent_detection_sees_gemini_inside_cached_devshell_prompt_wrapper() {
         let _log = create_test_log(
             "native_session_agent_detection_sees_gemini_inside_cached_devshell_prompt_wrapper",
@@ -10536,6 +10639,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cached_devshell_env_marks_shell_active_for_nested_just() {
         let mut env = vec![
             ("PATH".to_string(), "/usr/local/bin:/usr/bin".to_string()),
@@ -10569,6 +10673,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_runtime_path_includes_nixos_bash_locations_before_existing_path() {
         let path = agent_runtime_path_env(Some("/custom/bin:/usr/bin"));
 
@@ -10596,6 +10701,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nix_develop_wrapper_respects_disable_flag() {
         let workspace = tempfile::tempdir().expect("temp workspace");
         std::fs::write(workspace.path().join("flake.nix"), "{}").expect("write flake marker");
@@ -10618,6 +10724,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nix_develop_wrapper_always_uses_cached_shell_without_flake_marker() {
         let workspace = tempfile::tempdir().expect("temp workspace");
 
@@ -10646,6 +10753,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn execute_agent_nonzero_exit_returns_captured_pty_tail() {
         let log_path = create_test_log("execute-agent-nonzero-pty-tail");
         let script_dir = tempfile::tempdir().expect("temp dir should be created");
@@ -10692,6 +10800,7 @@ mod tests {
     /// a link to one, or a directory outside the roots this executor serves
     /// is refused before anything is prepared or spawned in it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn execute_agent_refuses_a_cwd_the_executor_does_not_serve() {
         let log_path = create_test_log("execute-agent-refuses-unserved-cwd");
         let outer = tempfile::tempdir().expect("outer");
@@ -10779,6 +10888,7 @@ touch '{}'
     /// as that account the agent could read the daemon's SVID key by absolute
     /// path (`specs/Executor-Enrollment.md` §2.3.3).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn execute_agent_refuses_a_session_user_that_is_the_daemons_own_account() {
         let log_path = create_test_log("execute-agent-refuses-daemon-account");
         let outer = tempfile::tempdir().expect("outer");
@@ -10849,6 +10959,7 @@ touch '{}'
     /// defined error, and nothing runs (`specs/Executor-Enrollment.md` §2.3.3):
     /// it used to run the agent as itself.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn execute_agent_refuses_when_only_the_daemons_own_identity_resolves() {
         let log_path = create_test_log("execute-agent-refuses-without-a-session-identity");
         #[cfg(unix)]
@@ -10930,6 +11041,7 @@ touch '{}'
     /// whichever one the decision named: the built-in `agent` or a configured
     /// one alike.
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_privilege_wrapper_follows_the_daemons_account() {
         use session_identity::UnixDaemonAccount;
         for (name, home) in [("agent", "/home/agent"), ("alice", "/home/alice")] {
@@ -10959,6 +11071,7 @@ touch '{}'
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn sudo_ah_binary_selection_prefers_project_override() {
         let _log = create_test_log("sudo-ah-binary-selection");
         let dir = tempfile::TempDir::new().expect("temp dir should be created");
@@ -10980,6 +11093,7 @@ touch '{}'
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn sudo_binary_selection_prefers_nixos_setuid_wrapper() {
         let _log = create_test_log("sudo-binary-selection");
         let dir = tempfile::TempDir::new().expect("temp dir should be created");
@@ -11001,6 +11115,7 @@ touch '{}'
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn sudo_drop_privs_command_uses_resolved_sudo_path() {
         let _log = create_test_log("sudo-drop-privs-command");
         let home = PathBuf::from("/home/agent");
@@ -11033,6 +11148,7 @@ touch '{}'
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn drop_privs_exec_command_args_include_logged_cwd_variant() {
         let _log = create_test_log("drop-privs-command-args-cwd");
         let home = PathBuf::from("/home/agent");
@@ -11066,6 +11182,7 @@ touch '{}'
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn credential_relative_path_validation_rejects_home_escape() {
         let _log = create_test_log("credential-relative-path-validation");
         assert_eq!(
@@ -11081,6 +11198,7 @@ touch '{}'
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn install_remote_credential_files_writes_under_agent_home() {
         let _log = create_test_log("install-remote-credential-files");
         let home = tempfile::TempDir::new().expect("temp HOME should be created");
@@ -11120,6 +11238,7 @@ touch '{}'
     /// skill/MCP artifact into the agent HOME — genuinely exercising the
     /// remote-materialize function against a temp "remote" HOME (no mocks).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn install_remote_extras_bundle_materializes_delivered_extra_under_home() {
         use crate::agent::extras_launch::{ExtraStore, resolve_launch_extras};
         use crate::agent::extras_remote::{build_remote_extras_bundle, encode_bundle};
@@ -11181,6 +11300,7 @@ touch '{}'
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pick_recordings_dir_falls_back_to_tmp() {
         let dir = pick_recordings_dir("test-session-sc8");
         assert!(dir.exists());
@@ -11198,6 +11318,7 @@ touch '{}'
     /// wiring that (together with the recorder's channel handling) makes the
     /// in-VM moment index non-empty and FS-correlated.
     #[test]
+    #[serial_test::parallel(env)]
     fn agentharborfs_snapshot_trigger_emits_correlated_terminal_moment() {
         use ah_fs_snapshots_traits::{Result as FsResult, SnapshotRef};
 
@@ -11305,6 +11426,7 @@ touch '{}'
     /// `RecSnapshot`, fs id encoded in the label) and asserts the delegated
     /// moment-index RPC returns the correlated moment.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn m15_dispatch_renders_recording_rpcs_from_in_vm_events_ahr() {
         use crate::server::pull_rpc_dispatcher::dispatch;
         use ah_executor_control_proto::{PullRpcRequest, PullRpcResponse};
@@ -11526,6 +11648,7 @@ touch '{}'
     /// resulting path stays under the recordings root even if a caller
     /// bypasses the RPC boundary guard.
     #[test]
+    #[serial_test::parallel(env)]
     fn pick_recordings_dir_blocks_session_id_traversal_attack() {
         let log_path = create_test_log("pick-recordings-dir-traversal");
         let write_log = |line: &str| {
@@ -11593,6 +11716,7 @@ touch '{}'
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn is_safe_session_id_component_rejects_traversal_shapes() {
         // Traversal / escape shapes.
         assert!(!is_safe_session_id_component(""));
@@ -11621,6 +11745,7 @@ touch '{}'
     /// later — the test just confirms the allocator returns something
     /// usable instead of the `127.0.0.1:0` placeholder.
     #[test]
+    #[serial_test::parallel(env)]
     fn allocate_mitm_proxy_addr_returns_loopback_with_assigned_port() {
         let addr = allocate_mitm_proxy_addr();
         assert_eq!(addr.ip().to_string(), "127.0.0.1");
@@ -11632,6 +11757,7 @@ touch '{}'
     /// returns the canonical path. Test asserts the negative case
     /// doesn't panic.
     #[test]
+    #[serial_test::parallel(env)]
     fn probe_trace_shim_does_not_panic() {
         let _ = probe_trace_shim();
     }
@@ -11640,6 +11766,7 @@ touch '{}'
     /// `/usr/local/share/ah-mitm/ca.pem` it returns `NotConfigured`; on
     /// a baked image it audits the trust store. Only a panic is a bug.
     #[test]
+    #[serial_test::parallel(env)]
     fn probe_mitm_ca_does_not_panic() {
         let decision = probe_mitm_ca();
         if let MitmActivationDecision::Activate { ca_cert } = decision {
@@ -11657,6 +11784,7 @@ touch '{}'
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn audit_mitm_ca_activates_when_trust_store_holds_pinned_ca() {
         let dir = tempfile::tempdir().unwrap();
         let der = b"synthetic-ah-mitm-ca-der-bytes";
@@ -11681,6 +11809,7 @@ touch '{}'
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn audit_mitm_ca_not_configured_when_no_ca_baked() {
         let dir = tempfile::tempdir().unwrap();
         let ca_pem = dir.path().join("ca.pem"); // absent
@@ -11693,6 +11822,7 @@ touch '{}'
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn audit_mitm_ca_fails_closed_on_missing_fingerprint() {
         let dir = tempfile::tempdir().unwrap();
         let der = b"der";
@@ -11708,6 +11838,7 @@ touch '{}'
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn audit_mitm_ca_fails_closed_on_missing_system_bundle() {
         let dir = tempfile::tempdir().unwrap();
         let der = b"der";
@@ -11724,6 +11855,7 @@ touch '{}'
 
     // SC29 (AF 5.2): unified-diff → per-file structured entries.
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_unified_diff_files_classifies_add_modify_delete_rename_binary() {
         let diff = "\
 diff --git a/added.txt b/added.txt
@@ -11794,11 +11926,13 @@ Binary files a/logo.png and b/logo.png differ
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_unified_diff_files_empty_for_empty_diff() {
         assert!(parse_unified_diff_files("").is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn audit_mitm_ca_fails_closed_on_fingerprint_mismatch() {
         let dir = tempfile::tempdir().unwrap();
         let ca_pem = dir.path().join("ca.pem");
@@ -11820,6 +11954,7 @@ Binary files a/logo.png and b/logo.png differ
     /// through that helper produces a localhost-pointing provider env
     /// map.
     #[test]
+    #[serial_test::parallel(env)]
     fn allocate_addr_feeds_recorder_proxy_env_helper() {
         let addr = allocate_mitm_proxy_addr();
         let env = ah_recorder::passthrough_recorder::default_mitm_proxy_env(addr);
@@ -11831,6 +11966,7 @@ Binary files a/logo.png and b/logo.png differ
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn summarize_unified_diff_counts_files_and_line_deltas() {
         let diff = "\
 diff --git a/x b/x
@@ -11860,6 +11996,7 @@ diff --git a/y b/y
     /// mention both the path and the new content; `files_changed`
     /// must be 1.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_diff_reports_changes_against_session_cwd() {
         // Skip the test when git isn't on PATH — the in-VM image ships
         // git, but dev sandboxes may not.
@@ -11929,6 +12066,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_diff_reports_untracked_files_without_touching_index() {
         let (_keep, cwd) = make_repo().expect("git must be available for in-VM diff tests");
         let new_rel = "tests/untracked_regression.rs";
@@ -11981,6 +12119,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_diff_uses_external_index_when_git_dir_is_readonly() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -12043,6 +12182,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_diff_seeds_external_index_when_real_index_is_unreadable() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -12097,6 +12237,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn dropped_git_user_scratch_dir_is_writable_without_listing() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -12119,6 +12260,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn dropped_git_user_copied_index_is_readable_in_non_listable_scratch_dir() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -12163,6 +12305,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_diff_reports_git_failure_instead_of_empty_payload() {
         let _log = create_test_log("get-session-diff-git-failure");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -12189,6 +12332,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn timed_git_inspection_command_kills_process_group() {
         let log = create_test_log("git-inspection-timeout-kills-process-group");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -12222,6 +12366,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn git_command_for_workspace_allows_dubious_owner_sessions() {
         let _log = create_test_log("git-command-safe-directory");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -12263,6 +12408,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn git_command_for_workspace_wraps_vm_workspace_inspection_as_agent() {
         let _log = create_test_log("git-command-drop-privs-wrapper");
         let cwd = PathBuf::from("/home/agent/agent-harbor");
@@ -12320,6 +12466,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc33_collect_agent_output_files_rejects_symlink_escape() {
         use std::os::unix::fs::symlink;
 
@@ -12350,6 +12497,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn sc33_collect_output_files_drop_privs_command_keeps_cwd_in_child() {
         let _log = create_test_log("sc33-collect-output-drop-privs-command");
         let cwd = PathBuf::from("/home/agent/agent-harbor");
@@ -12403,6 +12551,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn session_file_read_drop_privs_command_keeps_cwd_in_child() {
         let _log = create_test_log("session-file-read-drop-privs-command");
         let cwd = PathBuf::from("/home/agent/agent-harbor");
@@ -12494,6 +12643,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_list_branches_enumerates_local_heads() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -12519,6 +12669,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_branch_status_reports_head_and_dirty() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -12534,6 +12685,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_read_branch_file_returns_contents_at_head() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -12549,6 +12701,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_write_branch_file_commits_on_branch() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -12571,6 +12724,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_write_branch_file_rejects_parent_traversal_without_writing() {
         let Some((keep, cwd)) = make_repo() else {
             return;
@@ -12591,6 +12745,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_write_branch_file_rejects_symlink_parent_without_writing_outside() {
         let Some((keep, cwd)) = make_repo() else {
             return;
@@ -12614,6 +12769,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_branch_diff_compares_against_base() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -12636,6 +12792,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_get_session_diff_path_scopes_to_one_path() {
         let Some((_keep, cwd)) = make_repo() else {
             return;
@@ -12672,6 +12829,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_get_session_diff_path_reports_untracked_file_without_touching_index() {
         let (_keep, cwd) = make_repo().expect("git must be available for in-VM diff tests");
         let services = InVmLocalServices::default();
@@ -12719,6 +12877,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_get_session_diff_path_reports_git_failure_instead_of_empty_payload() {
         let _log = create_test_log("get-session-diff-path-git-failure");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -12744,6 +12903,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_get_session_logs_empty_when_no_recording() {
         let services = InVmLocalServices::default();
         let session_id = "vm-session-sc21-nope";
@@ -12770,6 +12930,7 @@ diff --git a/y b/y
     /// contract: shim → server → AHR → host upload.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc21_cmdtrace_server_writes_file_write_to_sidecar_ahr() {
         use ah_command_trace_proto::{FileWrite, Request, encode_ssz};
         use ah_recorder::format::{EVENT_TAG_FILE_MODIFICATION, Record};
@@ -12844,6 +13005,7 @@ diff --git a/y b/y
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_trace_guard_drop_aborts_server_and_removes_socket() {
         let log_path = create_test_log("command_trace_guard_drop_aborts_server_and_removes_socket");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -12877,6 +13039,7 @@ diff --git a/y b/y
     /// the base-URL-only providers it always captured; nothing the old
     /// hard-coded list routed is lost, and no forward-only host is added.
     #[test]
+    #[serial_test::parallel(env)]
     fn in_vm_capture_route_hosts_follow_shared_provider_table() {
         let hosts = super::in_vm_capture_route_hosts();
         let shared = ah_domain_types::remote_proxy_provider_hosts();
@@ -12924,6 +13087,7 @@ diff --git a/y b/y
     /// listener, returns a handle, and (on shutdown) cleans up the
     /// per-session CA dir.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn spawn_session_mitm_proxy_binds_and_cleans_up() {
         let tmp = tempfile::tempdir().expect("recordings dir");
         let session_id = "spawn-mitm-smoke";
@@ -12972,6 +13136,7 @@ diff --git a/y b/y
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn mitm_proxy_handle_drop_removes_per_session_ca_dir() {
         let tmp = tempfile::tempdir().expect("recordings dir");
         let session_id = "spawn-mitm-drop-cleanup";
@@ -13003,6 +13168,7 @@ diff --git a/y b/y
     /// Anything else (git, disable, unknown) returns `None` so the
     /// caller falls back to the SC21-D3 git path.
     #[test]
+    #[serial_test::parallel(env)]
     fn sc31_parse_agentharborfs_request_recognises_canonical_values() {
         let cases = [
             ("auto", Some(AgentHarborFsMode::Interpose)),
@@ -13037,6 +13203,7 @@ diff --git a/y b/y
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    #[serial_test::parallel(env)]
     fn sc31_prepend_launch_path_value_deduplicates_preload_entries() {
         let shim = Path::new("/usr/local/lib/libagentharborfs_interpose.so");
         let merged = super::prepend_launch_path_value(
@@ -13053,6 +13220,7 @@ diff --git a/y b/y
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sc31_upsert_launch_env_overwrites_existing_value() {
         let mut env = vec![
             ("AGENTHARBORFS_BRANCH_ID".to_string(), "old".to_string()),
@@ -13069,6 +13237,7 @@ diff --git a/y b/y
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_git_identity_env_sets_defaults_without_overriding_launch_env() {
         let mut env = vec![(
             "GIT_AUTHOR_NAME".to_string(),
@@ -13107,6 +13276,7 @@ diff --git a/y b/y
     /// `exec_path` (so `git_diff` / `read_branch_file` etc. read the
     /// CoW upper layer) instead of falling back to `default_cwd`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc31_resolve_branch_cwd_prefers_agentharborfs_session_exec_path() {
         use ah_fs_snapshots_traits::{PreparedWorkspace, SnapshotProviderKind, WorkingCopyMode};
 
@@ -13149,6 +13319,7 @@ diff --git a/y b/y
     /// AgentHarborFS handle is dropped leaves stale file/diff state in a long-lived
     /// in-VM daemon.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc31_release_session_workspace_state_removes_agentharborfs_and_workdir() {
         let services = InVmLocalServices::default();
         let session_id = "vm-session-cleanup-state";
@@ -13196,6 +13367,7 @@ diff --git a/y b/y
     /// but adds the trigger plumbing.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sc31_cmdtrace_file_write_invokes_snapshot_trigger() {
         use ah_command_trace_proto::{FileWrite, Request, encode_ssz};
         use std::sync::atomic::{AtomicU32, Ordering};
@@ -13270,6 +13442,7 @@ diff --git a/y b/y
     /// isn't running, but the no-daemon contract is what `execute_agent`
     /// relies on.
     #[test]
+    #[serial_test::parallel(env)]
     fn sc31_prepare_agentharborfs_session_falls_back_when_daemon_absent() {
         let tmp = tempfile::tempdir().expect("tempdir");
         // Force a clean env: nothing in env should make the provider

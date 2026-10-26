@@ -9,7 +9,12 @@
 //!   credential facts, collectors and availability.
 //! - `GET /api/v1/account-limits/{account_id}`: one account.
 //! - `GET /api/v1/account-limits/events`: SSE, a `snapshot` then
-//!   `window_updated` and `credentials_updated`, with a 15 s keep-alive.
+//!   `window_updated` and `credentials_updated` (and, AL11, `refresh_started`
+//!   and `refresh_finished`), with a 15 s keep-alive.
+//! - `POST /api/v1/account-limits/{account_id}/refresh` and
+//!   `POST /api/v1/account-limits/refresh` (AL11): a manual refresh on the
+//!   daemon's refresh scheduler (`crate::account_limits::manual`), `202
+//!   {refresh_id}` or `409 {reason, until_ms}`.
 //!
 //! The routes are an SDS5 data endpoint of the `account-limits` source
 //! (`crate::data_auth`): on a single-user daemon they accept the GUI token,
@@ -57,11 +62,13 @@ use ah_local_db::{
     AccountLimitChange, AccountLimitStore, CollectorStateRow, LatestWindowRow, TenantContext,
 };
 use ah_rest_api_contract::{
-    ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
+    ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
+    ACCOUNT_LIMITS_REFRESH_STARTED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
     ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountAvailability, AccountCredentialFactor,
     AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
-    AccountLimitCollector, AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits,
-    AccountLimitsList, AccountLimitsQuery, AccountLimitsSort,
+    AccountLimitCollector, AccountLimitRefusedRequest, AccountLimitWindow,
+    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
+    AccountLimitsSort,
 };
 use axum::{
     Extension, Json,
@@ -75,6 +82,7 @@ use tokio::sync::broadcast::{
     error::{RecvError, TryRecvError},
 };
 
+use crate::account_limits::manual::{RefreshError, RefreshEvent};
 use crate::{ServerResult, error::ServerError, state::AppState};
 
 /// Interval of the SSE keep-alive comment (spec: "every 15 s, as in
@@ -383,6 +391,16 @@ fn collector_view(row: &CollectorStateRow) -> AccountLimitCollector {
         last_success_at_ms: row.last_success_at_ms,
         next_due_at_ms: row.next_due_at_ms,
         backoff_until_ms: row.backoff_until_ms,
+        refused_requests: row
+            .refused_requests
+            .iter()
+            .map(|refused| AccountLimitRefusedRequest {
+                host: refused.host.clone(),
+                path: refused.path.clone(),
+                count: refused.count,
+            })
+            .collect(),
+        last_variant: row.last_variant.clone(),
     }
 }
 
@@ -578,7 +596,7 @@ pub async fn get_account_limits(
     path = "/api/v1/account-limits/events",
     params(AccountLimitsQuery),
     responses(
-        (status = 200, description = "SSE: `snapshot` (AccountLimitsList), then `window_updated` (AccountLimitWindowUpdated) and `credentials_updated` (AccountCredentialsUpdated); a keep-alive comment every 15 s", content_type = "text/event-stream"),
+        (status = 200, description = "SSE: `snapshot` (AccountLimitsList), then `window_updated` (AccountLimitWindowUpdated), `credentials_updated` (AccountCredentialsUpdated), `refresh_started` (AccountLimitsRefreshStarted) and `refresh_finished` (AccountLimitsRefreshFinished); a keep-alive comment every 15 s", content_type = "text/event-stream"),
         (status = 401, description = "No data credential (`data-auth-required`)"),
         (status = 403, description = "A session token not granted `account-limits`")
     ),
@@ -594,6 +612,11 @@ pub async fn account_limits_events(
     // Subscribe before the snapshot is read, so that a write committed while
     // it is read is announced afterwards rather than lost.
     let receiver = state.db.watch_account_limit_changes();
+    // Manual refreshes (AL11) run on this device's registry, which belongs to
+    // the daemon's default organization only.
+    let refresh_events = (org_id == ah_local_db::DEFAULT_TENANT_ID)
+        .then(|| state.config.account_limits_manual_refresh.subscribe())
+        .flatten();
     let accounts = read_accounts(&state, &org_id).await?;
     let now = now_ms();
     let snapshot = Event::default()
@@ -609,6 +632,7 @@ pub async fn account_limits_events(
             ..query
         },
         receiver,
+        refresh_events,
         sent: Sent::of(&accounts),
         pending: VecDeque::new(),
     };
@@ -685,8 +709,17 @@ struct Feed {
     org_id: String,
     query: AccountLimitsQuery,
     receiver: Receiver<AccountLimitChange>,
+    /// Manual-refresh events (AL11); `None` for another organization, or once
+    /// the channel closed.
+    refresh_events: Option<Receiver<RefreshEvent>>,
     sent: Sent,
     pending: VecDeque<Event>,
+}
+
+/// What a feed woke up for.
+enum Wake {
+    Change(Result<AccountLimitChange, RecvError>),
+    Refresh(Result<RefreshEvent, RecvError>),
 }
 
 impl Feed {
@@ -697,7 +730,28 @@ impl Feed {
             if let Some(event) = self.pending.pop_front() {
                 return Some(event);
             }
-            match self.receiver.recv().await {
+            let wake = match self.refresh_events.as_mut() {
+                Some(refresh_events) => tokio::select! {
+                    change = self.receiver.recv() => Wake::Change(change),
+                    event = refresh_events.recv() => Wake::Refresh(event),
+                },
+                None => Wake::Change(self.receiver.recv().await),
+            };
+            let change = match wake {
+                Wake::Refresh(Ok(event)) => {
+                    self.queue_refresh_event(&event);
+                    continue;
+                }
+                // A lagged subscriber missed refresh events; their windows
+                // still arrive as `window_updated`.
+                Wake::Refresh(Err(RecvError::Lagged(_))) => continue,
+                Wake::Refresh(Err(RecvError::Closed)) => {
+                    self.refresh_events = None;
+                    continue;
+                }
+                Wake::Change(change) => change,
+            };
+            match change {
                 Ok(change) if !self.concerns_this_org(&change) => continue,
                 // A lagged subscriber skipped notifications that all ask for
                 // the same re-read.
@@ -771,6 +825,17 @@ impl Feed {
         self.sent = current;
     }
 
+    fn queue_refresh_event(&mut self, event: &RefreshEvent) {
+        match event {
+            RefreshEvent::Started(started) => {
+                self.queue(ACCOUNT_LIMITS_REFRESH_STARTED_EVENT, started)
+            }
+            RefreshEvent::Finished(finished) => {
+                self.queue(ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT, finished)
+            }
+        }
+    }
+
     fn queue(&mut self, name: &str, payload: &impl serde::Serialize) {
         match Event::default().event(name).json_data(payload) {
             Ok(event) => self.pending.push_back(event),
@@ -796,6 +861,583 @@ mod tests {
         assert_eq!(
             split_account_id("orphan"),
             (String::new(), "orphan".to_string())
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// The refresh request of a POST body: empty is `{}`.
+fn refresh_request(body: &[u8]) -> ServerResult<ah_rest_api_contract::AccountLimitsRefreshRequest> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Default::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|error| ServerError::BadRequest(format!("malformed refresh request: {error}")))
+}
+
+/// The response to a refresh POST.
+fn refresh_response(
+    result: Result<ah_rest_api_contract::AccountLimitsRefreshAccepted, RefreshError>,
+) -> ServerResult<axum::response::Response> {
+    use axum::response::IntoResponse as _;
+    match result {
+        Ok(accepted) => Ok((axum::http::StatusCode::ACCEPTED, Json(accepted)).into_response()),
+        Err(RefreshError::Refused(refused)) => {
+            Ok((axum::http::StatusCode::CONFLICT, Json(refused)).into_response())
+        }
+        Err(RefreshError::UnknownAccount) => {
+            Err(ServerError::NotFound("no such account".to_string()))
+        }
+        Err(RefreshError::NoScheduler) => Err(ServerError::ServiceUnavailable(
+            "manual refresh runs in a device daemon's account limits scheduler, and this \
+             server runs none"
+                .to_string(),
+        )),
+        Err(RefreshError::AccountsUnavailable) => Err(ServerError::ServiceUnavailable(
+            "the credential account registry could not be loaded".to_string(),
+        )),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/account-limits/{account_id}/refresh",
+    params(("account_id" = String, Path, description = "`<agent>:<name>`, percent-encoded (`claude%3Awork-a`)")),
+    request_body(content = ah_rest_api_contract::AccountLimitsRefreshRequest, description = "Optional; an empty body is `{}`"),
+    responses(
+        (status = 202, description = "The refresh runs; `refresh_started` and `refresh_finished` follow on the event stream", body = ah_rest_api_contract::AccountLimitsRefreshAccepted),
+        (status = 400, description = "A malformed body"),
+        (status = 401, description = "No data credential (`data-auth-required`), or a WebUI cookie without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`"),
+        (status = 403, description = "A session token not granted `account-limits`"),
+        (status = 404, description = "The account is not in the registry"),
+        (status = 409, description = "Nothing was called: the reason and, when known, when it ends", body = ah_rest_api_contract::AccountLimitsRefreshRefused),
+        (status = 503, description = "This server runs no refresh scheduler")
+    ),
+    tag = "account-limits"
+)]
+/// `POST /api/v1/account-limits/{account_id}/refresh`: refresh one account
+/// now, whether or not unattended refresh is enabled (spec § Refresh
+/// scheduler, "Manual refresh").
+pub async fn refresh_account_limits(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    body: axum::body::Bytes,
+) -> ServerResult<axum::response::Response> {
+    let request = refresh_request(&body)?;
+    // The registry the scheduler refreshes is the daemon's default
+    // organization's (spec § REST API, "Which accounts are listed").
+    if tenant.org_id().as_str() != ah_local_db::DEFAULT_TENANT_ID {
+        return Err(ServerError::NotFound("no such account".to_string()));
+    }
+    refresh_response(
+        state
+            .config
+            .account_limits_manual_refresh
+            .refresh_account(&account_id, request)
+            .await,
+    )
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/account-limits/refresh",
+    request_body(content = ah_rest_api_contract::AccountLimitsRefreshRequest, description = "Optional; an empty body is `{}`"),
+    responses(
+        (status = 202, description = "The refresh of every account that can be refreshed now runs; the others are listed in `skipped` with their reason", body = ah_rest_api_contract::AccountLimitsRefreshAccepted),
+        (status = 400, description = "A malformed body"),
+        (status = 401, description = "No data credential (`data-auth-required`), or a WebUI cookie without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`"),
+        (status = 403, description = "A session token not granted `account-limits`"),
+        (status = 503, description = "This server runs no refresh scheduler")
+    ),
+    tag = "account-limits"
+)]
+/// `POST /api/v1/account-limits/refresh`: refresh every account, under the
+/// same pacing.
+pub async fn refresh_all_account_limits(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> ServerResult<axum::response::Response> {
+    let request = refresh_request(&body)?;
+    if tenant.org_id().as_str() != ah_local_db::DEFAULT_TENANT_ID {
+        return refresh_response(Ok(ah_rest_api_contract::AccountLimitsRefreshAccepted {
+            refresh_id: uuid::Uuid::new_v4().to_string(),
+            accounts: Vec::new(),
+            skipped: Vec::new(),
+        }));
+    }
+    refresh_response(state.config.account_limits_manual_refresh.refresh_all(request).await)
+}
+
+// ---------------------------------------------------------------------------
+// Ingest (milestone AL15)
+// ---------------------------------------------------------------------------
+
+/// The path segment of the ingest route under `/api/v1/account-limits/`.
+/// The route shares its path pattern with `GET /account-limits/{account_id}`
+/// (an account id always holds `:`, so `observations:batch` can name no
+/// account), which keeps the router free of a second parameter-like segment.
+const OBSERVATIONS_BATCH_SEGMENT: &str = "observations:batch";
+
+/// A skew below this is not corrected (spec § Clock skew: "When
+/// `|skew| > 2 s`").
+const SKEW_CORRECTION_THRESHOLD_MS: i64 = 2_000;
+
+/// The weight of a new skew sample in the exponentially smoothed value
+/// (1/4): a single delayed batch moves the estimate by a quarter of its
+/// delay, and a real clock step is tracked within a few batches.
+const SKEW_SMOOTHING_DIVISOR: i64 = 4;
+
+/// The longest scope, label or source detail accepted from a sender.
+const MAX_INGEST_TEXT_LEN: usize = 128;
+
+/// The longest unit accepted from a sender.
+const MAX_INGEST_UNIT_LEN: usize = 32;
+
+/// The largest `used_percent` accepted (a limit can be exceeded, but not by
+/// orders of magnitude; the proxy's own parser refuses above 150 %).
+const MAX_INGEST_USED_PERCENT: f64 = 10_000.0;
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/account-limits/observations:batch",
+    request_body = ah_rest_api_contract::AccountLimitObservationsBatch,
+    responses(
+        (status = 200, description = "The whole batch is committed (or was already): `acked_through_seq` is its last `local_seq`", body = ah_rest_api_contract::AccountLimitObservationsAck),
+        (status = 400, description = "More than 500 observations, `local_seq` not increasing, or a malformed observation"),
+        (status = 401, description = "No session, proxy or device credential"),
+        (status = 403, description = "A UI credential; a service token without `account-limits:write`; a credential that names no device; or a session token writing an account its session has not served"),
+        (status = 503, description = "This daemon has no device id")
+    ),
+    tag = "account-limits"
+)]
+/// `POST /api/v1/account-limits/{account_id}`: only
+/// `POST /api/v1/account-limits/observations:batch` exists; any other
+/// segment is `404`.
+pub async fn post_account_limits_item(
+    caller: Option<Extension<crate::data_auth::IngestCaller>>,
+    State(state): State<AppState>,
+    Path(segment): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> ServerResult<Json<ah_rest_api_contract::AccountLimitObservationsAck>> {
+    if segment != OBSERVATIONS_BATCH_SEGMENT {
+        return Err(ServerError::NotFound(
+            "no such account limits route".to_string(),
+        ));
+    }
+    // A request that reached this handler under another spelling of the path
+    // (a percent-encoded `:`) never passed the ingest authorization.
+    let Some(Extension(caller)) = caller else {
+        return Err(ServerError::DataAuthRequired(
+            "post limit observations to /api/v1/account-limits/observations:batch".to_string(),
+        ));
+    };
+    let batch: ah_rest_api_contract::AccountLimitObservationsBatch = serde_json::from_slice(&body)
+        .map_err(|error| {
+            ServerError::BadRequest(format!("malformed observations batch: {error}"))
+        })?;
+    ingest_observations(&state, caller, &headers, batch).await.map(Json)
+}
+
+/// Where an admitted batch goes: the organization, the observing device,
+/// which accounts it may write, and whether its clock is this database's.
+struct IngestTarget {
+    org_id: String,
+    device_id: String,
+    /// `None` writes any account (a proxy service token: the remote proxy
+    /// serves every device's accounts of its organization).
+    allowed_accounts: Option<Vec<String>>,
+    /// The batch comes from this database's own device (a session's proxy
+    /// on the daemon's host): its clock is this database's, so no skew is
+    /// estimated, no device progress is written, and the store numbers the
+    /// observations in this device's own `local_seq` sequence.
+    own_device: bool,
+}
+
+/// Store one admitted batch and acknowledge it.
+async fn ingest_observations(
+    state: &AppState,
+    caller: crate::data_auth::IngestCaller,
+    headers: &axum::http::HeaderMap,
+    batch: ah_rest_api_contract::AccountLimitObservationsBatch,
+) -> ServerResult<ah_rest_api_contract::AccountLimitObservationsAck> {
+    let count = batch.observations.len();
+    if count > ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH {
+        return Err(ServerError::BadRequest(format!(
+            "a batch holds at most {} observations, not {count}",
+            ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH
+        )));
+    }
+    let target = ingest_target(state, caller, headers).await?;
+    let store = AccountLimitStore::for_database(&state.db);
+    let received_at = now_ms();
+
+    // The device's clock skew: none for this device; otherwise the smoothed
+    // estimate including this batch's sample.
+    let previous = if target.own_device {
+        None
+    } else {
+        store.device_ingest_progress(&target.org_id, &target.device_id).await?
+    };
+    let clock_skew_ms = if target.own_device {
+        0
+    } else {
+        smoothed_skew(
+            previous.as_ref().map(|progress| progress.clock_skew_ms),
+            received_at.saturating_sub(batch.sent_at_ms),
+        )
+    };
+
+    let mut observations = Vec::with_capacity(count);
+    let mut last_seq: Option<i64> = None;
+    for upload in &batch.observations {
+        if last_seq.is_some_and(|last| upload.local_seq <= last) {
+            return Err(ServerError::BadRequest(
+                "observations must be in strictly increasing local_seq order".to_string(),
+            ));
+        }
+        last_seq = Some(upload.local_seq);
+        let observation = observation_from_upload(upload, &target.device_id, clock_skew_ms)?;
+        if let Some(allowed) = &target.allowed_accounts {
+            if !account_allowed(allowed, &observation.values.account_id) {
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "account_limits_ingest_account_refused",
+                    account_id = %observation.values.account_id,
+                    "refused limit observations for an account the session has not served"
+                );
+                return Err(ServerError::Forbidden(format!(
+                    "the session has not served {}; its observations are refused",
+                    observation.values.account_id
+                )));
+            }
+        }
+        let local_seq = (!target.own_device).then_some(upload.local_seq);
+        observations.push((observation, local_seq));
+    }
+    let acked_through_seq = last_seq.unwrap_or(0);
+    let progress =
+        (!target.own_device && last_seq.is_some()).then(|| ah_local_db::DeviceIngestProgress {
+            device_id: target.device_id.clone(),
+            last_ingested_local_seq: acked_through_seq,
+            clock_skew_ms,
+            last_seen_at_ms: Some(received_at),
+        });
+    if !observations.is_empty() {
+        store
+            .record_batch(
+                &target.org_id,
+                &observations,
+                progress.as_ref(),
+                received_at,
+            )
+            .await?;
+    }
+    tracing::debug!(
+        org_id = %target.org_id,
+        device_id = %target.device_id,
+        observations = count,
+        acked_through_seq,
+        clock_skew_ms,
+        "account limits: ingested a batch"
+    );
+    Ok(ah_rest_api_contract::AccountLimitObservationsAck {
+        acked_through_seq,
+        clock_skew_ms,
+    })
+}
+
+/// Resolve the caller's organization, device and writable accounts
+/// (`specs/Account-Limits-Dashboard.md` § REST API, "Access control"). The
+/// device always comes from the credential, never from the payload.
+async fn ingest_target(
+    state: &AppState,
+    caller: crate::data_auth::IngestCaller,
+    headers: &axum::http::HeaderMap,
+) -> ServerResult<IngestTarget> {
+    use crate::data_auth::IngestCaller;
+    match caller {
+        IngestCaller::Session(claims) => {
+            // A session token is a daemon credential: the session's proxy runs
+            // on this host, so its observations are this device's.
+            let device_id = state.config.account_limits_device_id.clone().ok_or_else(|| {
+                ServerError::ServiceUnavailable(
+                    "this daemon has no device id, so it cannot store limit observations"
+                        .to_string(),
+                )
+            })?;
+            let allowed_accounts = session_ledger_accounts(state, &claims).await?;
+            Ok(IngestTarget {
+                org_id: ah_local_db::DEFAULT_TENANT_ID.to_string(),
+                device_id,
+                allowed_accounts: Some(allowed_accounts),
+                own_device: true,
+            })
+        }
+        IngestCaller::ProxyService => {
+            let service = crate::handlers::llm_proxy::authenticate_service(state, headers).await?;
+            if !service
+                .scopes
+                .iter()
+                .any(|scope| scope == ah_local_db::ACCOUNT_LIMITS_WRITE_SCOPE)
+            {
+                return Err(ServerError::Forbidden(format!(
+                    "the proxy service token lacks the {} scope",
+                    ah_local_db::ACCOUNT_LIMITS_WRITE_SCOPE
+                )));
+            }
+            Ok(IngestTarget {
+                org_id: service.org_id,
+                // Spec § Multi-device synchronization: the remote proxy's
+                // observations carry `proxy:<id>`.
+                device_id: format!("proxy:{}", service.token_id),
+                allowed_accounts: None,
+                own_device: false,
+            })
+        }
+        // No REST credential carries a device identity today: a user's
+        // session or API key names a user, and an enrolled executor's
+        // identity is its SVID on the QUIC connection. AL16, the first device
+        // to post here, binds one; until then the device cannot be taken
+        // from the credential, and it is never taken from the payload.
+        IngestCaller::RestCredential => Err(ServerError::Forbidden(
+            "device_identity_required: this credential names no enrolled device".to_string(),
+        )),
+    }
+}
+
+/// The accounts a session token may write (`specs/Account-Limits-Dashboard.md`
+/// § REST API, "Access control"): when the daemon holds the session's row,
+/// the session ledger — the row's current `associated_account`, every
+/// account of its lineage, and every `from_account`/`to_account` of its
+/// `SessionAccountSwitched` events — so an account the proxy failed over to
+/// is accepted, and an observation buffered before a switch is too; and the
+/// token's own `limit_accounts`, which the daemon signed for the attested
+/// launcher of a session it holds no row for (a direct `ah <agent>` launch,
+/// milestone AL2c). A session that has ended writes nothing.
+async fn session_ledger_accounts(
+    state: &AppState,
+    claims: &crate::sdk_auth::SessionCapabilityClaims,
+) -> ServerResult<Vec<String>> {
+    let mut accounts: Vec<String> = claims.limit_accounts.clone();
+    let session = state.session_store.get_session(&claims.sid).await.map_err(|error| {
+        ServerError::Internal(format!("look up the token's session: {error:#}"))
+    })?;
+    if let Some(session) = session {
+        if session.session.status.is_terminal() {
+            return Err(ServerError::DataAuthRequired(
+                "the session capability token's session has ended".to_string(),
+            ));
+        }
+        let tenant = TenantContext::default();
+        let affinity = ah_local_db::SessionStore::for_database(&state.db, &tenant)
+            .account_affinity(&claims.sid)
+            .await
+            .map_err(|error| ServerError::Internal(format!("read the session ledger: {error}")))?
+            .unwrap_or_default();
+        accounts.extend(affinity.associated_account.clone());
+        accounts.extend(affinity.account_lineage.iter().map(|entry| entry.account.clone()));
+        let events =
+            ah_local_db::SessionEventStore::for_database(&state.db, tenant.org_id().as_str());
+        for (from, to) in switched_accounts(&events, &claims.sid).await? {
+            accounts.extend(from);
+            accounts.push(to);
+        }
+    }
+    accounts.retain(|account| !account.trim().is_empty());
+    accounts.sort();
+    accounts.dedup();
+    Ok(accounts)
+}
+
+/// `(from_account, to_account)` of every `SessionAccountSwitched` event in
+/// the session's durable log.
+async fn switched_accounts(
+    events: &ah_local_db::SessionEventStore<'_>,
+    session_id: &str,
+) -> ServerResult<Vec<(Option<String>, String)>> {
+    let rows = events
+        .read_after(session_id, 0)
+        .await
+        .map_err(|error| ServerError::Internal(format!("read the session's events: {error}")))?;
+    let mut switches = Vec::new();
+    for row in rows {
+        if !ah_local_db::ACCOUNT_EVENT_KINDS.contains(&row.kind.as_str()) {
+            continue;
+        }
+        let Some(payload) = row.payload.as_deref() else {
+            continue;
+        };
+        let decoded = (ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC.decode)(payload);
+        if let Ok(Some((
+            ah_domain_types::SessionAccountEvent::SessionAccountSwitched {
+                from_account,
+                to_account,
+                ..
+            },
+            _,
+        ))) = decoded
+        {
+            switches.push((from_account, to_account));
+        }
+    }
+    Ok(switches)
+}
+
+/// Whether `account_id` (`<agent>:<name>`) is one of `allowed`, which names
+/// accounts as the session ledger does: qualified (`claude:work-a`), or by
+/// the bare registry name (`work-a`), which then matches that name under the
+/// observation's own agent.
+fn account_allowed(allowed: &[String], account_id: &str) -> bool {
+    let name = account_id.split_once(':').map(|(_, name)| name);
+    allowed
+        .iter()
+        .any(|entry| entry == account_id || (!entry.contains(':') && Some(entry.as_str()) == name))
+}
+
+/// The new smoothed skew from the previous estimate and this batch's sample
+/// (`received_at - sent_at_ms`).
+fn smoothed_skew(previous: Option<i64>, sample: i64) -> i64 {
+    match previous {
+        None => sample,
+        Some(previous) => {
+            previous.saturating_add(sample.saturating_sub(previous) / SKEW_SMOOTHING_DIVISOR)
+        }
+    }
+}
+
+/// A sender's observation as stored: validated, attributed to `device_id`,
+/// and with `observed_at` (and a relative reset) corrected by
+/// `clock_skew_ms` when the skew exceeds the threshold.
+fn observation_from_upload(
+    upload: &ah_rest_api_contract::AccountLimitObservationUpload,
+    device_id: &str,
+    clock_skew_ms: i64,
+) -> ServerResult<ah_account_limits::WindowObservation> {
+    use ah_account_limits::{
+        LimitSource, ObservationId, ResetBasis, WindowKind, WindowObservation, WindowStatus,
+    };
+    let invalid =
+        |what: &str| ServerError::BadRequest(format!("observation {}: {what}", upload.local_seq));
+    if upload.local_seq < 1 {
+        return Err(invalid("local_seq must be at least 1"));
+    }
+    let observation_id = ObservationId::parse(&upload.observation_id)
+        .map_err(|_| invalid("observation_id is not a ULID"))?;
+    let (agent, name) = upload
+        .account_id
+        .split_once(':')
+        .ok_or_else(|| invalid("account_id is not <agent>:<name>"))?;
+    if agent != upload.agent || name.trim().is_empty() || name.len() > MAX_INGEST_TEXT_LEN {
+        return Err(invalid("account_id does not name an account of its agent"));
+    }
+    let bounded = |value: &Option<String>, max: usize, what: &str| -> ServerResult<()> {
+        match value {
+            Some(text)
+                if text.len() > max || text.chars().any(|ch| ch.is_control() || ch == '?') =>
+            {
+                Err(invalid(what))
+            }
+            _ => Ok(()),
+        }
+    };
+    bounded(
+        &Some(upload.scope.clone()),
+        MAX_INGEST_TEXT_LEN,
+        "scope is too long",
+    )?;
+    bounded(&upload.label, MAX_INGEST_TEXT_LEN, "label is too long")?;
+    bounded(&upload.unit, MAX_INGEST_UNIT_LEN, "unit is too long")?;
+    // `source_detail` is a header family or an endpoint path, never a query
+    // string or an identifier (spec § Secrets).
+    bounded(
+        &upload.source_detail,
+        MAX_INGEST_TEXT_LEN,
+        "source_detail is not a family or path",
+    )?;
+    for (value, what) in [(upload.used, "used"), (upload.limit_value, "limit_value")] {
+        if value.is_some_and(|value| !value.is_finite()) {
+            return Err(invalid(&format!("{what} is not a number")));
+        }
+    }
+    if upload.used_percent.is_some_and(|value| {
+        !value.is_finite() || !(0.0..=MAX_INGEST_USED_PERCENT).contains(&value)
+    }) {
+        return Err(invalid("used_percent is out of range"));
+    }
+    if upload.window_seconds.is_some_and(|seconds| seconds <= 0) {
+        return Err(invalid("window_seconds must be positive"));
+    }
+    let reset_basis =
+        ResetBasis::parse(&upload.reset_basis).map_err(|_| invalid("unknown reset_basis"))?;
+    let correction = if clock_skew_ms.abs() > SKEW_CORRECTION_THRESHOLD_MS {
+        clock_skew_ms
+    } else {
+        0
+    };
+    let reset_at_ms = match reset_basis {
+        // A reset the sender converted from "in N seconds" is on its clock.
+        ResetBasis::Relative => upload.reset_at_ms.map(|reset| reset.saturating_add(correction)),
+        // An absolute provider timestamp is on the provider's clock.
+        ResetBasis::Absolute => upload.reset_at_ms,
+    };
+    Ok(WindowObservation {
+        values: ah_account_limits::WindowValues {
+            account_id: upload.account_id.clone(),
+            agent: upload.agent.clone(),
+            limit_provider: LimitProvider::parse(&upload.limit_provider)
+                .map_err(|_| invalid("unknown limit_provider"))?,
+            window_kind: WindowKind::parse(&upload.window_kind)
+                .map_err(|_| invalid("unknown window_kind"))?,
+            scope: upload.scope.clone(),
+            label: upload.label.clone(),
+            used_percent: upload.used_percent,
+            used: upload.used,
+            limit_value: upload.limit_value,
+            unit: upload.unit.clone(),
+            status: WindowStatus::parse(&upload.status).map_err(|_| invalid("unknown status"))?,
+            reset_at_ms,
+            window_seconds: upload.window_seconds,
+            observed_at_ms: upload.observed_at_raw_ms.saturating_add(correction),
+            source: LimitSource::parse(&upload.source).map_err(|_| invalid("unknown source"))?,
+            source_detail: upload.source_detail.clone(),
+            device_id: device_id.to_string(),
+            observation_id,
+        },
+        observed_at_raw_ms: upload.observed_at_raw_ms,
+        reset_basis,
+    })
+}
+
+#[cfg(test)]
+mod ingest_tests {
+    use super::*;
+
+    #[test]
+    fn a_bare_ledger_name_matches_only_under_the_observations_agent() {
+        let allowed = vec!["work-a".to_string(), "codex:work-b".to_string()];
+        assert!(account_allowed(&allowed, "claude:work-a"));
+        assert!(account_allowed(&allowed, "codex:work-a"));
+        assert!(account_allowed(&allowed, "codex:work-b"));
+        assert!(!account_allowed(&allowed, "claude:work-b"));
+        assert!(!account_allowed(&allowed, "claude:work-c"));
+        assert!(!account_allowed(&[], "claude:work-a"));
+    }
+
+    #[test]
+    fn the_skew_estimate_starts_at_the_first_sample_and_moves_a_quarter_per_batch() {
+        assert_eq!(smoothed_skew(None, 8_000), 8_000);
+        assert_eq!(smoothed_skew(Some(8_000), 0), 6_000);
+        assert_eq!(smoothed_skew(Some(0), -4_000), -1_000);
+        // Extreme clocks saturate rather than overflow.
+        assert_eq!(
+            smoothed_skew(Some(i64::MAX), i64::MIN),
+            i64::MAX - (1i64 << 61)
         );
     }
 }

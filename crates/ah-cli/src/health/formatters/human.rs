@@ -403,6 +403,7 @@ mod tests {
 
     /// Verifies that the human formatter renders provider_data as "Provider details:".
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_fs_snapshot_with_provider_data() {
         let mut provider_data = HashMap::new();
         provider_data.insert("git_version".to_string(), "git version 2.43.0".to_string());
@@ -432,6 +433,7 @@ mod tests {
     /// A losing provider's notes are the explanation for a surprising choice
     /// and must be printed — on success and, above all, when nothing is usable.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_fs_snapshot_lists_other_probed_providers() {
         let zfs = crate::health::types::ProbedProviderSummary {
             provider: "Zfs".to_string(),
@@ -470,6 +472,7 @@ mod tests {
 
     /// Verifies that the human formatter omits "Provider details:" when provider_data is empty.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_fs_snapshot_without_provider_data() {
         let status = FsSnapshotHealthStatus::new("/test/path".to_string(), "Git".to_string())
             .with_capabilities(10, false);
@@ -485,6 +488,7 @@ mod tests {
 
     /// Verifies that provider_data keys are sorted alphabetically in the output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_fs_snapshot_provider_data_sorted() {
         let mut provider_data = HashMap::new();
         provider_data.insert("worktree_support".to_string(), "true".to_string());

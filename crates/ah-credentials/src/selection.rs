@@ -666,6 +666,39 @@ pub fn select_assignments_with_repo_policy(
     ))
 }
 
+/// [`select_assignments`] with caller-given preference tiers, index-aligned
+/// with `candidates` (lower is preferred): within the round-robin spread a
+/// lower tier beats any score, exactly as `preferred-accounts` tiers do in
+/// [`select_assignments_with_repo_policy`]. A missing entry is tier 0.
+///
+/// The remote LLM proxy host ranks a session's policy-preferred accounts
+/// first and its own configured default account next
+/// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Which account a session
+/// gets, step 4); the caller has already filtered the candidates by the
+/// session's policy.
+pub fn select_assignments_with_tiers(
+    candidates: &[AccountCandidate],
+    slots_needed: usize,
+    weights: &PolicyWeights,
+    rotation: &RotationState,
+    agent: &AgentSoftware,
+    now: DateTime<Utc>,
+    tiers: &[usize],
+) -> Vec<AccountAssignment> {
+    select_assignments_biased(
+        candidates,
+        slots_needed,
+        weights,
+        rotation,
+        agent,
+        now,
+        SelectionBias {
+            concentrate_target: None,
+            preference_tiers: Some(tiers),
+        },
+    )
+}
+
 // ============================================================================
 // M11 — Horizon-aware capacity planning (usage-limit resets)
 // ============================================================================

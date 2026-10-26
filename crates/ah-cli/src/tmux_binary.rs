@@ -341,6 +341,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn selects_second_candidate_when_first_fails_new_session_health_probe() {
         let temp_root = unique_temp_dir("selects_second_candidate");
@@ -366,6 +367,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn selects_second_candidate_when_first_reports_server_exit_on_default_socket() {
         let temp_root = unique_temp_dir("default_socket_server_exit");
@@ -394,6 +396,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn prepends_selected_tmux_directory_and_preserves_others() {
         let temp_root = unique_temp_dir("prepend_path");
@@ -422,6 +425,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn tmux_candidates_from_path_filters_missing_and_non_executable_files() {
         let temp_root = unique_temp_dir("candidate_filter");
@@ -448,6 +452,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn selects_socket_fallback_when_default_socket_is_unhealthy_but_isolated_probe_succeeds() {
         let temp_root = unique_temp_dir("socket_fallback");

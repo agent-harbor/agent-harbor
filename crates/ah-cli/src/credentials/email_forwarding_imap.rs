@@ -1072,6 +1072,7 @@ mod tests {
     /// Consent, TLS off loopback, the password file and the folder limit
     /// are checked before anything is stored or connected.
     #[test]
+    #[serial_test::parallel(env)]
     fn imap_read_options_are_refused_before_anything_is_stored() {
         let dir = tempfile::tempdir().expect("tempdir");
         let plan = plan_imap_read(&options(dir.path())).expect("plan");

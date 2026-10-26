@@ -600,6 +600,7 @@ mod tests {
     /// scope *did* set arrives with its scope and its value, and that a key no
     /// scope set arrives empty rather than fabricated.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_the_reader_actually_reads_provenance() {
         let prov = provenance_with(&[
             ("sandbox.debug", Scope::Repo, json!(true)),
@@ -653,6 +654,7 @@ mod tests {
 
     /// An explicit `null` in a layer is an absence, not a request.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_a_null_layer_value_is_not_a_request() {
         let prov = provenance_with(&[("sandbox.debug", Scope::Repo, json!(null))]);
         let requests = key_requests_from_provenance(&prov);
@@ -676,6 +678,7 @@ mod tests {
     /// Secret-source flattening reaches both host-reading source kinds and skips
     /// the inline literals.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_secret_sources_flatten_files_and_env_but_not_inline_values() {
         let prov = provenance_with(&[(
             "secret-shielding.secrets",
@@ -708,6 +711,7 @@ mod tests {
     /// The gate refuses a hostile repo configuration under a grant, and the same
     /// configuration with the grant removed is not refused by the grant floor.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_gate_refuses_under_a_grant_and_the_control_does_not() {
         let hostile = provenance_with(&[
             ("sandbox.mode", Scope::Repo, json!("disabled")),
@@ -758,6 +762,7 @@ mod tests {
     /// The explain rows carry the three columns the deliverable names, and a
     /// refused row carries **no** effective value.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_explain_rows_separate_requested_from_effective() {
         let prov = provenance_with(&[
             ("sandbox.debug", Scope::Repo, json!(true)),

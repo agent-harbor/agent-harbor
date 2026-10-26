@@ -1,0 +1,19 @@
+╭────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│  Status   Config   Usage                                                                                           │
+│                                                                                                                    │
+│  screen-fixture-al19@example.com · Fixture Org AL19                                                                │
+│                                                                                                                    │
+│  Current session                                                                                                   │
+│  ██████████████████▌                                37% used                                                      │
+│  Resets 3pm (UTC)                                                                                                  │
+│                                                                                                                    │
+│  Current week (all models)                                                                                         │
+│  ██████                                             12% used                                                      │
+│  Resets Oct 30, 9am (UTC)                                                                                          │
+│                                                                                                                    │
+│  Current week (Sonnet only)                                                                                        │
+│  ██▌                                                5% used                                                       │
+│  Resets Oct 30, 9am (UTC)                                                                                          │
+│                                                                                                                    │
+│  Esc to cancel                                                                                                     │
+╰────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

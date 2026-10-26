@@ -686,10 +686,21 @@ fn e2e_status_details_and_json_are_additive() {
             "the HBR6 field {old} is gone: {keys:?}"
         );
     }
-    for added in ["summary", "profiles", "attention", "conflictingAccounts"] {
+    for added in [
+        "summary",
+        "profiles",
+        "attention",
+        "conflictingAccounts",
+        "accountRekeys",
+    ] {
         assert!(keys.contains(&added), "{added} missing: {keys:?}");
     }
-    assert_eq!(keys.len(), 17, "{keys:?}");
+    assert_eq!(keys.len(), 18, "{keys:?}");
+    assert_eq!(
+        status["accountRekeys"],
+        json!([]),
+        "no re-key in this fixture"
+    );
     // The HBR6 values: recomputed from the store's plaintext columns.
     assert_eq!(status["totalSessions"], 9);
     assert_eq!(
@@ -831,4 +842,196 @@ fn e2e_status_outcome_follows_newest_sweep_not_legacy_cursor() {
         "the window state is unchanged by the no-cookies sweep"
     );
     assert!(!after.contains("profile-10"), "{after}");
+}
+
+/// `profile` lists `ids` as `email`, and the session reports `user_id`.
+fn listing_with_user(
+    host: &SyncHost,
+    provider: &str,
+    profile: &str,
+    email: &str,
+    user_id: &str,
+    ids: &[&str],
+) {
+    listing(host, provider, profile, email, ids);
+    let path = host.dir.join(format!("answers/{profile}/list-first.json"));
+    let mut first: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("first page")).expect("json");
+    first["providerUserId"] = json!(user_id);
+    host.answer_list(profile, "first", &first);
+}
+
+/// The lines of a `--details` section, from its heading to the blank line
+/// that ends it.
+fn section<'a>(text: &'a str, heading: &str) -> Vec<&'a str> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| *l == heading)
+        .unwrap_or_else(|| panic!("no {heading:?} section:\n{text}"));
+    lines[start + 1..].iter().take_while(|l| !l.is_empty()).copied().collect()
+}
+
+/// HBR7 (`specs/CLI/chat-history.md` § "ah chat-history status",
+/// `specs/Chat-History-Sync-State.md` §4.1.2 and §7.1): after a recorded
+/// re-key, `--details` prints section 8 with its line and `--json` lists
+/// `accountRekeys`, with no attention entry for it. An email change that
+/// could not be re-keyed (the new email is recorded for another user id)
+/// prints kind 1 with its new remedy line. A conversation under two emails
+/// prints kind 2's unchanged line, and section 5 ends with the line naming
+/// the repair procedure. Every state is written by real sweeps.
+#[test]
+fn e2e_status_lists_rekeys_and_the_ambiguous_email_change_remedy() {
+    const RENAMED: &str = "avery.renamed@example.org";
+    const CASEY_NEW: &str = "casey.new@example.org";
+    const DANA: &str = "dana@example.org";
+    let mut log = FailureLog::new(
+        SUITE,
+        "e2e_status_lists_rekeys_and_the_ambiguous_email_change_remedy",
+    );
+    let device = Device::new();
+    let host = SyncHost::new(device.root.path());
+    for profile in ["renamed", "amb", "taken", "dup-1", "dup-2"] {
+        device.write_profile(profile, json!({}));
+    }
+    let sweep = |log: &mut FailureLog, profile: &str| -> Value {
+        let output = device.backfill(log, &host, "chatgpt", profile);
+        let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+        report["sweeps"][0].clone()
+    };
+    // A re-key: `renamed` lists AVERY with a user id, then reports RENAMED.
+    listing_with_user(
+        &host,
+        "chatgpt",
+        "renamed",
+        AVERY,
+        "user-invented-1",
+        &["conv-r1", "conv-r2"],
+    );
+    assert_eq!(sweep(&mut log, "renamed")["outcome"], "ok");
+    listing_with_user(
+        &host,
+        "chatgpt",
+        "renamed",
+        RENAMED,
+        "user-invented-1",
+        &["conv-r1", "conv-r2"],
+    );
+    let rekeyed = sweep(&mut log, "renamed");
+    assert_eq!(rekeyed["accountRekeyed"]["to"], RENAMED, "{rekeyed}");
+    // An ambiguous change: CASEY_NEW is already another user's.
+    listing_with_user(
+        &host,
+        "chatgpt",
+        "amb",
+        CASEY,
+        "user-invented-2",
+        &["conv-a1"],
+    );
+    assert_eq!(sweep(&mut log, "amb")["outcome"], "ok");
+    listing_with_user(
+        &host,
+        "chatgpt",
+        "taken",
+        CASEY_NEW,
+        "user-invented-3",
+        &["conv-t1"],
+    );
+    assert_eq!(sweep(&mut log, "taken")["outcome"], "ok");
+    listing_with_user(
+        &host,
+        "chatgpt",
+        "amb",
+        CASEY_NEW,
+        "user-invented-2",
+        &["conv-a1"],
+    );
+    assert_eq!(sweep(&mut log, "amb")["reason"], "account-email-changed");
+    // One conversation listed by two accounts (no user ids): two emails.
+    listing(&host, "chatgpt", "dup-1", BLEE, &["conv-dup"]);
+    assert_eq!(sweep(&mut log, "dup-1")["outcome"], "ok");
+    listing(&host, "chatgpt", "dup-2", DANA, &["conv-dup"]);
+    assert_eq!(sweep(&mut log, "dup-2")["outcome"], "ok");
+
+    let text = device.status_text(&mut log, "status", &[]);
+    log.note(&format!("status output:\n{text}"));
+    let attention = numbered(&text);
+    assert_eq!(
+        attention,
+        vec![
+            format!(
+                "  1. ChatGPT account {CASEY} now reports the email {CASEY_NEW} (amb); nothing is synced for it"
+            ),
+            format!(
+                "     It could not be moved to {CASEY_NEW} automatically: the store's records of this account are ambiguous; see ah chat-history status --details"
+            ),
+            format!(
+                "  2. 1 conversation is stored under two account emails (ChatGPT 1): {BLEE}, {DANA}"
+            ),
+            "     These come from an older release; see ah chat-history status --details"
+                .to_string(),
+        ],
+        "{text}"
+    );
+    assert!(!text.contains(AVERY), "the re-keyed email is gone:\n{text}");
+
+    let details = device.status_text(&mut log, "status --details", &["--details"]);
+    log.note(&format!("status --details output:\n{details}"));
+    let two = section(&details, "Conversations under two account emails");
+    assert!(two[0].contains("conv-dup: "), "{details}");
+    assert_eq!(
+        two.last().copied(),
+        Some(
+            "  Repair: the one-time procedure in specs/Chat-History-Attribution-Repair.md of the Agent Harbor repository"
+        ),
+        "{details}"
+    );
+    let open = details.lines().position(|l| l == "Open-time maintenance").expect("section 6");
+    let changes = details.lines().position(|l| l == "Account email changes").expect("section 8");
+    assert!(open < changes, "section 8 comes last:\n{details}");
+    let eight = section(&details, "Account email changes");
+    assert_eq!(eight.len(), 1, "{details}");
+    let line = eight[0];
+    let prefix = format!("  ChatGPT {AVERY} -> {RENAMED} at ");
+    assert!(line.starts_with(&prefix), "{line}");
+    assert!(
+        line.ends_with(" (via renamed): moved 2 conversations, 2 sessions, merged 0"),
+        "{line}"
+    );
+
+    let status = device.status_json(&mut log);
+    let rekeys = status["accountRekeys"].as_array().expect("accountRekeys");
+    assert_eq!(rekeys.len(), 1, "{status}");
+    let rekey = &rekeys[0];
+    assert!(
+        rekey["rekeyedAt"]
+            .as_str()
+            .is_some_and(|at| DateTime::parse_from_rfc3339(at).is_ok()),
+        "{rekey}"
+    );
+    let mut fields = rekey.clone();
+    fields.as_object_mut().expect("object").remove("rekeyedAt");
+    assert_eq!(
+        fields,
+        json!({
+            "provider": "chatgpt", "from": AVERY, "to": RENAMED, "profileName": "renamed",
+            "sessionsMoved": 2, "conversationsMoved": 2, "sessionsMerged": 0,
+        })
+    );
+    let groups = status["attention"].as_array().expect("attention");
+    let kinds: Vec<&str> = groups.iter().map(|g| g["kind"].as_str().unwrap_or("")).collect();
+    assert_eq!(kinds, ["account-email-changed", "conflicting-accounts"]);
+    for group in groups {
+        let profiles = group["profiles"].as_array().cloned().unwrap_or_default();
+        assert!(
+            profiles.iter().all(|p| p["profileName"] != "renamed"),
+            "a re-key is never an attention entry: {group}"
+        );
+    }
+    assert_eq!(
+        groups[0]["remedy"]["text"],
+        format!(
+            "It could not be moved to {CASEY_NEW} automatically: the store's records of this account are ambiguous; see ah chat-history status --details"
+        )
+    );
 }

@@ -62,6 +62,12 @@ OPTIONS:
     --artifacts-dir <PATH>
                          Host directory for collected artifacts (default: artifacts/
                          next to --junit); each run gets a <vm-name>/ subdirectory
+    --stage-timeout-mins <N>
+                         Per-stage timeout in minutes (default: 30). A cold-cache
+                         guest build of a large test target plus a long test can
+                         exceed the default, and the harness then reports
+                         `ssh command timed out`; raise it for such a run rather
+                         than reading the timeout as a test failure
     --safety-nonce <HEX> Per-run nonce for the guest safety marker (default: random);
                          written root-owned to /run/ah-test-in-vm/safety-nonce and
                          exported as AH_TEST_IN_VM_SAFETY_NONCE
@@ -131,6 +137,9 @@ fn main() -> ExitCode {
     if let Some(nonce) = parsed.safety_nonce {
         config.safety_nonce = nonce;
     }
+    if let Some(minutes) = parsed.stage_timeout_mins {
+        config.default_timeout = std::time::Duration::from_secs(u64::from(minutes) * 60);
+    }
     config.guest_closures = parsed.guest_closures;
     config.guest_artifacts = parsed.guest_artifacts;
     config.host_artifacts_dir = parsed.artifacts_dir;
@@ -163,6 +172,10 @@ fn main() -> ExitCode {
             plan.config().caps.vcpus,
             plan.config().caps.ram_mib,
             plan.config().caps.disk_gib,
+        );
+        println!(
+            "  stage-timeout: {}s",
+            plan.config().default_timeout.as_secs()
         );
         // Only a prefix: enough to correlate with the guest log.
         println!("  safety-nonce: {}...", &plan.config().safety_nonce[..8]);
@@ -326,6 +339,9 @@ struct ParsedArgs {
     backend: Option<String>,
     vm_package: Option<String>,
     safety_nonce: Option<String>,
+    /// Per-stage timeout in minutes, overriding
+    /// [`TestIsolationConfig::default_timeout`]'s 30.
+    stage_timeout_mins: Option<u32>,
     guest_closures: Vec<PathBuf>,
     guest_artifacts: Vec<PathBuf>,
     artifacts_dir: Option<PathBuf>,
@@ -342,6 +358,7 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
     let mut backend: Option<String> = None;
     let mut vm_package: Option<String> = None;
     let mut safety_nonce: Option<String> = None;
+    let mut stage_timeout_mins: Option<u32> = None;
     let mut guest_closures = Vec::new();
     let mut guest_artifacts = Vec::new();
     let mut artifacts_dir: Option<PathBuf> = None;
@@ -411,6 +428,18 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
                 i += 1;
                 safety_nonce = Some(args.get(i).ok_or("--safety-nonce needs a value")?.clone());
             }
+            "--stage-timeout-mins" => {
+                i += 1;
+                let minutes: u32 = args
+                    .get(i)
+                    .ok_or("--stage-timeout-mins needs a value")?
+                    .parse()
+                    .map_err(|e| format!("--stage-timeout-mins not an integer: {e}"))?;
+                if minutes == 0 {
+                    return Err("--stage-timeout-mins must be at least 1".to_string());
+                }
+                stage_timeout_mins = Some(minutes);
+            }
             "--guest-closure" => {
                 i += 1;
                 guest_closures.push(PathBuf::from(
@@ -470,6 +499,7 @@ fn parse_test_in_vm_args(args: &[String]) -> Result<ParsedArgs, String> {
         backend,
         vm_package,
         safety_nonce,
+        stage_timeout_mins,
         guest_closures,
         guest_artifacts,
         artifacts_dir,

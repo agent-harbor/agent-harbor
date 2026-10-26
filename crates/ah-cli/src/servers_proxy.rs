@@ -553,6 +553,9 @@ impl ServersProxyArgs {
                         &IssueServiceTokenRequest {
                             name,
                             expires_in_seconds,
+                            // `account-limits:write` is minted by the remote
+                            // proxy's limit reporting (Account Limits AL17).
+                            scopes: Vec::new(),
                         },
                     )
                     .await
@@ -570,6 +573,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn token_file_is_owner_only_and_never_replaced() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");

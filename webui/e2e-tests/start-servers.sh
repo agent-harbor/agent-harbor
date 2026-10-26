@@ -15,6 +15,38 @@ esac
 
 PLAYWRIGHT_CLI="$REPO_ROOT/node_modules/playwright/cli.js"
 
+# The breakage triage stack (specs/Breakage-Ingestion-API.md, milestone BI6):
+# `ah-breakage-ingest serve-ingest` and `serve-triage` over a throwaway
+# Postgres, and the separate admin-plane artifact (webui/admin) whose dev
+# server routes /operator/v1/breakage/* to the triage process, as the
+# deployment's front proxy does on the admin origin. The service is a crate of
+# the commercial platform workspace, so the stack exists only when the
+# platform submodule is checked out; without it this harness runs exactly as
+# before.
+BREAKAGE_STACK=0
+BREAKAGE_TEST_ENV=()
+if [ -d "$REPO_ROOT/platform/crates/ah-breakage-ingest" ]; then
+  BREAKAGE_STACK=1
+fi
+
+# Postgres: run this whole harness inside scripts/with-ephemeral-postgres.sh,
+# which creates a fresh loopback cluster with trust authentication, exports a
+# superuser DATABASE_URL, and tears the cluster down when we exit. We re-exec
+# before taking any lock or starting any server, so the cluster outlives every
+# process started below. The superuser URL is moved into a private variable
+# and DATABASE_URL is unset, so no other server or test inherits it.
+if [ "$BREAKAGE_STACK" -eq 1 ] && [ -z "${AH_E2E_BREAKAGE_PG_WRAPPED:-}" ]; then
+  export AH_E2E_BREAKAGE_PG_WRAPPED=1
+  AH_EPHEMERAL_PG_DB=breakage_e2e AH_EPHEMERAL_PG_MAX_CONNECTIONS=64 \
+    exec bash "$REPO_ROOT/scripts/with-ephemeral-postgres.sh" -- \
+    bash "$SCRIPT_DIR/start-servers.sh" "$@"
+fi
+BREAKAGE_PG_SUPERUSER_URL=""
+if [ "$BREAKAGE_STACK" -eq 1 ]; then
+  BREAKAGE_PG_SUPERUSER_URL="${DATABASE_URL:-}"
+  unset DATABASE_URL
+fi
+
 # Cleanup function for graceful exit
 WEBUI_BUILD_LOCK="$REPO_ROOT/scripts/webui-build-lock.sh"
 WEBUI_BUILD_LOCK_HELD=0
@@ -43,6 +75,9 @@ cleanup() {
   stop_server "${SSR_PID:-}"
   stop_server "${MOCK_API_PID:-}"
   stop_server "${ADMIN_API_PID:-}"
+  stop_server "${ADMIN_PLANE_PID:-}"
+  stop_server "${BREAKAGE_TRIAGE_PID:-}"
+  stop_server "${BREAKAGE_INGEST_PID:-}"
   # Release the WebUI build lock only after the dev server is gone, so a waiting
   # `just electron-build-webui` never swaps sources under a live dev server.
   if [ "$WEBUI_BUILD_LOCK_HELD" -eq 1 ]; then
@@ -313,6 +348,182 @@ export AH_E2E_ADMIN_API_KEYS_TENANT_ID AH_E2E_ADMIN_QUOTAS_TENANT_ID AH_E2E_PORT
 export PORTAL_API_SERVER_TOKEN
 echo "Seeded admin fixtures: api-keys tenant=$AH_E2E_ADMIN_API_KEYS_TENANT_ID quotas tenant=$AH_E2E_ADMIN_QUOTAS_TENANT_ID portal tenant=$AH_E2E_PORTAL_TENANT_ID"
 
+# -----------------------------------------------------------------------------
+# The breakage triage stack (specs/Breakage-Ingestion-API.md § Running the
+# service, § WebUI page; milestone BI6), when the platform submodule is present.
+#
+#   - `ah-breakage-ingest migrate` applies the service's migrations to the
+#     ephemeral database as the superuser (the genesis migration creates the
+#     `breakage_ingest` and `breakage_triage` logins; the cluster trusts
+#     loopback connections, so they need no password).
+#   - `serve-ingest` is the PUBLIC ingest process: it must hold neither the
+#     platform JWT secret nor the triage login (it refuses to start when either
+#     is in its environment), so it is started with both removed.
+#   - `serve-triage` is the INTERNAL operator process, with the triage login
+#     and a JWT secret generated for this run. The admin breakage spec mints
+#     operator tokens under the same secret, passed to the Playwright run
+#     alone (never exported to the other servers) under a name the services
+#     never read; nothing else holds it.
+#   - The groups are seeded through the real ingest routes
+#     (seed-breakage-ingest.mjs), never with SQL.
+#   - The admin-plane artifact's Vite dev server serves /admin/* and routes
+#     /operator/v1/breakage/* to serve-triage (webui/admin/vite.config.ts,
+#     BREAKAGE_TRIAGE_SERVER_URL), as the deployment's front proxy does on the
+#     admin origin.
+#
+# Ports: the services take a listen address, not port 0, so a loopback port
+# that was free a moment ago is picked for each (the approach
+# scripts/with-ephemeral-postgres.sh takes for its own port).
+# -----------------------------------------------------------------------------
+
+# A loopback TCP port that was free a moment ago.
+free_loopback_port() {
+  python3 - <<'PY'
+import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+PY
+}
+
+# Wait until `curl` of $2 answers an HTTP status matching the regex $3, while
+# the process $1 is alive; give up after $4 seconds.
+wait_for_http() {
+  local pid="$1" url="$2" expected="$3" seconds="$4" code=""
+  for _ in $(seq 1 "$seconds"); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      return 1
+    fi
+    code="$(curl -s -o /dev/null -w "%{http_code}" -H "Accept: text/html" "$url" 2>/dev/null || true)"
+    if printf '%s' "$code" | grep -Eq "^(${expected})$"; then
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+if [ "$BREAKAGE_STACK" -eq 1 ]; then
+  if [ -z "$BREAKAGE_PG_SUPERUSER_URL" ]; then
+    echo "ERROR: no ephemeral Postgres for the breakage stack (DATABASE_URL unset after re-exec)." >&2
+    exit 1
+  fi
+  BREAKAGE_BIN="$TARGET_ROOT/debug/ah-breakage-ingest"
+  if [ ! -x "$BREAKAGE_BIN" ] && [ -x "${BREAKAGE_BIN}.exe" ]; then
+    BREAKAGE_BIN="${BREAKAGE_BIN}.exe"
+  fi
+  if [ ! -x "$BREAKAGE_BIN" ]; then
+    echo "ERROR: $TARGET_ROOT/debug/ah-breakage-ingest[.exe] is missing." >&2
+    echo "       Build it first: just webui-build-mock" >&2
+    exit 1
+  fi
+
+  # The database URLs of the two service logins on the ephemeral cluster.
+  BREAKAGE_PG_HOSTPORT_DB="${BREAKAGE_PG_SUPERUSER_URL#postgres://*@}"
+  BREAKAGE_INGEST_DB_URL="postgres://breakage_ingest@${BREAKAGE_PG_HOSTPORT_DB}"
+  BREAKAGE_TRIAGE_DB_URL="postgres://breakage_triage@${BREAKAGE_PG_HOSTPORT_DB}"
+
+  echo "Migrating the breakage database..."
+  if ! BREAKAGE_MIGRATE_DATABASE_URL="$BREAKAGE_PG_SUPERUSER_URL" "$BREAKAGE_BIN" migrate \
+    >"$TEST_RUN_DIR/breakage-migrate.log" 2>&1; then
+    echo "ERROR: ah-breakage-ingest migrate failed." >&2
+    tail -20 "$TEST_RUN_DIR/breakage-migrate.log" >&2 2>/dev/null || true
+    exit 1
+  fi
+
+  # A fresh platform JWT secret and issuer for this run only (64 hex digits:
+  # 256 bits, above serve-triage's 32-byte floor).
+  BREAKAGE_JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+  BREAKAGE_JWT_ISSUER="https://platform.e2e.example.test"
+
+  BREAKAGE_INGEST_PORT="$(free_loopback_port)"
+  echo "Starting breakage ingest (serve-ingest) on 127.0.0.1:$BREAKAGE_INGEST_PORT..."
+  (
+    unset AH_JWT_SECRET AH_JWT_ISSUER BREAKAGE_TRIAGE_DATABASE_URL
+    export BREAKAGE_INGEST_LISTEN="127.0.0.1:$BREAKAGE_INGEST_PORT"
+    export BREAKAGE_INGEST_DATABASE_URL="$BREAKAGE_INGEST_DB_URL"
+    exec "$BREAKAGE_BIN" serve-ingest
+  ) >"$TEST_RUN_DIR/breakage-ingest.log" 2>&1 &
+  BREAKAGE_INGEST_PID=$!
+
+  BREAKAGE_TRIAGE_PORT="$(free_loopback_port)"
+  echo "Starting breakage triage (serve-triage) on 127.0.0.1:$BREAKAGE_TRIAGE_PORT..."
+  (
+    unset BREAKAGE_INGEST_DATABASE_URL
+    export BREAKAGE_TRIAGE_LISTEN="127.0.0.1:$BREAKAGE_TRIAGE_PORT"
+    export BREAKAGE_TRIAGE_DATABASE_URL="$BREAKAGE_TRIAGE_DB_URL"
+    export AH_JWT_SECRET="$BREAKAGE_JWT_SECRET"
+    export AH_JWT_ISSUER="$BREAKAGE_JWT_ISSUER"
+    exec "$BREAKAGE_BIN" serve-triage
+  ) >"$TEST_RUN_DIR/breakage-triage.log" 2>&1 &
+  BREAKAGE_TRIAGE_PID=$!
+
+  BREAKAGE_INGEST_BASE_URL="http://127.0.0.1:${BREAKAGE_INGEST_PORT}"
+  BREAKAGE_TRIAGE_BASE_URL="http://127.0.0.1:${BREAKAGE_TRIAGE_PORT}"
+  # Readiness. The ingest router answers an unknown path with its own 404
+  # problem; the triage router serves /metrics without a credential (it reads
+  # the database, so a 200 also proves the triage login connects).
+  if ! wait_for_http "$BREAKAGE_INGEST_PID" "$BREAKAGE_INGEST_BASE_URL/readiness-probe" "404" 30; then
+    echo "ERROR: breakage serve-ingest did not become ready on $BREAKAGE_INGEST_BASE_URL." >&2
+    tail -20 "$TEST_RUN_DIR/breakage-ingest.log" >&2 2>/dev/null || true
+    exit 1
+  fi
+  if ! wait_for_http "$BREAKAGE_TRIAGE_PID" "$BREAKAGE_TRIAGE_BASE_URL/metrics" "200" 30; then
+    echo "ERROR: breakage serve-triage did not become ready on $BREAKAGE_TRIAGE_BASE_URL." >&2
+    tail -20 "$TEST_RUN_DIR/breakage-triage.log" >&2 2>/dev/null || true
+    exit 1
+  fi
+  echo "Breakage ingest and triage ready."
+
+  echo "Seeding breakage groups through the ingest routes..."
+  BREAKAGE_SEED_ENV="$(BREAKAGE_INGEST_BASE_URL="$BREAKAGE_INGEST_BASE_URL" node seed-breakage-ingest.mjs)" || {
+    echo "ERROR: failed to seed the breakage groups." >&2
+    exit 1
+  }
+  eval "$BREAKAGE_SEED_ENV"
+  export AH_E2E_BREAKAGE_SEEDED_GROUPS
+
+  # The admin-plane artifact on its own origin (Vite dev server, run directly
+  # with node so its PID is the server's), routing the triage prefix.
+  ADMIN_PLANE_PORT="$(free_loopback_port)"
+  echo "Starting the admin-plane artifact on 127.0.0.1:$ADMIN_PLANE_PORT..."
+  (
+    cd "$REPO_ROOT/webui/admin"
+    export BREAKAGE_TRIAGE_SERVER_URL="$BREAKAGE_TRIAGE_BASE_URL"
+    exec node "$REPO_ROOT/node_modules/vite/bin/vite.js" \
+      --host 127.0.0.1 --port "$ADMIN_PLANE_PORT" --strictPort
+  ) >"$TEST_RUN_DIR/admin-plane.log" 2>&1 &
+  ADMIN_PLANE_PID=$!
+  ADMIN_PLANE_URL="http://127.0.0.1:${ADMIN_PLANE_PORT}"
+  if ! wait_for_http "$ADMIN_PLANE_PID" "$ADMIN_PLANE_URL/admin/breakage" "200" 60; then
+    echo "ERROR: the admin-plane dev server did not become ready on $ADMIN_PLANE_URL." >&2
+    tail -40 "$TEST_RUN_DIR/admin-plane.log" >&2 2>/dev/null || true
+    exit 1
+  fi
+  # The path rule: an unauthenticated list request through the admin origin
+  # must reach the triage process and be refused there (401), not be served
+  # by Vite.
+  if ! wait_for_http "$ADMIN_PLANE_PID" "$ADMIN_PLANE_URL/operator/v1/breakage/groups" "401" 10; then
+    echo "ERROR: $ADMIN_PLANE_URL does not route /operator/v1/breakage/* to serve-triage." >&2
+    tail -40 "$TEST_RUN_DIR/admin-plane.log" >&2 2>/dev/null || true
+    exit 1
+  fi
+  # Warm Vite's on-demand transform of the admin entry and the platform pages.
+  curl -s -o /dev/null --max-time 120 "$ADMIN_PLANE_URL/src/entry-admin.tsx" || true
+  echo "Admin-plane artifact ready at $ADMIN_PLANE_URL (triage routed to $BREAKAGE_TRIAGE_BASE_URL)."
+
+  export AH_E2E_ADMIN_PLANE_URL="$ADMIN_PLANE_URL"
+  export AH_E2E_BREAKAGE_TRIAGE_URL="$BREAKAGE_TRIAGE_BASE_URL"
+  # The run's JWT secret is NOT exported here: every server started below
+  # (the SSR sidecar, ...) would inherit it. It is handed to the Playwright
+  # run alone, through BREAKAGE_TEST_ENV at the `yarn test` line.
+  BREAKAGE_TEST_ENV=(
+    "AH_E2E_BREAKAGE_JWT_SECRET=$BREAKAGE_JWT_SECRET"
+    "AH_E2E_BREAKAGE_JWT_ISSUER=$BREAKAGE_JWT_ISSUER"
+  )
+fi
+
 # Start SSR sidecar (port 3002) with quiet mode
 # Note: `yarn dev` handles building automatically, no need for separate build step
 (
@@ -513,7 +724,9 @@ echo ""
 # Run tests and capture exit code
 # Note: We disable set -e temporarily to capture the exit code
 set +e
-yarn test "$@"
+# BREAKAGE_TEST_ENV (possibly empty) carries the breakage operator-token
+# secret into the Playwright run only; see the breakage stack above.
+env ${BREAKAGE_TEST_ENV[@]+"${BREAKAGE_TEST_ENV[@]}"} yarn test "$@"
 TEST_EXIT_CODE=$?
 set -e
 

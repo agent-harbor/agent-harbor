@@ -1582,7 +1582,17 @@ async fn drive_connection(
     let hello_ident = derive_hello_identity(entry).await;
     // Self-Hosted-Fleet M4: the executor-feature inventory this Hello carries.
     // Only the first connection waits for the probes; see `FeatureAdvertiser`.
-    let features = features.for_hello(name).await;
+    let mut features = features.for_hello(name).await;
+    // This executor runs task operations' pinned programs for the
+    // enrollment's organization, and says so in its `Hello`
+    // (`operations.program`, Executor-Enrollment §6.8): only an executor that
+    // advertises it is ever placed an operation's execution. The runner's own
+    // descriptor (with the enrollment's registered workflow commands) is the
+    // authority, so it replaces any same-named manifest entry.
+    let operation_runner = Arc::new(operation_runner_for(name, entry));
+    let operation_feature = operation_runner.feature();
+    features.retain(|feature| feature.name != operation_feature.name);
+    features.push(operation_feature);
 
     match send_hello_and_await_ack(name, conn, &hello_ident, features).await {
         Ok(HelloOutcome::Accepted) => {}
@@ -1723,7 +1733,8 @@ async fn drive_connection(
         // One hosted-workspace state per executor process, shared by every
         // connection: its write locks and its snapshot store outlive a
         // reconnect, and two connections never open the store twice.
-        .with_workspace_state(workspace_state);
+        .with_workspace_state(workspace_state)
+        .with_operation_runner(operation_runner);
     if let Some(cwd) = default_cwd {
         in_vm_services = in_vm_services.with_default_cwd(cwd);
     }
@@ -2075,6 +2086,37 @@ async fn advertised_features(
         features.push(vault_device);
     }
     features
+}
+
+/// The runner of task operations' programs for `entry`'s organization, with
+/// the workflow commands its `operations-config` registers. A registry that
+/// cannot be read is logged and replaced by an empty one: the executor still
+/// runs `script` operations, and never advertises a workflow command it could
+/// not verify.
+fn operation_runner_for(
+    name: &str,
+    entry: &EnrollmentEntry,
+) -> crate::server::operation_runner::OperationRunner {
+    let registry = match entry.operations_config.as_deref() {
+        None => ah_rest_server::operation_registry::OperationsConfig::default(),
+        Some(path) => {
+            match ah_rest_server::operation_registry::OperationsConfig::load_executor_registry(path)
+            {
+                Ok(registry) => registry,
+                Err(error) => {
+                    warn!(
+                        component = "ah-enrollment-pool",
+                        enrollment = %name,
+                        %error,
+                        "the enrollment's operations-config cannot be read; advertising no \
+                         workflow commands"
+                    );
+                    ah_rest_server::operation_registry::OperationsConfig::default()
+                }
+            }
+        }
+    };
+    crate::server::operation_runner::OperationRunner::for_this_process(Arc::new(registry))
 }
 
 async fn send_hello_and_await_ack(
@@ -3098,6 +3140,7 @@ pub mod production_connector {
         }
 
         #[test]
+        #[serial_test::parallel(env)]
         fn bootstrap_redeemed_identity_dir_uses_enrollment_state_tree() {
             let dir =
                 identity_dir_for_bootstrap_source(Path::new("/var/lib/ah/bootstrap.json"), "vm-1")
@@ -3120,6 +3163,7 @@ pub mod production_connector {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn redeemed_bootstrap_atomically_persists_inside_service_state_directory() {
             let tmp = tempfile::tempdir().expect("tempdir");
             let state_dir = tmp.path().join("var-lib-ah").join("enrollment-daemon");
@@ -3208,6 +3252,7 @@ pub mod production_connector {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn consumed_bootstrap_migrates_legacy_dual_tenant_spelling() {
             let tmp = tempfile::tempdir().expect("tempdir");
             let path = tmp.path().join("bootstrap.json");
@@ -3242,6 +3287,7 @@ pub mod production_connector {
         }
 
         #[test]
+        #[serial_test::parallel(env)]
         fn enrollment_response_identity_rejects_unrelated_tenant_qualified_ids() {
             let mut log =
                 TestLog::new("enrollment_response_identity_rejects_unrelated_tenant_qualified_ids");
@@ -3334,6 +3380,7 @@ pub mod production_connector {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn staged_vm_id_mismatch_does_not_consume_token() {
             use std::sync::{
                 Arc,
@@ -3413,6 +3460,7 @@ pub mod production_connector {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn redemption_uses_token_identity_not_local_enrollment_profile() {
             use std::sync::{Arc, Mutex};
 
@@ -3504,6 +3552,7 @@ pub mod production_connector {
         }
 
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn hostile_enrollment_response_keeps_token_and_publishes_no_svid() {
             let mut log =
                 TestLog::new("hostile_enrollment_response_keeps_token_and_publishes_no_svid");
@@ -3804,7 +3853,7 @@ pub mod production_connector {
         /// tightens it, and the `chmod` never runs when the sequence aborts.
         #[cfg(unix)]
         #[tokio::test]
-        #[serial_test::serial]
+        #[serial_test::serial(env)]
         async fn interrupted_redemption_never_exposes_the_private_key_to_other_users() {
             let mut log = TestLog::new("interrupted_redemption_never_exposes_the_private_key");
             let Some(_umask) = UmaskGuard::permissive_in_child(
@@ -3853,7 +3902,7 @@ pub mod production_connector {
         /// `0600` through the link), and redemption reports success.
         #[cfg(unix)]
         #[tokio::test]
-        #[serial_test::serial]
+        #[serial_test::serial(env)]
         async fn redemption_refuses_a_pre_planted_symlink_at_the_key_temp_path() {
             let mut log = TestLog::new("redemption_refuses_a_pre_planted_symlink");
             let Some(_umask) = UmaskGuard::permissive_in_child(
@@ -3921,7 +3970,7 @@ pub mod production_connector {
         /// unlink rather than used bare.
         #[cfg(unix)]
         #[tokio::test]
-        #[serial_test::serial]
+        #[serial_test::serial(env)]
         async fn redemption_recovers_from_temp_files_left_by_a_crashed_run() {
             let mut log = TestLog::new("redemption_recovers_from_crashed_run_temp_files");
             let Some(_umask) = UmaskGuard::permissive_in_child(
@@ -3980,7 +4029,7 @@ pub mod production_connector {
         /// holds the private key.
         #[cfg(unix)]
         #[tokio::test]
-        #[serial_test::serial]
+        #[serial_test::serial(env)]
         async fn redeemed_identity_modes_do_not_depend_on_the_process_umask() {
             let mut log = TestLog::new("redeemed_identity_modes_ignore_umask");
             let Some(_umask) = UmaskGuard::permissive_in_child(

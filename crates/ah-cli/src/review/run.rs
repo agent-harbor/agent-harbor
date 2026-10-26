@@ -722,7 +722,9 @@ mod tests {
     // Exercises the production settlement and persisted report, without a daemon:
     // the event stream is precisely what the loop writes for an in-place failure.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn in_place_failure_preserves_failed_and_cancelled_reviewers() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::test_support::{TestEnvVarGuard, log_failure_hint, write_test_log};
         let home = tempfile::tempdir().unwrap();
         let _home = TestEnvVarGuard::set("AH_HOME", home.path().to_str().unwrap());
@@ -777,7 +779,9 @@ mod tests {
     // The loop failed its setup before any reviewer started: the report names
     // setup and the loop's reason, and no reviewer reads as passed.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn a_setup_failure_in_the_loop_reports_setup_and_the_reason() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::test_support::{TestEnvVarGuard, log_failure_hint, write_test_log};
         let home = tempfile::tempdir().unwrap();
         let _home = TestEnvVarGuard::set("AH_HOME", home.path().to_str().unwrap());
@@ -818,6 +822,7 @@ mod tests {
     /// stays pending — so a loop that forgot a phase reads as a run that is
     /// not finished, never as one that is.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_loops_phase_states_map_onto_the_report_vocabulary() {
         let mut phases = BTreeMap::new();
         phases.insert("reviewers".to_string(), "succeeded".to_string());
@@ -852,6 +857,7 @@ mod tests {
     /// is carried over rather than parsed half-written, and a malformed line is
     /// skipped rather than ending the run's account.
     #[test]
+    #[serial_test::parallel(env)]
     fn events_are_read_whole_lines_at_a_time() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("events.jsonl");

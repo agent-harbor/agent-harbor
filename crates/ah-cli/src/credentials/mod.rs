@@ -4,6 +4,7 @@
 //! Credentials-related helpers for the CLI glue layer.
 
 pub mod acquisition_service;
+pub mod amp;
 pub mod cdp_consent;
 pub mod commands;
 pub mod custody;
@@ -15,7 +16,9 @@ pub mod email_forwarding_manual;
 pub mod email_forwarding_playbook;
 pub mod email_login;
 pub mod enroll;
+pub mod enroll_token;
 pub mod import_browser;
+pub mod import_opencode;
 pub mod login;
 pub mod mint;
 pub mod projection;

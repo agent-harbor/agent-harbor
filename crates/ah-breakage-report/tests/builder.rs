@@ -225,8 +225,17 @@ fn test_bi1b_builder_output_always_validates() {
         } else {
             0
         };
+        // On `proxy_header` and `agent_output` a changed field is one name
+        // (a header, a pattern id or a screen's window label); honest input
+        // there is a single named segment (spec § Fields). The agent-screen
+        // surfaces (AL19) are the first `agent_output` tuples registered.
+        let single_name_only = matches!(*collection_path, "proxy_header" | "agent_output");
         for _ in 0..field_count {
-            let path = arbitrary_path(&mut rng, &mut collapsed_keys);
+            let path = if single_name_only {
+                FieldPath::root().push_key(MEMBER_NAMES[rng.in_range(0, MEMBER_NAMES.len() - 1)])
+            } else {
+                arbitrary_path(&mut rng, &mut collapsed_keys)
+            };
             has_root |= path.is_root();
             truncated += usize::from(path.is_truncated());
             let expected = Expected::ALL[rng.in_range(0, Expected::ALL.len() - 1)];

@@ -104,6 +104,8 @@ fn session_record(id: &str) -> SessionRecord {
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        priority: Default::default(),
+        governing_data_sources: Vec::new(),
     }
 }
 

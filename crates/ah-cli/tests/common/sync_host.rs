@@ -25,7 +25,10 @@
 //! (`fetch-default.json`, `__ID__` replaced by the id). The stand-in can also
 //! answer every read after the `n`-th with a throttle stop, or kill the CLI
 //! (`kill -9` of its parent) when the `n`-th read arrives, before answering
-//! it. Every request is appended to `requests.log` and every start to
+//! it, or hold every answer to a profile behind a gate file until the test
+//! removes it (for at most 120 s): a test can then act at a known point
+//! between a sweep's request and its answer, as the HBR7 test of two
+//! concurrent re-keys must. Every request is appended to `requests.log` and every start to
 //! `starts.log`, so the tests assert on what the CLI sent.
 //!
 //! An unscripted listing page is answered with a JSON-RPC error (`-32603`),
@@ -58,6 +61,13 @@ while IFS= read -r request; do
   prof="$(printf '%s\n' "$request" | sed -n 's/.*"profilePath":"\([^"]*\)".*/\1/p')"
   prof="${prof##*/}"
   adir="$dir/answers/$prof"
+  # A gate holds every answer of the profile until the test removes it,
+  # for at most 120 s, so a test that fails before opening it cannot leave
+  # the stand-in waiting.
+  gate_waits=0
+  while [ -f "$adir/gate" ] && [ "$gate_waits" -lt 1200 ]; do
+    sleep 0.1; gate_waits=$((gate_waits + 1))
+  done
   # Per-profile failures: an exit, a request never answered, or a
   # scripted JSON-RPC error object, for every request of the profile.
   if [ -f "$adir/exit" ]; then exit 0; fi
@@ -181,6 +191,16 @@ impl SyncHost {
         } else {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// Hold every answer to `profile` (the request is still logged) until
+    /// [`Self::open_gate`]: lets a test act between two sweeps' requests.
+    pub fn close_gate(&self, profile: &str) {
+        std::fs::write(self.profile_dir(profile).join("gate"), "").expect("write the gate");
+    }
+
+    pub fn open_gate(&self, profile: &str) {
+        let _ = std::fs::remove_file(self.profile_dir(profile).join("gate"));
     }
 
     /// Remove the failure hooks of `profile`.

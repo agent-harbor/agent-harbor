@@ -149,6 +149,7 @@ mod tests {
     /// `/home/zaharyother` against the `/home/zahary` mount and reported `zfs`
     /// for a path that is really on the `/home` tmpfs.
     #[test]
+    #[serial_test::parallel(env)]
     fn sibling_sharing_a_textual_prefix_is_not_attributed_to_the_deeper_mount() {
         let entries = table();
         let selected =
@@ -164,6 +165,7 @@ mod tests {
 
     /// The genuinely-nested path still resolves to the deepest mount.
     #[test]
+    #[serial_test::parallel(env)]
     fn deepest_matching_mount_point_wins() {
         let entries = table();
         let selected =
@@ -174,6 +176,7 @@ mod tests {
 
     /// An exact match on the mount point itself resolves to that mount.
     #[test]
+    #[serial_test::parallel(env)]
     fn exact_mount_point_resolves_to_its_own_entry() {
         let entries = table();
         let selected = select_mount(&entries, Path::new("/home/zahary")).expect("a mount matches");
@@ -182,6 +185,7 @@ mod tests {
 
     /// Everything falls back to the root mount rather than returning nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn unrelated_path_falls_back_to_the_root_mount() {
         let entries = table();
         let selected =
@@ -193,6 +197,7 @@ mod tests {
     /// The kernel escapes spaces as `\040`; an unescaped table would split the
     /// mount point across two fields and mis-parse the filesystem type.
     #[test]
+    #[serial_test::parallel(env)]
     fn octal_escaped_mount_points_are_decoded() {
         let entries = parse_mount_table("none /mnt/my\\040disk ext4 rw 0 0\n");
         assert_eq!(entries.len(), 1);
@@ -205,6 +210,7 @@ mod tests {
 
     /// Short or truncated lines must be skipped rather than panicking.
     #[test]
+    #[serial_test::parallel(env)]
     fn malformed_lines_are_skipped() {
         let entries =
             parse_mount_table("\nbroken\ndevice /only-two-fields\nnone /ok ext4 rw 0 0\n");
@@ -216,6 +222,7 @@ mod tests {
     /// the former `ah agent fs status` placeholder always said "unknown".
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn current_directory_resolves_to_a_real_filesystem_type() {
         let cwd = std::env::current_dir().expect("cwd is readable");
         let fs_type = detect_filesystem_type(&cwd).expect("a filesystem type is detectable");

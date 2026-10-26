@@ -1009,6 +1009,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn verify_rejects_tamper_expiry_ttl_and_wrong_org() {
         let s = signer();
         let issued = "2026-06-20T00:00:00.000Z";
@@ -1048,6 +1049,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn descriptor_seal_open_roundtrips_and_detects_tamper() {
         let sealer = DescriptorSealer::from_root(b"root-key");
         let proj = ResourceProjection {

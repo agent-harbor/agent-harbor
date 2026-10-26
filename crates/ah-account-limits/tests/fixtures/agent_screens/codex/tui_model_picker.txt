@@ -1,0 +1,7 @@
+  Select Model and Effort
+  Access legacy models by running codex -m <model_name> or in your config.toml
+
+› 1. gpt-fixture (current)   Latest frontier agentic coding model.
+  2. gpt-fixture-mini        Smaller, faster, and cheaper.
+
+  Press enter to select reasoning effort, or esc to dismiss.

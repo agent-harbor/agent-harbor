@@ -19,8 +19,12 @@
 //!   ([`check_window_policy`], the rule the M23 forwarding playbooks follow).
 //! * `email_channel` registers the account's login mailbox over the M23
 //!   `/api/v1/login-mailboxes` route ([`LoginMailboxEnrollment`]).
-//! * `purpose: mint_issued_token` needs the M20 mint, which this command does
-//!   not run yet: such an intent is refused before anything runs, and kept.
+//! * `purpose: mint_issued_token` runs the M20 CDP consent mint last
+//!   ([`CdpSetupTokenMinter`]) on the same signed-in profile, once the
+//!   enrollment browser is closed, and stores the token as the shared
+//!   `LongLivedIssuedToken` account `<account>-token`. It needs `--consent-url`
+//!   (no real provider's consent page is built in until it is verified live);
+//!   a missing one is refused before anything runs, and the intent is kept.
 //!
 //! The intent is removed only once every requested credential was
 //! established; a failure leaves it (minus the factors already established)
@@ -38,6 +42,9 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Deserialize;
 use zeroize::Zeroizing;
 
+use crate::browser_profile_lock::{
+    PROFILE_LOCK_FILE, ProfileLockError, ReservedProfileLock, try_acquire_profile_lock,
+};
 use crate::config::ConfigResult;
 use ah_credentials::cdp_enrollment::{
     BrowserWindow, CdpBrowser, CdpPasskeyCeremony, CdpTotpSetup, ChromiumLaunch,
@@ -50,7 +57,9 @@ use ah_credentials::enrollment::{
     validate_provider_scope,
 };
 
+use super::cdp_consent::CdpMintSettings;
 use super::email_forwarding::{LoginMailboxEnrollment, resolve_client};
+use super::enroll_token::CdpSetupTokenMinter;
 
 /// How long a provider page step may take when the contract names no
 /// timeout: the developer approves "add passkey" / "turn on 2FA" in it.
@@ -89,6 +98,15 @@ pub struct EnrollArgs {
     /// account name).
     #[arg(long)]
     pub slug: Option<String>,
+    /// `purpose: mint_issued_token`: the provider's CLI-token consent page
+    /// to drive (env `AH_MINT_CONSENT_URL`). Required for a token mint: no
+    /// real provider's page is built in until it is verified live.
+    #[arg(long, env = "AH_MINT_CONSENT_URL", value_name = "URL")]
+    pub consent_url: Option<String>,
+    /// `purpose: mint_issued_token`: base URL of the 1-token probe that names
+    /// the token's organization (env `AH_MINT_PROBE_BASE_URL`).
+    #[arg(long, env = "AH_MINT_PROBE_BASE_URL", value_name = "URL")]
+    pub probe_url: Option<String>,
     /// Emit the outcome as JSON.
     #[arg(long)]
     pub json: bool,
@@ -238,6 +256,30 @@ pub fn chromium_user_data_dir(profile_dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Take the Agent Browser Profile lock of `profile_dir` for an enrollment run.
+/// A live holder (an `ah browser` instance, a forwarding-setup window, another
+/// enrollment) is named in the refusal.
+pub(crate) fn lock_enrollment_profile(profile_dir: &Path) -> Result<ReservedProfileLock> {
+    let name = profile_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    try_acquire_profile_lock(
+        &profile_dir.join(PROFILE_LOCK_FILE),
+        &format!("enroll-{}", uuid::Uuid::new_v4().simple()),
+        &name,
+    )
+    .map_err(|error| match error {
+        ProfileLockError::Held(holder) => anyhow!(
+            "browser profile '{name}' is in use ({}); close it (`ah browser kill {}`) and run \
+             `ah credentials enroll` again",
+            holder.instance_id,
+            holder.instance_id
+        ),
+        ProfileLockError::Io(error) => error.context("lock the browser profile"),
+    })
+}
+
 /// Whether a window can be shown here.
 fn has_display() -> bool {
     if cfg!(target_os = "linux") {
@@ -265,11 +307,12 @@ pub async fn run_enroll(
             )
         })?;
     let wants = |factor: EnrollFactor| intent.enroll.contains(&factor);
-    if intent.purpose == EnrollPurpose::MintIssuedToken {
+    let mints_token = intent.purpose == EnrollPurpose::MintIssuedToken;
+    if mints_token && args.consent_url.is_none() {
         // The intent stays recorded: nothing below ran.
         bail!(
-            "login request {} also asks for a long-lived token mint, which `ah credentials \
-             enroll` does not run yet (Credential-Automation M20); the intent is kept",
+            "login request {} also asks for a long-lived token mint, which drives the provider's \
+             consent page: pass --consent-url (env AH_MINT_CONSENT_URL); the intent is kept",
             args.request_id
         );
     }
@@ -309,8 +352,11 @@ pub async fn run_enroll(
     } else {
         BrowserWindow::Headed
     };
-    if needs_browser {
-        check_window_policy(window, &pages.urls())?;
+    let needs_window = needs_browser || mints_token;
+    if needs_window {
+        let mut urls = pages.urls();
+        urls.extend(args.consent_url.as_deref());
+        check_window_policy(window, &urls)?;
         if window == BrowserWindow::Headed && !has_display() {
             bail!(
                 "no display to show the enrollment window on; run `ah credentials enroll` in \
@@ -324,6 +370,11 @@ pub async fn run_enroll(
         inputs.passphrase = Zeroizing::new(super::vault_unlock::resolve_vault_passphrase(
             args.vault_passphrase.clone(),
         )?);
+    } else if let Some(passphrase) = args.vault_passphrase.clone() {
+        // A token-only mint seals into the vault when there is one; without
+        // a flag, the seal unlocks the way other commands do (environment,
+        // OS keystore, terminal prompt) and says so when it cannot.
+        inputs.passphrase = Zeroizing::new(passphrase);
     }
     if wants(EnrollFactor::Totp) && args.totp_key_stdin {
         let mut line = Zeroizing::new(String::new());
@@ -339,9 +390,21 @@ pub async fn run_enroll(
         inputs.login_mailbox = Some(Arc::new(registrar));
     }
 
-    let browser = if needs_browser {
+    // The run holds the Agent Browser Profile lock from before the first
+    // browser until the command ends (the lock `ah browser` and the
+    // email-forwarding setup window take), so a concurrent `ah browser`
+    // launch is refused with the holder named instead of racing Chromium's
+    // own singleton. The ceremonies' browser and the token mint's browser
+    // run one after the other inside this single hold.
+    let (user_data_dir, _profile_lock) = if needs_window {
         let profile_dir = resolve_intent_profile(&intent.profile_path)?;
         let user_data_dir = chromium_user_data_dir(&profile_dir)?;
+        let lock = lock_enrollment_profile(&profile_dir)?;
+        (Some(user_data_dir), Some(lock))
+    } else {
+        (None, None)
+    };
+    let browser = if let (true, Some(user_data_dir)) = (needs_browser, user_data_dir.clone()) {
         let executable = args
             .browser
             .clone()
@@ -393,6 +456,21 @@ pub async fn run_enroll(
                 failure: spec.failure.clone(),
                 timeout: timeout_of(spec.timeout_seconds),
             },
+        )));
+    }
+
+    if let (true, Some(user_data_dir)) = (mints_token, user_data_dir) {
+        let settings = CdpMintSettings {
+            consent_url: args.consent_url.clone(),
+            probe_url: args.probe_url.clone(),
+            browser_bin: args.browser.as_ref().map(|p| p.display().to_string()),
+            headless: args.headless,
+            page_timeout: None,
+        };
+        inputs.token_minter = Some(Arc::new(CdpSetupTokenMinter::new(
+            user_data_dir,
+            settings,
+            browser.clone(),
         )));
     }
 
@@ -465,6 +543,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn page_contract_parses_and_rejects_unknown_fields() {
         let pages: EnrollmentPages = serde_json::from_str(
             r#"{ "passkey": { "rp_id": "provider.example", "origin": "https://provider.example",
@@ -481,6 +560,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn intent_profiles_resolve_paths_and_refuse_nested_names() {
         // Absolute on this platform: a rooted `/x` is relative to the current
         // drive on Windows, so it is spelled `C:/x` there
@@ -500,6 +580,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_profile_without_chromium_data_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         assert!(chromium_user_data_dir(dir.path()).is_err());

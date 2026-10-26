@@ -1,0 +1,5 @@
+{
+  "plan": {"type": "pro"},
+  "limits": [{"window": "5h", "used_percent": 37}],
+  "email": "work-a@example.com"
+}

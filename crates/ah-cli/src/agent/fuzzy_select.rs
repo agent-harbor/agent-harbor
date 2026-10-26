@@ -245,6 +245,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fuzzy_score_exact_match() {
         let mut matcher = Matcher::new(Config::DEFAULT);
         let items = make_items(&["alpha", "beta", "gamma"]);
@@ -254,6 +255,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fuzzy_score_prefix_match() {
         let mut matcher = Matcher::new(Config::DEFAULT);
         let items = make_items(&["feature-auth", "fix-auth-bug", "auth-refactor"]);
@@ -264,6 +266,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fuzzy_score_no_match_filtered_out() {
         let mut matcher = Matcher::new(Config::DEFAULT);
         let items = make_items(&["alpha", "beta", "gamma"]);
@@ -272,6 +275,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fuzzy_items_sorted_by_score() {
         let mut matcher = Matcher::new(Config::DEFAULT);
         let items = make_items(&["abcdef", "abcxyz", "abc"]);
@@ -284,6 +288,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fuzzy_empty_query_returns_all() {
         let mut matcher = Matcher::new(Config::DEFAULT);
         let items = make_items(&["alpha", "beta", "gamma"]);

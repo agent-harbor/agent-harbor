@@ -1,0 +1,9 @@
+You are currently using your subscription to power your Claude Code usage
+
+Current session: 37% used · resets Oct 24, 3pm (UTC)
+Current week (all models): 12% used · resets Oct 30, 9am (UTC)
+Current week (Sonnet only): 5% used · resets Oct 30, 9am (UTC)
+Current week (Opus): 61% used · resets Oct 30, 9:30am (UTC)
+
+What's contributing to your limits usage?
+Approximate, based on local sessions on this machine — does not include other devices or claude.ai. Behaviors are independent characteristics, not a breakdown.

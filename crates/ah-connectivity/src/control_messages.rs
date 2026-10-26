@@ -717,6 +717,12 @@ pub enum ControlMessage {
 
     /// Server→executor: no token was issued.
     RecordingUploadTokenRefused(RecordingUploadTokenRefused),
+
+    /// Executor→server: issue a `session_import` token for importing this
+    /// executor's native agent sessions. See [`IssueSessionImportToken`]. The
+    /// gateway answers with [`ControlMessage::RecordingUploadTokenIssued`] or
+    /// [`ControlMessage::RecordingUploadTokenRefused`].
+    IssueSessionImportToken(IssueSessionImportToken),
 }
 
 /// Redeem the single-use credential reference an `ExecuteAgent` command
@@ -785,6 +791,21 @@ pub struct CredentialRedemptionRefused {
 pub struct IssueRecordingUploadToken {
     pub session_id: String,
 }
+
+/// Ask the gateway for a recording-upload token with the `session_import`
+/// scope (Fleet-Session-Archive.md §3, "Authentication").
+///
+/// Sent by the executor on a fresh bidirectional stream of its own
+/// SVID-authenticated connection; the gateway answers with
+/// [`RecordingUploadTokenIssued`] or [`RecordingUploadTokenRefused`] on the
+/// same stream. It has no fields: the token names no session, and the gateway
+/// takes the executor id, the organization and the owner from the
+/// connection's validated SVID, never from the peer. The token lets the
+/// executor register its imported sessions (`POST /api/v1/sessions/import`)
+/// and upload their recordings, and nothing else.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueSessionImportToken {}
 
 /// The token an [`IssueRecordingUploadToken`] produced, presented as
 /// `Authorization: AhRecordingToken <token>` on the session's recording
@@ -907,6 +928,7 @@ impl ControlMessage {
             ControlMessage::IssueRecordingUploadToken(_) => None,
             ControlMessage::RecordingUploadTokenIssued(_) => None,
             ControlMessage::RecordingUploadTokenRefused(_) => None,
+            ControlMessage::IssueSessionImportToken(_) => None,
         }
     }
 
@@ -962,6 +984,7 @@ impl ControlMessage {
             ControlMessage::IssueRecordingUploadToken(_) => Ok(()),
             ControlMessage::RecordingUploadTokenIssued(_) => Ok(()),
             ControlMessage::RecordingUploadTokenRefused(_) => Ok(()),
+            ControlMessage::IssueSessionImportToken(_) => Ok(()),
         }
     }
 }
@@ -1050,6 +1073,21 @@ mod tests {
             serde_json::from_str::<ControlMessage>(&json).expect("decode"),
             refused
         );
+    }
+
+    /// Fleet-Session-Archive FSA4: the session-import token request has no
+    /// fields and carries no tenant; its wire tag is stable.
+    #[test]
+    fn session_import_token_request_round_trips_without_fields() {
+        let ask = ControlMessage::IssueSessionImportToken(IssueSessionImportToken {});
+        let json = serde_json::to_string(&ask).expect("serialize");
+        assert_eq!(json, r#"{"type":"issue-session-import-token"}"#);
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            ask
+        );
+        assert_eq!(ask.org_id(), None);
+        assert!(ask.validate_tenant("any-org").is_ok());
     }
 
     #[test]

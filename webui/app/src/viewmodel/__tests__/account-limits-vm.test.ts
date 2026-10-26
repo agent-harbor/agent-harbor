@@ -8,7 +8,8 @@
  * sort, countdown formatting, held and presumed-rollover windows, freshness
  * badges, credits balances, credential expiry (reusing `expirySeverity`),
  * applying SSE updates with the clock re-based, filters, collector notes, and
- * the never-render-secret invariant. No browser, DOM or SolidJS; no mocks.
+ * the never-render-secret invariant, and (AL11b) the manual-refresh states, the
+ * Refresh button and its plain-language outcomes. No browser, DOM or SolidJS; no mocks.
  * Every account name and device id is an invented fixture.
  */
 
@@ -19,6 +20,7 @@ import type {
   AccountLimitWindow,
   AccountLimits,
   AccountLimitsList,
+  AccountLimitsRefreshFinished,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
@@ -26,6 +28,8 @@ import {
   accountIdFromHash,
   accountLimitsCardHref,
   applyCredentialsUpdated,
+  applyRefreshFinished,
+  applyRefreshStarted,
   applyWindowUpdated,
   availabilityAt,
   collectorNote,
@@ -38,6 +42,13 @@ import {
   formatClockTime,
   formatResetCountdown,
   peakUsedPercentAt,
+  REFRESH_RESULT_TIMEOUT_MS,
+  refreshAccepted,
+  refreshFailed,
+  refreshFailureMessage,
+  refreshRefused,
+  refreshRequested,
+  type RefreshStates,
   serverNowMs,
   sortByAvailability,
   stateFromList,
@@ -46,6 +57,8 @@ import {
   toCredentialSummaryModel,
   toDashboardModel,
   toLimitsSummaryModel,
+  toRefreshAllModel,
+  toRefreshButtonModel,
   toWindowMeterModel,
   windowFreshnessAt,
 } from '../account-limits-vm';
@@ -1031,8 +1044,8 @@ describe('account-limits view model names credentials as the CLI does (AL4b)', (
       NOW,
     );
     const byKind = Object.fromEntries(device.expiries.map(row => [row.kind, row]));
-    expect(byKind.access).toMatchObject({ value: 'Implausible (2100-01-01)', severity: 'warn' });
-    expect(byKind.refresh).toMatchObject({ value: 'in >1y', severity: 'ok' });
+    expect(byKind['access']).toMatchObject({ value: 'Implausible (2100-01-01)', severity: 'warn' });
+    expect(byKind['refresh']).toMatchObject({ value: 'in >1y', severity: 'ok' });
     // Exactly at the horizon it is still a countdown.
     const atHorizon = toCredentialDeviceModel(
       facts({ access_expires_at_ms: NOW + COUNTDOWN_HORIZON_MS }),
@@ -1103,5 +1116,325 @@ describe('account-limits view model names credentials as the CLI does (AL4b)', (
     const dropped = applyCredentialsUpdated(stateFromList(list, NOW), update, NOW);
     expect(dropped.state.accounts[0]!.credential_summary).toBeUndefined();
     expect(toAccountCardModel(dropped.state.accounts[0]!, NOW, UTC).credentialSummary).toBeNull();
+  });
+});
+
+// =============================================================================
+// Manual refresh (AL11b)
+// =============================================================================
+
+describe('account-limits view model tracks a manual refresh (AL11b)', () => {
+  const WORK_A = 'claude:work-a';
+  const finished = (overrides: Partial<AccountLimitsRefreshFinished> = {}) => ({
+    refresh_id: 'r-1',
+    account_id: WORK_A,
+    outcome: 'ok',
+    windows: 3,
+    now_ms: NOW + 2 * SECOND,
+    ...overrides,
+  });
+  const button = (states: RefreshStates, at = NOW, target = account(WORK_A)) =>
+    toRefreshButtonModel(target, states[target.account_id], at, UTC.clock);
+
+  it('is idle and named after its account before any refresh', () => {
+    expect(button({})).toEqual({
+      label: 'Refresh',
+      ariaLabel: 'Refresh limits of work-a (claude)',
+      disabled: false,
+      busy: false,
+      status: null,
+      tone: null,
+    });
+  });
+
+  it('runs from the request to refresh_finished, then shows the outcome', () => {
+    let states = refreshRequested({}, WORK_A, NOW);
+    expect(button(states)).toMatchObject({
+      label: 'Refreshing…',
+      disabled: true,
+      busy: true,
+      status: 'Refreshing…',
+      tone: 'progress',
+    });
+    states = refreshAccepted(states, { refresh_id: 'r-1', accounts: [WORK_A] }, NOW + 50);
+    expect(states[WORK_A]).toEqual({ phase: 'running', refreshId: 'r-1', sinceMs: NOW });
+    states = applyRefreshStarted(states, {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      now_ms: NOW + SECOND,
+    });
+    expect(states[WORK_A]).toEqual({ phase: 'running', refreshId: 'r-1', sinceMs: NOW });
+    expect(button(states, NOW + SECOND).disabled).toBe(true);
+    states = applyRefreshFinished(states, finished());
+    expect(button(states, NOW + 3 * SECOND)).toEqual({
+      label: 'Refresh',
+      ariaLabel: 'Refresh limits of work-a (claude)',
+      disabled: false,
+      busy: false,
+      status: 'Refreshed from the provider API (3 windows)',
+      tone: 'ok',
+    });
+    expect(
+      button(applyRefreshFinished(states, finished({ windows: 1 })), NOW + 3 * SECOND).status,
+    ).toBe('Refreshed from the provider API (1 window)');
+  });
+
+  it('keeps the outcome when refresh_finished beats the 202 of the same refresh', () => {
+    let states = refreshRequested({}, WORK_A, NOW);
+    states = applyRefreshStarted(states, { refresh_id: 'r-1', account_id: WORK_A, now_ms: NOW });
+    states = applyRefreshFinished(states, finished());
+    states = refreshAccepted(states, { refresh_id: 'r-1', accounts: [WORK_A] }, NOW + 5 * SECOND);
+    expect(states[WORK_A]!.phase).toBe('finished');
+    expect(button(states, NOW + 5 * SECOND).disabled).toBe(false);
+    // A newer refresh's acceptance does replace it.
+    states = refreshAccepted(states, { refresh_id: 'r-2', accounts: [WORK_A] }, NOW + 6 * SECOND);
+    expect(states[WORK_A]).toEqual({
+      phase: 'running',
+      refreshId: 'r-2',
+      sinceMs: NOW + 6 * SECOND,
+    });
+  });
+
+  it("follows a refresh another client started (the CLI's, or Refresh all)", () => {
+    const states = applyRefreshStarted({}, { refresh_id: 'cli', account_id: WORK_A, now_ms: NOW });
+    expect(button(states)).toMatchObject({ disabled: true, busy: true });
+    expect(
+      button(applyRefreshFinished(states, finished({ refresh_id: 'cli', outcome: 'no_collector' })))
+        .status,
+    ).toBe('No refresh source yet for this account');
+  });
+
+  it('shows a 409 backoff with the time it ends and waits until then', () => {
+    const until = NOW + 2 * HOUR + 32 * MINUTE; // 14:32 UTC
+    const states = refreshRefused({}, WORK_A, { reason: 'backoff', until_ms: until }, NOW);
+    expect(button(states)).toMatchObject({
+      label: 'Refresh',
+      disabled: true,
+      busy: false,
+      status: 'Backing off until 14:32',
+      tone: 'warning',
+    });
+    expect(button(states, until - 1).disabled).toBe(true);
+    // Once the backoff has ended the button is back and the stale time is gone.
+    expect(button(states, until)).toMatchObject({ disabled: false, status: null, tone: null });
+  });
+
+  it('words the host cap and a throttled outcome with their times', () => {
+    const until = NOW + MINUTE; // 12:01 UTC
+    const capped = refreshRefused({}, WORK_A, { reason: 'host_cap', until_ms: until }, NOW);
+    expect(button(capped)).toMatchObject({
+      disabled: true,
+      status: 'This device made its calls to the provider this minute; try again at 12:01',
+    });
+    const throttled = applyRefreshFinished(
+      {},
+      finished({ outcome: 'throttled', windows: 0, until_ms: NOW + 5 * MINUTE }),
+    );
+    expect(button(throttled)).toMatchObject({
+      disabled: true,
+      status: 'The provider asked to wait until 12:05',
+      tone: 'warning',
+    });
+    // A backoff the server gave no end for does not hold the button.
+    const open = refreshRefused({}, WORK_A, { reason: 'backoff', until_ms: null }, NOW);
+    expect(button(open)).toMatchObject({ disabled: false, status: 'Backing off' });
+  });
+
+  it('says "no refresh source" in plain words, naming a setup token', () => {
+    const refused = refreshRefused({}, WORK_A, { reason: 'no_collector', until_ms: null }, NOW);
+    expect(button(refused)).toMatchObject({
+      disabled: false,
+      status: 'No refresh source yet for this account',
+      tone: 'info',
+    });
+    const setupToken = account(WORK_A, { credential_summary: summary() });
+    expect(button(refused, NOW, setupToken).status).toBe(
+      "No refresh source: a Claude setup token can't read the usage API. Its limits appear " +
+        "when the proxy carries the account's traffic.",
+    );
+    // A usage endpoint's 403 ends as `unsupported`: no verdict on the credential.
+    const noScope = applyRefreshFinished({}, finished({ outcome: 'unsupported', windows: 0 }));
+    expect(button(noScope)).toMatchObject({
+      status: "No refresh source yet: this credential can't read the provider's usage",
+      tone: 'info',
+      disabled: false,
+    });
+  });
+
+  it.each([
+    [
+      'credential_unavailable',
+      'credential_encrypted',
+      "The stored credential is encrypted and the daemon can't open it",
+    ],
+    ['credential_unavailable', 'credential_missing', 'No credential is stored for this account'],
+    [
+      'credential_unavailable',
+      'credential_unreadable',
+      "The stored credential can't be used for a refresh",
+    ],
+    [
+      'awaiting_agent_refresh',
+      null,
+      'The access token has expired; the agent renews it the next time it runs with this account',
+    ],
+    [
+      'signed_out',
+      null,
+      'The provider says the account is signed out; refresh stops until its credential changes',
+    ],
+    ['invalid', null, 'The provider refused the credential; refresh stops until it changes'],
+    ['drift', null, "The provider's answer changed shape; the collector needs an update"],
+    ['error', null, 'The call failed; try again later'],
+    ['settings_invalid', null, "The daemon's account limits configuration could not be read"],
+    ['in_progress', null, 'A refresh of this account is already running'],
+    ['teleported', null, 'Not refreshed (teleported)'],
+  ])('words %s (%s) plainly', (reason, detail, text) => {
+    const states = refreshRefused(
+      {},
+      WORK_A,
+      { reason, until_ms: null, ...(detail === null ? {} : { detail }) },
+      NOW,
+    );
+    expect(button(states).status).toBe(text);
+    expect(button(states).disabled).toBe(false);
+  });
+
+  it('words a failed request by its status', () => {
+    expect(refreshFailureMessage(404)).toBe('This account is no longer in the credential registry');
+    expect(refreshFailureMessage(503)).toBe(
+      'No refresh is possible here: refresh runs in the Agent Harbor daemon',
+    );
+    expect(refreshFailureMessage(401)).toContain('ah webui --open');
+    expect(refreshFailureMessage(null)).toBe('Could not reach the daemon to refresh');
+    expect(refreshFailureMessage(500)).toBe('The refresh request failed (HTTP 500)');
+    const states = refreshFailed({}, WORK_A, refreshFailureMessage(404), NOW);
+    expect(button(states)).toMatchObject({ disabled: false, tone: 'error' });
+  });
+
+  it('gives up waiting for a result after the timeout, so the button never stays disabled', () => {
+    const states = refreshAccepted(
+      refreshRequested({}, WORK_A, NOW),
+      { refresh_id: 'r-1', accounts: [WORK_A] },
+      NOW,
+    );
+    expect(button(states, NOW + REFRESH_RESULT_TIMEOUT_MS - 1).disabled).toBe(true);
+    expect(button(states, NOW + REFRESH_RESULT_TIMEOUT_MS)).toMatchObject({
+      disabled: false,
+      busy: false,
+      status: 'No result reached this page; the limits show what is stored',
+    });
+  });
+
+  it('applies a refresh of all accounts: started, skipped with reasons, and already running', () => {
+    let states = applyRefreshStarted(
+      {},
+      {
+        refresh_id: 'other',
+        account_id: 'claude:work-c',
+        now_ms: NOW - SECOND,
+      },
+    );
+    states = refreshAccepted(
+      states,
+      {
+        refresh_id: 'all-1',
+        accounts: [WORK_A],
+        skipped: [
+          { account_id: 'claude:work-b', reason: 'backoff', until_ms: NOW + HOUR },
+          { account_id: 'codex:work-a', reason: 'no_collector' },
+          { account_id: 'claude:work-c', reason: 'in_progress' },
+          { account_id: 'claude:work-d', reason: 'in_progress' },
+        ],
+      },
+      NOW,
+    );
+    expect(states[WORK_A]).toEqual({ phase: 'running', refreshId: 'all-1', sinceMs: NOW });
+    expect(button(states, NOW, account('claude:work-b')).status).toBe('Backing off until 13:00');
+    expect(button(states, NOW, account('codex:work-a')).status).toBe(
+      'No refresh source yet for this account',
+    );
+    // The running refresh keeps its id and start; an unknown one runs from now.
+    expect(states['claude:work-c']).toEqual({
+      phase: 'running',
+      refreshId: 'other',
+      sinceMs: NOW - SECOND,
+    });
+    expect(states['claude:work-d']).toEqual({ phase: 'running', refreshId: null, sinceMs: NOW });
+    // Its refresh_finished, under its own id, ends it.
+    states = applyRefreshFinished(
+      states,
+      finished({ account_id: 'claude:work-d', refresh_id: 'elsewhere' }),
+    );
+    expect(states['claude:work-d']!.phase).toBe('finished');
+  });
+
+  it('summarizes Refresh all and holds it while any refresh runs', () => {
+    expect(toRefreshAllModel({ phase: 'idle' }, {}, NOW)).toEqual({
+      label: 'Refresh all',
+      disabled: false,
+      busy: false,
+      status: null,
+    });
+    expect(toRefreshAllModel({ phase: 'requesting' }, {}, NOW)).toMatchObject({
+      label: 'Refreshing…',
+      disabled: true,
+      status: 'Asking the daemon to refresh every account…',
+    });
+    const running = refreshAccepted({}, { refresh_id: 'a', accounts: [WORK_A] }, NOW);
+    const accepted = { phase: 'accepted', started: 1, skipped: 2 } as const;
+    expect(toRefreshAllModel(accepted, running, NOW)).toEqual({
+      label: 'Refreshing…',
+      disabled: true,
+      busy: true,
+      status: 'Refreshing 1 account; 2 accounts not refreshed (each card says why)',
+    });
+    const done = applyRefreshFinished(running, finished({ refresh_id: 'a' }));
+    expect(toRefreshAllModel(accepted, done, NOW)).toMatchObject({
+      disabled: false,
+      status: 'Refreshed 1 account; 2 accounts not refreshed (each card says why)',
+    });
+    expect(toRefreshAllModel({ phase: 'accepted', started: 0, skipped: 1 }, {}, NOW).status).toBe(
+      'No account could be refreshed now; 1 account not refreshed (each card says why)',
+    );
+    // A refresh that never reported back stops holding it.
+    expect(toRefreshAllModel(accepted, running, NOW + REFRESH_RESULT_TIMEOUT_MS).disabled).toBe(
+      false,
+    );
+  });
+
+  it('puts the button on cards with a limit source only, through the dashboard model', () => {
+    const states = refreshRefused({}, WORK_A, { reason: 'backoff', until_ms: NOW + HOUR }, NOW);
+    const model = toDashboardModel(
+      [account(WORK_A), account('opencode:work-a', { no_limit_source: true }, [])],
+      'provider',
+      DEFAULT_FILTERS,
+      NOW,
+      { ...UTC, refreshStates: states },
+    );
+    const cards = Object.fromEntries(
+      model.groups.flatMap(group => group.cards).map(card => [card.accountId, card]),
+    );
+    expect(cards[WORK_A]!.refresh).toMatchObject({
+      disabled: true,
+      status: 'Backing off until 13:00',
+    });
+    expect(cards['opencode:work-a']!.refresh).toBeNull();
+    // Without refresh states every card with a source is idle.
+    expect(toAccountCardModel(account(WORK_A), NOW).refresh).toMatchObject({
+      disabled: false,
+      status: null,
+    });
+  });
+
+  it('never renders a detail it does not know as text', () => {
+    // `detail` is a fixed code from the server; an unknown one is not shown.
+    const states = refreshRefused(
+      {},
+      WORK_A,
+      { reason: 'credential_unavailable', until_ms: null, detail: 'sk-ant-oat01-NOTASECRET' },
+      NOW,
+    );
+    expect(JSON.stringify(button(states))).not.toContain('sk-ant');
   });
 });

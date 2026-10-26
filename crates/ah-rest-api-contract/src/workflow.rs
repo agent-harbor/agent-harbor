@@ -600,7 +600,11 @@ pub struct ScriptOperationRequest {
 /// request can only choose among what was registered, and a file in the task's
 /// repository grants nothing. The server pins the registered program's digest
 /// when the operation is created ([`OperationRecord::pinned`]); the executor
-/// refuses to run a program whose bytes no longer match it.
+/// refuses to run a program whose bytes no longer match it. On a hosted
+/// deployment the registry is the organization's own: its executors register
+/// commands in their own configuration and advertise them with their digests,
+/// and the operation pins the advertised one (`specs/Graph-Workflows.md`,
+/// "Operation executions on an organization's executor").
 ///
 /// The command runs exactly like a script operation: as an execution session
 /// of the task, with `AH_OPERATION_INPUT`/`AH_OPERATION_OUTPUT`, its output

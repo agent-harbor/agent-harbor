@@ -16,7 +16,9 @@
 //!   capability available on the current system.
 //! - [`id`]: The [`ContainerId`] opaque identifier for process containers.
 //! - [`error`]: Error types ([`ContainError`]) for containment operations.
-//! - [`timeout`]: The [`Deadline`] type for timeout-bounded operations.
+//! - [`timeout`]: The [`Deadline`] type for timeout-bounded operations, and
+//!   [`join_within`], the bounded thread join that keeps a teardown path from
+//!   blocking forever in `pthread_join`.
 //! - [`traits`]: The [`ProcessContainer`] and [`ContainedProcess`] traits
 //!   defining the containment interface.
 //!
@@ -207,7 +209,7 @@ pub use macos::{ProcessTreeContainedProcess, ProcessTreeContainer};
 pub use error::ContainError;
 pub use id::ContainerId;
 pub use tier::ContainmentTier;
-pub use timeout::Deadline;
+pub use timeout::{Deadline, join_within};
 pub use traits::{ContainedProcess, ProcessContainer};
 
 #[cfg(test)]
