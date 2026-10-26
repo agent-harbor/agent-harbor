@@ -5574,6 +5574,56 @@
       connection is down and catches up on the next one; its cursor and
       skew live beside an AL16 cursor of the same database when both exist,
       and the store corrects new own observations by the most recent one.
+    - *Review (2026-10-26).* Two defects fixed and one untested guard
+      covered, each with a test red without it:
+      - The executor's device was its bare executor id. A named REST
+        client binds the id its =X-AH-Device-Id= names on first use (AL16)
+        and an executor id may be lowercase hex, so a client that bound it
+        first shared the executor's numbering (its first report was refused
+        =local_seq_conflict=), skew and rows. Executor reports are now
+        stored under =executor:<executor id>= (=executor_device_id=), which
+        no REST client can name
+        (=an_executor_and_a_named_key_naming_the_same_id_are_two_devices=).
+      - A gateway that stores no reports (none of a database; one older
+        than AL17, which finishes the stream unanswered; a hosted one, whose
+        =ah_executor_gateway= login holds no grant on the account-limit
+        tables, unserved on hosted) was asked again every backoff round, and
+        logged an audit refusal each time. Such a login's PostgreSQL
+        =insufficient_privilege= / =undefined_table= is now =unavailable=,
+        and the executor stops asking on that connection after an
+        =unavailable= or empty answer
+        (=an_executor_asks_a_gateway_that_stores_nothing_once_per_connection=,
+        =a_gateway_login_without_account_limit_grants_answers_unavailable_on_postgres=).
+        That a hosted deployment stores no executor report at all is
+        recorded in
+        =issues/2026-10-26-a-hosted-executor-gateway-stores-no-executor-account-limit-reports.org=.
+      - No test exercised the remote proxy's exclusion of 401/403 windows;
+        =e2e_remote_proxy_reports_limit_headers_to_server= now does.
+      Checked and kept: the device and organization come only from the
+      SVID (a mismatched claim is =executor_mismatch=); only window fields
+      leave the proxy (the reviewed batch field list); the scope check is
+      the server's; the buffer is bounded (2,000); the =llm-api-proxy=
+      dev-dependency adds no crate (already linked through =ah-cli=) and no
+      =dependency_closure= test covers =ah-rest-server='s dev graph; no test
+      reaches a provider (the proxy routes to a loopback simulator). The
+      implementer's five falsifying mutations were re-run and are red.
+      Review regression runs (2026-10-26, after merging =origin/agents=
+      =1f7d8220c8=; cargo nextest inside =scripts/nix-env.sh=,
+      =AH_TEST_RESOURCE_GUARD=1=, the PostgreSQL legs through
+      =scripts/with-ephemeral-postgres.sh=, no snapshot daemon):
+      =ah-executor-control-proto= and =ah-connectivity= =--lib= 47 passed;
+      =llm-api-proxy= (library and the five suites above) 727 passed;
+      =ah-rest-server= (the ten suites above) 85 of 86, the one failure
+      the open issue
+      =2026-10-22-the-account-limits-no-secret-bytes-test-gets-no-sse-frame-after-its-first-in-process-write.org=
+      ("no SSE frame within 3 s after write 1"), and its library filters
+      82 passed; =ah-cli= (the seven suites above) 31 passed and its
+      library filters 76 passed; =ah-local-db= account-limit suites 18 and
+      library 1 passed; clippy =-D warnings= of the same targets, clean.
+      Remaining weak spots: an executor (like the remote proxy) may write
+      any account of its organization, which the spec does not restrict;
+      a proxy on an unscoped token still posts, and is refused, once per
+      response.
 
 *** Outstanding Tasks
     - [ ] =just test-rust-package ah-rest-server account_limits_executor_report=: pending (not run: snapshot daemon restart pending operator sudo).
