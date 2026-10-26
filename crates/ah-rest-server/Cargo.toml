@@ -100,6 +100,8 @@ ah-executor-control-proto = { workspace = true }
 ah-extensions = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+# SDS9: the history adapters the daemon runs (`history_sync`).
+ah-history-adapters = { workspace = true }
 ah-ipc = { workspace = true }
 # EP14: `usd` budgets are priced from the versioned price table.
 ah-llm-cost = { workspace = true }
