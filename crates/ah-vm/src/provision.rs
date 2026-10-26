@@ -51,7 +51,7 @@
 //!     name: Some("provision-demo"),
 //!     image: "ubuntu:24.04",
 //!     cpus: None, memory_mb: None, disk_gb: None,
-//!     mounts: vec![], cloud_init: None,
+//!     mounts: vec![], ssh_user: None, cloud_init: None,
 //! }).unwrap();
 //! mock.start_vm(&vm_id).unwrap();
 //!
@@ -253,7 +253,7 @@ pub struct ProvisionResult {
 /// let vm = mock.create_vm(&VmCreateOptions {
 ///     name: Some("test"), image: "alpine:3.19",
 ///     cpus: None, memory_mb: None, disk_gb: None,
-///     mounts: vec![], cloud_init: None,
+///     mounts: vec![], ssh_user: None, cloud_init: None,
 /// }).unwrap();
 /// mock.start_vm(&vm).unwrap();
 /// let result = provision_vm(&mock, &vm, &ProvisionConfig::default()).unwrap();
@@ -582,6 +582,7 @@ mod tests {
     /// values: no cloud-config, no SSH key, no ZFS/Btrfs, health check
     /// enabled, no extra install flags.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_provision_config_defaults() {
         let config = ProvisionConfig::default();
         assert!(config.cloud_config.is_none());
@@ -595,6 +596,7 @@ mod tests {
     /// Verify that [`generate_cloud_config`] produces valid cloud-init
     /// YAML with the correct structure and content for a default config.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_cloud_config_default() {
         let config = ProvisionConfig::default();
         let yaml = generate_cloud_config(&config);
@@ -639,6 +641,7 @@ mod tests {
     /// Verify that [`generate_cloud_config`] includes SSH keys when
     /// provided.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_cloud_config_with_ssh_key() {
         let config = ProvisionConfig {
             ssh_public_key: Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA test@host".to_string()),
@@ -659,6 +662,7 @@ mod tests {
     /// Verify that [`generate_cloud_config`] includes ZFS setup commands
     /// when requested.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_cloud_config_with_zfs() {
         let config = ProvisionConfig {
             setup_zfs: true,
@@ -679,6 +683,7 @@ mod tests {
     /// Verify that [`generate_cloud_config`] includes Btrfs setup commands
     /// when requested.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_cloud_config_with_btrfs() {
         let config = ProvisionConfig {
             setup_btrfs: true,
@@ -695,6 +700,7 @@ mod tests {
     /// Verify that [`generate_cloud_config`] omits the health check line
     /// when `run_health_check` is false.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_cloud_config_no_health_check() {
         let config = ProvisionConfig {
             run_health_check: false,
@@ -711,6 +717,7 @@ mod tests {
     /// Verify that [`generate_cloud_config`] passes install flags through
     /// to the install script.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_cloud_config_with_install_flags() {
         let config = ProvisionConfig {
             install_flags: vec!["--cli-only".to_string(), "--no-color".to_string()],
@@ -726,6 +733,7 @@ mod tests {
 
     /// Verify the internal [`shell_escape`] function.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_shell_escape() {
         assert_eq!(shell_escape("hello"), "'hello'");
         assert_eq!(shell_escape("it's"), r"'it'\''s'");
@@ -736,6 +744,7 @@ mod tests {
     /// Verify that [`INSTALL_SCRIPT_URL`] and [`INSTALL_COMMAND`] are
     /// consistent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_install_constants_consistency() {
         assert!(
             INSTALL_COMMAND.contains(INSTALL_SCRIPT_URL),

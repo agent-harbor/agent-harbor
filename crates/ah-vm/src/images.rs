@@ -236,6 +236,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_resolve_macos_tahoe() {
         let r = resolve("macos-tahoe").expect("macos-tahoe is registered");
         assert_eq!(r.oci_ref, "ghcr.io/agent-harbor/macos-tahoe:latest");
@@ -243,12 +244,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_resolve_ubuntu_arm() {
         let r = resolve("ubuntu-arm").expect("ubuntu-arm is registered");
         assert_eq!(r.fetch_tool, FetchTool::Tart);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_resolve_windows_arm() {
         let r = resolve("windows-arm").expect("windows-arm is registered");
         assert_eq!(r.fetch_tool, FetchTool::Tarball);
@@ -257,11 +260,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_resolve_unknown_returns_none() {
         assert!(resolve("does-not-exist").is_none());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_fetch_command_uses_tart_for_macos_tahoe() {
         assert_eq!(
             fetch_command("macos-tahoe").as_deref(),
@@ -270,6 +275,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_fetch_command_uses_gh_release_for_windows_arm() {
         let cmd = fetch_command("windows-arm").expect("windows-arm has a fetch command");
         assert!(
@@ -282,6 +288,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_fetch_command_for_tag_pins_release() {
         let cmd = fetch_command_for_tag("windows-arm", "v0.42.0")
             .expect("windows-arm has a tagged fetch command");
@@ -290,12 +297,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_fetch_command_for_tag_only_works_on_tarball() {
         // macos-tahoe is Tart -> None.
         assert!(fetch_command_for_tag("macos-tahoe", "v0.42.0").is_none());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_list_is_sorted_and_nonempty() {
         let v = list();
         assert!(v.len() >= 7, "expected 7+ entries, got {}", v.len());
@@ -307,6 +316,7 @@ mod tests {
 
     // M21: Generic Alpine/Ubuntu ZFS goldens.
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_resolve_alpine_zfs_x86_64() {
         let r = resolve("alpine-zfs-x86_64").expect("alpine-zfs-x86_64 is registered");
         assert_eq!(r.fetch_tool, FetchTool::GhReleaseDisk);
@@ -316,6 +326,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_resolve_alpine_zfs_aarch64() {
         let r = resolve("alpine-zfs-aarch64").expect("alpine-zfs-aarch64 is registered");
         assert_eq!(r.fetch_tool, FetchTool::GhReleaseDisk);
@@ -323,6 +334,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_resolve_ubuntu_zfs_x86_64() {
         let r = resolve("ubuntu-zfs-x86_64").expect("ubuntu-zfs-x86_64 is registered");
         assert_eq!(r.fetch_tool, FetchTool::GhReleaseDisk);
@@ -331,6 +343,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_resolve_ubuntu_zfs_aarch64() {
         let r = resolve("ubuntu-zfs-aarch64").expect("ubuntu-zfs-aarch64 is registered");
         assert_eq!(r.fetch_tool, FetchTool::GhReleaseDisk);
@@ -338,6 +351,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_fetch_command_uses_gh_release_for_zfs_goldens() {
         for name in [
             "alpine-zfs-x86_64",
@@ -359,6 +373,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_fetch_command_for_tag_works_on_gh_release_disk() {
         let cmd = fetch_command_for_tag("alpine-zfs-x86_64", "v0.42.0")
             .expect("alpine-zfs-x86_64 supports tagged fetch");
@@ -368,6 +383,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ah_vm_images_list_includes_all_four_zfs_goldens() {
         let names: Vec<_> = list().iter().map(|r| r.logical).collect();
         assert!(names.contains(&"alpine-zfs-x86_64"));

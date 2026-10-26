@@ -2930,6 +2930,7 @@ dependencies = [
  "ah-mux-ah",
  "ah-mux-core",
  "ah-proc-contain",
+ "ah-test-process-tree",
  "anyhow",
  "async-trait",
  "ci-skip-tracker",
@@ -4312,6 +4313,7 @@ version = "0.6.16"
 dependencies = [
  "ah-cloud-bootstrap",
  "ah-proc-contain",
+ "ah-test-process-tree",
  "chrono",
  "ci-skip-tracker",
  "fs2",
