@@ -314,6 +314,16 @@ vm-starting-point-contract = { max-threads = 1 }
 # simultaneous 60s timeouts on `f725a32f8` actually measured. Queueing happens
 # before process start, so the wait does not count against the per-test budget.
 production-nix-evaluation = { max-threads = 1 }
+# The devshell-name/validation tests, which ask `nix eval` about a flake they
+# wrote to a temp dir. Unlike the family above they evaluate nothing large --
+# their flakes are ten lines and deliberately malformed, so both `nix eval`
+# attempts in `ah_core::devshell::devshell_names` must FAIL before the regex
+# fallback the tests actually assert on runs. The work is therefore trivial;
+# what is not trivial is `nix` START-UP, which blocks on the Nix store's big
+# garbage-collector lock whenever auto-GC is running -- and CI sets
+# min-free/max-free, so it is. Admitting them one at a time keeps the suite
+# from stacking its own `nix` invocations on top of that wait.
+devshell-nix-eval = { max-threads = 1 }
 # Live devcontainer image-launch tests build images and run nested Agent Harbor
 # servers through one host Docker/Podman daemon. Serializing the binary avoids
 # concurrent image builds and container lifecycle calls overwhelming the shared
@@ -540,6 +550,55 @@ slow-timeout = { period = "300s", terminate-after = 30, grace-period = "30s" }
 # selected-profile override resolves before this one.
 filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(/^nixos_/)'
 test-group = 'production-nix-evaluation'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The devshell tests that shell out to `nix eval`. Five of them were killed at
+# exactly 60s on the x86_64-linux leg of run 40068765958 -- four `ah-core`
+# members at consecutive scheduler indices (9673-9676, i.e. admitted together)
+# plus `ah-cli`'s `test_devshell_validation_with_flake` at 5576:
+#
+#   ah-core devshell::tests::test_devshell_names_empty_flake        60.052s
+#   ah-core devshell::tests::test_devshell_names_regex_parsing      60.014s
+#   ah-core devshell::tests::test_devshell_validation_success       60.043s
+#   ah-core devshell::tests::test_devshell_validation_failure       60.052s
+#   ah-cli  task::tests::test_devshell_validation_with_flake        60.017s
+#
+# They are not slow. Measured on a 32-core x86_64 NixOS host inside the dev
+# shell, the whole `ah-core` family runs in 1.177s -- about 0.26s per test:
+#
+#   Summary [1.177s] 6 tests run: 6 passed, 803 skipped
+#
+# So the budget is not being spent on the assertions, and raising it is not
+# papering over slow test logic. `devshell_names` asks `nix eval` twice before
+# falling back to the regex parse these tests assert on, and a `nix` process
+# cannot start while the store's big garbage-collector lock is held. CI sets
+# min-free/max-free, so auto-GC runs during the suite and that wait is
+# unbounded from the test's point of view -- 0.26s of work behind a lock that
+# can hold for minutes. The same tests show up merely as SLOW [>30s] on the
+# darwin leg of the same run, which is the identical mechanism at a lower load.
+#
+# Deliberately NOT fixed by bounding the `nix eval` calls in
+# `devshell_names`: a timeout there would make a healthy-but-slow flake fall
+# through to the regex parse, which cannot see devshells defined through
+# overlays or let-bindings. That trades a visible timeout for a silently wrong
+# answer in production, which is the worse failure.
+#
+# 60s x 5 = 300s mirrors the production-flake entry above, and for the same
+# reason: it is long enough to outlast a GC pause while still terminating a
+# genuinely wedged `nix`.
+#
+# The selector is a name pattern, not the five that happened to fail, so a
+# sixth devshell test inherits the budget instead of rediscovering it. It
+# selects nine tests, verified with `cargo nextest list -E` against this
+# filter: the five above plus `ah-core`'s `test_devshell_names_no_flake` and
+# `test_devshell_without_flake` and `ah-cli`'s `test_devshell_validation_no_flake`
+# and `test_devshell_only_for_new_branches`. Those four lose nothing by being
+# included -- each returns before any `nix` call (there is no flake to ask
+# about) and finishes in about 0.00s, so a budget they never approach is
+# invisible to them.
+filter = '(package(=ah-core) & test(/^devshell::tests::/)) | (package(=ah-cli) & test(/^task::tests::test_devshell_/))'
+test-group = 'devshell-nix-eval'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
