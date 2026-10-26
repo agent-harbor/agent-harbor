@@ -1,0 +1,49 @@
+#+TITLE: The agent-output e2e tests fail when they run after 15:00 UTC
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor, branch account-limits, the AL20 review (cargo nextest, 2026-10-26 15:31 UTC)
+  :area: crates/ah-rest-server/tests/account_limits_agent_output.rs (e2e_session_output_limit_message_records_observation, e2e_no_part_of_a_limit_message_is_logged_stored_or_reported)
+  :END:
+
+* Observed
+
+  Both tests fail deterministically when run at 15:31 UTC, on a tree whose
+  agent-output code and tests AL20 did not change (=git diff bfd8513af5
+  66d887192a= touches only =tests/account_limits_scheduler.rs= in
+  =ah-rest-server=):
+
+  #+begin_example
+  e2e_session_output_limit_message_records_observation:
+    assertion `left == right` failed: [<only the weekly/sonnet row of claude:work-b>]
+      left: 1
+     right: 2
+  #+end_example
+
+  The second fails at its own window count (line 729).
+
+* Expected
+
+  An e2e test does not depend on the time of day it runs at
+  (=specs/Account-Limits-Dashboard.md= § Agent output: a message's reset
+  must lie within the window it names, which the AL19b review enforced).
+
+* Cause
+
+  The tests print Claude Code's session message with a fixed time, =resets
+  3pm (UTC)=, a few minutes before the wall clock. A bare time is read as
+  the next 15:00 UTC after the line (=next_three_pm_utc= in the test). Since
+  the AL19b review bounds a message's reset to the window it names (five
+  hours for the session window), a line printed after about 15:00 UTC names
+  a reset almost a day ahead and is rightly rejected, so the session window
+  the tests wait for is never recorded. Before 10:00 UTC the next 3 pm is
+  also more than five hours ahead. The tests therefore pass only between
+  about 10:00 and 15:00 UTC.
+
+* Remedy
+
+  Derive the printed hour from the line's own time (the first whole hour at
+  least one hour after it, printed as Claude Code prints it), and compute
+  the expected reset from the same value instead of =next_three_pm_utc=.
