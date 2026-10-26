@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: DBISO-M11 (a process step) can run now. DBISO-M1's code is in the tree, awaiting review and landing on agents; then the fleet switch to ah-release before DBISO-M2 lands, and the operator's answer on release-channel Nix builds of the Linux release artifacts. The operator accepted every areq, open question and new surface on 2026-10-25; the fixture repository's owner, LFS use and deploy key are confirmed when it is created (DBISO-M8).
+  :next_steps: DBISO-M11's merge of agents-to-dev-2026-10-14 is on agents; whether PR #658 is closed is the operator's decision. DBISO-M1's code is in the tree, awaiting review and landing on agents; then the fleet switch to ah-release before DBISO-M2 lands, and the operator's answer on release-channel Nix builds of the Linux release artifacts. The operator accepted every areq, open question and new surface on 2026-10-25; the fixture repository's owner, LFS use and deploy key are confirmed when it is created (DBISO-M8).
   :last_updated: 2026-10-26
   :current_milestone: DBISO-M1
   :executive_summary: Implement [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]] and [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md]]: release builds always open their own state (DBISO-AREQ1) through two build channels with their own roots, one more migration flatten whose retired-lineage databases are reset loudly with quarantine and import, a loud refusal and explicit ah db repair for unrecognized histories, migrations frozen at dev (during the interim, an agents rewrite that affects a released build ships with another flatten) with fixture-based upgrade and rollback gates at dev. DBISO-M1 in progress (code landed, fleet switch pending); the rest not started.
@@ -500,7 +500,7 @@
 
 ** DBISO-M11: Reconcile the stalled promotion branch
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: small
    :END:
@@ -509,11 +509,11 @@
     The interim release constraint (Introduction): the interim begins with nothing stranded on a promotion branch. A process step under the Metacraft branching policy, carried out by the operator or the agent stabilising =agents=; no spec change.
 
 *** Deliverables
-    - [ ] Merge =agents-to-dev-2026-10-14= into =agents= (a merge, not a cherry-pick), so its four commits that =agents= lacks (CI and test fixes) are not lost.
-    - [ ] The operator decides whether pull request #658 is closed in favour of a fresh =agents-to-dev-<date>= branch cut after DBISO-M10, since at most one promotion branch may be open.
+    - [X] Merge =agents-to-dev-2026-10-14= into =agents= (a merge, not a cherry-pick), so its four commits that =agents= lacks (CI and test fixes) are not lost. (2026-10-26: =git merge --no-ff= of =3266100c3=, =c9cd26e5e=, =e59794875= and =4f5998cc6= onto =f8b940017=, reviewed and committed as one merge commit on =agents=. Kept as made: the cargo-registry contracts accepting the =bare-metal= capacity label, which both fail on =agents= without it, and the S1 row's =DenyAnyReason=. Resolved to =agents=: the secret fixture, which =a9be5ec90= had already fixed the same way with a portable base and a precondition check, with the branch's more specific precondition message (naming the blocking ancestor and its mode) ported onto it; and the =lint-off-push= mutation, which =241b895ec= removed together with the push trigger it tested. Review changes in the merge: the S1 row comment no longer names a host, and the =Expect= match moved into one =Row::matches= so the later =check_rows= tables read =DenyAnyReason= too. Inherited, not introduced: =test-cargo-registry-contract= (=nix/packages.nix= builder count) and =test-extras-ci-coverage-contract= (focused recipe attributes) fail on =f8b940017= as well.)
+    - [ ] The operator decides whether pull request #658 is closed in favour of a fresh =agents-to-dev-<date>= branch cut after DBISO-M10, since at most one promotion branch may be open. An operator decision; the agent does not take it.
 
 *** Verification
     - test_name: promotion branch contained in agents
       file: none (git check)
       description: =git rev-list --count origin/agents..origin/agents-to-dev-2026-10-14= prints 0
-      status: pending
+      status: passing (2026-10-26: after the merge was pushed, =git rev-list --count origin/agents..origin/agents-to-dev-2026-10-14= printed 0. Also run on the merged tree: =server::session_identity= 24/24 and =exec_policy= 13/13 including =test_removal_policy_table=; =test-agents-branch-ci-contract=, =test-cargo-registry-failure-artifact-contract= and =test-cargo-registry-fod-contract= pass; clippy =-D warnings= clean on =ah-cli= and =ah-command-trace-server=.)
