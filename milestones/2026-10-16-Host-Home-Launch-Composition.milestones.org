@@ -1913,7 +1913,30 @@
       =agy.log=, =conversation_summaries.db= and =cache/onboarding.json= keep
       that run's updates. Later runs set =_AH_TEST_HOME=. No token file or
       keyring entry of the operator was written.
-    - Package suites: see HL13 suite results below (recorded after the rebase onto =origin/agents=).
+    - Package suites (2026-10-25/26, =just test-rust-package <crate>= in the
+      dev shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=): ah-agents
+      1801/1803 before the rebase (the two known =sandbox_integration=
+      tests; =antigravity::= 26/26 after it). After the rebase onto
+      =7a14e736cd5=: ah-command-trace-e2e-tests 85/86, the failure being
+      =amp_launch_reports_capture_capability_truthfully= (failing on the
+      HL12 baseline too); ah-cli focused =agy= 32/33, =host_home_= 7/7,
+      =held_placeholder= 15/15; ah-cli 5122/5178. Of the 56 ah-cli failures,
+      52 are in the families classified under HL4, HL5, HL8, HL11 and HL12
+      (live anti-halting, ZFS =branch_exec=, AgentHarborFS interpose, SSH
+      remote-agent matrix, launched sub-session notifications, review detach,
+      =review_recursive_executable=, single-user executor, VM recipe,
+      milestone-lint docs, =background_proc_cli=, =branch_view_live_ah_state=,
+      =chat_history_backfill_outcomes_e2e=, =complete_rest_m18_cli=,
+      session-recording, session-new, task-scenario, unsandboxed-stop). Of the
+      other four, =held_login_custody_e2e::an_agy_login_pushed_from_a_device_is_served_by_the_proxy_host=
+      ("the missing client is named, not a rejection": the proxy says
+      =oauth_client_unavailable= as a rejection) and
+      =browser_profile_email_names_accepted_everywhere= (backfill fails) also
+      fail alone on the baseline =7a14e736cd5=;
+      =sandbox_keeps_symlink_git_dir_isolated= passes alone; and
+      =test_cli_renews_oss_session_with_refresh_token= passes 2 of 3 alone
+      (the HL12 flake). Clippy (=-D warnings=, all targets) on ah-agents,
+      ah-cli and ah-command-trace-e2e-tests and rustfmt are clean.
     - Unverified: the fleet host itself (its agy build, its settings, its
       registry entry and launch log were not read: no non-interactive SSH
       access); that agy 1.4.x reads its login from the selected data root in
