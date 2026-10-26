@@ -6,8 +6,9 @@
 
 ## History (`ah history ...`, `ah mcp history`)
 
-Search and read the history sources (`llm-chat-history`, `session-history`)
-through the daemon, with one search across every source the caller may read
+Search and read the history sources (`llm-chat-history`, `session-history`,
+and since SDS9 the adapter sources `messages`, `email` and `forums`) through
+the daemon, with one search across every source the caller may read
 and normalized transcripts. Agents use these commands inside their sessions;
 a user can use them at a terminal too.
 
@@ -28,6 +29,7 @@ SUBCOMMANDS
   search     Search every readable source at once
   show       Print one conversation as a normalized transcript
   thread     Print the messages around one message of a conversation
+  sync       Sync the configured history accounts (outside a session only)
 
 FILTERS (sources, list, search)
   --source <SOURCE>          Only this source; repeatable
@@ -69,6 +71,21 @@ later messages are not shown.
 `list` prints conversations newest first (`--limit` 1 to 200, default 50).
 `sources` prints each readable source with its conversation count, last
 activity and partitions.
+
+### `ah history sync [--account NAME]... [--format markdown|json]`
+
+Asks the daemon to run the history adapters of the configured accounts
+(`[history-accounts.<name>]`, every account by default; `--account` is
+repeatable) and prints one line per account: its adapter, source and
+partition, and the conversations written and whether it is up to date, or why
+it failed (`auth`, `rate-limited`, `malformed`, `status`, `transport`,
+`account-mismatch`, `credential`, `busy`, `config`, `io`). It runs outside a
+session only (inside one it exits with an error before asking the daemon),
+and the daemon refuses it to anything but a human UI (`403`). An account that
+is not configured is `404`. See
+[Sensitive-Data-Sources.md § History adapters as implemented (SDS9)](../Sensitive-Data-Sources.md#history-adapters-as-implemented-sds9)
+and the guide
+[connecting-communication-history.md](../../docs/guides/connecting-communication-history.md).
 
 ### Credentials
 
