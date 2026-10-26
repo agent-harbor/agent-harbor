@@ -514,6 +514,12 @@ pub struct ServerConfig {
     /// a launch granted an endpoint fails.
     pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
 
+    /// SDS9: the helper process that reads the Apple Messages store for its
+    /// history adapter (`ah history read-apple-messages`; the daemon never
+    /// opens that foreign database itself). `None` refuses an Apple Messages
+    /// account; the `ah` daemon names its own binary.
+    pub history_store_reader: Option<ah_history_adapters::apple_messages::HelperCommand>,
+
     /// SDS10: how long an endpoint's dynamic operation waits for a human on
     /// the Approval Bus before it is refused.
     pub endpoint_approval_timeout: std::time::Duration,
@@ -1153,6 +1159,7 @@ impl Default for ServerConfig {
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
             data_access_policy: Default::default(),
             endpoint_credentials: None,
+            history_store_reader: None,
             endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
             event_storage_policy: EventStoragePolicy::default(),

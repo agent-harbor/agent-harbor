@@ -2135,6 +2135,9 @@ impl Server {
             // SDS8: the history conversation model, per source
             // (`ah history`, `ah mcp history`).
             .route("/history/sources", get(handlers::history::get_sources))
+            // SDS9: run the history adapters of the configured accounts
+            // (human UIs only; `ah history sync`).
+            .route("/history/sync", post(handlers::history::post_sync))
             .route(
                 "/history/conversations",
                 get(handlers::history::list_conversations),

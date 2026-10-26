@@ -75,6 +75,39 @@ pub enum HistoryCommands {
     Show(HistoryShowArgs),
     /// Print the messages around one message of a conversation.
     Thread(HistoryThreadArgs),
+    /// Sync the configured history accounts ([history-accounts.<name>]):
+    /// the daemon reads Slack, e-mail, GitHub and the exports into the
+    /// messages, email and forums sources. Outside a session only.
+    Sync(HistorySyncArgs),
+    /// Read one page of the Apple Messages store, as JSON. The daemon runs
+    /// this in a helper process so that it never opens that foreign
+    /// database itself.
+    #[command(name = "read-apple-messages", hide = true)]
+    ReadAppleMessages(ReadAppleMessagesArgs),
+}
+
+/// `ah history sync`.
+#[derive(Args, Clone, Debug)]
+pub struct HistorySyncArgs {
+    /// Only this configured account; repeatable. Every account by default.
+    #[arg(long = "account", value_name = "NAME")]
+    pub accounts: Vec<String>,
+    #[command(flatten)]
+    pub output: HistoryOutputArgs,
+}
+
+/// `ah history read-apple-messages` (the daemon's helper).
+#[derive(Args, Clone, Debug)]
+pub struct ReadAppleMessagesArgs {
+    /// The store (`chat.db`).
+    #[arg(long)]
+    pub path: std::path::PathBuf,
+    /// Read the messages after this `ROWID`.
+    #[arg(long, default_value_t = 0)]
+    pub after: i64,
+    /// Rows to read at most.
+    #[arg(long, default_value_t = ah_history_adapters::apple_messages::MESSAGES_PER_PAGE)]
+    pub limit: usize,
 }
 
 /// How a subcommand prints its result.
@@ -335,6 +368,30 @@ impl HistoryOps {
     }
 }
 
+/// The daemon's answer to `ah history sync`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySyncReports {
+    /// One report per account.
+    pub accounts: Vec<ah_history_adapters::SyncReport>,
+}
+
+impl HistoryOps {
+    /// Sync `accounts` (every configured account when empty), outside a
+    /// session.
+    pub async fn sync(&self, accounts: &[String]) -> Result<HistorySyncReports> {
+        decode(
+            self.client
+                .post(
+                    "api/v1/history/sync",
+                    &serde_json::json!({ "accounts": accounts }),
+                )
+                .await?,
+            "sync",
+        )
+    }
+}
+
 /// Print `value` as `format` asks: its JSON, or `markdown(value)`.
 fn emit<T: serde::Serialize>(
     out: &mut impl std::io::Write,
@@ -352,6 +409,18 @@ fn emit<T: serde::Serialize>(
 impl HistoryArgs {
     /// Run the subcommand, printing to stdout.
     pub async fn run(self, global_json: bool) -> Result<()> {
+        if let HistoryCommands::ReadAppleMessages(args) = &self.command {
+            // The helper reads a local file and talks to no daemon.
+            return read_apple_messages(args, &mut std::io::stdout());
+        }
+        if matches!(self.command, HistoryCommands::Sync(_))
+            && HistoryClient::session_only()?.is_some()
+        {
+            anyhow::bail!(
+                "ah history sync runs outside a session only: syncing makes the daemon sign in \
+                 to your accounts, which is yours to start"
+            );
+        }
         let ops = HistoryOps::connect().await?;
         self.run_with(&ops, global_json, &mut std::io::stdout()).await
     }
@@ -417,8 +486,23 @@ impl HistoryArgs {
                     render::thread,
                 )
             }
+            HistoryCommands::Sync(args) => {
+                let reports = ops.sync(&args.accounts).await?;
+                emit(out, args.output.format(global_json), &reports, render::sync)
+            }
+            HistoryCommands::ReadAppleMessages(args) => read_apple_messages(&args, out),
         }
     }
+}
+
+/// `ah history read-apple-messages`: one page of the store, as JSON
+/// (`ah_history_adapters::apple_messages::read_store_page`).
+fn read_apple_messages(args: &ReadAppleMessagesArgs, out: &mut impl std::io::Write) -> Result<()> {
+    let page =
+        ah_history_adapters::apple_messages::read_store_page(&args.path, args.after, args.limit)?;
+    serde_json::to_writer(&mut *out, &page)?;
+    writeln!(out)?;
+    Ok(())
 }
 
 // =============================================================================

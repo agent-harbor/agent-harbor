@@ -661,3 +661,117 @@ pub async fn recent_messages_for(
     read.commit(charge, vec![transcript.conversation.id.clone()], masked).await?;
     Ok(Some(transcript))
 }
+
+/// `POST /api/v1/history/sync` body.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistorySyncRequest {
+    /// The configured accounts to sync (`[history-accounts.<name>]`); every
+    /// account when empty or absent.
+    #[serde(default)]
+    pub accounts: Vec<String>,
+}
+
+/// `POST /api/v1/history/sync` response.
+#[derive(Debug, Clone, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistorySyncResponse {
+    /// One report per account, in the order synced.
+    pub accounts: Vec<ah_history_adapters::SyncReport>,
+}
+
+/// `POST /api/v1/history/sync` (SDS9): run the history adapters of the
+/// configured accounts, in the daemon, outside every sandbox
+/// (`crate::history_sync`).
+///
+/// Only a human UI may start a sync: it makes the daemon sign in to the
+/// user's accounts with credentials from the vault and write their history,
+/// which no agent session (whatever it is granted) and no REST client may
+/// cause. The response is the outcome per account (counts and failure
+/// kinds, never content or a credential), and every sync is audited
+/// (`data-source.sync`).
+///
+/// # Errors
+///
+/// `403` for any principal but a human UI, `404` for an account the
+/// configuration does not define, `503` when the history store is not
+/// available.
+pub async fn post_sync(
+    State(state): State<AppState>,
+    principal: Option<Extension<DataPrincipal>>,
+    tenant: Option<Extension<TenantContext>>,
+    body: Option<Json<HistorySyncRequest>>,
+) -> ServerResult<Json<HistorySyncResponse>> {
+    let principal = match principal.as_ref().map(|Extension(p)| p) {
+        Some(principal @ DataPrincipal::HumanUi { .. }) => principal.clone(),
+        _ => {
+            return Err(ServerError::Forbidden(
+                "only the user, through a human UI, may sync the history adapters' accounts"
+                    .to_string(),
+            ));
+        }
+    };
+    let request = body.map(|Json(body)| body).unwrap_or_default();
+    let policy = state.data_access.policy();
+    let configured = policy.history_accounts();
+    let selected: Vec<&ah_config_types::data_sources::history_accounts::HistoryAccount> =
+        if request.accounts.is_empty() {
+            configured.iter().collect()
+        } else {
+            let mut selected = Vec::new();
+            for name in &request.accounts {
+                let account = configured.get(name).ok_or_else(|| {
+                    ServerError::NotFound(format!(
+                        "no history account {name:?} is configured ([history-accounts.{name}] in \
+                         your own configuration)"
+                    ))
+                })?;
+                if !selected.iter().any(
+                    |a: &&ah_config_types::data_sources::history_accounts::HistoryAccount| {
+                        a.name == account.name
+                    },
+                ) {
+                    selected.push(account);
+                }
+            }
+            selected
+        };
+    let store = EncryptedHistoryStore::new(open_store_for_state(&state).await?);
+    let reports = state.data_access.history_sync().sync(&store, &selected).await;
+    let org = audit_org(tenant.as_ref());
+    let audited = crate::data_access::audit_principal(&principal);
+    for report in &reports {
+        let outcome = if report.status == "synced" {
+            ah_local_db::PolicyDecisionOutcome::Allow
+        } else {
+            ah_local_db::PolicyDecisionOutcome::Deny
+        };
+        let detail = crate::data_access::audit::SyncDetail {
+            principal: audited.clone(),
+            account: report.account.clone(),
+            platform: report.platform.clone(),
+            source: report.source.clone(),
+            status: report.status.clone(),
+            error_kind: report.error_kind.clone(),
+            written: report.written,
+        };
+        let resource = format!("history/sync/{}", report.account);
+        if let Err(error) = crate::data_access::audit::append(
+            &state.db,
+            &org,
+            &audited,
+            crate::data_access::audit::AuditEntry {
+                verb: crate::data_access::audit::VERB_SYNC,
+                resource: Some(&resource),
+                outcome,
+                reason_code: report.error_kind.as_deref().unwrap_or("synced"),
+            },
+            &detail,
+        )
+        .await
+        {
+            tracing::error!(%error, "could not audit a history sync");
+        }
+    }
+    Ok(Json(HistorySyncResponse { accounts: reports }))
+}

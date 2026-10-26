@@ -4339,7 +4339,7 @@ impl DefaultServerDependencies {
                 Arc::clone(&background_session_store) as Arc<dyn SessionStore>,
                 Arc::clone(&background_db),
                 config.data_access_policy.clone(),
-                endpoint_credentials,
+                endpoint_credentials.clone(),
                 endpoint_approvals.clone(),
             )
             .with_approval_timeout(config.endpoint_approval_timeout),
@@ -4592,7 +4592,16 @@ impl DefaultServerDependencies {
                 ah_user_presence::SystemUserPresence::shared(),
                 data_access_alerts,
             )
-            .with_endpoint_approvals(endpoint_approvals),
+            .with_endpoint_approvals(endpoint_approvals)
+            // SDS9: the history adapters resolve their accounts' credentials
+            // from the same vault as the endpoint brokers.
+            .with_history_sync(crate::history_sync::HistorySync::new(
+                endpoint_credentials,
+                ah_history_adapters::AdapterOptions {
+                    apple_messages_helper: config.history_store_reader.clone(),
+                    ..ah_history_adapters::AdapterOptions::default()
+                },
+            )),
         );
         // Every session's prompt-cache warmth estimate (Inbox Prioritization
         // M2): fed by the session store's events, the learned-lifetime

@@ -1159,6 +1159,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             step_up_factors_path: Some(step_up_factors_path),
+            // SDS9: the Apple Messages history adapter reads its foreign store
+            // through this binary's `ah history read-apple-messages`, in a
+            // process that never holds the history key.
+            history_store_reader: ah_history_adapters::apple_messages::HelperCommand::current_ah()
+                .ok(),
             // Account limits (AL3): `/api/v1/account-limits` lists this
             // daemon's registry. Without it the endpoints still serve the
             // stored observations.
