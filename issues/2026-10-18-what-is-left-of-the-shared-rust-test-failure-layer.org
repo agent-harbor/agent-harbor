@@ -1005,3 +1005,150 @@
     override, and I could not verify a macOS-only spawn-latency fix on this machine within
     this pass -- the local cargo target root went under the 20 GiB floor (exit 78), which is
     the very condition the CI guard change in this campaign now handles.
+
+** The repository already has a guard for this entire failure class, and no CI job runs it
+
+   While verifying that my =.config/nextest.toml= change had not broken the test that guards
+   that file, I found three pre-existing failures in it. A/B run on the same host, same
+   commit, only the config swapped:
+
+   | variant                     | result                                     |
+   |-----------------------------+--------------------------------------------|
+   | with my override            | 2 failed -- 5.504 s, 9.010 s               |
+   | with the pre-change config  | 2 failed -- 5.453 s, 8.969 s               |
+
+   Identical, so my change did not cause them. (Worth doing rather than assuming: this is
+   the file whose own comments warn that override placement is load-bearing and asserted.)
+
+   What =detected_pty_test_sources_are_accounted_for_by_resource_group= actually says:
+
+   #+begin_example
+   found PTY/terminal-heavy test sources that are not listed in COVERED_PTY_SOURCES and
+   therefore may be missing nextest resource control:
+     crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+     crates/ah-background-proc/src/manager.rs
+     crates/ah-cli/tests/direct_session_activity.rs
+     crates/ah-cli/tests/sub_session_reporting.rs
+     crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs
+     tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs
+     tests/e2e-tests/launcher-commands/tests/launcher_acp_recorded_route.rs
+   #+end_example
+
+   Read that list against the rest of this file. =ah-background-proc/src/manager.rs= is the
+   crate whose =taken_over_tests= produced sixteen of the twenty-two linux failures measured
+   on 2026-10-20, and =ah-cli/tests/sub_session_reporting.rs= is the neighbour of the launch
+   contract test fixed in this pass. *The guard was already pointing at the failure class
+   this whole campaign has been chasing* -- \"may be missing nextest resource control\" is
+   precisely what a 60 s budget around a =nix= GC lock, or a 2 s poll around a =posix_spawn=,
+   turns into at the gate.
+
+   And it enforces nothing, because nothing runs it: =grep -nE 'cargo-test-catalog' on
+   =.github/workflows/*.yml= matches *zero lines*. It is an integration test, so the
+   library-unit shard (=--lib=) does not reach it either. So seven registrations accumulated
+   silently, and the guard that would have objected has no gate to object from.
+
+*** Why I did not fix it in this pass
+
+    Two reasons, and the first is the real one.
+
+    1. Registering a source is not a one-line edit: =COVERED_PTY_SOURCES= pairs with a
+       filterset in =.config/nextest.toml=, and that file's convention is that every resource
+       entry carries the measurement that justifies its budget and its group. Assigning seven
+       sources to groups without measuring each would put seven unjustified numbers into the
+       file that this campaign has spent its time showing are load-bearing. That is worse
+       than the current honest failure.
+    2. It is outside the gate set this campaign is stabilizing -- it is in no CI job at all,
+       so it cannot turn PR #658 red.
+
+    What should happen, in this order: give the guard a job to run in (it is cheap -- 5.4 s),
+    then register the seven with measurements. Doing it the other way round registers them
+    and then nothing checks the next one.
+
+** =test-matrix= is a five-second job on the critical path of two required gates
+
+   Both =Rust tests | x86_64-linux= and =Rust tests | aarch64-darwin= are matrix expansions
+   of the =test= job, which =needs: [test-matrix]=. =test-matrix= emits JSON and nothing
+   else -- its own comment says \"this job only emits JSON\" -- and it carries
+   =timeout-minutes: 5=. So the two heaviest required gates cannot start until a job whose
+   work is a shell =echo= gets a runner slot.
+
+   On run 40318704437 it sat queued while =lint=, =Commercial platform Postgres tests= and
+   =Sandbox isolation= all ran. A fleet snapshot taken at the same moment: *20 of 23 runners
+   busy*, the three idle ones all =bare-metal= (=gpu-server-002-agent-harbor-001=,
+   =high-mem-server-agent-harbor-001=, =high-mem-server-agent-harbor-002=).
+
+*** The obvious fix is the wrong one
+
+    =test-matrix= runs on the generic =[self-hosted, linux, x64]= set -- the same set this
+    campaign pinned =lint= away from. The reflex is to pin this one too. That would make it
+    worse, and the distinction is worth writing down because the two cases look identical
+    and are not:
+
+    - =lint= needed =bare-metal= for *warmth*. Its cost is a workspace build, so landing on
+      a cold ephemeral guest was fatal regardless of how quickly it got the slot.
+    - =test-matrix= needs *a slot*, nothing else. Five seconds of work is five seconds on any
+      runner in the fleet. Pinning it to =bare-metal= narrows its eligible pool from 23
+      runners to 6 and strictly increases its expected queue time.
+
+    So the generic set is right here, and the queue wait is plain fleet saturation rather
+    than a mislabelled job. What makes it expensive is only its position: it is a trivial job
+    gating two 60-plus-minute gates, so every minute it waits is a minute neither required
+    leg has started. Removing that coupling -- letting the =test= job derive its own matrix,
+    or publishing the matrix as a cheap repository variable -- is a workflow-structure change
+    and a bigger decision than this campaign should make unilaterally.
+
+    Related, and my own doing: each push to the branch cancels the in-flight run and sends
+    =test-matrix= back to the end of that queue. With the fleet at 20/23 that is a real cost,
+    and it is the second time this campaign has paid it. Batch pushes; never push docs
+    separately while a run is measuring.
+
+** =Sandbox isolation | x86_64-linux= also dies on exit 78, and the darwin remedy does not transfer
+
+   On run 40318704437 this required gate failed with =exit code 78= -- the disk pre-flight --
+   after every suite it managed to run had *passed*:
+
+   #+begin_example
+   Summary [  3.443s]   3 tests run:   3 passed, 39 skipped
+   Summary [ 16.185s] 246 tests run: 246 passed,  2 skipped
+   Summary [ 41.704s]  13 tests run:  13 passed,  0 skipped
+   error: Recipe `test-sandboxed-session-suites-linux` failed on line 1193 with exit code 78
+   #+end_example
+
+   So, once again, a red required check that contains no failing test. The four pre-flight
+   readings inside the one step tell the whole story:
+
+   | suite start | free   |
+   |-------------+--------|
+   | 1st         | 74 GiB |
+   | 2nd         | 66 GiB |
+   | 3rd         | 64 GiB |
+   | 4th         | 19 GiB |
+
+   Required is 20 GiB. It missed by *one gibibyte*, and the 64 -> 19 drop means a single
+   suite's build consumed about 45 GiB.
+
+*** Why the fix from this campaign does not apply
+
+    Tempting to conclude \"add the disk-floor guard step here too\" -- =sandbox-isolation=
+    has *zero* such steps, against the =test= job's one. Two reasons that is the wrong
+    conclusion, and both are visible in the numbers above:
+
+    1. *Nothing here is stale.* The path is =/home/runner/.cache/ah/cargo-target/...= on an
+       ephemeral =garm= guest -- a fresh machine, started with 74 GiB free. The darwin remedy
+       works by evicting =deps/= artifacts no build has read in a fortnight; on a guest whose
+       cache is minutes old there is nothing for =sweep-cargo-deps --days 14= to evict. The
+       disk is not dirty, it is *small relative to the work*.
+    2. *The consumption is inside one step, not before it.* All four readings above come from
+       within the single \"Run sandboxed session suites\" step, so a guard placed before that
+       step would measure 74 GiB, find the floor met, and do nothing. To help at all it would
+       have to run *between* suites -- i.e. inside the =test-sandboxed-session-suites-linux=
+       recipe, not in the workflow.
+
+    The honest remedies are a larger ephemeral guest disk (host provisioning, outside this
+    repository) or splitting the 45 GiB suite. Both are decisions with owners; neither is a
+    workflow patch, and patching the workflow would produce a step that logs reassuring
+    numbers and changes nothing.
+
+    What is cheap and worth doing regardless: the gate currently reports this as a test
+    failure. Exit 78 from the resource guard should be distinguishable at a glance from a
+    red suite, because three times in this campaign it has not been.
