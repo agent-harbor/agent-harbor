@@ -5478,6 +5478,16 @@
       file: crates/ah-cli/tests/servers_proxy_cli.rs
       description: Extended (AL15's =--scope= task). The real =ah= mints a token with =--scope account-limits:write=; =tokens list --kind service= lists the scope; an unknown scope is refused; the scoped token's empty batch is acknowledged (200) and the unscoped one's is 403.
       status: passing (2026-10-26)
+    - test_name: an_executor_asks_a_gateway_that_stores_nothing_once_per_connection, a_gateway_that_takes_no_reports_is_told_apart
+      file: crates/ah-rest-server/tests/account_limits_executor_report.rs, crates/ah-cli/src/server/enrollment_pool.rs
+      description: Added by the review. A gateway that stores no reports (no database; equally an older gateway that closes the stream unanswered, or a login without grants) is asked once per connection: one refusal in 9 s, nothing acknowledged. The unit test tells an empty answer and =unavailable= apart from =internal= and an acknowledgement.
+      status: passing (2026-10-26)
+      falsifying_mutation: without the review's fix the gateway logs 4 refusals in 9 s (verified 2026-10-26, red run).
+    - test_name: a_gateway_login_without_account_limit_grants_answers_unavailable_on_postgres
+      file: crates/ah-rest-server/tests/account_limits_executor_report.rs
+      description: Added by the review. A PostgreSQL login with no table grant (as the hosted =ah_executor_gateway= has none on the account-limit tables) is answered =unavailable=, which the executor does not repeat, and nothing is stored.
+      status: passing (2026-10-26, through scripts/with-ephemeral-postgres.sh)
+      falsifying_mutation: without the review's fix the answer is =internal= (verified 2026-10-26, red run).
     - test_name: just test-rust-package ah-rest-server account_limits_executor_report
       description: The executor reporting test.
       status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest, PostgreSQL included)

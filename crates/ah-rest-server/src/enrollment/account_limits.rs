@@ -82,6 +82,30 @@ pub async fn report_executor_observations(
             conflict.resume_after_seq,
         )),
         Err(ServerError::BadRequest(detail)) => Err(refuse(BAD_REQUEST_CODE, &detail)),
+        Err(error) if login_may_not_store(&error) => Err(refuse(
+            UNAVAILABLE_CODE,
+            "this gateway's database login may not store account limits",
+        )),
         Err(error) => Err(refuse(INTERNAL_CODE, &error.to_string())),
     }
+}
+
+/// Whether `error` says the gateway's database login cannot reach the
+/// account-limit tables at all: PostgreSQL `insufficient_privilege` (42501)
+/// or `undefined_table` (42P01), SQLSTATE codes of
+/// <https://www.postgresql.org/docs/current/errcodes-appendix.html>.
+///
+/// A hosted executor gateway runs as `ah_executor_gateway`, which holds only
+/// the gateway control plane (`specs/Hosted-Tenant-Isolation.md`), and the
+/// account-limit tables are unserved on a hosted server
+/// (`ah-migrate`'s `UNSERVED_TENANT_TABLES`). Such a gateway stores no report,
+/// on any attempt, so it answers `unavailable` (the executor then stops
+/// asking on that connection) rather than `internal` (retried every round).
+fn login_may_not_store(error: &ServerError) -> bool {
+    let ServerError::Database(ah_local_db::Error::Database(sqlx::Error::Database(database))) =
+        error
+    else {
+        return false;
+    };
+    matches!(database.code().as_deref(), Some("42501" | "42P01"))
 }

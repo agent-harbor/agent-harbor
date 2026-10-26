@@ -2376,7 +2376,10 @@ Serves: AL-AREQ5.
     `local_seq` conflict). The `executor_id` the message carries is only
     the executor's claim, as `Heartbeat`'s is: one that differs from the
     SVID is refused `executor_mismatch`. The other refusals are
-    `bad_request`, `unavailable` (a gateway without a database) and
+    `bad_request`, `unavailable` (a gateway without a database, or whose
+    database login may not write the account-limit tables: PostgreSQL
+    `insufficient_privilege` or `undefined_table`, as for a hosted gateway's
+    `ah_executor_gateway`, the tables being unserved on a hosted server) and
     `internal`; the reason is logged to `ah_audit`, never told to the peer.
   - **The sender.** `ah server enrollment-agent` (the operator-installed
     multiplexer of a fleet executor) gives its pool
@@ -2391,9 +2394,18 @@ Serves: AL-AREQ5.
     after an acknowledgement, so a report lost with its connection is sent
     again on the next one. A `local_seq_conflict` renumbers the
     unacknowledged observations above `resume_after_seq`, as on a
-    workstation. A workstation's own daemon does not report this way, even
-    when it is self-enrolled: it sends its observations to a server only
-    when its user configuration names a `sync-server` (AL16).
+    workstation. A gateway that takes no reports (one that answers
+    `unavailable`, or closes the stream without an answer: a gateway older
+    than AL17 cannot decode the message) is not asked again on that
+    connection. The executor logs it once, and the next connection asks
+    afresh; retried every round, it would log a refusal on both sides each
+    time for as long as the connection lasts (AL17 review). A hosted
+    deployment therefore stores no executor report; whether it should is
+    open
+    ([issue](../issues/2026-10-26-a-hosted-executor-gateway-stores-no-executor-account-limit-reports.org)).
+    A workstation's own daemon does not report this way, even when it is
+    self-enrolled: it sends its observations to a server only when its user
+    configuration names a `sync-server` (AL16).
 
 - **Remote proxy → server.** The same batch endpoint, with the proxy service
   token (sink (c) above).

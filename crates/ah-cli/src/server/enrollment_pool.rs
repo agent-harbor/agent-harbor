@@ -2343,6 +2343,7 @@ impl AccountLimitsReporting {
             transport: Arc::new(QuicObservationsTransport {
                 conn: conn.clone(),
                 executor_id: executor_id.to_string(),
+                not_served: std::sync::atomic::AtomicBool::new(false),
             }),
         };
         spawn_sync_worker(SyncWorker::new(SyncWorkerDeps {
@@ -2361,6 +2362,45 @@ impl AccountLimitsReporting {
 struct QuicObservationsTransport {
     conn: quinn::Connection,
     executor_id: String,
+    /// Set once this connection's gateway showed that it stores no reports
+    /// ([`ReportAnswer::NotServed`]). Every later round then waits for the
+    /// connection to end instead of asking again; the next connection asks
+    /// afresh (it may reach an upgraded gateway).
+    not_served: std::sync::atomic::AtomicBool,
+}
+
+/// How a gateway answered one report stream.
+#[derive(Debug, PartialEq)]
+enum ReportAnswer {
+    /// An answer to the report (boxed: a control message is large).
+    Answer(Box<ControlMessage>),
+    /// The gateway takes no reports on this connection. Either it closed the
+    /// stream without an answer (a gateway older than AL17 cannot decode the
+    /// message and only finishes the stream), or it answered `unavailable`
+    /// (no database, or a database login that may not store account limits,
+    /// such as the hosted `ah_executor_gateway`). Asked again on the same
+    /// connection it answers the same every round, and both sides would log
+    /// it each time.
+    NotServed,
+}
+
+/// Read the bytes a gateway answered a report with.
+fn decode_report_answer(answer: &[u8]) -> Result<ReportAnswer> {
+    use ah_executor_control_proto::account_limits::UNAVAILABLE_CODE;
+    use anyhow::Context as _;
+    if answer.is_empty() {
+        return Ok(ReportAnswer::NotServed);
+    }
+    let message =
+        serde_json::from_slice::<ControlMessage>(answer).context("decode the report's answer")?;
+    Ok(match message {
+        ControlMessage::AccountLimitObservationsRefused(refused)
+            if refused.code == UNAVAILABLE_CODE =>
+        {
+            ReportAnswer::NotServed
+        }
+        other => ReportAnswer::Answer(Box::new(other)),
+    })
 }
 
 #[async_trait]
@@ -2377,6 +2417,11 @@ impl ah_rest_server::account_limits::sync::SyncTransport for QuicObservationsTra
             BAD_REQUEST_CODE, EXECUTOR_MISMATCH_CODE, LOCAL_SEQ_CONFLICT_CODE, UNAVAILABLE_CODE,
         };
         use ah_rest_server::account_limits::sync::SyncError;
+        use std::sync::atomic::Ordering;
+        if self.not_served.load(Ordering::Relaxed) {
+            self.conn.closed().await;
+            return Err(SyncError::Unreachable);
+        }
         let report = ah_executor_control_proto::ReportAccountLimitObservations {
             executor_id: self.executor_id.clone(),
             batch: serde_json::to_value(batch)
@@ -2396,6 +2441,23 @@ impl ah_rest_server::account_limits::sync::SyncTransport for QuicObservationsTra
             );
             SyncError::Unreachable
         })?;
+        let answer = match answer {
+            ReportAnswer::Answer(answer) => *answer,
+            ReportAnswer::NotServed => {
+                if !self.not_served.swap(true, Ordering::Relaxed) {
+                    info!(
+                        component = "ah-enrollment-pool",
+                        executor_id = %self.executor_id,
+                        "account limits: this gateway stores no limit observations (an older \
+                         version, or no account-limits store); not reporting on this connection"
+                    );
+                }
+                // The round waits here until the connection ends, and the
+                // worker stops with it; nothing is asked again meanwhile.
+                self.conn.closed().await;
+                return Err(SyncError::Unreachable);
+            }
+        };
         match answer {
             ControlMessage::AccountLimitObservationsReported(reported) => {
                 Ok(ah_rest_api_contract::AccountLimitObservationsAck {
@@ -2447,7 +2509,7 @@ impl ah_rest_server::account_limits::sync::SyncTransport for QuicObservationsTra
 async fn report_account_limit_observations(
     conn: &quinn::Connection,
     report: &ah_executor_control_proto::ReportAccountLimitObservations,
-) -> Result<ControlMessage> {
+) -> Result<ReportAnswer> {
     use anyhow::Context as _;
     let (mut send, mut recv) = conn.open_bi().await.context("open a report stream")?;
     let encoded = serde_json::to_vec(&ControlMessage::ReportAccountLimitObservations(
@@ -2460,7 +2522,57 @@ async fn report_account_limit_observations(
         .read_to_end(ACCOUNT_LIMITS_REPORT_ANSWER_MAX_BYTES)
         .await
         .context("read the report's answer")?;
-    serde_json::from_slice::<ControlMessage>(&answer).context("decode the report's answer")
+    decode_report_answer(&answer)
+}
+
+#[cfg(test)]
+mod report_answer_tests {
+    use super::*;
+    use ah_executor_control_proto::account_limits::{
+        AccountLimitObservationsRefused, AccountLimitObservationsReported, INTERNAL_CODE,
+        UNAVAILABLE_CODE,
+    };
+
+    fn encoded(message: ControlMessage) -> Vec<u8> {
+        serde_json::to_vec(&message).expect("encode")
+    }
+
+    /// A gateway that cannot take reports (an older one closes the stream
+    /// unanswered; one without an account-limits store answers
+    /// `unavailable`) is told apart from every other answer, so the executor
+    /// stops asking it on that connection. An `internal` failure may pass and
+    /// is retried; an acknowledgement is an answer.
+    #[test]
+    fn a_gateway_that_takes_no_reports_is_told_apart() {
+        assert_eq!(
+            decode_report_answer(b"").expect("empty"),
+            ReportAnswer::NotServed
+        );
+        assert_eq!(
+            decode_report_answer(&encoded(ControlMessage::AccountLimitObservationsRefused(
+                AccountLimitObservationsRefused::new(UNAVAILABLE_CODE)
+            )))
+            .expect("unavailable"),
+            ReportAnswer::NotServed
+        );
+        let internal = ControlMessage::AccountLimitObservationsRefused(
+            AccountLimitObservationsRefused::new(INTERNAL_CODE),
+        );
+        assert_eq!(
+            decode_report_answer(&encoded(internal.clone())).expect("internal"),
+            ReportAnswer::Answer(Box::new(internal))
+        );
+        let reported =
+            ControlMessage::AccountLimitObservationsReported(AccountLimitObservationsReported {
+                acked_through_seq: 4,
+                clock_skew_ms: 0,
+            });
+        assert_eq!(
+            decode_report_answer(&encoded(reported.clone())).expect("reported"),
+            ReportAnswer::Answer(Box::new(reported))
+        );
+        assert!(decode_report_answer(b"{not json").is_err());
+    }
 }
 
 // =============================================================================

@@ -192,7 +192,9 @@ struct Gateway {
 }
 
 impl Gateway {
-    async fn start(pki: &Pki, database: Arc<Database>) -> Self {
+    /// A gateway over `database`; `None` is a gateway without a store, which
+    /// answers every report `unavailable`.
+    async fn start(pki: &Pki, database: Option<Arc<Database>>) -> Self {
         ah_connectivity::install_default_crypto_provider();
         let server_leaf = pki.leaf(
             &format!("spiffe://{TRUST_DOMAIN}/ah/access-point"),
@@ -219,20 +221,22 @@ impl Gateway {
         let endpoint = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
             .expect("bind the gateway endpoint");
         let addr = endpoint.local_addr().expect("gateway address");
-        ah_local_db::ServerNodeStore::new(database.pool())
-            .register(
-                &ah_cli::agent::access_point::gateway_node_id(),
-                env!("CARGO_PKG_VERSION"),
-                &addr.to_string(),
-            )
-            .await
-            .expect("register the gateway node");
+        if let Some(database) = &database {
+            ah_local_db::ServerNodeStore::new(database.pool())
+                .register(
+                    &ah_cli::agent::access_point::gateway_node_id(),
+                    env!("CARGO_PKG_VERSION"),
+                    &addr.to_string(),
+                )
+                .await
+                .expect("register the gateway node");
+        }
         let context = ah_cli::agent::access_point::ExecutorConnectionContext {
             registry: ah_cli::agent::access_point::ExecutorRegistry::new(),
             presence: None,
             // A workstation access point's organization (tenant zero).
             expected_tenant_id: DEFAULT_TENANT_ID.to_string(),
-            database: Some(database),
+            database,
             executor_router: None,
             host_registry: None,
             credential_key: None,
@@ -490,7 +494,7 @@ async fn enrolled_executor_reports_observations_over_quic() {
             .expect("the server's database"),
     );
     let pki = Pki::new();
-    let gateway = Gateway::start(&pki, server_db.clone()).await;
+    let gateway = Gateway::start(&pki, Some(server_db.clone())).await;
     let executor_id = format!("exec-al17-{}", uuid::Uuid::new_v4().simple());
 
     // A session on the executor: its proxy records two responses' unified
@@ -830,4 +834,198 @@ async fn an_executor_report_is_stored_once_under_its_svid_on_postgres() {
         .await
         .expect("PostgreSQL opens and migrates");
     exercise_server_half(&mut log, &db).await;
+}
+
+// ---------------------------------------------------------------------------
+// A gateway that stores no reports
+// ---------------------------------------------------------------------------
+
+/// Everything the test's subscriber prints, to count the gateway's refusals.
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl CapturedLogs {
+    fn count(&self, needle: &str) -> usize {
+        let bytes = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        String::from_utf8_lossy(&bytes).matches(needle).count()
+    }
+}
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+    type Writer = CapturedLogs;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// The audit event of every refused report (`report_executor_observations`).
+const REFUSED_EVENT: &str = "account_limits_executor_report_refused";
+
+/// Review of milestone AL17: a gateway that stores no reports (here one
+/// without a database; equally an older gateway, or a hosted one whose login
+/// may not write the account-limit tables) answers the same on every
+/// attempt. The executor asks it once per connection, not once per round of
+/// its backoff (1 s, 2 s, 4 s, ... 30 s), so neither side logs a refusal
+/// every round for as long as the connection lasts.
+#[test]
+fn an_executor_asks_a_gateway_that_stores_nothing_once_per_connection() {
+    let _journal = isolate_executor_journal();
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .finish();
+    // One thread runs the gateway and the executor, so the scoped subscriber
+    // sees every event of both.
+    let _subscriber = tracing::subscriber::set_default(subscriber);
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+        .block_on(executor_asks_a_gateway_that_stores_nothing_once(logs));
+}
+
+async fn executor_asks_a_gateway_that_stores_nothing_once(logs: CapturedLogs) {
+    let mut log =
+        TestLog::new("an_executor_asks_a_gateway_that_stores_nothing_once_per_connection");
+    let work = tempfile::tempdir().expect("tempdir");
+    let pki = Pki::new();
+    let gateway = Gateway::start(&pki, None).await;
+    let executor_id = format!("exec-al17-{}", uuid::Uuid::new_v4().simple());
+
+    // One observation to report.
+    let executor_db_path = work.path().join("executor-daemon.sqlite");
+    let recorder = llm_api_proxy::account_limits::AccountLimitRecorder::new(
+        Arc::new(llm_api_proxy::account_limits::DaemonDatabaseSink::new(
+            executor_db_path.clone(),
+            DEFAULT_TENANT_ID.to_string(),
+        )),
+        ah_domain_types::AgentSoftware::Claude,
+        EXECUTOR_HOST_DEVICE.to_string(),
+    );
+    recorder.record_response("work-a", None, unified_headers("0.25", "0.5"));
+    assert!(recorder.drain(STEP_TIMEOUT).await, "the write finished");
+    drop(recorder);
+    let executor_db = Arc::new(
+        Database::open_sqlite_path(&executor_db_path, &PoolConfig::default())
+            .await
+            .expect("the executor's database"),
+    );
+    assert!(!history_rows(&executor_db).await.is_empty());
+
+    let pool = start_executor(
+        &pki,
+        &gateway,
+        &executor_id,
+        work.path(),
+        executor_db.clone(),
+    )
+    .await;
+    wait_for(&mut log, "for the gateway's first refusal", || {
+        let logs = logs.clone();
+        async move { logs.count(REFUSED_EVENT) >= 1 }
+    })
+    .await;
+    // Long enough for three more rounds of the backoff (at 1 s, 3 s and 7 s).
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    let refusals = logs.count(REFUSED_EVENT);
+    log.line(format!("refusals after 9 s: {refusals}"));
+    assert_eq!(refusals, 1, "asked once on this connection");
+    assert_eq!(
+        acked_through(&executor_db, &executor_id).await,
+        0,
+        "nothing was acknowledged"
+    );
+    pool.shutdown().await;
+}
+
+/// Review of milestone AL17: a database login that may not write the
+/// account-limit tables (a hosted gateway's `ah_executor_gateway`, which
+/// holds only the gateway control plane; the tables are unserved on a hosted
+/// server) stores nothing on any attempt, so the gateway answers
+/// `unavailable`, which the executor does not repeat on that connection,
+/// rather than `internal`, which it retries every round.
+#[tokio::test]
+async fn a_gateway_login_without_account_limit_grants_answers_unavailable_on_postgres() {
+    let mut log = TestLog::new(
+        "a_gateway_login_without_account_limit_grants_answers_unavailable_on_postgres",
+    );
+    let url = std::env::var("DATABASE_URL").expect(
+        "DATABASE_URL must name the ephemeral PostgreSQL the test recipes provide; \
+         refusing a vacuous pass",
+    );
+    assert!(
+        url.starts_with("postgres"),
+        "DATABASE_URL must be PostgreSQL"
+    );
+    let config = PostgresConfig {
+        pool: PoolConfig {
+            min_connections: 1,
+            max_connections: 4,
+            connect_timeout: 10,
+            ..Default::default()
+        },
+        ssl_mode: SslMode::Prefer,
+        require_ssl: false,
+        ..Default::default()
+    };
+    // Migrated by the cluster's superuser; then a login with no grant on any
+    // table, as the hosted gateway's has none on these.
+    let owner = Database::open_postgres(&url, &config)
+        .await
+        .expect("PostgreSQL opens and migrates");
+    let role = format!("al17_gateway_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE ROLE {role} LOGIN"))
+        .execute(owner.pool())
+        .await
+        .expect("create the restricted login");
+    let mut restricted_url = url::Url::parse(&url).expect("DATABASE_URL parses");
+    restricted_url.set_username(&role).expect("set the login");
+    restricted_url.set_password(None).expect("no password (trust)");
+    let restricted =
+        Database::connect_existing_postgres(restricted_url.as_str(), &PoolConfig::default())
+            .await
+            .expect("the restricted login connects");
+
+    let executor = format!("exec-al17-{}", uuid::Uuid::new_v4().simple());
+    let t0 = now_ms() - 60_000;
+    let refused = report_executor_observations(
+        Some(&restricted),
+        &executor,
+        DEFAULT_TENANT_ID,
+        &report(&executor, vec![upload(1, t0, 10.0)]),
+    )
+    .await
+    .expect_err("the login may not store");
+    log.line(format!("refused: {refused:?}"));
+    assert_eq!(refused.code, UNAVAILABLE_CODE);
+    assert!(
+        history(&owner, WindowKind::Rolling5h).await.iter().all(|row| row
+            .observation
+            .values
+            .device_id
+            != executor),
+        "nothing stored"
+    );
+    restricted.pool().close().await;
+    sqlx::query(&format!("DROP ROLE {role}"))
+        .execute(owner.pool())
+        .await
+        .expect("drop the restricted login");
 }
