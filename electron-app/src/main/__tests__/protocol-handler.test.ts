@@ -869,10 +869,16 @@ test.describe('parseAgentHarborUrl - account limits (AL21)', () => {
     expect(getRouteFromUrl('agent-harbor://account-limits')).toBe('/portal/account-limits');
   });
 
-  test('refuses a path after account-limits', () => {
+  test('refuses a path, a query or a fragment after account-limits', () => {
     for (const url of [
       'agent-harbor://account-limits/claude%3Awork-a',
       'agent-harbor://account-limits/../tasks/abc123',
+      // Nor a query or a fragment, even an empty one.
+      'agent-harbor://account-limits?account=claude%3Awork-a',
+      'agent-harbor://account-limits/?next=https%3A%2F%2Fexample.invalid%2F',
+      'agent-harbor://account-limits#claude%3Awork-a',
+      'agent-harbor://account-limits?',
+      'agent-harbor://account-limits#',
     ]) {
       const result = parseAgentHarborUrl(url);
       expect(result.success, url).toBe(false);

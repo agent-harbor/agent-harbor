@@ -268,6 +268,11 @@ export function parseAgentHarborUrl(url: string): ParseResult {
       if (parsedUrl.pathname.replace(/\/+$/, '') !== '') {
         return { success: false, error: 'Account limits URL must not include a path' };
       }
+      // Nor a query or a fragment: the link opens the dashboard and nothing
+      // else, so a crafted link cannot pass it parameters or mark an account.
+      if (parsedUrl.search !== '' || parsedUrl.hash !== '' || /[?#]/.test(trimmedUrl)) {
+        return { success: false, error: 'Account limits URL must not include a query' };
+      }
       return { success: true, action: { type: 'account-limits' } };
 
     case 'create':

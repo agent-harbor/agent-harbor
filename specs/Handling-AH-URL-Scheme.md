@@ -188,7 +188,7 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
   — not only a browser open; `ah open agent-harbor://shared/…` routes here.
 - `agent-harbor://account-limits` → Open the account limits dashboard
   (`/portal/account-limits`, [Account Limits Dashboard](Account-Limits-Dashboard.md)
-  § Electron app). It takes no path; the Tier-1 tray's "Account limits" entry
+  § Electron app). It takes no path, query or fragment; the Tier-1 tray's "Account limits" entry
   opens the app this way.
 - `agent-harbor://create?spec=…` → (optional) Create & queue task from a spec payload, subject to the confirmation policy below.
 
@@ -342,7 +342,7 @@ join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
     joiner rather than only a browser. Optional `owner=` / `scope=` hints are
     carried through to the viewer banner. The session-id validity rule below is
     unchanged; the `host=` value is validated as an absolute origin.
-  - `agent-harbor://account-limits` → open the WebUI account limits dashboard (`/portal/account-limits`); a URL with a path after `account-limits` is rejected
+  - `agent-harbor://account-limits` → open the WebUI account limits dashboard (`/portal/account-limits`); a URL with a path, a query or a fragment after `account-limits` is rejected
   - `agent-harbor://create?spec=<payload>` → optional fast path to create and queue a task from a payload
 - Validation:
   - `<id>` / `<session_id>` MUST be `^[A-Za-z0-9_-]{6,128}$` (ULID/UUID/slug subset). Reject otherwise.

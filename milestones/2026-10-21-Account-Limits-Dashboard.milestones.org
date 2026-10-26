@@ -6316,7 +6316,7 @@
       Agent Harbor" (=TRAY_MENU_ACCOUNT_LIMITS_ID=,
       =TrayAction::OpenAccountLimits=). It opens the new deep link
       =agent-harbor://account-limits= (=protocol-handler.ts=, which refuses
-      a path after it), or the app as "Open Agent Harbor" does where no
+      a path, a query or a fragment after it), or the app as "Open Agent Harbor" does where no
       application handles the scheme.
     - *Notifications.* =electron-app/src/main/account-limits-notifications.ts=:
       =AccountLimitsNotifier= (the decision) and =AccountLimitsEventFeed= (an
@@ -6380,7 +6380,7 @@
       status: passing (--project=unit 24 of 24. Each rule was broken, confirmed red and restored: default on, the enabled check, the pinned check, "any to available", >= as >, no previous-below check, the debounce check and the reset each turned at least one test red.)
     - test_name: parseAgentHarborUrl - account limits (AL21)
       file: electron-app/src/main/__tests__/protocol-handler.test.ts
-      description: Added. agent-harbor://account-limits routes to /portal/account-limits; a path after it is refused.
+      description: Added. agent-harbor://account-limits routes to /portal/account-limits; a path, a query or a fragment after it is refused (the query and fragment cases added in review, 2026-10-26).
       status: passing (the touched unit files, protocol-handler, config, daemon-ui-token and release-build-recipes, 160 of 160)
     - test_name: account_limits_menu_item_maps_to_its_action
       file: crates/ah-background/src/tray.rs
