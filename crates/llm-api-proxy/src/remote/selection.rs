@@ -56,9 +56,26 @@ pub const LIVE_SESSION_WINDOW: Duration = Duration::from_secs(30 * 60);
 /// authentication, is held back from selection.
 pub const BACKOFF_WITHOUT_RESET: Duration = Duration::from_secs(5 * 60);
 
-/// Most times one request is replayed (hold or switch) before the
-/// provider's answer is passed on.
-pub const MAX_REPLAYS_PER_REQUEST: u32 = 4;
+/// Most wait-out holds of one request: replays on an account the request has
+/// tried already (decision Q94). Switches are not counted here: each one
+/// moves to an account the request has not tried, so they are bounded by the
+/// number of accounts the session may use, and an account the limit book
+/// holds as limited is skipped without an upstream request at all.
+pub const MAX_HOLDS_PER_REQUEST: u32 = 4;
+
+/// The safety bound on the replays of one request that has tried `tried`
+/// distinct accounts: one attempt per account tried plus
+/// [`MAX_HOLDS_PER_REQUEST`] holds (decision Q94), so one replay fewer than
+/// that, as the first attempt is no replay. A request on one account is
+/// held at most [`MAX_HOLDS_PER_REQUEST`] times, as before Q94. `tried` never
+/// exceeds the accounts the session may use, so the bound grows with them
+/// instead of stopping a roll-over at a fixed count.
+pub fn replay_bound(tried: usize) -> u32 {
+    u32::try_from(tried)
+        .unwrap_or(u32::MAX)
+        .saturating_sub(1)
+        .saturating_add(MAX_HOLDS_PER_REQUEST)
+}
 
 /// Largest fault body the proxy reads to classify it; a larger one is
 /// passed on untouched.
@@ -241,10 +258,17 @@ impl LimitBook {
 
     /// Whether `name` of `agent` is held back at `now_ms`.
     pub fn is_limited(&self, agent: AgentSoftware, name: &str, now_ms: i64) -> bool {
+        self.limited_until(agent, name, now_ms).is_some()
+    }
+
+    /// Until when (Unix ms) `name` of `agent` is held back, when it is held
+    /// back at `now_ms`.
+    pub fn limited_until(&self, agent: AgentSoftware, name: &str, now_ms: i64) -> Option<i64> {
         self.lock()
             .limited_until
             .get(&account_id(agent, name))
-            .is_some_and(|until| *until > now_ms)
+            .copied()
+            .filter(|until| *until > now_ms)
     }
 
     /// The accounts of `agent` held back at `now_ms`, by name.
@@ -685,6 +709,11 @@ mod tests {
             book.is_limited(AgentSoftware::Claude, "a", 1_500),
             "never shortened"
         );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "a", 1_500),
+            Some(2_000)
+        );
+        assert_eq!(book.limited_until(AgentSoftware::Claude, "a", 2_000), None);
         assert!(!book.is_limited(AgentSoftware::Claude, "a", 2_000));
         assert!(!book.is_limited(AgentSoftware::Codex, "a", 1_500));
         assert_eq!(
@@ -708,6 +737,22 @@ mod tests {
         let limits =
             ah_credentials::LimitSnapshotSource::account_limits(&book.snapshots(), &account("a"));
         assert!(limits.rolling_5h.is_some(), "{limits:?}");
+    }
+
+    /// Decision Q94: the replay bound grows with the accounts a request has
+    /// tried (one attempt each) plus the holds, instead of a fixed count.
+    #[test]
+    fn the_replay_bound_grows_with_the_accounts_tried() {
+        // One account: its first attempt and at most the holds.
+        assert_eq!(replay_bound(1), MAX_HOLDS_PER_REQUEST);
+        assert_eq!(replay_bound(0), MAX_HOLDS_PER_REQUEST);
+        // Nine accounts: eight switches and the holds.
+        assert_eq!(replay_bound(9), 8 + MAX_HOLDS_PER_REQUEST);
+        assert!(
+            replay_bound(40) >= 39,
+            "every account of a large fleet is tried"
+        );
+        assert_eq!(replay_bound(usize::MAX), u32::MAX);
     }
 
     #[test]
