@@ -98,12 +98,19 @@ struct Daemon {
 /// A device daemon's server state: a real SQLite database and a device id,
 /// as `ah-cli`'s daemon runtime configures `ServerConfig`.
 async fn start_daemon() -> Daemon {
+    start_daemon_with(Some(DEVICE)).await
+}
+
+/// A server state over a real SQLite database, a device daemon's when
+/// `device_id` is set; without one `DefaultServerDependencies` registers no
+/// agent-output observer.
+async fn start_daemon_with(device_id: Option<&str>) -> Daemon {
     let temp = tempfile::tempdir().expect("tempdir");
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse().expect("addr"),
         database_path: temp.path().join("daemon.sqlite").to_string_lossy().to_string(),
         recordings_dir: Some(temp.path().join("recordings")),
-        account_limits_device_id: Some(DEVICE.to_string()),
+        account_limits_device_id: device_id.map(str::to_string),
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config).await.expect("dependencies");
@@ -632,4 +639,130 @@ async fn e2e_a_flood_of_limit_messages_is_bounded_and_never_blocks_publication()
     // unknown, so they record nothing).
     observer.settled().await;
     assert_eq!(observer.observations_recorded(), 0);
+}
+
+/// Captures every log line of the process (the observers' workers run on
+/// the runtime's threads, so a thread-local subscriber would miss them).
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLog;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Review of milestone AL19b (spec § Rank 3: agent output, "Privacy": no
+/// part of a message is stored, logged or reported). Limit messages that
+/// carry a marker are read as a reading, a known message without one and a
+/// drift, by an observer whose consent gate is on (the server has no device
+/// id, so it is the only one, and `settled` says when it is done); the
+/// marker reaches no log line at any level (the whole process's log,
+/// TRACE included), no stored window or history row, and no breakage event.
+/// The test owns its process (nextest), so it installs the global
+/// subscriber.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_no_part_of_a_limit_message_is_logged_stored_or_reported() {
+    let log = CapturedLog::default();
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish(),
+    )
+    .expect("the test's own process has no subscriber yet");
+
+    let daemon = start_daemon_with(None).await;
+    let now = now_ms();
+    let session_id =
+        session_failing_over(&daemon, now - 20 * MINUTE_MS, now - 10 * MINUTE_MS).await;
+    let outbox = Arc::new(RecordingOutbox::default());
+    outbox.reporting.store(true, Ordering::SeqCst);
+    let observer = AgentLimitMessageObserver::new(ObserverDeps {
+        database: Arc::clone(&daemon.db),
+        org_id: DEFAULT_TENANT_ID.to_string(),
+        device_id: DEVICE.to_string(),
+        clock: Arc::new(LocalMessageClock),
+        breakage: Some(Arc::clone(&outbox) as Arc<dyn BreakageOutbox>),
+    });
+    assert!(observer.watch_store(&daemon.store));
+
+    let marker = "al19b-privacy-marker-5c2e";
+    let (weekly_reset, _) = weekly_reset_after(now);
+    for (text, at) in [
+        // A reading, with the marker in a suffix the pattern skips.
+        (
+            format!("You've hit your session limit \u{b7} resets 3pm (UTC) \u{b7} {marker}"),
+            now,
+        ),
+        // A known message without a window.
+        (
+            format!("You've hit your monthly spend limit \u{b7} {marker}"),
+            now + 1_000,
+        ),
+        // A drift: the reset is the marker.
+        (
+            format!("You've hit your session limit \u{b7} resets {marker} (UTC)"),
+            now + 2_000,
+        ),
+        (
+            format!("You've hit your weekly limit \u{b7} resets {weekly_reset} \u{b7} {marker}"),
+            now + 3_000,
+        ),
+    ] {
+        publish(&daemon, &session_id, agent_log(&text, at)).await;
+    }
+    observer.settled().await;
+    let store = AccountLimitStore::new(daemon.db.pool());
+    assert_eq!(observer.observations_recorded(), 2, "the two readings");
+    assert_eq!(observer.drifts_reported(), 1, "the drift was reported");
+
+    // The store: every latest row and every history row.
+    let windows = store.latest_windows(DEFAULT_TENANT_ID, None).await.expect("windows");
+    assert_eq!(
+        windows.len(),
+        2,
+        "the session and weekly windows: {windows:?}"
+    );
+    let mut stored = format!("{windows:?}");
+    for row in &windows {
+        let key = WindowKey {
+            account_id: &row.values.account_id,
+            window_kind: row.values.window_kind,
+            scope: &row.values.scope,
+        };
+        let history = store.history(DEFAULT_TENANT_ID, key, None, 100).await.expect("history");
+        stored.push_str(&format!("{history:?}"));
+    }
+    assert!(
+        !stored.contains(marker),
+        "the store holds the marker: {stored}"
+    );
+    // The report.
+    let events = outbox.events.lock().expect("events").clone();
+    assert_eq!(events.len(), 1);
+    let json = String::from_utf8(events[0].to_json_bytes().expect("encode")).expect("utf-8");
+    assert!(!json.contains(marker), "{json}");
+    // The log, at every level. Control: the observer did log its outcomes,
+    // so the capture saw its worker.
+    let text = String::from_utf8(log.0.lock().expect("log").clone()).expect("UTF-8 log");
+    assert!(
+        text.contains("agent output: a limit message was recorded"),
+        "the observer's lines were captured:\n{text}"
+    );
+    assert!(text.contains("drift was counted"), "{text}");
+    let leaking: Vec<&str> = text.lines().filter(|line| line.contains(marker)).collect();
+    assert!(leaking.is_empty(), "logged: {leaking:#?}");
 }
