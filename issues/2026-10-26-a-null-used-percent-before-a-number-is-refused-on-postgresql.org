@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-10-26
   :recorded: 2026-10-26
   :observed_in: agent-harbor, branch account-limits, AL18 implementation (a PostgreSQL store test)
   :area: crates/ah-local-db/src/account_limits.rs (bind_values, record_observation_on), sqlx-core 0.8.0 (src/any/arguments.rs)
@@ -66,3 +67,33 @@
   - sqlx-core-0.8.0/src/any/arguments.rs lines 75-76:
     =AnyValueKind::Null(AnyTypeInfoKind::Real) => out.add(Option::<f64>::None)=,
     =AnyValueKind::Null(AnyTypeInfoKind::Double) => out.add(Option::<f32>::None)=.
+
+* Resolution
+
+  Resolved in the AL18 review (2026-10-26). The cast proposed above does not
+  help: sqlx-postgres declares each parameter's type in its =Parse= message
+  (=src/connection/executor.rs=, =prepare=) and caches the statement by its
+  SQL text alone, so a =CAST(? AS DOUBLE PRECISION)= would still receive a
+  parameter declared =float4=. The account-limits store now binds the three
+  columns through =BindNumber::bind_number= (crates/ah-local-db/src/account_limits.rs):
+  a number as =f64=, a NULL as =None::<f32>=, which the swapped conversion
+  turns into a =float8= NULL, so the prepared type no longer depends on the
+  first bind. The history insert, the latest-row insert and both latest-row
+  replacements use it.
+
+  Regression test:
+  =test_a_null_number_before_a_number_is_stored_on_both_backends=
+  (crates/ah-local-db/tests/account_limits_store.rs) records, on a
+  one-connection PostgreSQL pool, a reading whose share, count and limit are
+  NULL, then readings with numbers (a history insert, a latest-row insert
+  and a replacement), then a NULL again. Without the fix it fails on
+  PostgreSQL with =22P03 incorrect binary data format in bind parameter 8=;
+  with it, it passes on both backends. If a sqlx upgrade un-swaps the two
+  kinds, the same test fails again and =bind_number= is to become a plain
+  =bind=. The AL18 holds test records its credits row (a NULL share) before
+  the shares again, as it first did.
+
+  Not covered here: any other store that binds a NULL =Option<f64>= through
+  =Any= on PostgreSQL has the same exposure; only the account-limits store
+  was audited. A fix in the =agent-harbor/sqlx= fork (or an upgrade to a
+  release with the two kinds un-swapped) would cover every store at once.

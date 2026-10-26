@@ -2516,17 +2516,18 @@ async fn exercise_prune_holds(log: &mut TestLog, db: &Database) {
         .collect();
     own_rows.push(at_device(weekly(50.0, NOW - HOUR_MS), own));
     record_all(&store, &org, own_rows).await;
-    // Another device: the only row of a daily window, 200 days old (it is
-    // that window's latest row), an older-than-180-days row of a 5-hour
-    // window, and that window's recent row (its highest number).
-    // A daily window with a share, not a credits balance: a NULL share
-    // bound before a number on one PostgreSQL connection is refused
-    // (issues/2026-10-26-a-null-used-percent-before-a-number-is-refused-on-postgresql.org).
-    let daily_only = observation(
+    // Another device: the only row of a credits window (no share), 200 days
+    // old (it is that window's latest row), then an older-than-180-days row
+    // of a 5-hour window and that window's recent row (its highest number),
+    // both with a share: the NULL share bound first on the batch's
+    // connection is what issue
+    // 2026-10-26-a-null-used-percent-before-a-number-is-refused-on-postgresql
+    // was about.
+    let credits_only = observation(
         "claude:work-b",
-        WindowKind::Daily,
+        WindowKind::Credits,
         WindowStatus::Ok,
-        Some(3.0),
+        None,
         None,
         NOW - 200 * DAY_MS,
     );
@@ -2550,7 +2551,7 @@ async fn exercise_prune_holds(log: &mut TestLog, db: &Database) {
         &store,
         &org,
         vec![
-            at_device(daily_only, other),
+            at_device(credits_only, other),
             at_device(stale, other),
             at_device(recent, other),
         ],
@@ -2646,15 +2647,15 @@ async fn exercise_prune_holds(log: &mut TestLog, db: &Database) {
     );
 
     // The other devices' rows, which no hold covers.
-    let daily_rows = window_history(db, &org, "claude:work-b", WindowKind::Daily).await;
+    let credits_rows = window_history(db, &org, "claude:work-b", WindowKind::Credits).await;
     assert_eq!(
-        daily_rows.len(),
+        credits_rows.len(),
         1,
         "the row a latest row was set from is kept at 200 days"
     );
     let latest = store.latest_windows(&org, Some("claude:work-b")).await.expect("latest");
     assert!(
-        latest.iter().any(|row| row.values.observation_id.as_str() == daily_rows[0].1),
+        latest.iter().any(|row| row.values.observation_id.as_str() == credits_rows[0].1),
         "and it is still the window's latest row"
     );
     let five_hour = window_history(db, &org, "claude:work-b", WindowKind::Rolling5h).await;
@@ -2733,4 +2734,96 @@ async fn bulk_insert_history(
         sqlx::query(&sql).execute(&mut *tx).await.expect("insert generated history");
     }
     tx.commit().await.expect("commit");
+}
+
+/// One window observation of `kind` at `at` whose share, count and limit are
+/// all `numbers` (`None`: a reading with none of them, such as a credits
+/// balance before its first count).
+fn numbered_observation(kind: WindowKind, numbers: Option<f64>, at: i64) -> WindowObservation {
+    let mut reading = observation("claude:work-a", kind, WindowStatus::Ok, numbers, None, at);
+    reading.values.used = numbers;
+    reading.values.limit_value = numbers.map(|value| value * 10.0);
+    reading.values.unit = numbers.map(|_| "credits".to_string());
+    reading
+}
+
+/// The AL18 review, issue
+/// `issues/2026-10-26-a-null-used-percent-before-a-number-is-refused-on-postgresql.org`:
+/// on one connection, an observation whose share, count and limit are NULL,
+/// then observations with numbers (a history insert, a latest-row insert and
+/// a latest-row replacement each binding the three columns after a NULL bind
+/// of the same statement) are all stored, on SQLite and on PostgreSQL. The
+/// pool has one connection, so every statement is prepared on the connection
+/// that saw the NULLs first; before the fix sqlx bound those NULLs as
+/// `float4` and PostgreSQL refused the later numbers (`22P03`).
+#[tokio::test]
+async fn test_a_null_number_before_a_number_is_stored_on_both_backends() {
+    let mut log = TestLog::new("account-limits-null-number-first");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    let config = PostgresConfig {
+        pool: PoolConfig {
+            min_connections: 1,
+            max_connections: 1,
+            connect_timeout: 10,
+            ..Default::default()
+        },
+        ssl_mode: SslMode::Prefer,
+        require_ssl: false,
+        ..Default::default()
+    };
+    let postgres = Database::open_postgres(&postgres_url(), &config)
+        .await
+        .expect("postgres opens and migrates");
+    for db in [&sqlite, &postgres] {
+        let store = AccountLimitStore::new(db.pool());
+        let org = fresh("org-al18-null-first");
+        // A NULL-number reading first, alone: it prepares the history insert
+        // and the latest-row insert with NULL binds.
+        let first = numbered_observation(WindowKind::Credits, None, NOW - 3 * MINUTE_MS);
+        store
+            .record_batch(&org, &[(first, None)], None, NOW)
+            .await
+            .unwrap_or_else(|error| panic!("{:?}: the NULL reading: {error}", db.backend()));
+        // Then, in one batch: the same window with numbers (a history insert
+        // and a latest-row replacement), and another window's first reading
+        // with numbers (a latest-row insert).
+        let replace = numbered_observation(WindowKind::Credits, Some(4.5), NOW - 2 * MINUTE_MS);
+        let insert = numbered_observation(WindowKind::Weekly, Some(12.25), NOW - MINUTE_MS);
+        store
+            .record_batch(&org, &[(replace, None), (insert, None)], None, NOW)
+            .await
+            .unwrap_or_else(|error| {
+                panic!("{:?}: the readings with numbers: {error}", db.backend())
+            });
+        let latest = store.latest_windows(&org, Some("claude:work-a")).await.expect("latest");
+        let numbers = |kind: WindowKind| {
+            latest.iter().find(|row| row.values.window_kind == kind).map(|row| {
+                (
+                    row.values.used_percent,
+                    row.values.used,
+                    row.values.limit_value,
+                )
+            })
+        };
+        assert_eq!(
+            numbers(WindowKind::Credits),
+            Some((Some(4.5), Some(4.5), Some(45.0))),
+            "{:?}: the replaced latest row holds the numbers exactly",
+            db.backend()
+        );
+        assert_eq!(
+            numbers(WindowKind::Weekly),
+            Some((Some(12.25), Some(12.25), Some(122.5))),
+            "{:?}: the inserted latest row holds the numbers exactly",
+            db.backend()
+        );
+        // And a NULL again after the numbers, on the same statements.
+        let again = numbered_observation(WindowKind::Weekly, None, NOW);
+        store
+            .record_batch(&org, &[(again, None)], None, NOW)
+            .await
+            .unwrap_or_else(|error| panic!("{:?}: a NULL after numbers: {error}", db.backend()));
+        log.record(format!("{:?}: stored", db.backend()));
+    }
 }

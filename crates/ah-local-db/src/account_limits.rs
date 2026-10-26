@@ -537,6 +537,37 @@ fn collector_row(row: &sqlx::any::AnyRow) -> Result<CollectorStateRow> {
 
 type AnyQuery<'q> = sqlx::query::Query<'q, sqlx::Any, sqlx::any::AnyArguments<'q>>;
 
+/// Binding of a nullable `DOUBLE PRECISION` column (`used_percent`, `used`,
+/// `limit_value`) that gives PostgreSQL the same parameter type for a NULL
+/// as for a number.
+///
+/// sqlx-core 0.8.0 (`src/any/arguments.rs`, `AnyArguments::convert_into`)
+/// swaps the two float kinds of a NULL: an `Any` NULL of `f64` (`Double`) is
+/// bound as `Option<f32>` (`float4`), one of `f32` (`Real`) as `Option<f64>`
+/// (`float8`). PostgreSQL types a prepared statement's parameters from its
+/// first bind, and sqlx caches the statement per connection by its SQL text
+/// alone, so a NULL bound first typed the parameter `real` and every later
+/// 8-byte `f64` sent to that statement on that connection was refused
+/// (`22P03`; issue
+/// `issues/2026-10-26-a-null-used-percent-before-a-number-is-refused-on-postgresql.org`).
+/// A NULL is therefore bound as `None::<f32>`, which the swap turns into a
+/// `float8` NULL, and a number as `f64`; SQLite stores a NULL either way.
+/// `test_a_null_number_before_a_number_is_stored_on_both_backends` fails on
+/// PostgreSQL if a sqlx upgrade un-swaps the kinds, and this becomes a plain
+/// `bind(value)` then.
+trait BindNumber {
+    fn bind_number(self, value: Option<f64>) -> Self;
+}
+
+impl BindNumber for AnyQuery<'_> {
+    fn bind_number(self, value: Option<f64>) -> Self {
+        match value {
+            Some(value) => self.bind(value),
+            None => self.bind(None::<f32>),
+        }
+    }
+}
+
 /// Bind the 18 [`VALUE_COLUMNS`] in order.
 fn bind_values<'q>(query: AnyQuery<'q>, values: &'q WindowValues) -> AnyQuery<'q> {
     query
@@ -546,9 +577,9 @@ fn bind_values<'q>(query: AnyQuery<'q>, values: &'q WindowValues) -> AnyQuery<'q
         .bind(values.window_kind.as_str())
         .bind(values.scope.as_str())
         .bind(values.label.as_deref())
-        .bind(values.used_percent)
-        .bind(values.used)
-        .bind(values.limit_value)
+        .bind_number(values.used_percent)
+        .bind_number(values.used)
+        .bind_number(values.limit_value)
         .bind(values.unit.as_deref())
         .bind(values.status.as_str())
         .bind(values.reset_at_ms)
@@ -2045,9 +2076,9 @@ async fn record_observation_on(
                 .bind(values.agent.as_str())
                 .bind(values.limit_provider.as_str())
                 .bind(values.label.as_deref())
-                .bind(values.used_percent)
-                .bind(values.used)
-                .bind(values.limit_value)
+                .bind_number(values.used_percent)
+                .bind_number(values.used)
+                .bind_number(values.limit_value)
                 .bind(values.unit.as_deref())
                 .bind(values.status.as_str())
                 .bind(values.reset_at_ms)
@@ -2141,9 +2172,9 @@ async fn replace_latest_on(
         .bind(values.agent.as_str())
         .bind(values.limit_provider.as_str())
         .bind(values.label.as_deref())
-        .bind(values.used_percent)
-        .bind(values.used)
-        .bind(values.limit_value)
+        .bind_number(values.used_percent)
+        .bind_number(values.used)
+        .bind_number(values.limit_value)
         .bind(values.unit.as_deref())
         .bind(values.status.as_str())
         .bind(values.reset_at_ms)
