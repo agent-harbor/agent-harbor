@@ -1050,7 +1050,7 @@ fn stand_in_agent(dir: &Path, agent: &str) -> (PathBuf, PathBuf) {
         ),
     };
     let script = dir.join(format!("{agent}-stand-in"));
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &script,
         format!(
             "#!/bin/sh\ncase \"$1\" in --version|-V) echo '{version}'; exit 0 ;; esac\n\
@@ -1066,10 +1066,6 @@ fn stand_in_agent(dir: &Path, agent: &str) -> (PathBuf, PathBuf) {
         ),
     )
     .expect("stand-in agent");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
     (script, report)
 }
 
@@ -1959,7 +1955,7 @@ fn launched_agy_placeholder(device: &Device, before: &[PathBuf], log: &mut TestL
 /// otherwise it starts agy's browser sign-in (prints agy's prompt) and fails.
 fn agy_login_stand_in(dir: &Path) -> PathBuf {
     let script = dir.join("agy-stand-in");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &script,
         format!(
             "#!/bin/sh\ncase \"$1\" in --version) echo 'agy 1.4.7 (stand-in)'; exit 0 ;; esac\n\
@@ -1985,10 +1981,6 @@ fn agy_login_stand_in(dir: &Path) -> PathBuf {
         ),
     )
     .expect("stand-in agy");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
     script
 }
 
@@ -3287,12 +3279,11 @@ const CLAUDE_HERMETIC_ENV: &[(&str, &str)] = &[
 /// are recorded in, one `verb<TAB>service` line per call.
 #[cfg(target_os = "macos")]
 fn claude_keychain_stand_in(work: &Path) -> (String, PathBuf) {
-    use std::os::unix::fs::PermissionsExt as _;
     let bin = work.join("keychain-stand-in");
     std::fs::create_dir_all(&bin).expect("stand-in dir");
     let calls = work.join("keychain-stand-in.calls");
     let script = bin.join("security");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &script,
         format!(
             "#!/bin/sh\nverb=\"$1\"\nservice=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = '-s' ]; then service=\"$2\"; fi\n  shift\ndone\nprintf '%s\\t%s\\n' \"$verb\" \"$service\" >> '{}'\ncase \"$verb\" in\n  find-generic-password|find-internet-password) exit 44 ;;\nesac\necho 'security: refused by the test stand-in' >&2\nexit 1\n",
@@ -3300,7 +3291,6 @@ fn claude_keychain_stand_in(work: &Path) -> (String, PathBuf) {
         ),
     )
     .expect("write stand-in");
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs = vec![bin];
     dirs.extend(std::env::split_paths(&path));

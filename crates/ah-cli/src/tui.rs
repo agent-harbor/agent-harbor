@@ -3035,8 +3035,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-    #[cfg(unix)]
     use std::os::unix::io::FromRawFd;
 
     #[cfg(unix)]
@@ -3125,14 +3123,8 @@ if [[ " $* " == *" display-message "* ]]; then
   exit 0
 fi
 "#;
-        std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-        #[cfg(unix)]
-        {
-            let mut perms =
-                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
-        }
+        ah_test_process_tree::write_executable(&fake_tmux_bin, fake_tmux_script)
+            .expect("write fake tmux script");
 
         let path_with_fake_tmux = match std::env::var("PATH") {
             Ok(existing_path) => format!("{}:{}", fake_tmux_dir.display(), existing_path),
@@ -3230,11 +3222,8 @@ fi
 exit 0
 "#
         );
-        std::fs::write(&tmux_path, script).expect("write fake tmux version script");
-        let mut perms =
-            std::fs::metadata(&tmux_path).expect("fake tmux version metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&tmux_path, perms).expect("set fake tmux version permissions");
+        ah_test_process_tree::write_executable(&tmux_path, script)
+            .expect("write fake tmux version script");
         tmux_path
     }
 

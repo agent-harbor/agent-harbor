@@ -384,10 +384,7 @@ impl World {
             sibling_binary("mock-agent-usage").display(),
             script_path.display()
         );
-        std::fs::write(&front, text).expect("write the agent front");
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&front, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod the agent front");
+        ah_test_process_tree::write_executable(&front, text).expect("write the agent front");
         let _ = std::fs::remove_file(self.keylog(agent));
         let _ = std::fs::remove_file(self.launch_log(agent));
         let _ = std::fs::remove_file(self.helper_pid(agent));

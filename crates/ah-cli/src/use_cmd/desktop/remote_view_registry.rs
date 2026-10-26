@@ -452,21 +452,18 @@ pub(crate) mod tests {
     /// reaps itself rather than one that spins until reboot.
     #[cfg(unix)]
     pub(crate) fn write_fake_host(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("fake-remote-view-host");
         // Answers `--get-id` the way the measured RustDesk 1.4.6 does — one
         // line on stdout, exit 0 — so a surface started through this fake
         // carries a dialable id, as a real one does. Any other argv is the
         // long-lived host.
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &path,
             "#!/bin/sh\n\
              if [ \"$1\" = \"--get-id\" ]; then echo 199058877; exit 0; fi\n\
              i=0\nwhile [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done\n",
         )
         .expect("write the fake remote-view host");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("make the fake remote-view host executable");
         path
     }
 
@@ -485,9 +482,8 @@ pub(crate) mod tests {
     /// runs the probe in the same environment.
     #[cfg(unix)]
     pub(crate) fn write_env_recording_fake_host(dir: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("env-recording-remote-view-host");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &path,
             format!(
                 "#!/bin/sh\n\
@@ -498,8 +494,6 @@ pub(crate) mod tests {
             ),
         )
         .expect("write the env-recording remote-view host");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("make the env-recording remote-view host executable");
         path
     }
 

@@ -822,12 +822,11 @@ async fn t_ah_rest_direct_launch_fs_isolation() {
 /// no snapshot daemon and no database even when the property is broken.
 #[tokio::test(flavor = "multi_thread")]
 async fn t_ah_rest_job_launcher_runs_with_its_daemons_identity() {
-    use std::os::unix::fs::PermissionsExt as _;
     let mut h = Harness::new("t_ah_rest_job_launcher_runs_with_its_daemons_identity");
     let recorded = h.root.join("launcher-env");
     std::fs::create_dir_all(&recorded).unwrap();
     let launcher = h.root.join("recording-launcher.sh");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &launcher,
         format!(
             "#!/bin/sh\n# Record a job launcher's environment; pass anything else to ah.\n\
@@ -838,7 +837,6 @@ async fn t_ah_rest_job_launcher_runs_with_its_daemons_identity() {
         ),
     )
     .unwrap();
-    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
     let mut via = h.ah();
     via.env("AH_BIN", &launcher)
         .args([

@@ -1743,7 +1743,6 @@ mod tests {
     #[cfg(unix)]
     mod process {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
 
         /// A fake RustDesk host. `body` is the shell fragment that decides how
         /// it behaves (long-lived, or exiting immediately). It records its argv
@@ -1763,9 +1762,7 @@ mod tests {
                 env = env_marker.display(),
                 body = body,
             );
-            std::fs::write(&path, script).expect("write fake host");
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod fake host");
+            ah_test_process_tree::write_executable(&path, script).expect("write fake host");
             path
         }
 

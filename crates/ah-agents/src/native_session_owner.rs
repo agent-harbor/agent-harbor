@@ -459,6 +459,8 @@ mod tests {
         assert_eq!(live_owner(&probe), None, "no registry, no owner");
 
         let live = Sleeper::spawn(None);
+        // Only Linux records the process start and pid domain below.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut entry = serde_json::json!({"pid": live.pid(), "sessionId": SESSION});
         #[cfg(target_os = "linux")]
         {

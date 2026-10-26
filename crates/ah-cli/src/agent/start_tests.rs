@@ -1293,8 +1293,6 @@ fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
 #[test]
 #[serial_test::parallel(env)]
 fn project_just_launcher_enters_nix_before_justfile_evaluation() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let log_path = create_test_log("project-just-launcher-nix-reentry");
     let fixture = tempfile::TempDir::new().expect("create just launcher fixture");
     let fake_bin = fixture.path().join("bin");
@@ -1302,10 +1300,7 @@ fn project_just_launcher_enters_nix_before_justfile_evaluation() {
 
     let write_executable = |name: &str, contents: &str| {
         let path = fake_bin.join(name);
-        std::fs::write(&path, contents).expect("write fake executable");
-        let mut permissions = std::fs::metadata(&path).expect("stat fake executable").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).expect("chmod fake executable");
+        ah_test_process_tree::write_executable(&path, contents).expect("write fake executable");
         path
     };
     let fake_just = write_executable(
@@ -3261,7 +3256,6 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
     use super::super::account_resolution::ResolvedCredentials;
     use crate::agent_launchers::request_capture_codex_api_key;
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
 
     #[derive(Parser)]
     struct Wrapper {
@@ -3280,9 +3274,8 @@ async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
         std::fs::create_dir_all(dir).expect("create case directory");
     }
     let codex = bin.join("codex");
-    std::fs::write(&codex, "#!/bin/sh\necho 'codex-cli 0.0.0'\n").expect("write codex stand-in");
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
-        .expect("make codex stand-in executable");
+    ah_test_process_tree::write_executable(&codex, "#!/bin/sh\necho 'codex-cli 0.0.0'\n")
+        .expect("write codex stand-in");
     let placeholder_file = bin.join("named-only");
     std::fs::write(&placeholder_file, "").expect("write proxy/shim placeholder");
 
@@ -3560,7 +3553,6 @@ async fn no_launch_hands_a_placeholder_key_to_a_real_provider() {
     let _env = crate::test_env::EnvSnapshot::take();
     use super::super::account_resolution::ResolvedCredentials;
     use std::io::Write as _;
-    use std::os::unix::fs::PermissionsExt as _;
 
     #[derive(Parser)]
     struct Wrapper {
@@ -3599,9 +3591,8 @@ async fn no_launch_hands_a_placeholder_key_to_a_real_provider() {
         std::fs::create_dir_all(dir).expect("create directory");
     }
     let stand_in = bin.join("agent");
-    std::fs::write(&stand_in, "#!/bin/sh\necho 'agent 1.0.0'\n").expect("write stand-in");
-    std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))
-        .expect("make stand-in executable");
+    ah_test_process_tree::write_executable(&stand_in, "#!/bin/sh\necho 'agent 1.0.0'\n")
+        .expect("write stand-in");
     let placeholder_file = bin.join("named-only");
     std::fs::write(&placeholder_file, "").expect("write proxy/shim placeholder");
 

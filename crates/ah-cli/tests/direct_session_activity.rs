@@ -254,7 +254,6 @@ async fn passthrough_claude_stop_hook_projects_awaiting_input_into_session_show(
 }
 
 async fn claude_stop_hook_projects_awaiting_input(passthrough: bool) {
-    use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("ah-home");
     let (_services, url, task, pid, control) = services(&home).await;
@@ -290,8 +289,7 @@ while not pathlib.Path({exit:?}).exists(): time.sleep(.05)
         release = release.to_string_lossy(),
         exit = exit.to_string_lossy()
     );
-    std::fs::write(&fake, script).unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ah_test_process_tree::write_executable(&fake, script).unwrap();
     let id = "claude-hook-activity";
     let out = home.join("recordings").join(id).join("recording.ahr");
     std::fs::create_dir_all(out.parent().unwrap()).unwrap();
@@ -405,7 +403,6 @@ mod private_daemon;
 /// report and its notification queue even though the bridge remains alive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn acp_model_error_finishes_session_and_publishes_report_and_monitor_event() {
-    use std::os::unix::fs::PermissionsExt;
     let log = std::env::temp_dir().join(format!("acp-direct-failure-{}.log", uuid::Uuid::new_v4()));
     std::fs::write(&log, "Empty-start ACP failure integration\n").unwrap();
     let tmp = tempfile::tempdir().unwrap();
@@ -444,8 +441,7 @@ for line in sys.stdin:
     );
     for name in ["claude", "claude-code-acp", "claude-agent-acp"] {
         let executable = bin.join(name);
-        std::fs::write(&executable, &script).unwrap();
-        std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ah_test_process_tree::write_executable(&executable, &script).unwrap();
     }
     let path = std::env::join_paths(
         std::iter::once(bin.clone())

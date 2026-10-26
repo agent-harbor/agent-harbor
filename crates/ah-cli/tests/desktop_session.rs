@@ -3116,32 +3116,24 @@ fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
 #[test]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new("e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
     let capture_log = env._tmp.path().join("capture-tools.log");
 
     let grim = fake_bin.join("grim");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &grim,
         "#!/bin/sh\nset -eu\nprintf 'grim:%s\\n' \"$*\" >> \"$FAKE_CAPTURE_LOG\"\nexit 9\n",
     )
     .expect("fake grim");
-    let mut grim_perms = fs::metadata(&grim).expect("grim metadata").permissions();
-    grim_perms.set_mode(0o755);
-    fs::set_permissions(&grim, grim_perms).expect("grim permissions");
 
     let ffmpeg = fake_bin.join("ffmpeg");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &ffmpeg,
         "#!/bin/sh\nset -eu\nprintf 'ffmpeg:%s\\n' \"$*\" >> \"$FAKE_CAPTURE_LOG\"\nout=''\nfor arg in \"$@\"; do out=\"$arg\"; done\nif [ -z \"$out\" ]; then exit 66; fi\nmkdir -p \"$(dirname \"$out\")\"\nprintf 'fake png data' > \"$out\"\n",
     )
     .expect("fake ffmpeg");
-    let mut ffmpeg_perms = fs::metadata(&ffmpeg).expect("ffmpeg metadata").permissions();
-    ffmpeg_perms.set_mode(0o755);
-    fs::set_permissions(&ffmpeg, ffmpeg_perms).expect("ffmpeg permissions");
 
     let previous_sessions_dir = std::env::var_os("AH_AUTOMATION_SESSIONS_DIR");
     unsafe {
@@ -3251,22 +3243,17 @@ fn e2e_desktop_screenshot_falls_back_to_ffmpeg_when_grim_fails() {
 #[test]
 #[cfg(target_os = "linux")]
 fn e2e_desktop_screenshot_uses_session_metadata_environment() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new("e2e_desktop_screenshot_uses_session_metadata_environment");
     let fake_bin = env._tmp.path().join("fake-bin");
     fs::create_dir_all(&fake_bin).expect("fake bin dir");
     let capture_log = env._tmp.path().join("capture-env.log");
 
     let grim = fake_bin.join("grim");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &grim,
         "#!/bin/sh\nset -eu\nprintf 'args=%s\\nwayland=%s\\ndisplay=%s\\ndbus=%s\\nxdg=%s\\n' \"$*\" \"${WAYLAND_DISPLAY-unset}\" \"${DISPLAY-unset}\" \"${DBUS_SESSION_BUS_ADDRESS-unset}\" \"${XDG_SESSION_TYPE-unset}\" >> \"$FAKE_CAPTURE_LOG\"\nout=''\nfor arg in \"$@\"; do out=\"$arg\"; done\nprintf 'fake png data' > \"$out\"\n",
     )
     .expect("fake grim");
-    let mut grim_perms = fs::metadata(&grim).expect("grim metadata").permissions();
-    grim_perms.set_mode(0o755);
-    fs::set_permissions(&grim, grim_perms).expect("grim permissions");
 
     let previous_sessions_dir = std::env::var_os("AH_AUTOMATION_SESSIONS_DIR");
     unsafe {
@@ -4071,16 +4058,8 @@ fn test_capture_fails_loudly_rather_than_returning_blank_images() {
 
 #[cfg(target_os = "linux")]
 fn write_executable(path: &Path, contents: &str) {
-    use std::os::unix::fs::PermissionsExt;
-
-    fs::write(path, contents)
+    ah_test_process_tree::write_executable(path, contents)
         .unwrap_or_else(|err| panic!("write fake executable {} failed: {err}", path.display()));
-    let mut permissions = fs::metadata(path)
-        .unwrap_or_else(|err| panic!("metadata for {} failed: {err}", path.display()))
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions)
-        .unwrap_or_else(|err| panic!("chmod fake executable {} failed: {err}", path.display()));
 }
 
 #[cfg(target_os = "linux")]

@@ -1497,7 +1497,7 @@ fn zellij_answering_late(dir: &Path) -> Result<PathBuf> {
     // Flips on each listing: present means the next listing is answered empty.
     let empty_next = shell_words::quote(&dir.join("empty-next").to_string_lossy()).into_owned();
     let wrapper = dir.join("zellij");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\n\
@@ -1514,11 +1514,6 @@ fn zellij_answering_late(dir: &Path) -> Result<PathBuf> {
         ),
     )
     .context("write the zellij wrapper")?;
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-            .context("make the zellij wrapper executable")?;
-    }
     Ok(dir.to_path_buf())
 }
 

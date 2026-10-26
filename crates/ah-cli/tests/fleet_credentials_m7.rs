@@ -337,7 +337,7 @@ impl Host {
         let observed = work.join("observed-env.txt");
         let _ = std::fs::remove_file(&observed);
         let agent = self.home.join("fake-claude");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &agent,
             format!(
                 "#!/bin/sh\n\
@@ -351,11 +351,6 @@ impl Host {
             ),
         )
         .expect("write the stand-in agent");
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod the stand-in agent");
-        }
         init_git_repo(&work);
         let mut cmd = self.ah_with(
             &[
@@ -1845,7 +1840,7 @@ async fn test_remote_session_gets_projected_setup_token() -> anyhow::Result<()> 
     std::fs::create_dir_all(&bin_dir)?;
     let marker = root.join("m7-exec.ran");
     let agent = bin_dir.join("claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &agent,
         format!(
             "#!/bin/sh\n\
@@ -1858,10 +1853,6 @@ async fn test_remote_session_gets_projected_setup_token() -> anyhow::Result<()> 
             marker.display()
         ),
     )?;
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))?;
-    }
     let mut path = std::ffi::OsString::from(bin_dir.as_os_str());
     if let Some(inherited) = std::env::var_os("PATH") {
         path.push(":");
