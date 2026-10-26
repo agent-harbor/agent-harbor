@@ -225,6 +225,23 @@ fn test_bi1_registry_account_limits_entry_matches_the_model() {
             surface.id()
         );
     }
+    // Milestone AL19b: the agents' limit messages, with every pattern the
+    // message parser declares, read through `agent_output`.
+    for surface in ah_account_limits::text::MessageSurface::ALL {
+        let registered = entry
+            .surface_for(
+                surface.id(),
+                surface.limit_provider().as_str(),
+                LimitSource::AgentOutput.as_str(),
+            )
+            .unwrap_or_else(|| panic!("{} is registered for agent_output", surface.id()));
+        assert_eq!(
+            registered.variants,
+            surface.variant_ids().as_slice(),
+            "{}",
+            surface.id()
+        );
+    }
     // Milestone AL24: the browser collector's page surfaces, with every
     // variant the page parsers declare (the in-page JSON and the DOM
     // fallback), read through `browser_page`.
@@ -261,6 +278,7 @@ fn test_bi1_registry_account_limits_entry_matches_the_model() {
         entry.surfaces.len(),
         UsageEndpoint::ALL.len()
             + ah_account_limits::screens::ScreenSurface::ALL.len()
+            + ah_account_limits::text::MessageSurface::ALL.len()
             + BrowserService::ALL.len()
             + header_surfaces.len()
     );

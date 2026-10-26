@@ -149,6 +149,7 @@ pub mod test_config;
 pub(crate) mod test_env;
 pub mod threads;
 pub(crate) mod tmux_binary;
+pub(crate) mod tool_probe;
 pub mod transport;
 pub mod tui;
 pub mod use_cmd;

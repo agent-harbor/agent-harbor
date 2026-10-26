@@ -87,7 +87,7 @@ wait-out, which today read the merged snapshot.
 | Executor and remote-proxy reporting                     | ⚠     | AL17 implemented: an enrolled executor reports its observations as `ReportAccountLimitObservations` control messages over its SVID-authenticated QUIC connection (`ah_executor_control_proto::account_limits`; the push-only sync worker of `ah server enrollment-agent`; the gateway answers through `ah_rest_server::enrollment::account_limits`), stored under `executor:<executor id>`; `serve-remote` reports every proxied response's windows as sink (c) with its service token (`account-limits:write`, `ah servers proxy service-token mint --scope`), stored under `proxy:<service token id>`, and renumbers after a `409 local_seq_conflict`. The `just` recipe leg and the live steps have not run yet.                                   |
 | History retention tiers, history route, `--history`     | ⚠     | AL18 implemented: `AccountLimitStore::prune_history` (48 h full, the last row of each UTC hour to 30 d, of each UTC day to 180 d; never a row a latest row was set from, a device's highest `local_seq` or an own row no sync server has acknowledged) on an hourly timer of every open server (`ah_rest_server::account_limits::retention`), `GET /api/v1/account-limits/{account_id}/history`, `getAccountLimitHistory` and `ah credentials status <account> --history <WINDOW> --since <dur>`. The just-recipe legs wait on the snapshot daemon                                                                                                                                                                                                    |
 | Agent screens (the agents' own usage screens)           | ⚠     | AL19 implemented: `ah_account_limits::{variants, screens}` (the variant framework, the pure parsers and the collection-mode allow-lists), `raw-tls-mitm-launch --collection-mode`, the `agent_screen` collector in the daemon (off by default: `agent-screen-enabled`), `refused_requests` in the collector state, the fixture agent `mock-agent-usage`. The `just` recipe legs and the live step have not run yet                                                                                                                                                                                                                                                                                                                                    |
-| Agent limit messages (passive agent output)             | ☐      | AL19b (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Agent limit messages (passive agent output)             | ⚠     | AL19b implemented: `ah_account_limits::text` (per-agent, per-version patterns from the Claude Code 2.1.300 bundle and the Codex and Gemini CLI sources, registered as the `*_limit_message` surfaces) and the device daemon's session output subscriber `AgentLimitMessageObserver` (`ah_rest_server::account_limits::agent_output`), which records a `limited` window for the account the session ledger shows at the line's time. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                          |
 | Variant recognition in the fallback and body parsers    | ⚠     | AL24 implemented: every usage body (five, and the Code Assist collector's `loadCodeAssist` answer), agent screen and browser page reads through `ah_account_limits::variants`; `last_variant` in the collector state, REST `collectors[]` and `ah credentials status <account>`; the browser runtime answers `unknown_variant` for a JSON lookup of an unknown shape; the page surfaces registered. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                          |
 | Opt-in breakage telemetry (client wiring)               | ⚠     | AL22 implemented against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b): drift detail in every parser, the scheduler into the daemon outbox, the host capture wrapper over the outbox route; the live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Fallback exercise                                       | ⚠     | AL23 implemented: `[credentials.account-limits.fallback-exercise]` (`device-class`, `ratio` through the policy floor, `max-per-day`); one seeded Bernoulli draw per successful scheduled refresh, the least recently exercised fallback, its reading compared (`ah_account_limits::exercise::compare`) and discarded; the exercise columns in the collector state, REST `collectors[]`, `ah credentials status <account>` and the WebUI note. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                |
@@ -1194,24 +1194,104 @@ recomputation the kept plan is attributed to `credential_metadata`
 
 #### Rank 3: agent output
 
-Agents print limit messages that include a reset time, for example:
+Serves: AL-AREQ1, AL-AREQ3, AL-AREQ6, AL-AREQ9, AL-AREQ10, AL-AREQ11.
 
-- Claude Code: a line of the form `<limit> · resets <time>`. The 2.1.300
-  binary carries the templates `${…} · resets ${…}` and
-  `${…} · limit resets ${…}`; the exact wording per limit is
-  **unconfirmed**, and AL19b takes it from recorded output;
-- Codex: "You've hit your usage limit. … Try again at 3:05 PM.", or
-  "Try again at Mar 4th, 2026 3:05 PM." when the reset falls on another
-  day, in local time (**C**, `retry_suffix` and `format_retry_timestamp` in
-  `third-party/codex/codex-rs/protocol/src/error.rs`).
+Agents print limit messages that include a reset time. The patterns
+(`ah_account_limits::text`, AL19b), each a declared variant of its agent's
+surface:
 
-A parser in `ah_account_limits::text` turns a matched line into
-an observation with `status = limited` and a reset time, and nothing more.
-It is hooked where the daemon ingests session output events
-(`crates/ah-rest-server/src/ahr_events.rs`); AL19b names the exact
-subscriber. The patterns are per agent version and tested against recorded
-output fixtures with invented values. A pattern that does not match records
-nothing. It never records a guessed value.
+| Agent       | Surface                                       | Pattern                  | Versions              | What the agent prints (source)                                                                                                                                                                                                                                                                                                                                                                                                                  | Window                                                                            |
+| ----------- | --------------------------------------------- | ------------------------ | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Claude Code | `anthropic.claude_code_limit_message`         | `hit_your_limit_v1`      | all known             | `You've hit your <name> · resets <time>[ · …]`, the name from the rate-limit type (`session limit`, `weekly limit`, `Opus limit`, `Sonnet limit`; the overage, credit and spend states have their own names), the time `3pm (America/New_York)` today or `Oct 27, 3pm (UTC)` another day, with the year after the day in another year (**C** from the 2.1.300 bundle: its `at` and `dA(resetsAt, true)`; **U** on the wire until the live step) | `rolling_5h` or `weekly` (scope `opus`, `sonnet`); the other names record nothing |
+| Codex       | `openai_chatgpt.codex_limit_message`          | `usage_limit_at_v2`      | 0.53.0 and later      | "You’ve hit your usage limit. … Try again at 3:05 PM." (or "… or try again at …"), "Try again at Mar 4th, 2026 3:05 PM." when the reset falls on another day, in local time; "Try again later." without a reset (**C**, `retry_suffix` and `format_retry_timestamp` in `third-party/codex/codex-rs/protocol/src/error.rs`; rust-v0.53.0 first carries commit dcf73970d2)                                                                        | `other`, account-wide (the message names no window)                               |
+| Codex       | `openai_chatgpt.codex_limit_message`          | `usage_limit_in_v1`      | before 0.53.0         | "You've hit your usage limit. Try again in 3 hours 32 minutes." (**C**, the removed `format_reset_duration`)                                                                                                                                                                                                                                                                                                                                    | `other`, a relative reset                                                         |
+| Codex       | `openai_chatgpt.codex_limit_message`          | `model_usage_limit_v1`   | all known             | "You’ve hit your usage limit for <model>. Switch to another model now, …" (**C**)                                                                                                                                                                                                                                                                                                                                                               | none: a per-model limit named by free text                                        |
+| Gemini CLI  | `google_code_assist.gemini_cli_limit_message` | `usage_limit_reached_v1` | all known (76e4d7c04) | the lines "Usage limit reached for <model>." (`all Pro models` for a Pro model) and "Access resets at 3:05 PM UTC." (`Intl` `en-US` with a short zone name) (**C**, `useQuotaAndFallback.ts`)                                                                                                                                                                                                                                                   | `other`, scope `pro`, `flash` or `flash_lite` (the AL19 screen's tiers)           |
+
+A message holds a limit message only when one of its lines **starts** with
+the agent's anchor (`You've hit your`, `You’ve hit your usage limit`,
+`Usage limit reached for`), after the frame and status markers a terminal
+draws (`│`, `■`, `●`, `⎿`) and an `ERROR:` prefix. Markdown's quote and list
+markers are kept, so a quoted or listed copy is not a match. Anything else is
+ordinary output and records nothing.
+
+An anchored line is read through the patterns of the agent's version
+(exactly one must match; a version the session records as a placeholder,
+such as `latest`, admits every pattern, whose recognizing rules are disjoint):
+
+- a reading becomes an observation with `status = limited`, the reset and
+  nothing more (no used share, no account name, no part of the message),
+  `source = agent_output` and a fixed `source_detail` (`claude-code limit
+message`, `codex limit message`, `gemini-cli limit message`);
+- a known message that states no window records nothing: no reset, a reset
+  in a zone the clock cannot place, a spend, credit or per-model limit;
+- an anchored line that no pattern of the version recognises, or whose
+  recognised pattern does not parse, is **Drift**. It records nothing and is
+  reported only through the opt-in breakage path ([Breakage
+  telemetry](#breakage-telemetry)), as identifiers only.
+
+It never records a guessed value. Times are read in the agent's local zone,
+which a daemon-launched agent inherits from the daemon: the offset at the
+line's time, and the zone's name (`TZ`, else the system zone) to check a
+named zone against. A named zone is placed only when it is a tz database
+zone (an IANA name such as Claude Code prints, at the offset the zone has on
+the reset's day: a reset after a daylight-saving change is not an hour
+off; a wall-clock time the change repeats is its later instant, one it
+skips an hour on, so the reset is never early), a UTC spelling, the
+daemon's own zone, an explicit `GMT±h[:mm]`, or one of the fixed North
+American abbreviations `Intl` prints for `en-US` (`PDT`, `EST`, …). A
+local time without a zone (Codex) is placed the same way in the daemon's
+zone when its name is a tz database one, else at the offset at the line's
+time. A time without a date is its next occurrence after the line. An agent
+launched with its own `TZ` (an agent environment override) prints Codex's
+zone-less times in that zone, which the daemon does not know: those read
+off by the difference.
+
+**Forged lines.** The anchor rule cannot tell the agent's limit message from
+the same words the agent prints at line start itself (its prose, or a tool's
+output it repeats), so a session's output can forge a reading. What a
+forgery can do is bounded (AL19b review): it is recorded only for the
+account the session itself is bound to, its status is always `limited` (it
+can make that account look exhausted), it never moves earlier the reset of a
+window already recorded as limited (a message whose reset is earlier than
+that of the latest row, from any source, still limited at the line's time
+records nothing, so an account is never shown available early; a limited
+row without a reset takes the message's), and its reset must lie no
+earlier than the line (less a minute) and no later than the longest window
+the message names plus an hour (`rolling_5h`: 5 h; `weekly`: 7 days;
+Codex, whose message names no window: 7 days; Gemini CLI's time of day: a
+day). A reset outside that range is drift (`out_of_range`) and records
+nothing. A later reading of the next window instance from any other source
+outranks a forged one (merge rule).
+
+**The subscriber.** `AgentLimitMessageObserver`
+(`ah_rest_server::account_limits::agent_output`) is a `SessionEventObserver`
+on the daemon's session store: the store calls it for every event it has
+stored and is publishing (`SessionEventObservers::notify`, after the durable
+write and the `events.ahr` append of `ahr_events.rs`).
+`DefaultServerDependencies` registers it beside the cache-warmth tracker
+when the server has an `account_limits_device_id` (a device daemon) and is
+not the hosted plane. It reads only the agent's own output: a `log` event
+without a tool execution id (an agent message or the agent process's
+output) and an `error` event, never tool output, thoughts or tool calls. A
+cheap anchor test runs on the publishing task; a candidate (at most 16 KiB)
+goes to one worker task, in publication order, through a queue of at most
+256 that the publishing task never waits on (a candidate beyond it is
+dropped and counted; the worker reads and writes the database).
+
+**Which account.** The observation is for the account the session's ledger
+shows **at the line's time**: the last entry of the session row's account
+lineage bound at or before it (the row's `associated_account` when it has
+no lineage), qualified with the session's agent. An account the proxy
+failed over to after the line is never blamed for it. A session the daemon
+holds no row for (a direct `ah <agent>` launch registers only its
+recording), or one bound to no account, records nothing. A repeated message
+of the same window and reset within 10 minutes is recorded once.
+
+**Privacy.** No part of a message is stored, logged or reported: the
+window's scope and label are the pattern's fixed spellings, log lines name
+the surface, the pattern and the outcome, and a drift event names the
+surface, the pattern, the field class and the pattern's own path segment.
 
 #### Rank 3, active: the agents' own usage screens
 
@@ -1565,26 +1645,27 @@ sources, built or planned, or to `no_limit_source`.
 variant is added without an entry, and
 `built_sources_match_the_code_that_implements_them` checks every built
 source against the code that implements it (the collectors' `supports`, the
-proxy's usage endpoints, the browser services, the agent-screen surfaces
-and the header families), so the table can neither claim nor omit a source.
-As built after AL19, AL13 and AL14 (2026-10-24):
+proxy's usage endpoints, the browser services, the agent-screen surfaces,
+the agents' limit-message surfaces and the header families), so the table
+can neither claim nor omit a source. As built after AL19, AL13 and AL14
+(2026-10-24), with AL19b's `agent_output` column (2026-10-26):
 
-| Limit provider (agents, credential)                                | `proxy_header`                | `proxy_body`                                                                                                                                        | `provider_api`                                                            | `agent_screen` (Linux only)           | `browser_page` (profile + opt-in)         |
-| ------------------------------------------------------------------ | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------- | ----------------------------------------- |
-| `anthropic` (Claude Code `/login`)                                 | `anthropic-ratelimit-unified` | `anthropic.oauth_usage`                                                                                                                             | `anthropic.oauth_usage` (rotating login with `user:profile`)              | `anthropic.claude_code_usage`         | `anthropic.claude_ai_usage_page` U        |
-| `anthropic` (Claude setup token)                                   | `anthropic-ratelimit-unified` | none (Claude Code never calls it)                                                                                                                   | none (AL12)                                                               | none (Open Question 7)                | `anthropic.claude_ai_usage_page` U        |
-| `anthropic-api` (Claude or OpenCode key)                           | `anthropic-ratelimit`         | none                                                                                                                                                | none                                                                      | none                                  | none                                      |
-| `openai-chatgpt` (Codex login)                                     | `x-codex`                     | `openai_chatgpt.wham_usage`                                                                                                                         | `openai_chatgpt.wham_usage` (with the account id)                         | `openai_chatgpt.codex_status`         | `openai_chatgpt.usage_page` U             |
-| `openai-api` (Codex or OpenCode key)                               | `x-ratelimit`                 | none                                                                                                                                                | none                                                                      | none                                  | none                                      |
-| `google-code-assist` (Gemini CLI login)                            | none                          | `google_code_assist.retrieve_user_quota`                                                                                                            | `google_code_assist.retrieve_user_quota` (onboarded, with a project)      | `google_code_assist.gemini_cli_stats` | none                                      |
-| `google-code-assist` (Antigravity)                                 | none                          | none                                                                                                                                                | none (`retrieveUserQuotaSummary` U, no milestone)                         | none                                  | none                                      |
-| `google-api` (Gemini or OpenCode key)                              | none                          | none                                                                                                                                                | none                                                                      | none                                  | none: `no_limit_source`                   |
-| `github-copilot` (OpenCode's Copilot login, a Copilot CLI account) | none                          | OpenCode: none (unattributable, below); Copilot CLI: `github_copilot.copilot_internal_user` (its own call, which the remote-mode placeholder skips) | `github_copilot.copilot_internal_user` U (AL14)                           | none                                  | none                                      |
-| `cursor` (Cursor, Cursor CLI)                                      | none                          | none                                                                                                                                                | none                                                                      | none                                  | `cursor.dashboard_usage_page` U           |
-| `xai` (Grok)                                                       | none                          | none                                                                                                                                                | none                                                                      | none                                  | `xai.grok_rate_limits` U (AL13 candidate) |
-| `openrouter` (OpenCode key)                                        | none                          | none (unattributable, below)                                                                                                                        | `openrouter.key` (AL14)                                                   | none                                  | none                                      |
-| `deepseek`, `moonshot`, `zai`                                      | none                          | none                                                                                                                                                | planned: `deepseek.balance`, `moonshot.balance`, `zai.quota_limit` (AL20) | none                                  | none                                      |
-| `unknown` (Amp, ACP, the cloud agents, an unrecognized shape)      | none                          | none                                                                                                                                                | none                                                                      | none                                  | none: `no_limit_source`                   |
+| Limit provider (agents, credential)                                | `proxy_header`                | `proxy_body`                                                                                                                                        | `provider_api`                                                            | `agent_output` (daemon sessions)              | `agent_screen` (Linux only)           | `browser_page` (profile + opt-in)         |
+| ------------------------------------------------------------------ | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | --------------------------------------------- | ------------------------------------- | ----------------------------------------- |
+| `anthropic` (Claude Code `/login`)                                 | `anthropic-ratelimit-unified` | `anthropic.oauth_usage`                                                                                                                             | `anthropic.oauth_usage` (rotating login with `user:profile`)              | `anthropic.claude_code_limit_message` U       | `anthropic.claude_code_usage`         | `anthropic.claude_ai_usage_page` U        |
+| `anthropic` (Claude setup token)                                   | `anthropic-ratelimit-unified` | none (Claude Code never calls it)                                                                                                                   | none (AL12)                                                               | `anthropic.claude_code_limit_message` U       | none (Open Question 7)                | `anthropic.claude_ai_usage_page` U        |
+| `anthropic-api` (Claude or OpenCode key)                           | `anthropic-ratelimit`         | none                                                                                                                                                | none                                                                      | none                                          | none                                  | none                                      |
+| `openai-chatgpt` (Codex login)                                     | `x-codex`                     | `openai_chatgpt.wham_usage`                                                                                                                         | `openai_chatgpt.wham_usage` (with the account id)                         | `openai_chatgpt.codex_limit_message`          | `openai_chatgpt.codex_status`         | `openai_chatgpt.usage_page` U             |
+| `openai-api` (Codex or OpenCode key)                               | `x-ratelimit`                 | none                                                                                                                                                | none                                                                      | none                                          | none                                  | none                                      |
+| `google-code-assist` (Gemini CLI login)                            | none                          | `google_code_assist.retrieve_user_quota`                                                                                                            | `google_code_assist.retrieve_user_quota` (onboarded, with a project)      | `google_code_assist.gemini_cli_limit_message` | `google_code_assist.gemini_cli_stats` | none                                      |
+| `google-code-assist` (Antigravity)                                 | none                          | none                                                                                                                                                | none (`retrieveUserQuotaSummary` U, no milestone)                         | none                                          | none                                  | none                                      |
+| `google-api` (Gemini or OpenCode key)                              | none                          | none                                                                                                                                                | none                                                                      | none                                          | none                                  | none: `no_limit_source`                   |
+| `github-copilot` (OpenCode's Copilot login, a Copilot CLI account) | none                          | OpenCode: none (unattributable, below); Copilot CLI: `github_copilot.copilot_internal_user` (its own call, which the remote-mode placeholder skips) | `github_copilot.copilot_internal_user` U (AL14)                           | none                                          | none                                  | none                                      |
+| `cursor` (Cursor, Cursor CLI)                                      | none                          | none                                                                                                                                                | none                                                                      | none                                          | none                                  | `cursor.dashboard_usage_page` U           |
+| `xai` (Grok)                                                       | none                          | none                                                                                                                                                | none                                                                      | none                                          | none                                  | `xai.grok_rate_limits` U (AL13 candidate) |
+| `openrouter` (OpenCode key)                                        | none                          | none (unattributable, below)                                                                                                                        | `openrouter.key` (AL14)                                                   | none                                          | none                                  | none                                      |
+| `deepseek`, `moonshot`, `zai`                                      | none                          | none                                                                                                                                                | planned: `deepseek.balance`, `moonshot.balance`, `zai.quota_limit` (AL20) | none                                          | none                                  | none                                      |
+| `unknown` (Amp, ACP, the cloud agents, an unrecognized shape)      | none                          | none                                                                                                                                                | none                                                                      | none                                          | none                                  | none: `no_limit_source`                   |
 
 U marks a surface whose wire shape is unconfirmed (the provider table's
 marks). Every source has conditions beyond its row: `proxy_header` needs the
@@ -1595,7 +1676,10 @@ so it records a body only when `limit_provider_for(agent, None)` is the
 endpoint's provider. An OpenCode session's body resolves to `unknown` and is
 dropped, so OpenCode's Copilot login and OpenRouter key have no
 `proxy_body` source (the matcher still recognises both endpoints, for the
-Copilot CLI's traffic); `agent_screen` needs
+Copilot CLI's traffic); `agent_output` needs the agent to run in a session
+of the device daemon whose ledger binds the account (a direct launch that
+registers only its recording records nothing), and records only when the
+agent is refused for a limit; `agent_screen` needs
 `agent-screen-enabled`, the agent's binary and a host that can confine the
 agent's egress, which is **Linux 6.7 or later only** (Landlock): on macOS it
 needs a Seatbelt profile (milestone AL19c, not built), so a macOS daemon has
@@ -2009,8 +2093,12 @@ to:
 
 The header parser has no variants: a header's name is its schema, and an
 absent family yields no reading rather than a different one. The
-agent-message patterns of AL19b do not either: a line that matches no
-pattern is ordinary output, not drift.
+agent-message patterns of AL19b are variants of their agent's message
+surface, but only behind an anchor: a line that does not start with the
+agent's anchor is ordinary output, not drift; an anchored line that no
+pattern of the agent's version recognises, or whose pattern does not parse,
+is drift (amended by AL19b: unknown message shapes are reported, opt-in,
+as identifiers only; see [Rank 3: agent output](#rank-3-agent-output)).
 
 The rules:
 
@@ -2194,13 +2282,14 @@ per collection path, what account limits reports and from where, including
 the two paths that postdate the handoff (the header parser and the agent
 screens).
 
-| Collection path | Surfaces                                                                                                                                                                                                                 | Field paths                                                                                                                                              | Submitted by                                                                                       |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `proxy_header`  | One per header family the parser reads: `anthropic.ratelimit_unified_headers`, `anthropic_api.ratelimit_headers`, `openai_chatgpt.codex_headers` (Codex limits and credits), `openai_api.ratelimit_headers`; no variants | The header name from the parser's table, lower-cased                                                                                                     | The proxy recorder, over the daemon's local outbox route                                           |
-| `proxy_body`    | The usage-body surfaces (`anthropic.oauth_usage`, `openai_chatgpt.wham_usage`, `google_code_assist.retrieve_user_quota`, `github_copilot.copilot_internal_user`, `openrouter.key`)                                       | Expected members only, built through `FieldPath` (`five_hour.utilization`, `limits[].percent`, `*.utilization` for a `seven_day_<x>` the provider names) | The proxy recorder (`record_usage_body`), over the local outbox route                              |
-| `provider_api`  | The same surfaces, and the AL20 collectors' surfaces as they land                                                                                                                                                        | Expected members only                                                                                                                                    | The scheduler, in process                                                                          |
-| `browser_page`  | The AL13 page surfaces (`anthropic.claude_ai_usage_page`, …)                                                                                                                                                             | The collector's logical field (`usage_meter.used`; the JSON variants the expected member), never a selector                                              | The scheduler, in process: the browser collector runs in the daemon                                |
-| `agent_output`  | One per agent screen (AL19), for example `anthropic.claude_code_usage`                                                                                                                                                   | The driver's pattern id, one segment (`codex_status_limits_row`, `gemini_model_usage_row`); none for `unknown_variant`; never screen text                | The scheduler, in process; `client.component_version` is the agent's version (`<agent> --version`) |
+| Collection path | Surfaces                                                                                                                                                                                                                 | Field paths                                                                                                                                                   | Submitted by                                                                                                  |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `proxy_header`  | One per header family the parser reads: `anthropic.ratelimit_unified_headers`, `anthropic_api.ratelimit_headers`, `openai_chatgpt.codex_headers` (Codex limits and credits), `openai_api.ratelimit_headers`; no variants | The header name from the parser's table, lower-cased                                                                                                          | The proxy recorder, over the daemon's local outbox route                                                      |
+| `proxy_body`    | The usage-body surfaces (`anthropic.oauth_usage`, `openai_chatgpt.wham_usage`, `google_code_assist.retrieve_user_quota`, `github_copilot.copilot_internal_user`, `openrouter.key`)                                       | Expected members only, built through `FieldPath` (`five_hour.utilization`, `limits[].percent`, `*.utilization` for a `seven_day_<x>` the provider names)      | The proxy recorder (`record_usage_body`), over the local outbox route                                         |
+| `provider_api`  | The same surfaces, and the AL20 collectors' surfaces as they land                                                                                                                                                        | Expected members only                                                                                                                                         | The scheduler, in process                                                                                     |
+| `browser_page`  | The AL13 page surfaces (`anthropic.claude_ai_usage_page`, …)                                                                                                                                                             | The collector's logical field (`usage_meter.used`; the JSON variants the expected member), never a selector                                                   | The scheduler, in process: the browser collector runs in the daemon                                           |
+| `agent_output`  | One per agent screen (AL19), for example `anthropic.claude_code_usage`                                                                                                                                                   | The driver's pattern id, one segment (`codex_status_limits_row`, `gemini_model_usage_row`); none for `unknown_variant`; never screen text                     | The scheduler, in process; `client.component_version` is the agent's version (`<agent> --version`)            |
+| `agent_output`  | One per agent's limit messages (AL19b): `anthropic.claude_code_limit_message`, `openai_chatgpt.codex_limit_message`, `google_code_assist.gemini_cli_limit_message`; only an anchored message that does not parse         | The pattern's id, one segment (`claude_limit_line`, `codex_retry_at`, `codex_retry_in`, `gemini_limit_lines`); none for `unknown_variant`; never message text | The daemon's session output subscriber, in process; `client.component_version` is the session's agent version |
 
 What is reported:
 

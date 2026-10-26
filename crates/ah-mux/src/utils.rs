@@ -215,6 +215,42 @@ pub fn sanitize_command_for_logging(cmd: &std::process::Command) -> String {
     format!("{:?} {:?}", program, args)
 }
 
+/// Run an availability or version probe of an installed tool (`tmux -V`,
+/// `kitty --version`, …) bounded by
+/// [`ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT`].
+///
+/// A tool that never answers (a wrapper waiting on a lock, a GUI binary that
+/// starts its window instead, an updater prompt) is killed — on Unix with its
+/// whole process group — and the probe answers `None` with a warning naming
+/// the command line; a tool that is not installed answers `None` quietly.
+pub(crate) fn probe_output(command: Command) -> Option<Output> {
+    probe_output_within(
+        command,
+        ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT,
+    )
+}
+
+/// [`probe_output`] with an explicit limit.
+pub(crate) fn probe_output_within(command: Command, timeout: Duration) -> Option<Output> {
+    match ah_proc_contain::bounded_output::probe_output(command, timeout) {
+        Ok(output) => Some(output),
+        Err(error) if error.is_not_found() => {
+            debug!(error = %error, "probed tool is not installed");
+            None
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "probe of an installed tool failed; treating it as unavailable");
+            None
+        }
+    }
+}
+
+/// Whether a probe of an installed tool (see [`probe_output`]) exits
+/// successfully.
+pub(crate) fn probe_succeeds(command: Command) -> bool {
+    probe_output(command).is_some_and(|output| output.status.success())
+}
+
 /// Error returned by [`command_output_with_timeout`].
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TimedCommandError {
@@ -421,6 +457,53 @@ mod tests {
     fn log_status(path: &std::path::Path) -> String {
         let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         format!("log: {}, size: {} bytes", path.display(), size)
+    }
+
+    /// A probe of a tool that never answers is abandoned at its limit and
+    /// answers `None`; its process group is killed.
+    #[cfg(unix)]
+    #[test]
+    fn a_hung_tool_probe_is_bounded_and_unavailable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("payload.pid");
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(format!(
+            "sleep 600 & echo $! > '{}'; wait",
+            pid_file.display()
+        ));
+        let started = Instant::now();
+        assert!(probe_output_within(command, Duration::from_millis(300)).is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        let payload: i32 = std::fs::read_to_string(&pid_file)
+            .expect("the shim recorded its payload")
+            .trim()
+            .parse()
+            .expect("a pid");
+        let gone_by = Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only checks for existence.
+        while unsafe { libc::kill(payload, 0) } == 0 && Instant::now() < gone_by {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: as above.
+        assert_ne!(
+            unsafe { libc::kill(payload, 0) },
+            0,
+            "the payload {payload} survived"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_probe_returns_the_answer_and_a_missing_tool_is_unavailable() {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("echo 'tool 1.2'");
+        let output = probe_output(command).expect("the tool answers");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "tool 1.2\n");
+        assert!(!probe_succeeds(Command::new("/nonexistent/ah-mux-probe")));
     }
 
     /// Test basic command wrapping with PATH

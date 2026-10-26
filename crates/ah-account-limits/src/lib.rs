@@ -47,6 +47,8 @@
 //!   reading with the primary's (AL23);
 //! * [`probe`]: the setup-token probe, the one collector that spends model
 //!   quota, bounded by the scheduler (AL25);
+//! * [`text`]: the agents' limit messages, the passive `agent_output`
+//!   source the daemon's session output subscriber feeds (AL19b);
 //! * [`sync_test_support`]: the device id and clock overrides a
 //!   `test-support` build gives multi-daemon synchronization tests (AL16).
 //!
@@ -71,6 +73,7 @@ pub mod probe;
 pub mod schedule;
 pub mod screens;
 pub mod sync_test_support;
+pub mod text;
 pub mod variants;
 
 pub use api_collectors::{

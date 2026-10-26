@@ -2108,7 +2108,9 @@ controlling TTY is available for tmux.",
     }
 
     fn tmux_client_version() -> Option<String> {
-        let output = std::process::Command::new("tmux").arg("-V").output().ok()?;
+        let mut probe = std::process::Command::new("tmux");
+        probe.arg("-V");
+        let output = crate::tool_probe::probe_tool(probe)?;
         if !output.status.success() {
             return None;
         }
@@ -2214,7 +2216,9 @@ controlling TTY is available for tmux.",
     }
 
     fn tmux_binary_version_for_path(tmux_bin: &Path) -> Option<String> {
-        let output = std::process::Command::new(tmux_bin).arg("-V").output().ok()?;
+        let mut probe = std::process::Command::new(tmux_bin);
+        probe.arg("-V");
+        let output = crate::tool_probe::probe_tool(probe)?;
         if !output.status.success() {
             return None;
         }

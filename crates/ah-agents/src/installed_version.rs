@@ -21,7 +21,7 @@ use regex::Regex;
 /// milliseconds and an npm install in a second or two on a cold cache; past
 /// this the probe is abandoned (and the child, with its process group,
 /// killed) with an error.
-pub const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const VERSION_PROBE_TIMEOUT: Duration = ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT;
 
 /// Why an installed agent's version could not be determined.
 #[derive(Debug, thiserror::Error)]
@@ -117,75 +117,13 @@ pub fn launch_binary(
 /// The same kill happens when the caller abandons the future early (its own,
 /// shorter timeout, or an aborted task: the server's session teardown aborts
 /// a recording's probe and expects the binary gone). The synchronous
-/// counterpart is [`ah_proc_contain::bounded_output::output_within`].
+/// counterpart is [`ah_proc_contain::bounded_output::output_within`]; this
+/// is [`ah_proc_contain::bounded_output::output_within_async`].
 pub(crate) async fn bounded_probe_output(
-    mut command: tokio::process::Command,
+    command: tokio::process::Command,
     timeout: Duration,
 ) -> Result<std::process::Output, BoundedOutputError> {
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
-    let probe = async move {
-        let mut child = command.spawn().map_err(BoundedOutputError::Spawn)?;
-        // Declared after `child`, so on an early drop it fires first, while
-        // the leader is still unreaped and its PID still names the group.
-        #[cfg(unix)]
-        let mut group = ProbeGroupKill(child.id());
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        // The pipes first: a shim that exits while its payload keeps them
-        // open is still waited on (and so still bounded).
-        let (stdout, stderr) = tokio::join!(read_to_end(stdout), read_to_end(stderr));
-        let status = child.wait().await.map_err(BoundedOutputError::Wait)?;
-        // Reaped: the PID may be recycled from here on.
-        #[cfg(unix)]
-        group.0.take();
-        Ok(std::process::Output {
-            status,
-            stdout,
-            stderr,
-        })
-    };
-    tokio::time::timeout(timeout, probe)
-        .await
-        .unwrap_or(Err(BoundedOutputError::TimedOut(timeout)))
-}
-
-/// `SIGKILL`s the probe's process group when dropped while it holds the
-/// leader's PID, i.e. before the leader was reaped.
-#[cfg(unix)]
-struct ProbeGroupKill(Option<u32>);
-
-#[cfg(unix)]
-impl Drop for ProbeGroupKill {
-    fn drop(&mut self) {
-        let Some(leader) = self.0.and_then(|pid| libc::pid_t::try_from(pid).ok()) else {
-            return;
-        };
-        if leader > 1 {
-            // SAFETY: `leader` is this process's unreaped child (the guard is
-            // disarmed right after the reap) and the leader of the group it
-            // was spawned into, so the ID names no other group. A group whose
-            // members all exited answers ESRCH (Linux) or EPERM (Darwin).
-            unsafe {
-                libc::kill(-leader, libc::SIGKILL);
-            }
-        }
-    }
-}
-
-async fn read_to_end<R: tokio::io::AsyncRead + Unpin>(stream: Option<R>) -> Vec<u8> {
-    use tokio::io::AsyncReadExt as _;
-    let mut buffer = Vec::new();
-    if let Some(mut stream) = stream {
-        // A read error ends the stream; whatever arrived is kept.
-        let _ = stream.read_to_end(&mut buffer).await;
-    }
-    buffer
+    ah_proc_contain::bounded_output::output_within_async(command, timeout).await
 }
 
 /// [`bounded_probe_output`] with [`VERSION_PROBE_TIMEOUT`], its failures

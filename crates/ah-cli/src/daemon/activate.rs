@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, Stdio};
+use std::process::Command as StdCommand;
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
@@ -559,13 +559,15 @@ fn validate_daemon_binary_runs(daemon_bin: &Path) -> Result<()> {
             );
         }
     }
-    let output = StdCommand::new(daemon_bin)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .with_context(|| format!("executing {} --version", daemon_bin.display()))?;
+    let mut probe = StdCommand::new(daemon_bin);
+    probe.arg("--version");
+    // Bounded: a binary that never answers must fail the activation (and let
+    // the rollback proceed), not hang it.
+    let output = ah_proc_contain::bounded_output::probe_output(
+        probe,
+        crate::tool_probe::VERSION_PROBE_TIMEOUT,
+    )
+    .with_context(|| format!("executing {} --version", daemon_bin.display()))?;
     if output.status.success() {
         Ok(())
     } else {

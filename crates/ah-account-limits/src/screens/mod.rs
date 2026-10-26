@@ -39,10 +39,10 @@
 //! next occurrence after the capture.
 
 mod allow_list;
-mod claude;
+pub(crate) mod claude;
 mod codex;
 mod gemini;
-mod text;
+pub(crate) mod text;
 
 use ah_domain_types::AgentSoftware;
 

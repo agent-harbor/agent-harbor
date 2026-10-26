@@ -317,6 +317,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(process_state)]
     fn pid_zero_and_one_and_self_are_never_signallable() {
         assert!(
             !is_signallable_pid(0),
@@ -331,6 +332,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(process_state)]
     fn the_current_process_is_visible_in_a_captured_table() {
         let table = ProcessTable::capture();
         let me = std::process::id();
@@ -341,6 +343,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(process_state)]
     fn identity_does_not_match_a_different_start_time() {
         let table = ProcessTable::capture();
         let me = std::process::id();
@@ -363,6 +366,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(process_state)]
     fn sorting_puts_the_deepest_processes_first() {
         let mut identities = vec![
             ProcessIdentity {
@@ -393,6 +397,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(process_state)]
     fn a_stale_identity_is_never_signalled() {
         let mut table = ProcessTable::capture();
         let me = std::process::id();
@@ -424,6 +429,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(process_state)]
     fn descendants_of_a_dead_root_are_empty() {
         let table = ProcessTable::capture();
         // A PID that is live but whose recorded start time is wrong stands in

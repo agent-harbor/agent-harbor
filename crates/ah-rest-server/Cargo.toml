@@ -50,6 +50,8 @@ agentharborfs-core = { workspace = true }
 
 # API contracts
 ah-acp-bridge = { workspace = true }
+# `bounded_output`: the bounded `git --version` probe of `git_invocation`.
+ah-proc-contain = { workspace = true }
 
 # AMPA install placement service (Phase E.2 of AMPA v1.1).  Resolves
 # the required_executor_features set from the bound install's adapter
@@ -189,6 +191,10 @@ similar = "2.5"
 
 # Time handling
 chrono = { workspace = true }
+# The host's IANA zone name, which the passive agent-output collector checks
+# a limit message's named zone against (milestone AL19b; already in the tree
+# through chrono).
+iana-time-zone = "0.1.65"
 
 # CLI parsing
 clap = { workspace = true }

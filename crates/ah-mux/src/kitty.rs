@@ -40,7 +40,7 @@ use crate::utils::{TimedCommandError, command_output_with_timeout};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
 use std::ffi::OsStr;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 use tracing::{debug, error, info, instrument, warn};
 
@@ -540,13 +540,9 @@ impl KittyMultiplexer {
     }
 
     pub fn check_kitty_installed(&self) -> Result<bool, MuxError> {
-        let status = Command::new("kitty")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let mut probe = Command::new("kitty");
+        probe.arg("--version");
+        let status = crate::utils::probe_succeeds(probe);
         Ok(status)
     }
 
@@ -703,24 +699,22 @@ impl Multiplexer for KittyMultiplexer {
         // Run kitty --version to get version
         // Output format: "kitty 0.35.2" or "kitty 0.35.2 created by Kovid Goyal"
         // We extract only the numerical version part
-        std::process::Command::new("kitty")
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|output| {
-                if output.status.success() {
-                    let version_str = String::from_utf8_lossy(&output.stdout);
-                    let trimmed = version_str.trim();
+        let mut probe = std::process::Command::new("kitty");
+        probe.arg("--version");
+        crate::utils::probe_output(probe).and_then(|output| {
+            if output.status.success() {
+                let version_str = String::from_utf8_lossy(&output.stdout);
+                let trimmed = version_str.trim();
 
-                    // Extract version number: find the token that starts with a digit
-                    trimmed
-                        .split_whitespace()
-                        .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
-                        .map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
+                // Extract version number: find the token that starts with a digit
+                trimmed
+                    .split_whitespace()
+                    .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
+                    .map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
     }
 
     #[instrument(skip(self), fields(component = "ah_mux", operation = "open_window", title = ?opts.title, focus = %opts.focus))]
@@ -946,7 +940,9 @@ impl TestMultiplexer for KittyMultiplexer {
         use std::time::Duration;
 
         // Check if kitty is available
-        let version_check = Command::new("kitty").arg("--version").output().ok()?;
+        let mut probe = Command::new("kitty");
+        probe.arg("--version");
+        let version_check = crate::utils::probe_output(probe)?;
         if !version_check.status.success() {
             return None;
         }
