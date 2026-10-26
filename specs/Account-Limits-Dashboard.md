@@ -2308,7 +2308,10 @@ Serves: AL-AREQ5.
     the key, or of a session exchanged for it, naming another id is refused
     `403 client_bound_to_another_device`. Otherwise the holder of one key
     could post as any number of devices and take the ids of devices that
-    have not posted yet, whose own keys would then be refused. A credential
+    have not posted yet, whose own keys would then be refused. No client
+    binds the server's own device id (`device_identity_required`): the
+    server stores its own proxies' observations and its registry's facts
+    under it. A credential
     that names no client (the shared key, a per-user key, a hosted session),
     a missing header and a malformed id (anything but 1-128 lowercase
     hexadecimal characters) are refused `403 device_identity_required`. The

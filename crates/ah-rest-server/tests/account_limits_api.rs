@@ -2582,6 +2582,56 @@ async fn e2e_a_named_key_binds_one_device_and_its_session_is_the_same_client() {
     assert_eq!(progress.last_ingested_local_seq, 2);
 }
 
+/// Milestone AL16 review: a client cannot bind the server's own device id.
+/// The server records its own proxies' observations and derives its
+/// registry's credential facts under that id, so a client bound to it could
+/// post as the server's own device, under numbers the server gives its own
+/// observations. As first implemented the first client to name it got it.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn e2e_no_client_binds_the_servers_own_device_id() {
+    const KEY: &str = "al16-invented-named-key-own-4f7b";
+    const SERVER_DEVICE: &str = "a16000000000000000000000000000ee";
+    let keys =
+        ah_rest_server::auth::NamedApiKeys::new([("workstation-own".to_string(), KEY.to_string())])
+            .expect("named keys");
+    let server =
+        start_server_full(Some(API_KEY), Some(SERVER_DEVICE), None, Some(keys), None).await;
+    let now = now_ms();
+    let request = client()
+        .post(server.url("/observations:batch"))
+        .header(header::AUTHORIZATION, format!("ApiKey {KEY}"))
+        .header(
+            ah_rest_api_contract::ACCOUNT_LIMITS_DEVICE_ID_HEADER,
+            SERVER_DEVICE,
+        )
+        .json(&batch(
+            now,
+            vec![upload("claude:work-a", 1, now - 1_000, 77.0)],
+        ));
+    let (status, body, _) = read(request.send().await.expect("post a batch")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("device_identity_required"), "{body}");
+    let store = AccountLimitStore::new(server.proxy_db.pool());
+    assert_eq!(
+        store
+            .device_ingest_progress(DEFAULT_TENANT_ID, SERVER_DEVICE)
+            .await
+            .expect("read"),
+        None,
+        "the server's own id is bound to no client"
+    );
+    assert!(
+        store
+            .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+            .await
+            .expect("read")
+            .iter()
+            .all(|row| row.values.used_percent != Some(77.0)),
+        "nothing of the batch is stored"
+    );
+}
+
 /// Milestone AL16 review: a device that lost its database numbers its
 /// observations from 1 again. A batch reusing a number the server holds with
 /// another observation is `409 local_seq_conflict` with the server's highest

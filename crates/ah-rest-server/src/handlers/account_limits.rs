@@ -1626,6 +1626,21 @@ async fn ingest_target(
                     refused("the X-AH-Device-Id header must name the device (lowercase hex)")
                 })?
                 .to_string();
+            // AL16 review: this server's own device id is never a client's.
+            // Its own proxies' observations and its registry's credential
+            // facts are stored under it, with numbers this server gives.
+            if state.config.account_limits_device_id.as_deref() == Some(device_id.as_str()) {
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "account_limits_ingest_device_refused",
+                    device_id = %device_id,
+                    client = %client,
+                    "refused limit observations naming this server's own device"
+                );
+                return Err(refused(
+                    "the X-AH-Device-Id header names this server's own device",
+                ));
+            }
             let org_id = tenant
                 .map(|tenant| tenant.org_id().as_str().to_string())
                 .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
