@@ -70,7 +70,7 @@ use ah_rest_api_contract::{
     AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
     AccountLimitCollector, AccountLimitRefusedRequest, AccountLimitWindow,
     AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
-    AccountLimitsSort,
+    AccountLimitsSort, AccountResetCredits,
 };
 use axum::{
     Extension, Json,
@@ -459,6 +459,11 @@ fn credential_summary(rows: &AccountRows) -> AccountCredentialSummary {
 fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLimits {
     let expected = rows.expected_interval_ms();
     let limit_provider = rows.limit_provider();
+    let windows: Vec<AccountLimitWindow> = rows
+        .windows
+        .iter()
+        .map(|row| window_view(&row.values, now_ms, expected))
+        .collect();
     AccountLimits {
         account_id: account_id.to_string(),
         agent: rows.agent.clone(),
@@ -467,11 +472,10 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
         plan_tier: rows.plan_tier(),
         signed_in: rows.signed_in().as_str().to_string(),
         availability: availability_view(&rows.availability(now_ms)),
-        windows: rows
-            .windows
-            .iter()
-            .map(|row| window_view(&row.values, now_ms, expected))
-            .collect(),
+        // Milestone AL27: the banked resets, by the contract's one rule over
+        // the windows as served.
+        reset_credits: AccountResetCredits::of(limit_provider.as_str(), &windows),
+        windows,
         credentials: rows.facts.iter().map(facts_view).collect(),
         collectors: rows.collectors.iter().map(collector_view).collect(),
         no_limit_source: !limit_provider.has_limit_source(),

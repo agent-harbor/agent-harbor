@@ -299,6 +299,7 @@ impl AccountLimitCollector for AnthropicUnifiedProbeCollector {
             facts: None,
             retry_after,
             variant: None,
+            member_drifts: Vec::new(),
         })
     }
 }

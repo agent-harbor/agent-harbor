@@ -152,6 +152,28 @@ impl WindowKind {
     }
 }
 
+/// The scope of an account's **banked-reset** row (spec § Window kinds and
+/// scopes, "Banked resets"; milestone AL27): a `credits` window whose
+/// `limit_value` is the number of rate-limit resets the provider holds for
+/// the account (Codex's `rate_limit_reset_credits.available_count`), in
+/// [`RESET_CREDITS_UNIT`]. It is a balance, not a limit: its status is always
+/// `ok`, it has no reset and no length, and no availability, held-window or
+/// selection rule reads it. A `credits` kind with its own scope, rather than
+/// a new kind, so that a database, a server or a client that predates AL27
+/// stores, synchronizes and serves the row unchanged (the `window_kind`
+/// `CHECK` of migration `20261021000100_account_limits` and every client's
+/// kind list stay as they are).
+pub const RESET_CREDITS_SCOPE: &str = "reset_credits";
+
+/// The unit of the banked-reset row ([`RESET_CREDITS_SCOPE`]).
+pub const RESET_CREDITS_UNIT: &str = "resets";
+
+/// Whether a window of `kind` and `scope` is the banked-reset row
+/// ([`RESET_CREDITS_SCOPE`]).
+pub fn is_reset_credits_window(kind: WindowKind, scope: &str) -> bool {
+    kind == WindowKind::Credits && scope == RESET_CREDITS_SCOPE
+}
+
 stored_enum! {
     /// Whoever enforces a limit (spec § Terminology, "Limit provider").
     LimitProvider, "limit_provider" {

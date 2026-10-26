@@ -310,6 +310,7 @@ impl AccountLimitCollector for ScriptedUsageCollector {
             facts: None,
             retry_after: None,
             variant: None,
+            member_drifts: Vec::new(),
         })
     }
 }

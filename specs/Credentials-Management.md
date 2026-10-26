@@ -2488,6 +2488,18 @@ probe ever calls consume**, and none sends the reserve header. How a claim chang
 only be learned from a claim the operator makes by hand (recorded passively, question 52), never
 from a probe.
 
+_Cross-reference (2026-10-26, account-limits milestone AL27; append-only, no decision row is
+changed):_ the read of D2's reset-credit part is implemented in
+[Account-Limits-Dashboard.md § Banked resets](Account-Limits-Dashboard.md#banked-resets): per
+account, `available_count` with its `as_of_ms` (`observed_at_ms`) and source, from the usage
+body only (no list read, OD-33; no claim; no reserve header, `MAS-INV22`), served as
+`reset_credits` on REST. It also reads Claude's limit resets from the Claude Code 2.1.300
+bundle's view of its `/api/oauth/usage` body (`juniper_tide`, `cedar_ember`; mapping unconfirmed,
+`confirmed: false`), and records that `anthropic-ratelimit-unified-representative-claim` names
+the binding window, not a grant; Claude's claim is `POST
+/api/organizations/{orgId}/reset_rate_limits`, which no read path calls. The selection snapshot
+still counts banked supply as 0 (`MAS-INV26` is this spec's to apply).
+
 ##### Design element records (`E25`..`E27`)
 
 - **E25 — Banked supply as a conservative read-only fact** ([supply](#mas-reset-supply)).

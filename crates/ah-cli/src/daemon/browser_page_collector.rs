@@ -683,6 +683,7 @@ impl BrowserPageCollector {
                     facts: None,
                     retry_after: None,
                     variant: Some(variant),
+                    member_drifts: Vec::new(),
                 })
             }
             Err(drift) => {

@@ -686,6 +686,18 @@ OUTPUT
   ("credits 50.00", "credits 12.50 usd", "credits unlimited"; a balance,
   never a percentage). A window the account does not have prints "-".
 
+  An account whose provider reported bankable rate-limit resets (milestone
+  AL27) ends OTHER with a note in the provider's words: "resets: 3 banked"
+  (Codex), "resets: 1 available" or "resets: next: 18:00" (Claude), with
+  "(stale)" for a stale reading and "(passed; not observed since)" once a
+  stated next availability has gone by. 0 is shown ("resets: 0 banked"); an
+  account without the feature has no note. The single-account view lists
+  the reading as "banked resets" with its source and age, and "unconfirmed"
+  for a Claude account (its mapping is not yet confirmed on the wire).
+  --json carries the served reset_credits object. Reading it sends nothing:
+  the count rides the usage answer the agent or the collector already gets,
+  and no reset is ever claimed.
+
   No data yet is not unknown. An account whose limit provider has a readable
   source but that has no observation yet prints "—" under 5H, WEEKLY, OTHER
   and AGE and "no data yet" under AVAILABLE, and the table ends with the

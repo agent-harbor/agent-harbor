@@ -687,6 +687,7 @@ export type {
   AccountRefreshAttempt,
   AccountLastRefresh,
   AccountLimitsRefreshRecorded,
+  AccountResetCredits,
   AccountLimitsList,
   AccountLimitsSyncStatus,
   AccountLimitSyncWindow,

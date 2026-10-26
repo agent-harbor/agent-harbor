@@ -406,6 +406,30 @@ function AccountCard(props: {
         </div>
       </Show>
 
+      {/* AL27: the account's bankable resets (Codex count, Claude availability); shown only
+          for an account whose provider reported the feature, 0 included. */}
+      <Show when={props.card.bankableResets}>
+        {banked => (
+          <p
+            class="flex items-baseline justify-between gap-2 text-xs"
+            data-testid={`account-limits-banked-resets-${testId()}`}
+            data-count={banked().count}
+            data-stale={banked().stale ? 'true' : undefined}
+            data-confirmed={banked().confirmed ? 'true' : 'false'}
+          >
+            <span class="font-medium text-primary">Resets</span>
+            <span class="font-mono text-primary">
+              {banked().label}
+              <span class="ml-1 text-muted">
+                (as of {banked().age}
+                {banked().stale ? ', stale' : ''}
+                {banked().confirmed ? '' : ', unconfirmed'})
+              </span>
+            </span>
+          </p>
+        )}
+      </Show>
+
       <Show when={props.card.provenance}>
         {provenance => (
           <p

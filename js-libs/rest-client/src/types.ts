@@ -8157,6 +8157,37 @@ export interface AccountLimits {
   last_refresh?: AccountLastRefresh;
   /** The account's most recent refresh that fell back (AL26), when one did. */
   last_fallback?: AccountLastRefresh;
+  /**
+   * The rate-limit resets the provider holds banked for the account (AL27;
+   * spec § "Banked resets"): the `credits` / `reset_credits` row of
+   * `windows`. Absent for a provider or an account without the feature, and
+   * from a server that predates it; a count of 0 is served as 0.
+   */
+  reset_credits?: AccountResetCredits;
+}
+
+/**
+ * An account's bankable rate-limit resets (AL27), one form for every provider:
+ * Codex's banked count, Claude's usable-now count and next availability. A
+ * fact to show, never a claim.
+ */
+export interface AccountResetCredits {
+  /** Resets usable now: Codex's banked count, Claude's usable grant(s). 0 is a reading. */
+  available_count: number;
+  /** When the next reset becomes available (Unix ms), when stated and none is usable now. */
+  next_available_at_ms?: number | null;
+  /** The windows a reset clears (`five_hour`, `five_hour,seven_day`), when stated. */
+  window?: string | null;
+  /** When it was last observed (Unix ms): its as-of time. */
+  observed_at_ms: number;
+  /** `fresh`, `stale`, or `rolled_over` once a stated next availability has passed unobserved. */
+  freshness: string;
+  /** `proxy_body`, `provider_api` or `browser_page`. */
+  source: string;
+  /** The device that observed it. */
+  device_id: string;
+  /** The provider's field mapping is confirmed (Codex); `false` while unconfirmed (U, Claude). */
+  confirmed?: boolean;
 }
 
 /** A refresh in flight (AL25; spec § "In-flight refreshes"). */

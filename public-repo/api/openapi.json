@@ -1007,7 +1007,7 @@
           },
           "scope": {
             "type": "string",
-            "description": "`\"\"` for the account-wide window, else a model family, feature,\nprovider limit id or bucket."
+            "description": "`\"\"` for the account-wide window, else a model family, feature,\nprovider limit id or bucket; `reset_credits` for the banked-reset row\nof a `credits` window (milestone AL27, [`AccountResetCredits`])."
           },
           "source": {
             "type": "string",
@@ -1192,6 +1192,17 @@
               {
                 "$ref": "#/components/schemas/AccountRefreshing",
                 "description": "A refresh of the account in flight now (milestone AL25;\n`specs/Account-Limits-Dashboard.md` § \"In-flight refreshes\"): omitted\nwhen none runs, and always by a server with no refresh scheduler."
+              }
+            ]
+          },
+          "reset_credits": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountResetCredits",
+                "description": "The account's bankable rate-limit resets, one form for every provider\n(milestone AL27; `specs/Account-Limits-Dashboard.md` § \"Banked\nresets\"; Codex's banked count, Claude's usable-now and next-available\ntime): [`AccountResetCredits::of`] over `windows`. Omitted when the\naccount has no banked-reset row: a provider or an account without the\nfeature, an account not observed since AL27, or a server that\npredates it. A count of 0 is served as 0."
               }
             ]
           },
@@ -1686,6 +1697,61 @@
           "trigger": {
             "type": "string",
             "description": "What started it ([`refresh_trigger`])."
+          }
+        }
+      },
+      "AccountResetCredits": {
+        "type": "object",
+        "description": "An account's bankable rate-limit resets, as of the response (milestone\nAL27; `specs/Account-Limits-Dashboard.md` § \"Banked resets\"): one form for\nevery provider that has them, read passively from the usage answer the\naccount's agent or collector already receives. Codex states a count of\nbanked resets (`rate_limit_reset_credits.available_count`); Claude states\nwhether a reset is usable now and when the next one becomes available\n(its usage body's `cedar_ember` / `juniper_tide` members, unconfirmed on\nthe wire). A fact to show; nothing here claims a reset.",
+        "required": [
+          "available_count",
+          "observed_at_ms",
+          "freshness",
+          "source",
+          "device_id"
+        ],
+        "properties": {
+          "available_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many resets are usable now: Codex's banked count (`3 banked`),\nClaude's usable grant count (usually 0 or 1, `1 available`). 0 is a\nreading: the account has the feature and nothing usable now.",
+            "minimum": 0
+          },
+          "confirmed": {
+            "type": "boolean",
+            "description": "Whether the provider's field mapping is confirmed: `true` for Codex,\nwhose client source reads the count exactly as stored; `false` for\nClaude, whose mapping is read from its client bundle and marked U\n(unconfirmed) until a live observation confirms it."
+          },
+          "device_id": {
+            "type": "string",
+            "description": "The device that observed it."
+          },
+          "freshness": {
+            "type": "string",
+            "description": "`fresh`, `stale`, or `rolled_over` when the stated\n`next_available_at` has passed since it was read (a reset is\npresumably available, not observed since); spec § Staleness and\npresumed resets."
+          },
+          "next_available_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the next reset becomes available (Unix milliseconds), when the\nprovider states it and none is usable now (Claude's\n`next_available_at`); `null` otherwise (Codex states none)."
+          },
+          "observed_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was last observed (Unix milliseconds, skew-corrected): the\nreading's `as_of`."
+          },
+          "source": {
+            "type": "string",
+            "description": "`proxy_body`, `provider_api` or `browser_page`."
+          },
+          "window": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The windows a reset clears, as the provider names them\n(`five_hour`, `five_hour,seven_day`); `null` when it does not say."
           }
         }
       },

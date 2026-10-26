@@ -734,6 +734,79 @@ async fn test_store_dedups_identical_observations_within_ten_minutes() {
     );
 }
 
+/// The banked-reset row of a Codex account (milestone AL27): a `credits`
+/// window scoped `reset_credits` whose count is `limit_value`.
+fn banked_resets(count: f64, observed_at_ms: i64) -> WindowObservation {
+    let mut reading = observation(
+        "codex:work-b",
+        WindowKind::Credits,
+        WindowStatus::Ok,
+        None,
+        None,
+        observed_at_ms,
+    );
+    reading.values.agent = "codex".into();
+    reading.values.limit_provider = LimitProvider::OpenAiChatgpt;
+    reading.values.scope = ah_account_limits::RESET_CREDITS_SCOPE.into();
+    reading.values.label = None;
+    reading.values.limit_value = Some(count);
+    reading.values.unit = Some(ah_account_limits::RESET_CREDITS_UNIT.into());
+    reading.values.window_seconds = None;
+    reading.values.source = LimitSource::ProxyBody;
+    reading.values.source_detail = Some("/backend-api/wham/usage".into());
+    reading
+}
+
+async fn exercise_banked_resets(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al27");
+    let key = WindowKey {
+        account_id: "codex:work-b",
+        window_kind: WindowKind::Credits,
+        scope: ah_account_limits::RESET_CREDITS_SCOPE,
+    };
+    // The row needs no migration: the existing `window_kind` CHECK takes it.
+    for (count, at) in [
+        (3.0, NOW),
+        (3.0, NOW + MINUTE_MS),
+        (2.0, NOW + 2 * MINUTE_MS),
+    ] {
+        store
+            .record_observation(&org, &banked_resets(count, at), None, at)
+            .await
+            .expect("the banked-reset row is stored");
+    }
+    let latest = store.latest_windows(&org, Some("codex:work-b")).await.expect("latest");
+    assert_eq!(latest.len(), 1, "{latest:#?}");
+    assert_eq!(latest[0].values.limit_value, Some(2.0));
+    assert_eq!(latest[0].values.unit.as_deref(), Some("resets"));
+    let history = store.history(&org, key, None, 100).await.expect("history");
+    let counts: Vec<Option<f64>> =
+        history.iter().map(|row| row.observation.values.limit_value).collect();
+    log.record(format!("banked-reset history: {counts:?}"));
+    // The repeated 3 is deduplicated; the change to 2, two minutes later, is
+    // a history row of its own, so the sync worker pushes it.
+    assert_eq!(history.len(), 2, "{counts:?}");
+    assert!(
+        counts.contains(&Some(3.0)) && counts.contains(&Some(2.0)),
+        "{counts:?}"
+    );
+}
+
+/// AL27: the banked-reset row is stored by the existing schema on both
+/// backends, and a changed count is a new history row even within the
+/// ten-minute deduplication period (`same_window_values` compares
+/// `limit_value`), so it reaches the history and the synchronization.
+#[tokio::test]
+async fn test_al27_a_changed_banked_reset_count_reaches_history_on_both_backends() {
+    let mut log = TestLog::new("account-limits-banked-resets");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_banked_resets(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_banked_resets(&mut log, &postgres).await;
+}
+
 #[tokio::test]
 async fn test_store_newer_limited_observation_without_reset_replaces_older_ok_row() {
     let mut log = TestLog::new("account-limits-limited-no-reset");

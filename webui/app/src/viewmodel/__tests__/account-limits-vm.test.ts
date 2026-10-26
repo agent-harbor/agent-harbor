@@ -53,6 +53,7 @@ import {
   refreshFailureMessage,
   refreshRefused,
   refreshRequested,
+  RESET_CREDITS_SCOPE,
   type RefreshStates,
   serverNowMs,
   sortByAvailability,
@@ -1902,5 +1903,138 @@ describe('account-limits view model follows refreshes live and shows the last re
     const card = toAccountCardModel(account(WORK_A), NOW, UTC);
     expect(card.lastRefresh).toBeNull();
     expect(card.lastFallback).toBeNull();
+  });
+});
+
+// =============================================================================
+// AL27: bankable resets
+// =============================================================================
+
+describe('account-limits view model shows bankable resets apart from the meters (AL27)', () => {
+  /** An account's banked-reset row (invented values). */
+  function bankedRow(
+    count: number,
+    overrides: Partial<AccountLimitWindow> = {},
+  ): AccountLimitWindow {
+    return window({
+      window_kind: 'credits',
+      scope: RESET_CREDITS_SCOPE,
+      used_percent: null,
+      limit_value: count,
+      unit: 'resets',
+      reset_at_ms: null,
+      window_seconds: null,
+      source: 'proxy_body',
+      source_detail: '/backend-api/wham/usage',
+      observed_at_ms: NOW - 20 * MINUTE,
+      ...overrides,
+    });
+  }
+
+  it('gives a Codex card its banked count as one field, never a meter', () => {
+    const card = toAccountCardModel(
+      account('codex:work-b', {}, [
+        window(),
+        window({ window_kind: 'credits', limit_value: 12.5, unit: 'credits', reset_at_ms: null }),
+        bankedRow(3),
+      ]),
+      NOW,
+      UTC,
+    );
+    expect(card.bankableResets).toEqual({
+      count: 3,
+      nextAvailableAtMs: null,
+      window: null,
+      label: '3 banked',
+      confirmed: true,
+      stale: false,
+      age: '20m ago',
+      source: 'proxy',
+    });
+    expect(card.meters.map(meter => meter.key)).toEqual(['rolling_5h:', 'credits:']);
+    expect(
+      toAccountCardModel(account('codex:work-b', {}, [bankedRow(0)]), NOW).bankableResets?.label,
+    ).toBe('0 banked');
+  });
+
+  it('gives a Claude card "1 available" or "next: <time>", unconfirmed (U)', () => {
+    const usable = toAccountCardModel(
+      account('claude:work-a', {}, [window(), bankedRow(1, { label: 'five_hour' })]),
+      NOW,
+      UTC,
+    ).bankableResets;
+    expect(usable?.label).toBe('1 available');
+    expect(usable?.window).toBe('five_hour');
+    expect(usable?.confirmed).toBe(false);
+    const later = toAccountCardModel(
+      account('claude:work-a', {}, [bankedRow(0, { reset_at_ms: NOW + 3 * HOUR })]),
+      NOW,
+      UTC,
+    ).bankableResets;
+    expect(later?.count).toBe(0);
+    expect(later?.nextAvailableAtMs).toBe(NOW + 3 * HOUR);
+    expect(later?.label).toBe('next: 15:00');
+    const passed = toAccountCardModel(
+      account('claude:work-a', {}, [
+        bankedRow(0, { reset_at_ms: NOW - MINUTE, freshness: 'rolled_over' }),
+      ]),
+      NOW,
+      UTC,
+    ).bankableResets;
+    expect(passed?.label).toBe('next: 11:59 (passed; not observed since)');
+  });
+
+  it('marks a stale reading and falls back to the served field', () => {
+    const stale = toAccountCardModel(
+      account('codex:work-b', {}, [bankedRow(2, { freshness: 'stale' })]),
+      NOW,
+    );
+    expect(stale.bankableResets?.stale).toBe(true);
+    const served = toAccountCardModel(
+      account('codex:work-b', {
+        reset_credits: {
+          available_count: 4,
+          observed_at_ms: NOW - HOUR,
+          freshness: 'fresh',
+          source: 'provider_api',
+          device_id: 'device-a',
+          confirmed: true,
+        },
+      }),
+      NOW,
+    );
+    expect(served.bankableResets?.count).toBe(4);
+    expect(served.bankableResets?.source).toBe('provider API');
+  });
+
+  it('is null for an account with no such feature (negative control)', () => {
+    expect(toAccountCardModel(account('claude:work-a'), NOW).bankableResets).toBeNull();
+    // A credits balance of another scope is no banked count, nor is a fraction.
+    const codex = toAccountCardModel(
+      account('codex:work-b', {}, [
+        window({ window_kind: 'credits', limit_value: 3, unit: 'credits' }),
+        bankedRow(2.5),
+      ]),
+      NOW,
+    );
+    expect(codex.bankableResets).toBeNull();
+  });
+
+  it('follows a window_updated event of the row', () => {
+    const list: AccountLimitsList = {
+      now_ms: NOW,
+      accounts: [account('codex:work-b', {}, [window(), bankedRow(3)])],
+    };
+    const result = applyWindowUpdated(
+      stateFromList(list, NOW),
+      {
+        account_id: 'codex:work-b',
+        availability: list.accounts[0]!.availability,
+        window: bankedRow(2, { observed_at_ms: NOW }),
+        now_ms: NOW,
+      },
+      NOW,
+    );
+    expect(toAccountCardModel(result.state.accounts[0]!, NOW).bankableResets?.count).toBe(2);
   });
 });
