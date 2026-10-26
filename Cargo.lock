@@ -3523,7 +3523,6 @@ dependencies = [
  "rustls 0.23.40",
  "rustls-native-certs 0.8.4",
  "rustls-pemfile 2.2.0",
- "same-file",
  "serde",
  "serde_json",
  "serde_yaml",

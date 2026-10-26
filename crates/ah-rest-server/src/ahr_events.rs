@@ -62,19 +62,28 @@ struct CachedWriter {
 /// cached writer ([`AhrEventWriterRegistry::get_or_create_writer`]), live
 /// sessions included, so it is kept cheap.
 ///
-/// On Unix it is the device and inode from one `stat(2)`
-/// (<https://man7.org/linux/man-pages/man2/stat.2.html>), and it holds no
-/// descriptor: the cached writer keeps its own inode open, so that inode
-/// number cannot be reused for another file while the identity is compared
-/// against it. Elsewhere (Windows) the file index needs an open handle, which
-/// [`same_file::Handle`] provides (volume serial number and file index,
-/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfileinformationbyhandle>).
+/// It holds no descriptor or handle: the cached writer keeps its own file
+/// open, so that file's identity cannot be reused for another file while the
+/// identity is compared against it, and a retained handle would only cost a
+/// second one per cached session.
+///
+/// * Unix: the device and inode from one `stat(2)`
+///   (<https://man7.org/linux/man-pages/man2/stat.2.html>).
+/// * Windows: the volume serial number and the 128-bit file id
+///   (`FILE_ID_INFO`), read through a handle that is opened and closed again
+///   (`GetFileInformationByHandleEx` with `FileIdInfo`,
+///   <https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex>,
+///   <https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info>).
+///   The 64-bit file index of `GetFileInformationByHandle` is not unique on
+///   ReFS; the 128-bit id is. `std` opens the handle with its default share
+///   mode (read, write and delete), so taking the identity never stops a
+///   re-import from removing the file.
 #[derive(PartialEq, Eq)]
 struct FileIdentity {
     #[cfg(unix)]
     dev_ino: (u64, u64),
-    #[cfg(not(unix))]
-    handle: same_file::Handle,
+    #[cfg(windows)]
+    volume_file_id: (u64, [u8; 16]),
 }
 
 impl FileIdentity {
@@ -88,11 +97,43 @@ impl FileIdentity {
                 dev_ino: (metadata.dev(), metadata.ino()),
             })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+            };
+
+            let file = std::fs::File::open(path)?;
+            let mut information = FILE_ID_INFO::default();
+            // SAFETY: the handle is owned by `file`, which stays open for the
+            // call, and `information` is a writable, aligned `FILE_ID_INFO`
+            // whose size is the buffer size passed, as `FileIdInfo` requires.
+            let queried = unsafe {
+                GetFileInformationByHandleEx(
+                    file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
+                    FileIdInfo,
+                    std::ptr::addr_of_mut!(information).cast(),
+                    std::mem::size_of::<FILE_ID_INFO>() as u32,
+                )
+            };
+            if queried == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(Self {
-                handle: same_file::Handle::from_path(path)?,
+                volume_file_id: (
+                    information.VolumeSerialNumber,
+                    information.FileId.Identifier,
+                ),
             })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "no file identity on this platform",
+            ))
         }
     }
 }
