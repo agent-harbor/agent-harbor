@@ -104,7 +104,7 @@ pub fn refuse_direct_read_under_step_up(policy: &DataAccessPolicy, command: &str
 /// let a script that calls these commands in a loop exhaust the daemon's UI
 /// credentials. A step-up grant is bound to the token, so the step-up and the
 /// change it authorizes go through the same client.
-struct DaemonUiClient {
+pub(crate) struct DaemonUiClient {
     base: String,
     token: Zeroizing<String>,
     http: reqwest::Client,
@@ -112,7 +112,7 @@ struct DaemonUiClient {
 }
 
 impl DaemonUiClient {
-    async fn connect() -> Result<Self> {
+    pub(crate) async fn connect() -> Result<Self> {
         let (base, token, control) =
             crate::webui::cli_ui_credential(UI_CREDENTIAL_CONNECTION_GUI_TOKEN).await?;
         let http = reqwest::Client::builder()
@@ -127,7 +127,7 @@ impl DaemonUiClient {
         })
     }
 
-    async fn request(
+    pub(crate) async fn request(
         &self,
         method: reqwest::Method,
         path: &str,

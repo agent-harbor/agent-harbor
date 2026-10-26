@@ -1384,6 +1384,17 @@ encryption that hides its structure. That means encrypting the database pages.
 - Migration: existing chat rows are decrypted with the current key hierarchy
   and copied into `history.sqlite`. The old tables are then dropped and
   `VACUUM`ed.
+- **The seam SDS3 replaces (since SDS8).** Agents and the CLI read history
+  only through `ah_local_db::history::HistoryStore` (the conversation model of
+  [Sensitive-Data-Sources.md § History conversation model and delivery as implemented (SDS8)](Sensitive-Data-Sources.md#history-conversation-model-and-delivery-as-implemented-sds8)).
+  Its implementation today, `EncryptedHistoryStore`, narrows a search with the
+  blind index above and verifies it with FTS5 over an in-memory index built
+  per query, and keeps per-source sync cursors in `history_sync_cursors`.
+  SDS3 provides a `HistoryStore` over `history.sqlite` whose on-disk FTS5
+  indexes replace both; the query compiler (`history::query`, FTS5 string
+  literals joined by `AND`, prefixes, `unicode61` and `trigram` tables),
+  the model and every caller are unchanged. The cursor table moves with the
+  history into `history.sqlite`.
 
 #### SDS2 spike results (SQLCipher compatibility)
 

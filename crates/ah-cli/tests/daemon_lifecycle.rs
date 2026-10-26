@@ -447,6 +447,7 @@ async fn live_pid_file_is_rejected() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        build: None,
     };
     write_pid_file_atomic(&env.pid_file, &bogus).expect("seed PID file");
 
@@ -488,6 +489,7 @@ async fn stale_pid_file_is_replaced() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        build: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 

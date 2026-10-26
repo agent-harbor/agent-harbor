@@ -4138,6 +4138,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
+            build: None,
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 
@@ -4560,6 +4561,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: served.map(PathBuf::from),
+            build: None,
         };
         let mut run =
             |owner: &DirectSocketOwner,
@@ -4659,7 +4661,7 @@ mod tests {
             &[(
                 1,
                 Some(Running {
-                    published: Some(published(Some("/run/ah/other.sock"))),
+                    published: Some(Box::new(published(Some("/run/ah/other.sock")))),
                 }),
             )],
         );
@@ -4672,7 +4674,7 @@ mod tests {
             &[(
                 1,
                 Some(Running {
-                    published: Some(published(None)),
+                    published: Some(Box::new(published(None))),
                 }),
             )],
         );
@@ -4686,7 +4688,7 @@ mod tests {
             &[(
                 1,
                 Some(Running {
-                    published: Some(published(Some("/run/ah/task-manager.sock"))),
+                    published: Some(Box::new(published(Some("/run/ah/task-manager.sock")))),
                 }),
             )],
         );

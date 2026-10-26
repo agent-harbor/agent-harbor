@@ -343,6 +343,7 @@ in the file named.
 | Q55 | A Copilot account is a `gho_` or `github_pat_` token; the device runs on the `openshell:resolve:env:` placeholder; MCP is refused | [Goose, Qwen, Copilot § Decisions](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#decisions)             |
 | Q56 | Remote mode refuses the Antigravity GUI; `agy` serves the same login                                                              | [Goose, Qwen, Copilot § Decisions](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#decisions)             |
 | Q57 | Goose's ChatGPT and SuperGrok logins join the Codex and grok families; Goose runs on a placeholder `tokens.json`                  | [Goose, Qwen, Copilot § Decisions](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#decisions)             |
+| Q58 | agy reads its login from its `--app_data_dir`; the placeholder is written to every app data directory the arguments name          | [Google logins § Decisions](Remote-LLM-Proxy-Google-Logins.md#decisions)                         |
 
 ## Open Questions
 

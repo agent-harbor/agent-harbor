@@ -16,6 +16,7 @@ pub mod pidfile;
 pub mod port;
 pub mod recorder;
 pub mod rpc;
+pub mod server_pool;
 pub mod spawn;
 #[cfg(feature = "test-support")]
 pub mod test_support;

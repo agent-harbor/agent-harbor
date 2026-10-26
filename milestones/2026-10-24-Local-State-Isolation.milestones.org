@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: DBISO-M11 (a process step) can run now. Then DBISO-M1, and the fleet switch to ah-release before DBISO-M2 lands. The operator accepted every areq, open question and new surface on 2026-10-25; the fixture repository's owner, LFS use and deploy key are confirmed when it is created (DBISO-M8).
+  :next_steps: DBISO-M11 (a process step) can run now. DBISO-M1's code is in the tree, awaiting review and landing on agents; then the fleet switch to ah-release before DBISO-M2 lands, and the operator's answer on release-channel Nix builds of the Linux release artifacts. The operator accepted every areq, open question and new surface on 2026-10-25; the fixture repository's owner, LFS use and deploy key are confirmed when it is created (DBISO-M8).
   :last_updated: 2026-10-25
   :current_milestone: DBISO-M1
-  :executive_summary: Implement [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]] and [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md]]: release builds always open their own state (DBISO-AREQ1) through two build channels with their own roots, one more migration flatten whose retired-lineage databases are reset loudly with quarantine and import, a loud refusal and explicit ah db repair for unrecognized histories, migrations frozen at dev (during the interim, an agents rewrite that affects a released build ships with another flatten) with fixture-based upgrade and rollback gates at dev. Not started.
+  :executive_summary: Implement [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]] and [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md]]: release builds always open their own state (DBISO-AREQ1) through two build channels with their own roots, one more migration flatten whose retired-lineage databases are reset loudly with quarantine and import, a loud refusal and explicit ah db repair for unrecognized histories, migrations frozen at dev (during the interim, an agents rewrite that affects a released build ships with another flatten) with fixture-based upgrade and rollback gates at dev. DBISO-M1 in progress (code landed, fleet switch pending); the rest not started.
   :END:
 
 * Introduction
@@ -114,7 +114,7 @@
 
 ** DBISO-M1: Build channel, checkout id and release refs
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: medium
    :END:
@@ -123,27 +123,27 @@
     DBISO-AREQ1, DBISO-AREQ2, DBISO-AREQ11 and the interim release constraint (Introduction), per [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Build channels]] and [[file:../specs/Local-State-Channels.md][§ Release refs]].
 
 *** Deliverables
-    - [ ] =BUILD_CHANNEL= (=release=, =dev=) and the checkout id compiled into every binary; default =dev=.
-    - [ ] =release-refs.toml= listing the interim release refs.
-    - [ ] Nix: the default outputs set =dev=; the =ah-release= output sets =release= and refuses a dirty tree.
-    - [ ] =release.yml= and =publish-release.yml= check ancestry against the release refs and a clean checkout before any build job; =AH_BUILD_CHANNEL=release= only after that check.
-    - [ ] The channel in =--version=, the PID file and the daemon handshake.
+    - [X] =BUILD_CHANNEL= (=release=, =dev=) and the checkout id compiled into every binary; default =dev=. (=crates/ah-domain-types/build.rs=, =src/build_channel.rs=, =src/build_channel/inputs.rs=)
+    - [X] =release-refs.toml= listing the interim release refs.
+    - [X] Nix: the default outputs set =dev=; the =ah-release= output sets =release= and refuses a dirty tree. (=nix/packages.nix=: =devChannelEnv= on =ah=, =ah-binary-unwrapped=, =ah-musl= and so =ah-portable=; =ah-release=)
+    - [X] =release.yml= and =publish-release.yml= check ancestry against the release refs and a clean checkout before any build job; =AH_BUILD_CHANNEL=release= only after that check. (=scripts/check-release-ref-ancestry.sh=; =release.yml= job =release-ref-check=, needed by every build job; =publish-release.yml= step checking each published run's head commit.) Open: the Linux artifacts of =release.yml= are Nix builds (=ah-portable=, =ah-musl=, AppImage, Docker, the Electron Linux CLI), which a workflow variable cannot reach, so they are still =dev=; only the Cargo-built macOS and Windows CLIs become =release=. See the spec question raised with this milestone.
+    - [X] The channel in =--version=, the PID file and the daemon handshake. (=ah-cli/src/version.rs=; =DaemonPidFile.build= written by the daemon and the enrollment daemon; =describe_build_identity_mismatch= logged by =ensure_daemon_running=. Recorded only: the refusal is DBISO-M2's deliverable.)
     - [ ] Process step (operator), [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Rollout order]] step 2: every fleet switches its pin to =ah-release= of a DBISO-M1 commit or later; recorded here before DBISO-M2 lands on =agents=.
 
 *** Verification
     - test_name: build_channel_defaults_to_dev_without_packaging_variable
       file: crates/ah-domain-types/tests/build_channel.rs
       description: A build without =AH_BUILD_CHANNEL= reports =dev=; an invalid value (including =integration=) fails the build script
-      status: pending
+      status: passing 2026-10-25 (=just test-rust-package-focused ah-domain-types build_channel=: 12 tests run, 12 passed; the integration test runs the real build script through =cargo check= with =integration=, =Release= and an empty value)
     - test_name: just test-nix-package-channel
       file: justfile
       description: From a committed tree the default package reports =channel dev= with a checkout id derived from the revision and =ah-release= reports =channel release=; from a dirty tree =ah-release= fails to evaluate
-      status: pending
+      status: passing 2026-10-25 (=just test-nix-package-channel= on x86_64-linux, from a committed snapshot of the working tree; negative control: =ah= still evaluates from the dirty tree)
     - test_name: release_workflow_checks_ancestry_against_release_refs
       file: tests/release_channel_ancestry_contract.py
       description: With the interim =release-refs.toml=, the ancestry step passes for a commit only on =agents= and fails for a commit only on a feature branch; with the steady-state list, it fails for the =agents=-only commit; every =release.yml= build job depends on it and no job sets the variable otherwise
       negative_control: A commit on =stable= passes with both lists
-      status: pending
+      status: passing 2026-10-25 (=just test-release-channel-ancestry-contract=; also refuses a dirty checkout, a shallow clone and an unfetched release ref; 10 negative mutations rejected. =tests/publish_release_workflow_contract.py= covers the publish-release step: 44 mutations rejected)
     - test_name: fleet hosts report the release channel
       file: none (fleet check, process step)
       description: After the pin switch, =ah --version= on every host of every fleet prints =channel release=; the number of hosts checked per fleet is recorded here, without host names

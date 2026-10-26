@@ -2132,6 +2132,22 @@ impl Server {
                 "/chat-history/facets",
                 get(handlers::chat_history::get_facets),
             )
+            // SDS8: the history conversation model, per source
+            // (`ah history`, `ah mcp history`).
+            .route("/history/sources", get(handlers::history::get_sources))
+            .route(
+                "/history/conversations",
+                get(handlers::history::list_conversations),
+            )
+            .route("/history/search", get(handlers::history::search))
+            .route(
+                "/history/conversations/:id",
+                get(handlers::history::get_conversation),
+            )
+            .route(
+                "/history/conversations/:id/thread",
+                get(handlers::history::get_thread),
+            )
             // Delta application (M46: cross-environment delta transfer)
             .route("/delta/apply", post(handlers::delta::apply_delta_handler))
             // Starting points (M52: session starting point management)

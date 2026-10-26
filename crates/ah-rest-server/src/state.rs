@@ -2386,6 +2386,13 @@ pub struct AppState {
     /// catalog (the endpoint then serves its ordinary local/fleet frame).
     pub multi_server_tray: Option<Arc<MultiServerSubscriber>>,
 
+    /// Told the refreshed catalog by the `servers` config-reload subsystem
+    /// (Federated-Remote-Daemon M1). The resident daemon installs its upstream
+    /// connection pool here; when set, the pool (not
+    /// [`Self::multi_server_tray`]'s own subscriptions) owns the connection to
+    /// each server and feeds the tray aggregator. `None` on a plain server.
+    pub servers_catalog_observer: Option<Arc<dyn crate::connected_servers::ServersCatalogObserver>>,
+
     /// In-memory registry of task-associated context files declared at
     /// task creation time. Populated by `POST /api/v1/tasks` whenever
     /// the request body includes `taskContextFiles`, and read by the

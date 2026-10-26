@@ -2287,6 +2287,8 @@ Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`
 
 `ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` writes the key inline into a plain config file, but when the user config is a symlink (or sits in a symlinked directory) — i.e. it is managed by dotfiles tooling and may be committed — the key is instead stored in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target) and referenced via `api_key_file`. `ah servers list` never prints key material.
 
+The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material.
+
 Flags and mapping:
 
 - `--api-base-url <URL>` / `AH_API_BASE_URL`: Bypasses auto-daemonization and directs commands immediately to the target REST API.

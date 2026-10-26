@@ -3826,6 +3826,7 @@ dependencies = [
 name = "ah-server"
 version = "0.6.16"
 dependencies = [
+ "ah-config-types",
  "ah-connectivity",
  "ah-core",
  "ah-domain-types",
@@ -3846,6 +3847,7 @@ dependencies = [
  "dirs 5.0.1",
  "fs2",
  "futures-util",
+ "hyper-util",
  "libc",
  "quinn",
  "rcgen",
@@ -3858,6 +3860,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "windows-sys 0.60.2",
 ]
 

@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceRequest, CleanupWorkspaceRequest, ClearTaskRequest, ControlRequest,
     ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetInitialTasksRequest,
-    LaunchCommandsRequest, LaunchTaskRequest, OpenSessionSocketTunnelRequest,
-    PrepareSessionRequest, PrepareWorkspaceRequest, ReconcileFleetRequest,
-    RegisterExternalSessionRequest, SaveDraftRequest, SendPromptRequest, SetMcpConfigPathRequest,
-    StopTaskRequest, SubscribeTaskEventsRequest,
+    GetServerConnectionsRequest, LaunchCommandsRequest, LaunchTaskRequest,
+    OpenSessionSocketTunnelRequest, PrepareSessionRequest, PrepareWorkspaceRequest,
+    ReconcileFleetRequest, RegisterExternalSessionRequest, SaveDraftRequest, SendPromptRequest,
+    SetMcpConfigPathRequest, StopTaskRequest, SubscribeTaskEventsRequest,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, SessionEvent, StartingPoint, TaskLaunchCommand,
@@ -202,6 +202,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::ReconcileFleet(r) => r.request_id,
                 ControlResponse::MintUiCredential(r) => r.request_id,
                 ControlResponse::MintSessionCapability(r) => r.request_id,
+                ControlResponse::GetServerConnections(r) => r.request_id,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -824,6 +825,39 @@ pub async fn reconcile_fleet_on_stream(
             String::from_utf8_lossy(&e.message)
         )),
         other => Err(format!("unexpected reply to ReconcileFleet: {other:?}")),
+    }
+}
+
+/// Federated-Remote-Daemon M1: ask a running daemon, on an already-connected
+/// control stream, for the state of its persistent upstream connections (one
+/// row per enabled `[servers.<name>]` entry). A daemon without a connection
+/// pool, or one that predates the request, answers `Err` with the reason.
+pub async fn server_connections_on_stream(
+    stream: &mut BoxedIpcStream,
+) -> std::result::Result<Vec<crate::server_pool::ServerConnectionStatus>, String> {
+    let request_id: u64 = 1;
+    let req = ControlRequest::GetServerConnections(GetServerConnectionsRequest { request_id });
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write GetServerConnections: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read GetServerConnections response: {e}"))?;
+    match resp {
+        ControlResponse::GetServerConnections(r) if r.request_id == request_id => {
+            serde_json::from_slice::<
+                std::result::Result<Vec<crate::server_pool::ServerConnectionStatus>, String>,
+            >(&r.result_json)
+            .unwrap_or_else(|e| Err(format!("decode GetServerConnections result: {e}")))
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!(
+            "unexpected reply to GetServerConnections: {other:?}"
+        )),
     }
 }
 

@@ -15,11 +15,13 @@ pub mod agent;
 pub mod agent_harbor_state;
 pub mod agent_version;
 pub mod browser_profile;
+pub mod build_channel;
 pub mod canonical_json;
 pub mod cli;
 pub mod command_diagnostics;
 pub mod compaction;
 pub mod convergence;
+pub mod conversation;
 pub mod delegated_agent;
 pub mod desktop_artifacts;
 pub mod desktop_cadence;
@@ -67,6 +69,7 @@ pub use agent::{
     REMOTE_PROXY_OPENROUTER_HOST, REMOTE_PROXY_SESSION_SCOPED_HOSTS, remote_proxy_intercept_hosts,
     remote_proxy_optional_ca_hosts, remote_proxy_provider_hosts, remote_proxy_relay_hosts,
 };
+pub use build_channel::{BUILD_CHANNEL, BuildChannel, BuildIdentity, CHECKOUT_ID};
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{
     MIN_CLEAN_INDEPENDENT_REVIEWERS, MIN_ROUNDS_WITH_FINDINGS, MIN_SURVIVED_RE_REVIEWS,

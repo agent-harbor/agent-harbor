@@ -39,6 +39,7 @@ pub mod chat_install_state;
 pub mod chat_rbac;
 pub mod cloud_vm_image_launcher;
 pub mod config;
+pub mod connected_servers;
 pub mod conversation_dispatch;
 pub mod conversation_export;
 pub mod credentials_provider;

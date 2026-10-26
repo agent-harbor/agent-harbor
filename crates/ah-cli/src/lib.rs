@@ -63,6 +63,7 @@ pub mod grants;
 #[cfg(target_os = "linux")]
 pub(crate) mod headless_sway;
 pub mod health;
+pub mod history_cmd;
 pub mod implement;
 /// The serving half shared by the capability endpoints handed into sandboxes.
 pub mod line_endpoint;
@@ -362,6 +363,11 @@ pub enum Commands {
     /// Backfill, list, search, and inspect the encrypted local chat history database
     #[command(name = "chat-history")]
     ChatHistory(chat_history_cmd::ChatHistoryArgs),
+    /// Search and read the history sources you or this session may read,
+    /// through the daemon (`ah history sources|list|search|show|thread`)
+    History(history_cmd::HistoryArgs),
+    /// Model Context Protocol servers for agents (`ah mcp history`)
+    Mcp(history_cmd::mcp::McpArgs),
     /// Discover features for a new project (or legacy deep research)
     Research(research_cmd::ResearchArgs),
     /// Generate a specification suite for a project
@@ -884,6 +890,8 @@ impl Cli {
             Some(Commands::Ask(_)) => {}
             Some(Commands::Threads(_)) => {}
             Some(Commands::ChatHistory(_)) => {}
+            Some(Commands::History(_)) => {}
+            Some(Commands::Mcp(_)) => {}
             Some(Commands::Research(_)) => {}
             Some(Commands::Spec(_)) => {}
             Some(Commands::Plan(_)) => {}

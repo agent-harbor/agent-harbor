@@ -429,8 +429,28 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
         db.pool().close().await;
     });
     let numbered = object_names(&numbered_only);
-    let new_names: BTreeSet<String> =
-        object_names(&device.db_path()).difference(&numbered).cloned().collect();
+    // SDS8's conversation-model sync cursors are created by the store on
+    // every open (`ah_local_db::history::HISTORY_SCHEMA_STATEMENTS`, `CREATE
+    // TABLE IF NOT EXISTS`) and are no part of the account-key migration: an
+    // HBR7 store gains the table the first time a newer `ah` opens it,
+    // before or after the script runs, and the script never touches it.
+    // The table and the index SQLite makes for its primary key.
+    let created_on_open: BTreeSet<String> = [
+        "history_sync_cursors".to_string(),
+        "sqlite_autoindex_history_sync_cursors_1".to_string(),
+    ]
+    .into();
+    let new_names: BTreeSet<String> = object_names(&device.db_path())
+        .difference(&numbered)
+        .cloned()
+        .collect::<BTreeSet<String>>()
+        .difference(&created_on_open)
+        .cloned()
+        .collect();
+    assert!(
+        created_on_open.is_subset(&object_names(&device.db_path())),
+        "a new store has the tables it creates on open"
+    );
     let migrated_names = object_names(&migrated);
     log.note(&format!(
         "new store objects: {new_names:?}\nmigrated: {migrated_names:?}"

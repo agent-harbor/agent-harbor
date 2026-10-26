@@ -2291,11 +2291,11 @@ fn llm_endpoint_host_loopback_ports(
 /// implemented").
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct SandboxDaemonSessionAccess {
+pub struct SandboxDaemonSessionAccess {
     /// Entries to set in the sandboxed process's environment.
-    env: Vec<(String, String)>,
+    pub env: Vec<(String, String)>,
     /// The session listener's host port, to name as a per-port exception.
-    host_loopback_port: Option<u16>,
+    pub host_loopback_port: Option<u16>,
 }
 
 /// The daemon access a sandboxed session gets: its capability token
@@ -2306,7 +2306,7 @@ struct SandboxDaemonSessionAccess {
 /// opened this way; anything else is not passed. Without an uplink the
 /// session reaches the daemon only through its Unix sockets.
 #[cfg(target_os = "linux")]
-fn sandbox_daemon_session_access(
+pub fn sandbox_daemon_session_access(
     session_token: Option<&str>,
     session_url: Option<&str>,
     slirp_uplink: bool,

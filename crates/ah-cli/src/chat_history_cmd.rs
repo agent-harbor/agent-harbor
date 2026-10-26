@@ -681,9 +681,22 @@ impl ChatHistoryArgs {
                 }
                 execute_backfill(args, config).await
             }
+            // SDS8: inside a session these are the `llm-chat-history` view of
+            // `ah history`, read through the daemon with the session's token
+            // (`crate::history_cmd::chat_history_view`); outside one they
+            // read the store directly, as before.
             ChatHistoryCommands::List(mut args) => {
                 if global_json {
                     args.json = true;
+                }
+                let view = crate::history_cmd::ChatHistoryView::List {
+                    kind: args.kind.clone(),
+                    service: args.service.clone(),
+                    browser_profile: args.browser_profile.clone(),
+                    limit: args.limit,
+                };
+                if crate::history_cmd::chat_history_view(view, args.json).await? {
+                    return Ok(());
                 }
                 direct_read("list")?;
                 execute_list(args, mask).await
@@ -692,12 +705,28 @@ impl ChatHistoryArgs {
                 if global_json {
                     args.json = true;
                 }
+                let view = crate::history_cmd::ChatHistoryView::Search {
+                    query: args.query.clone(),
+                    kind: args.kind.clone(),
+                    service: args.service.clone(),
+                    browser_profile: args.browser_profile.clone(),
+                    limit: args.limit,
+                };
+                if crate::history_cmd::chat_history_view(view, args.json).await? {
+                    return Ok(());
+                }
                 direct_read("search")?;
                 execute_search(args, mask).await
             }
             ChatHistoryCommands::Show(mut args) => {
                 if global_json {
                     args.json = true;
+                }
+                let view = crate::history_cmd::ChatHistoryView::Show {
+                    session_id: args.session_id.clone(),
+                };
+                if crate::history_cmd::chat_history_view(view, args.json).await? {
+                    return Ok(());
                 }
                 direct_read("show")?;
                 execute_show(args, mask).await
@@ -711,6 +740,14 @@ impl ChatHistoryArgs {
             ChatHistoryCommands::Export(mut args) => {
                 if global_json {
                     args.json = true;
+                }
+                // SDS8: a session reads the history only through the daemon,
+                // within its grant; a bulk export is not such a read.
+                if crate::history_cmd::client::session_credentials_from_env()?.is_some() {
+                    anyhow::bail!(
+                        "`ah chat-history export` reads the whole store and is not available \
+                         inside an agent session; use `ah history search` and `ah history show`"
+                    );
                 }
                 direct_read("export")?;
                 crate::chat_history_bundle_cmd::execute_export(args, config).await

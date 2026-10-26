@@ -6,7 +6,10 @@ last_updated: 2026-10-25
 
 # Local State Build Channels and State Roots
 
-> **Status:** ☐ Planned. Part of the DBISO initiative: the requirements, the
+> **Status:** 🚧 In progress: the build channels, the checkout id and the
+> release refs exist (DBISO-M1, rollout step 1: no resolver reads the channel
+> yet); the state roots, test processes and the handshake refusal are
+> planned. Part of the DBISO initiative: the requirements, the
 > lineages and the store classes are in
 > [Local-State-Isolation.md](Local-State-Isolation.md); the milestones are
 > DBISO-M1 to DBISO-M3 in
@@ -41,8 +44,10 @@ promotion gate's candidate build, which is never published
 The channel is part of the version string, as a field after the build date
 (`0.7.2-dev+5296e9b57.agents (release, 2026-10-24, channel release)`; the
 first slot stays the Cargo profile, see
-[Versioning-Strategy.md](Versioning-Strategy.md#version-string-formats)), of
-the daemon's PID file and of the daemon handshake. The `release` channel is
+[Versioning-Strategy.md](Versioning-Strategy.md#version-string-formats); a
+dev build appends its checkout id: `channel dev, checkout 0123456789ab`), of
+the daemon's PID file (`"channel"`, `"checkout_id"`) and of the daemon
+handshake. The `release` channel is
 not the "release build" of
 [Versioning-Strategy.md § Build Identification](Versioning-Strategy.md#build-identification)
 (a clean tree at an exact `vX.Y.Z` tag): every packaged commit on a release
@@ -51,7 +56,10 @@ ref is `release`-channel, tagged or not.
 A dev build carries a **checkout id**, fixed at build time: the first 12 hex
 digits of the SHA-256 of the canonical absolute path of the Cargo workspace
 root it was built from, or, for a Nix build, of the flake revision
-(`self.rev`, else `self.dirtyRev`). Two worktrees therefore never share dev
+(`self.rev`, else `self.dirtyRev`; a source without git metadata, or a
+clean tree evaluated with a lock-changing `--override-input`, has neither
+and uses its `self.narHash`), which the derivation passes to the build script as
+`AH_BUILD_CHECKOUT_REVISION`. A `release` build has no checkout id. Two worktrees therefore never share dev
 state, and one worktree keeps its dev state across rebuilds and branch
 switches.
 

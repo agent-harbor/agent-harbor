@@ -75,9 +75,6 @@ pub const BACKUP_DATA_ROOT_NAME: &str = "antigravity-backup";
 pub const ACCEPTED_TRANSCRIPTS_HINT: &str =
     "expected transcript_full.jsonl or transcript.jsonl under brain/<id>/.system_generated/logs/";
 
-/// The `agy` flag that selects a data root under the Gemini home.
-const APP_DATA_DIR_FLAG: &str = "app_data_dir";
-
 /// The logs directory of a `brain/<id>` directory.
 pub fn logs_dir_of_brain_dir(brain_dir: &Path) -> PathBuf {
     brain_dir.join(".system_generated").join("logs")
@@ -621,34 +618,23 @@ pub fn gemini_dir_for_current_user() -> Option<PathBuf> {
 
 /// The `--app_data_dir` value in an `agy` argument vector, in any of the
 /// forms Go's `flag` package accepts: `--app_data_dir=X`, `-app_data_dir=X`,
-/// `--app_data_dir X` and `-app_data_dir X`.
+/// `--app_data_dir X` and `-app_data_dir X`. agy uses the last occurrence
+/// ([`crate::antigravity::app_data_dir_values`]); an empty value names no
+/// data root.
 pub fn app_data_dir_from_args(args: &[OsString]) -> Option<String> {
-    let mut iter = args.iter().map(|arg| arg.to_string_lossy());
-    while let Some(arg) = iter.next() {
-        let Some(flag) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
-            continue;
-        };
-        if let Some(value) = flag.strip_prefix(APP_DATA_DIR_FLAG) {
-            if let Some(value) = value.strip_prefix('=') {
-                return Some(value.to_string()).filter(|value| !value.is_empty());
-            }
-            if value.is_empty() {
-                return iter.next().map(|value| value.into_owned()).filter(|v| !v.is_empty());
-            }
-        }
-    }
-    None
+    crate::antigravity::app_data_dir_values(args)
+        .pop()
+        .filter(|value| !value.is_empty())
 }
 
 /// The data root an `--app_data_dir` value names: relative values live under
-/// the Gemini home, absolute ones are used as given.
-pub fn data_root_for_app_data_dir(gemini_dir: &Path, value: &str) -> PathBuf {
+/// the Gemini home. An absolute value names none: agy refuses to start with
+/// one (`must not be absolute`, observed with agy 1.2.3 to 1.4.7; see
+/// [`crate::antigravity::AGY_APP_DATA_DIR_OPTION`]), so no running agy
+/// writes there.
+pub fn data_root_for_app_data_dir(gemini_dir: &Path, value: &str) -> Option<PathBuf> {
     let value = Path::new(value);
-    if value.is_absolute() {
-        value.to_path_buf()
-    } else {
-        gemini_dir.join(value)
-    }
+    (!value.is_absolute() && !value.has_root()).then(|| gemini_dir.join(value))
 }
 
 /// Is this process an `agy` CLI? Matches the executable name or the basename
@@ -754,7 +740,7 @@ pub fn running_agy_data_roots(gemini_dir: &Path) -> Vec<AgyDataRoot> {
                 }
             }
             Some(AgyDataRoot {
-                path: data_root_for_app_data_dir(gemini_dir, &value),
+                path: data_root_for_app_data_dir(gemini_dir, &value)?,
                 origin: AgyDataRootOrigin::RunningProcess { pid: pid.as_u32() },
             })
         })
@@ -1384,6 +1370,21 @@ mod tests {
             app_data_dir_from_args(&args(&["agy", "--app_data_dir="])),
             None
         );
+        // agy uses the last occurrence, and never another option's value.
+        assert_eq!(
+            app_data_dir_from_args(&args(&[
+                "agy",
+                "--app_data_dir=first",
+                "--app_data_dir",
+                "second"
+            ]))
+            .as_deref(),
+            Some("second")
+        );
+        assert_eq!(
+            app_data_dir_from_args(&args(&["agy", "--add-dir", "--app_data_dir=x"])),
+            None
+        );
     }
 
     #[test]
@@ -1392,12 +1393,10 @@ mod tests {
         let gemini = Path::new("/home/u/.gemini");
         assert_eq!(
             data_root_for_app_data_dir(gemini, "antigravity"),
-            PathBuf::from("/home/u/.gemini/antigravity")
+            Some(PathBuf::from("/home/u/.gemini/antigravity"))
         );
-        assert_eq!(
-            data_root_for_app_data_dir(gemini, "/srv/agy-root"),
-            PathBuf::from("/srv/agy-root")
-        );
+        // agy refuses an absolute value, so it names no data root.
+        assert_eq!(data_root_for_app_data_dir(gemini, "/srv/agy-root"), None);
     }
 
     #[test]

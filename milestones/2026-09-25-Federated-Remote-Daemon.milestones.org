@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: Persistent Upstream Connection Pool in Local Daemon
-  :last_updated: 2026-09-25
-  :current_milestone: M0
-  :executive_summary: Architecture and milestone tracking for the Federated Remote Daemon initiative, enabling single persistent upstream connections, adaptive traffic throttling, federated multi-dashboard support, transparent CLI brokering, and federated search.
+  :next_steps: Implement M2: Coarse Lifecycle Sync & Adaptive Event Streaming over the M1 pool
+  :last_updated: 2026-10-25
+  :current_milestone: M2
+  :executive_summary: M1 done: the daemon keeps one HTTP/2 connection per enabled server (probes, jittered backoff, status RPC, tray feed). Architecture and milestone tracking for the Federated Remote Daemon initiative, enabling single persistent upstream connections, adaptive traffic throttling, federated multi-dashboard support, transparent CLI brokering, and federated search.
   :status: active
   :END:
 
@@ -55,34 +55,94 @@
 
 ** M1: Persistent Upstream Connection Pool in Local Daemon
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Introduce ServerConnectionPool inside ah-server to manage long-lived connections for each enabled entry in [servers.<name>].
-    - [ ] Maintain exactly one persistent authenticated connection per server (using RestClient, HTTP/2, or SSE).
-    - [ ] Implement connection health probing, exponential-backoff reconnects, and online/offline presence notifications.
-    - [ ] Expose connection status via daemon IPC to local clients and desktop tray metrics.
+    - [x] Introduce ServerConnectionPool inside ah-server to manage long-lived connections for each enabled entry in [servers.<name>].
+    - [x] Maintain exactly one persistent authenticated connection per server (using RestClient, HTTP/2, or SSE).
+    - [x] Implement connection health probing, exponential-backoff reconnects, and online/offline presence notifications.
+    - [x] Expose connection status via daemon IPC to local clients and desktop tray metrics.
 
 *** Verification
     - test_name: test_server_connection_pool_maintains_single_persistent_connection
+      file: crates/ah-server/tests/server_connection_pool.rs
       description: Verifies that multiple local requests targeting a configured server reuse the daemon's pooled connection without spawning new TCP/TLS connections.
-      status: pending
+      status: passing
+      vacuity_guard: The upstream stand-in counts accepted TCP connections itself and the test asserts exactly 1 after 40 authenticated requests (20 sequential, 20 concurrent), the stream and several probes; it also asserts the echo count is 40, at least two probes ran, one stream was opened, and the stream's frame reached the tray aggregator (hub online, 3 agents).
+      negative_control: server_connection_pool_falls_back_to_http1_keep_alive runs the same traffic against an HTTP/1.1-only upstream and sees the expected 3 connections (refused h2 attempt, stream, one keep-alive request connection) that then stay constant.
+      falsifying_mutation: Making ServerConnectionPool::client hand out a client with a freshly built transport per call (a per-command connection) fails it with 41 accepted connections instead of 1.
+      allowed_mocks: The upstream is a loopback axum router standing in for `ah server`; it serves the same three routes the pool uses over a real TCP listener.
 
     - test_name: test_server_connection_pool_reconnects_with_backoff
+      file: crates/ah-server/tests/server_connection_pool.rs
       description: Verifies that when an upstream server connection drops, the daemon retries with exponential backoff and recovers automatically upon server restart.
-      status: pending
+      status: passing
+      vacuity_guard: Requires at least four scheduled retries numbered from 1, each delay inside the policy's jitter bounds and under the cap, the last at least three times the first, and at least three measured attempt gaps no shorter than their delay and no longer than delay plus 750 ms; after the restart on the same port it requires a second connect, a reset failure count, working requests and one accepted connection on the restarted server.
+      falsifying_mutation: Making BackoffPolicy::delay return the initial delay for every attempt fails it ("retry 2: 150ms outside 240ms..=360ms").
+      allowed_mocks: The upstream is a loopback axum router; stopping it aborts its listener and every open connection, as a crash or restart does.
 
-*** Modules to Study & Entry Points
-    - crates/ah-server/src/ - Daemon runtime and client management
-    - crates/ah-cli/src/daemon/runtime.rs - Unified daemon startup and listener wiring
-    - crates/ah-rest-client/src/client.rs - Outbound HTTP/REST client implementation
+    - test_name: server_connection_pool_falls_back_to_http1_keep_alive
+      file: crates/ah-server/tests/server_connection_pool.rs
+      description: An HTTP/1.1-only upstream is reached over HTTP/1.1 keep-alive after the refused HTTP/2 prior-knowledge attempt, and request traffic opens no further connection.
+      status: passing
+
+    - test_name: server_connection_pool_follows_catalog_changes
+      file: crates/ah-server/tests/server_connection_pool.rs
+      description: Editing the catalog file disables, re-enables, re-points and removes a server without a reload call, and the tray aggregator follows.
+      status: passing
+
+    - test_name: server_connection_pool_reports_a_rejected_credential_without_revealing_it
+      file: crates/ah-server/tests/server_connection_pool.rs
+      description: A refused API key leaves the server offline as rejected, keeps retrying, and appears in neither the status row nor the log.
+      status: passing
+
+    - test_name: server_connection_pool_closes_the_connection_when_a_server_leaves
+      file: crates/ah-server/tests/server_connection_pool.rs
+      description: Removing a server from the catalog, shutting the pool down, and dropping the last pool handle (with the catalog watch running) each close the upstream connection and stop the health probes.
+      status: passing
+      vacuity_guard: The upstream stand-in counts connections it accepted and has not yet seen closed; the test requires one open connection before each exit path, zero within 3 s after it, no further probe over four probe intervals, and three accepted connections in all.
+
+    - test_name: daemon_pools_catalog_servers_and_reports_them_over_the_control_socket
+      file: crates/ah-cli/tests/daemon_server_pool.rs
+      description: A real `ah daemon serve` connects to the catalog's server through the pool, reports it online over GetServerConnections, serves its frames on the loopback fleet tray stream without a second upstream stream, and drops it when the catalog disables it.
+      status: passing
+
+    - test_name: get_server_connections_round_trips_as_the_last_variant
+      file: crates/ah-core/src/control_plane_wire.rs
+      description: The GetServerConnections request and reply round-trip and are appended after every existing control-socket variant.
+      status: passing
+
+*** Implementation Details
+    - Pool (crates/ah-server/src/server_pool.rs). One slot per enabled catalog entry, each driven by its own task with a generation number, so a removed or replaced entry's task stops instead of publishing. The slot holds one RestClient built with PersistentTransport (new in ah-rest-client): HTTP/2 negotiated by ALPN over https, HTTP/2 with prior knowledge (h2c) over http, redirects disabled so the credential stays on the configured URL, idle connections kept, TCP keep-alive and HTTP/2 PING keep-alive. Every request and the stream share that client's connection pool; with HTTP/2 that is one TCP connection. A plaintext server that answers HTTP/1.1 only is reached over HTTP/1.1 for that attempt (stream on one connection, requests on one keep-alive connection); each new connection cycle tries HTTP/2 first again. ServerConnectionPool::client(name) hands out the pooled client only while online; brokers take it per operation.
+    - Stream. RestClient::open_event_stream (new, crates/ah-rest-client/src/event_stream.rs) sends an authenticated GET through the client's one send path (so a 401 renews the stored session through the CredentialRenewal hook) and decodes the SSE body with a WHATWG-conformant incremental decoder that also surfaces keep-alive comments and bounds event size. The stream is the server's tray feed (GET /api/v1/metrics/tokens?scope=fleet): it exists on every ah server, emits a frame every 2 s, and is what the desktop tray needs from each server anyway. A server answering 404/405/501 for it is kept online by probes alone (status stream=false).
+    - Liveness and backoff. Offline when the stream ends or errors, stays silent for stream_idle_timeout (45 s), or the health probe GET /api/v1/healthz (every 15 s) fails or exceeds 10 s. BackoffPolicy: initial 1 s, doubling, jitter ±20 % (SplitMix64, seeded per server and generation), capped at 30 s; a successful connection resets it. A refused credential (401/403 after renewal) is resolved again before the next attempt.
+    - Credentials. ah-server cannot see the CLI's session store, so it takes an UpstreamResolver. The daemon's resolver (crates/ah-cli/src/daemon/server_pool.rs) calls server_access::resolve_server_access against the same catalog file the pool reads: the stored ah login session with its StoredSessionRenewal, else the catalog API key, plus user_id attribution, and it refuses a resolution whose URL no longer matches the entry. CatalogOnlyResolver serves embedders and tests. Errors are rendered from the error source chain without URLs or headers, and reported URLs drop userinfo; the tests assert the key never reaches the log or the status rows.
+    - Presence. PoolEvent (Presence, Attempt, RetryScheduled, Removed) on a broadcast channel, and synchronous UpstreamObserver callbacks (catalog_changed, presence_changed, stream_event) run under the pool lock so they are ordered with removals.
+    - Desktop tray. MultiServerAggregator implements UpstreamObserver: the pool configures it from the catalog, records each streamed frame and marks a dropped server offline. The daemon no longer lets MultiServerSubscriber open its own eventsource subscription per server (that was a second connection to every server); the subscriber stays the store behind the loopback fleet tray endpoint, and keeps its own subscription only for an embedder without a pool.
+    - IPC. New control-socket RPC GetServerConnections (appended to the SSZ unions in ah-core control_plane_wire.rs) answers a JSON Result<Vec<ServerConnectionStatus>, String>: name, URL, state (connecting/online/offline), protocol, stream, online_since, last_seen, probe_rtt_ms, consecutive_failures, next_retry_ms, connects, last_failure, last_error. ah_server::rpc::client::server_connections_on_stream reads it; ah servers status [--json] prints it from a running daemon and never starts one.
+    - Shutdown. A removed, disabled or replaced entry's task is aborted under the pool lock and its slot (with its client) dropped; ServerConnectionPool::shutdown stops every task and the catalog watch, and dropping the last pool handle does the same. The daemon runtime calls shutdown in its exit sequence, next to the fleet enrollment pool's, so the connections close even while AppState or a control-socket session still holds a clone.
+    - Catalog changes. Reconciled at startup, by the servers config-reload subsystem (the pool is installed as AppState::servers_catalog_observer, a new ServersCatalogObserver hook in ah-rest-server's connected_servers module, which also now owns servers_config_path), and by a 5-second re-read of the catalog file (a hand edit such as enabled = false takes effect without a reload). An unchanged entry keeps its connection; a changed one reconnects; invalid entries are skipped individually.
+    - For M2/M3. M2's coarse lifecycle subscription and on-demand elevated streams go over the same pooled client: with HTTP/2 each extra stream is one more stream on the existing connection, not a new connection. M2 also owns diff-recovery replay after a reconnect (see M2). M3's router proxies through ServerConnectionPool::client(name).
+    - Test runs (2026-10-25, loaded host): just test-rust-package ah-server 115/115 passed; ah-rest-client 34/34; ah-core 828/828; just test-rust-package-focused ah-cli over the new unit tests, server_access, server_catalog, daemon_metrics, m13c_tray_feed and daemon_server_pool 27/27; just test-rust-package ah-rest-server 2759/2761, the two others unrelated to this change and re-checked: e2e_account_limits_responses_contain_no_secret_bytes (a 3-second SSE deadline missed under load) passed on its own rerun together with config_reload, remote_auth_regressions and multi_server_subscription_lifecycle (14/14), and devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target (a live devcontainer launch) timed out at 180 s. Clippy -D warnings clean on ah-rest-client, ah-core, ah-rest-server, ah-server and ah-cli.
+    - Review (2026-10-26). Added the explicit pool shutdown in the daemon's exit sequence and server_connection_pool_closes_the_connection_when_a_server_leaves. Re-proved by mutation: BackoffPolicy::delay returning the initial delay for every attempt fails test_server_connection_pool_reconnects_with_backoff ("retry 2: 122ms outside 240ms..=360ms"); a no-op ServerConnectionPool::shutdown fails the new cleanup test. Runs: just test-rust-package-focused ah-server server_connection_pool 6/6; ah-cli daemon_server_pool, m13c_tray_feed, daemon_metrics and the new ah-cli unit tests 9/9; ah-rest-client --lib 24/24; ah-rest-server --lib connected_servers|config_reload 3/3.
 
 *** Key Source Files
-    - crates/ah-server/src/server_pool.rs - Persistent upstream server connection pool
-    - crates/ah-cli/src/daemon/runtime.rs - Daemon background service initialization
+    - crates/ah-server/src/server_pool.rs - Persistent upstream server connection pool: transport, stream, probes, backoff, presence, status, catalog reconcile and file watch
+    - crates/ah-cli/src/daemon/server_pool.rs - The daemon's pool: credential resolution through server_access::resolve_server_access, startup
+    - crates/ah-cli/src/daemon/runtime.rs - Daemon background service initialization: builds the pool, attaches the tray aggregator, installs the reload observer, serves the pool on the control socket
+    - crates/ah-rest-client/src/client.rs - PersistentTransport, RestClient::with_persistent_transport, get_json, open_event_stream
+    - crates/ah-rest-client/src/event_stream.rs - SSE decoder and EventStream over the client's own connection pool
+    - crates/ah-rest-server/src/connected_servers.rs - Catalog path and the ServersCatalogObserver reload hook
+    - crates/ah-rest-server/src/handlers/config_reload.rs - servers reload routed to the pool
+    - crates/ah-core/src/control_plane_wire.rs - GetServerConnections request/response
+    - crates/ah-server/src/rpc/server.rs - GetServerConnections dispatch
+    - crates/ah-server/src/rpc/client.rs - server_connections_on_stream
+    - crates/ah-cli/src/server_catalog.rs - ah servers status
+    - crates/ah-server/tests/server_connection_pool.rs - Pool verification tests
+    - crates/ah-cli/tests/daemon_server_pool.rs - Daemon end-to-end test
 
 ** M2: Coarse Lifecycle Sync & Adaptive Event Streaming
    :PROPERTIES:
@@ -96,6 +156,7 @@
     - [ ] Maintain local in-memory session index mapping session_id to originating server, current status, agent, repo, and timestamps.
     - [ ] Implement dynamic elevation: when a local UI consumer requests session events (SubscribeSessionEvents), daemon opens fine-grained PTY and event streams from the remote server.
     - [ ] Implement automatic downgrade: when the local subscriber count for a session reaches zero, daemon unsubscribes from the high-rate stream and resumes coarse tracking.
+    - [ ] Carry the coarse subscription and every elevated stream over the M1 pool's pooled client (ServerConnectionPool::client; additional HTTP/2 streams on the same connection, never a new connection), and after a reconnect replay the lifecycle events missed while offline (diff recovery, Remote-Mode.md §3.1), so the session index converges without a full resync.
 
 *** Verification
     - test_name: test_coarse_lifecycle_sync_receives_new_remote_sessions
@@ -125,7 +186,7 @@
 *** Deliverables
     - [ ] Implement SessionRoutingTable in the daemon mapping session_id to Locality::Local or Locality::Remote(server_name).
     - [ ] Update daemon control socket handlers to accept session inspection and control RPCs: GetSession, StopSession, SendPrompt, GetSessionDiff, GetSessionTimeline.
-    - [ ] When a request targets a remote session, the daemon proxies the call over the persistent connection to the corresponding upstream server.
+    - [ ] When a request targets a remote session, the daemon proxies the call over the persistent connection to the corresponding upstream server (the M1 pool's ServerConnectionPool::client, taken per operation; an offline server answers with its GetServerConnections status rather than a new connection attempt).
     - [ ] Update ah-cli session commands (ah session view, ah session stop, ah session prompt, ah session diff) to route through the local daemon without requiring --server or --api-base-url.
 
 *** Verification

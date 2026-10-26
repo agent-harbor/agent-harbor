@@ -423,7 +423,7 @@ const STOP_WORDS: &[&str] = &[
     "with", "you", "your",
 ];
 
-fn is_stop_word(word: &str) -> bool {
+pub(crate) fn is_stop_word(word: &str) -> bool {
     STOP_WORDS.binary_search(&word).is_ok()
 }
 
@@ -432,7 +432,7 @@ fn is_stop_word(word: &str) -> bool {
 /// words that remain after [`tokenize_words`] has blanked every secret the
 /// shared detectors ([`ah_domain_types::secret_patterns`]) recognize in the
 /// text, and catches what is only recognizable as a single word.
-fn looks_like_high_entropy_secret(word: &str) -> bool {
+pub(crate) fn looks_like_high_entropy_secret(word: &str) -> bool {
     if word.len() > 48 {
         return true;
     }
@@ -1721,6 +1721,11 @@ impl EncryptedChatHistoryStore {
         for stmt in sync::SYNC_SCHEMA_STATEMENTS {
             sqlx::query(stmt).execute(pool).await?;
         }
+        // SDS8: the conversation model's per-source sync cursors
+        // (`crate::history`), an added table only.
+        for stmt in crate::history::HISTORY_SCHEMA_STATEMENTS {
+            sqlx::query(stmt).execute(pool).await?;
+        }
         sync::run_open_maintenance(pool).await
     }
 
@@ -2720,6 +2725,65 @@ impl EncryptedChatHistoryStore {
         Ok(hits)
     }
 
+    /// SDS8: the sessions whose blind index holds every character 3-gram of
+    /// every word in `words`, the candidate set the history search verifies
+    /// with FTS5 (`crate::history`); `None` when no word has a 3-gram, so the
+    /// index cannot narrow the search. The words are lowercased and never
+    /// leave the process; only their keyed HMACs reach the database.
+    pub(crate) async fn trigram_candidates(
+        &self,
+        words: &[String],
+    ) -> ChatHistoryResult<Option<BTreeSet<String>>> {
+        let hmacs: BTreeSet<[u8; BLIND_TOKEN_HMAC_LEN]> = words
+            .iter()
+            .flat_map(|word| extract_word_trigrams(word))
+            .map(|tri| {
+                compute_blind_token(self.keys.blind_index_key(), BlindTokenKind::Trigram, &tri)
+            })
+            .collect();
+        if hmacs.is_empty() {
+            return Ok(None);
+        }
+        let hmacs: Vec<_> = hmacs.into_iter().collect();
+        Ok(Some(
+            self.intersect_blind_tokens(&hmacs, BlindTokenKind::Trigram).await?,
+        ))
+    }
+
+    /// SDS8: the plaintext classification columns of every session (no
+    /// content), the most recently updated first: id, kind, provider,
+    /// account, profile and last update. The history store classifies
+    /// sessions into sources with them before it decrypts any, and counts the
+    /// sources summary from them.
+    pub(crate) async fn session_index_rows(&self) -> ChatHistoryResult<Vec<SessionIndexRow>> {
+        let rows = sqlx::query(
+            "SELECT session_id, session_kind, provider, profile_name, account_email, task_id, \
+                    updated_at \
+             FROM chat_sessions ORDER BY updated_at DESC, session_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(SessionIndexRow {
+                session_id: row.try_get("session_id")?,
+                session_kind: row.try_get::<Option<String>, _>("session_kind").ok().flatten(),
+                provider: row.try_get("provider")?,
+                profile_name: row.try_get("profile_name")?,
+                account_email: row.try_get::<Option<String>, _>("account_email").ok().flatten(),
+                task_id: row.try_get::<Option<String>, _>("task_id").ok().flatten(),
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// SDS8: the database pool, for the history store's own tables
+    /// (`crate::history`).
+    pub(crate) fn pool(&self) -> &AnyPool {
+        &self.pool
+    }
+
     async fn intersect_blind_tokens(
         &self,
         hmacs: &[[u8; BLIND_TOKEN_HMAC_LEN]],
@@ -3285,6 +3349,19 @@ fn rank_decrypted_candidates(
     });
     hits.truncate(limit.max(1));
     hits
+}
+
+/// The plaintext classification columns of one stored session (SDS8: the
+/// history sources summary reads these without decrypting content).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionIndexRow {
+    pub session_id: String,
+    pub session_kind: Option<String>,
+    pub provider: String,
+    pub profile_name: String,
+    pub account_email: Option<String>,
+    pub task_id: Option<String>,
+    pub updated_at: String,
 }
 
 /// Order sessions by last activity, newest first.

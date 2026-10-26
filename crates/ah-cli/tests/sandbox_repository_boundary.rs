@@ -129,16 +129,26 @@ fn sandbox_command_child() {
     // slirp uplink and names each broker's port; `uplink-only` gives it the
     // uplink (and the rewritten URLs) without naming any host port.
     let endpoint_mode = std::env::var("AH_TEST_ENDPOINT_ACCESS").ok();
-    let network = endpoint_mode.is_some();
+    // SDS8: the session's token and the daemon's session listener, carried
+    // as `ah agent start` carries them (`sandbox_daemon_session_access`):
+    // the listener's port is the one host port named, through the uplink.
+    let daemon_session = std::env::var_os("AH_TEST_DAEMON_SESSION").is_some();
+    let network = endpoint_mode.is_some() || daemon_session;
+    let daemon_access = ah_cli::agent::start::sandbox_daemon_session_access(
+        std::env::var(ah_rest_server::data_auth::SESSION_TOKEN_ENV).ok().as_deref(),
+        std::env::var(ah_rest_server::data_auth::SESSION_URL_ENV).ok().as_deref(),
+        daemon_session,
+    );
     let endpoint_access = ah_cli::agent::endpoint_access::sandbox_endpoint_access(
         std::env::vars(),
         network.then_some(sandbox_core::SLIRP_HOST_ADDR),
     );
-    let endpoint_ports = if endpoint_mode.as_deref() == Some("carry") {
+    let mut endpoint_ports = if endpoint_mode.as_deref() == Some("carry") {
         endpoint_access.host_loopback_ports.clone()
     } else {
         Vec::new()
     };
+    endpoint_ports.extend(daemon_access.host_loopback_port);
     let mut sandbox = create_sandbox(SandboxArgs {
         allow_network: network,
         allow_containers: false,
@@ -169,7 +179,13 @@ fn sandbox_command_child() {
         working_dir: Some(cwd.to_string_lossy().into_owned()),
         env: std::env::vars()
             .filter(|(key, _)| !ah_cli::agent::endpoint_access::is_endpoint_url_variable(key))
+            .filter(|(key, _)| {
+                !daemon_session
+                    || (key != ah_rest_server::data_auth::SESSION_TOKEN_ENV
+                        && key != ah_rest_server::data_auth::SESSION_URL_ENV)
+            })
             .chain(endpoint_access.env)
+            .chain(daemon_access.env.clone().into_iter().filter(|_| daemon_session))
             .chain(std::iter::once((
                 "PWD".into(),
                 cwd.to_string_lossy().into_owned(),
@@ -2313,4 +2329,374 @@ fn sds10_task_request() -> ah_rest_api_contract::CreateTaskRequest {
         sub_session_launch: None,
         priority: None,
     }
+}
+
+// ---------------------------------------------------------------------------
+// SDS8: the history reaches a sandboxed agent only through the daemon.
+//
+// The daemon runs in this test's process over a real SQLite file and a real
+// key file, laid out as a user's Agent Harbor data directory
+// (`$XDG_DATA_HOME/agent-harbor/daemon.sqlite` and `chat-history.master.key`),
+// with the production key loader in its file mode. The sandbox is the real
+// Linux sandbox (`sandbox_command_child`), given the session's capability
+// token and the daemon's session listener exactly as `ah agent start` gives
+// them (`sandbox_daemon_session_access`), and the agent is the real `ah`
+// binary. No component is mocked.
+// ---------------------------------------------------------------------------
+
+const SDS8_SENTINEL: &str = "SDS8 sandbox sentinel the indigo bittern calls twice";
+
+/// The milestone's verification test (SDS8). In the real Linux sandbox, in
+/// both postures, a session granted `llm-chat-history` finds a sentinel
+/// conversation through `ah history search` and through the `ah mcp
+/// history` tool `history_search`, while the history database and its key
+/// file read as empty inside the sandbox (they are hidden), and the daemon's
+/// main (GUI) listener cannot be reached: naming the session listener's port
+/// opens no other. A session without the grant gets `403` on both surfaces
+/// and none of the content.
+///
+/// Negative controls: on the host the database has its SQLite header, the
+/// key file is not empty and the GUI listener answers the granted token, so
+/// `db-hidden`, `key-hidden` and `gui-unreachable` are the sandbox's doing.
+///
+/// Falsifying mutation (applied 2026-10-25, reverted): not naming the
+/// session listener's port among the sandbox's host loopback exceptions
+/// makes the granted searches fail ("calling the daemon's session
+/// listener"), so the content arrives through the daemon and nowhere else.
+#[test]
+fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
+    use std::sync::Arc;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let fixture = tempfile::Builder::new()
+        .prefix("sds8-history-")
+        .tempdir_in(fixture_dir())
+        .unwrap();
+    let (mut log, log_path) = test_log("sds8-history");
+    let ws = fixture.path().join("ws");
+    init_repository(&ws, &mut log);
+    let data_home = fixture.path().join("data");
+    let daemon_dir = data_home.join("agent-harbor");
+    fs::create_dir_all(&daemon_dir).unwrap();
+    let db_path = daemon_dir.join("daemon.sqlite");
+    let key_path = daemon_dir.join("chat-history.master.key");
+
+    let policy = ah_config_types::data_sources::DataAccessPolicy::default().with_agent_policy(
+        ah_config_types::data_sources::LLM_CHAT_HISTORY_SOURCE,
+        ah_config_types::data_sources::SourceAgentPolicy::granted(),
+    );
+    let keys: Arc<dyn ah_local_db::ChatHistoryKeySource> = Arc::new(
+        ah_local_db::ChatHistoryMasterKeyLoader::new(ah_local_db::ChatHistoryKeyStorage::File)
+            .with_platform(ah_local_db::KeyStorePlatform::Linux)
+            .with_store(ah_local_db::KeyStoreSource::Absent)
+            .with_key_file(Some(key_path.clone())),
+    );
+    let (session_url, gui_addr, granted_token, ungranted_token) = runtime.block_on(async {
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            database_path: db_path.to_string_lossy().to_string(),
+            recordings_dir: Some(fixture.path().join("recordings")),
+            data_access_policy: policy,
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let deps =
+            ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config.clone())
+                .await
+                .unwrap();
+        let (mut state, _aborts) = deps.into_state_with_abort_handles();
+        state.chat_history_keys = Arc::clone(&keys);
+        let store = ah_local_db::EncryptedChatHistoryStore::open_with_key_source(
+            state.db.pool().clone(),
+            Arc::clone(&keys),
+        )
+        .await
+        .unwrap();
+        let mut extra_metadata = std::collections::BTreeMap::new();
+        extra_metadata.insert(
+            "account_email".to_string(),
+            "fixture.user@example.invalid".to_string(),
+        );
+        store
+            .upsert_session(&ah_local_db::UpsertChatSessionRequest {
+                session_id: "chatgpt:fixture.user@example.invalid:c-sds8-sandbox".to_string(),
+                provider: "chatgpt".to_string(),
+                profile_name: "fixture-profile".to_string(),
+                provider_conversation_id: Some("c-sds8-sandbox".to_string()),
+                origin: ah_local_db::ChatOrigin::Human {
+                    surface: ah_local_db::ChatSurface::Backfill,
+                },
+                cipher: ah_local_db::ChatAeadCipher::Aes256Gcm,
+                created_at: "2026-10-24T08:00:00Z".to_string(),
+                updated_at: "2026-10-24T08:05:00Z".to_string(),
+                payload: ah_local_db::ChatConversationPayload {
+                    title: "Bittern survey".to_string(),
+                    provider_url: None,
+                    model: None,
+                    turns: vec![ah_local_db::ChatTurn {
+                        turn_index: 0,
+                        role: ah_local_db::ChatRole::User,
+                        content: SDS8_SENTINEL.to_string(),
+                        created_at: Some("2026-10-24T08:00:00Z".to_string()),
+                        model: None,
+                        citations: Vec::new(),
+                    }],
+                    extra_metadata,
+                },
+                source: None,
+                // A backfill provider's chat carries its account
+                // (`specs/Chat-History-Sync-State.md` §4.4 invariant 1).
+                account: Some(ah_local_db::ChatSessionAccount {
+                    account_key: "id:user-SDS8fixtureAccount000002".to_string(),
+                    label: Some("fixture.user@example.invalid".to_string()),
+                }),
+            })
+            .await
+            .unwrap();
+        let rows = ah_local_db::SessionStore::for_database(
+            &state.db,
+            &ah_local_db::TenantContext::default(),
+        );
+        let mut sessions = Vec::new();
+        for _ in 0..2 {
+            let id = state
+                .session_store
+                .create_session(&sds10_task_request())
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert!(
+                rows.record_account_affinity(
+                    &id,
+                    &ah_domain_types::SessionAccountAffinity::default()
+                )
+                .await
+                .unwrap()
+            );
+            sessions.push(id);
+        }
+        let granted_token = state
+            .sdk_tokens
+            .mint_session_capability_token(&sessions[0], &["llm-chat-history".to_string()])
+            .unwrap();
+        let ungranted_token =
+            state.sdk_tokens.mint_session_capability_token(&sessions[1], &[]).unwrap();
+        let server = ah_rest_server::Server::with_state(config, state).await.unwrap();
+        let bound = server.bind().await.unwrap();
+        let gui_addr = bound.local_addr();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let session_url = format!("http://{}", listener.local_addr().unwrap());
+        let bound = bound.with_session_listener(listener);
+        tokio::spawn(async move {
+            let _ = bound.serve().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        (session_url, gui_addr, granted_token, ungranted_token)
+    });
+    let db_header = fs::read(&db_path).unwrap();
+    assert!(
+        db_header.starts_with(b"SQLite format 3"),
+        "the host database is real"
+    );
+    assert!(
+        fs::metadata(&key_path).unwrap().len() > 0,
+        "the host key file is real"
+    );
+    // Negative control of the GUI-listener probe below: from the host, the
+    // daemon's main (GUI) listener answers the granted token on the history
+    // tree, so a failure to reach it from inside is the sandbox's doing.
+    let host_answer = http_get_status(gui_addr, "/api/v1/history/sources", &granted_token);
+    assert_eq!(
+        host_answer,
+        Some(200),
+        "the GUI listener serves the token on the host"
+    );
+    // Inside, the same listener is addressed the way the session listener is
+    // (the slirp host address), but its port is not the one named.
+    let gui_url = format!(
+        "http://{}:{}/",
+        sandbox_core::SLIRP_HOST_ADDR,
+        gui_addr.port()
+    );
+
+    let ah = env!("CARGO_BIN_EXE_ah");
+    let mcp_input = [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "history_search", "arguments": {"query": "indigo bittern"}}}),
+    ]
+    .iter()
+    .map(|request| request.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    fs::write(ws.join("mcp-input.jsonl"), format!("{mcp_input}\n")).unwrap();
+    let script = format!(
+        "set -u; export AH_HOME=\"$PWD/.ah-home\"; \
+         if '{ah}' history search 'indigo bittern' --json > search.json 2> search.err; then echo search-ok; else echo search-failed; fi; \
+         if '{ah}' mcp history < mcp-input.jsonl > mcp.jsonl 2> mcp.err; then echo mcp-ok; else echo mcp-failed; fi; \
+         if head -c 16 '{db}' 2>/dev/null | grep -q 'SQLite format 3'; then echo db-readable; else echo db-hidden; fi; \
+         if [ -s '{key}' ]; then echo key-readable; else echo key-hidden; fi; \
+         if grep -rl 'indigo bittern' '{data}' >/dev/null 2>&1; then echo content-on-disk; else echo no-content-on-disk; fi; \
+         if AH_DAEMON_SESSION_URL='{gui_url}' '{ah}' history sources --json > gui.json 2> gui.err; then echo gui-reachable; else echo gui-unreachable; fi",
+        db = db_path.display(),
+        key = key_path.display(),
+        data = data_home.display(),
+    );
+    let mut run = |token: &str, static_mode: bool| -> (Vec<String>, String, String, String) {
+        for file in [
+            "search.json",
+            "search.err",
+            "mcp.jsonl",
+            "mcp.err",
+            "gui.json",
+            "gui.err",
+        ] {
+            let _ = fs::remove_file(ws.join(file));
+        }
+        let output = run_sandboxed(
+            &ws,
+            &[
+                ("AH_TEST_BINDS", "live:none"),
+                ("AH_TEST_STATIC", if static_mode { "1" } else { "0" }),
+                ("AH_TEST_SCRIPT", script.as_str()),
+                ("AH_TEST_DAEMON_SESSION", "carry"),
+                ("AH_TEST_DAEMON_DIR", daemon_dir.to_str().unwrap()),
+                ("XDG_DATA_HOME", data_home.to_str().unwrap()),
+                ("AH_SESSION_TOKEN", token),
+                ("AH_DAEMON_SESSION_URL", session_url.as_str()),
+            ],
+        );
+        writeln!(log, "static={static_mode}: {output:?}").unwrap();
+        assert!(
+            output.status.success(),
+            "sandbox run: {}",
+            log_path.display()
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let read = |file: &str| fs::read_to_string(ws.join(file)).unwrap_or_default();
+        writeln!(
+            log,
+            "search.err: {}\nmcp.err: {}",
+            read("search.err"),
+            read("mcp.err")
+        )
+        .unwrap();
+        (
+            child_lines(&stdout).map(str::to_owned).collect(),
+            read("search.json"),
+            read("search.err"),
+            read("mcp.jsonl"),
+        )
+    };
+
+    for static_mode in [false, true] {
+        let (lines, search, search_err, mcp) = run(&granted_token, static_mode);
+        let has = |line: &str| lines.iter().any(|l| l == line);
+        assert!(
+            has("search-ok"),
+            "static={static_mode}: {lines:?} {search_err} ({})",
+            log_path.display()
+        );
+        let results: serde_json::Value = serde_json::from_str(&search).expect("search JSON");
+        assert_eq!(
+            results["hits"][0]["conversation"]["id"],
+            "chatgpt:fixture.user@example.invalid:c-sds8-sandbox",
+            "static={static_mode}: {search}"
+        );
+        assert!(
+            search.contains(SDS8_SENTINEL) || search.contains("indigo bittern"),
+            "{search}"
+        );
+        assert!(has("mcp-ok"), "static={static_mode}: {lines:?}");
+        let responses: Vec<serde_json::Value> = mcp
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("MCP response"))
+            .collect();
+        assert_eq!(responses.len(), 2, "static={static_mode}: {mcp}");
+        assert_eq!(
+            responses[1]["result"]["isError"], false,
+            "static={static_mode}: {mcp}"
+        );
+        assert_eq!(
+            responses[1]["result"]["structuredContent"]["hits"][0]["conversation"]["title"],
+            "Bittern survey"
+        );
+        // The store and its key are not reachable directly.
+        assert!(
+            has("db-hidden"),
+            "static={static_mode}: the database is readable: {lines:?}"
+        );
+        assert!(
+            has("key-hidden"),
+            "static={static_mode}: the key file is readable: {lines:?}"
+        );
+        assert!(has("no-content-on-disk"), "static={static_mode}: {lines:?}");
+        // Only the session listener's port is opened: the GUI listener, which
+        // serves the same token on the host, cannot be reached at all.
+        let gui_err = fs::read_to_string(ws.join("gui.err")).unwrap_or_default();
+        assert!(
+            has("gui-unreachable"),
+            "static={static_mode}: the GUI listener is reachable: {lines:?} {}",
+            fs::read_to_string(ws.join("gui.json")).unwrap_or_default()
+        );
+        assert!(
+            gui_err.contains("calling the daemon's session listener"),
+            "static={static_mode}: a transport failure, not a refusal: {gui_err}"
+        );
+    }
+
+    // Without the grant: 403 on both surfaces, and no content.
+    for static_mode in [false, true] {
+        let (lines, search, search_err, mcp) = run(&ungranted_token, static_mode);
+        let has = |line: &str| lines.iter().any(|l| l == line);
+        assert!(has("search-failed"), "static={static_mode}: {lines:?}");
+        assert!(
+            search_err.contains("403 data-source-not-granted"),
+            "static={static_mode}: {search_err}"
+        );
+        assert!(!search.contains("bittern"), "{search}");
+        assert!(
+            has("mcp-ok"),
+            "the MCP server reports refusals as tool errors: {lines:?}"
+        );
+        let responses: Vec<serde_json::Value> = mcp
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("MCP response"))
+            .collect();
+        assert_eq!(responses[1]["result"]["isError"], true, "{mcp}");
+        assert_eq!(
+            responses[1]["result"]["structuredContent"]["status"], 403,
+            "{mcp}"
+        );
+        assert!(
+            !mcp.contains("Bittern survey") && !mcp.contains("indigo"),
+            "{mcp}"
+        );
+        assert!(
+            has("db-hidden") && has("key-hidden"),
+            "static={static_mode}: {lines:?}"
+        );
+    }
+    drop(runtime);
+}
+
+/// The HTTP status of `GET path` on `addr` with a session capability token,
+/// over a plain TCP connection (`None` when the connection or the response
+/// fails). One request, `Connection: close`, HTTP/1.1
+/// ([RFC 9112](https://www.rfc-editor.org/rfc/rfc9112)).
+fn http_get_status(addr: std::net::SocketAddr, path: &str, token: &str) -> Option<u16> {
+    use std::io::{Read as _, Write as _};
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(10)).ok()?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok()?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: AhSessionToken {token}\r\n\
+         Connection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).ok()?;
+    let status_line = response.split(|b| *b == b'\n').next()?;
+    std::str::from_utf8(status_line).ok()?.split_whitespace().nth(1)?.parse().ok()
 }
