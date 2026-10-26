@@ -674,7 +674,26 @@ impl<A: SlackApi> SlackAdapter<A> {
         let mut attachments = Vec::new();
         for file in &message.files {
             let name = file.name.clone().or_else(|| file.title.clone()).unwrap_or_default();
-            let text = self.api.file_text(file).await?;
+            // A file's text is a best effort: a file deleted or restricted
+            // since it was posted (a 403 or 404 from the file host), or one
+            // whose body cannot be read, keeps its name without its text
+            // rather than failing the page at it on every pass. Throttling
+            // and transport failures still end the page, to be retried.
+            let text = match self.api.file_text(file).await {
+                Ok(text) => text,
+                Err(
+                    error @ (AdapterError::RateLimited { .. } | AdapterError::Transport { .. }),
+                ) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(
+                        platform = PLATFORM,
+                        file = %file.id,
+                        kind = error.kind(),
+                        "history adapter could not read a file's text"
+                    );
+                    None
+                }
+            };
             attachments.push(attachment(
                 &name,
                 file.mimetype.as_deref(),

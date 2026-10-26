@@ -476,3 +476,50 @@ async fn malformed_slack_data_is_contained() {
     let error = adapter.page(Some("{\"pageToken\":\"x\"}")).await.expect_err("foreign");
     assert!(matches!(error, AdapterError::Malformed { .. }), "{error}");
 }
+
+/// A file's text is a best effort: a file deleted or restricted since it was
+/// posted (the file host answers `404`, or `403`) keeps its name without its
+/// text, and the page and the sync go on; failing the page would stop the
+/// account's sync at that message on every pass. A throttled file read
+/// still ends the page, to be retried with the cursor kept.
+#[tokio::test]
+async fn an_unreadable_file_keeps_its_name_and_the_sync_goes_on() {
+    let fixture = StoreFixture::new();
+    let store = fixture.open().await;
+    let adapter = SlackAdapter::connect(workspace(), None).await.expect("connect");
+    adapter.api().fail_next(
+        SlackCallKind::FileText,
+        AdapterError::Status {
+            platform: "slack",
+            status: "404".to_string(),
+            detail: String::new(),
+        },
+    );
+    let cursor = sync_adapter(&store, &adapter, 10).await.expect("the sync goes on");
+    assert!(cursor.complete);
+    let all = transcripts(&store, &partition("slack:T0FIX.U0SELF")).await;
+    let day = find(&all, "C0GEN/2026-10-20");
+    let root = &day.messages[0];
+    assert_eq!(root.attachments[0].name, "rollout.txt");
+    assert_eq!(root.attachments[0].extracted_text, None);
+
+    let fixture = StoreFixture::new();
+    let store = fixture.open().await;
+    let adapter = SlackAdapter::connect(workspace(), None).await.expect("connect");
+    adapter.api().fail_next(
+        SlackCallKind::FileText,
+        AdapterError::RateLimited {
+            platform: "slack",
+            attempts: 6,
+            retry_after: None,
+        },
+    );
+    let error = sync_adapter(&store, &adapter, 10).await.expect_err("throttled");
+    let HistoryError::Adapter(text) = error else {
+        panic!("not an adapter error: {error}");
+    };
+    assert_eq!(
+        ah_history_adapters::split_adapter_error(&text).0,
+        "rate-limited"
+    );
+}

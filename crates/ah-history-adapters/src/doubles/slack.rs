@@ -65,6 +65,8 @@ pub enum SlackCallKind {
     Replies,
     /// `users.info`.
     User,
+    /// A file's text.
+    FileText,
 }
 
 /// The double.
@@ -281,11 +283,12 @@ impl SlackApi for MockSlackApi {
     }
 
     async fn file_text(&self, file: &SlackFile) -> Result<Option<String>, AdapterError> {
-        if let Ok(mut calls) = self.calls.lock() {
-            calls.push(SlackCall::FileText {
+        self.record(
+            SlackCall::FileText {
                 id: file.id.clone(),
-            });
-        }
+            },
+            SlackCallKind::FileText,
+        )?;
         Ok(self.file_texts.get(&file.id).cloned())
     }
 }
