@@ -22,6 +22,7 @@ fn test_config(temp_dir: &TempDir) -> CredentialsConfig {
         crypto: Default::default(),
         selection_strategy: Default::default(),
         proxy_auto_switch: false,
+        codex: Default::default(),
         base_config_dir: None,
         ah_home_override: None,
     }

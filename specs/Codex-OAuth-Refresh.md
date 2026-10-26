@@ -3,7 +3,7 @@
 **Status:** Approved by the operator on 2026-10-26 with the recommendations for O1–O7
 (§ Open Questions). Lives on the `codex-refresh` feature branch; not yet landed on `agents`.
 Milestone progress is tracked in § Proposed Milestones. M1 is implemented in
-`crates/ah-credentials/src/codex_account.rs`.
+`crates/ah-credentials/src/codex_account.rs`; M2 is described in § M2 as built.
 
 ## Summary
 
@@ -456,6 +456,48 @@ decision.
 | M8        | Runbook for a user machine (`ah credentials refresh <codex-account>`, factor sealing, device-code fallback). Live check on the operator's machine. | Deliverable 6        |
 
 M0, the O2 disablement for Codex, is a precondition for M2. It needs approval first.
+
+### M2 as built
+
+- **Protocol and state machine:** `crates/ah-credentials/src/codex_oauth.rs` (grant, error
+  taxonomy, validation, claims) and `codex_refresh.rs` (due check, no-replay rules, write-ahead
+  commit). Hermetic tests in `crates/ah-credentials/tests/codex_refresh_m2.rs` use a loopback
+  token server.
+- **Custody:** `CodexRecordStore` is generic over a `RecordSlots` backend. Files back it in
+  `ah-credentials`. The vault backs it in `crates/ah-cli/src/credentials/codex_refresh.rs`:
+  the record is the service object `svc_<account>_codex-oauth`, and the pending write-ahead
+  record is `svc_<account>_codex-oauth-pending`. Both go through the vault sync ledger.
+- **Registry copy:** after each rotation, the registry's `auth.json` payload is rewritten, so
+  the local copy never keeps a spent refresh token.
+- **Config:** `credentials.codex.form-automation` (default off, O2) and
+  `credentials.codex.host-id` (this executor's identity; the adopting host becomes the
+  authorised refresher).
+- **O2 gates:** enforced by `guard_form_login` in `run_refresh`, `run_remote_refresh` and
+  `reauth --method web`. `ah credentials refresh` routes a Codex account to the OAuth path and
+  refuses `--mode web`. `CodexAdapter` and `web_reauth` remain in the tree (not removed).
+  No production code builds an `AutonomyPolicy`, so automatic 2FA answering has no live Codex
+  path today; the gate covers credential typing.
+
+#### Decisions made during the build (deviations from the text above)
+
+1. **`SecretTier::TwoFactor`.** The vault has no tier concept. `SecretTier` labels audit events
+   only, and sync does not read it. The Codex record is sealed by the vault as a service object,
+   the same way as any other service credential, and the tier is not enforced at storage. Recorded
+   in `issues/2026-10-26-the-two-factor-store-documents-a-sync-it-does-not-perform.org`.
+2. **Host identity** is the configured `credentials.codex.host-id`, not a hostname.
+3. **`--force`** was added to `ah credentials refresh` (CXR-AREQ2 testing).
+4. **Vault passphrase** comes from `--vault-passphrase` or `AH_VAULT_PASSPHRASE`. M2 has no
+   interactive prompt.
+5. **id_token signature is not verified.** The claims come over the TLS-authenticated response
+   (see `codex_oauth.rs` module docs).
+
+#### Live steps still needed (NEEDS-LIVE)
+
+- Set `credentials.codex.host-id` on the high-mem server, run `ah credentials refresh <codex-account>`
+  there to adopt the login, then run `ah credentials push --server <name>`. The other copy pulls
+  the record and cannot refresh, because it is not the authorised refresher.
+- Confirm the vault sync carries the `svc_…codex-oauth` object end to end against the live server.
+  The hermetic tests cover the ledger entry, not the wire.
 
 ## Test Strategy
 

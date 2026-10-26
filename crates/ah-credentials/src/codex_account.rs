@@ -183,10 +183,11 @@ pub enum CodexRecordError {
 
 pub type Result<T> = std::result::Result<T, CodexRecordError>;
 
-/// Seals and opens record payloads. The store never writes plaintext.
+/// Seals and opens record payloads at rest. Operates on plaintext JSON bytes so a
+/// backend can hold the sealed form however it likes.
 pub trait RecordSeal: Send + Sync {
-    fn seal(&self, plaintext: &Value) -> Result<Vec<u8>>;
-    fn open(&self, sealed: &[u8]) -> Result<Value>;
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>>;
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>>;
 }
 
 /// Seals with AES-256-GCM under an Argon2id key derived from a passphrase,
@@ -212,46 +213,140 @@ impl fmt::Debug for PassphraseSeal {
 }
 
 impl RecordSeal for PassphraseSeal {
-    fn seal(&self, plaintext: &Value) -> Result<Vec<u8>> {
-        encrypt_credential_data(plaintext, &self.passphrase, self.kdf.clone())
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
+        let value: Value = serde_json::from_slice(plaintext)?;
+        encrypt_credential_data(&value, &self.passphrase, self.kdf.clone())
             .map_err(|e| CodexRecordError::Seal(e.to_string()))
     }
 
-    fn open(&self, sealed: &[u8]) -> Result<Value> {
-        decrypt_credential_data(sealed, &self.passphrase)
-            .map_err(|_| CodexRecordError::Unseal(String::new()))
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>> {
+        let value = decrypt_credential_data(sealed, &self.passphrase)
+            .map_err(|_| CodexRecordError::Unseal(String::new()))?;
+        Ok(serde_json::to_vec(&value)?)
     }
 }
 
-/// Reads and writes sealed Codex account records under one directory.
-///
-/// `host` is this executor's identity. It is compared against each account's
-/// `authorised_refresher` before any change is staged or committed.
-pub struct CodexRecordStore<S: RecordSeal> {
+/// The two places a sealed record can sit for one account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// The committed custody record.
+    Record,
+    /// The write-ahead pending record (spec § Write-Ahead).
+    Pending,
+}
+
+/// Storage for sealed record bytes. The store hands implementations plaintext
+/// JSON; implementations seal it at rest and must never persist plaintext.
+pub trait RecordSlots: Send + Sync {
+    /// Returns the plaintext JSON of the slot, or `None` when it is empty.
+    fn read(&self, account: &str, slot: Slot) -> Result<Option<Vec<u8>>>;
+    fn write(&self, account: &str, slot: Slot, plaintext: &[u8]) -> Result<()>;
+    fn remove(&self, account: &str, slot: Slot) -> Result<()>;
+}
+
+/// File-backed slots: one sealed file per slot in a directory, written atomically
+/// with mode 0600.
+pub struct FileSlots<S: RecordSeal> {
     dir: PathBuf,
     seal: S,
+}
+
+impl<S: RecordSeal> FileSlots<S> {
+    pub fn new(dir: impl Into<PathBuf>, seal: S) -> Result<Self> {
+        let dir = dir.into();
+        fs::create_dir_all(&dir)?;
+        Ok(Self { dir, seal })
+    }
+
+    fn path(&self, account: &str, slot: Slot) -> PathBuf {
+        match slot {
+            Slot::Record => self.dir.join(format!("{account}{RECORD_SUFFIX}")),
+            Slot::Pending => self.dir.join(format!("{account}{PENDING_SUFFIX}")),
+        }
+    }
+}
+
+impl<S: RecordSeal> RecordSlots for FileSlots<S> {
+    fn read(&self, account: &str, slot: Slot) -> Result<Option<Vec<u8>>> {
+        let Some(sealed) = read_optional(&self.path(account, slot))? else {
+            return Ok(None);
+        };
+        self.seal
+            .open(&sealed)
+            .map(Some)
+            .map_err(|_| CodexRecordError::Unseal(account.to_string()))
+    }
+
+    fn write(&self, account: &str, slot: Slot, plaintext: &[u8]) -> Result<()> {
+        let sealed = self.seal.seal(plaintext)?;
+        atomic_write_private(&self.path(account, slot), &sealed)
+    }
+
+    fn remove(&self, account: &str, slot: Slot) -> Result<()> {
+        match fs::remove_file(self.path(account, slot)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Reads and writes custody records through a [`RecordSlots`] backend.
+///
+/// `host` is this executor's identity, compared against each account's
+/// `authorised_refresher` before any change is staged or committed. `lock_dir`
+/// holds the per-account exclusive lock files that make each compare-and-swap
+/// atomic across threads and processes sharing that directory.
+pub struct CodexRecordStore {
+    slots: Box<dyn RecordSlots>,
+    lock_dir: PathBuf,
     host: String,
 }
 
-impl<S: RecordSeal> fmt::Debug for CodexRecordStore<S> {
+impl fmt::Debug for CodexRecordStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CodexRecordStore")
-            .field("dir", &self.dir)
+            .field("lock_dir", &self.lock_dir)
             .field("host", &self.host)
             .finish()
     }
 }
 
-impl<S: RecordSeal> CodexRecordStore<S> {
-    /// Opens (creating if needed) a store rooted at `dir`.
-    pub fn open(dir: impl Into<PathBuf>, seal: S, host: impl Into<String>) -> Result<Self> {
-        let dir = dir.into();
-        fs::create_dir_all(&dir)?;
+impl CodexRecordStore {
+    /// Opens a store over any backend, creating the lock directory if needed.
+    pub fn new(
+        slots: Box<dyn RecordSlots>,
+        lock_dir: impl Into<PathBuf>,
+        host: impl Into<String>,
+    ) -> Result<Self> {
+        let lock_dir = lock_dir.into();
+        fs::create_dir_all(&lock_dir)?;
         Ok(Self {
-            dir,
-            seal,
+            slots,
+            lock_dir,
             host: host.into(),
         })
+    }
+
+    /// Opens a file-backed store in `dir`, sealed with `seal`.
+    pub fn open_files<S: RecordSeal + 'static>(
+        dir: impl Into<PathBuf>,
+        seal: S,
+        host: impl Into<String>,
+    ) -> Result<Self> {
+        let dir = dir.into();
+        let slots = FileSlots::new(dir.clone(), seal)?;
+        Self::new(Box::new(slots), dir, host)
+    }
+
+    /// This executor's identity.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Whether this executor is the record's authorised refresher.
+    pub fn is_authorised_refresher(&self, record: &CodexAccountRecord) -> bool {
+        record.authorised_refresher == self.host
     }
 
     /// Reads the current record. Any host may read; this never mutates.
@@ -287,8 +382,9 @@ impl<S: RecordSeal> CodexRecordStore<S> {
     /// Commits `next` if the stored generation is still `expected`.
     ///
     /// On success the stored record is `next` with `generation = expected + 1`.
-    /// `account`, `account_id` and `authorised_refresher` are carried over from
-    /// the stored record, so a commit cannot switch the account or the refresher.
+    /// `account`, `account_id`, `authorised_refresher` and `refresh_family` are
+    /// carried over from the stored record, so a commit cannot switch the account,
+    /// the refresher or the family.
     pub fn commit(
         &self,
         account: &str,
@@ -324,6 +420,7 @@ impl<S: RecordSeal> CodexRecordStore<S> {
         record.account = account.to_string();
         record.account_id = current.account_id.clone();
         record.authorised_refresher = current.authorised_refresher.clone();
+        record.refresh_family = current.refresh_family.clone();
         record.generation = expected + 1;
         record.schema = RECORD_SCHEMA.to_string();
         let pending = PendingCodexRecord {
@@ -397,7 +494,7 @@ impl<S: RecordSeal> CodexRecordStore<S> {
     }
 
     fn require_refresher(&self, current: &CodexAccountRecord) -> Result<()> {
-        if current.authorised_refresher != self.host {
+        if !self.is_authorised_refresher(current) {
             return Err(CodexRecordError::NotAuthorisedRefresher {
                 account: current.account.clone(),
                 host: self.host.clone(),
@@ -407,7 +504,7 @@ impl<S: RecordSeal> CodexRecordStore<S> {
     }
 
     fn lock(&self, account: &str) -> Result<File> {
-        let path = self.dir.join(format!("{account}{LOCK_SUFFIX}"));
+        let path = self.lock_dir.join(format!("{account}{LOCK_SUFFIX}"));
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -418,23 +515,11 @@ impl<S: RecordSeal> CodexRecordStore<S> {
         Ok(file)
     }
 
-    fn record_path(&self, account: &str) -> PathBuf {
-        self.dir.join(format!("{account}{RECORD_SUFFIX}"))
-    }
-
-    fn pending_path(&self, account: &str) -> PathBuf {
-        self.dir.join(format!("{account}{PENDING_SUFFIX}"))
-    }
-
     fn read_record(&self, account: &str) -> Result<Option<CodexAccountRecord>> {
-        let Some(bytes) = read_optional(&self.record_path(account))? else {
+        let Some(bytes) = self.slots.read(account, Slot::Record)? else {
             return Ok(None);
         };
-        let value = self
-            .seal
-            .open(&bytes)
-            .map_err(|_| CodexRecordError::Unseal(account.to_string()))?;
-        let record: CodexAccountRecord = serde_json::from_value(value)
+        let record: CodexAccountRecord = serde_json::from_slice(&bytes)
             .map_err(|_| CodexRecordError::Corrupt(account.to_string()))?;
         if record.schema != RECORD_SCHEMA {
             return Err(CodexRecordError::UnsupportedSchema(record.schema));
@@ -443,20 +528,15 @@ impl<S: RecordSeal> CodexRecordStore<S> {
     }
 
     fn write_record(&self, record: &CodexAccountRecord) -> Result<()> {
-        let value = serde_json::to_value(record)?;
-        let sealed = self.seal.seal(&value)?;
-        atomic_write_private(&self.record_path(&record.account), &sealed)
+        let bytes = serde_json::to_vec(record)?;
+        self.slots.write(&record.account, Slot::Record, &bytes)
     }
 
     fn read_pending(&self, account: &str) -> Result<Option<PendingCodexRecord>> {
-        let Some(bytes) = read_optional(&self.pending_path(account))? else {
+        let Some(bytes) = self.slots.read(account, Slot::Pending)? else {
             return Ok(None);
         };
-        let value = self
-            .seal
-            .open(&bytes)
-            .map_err(|_| CodexRecordError::Unseal(account.to_string()))?;
-        let pending: PendingCodexRecord = serde_json::from_value(value)
+        let pending: PendingCodexRecord = serde_json::from_slice(&bytes)
             .map_err(|_| CodexRecordError::Corrupt(account.to_string()))?;
         if pending.schema != PENDING_SCHEMA {
             return Err(CodexRecordError::UnsupportedSchema(pending.schema));
@@ -465,17 +545,12 @@ impl<S: RecordSeal> CodexRecordStore<S> {
     }
 
     fn write_pending(&self, account: &str, pending: &PendingCodexRecord) -> Result<()> {
-        let value = serde_json::to_value(pending)?;
-        let sealed = self.seal.seal(&value)?;
-        atomic_write_private(&self.pending_path(account), &sealed)
+        let bytes = serde_json::to_vec(pending)?;
+        self.slots.write(account, Slot::Pending, &bytes)
     }
 
     fn remove_pending(&self, account: &str) -> Result<()> {
-        match fs::remove_file(self.pending_path(account)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        self.slots.remove(account, Slot::Pending)
     }
 }
 
@@ -577,8 +652,8 @@ mod tests {
         )
     }
 
-    fn store(dir: &Path, host: &str) -> CodexRecordStore<PassphraseSeal> {
-        CodexRecordStore::open(dir, seal(), host).unwrap()
+    fn store(dir: &Path, host: &str) -> CodexRecordStore {
+        CodexRecordStore::open_files(dir, seal(), host).unwrap()
     }
 
     fn record(refresher: &str, access: &str, refresh: &str) -> CodexAccountRecord {
@@ -829,7 +904,7 @@ mod tests {
     fn wrong_passphrase_cannot_open_the_record() {
         let dir = tempfile::tempdir().unwrap();
         store(dir.path(), HOST).create(record(HOST, "at-1", "rt-1")).unwrap();
-        let other = CodexRecordStore::open(
+        let other = CodexRecordStore::open_files(
             dir.path(),
             PassphraseSeal::new("not-the-passphrase", None),
             HOST,

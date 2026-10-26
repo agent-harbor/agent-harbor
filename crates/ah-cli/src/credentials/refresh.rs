@@ -139,6 +139,9 @@ pub async fn run_refresh(
         .await
         .ok_or_else(|| anyhow!("Account '{}' not found", identifier))?;
 
+    // O2: browser form-login automation is off for Codex unless enabled in config.
+    crate::credentials::codex_refresh::guard_form_login(config, account.agent)?;
+
     // Confirm the agent has a refresh adapter (provider-login flow).
     if adapter_for_agent(account.agent).is_none() {
         anyhow::bail!(

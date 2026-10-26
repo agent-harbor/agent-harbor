@@ -293,6 +293,10 @@ pub enum CredentialCommands {
         /// Maximum time to wait for the login flow
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
+        /// Refresh a Codex account even when its access token is still fresh
+        /// (`specs/Codex-OAuth-Refresh.md`, CXR-AREQ2).
+        #[arg(long)]
+        force: bool,
         /// Passphrase for encrypted accounts (credential at-rest encryption)
         #[arg(long)]
         passphrase: Option<String>,
@@ -941,6 +945,7 @@ impl CredentialsArgs {
                 mode,
                 browser_profile,
                 timeout_seconds,
+                force,
                 passphrase,
                 vault_passphrase,
                 remote,
@@ -983,6 +988,30 @@ impl CredentialsArgs {
                         "`refresh` requires an account (or `--service <name>` for a service credential)"
                     )
                 })?;
+                // Codex accounts refresh through the OAuth grant (CXR M2). The
+                // browser login modes are form automation, which O2 keeps off.
+                if !remote
+                    && crate::credentials::codex_refresh::account_is_codex(
+                        &credentials_config,
+                        &account,
+                    )
+                    .await?
+                {
+                    if matches!(mode, ReauthMethod::Web) {
+                        anyhow::bail!(
+                            "`--mode web` drives a browser login, which is disabled for Codex accounts; refresh without --mode"
+                        );
+                    }
+                    return crate::credentials::codex_refresh::run_codex_refresh(
+                        &credentials_config,
+                        &account,
+                        passphrase.as_deref(),
+                        vault_passphrase.as_deref(),
+                        force,
+                        self.json,
+                    )
+                    .await;
+                }
                 if remote {
                     let executor_id = executor
                         .ok_or_else(|| anyhow::anyhow!("--remote requires --executor <id>"))?;
@@ -2863,6 +2892,11 @@ async fn reauth_account(
         .await
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
 
+    // O2: the browser login (`web`) is form automation; keep it off for Codex.
+    if matches!(method, ReauthMethod::Web) {
+        crate::credentials::codex_refresh::guard_form_login(config, existing.agent)?;
+    }
+
     let web_options = match method {
         ReauthMethod::Native => None,
         ReauthMethod::Web => Some(
@@ -3260,6 +3294,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            codex: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
         }

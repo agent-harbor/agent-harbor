@@ -670,6 +670,7 @@ tonic = { version = "0.14", features = ["transport", "codegen"] }
 tonic-prost = "0.14"
 tower = "0.5"
 tui-testing = { workspace = true }
+wiremock = "0.6"
 x509-parser = "0.16"
 
 # `cfg(feature = "clap")` is used as a no-op gate by an alias attribute on

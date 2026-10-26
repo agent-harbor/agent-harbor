@@ -1,0 +1,295 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah credentials refresh <codex-account>`: OAuth refresh for stored Codex accounts
+//! (CXR M2, `specs/Codex-OAuth-Refresh.md`).
+//!
+//! The protocol and state machine live in `ah_credentials::codex_oauth` and
+//! `ah_credentials::codex_refresh`. This module connects them to the two stores:
+//!
+//! - **Custody record in the vault.** Each record is a named service object in the
+//!   fleet vault (`svc_<account>_codex-oauth`), so the vault's existing sync carries
+//!   it to the high-mem store. Pending write-ahead records use a second object.
+//! - **Registry copy.** After a rotation the registry's `auth.json` payload is
+//!   rewritten, so the local copy never keeps a spent refresh token.
+//!
+//! It also owns the O2 policy: browser form automation is off for Codex unless
+//! `credentials.codex.form-automation` is set, and [`guard_form_login`] enforces that
+//! at every entry point that would type a credential.
+
+#![allow(clippy::disallowed_methods)] // CLI prints to stdout.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use ah_credentials::codex_account::{CodexRecordError, CodexRecordStore, RecordSlots, Slot};
+use ah_credentials::codex_oauth::{
+    TokenEndpoint, apply_to_auth_json, build_http_client, record_from_auth_json,
+};
+use ah_credentials::codex_refresh::{RefreshOutcome, RefreshPolicy, refresh_account};
+use ah_credentials::storage::{read_account_credentials, write_account_credentials};
+use ah_credentials::{AccountRegistry, AgentSoftware, CredentialsConfig};
+use ah_vault::Vault;
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
+use serde_json::json;
+
+/// Service name of the committed custody record in the vault.
+pub const RECORD_SERVICE: &str = "codex-oauth";
+/// Service name of the write-ahead pending record in the vault.
+pub const PENDING_SERVICE: &str = "codex-oauth-pending";
+/// Environment variable carrying the vault passphrase (after the flag).
+const VAULT_PASSPHRASE_ENV: &str = "AH_VAULT_PASSPHRASE";
+
+/// Refuses browser form-login automation for a Codex account unless the operator has
+/// enabled it (`credentials.codex.form-automation`, default off; O2). Call before any
+/// step that would type a username, password or 2FA code into a provider page.
+pub fn guard_form_login(config: &CredentialsConfig, agent: AgentSoftware) -> Result<()> {
+    if agent == AgentSoftware::Codex && !config.codex.form_automation {
+        bail!(
+            "browser form-login automation is disabled for Codex accounts \
+             (credentials.codex.form-automation is off). Refresh with \
+             `ah credentials refresh <account>`, which uses the OAuth grant."
+        );
+    }
+    Ok(())
+}
+
+/// Whether the named registry account is a Codex account. An unknown name is `false`,
+/// so the caller's existing not-found handling still runs.
+pub async fn account_is_codex(config: &CredentialsConfig, identifier: &str) -> Result<bool> {
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    Ok(registry
+        .find_account(identifier)
+        .await
+        .is_some_and(|a| a.agent == AgentSoftware::Codex))
+}
+
+/// Custody slots held in the fleet vault. The vault seals every object, so this
+/// backend never handles plaintext at rest.
+pub struct VaultSlots {
+    vault: Mutex<Vault>,
+}
+
+impl VaultSlots {
+    /// Opens and unlocks the vault in `credentials_dir`.
+    pub fn unlock(credentials_dir: &Path, passphrase: &str) -> Result<Self> {
+        let mut vault = Vault::open(credentials_dir.to_path_buf());
+        if !vault.is_initialized() {
+            bail!("no vault on this device (run `ah login` first)");
+        }
+        vault.unlock(passphrase).context("unlock the vault for Codex custody")?;
+        Ok(Self {
+            vault: Mutex::new(vault),
+        })
+    }
+
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&mut Vault) -> Result<T, CodexRecordError>,
+    ) -> Result<T, CodexRecordError> {
+        let mut guard = self
+            .vault
+            .lock()
+            .map_err(|_| CodexRecordError::Seal("vault lock poisoned".to_string()))?;
+        f(&mut guard)
+    }
+}
+
+fn service_for(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Record => RECORD_SERVICE,
+        Slot::Pending => PENDING_SERVICE,
+    }
+}
+
+impl RecordSlots for VaultSlots {
+    fn read(&self, account: &str, slot: Slot) -> Result<Option<Vec<u8>>, CodexRecordError> {
+        let service = service_for(slot);
+        self.with(|vault| {
+            let id = ah_vault::svc_object_id(account, service);
+            let exists = vault
+                .read_sealed_object(&id)
+                .map_err(|e| CodexRecordError::Seal(e.to_string()))?
+                .is_some();
+            if !exists {
+                return Ok(None);
+            }
+            vault
+                .open_service_credential(account, service)
+                .map(Some)
+                .map_err(|_| CodexRecordError::Unseal(account.to_string()))
+        })
+    }
+
+    fn write(&self, account: &str, slot: Slot, plaintext: &[u8]) -> Result<(), CodexRecordError> {
+        let service = service_for(slot);
+        self.with(|vault| {
+            vault
+                .seal_service_credential(account, service, plaintext)
+                .map(|_| ())
+                .map_err(|e| CodexRecordError::Seal(e.to_string()))
+        })
+    }
+
+    fn remove(&self, account: &str, slot: Slot) -> Result<(), CodexRecordError> {
+        let service = service_for(slot);
+        self.with(|vault| {
+            vault
+                .remove_service_credential(account, service)
+                .map(|_| ())
+                .map_err(|e| CodexRecordError::Seal(e.to_string()))
+        })
+    }
+}
+
+/// `ah credentials refresh <account>` for a Codex account.
+///
+/// Adopts the registry login into custody on first use, refreshes if due (or
+/// `force`), and mirrors any rotation back into the registry copy. Returns an error
+/// for `NeedsReauth` and `Suspect`, so scripts see a non-zero exit.
+pub async fn run_codex_refresh(
+    config: &CredentialsConfig,
+    identifier: &str,
+    passphrase: Option<&str>,
+    vault_passphrase: Option<&str>,
+    force: bool,
+    json: bool,
+) -> Result<()> {
+    let endpoint = TokenEndpoint::from_env()?;
+    let http = build_http_client()?;
+    run_codex_refresh_with(
+        config,
+        identifier,
+        passphrase,
+        vault_passphrase,
+        force,
+        json,
+        &endpoint,
+        &http,
+    )
+    .await
+}
+
+/// [`run_codex_refresh`] against an explicit token endpoint and HTTP client. The
+/// CLI path reads both from the environment; tests pass a loopback endpoint.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_codex_refresh_with(
+    config: &CredentialsConfig,
+    identifier: &str,
+    passphrase: Option<&str>,
+    vault_passphrase: Option<&str>,
+    force: bool,
+    json: bool,
+    endpoint: &TokenEndpoint,
+    http: &reqwest::Client,
+) -> Result<()> {
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    let account = registry
+        .find_account(identifier)
+        .await
+        .ok_or_else(|| anyhow!("Account '{identifier}' not found"))?;
+    if account.agent != AgentSoftware::Codex {
+        bail!("account '{identifier}' is not a Codex account");
+    }
+
+    let host_id = config
+        .codex
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "set credentials.codex.host-id to this executor's identity before refreshing a Codex account"
+            )
+        })?
+        .to_string();
+    let vault_pass = vault_passphrase
+        .map(str::to_string)
+        .or_else(|| std::env::var(VAULT_PASSPHRASE_ENV).ok().filter(|v| !v.is_empty()))
+        .ok_or_else(|| {
+            anyhow!("vault passphrase required (--vault-passphrase or {VAULT_PASSPHRASE_ENV})")
+        })?;
+
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow!("resolve credentials storage dir: {e}"))?;
+    let slots = VaultSlots::unlock(&credentials_dir, &vault_pass)?;
+    let store = CodexRecordStore::new(
+        Box::new(slots),
+        credentials_dir.join("codex-custody-locks"),
+        host_id,
+    )?;
+
+    let now = Utc::now();
+    if store.load(&account.name)?.is_none() {
+        // First use: this host adopts the login already in the registry.
+        let auth = read_account_credentials(config, &account, passphrase)
+            .await
+            .context("read the registry login to adopt it into custody")?;
+        let family = uuid::Uuid::new_v4().to_string();
+        let record = record_from_auth_json(&account.name, &auth, store.host(), &family, now)?;
+        store.create(record)?;
+    }
+
+    let outcome = refresh_account(
+        &store,
+        http,
+        endpoint,
+        &account.name,
+        now,
+        RefreshPolicy::default(),
+        force,
+    )
+    .await
+    .map_err(|e| anyhow!("{e}"))?;
+
+    if matches!(
+        outcome,
+        RefreshOutcome::Refreshed { .. } | RefreshOutcome::RecoveredPending { .. }
+    ) {
+        let record = store
+            .load(&account.name)?
+            .ok_or_else(|| anyhow!("custody record vanished after refresh"))?;
+        let mut auth = read_account_credentials(config, &account, passphrase)
+            .await
+            .context("read the registry login to mirror the rotated tokens")?;
+        apply_to_auth_json(&mut auth, &record);
+        write_account_credentials(config, &account, &auth, passphrase, None)
+            .await
+            .context("write the rotated tokens to the registry copy")?;
+    }
+
+    report(&account.name, &outcome, json)?;
+    match outcome {
+        RefreshOutcome::NeedsReauth { .. } => bail!(
+            "the refresh token was rejected; operator re-login is required (device-code fallback lands in CXR M5)"
+        ),
+        RefreshOutcome::Suspect { .. } => bail!(
+            "the token family is in doubt; do not reuse it. Verify the account at OpenAI and re-login"
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn report(account: &str, outcome: &RefreshOutcome, json: bool) -> Result<()> {
+    let (label, generation) = match outcome {
+        RefreshOutcome::Fresh { generation } => ("fresh", *generation),
+        RefreshOutcome::Refreshed { generation } => ("refreshed", *generation),
+        RefreshOutcome::NeedsReauth { generation } => ("needs-reauth", *generation),
+        RefreshOutcome::Suspect { generation } => ("suspect", *generation),
+        RefreshOutcome::RecoveredPending { generation } => ("recovered-pending", *generation),
+    };
+    if json {
+        println!(
+            "{}",
+            json!({ "account": account, "outcome": label, "generation": generation })
+        );
+    } else {
+        println!("{account}: {label} (custody generation {generation})");
+    }
+    Ok(())
+}

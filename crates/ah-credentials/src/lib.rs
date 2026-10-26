@@ -12,6 +12,8 @@
 //! - Health verification with telemetry collection (M6)
 pub mod claude;
 pub mod codex_account;
+pub mod codex_oauth;
+pub mod codex_refresh;
 pub mod config;
 pub mod crypto;
 pub mod email_imap_source;

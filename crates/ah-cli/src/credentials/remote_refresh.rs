@@ -322,6 +322,9 @@ pub async fn run_remote_refresh(
         .await
         .ok_or_else(|| anyhow!("Account '{}' not found", identifier))?;
 
+    // O2: no remote form-login for Codex unless enabled in config.
+    crate::credentials::codex_refresh::guard_form_login(config, account.agent)?;
+
     // Reuse the M8 adapter contract to confirm the agent is refreshable. The
     // adapter itself runs on the executor; we only gate on its presence here.
     if adapter_for_agent(account.agent).is_none() {

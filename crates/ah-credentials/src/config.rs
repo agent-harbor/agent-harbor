@@ -121,6 +121,10 @@ pub struct CredentialsConfig {
     #[serde(default)]
     pub proxy_auto_switch: bool,
 
+    /// `[credentials.codex]` — Codex form-automation policy (see [`CodexCredentialsConfig`]).
+    #[serde(default)]
+    pub codex: CodexCredentialsConfig,
+
     /// Base configuration directory (resolved by config-core)
     /// This is set when extracting from resolved configuration
     #[serde(skip)]
@@ -132,6 +136,19 @@ pub struct CredentialsConfig {
 }
 
 /// Auto-verification configuration
+/// `[credentials.codex]` (`specs/Codex-OAuth-Refresh.md`, § Scope and AUP Boundary).
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[serde(rename_all = "kebab-case")]
+pub struct CodexCredentialsConfig {
+    /// Permit the browser form-login adapters (typing credentials into the ChatGPT
+    /// login page, auto-answering 2FA) for Codex accounts. Default `false` (O2).
+    #[serde(default)]
+    pub form_automation: bool,
+    /// This executor's identity for the Codex custody record (`credentials.codex.host-id`).
+    #[serde(default)]
+    pub host_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct AutoVerifyConfig {
@@ -1032,6 +1049,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            codex: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
         };
@@ -1075,6 +1093,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            codex: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
         };

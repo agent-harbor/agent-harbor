@@ -1,0 +1,45 @@
+#+TITLE: The two-factor store describes its sealed seeds as shared vault objects that sync, but sync never reads the directory they are written to
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor @ fa5c58a2c9
+  :area: `crates/ah-credentials/src/two_factor.rs` — `VaultTwoFactorStore`; `crates/ah-vault-sync-client/src/client.rs` — `VaultSyncClient::push`; `crates/ah-cli/src/credentials/vault_bridge.rs` — `reconcile_registry_into_vault`
+  :END:
+
+* Observed
+
+  `VaultTwoFactorStore` writes each sealed factor to
+  `keys/{account}/two-factor/{label}.enc` with plain file writes. Its doc comment says
+  each factor is "a **shared** vault object … so an account enrolled once solves
+  unattended on any executor (the sync property)".
+
+  Sync does not look there. `VaultSyncClient::push` uploads only the object ids listed in
+  the vault's sync-state ledger, and those are `vault/objects/*.json`. The one bridge from
+  `keys/` into the vault, `reconcile_registry_into_vault`, reads one file per registry
+  account and agent, so it never reaches `two-factor/`. Pull materialises only personal
+  `acct_…` objects.
+
+  The two-factor store does not go through `ah-vault`, so it has no ledger entry and no
+  version. Nothing carries an enrolled seed to another executor.
+
+* Expected
+
+  Either the factor is stored as a ledger object (as the Codex custody record now is, via
+  `seal_service_credential` in `crates/ah-cli/src/credentials/codex_refresh.rs`), and the
+  doc comment is accurate, or the doc comment says the factor is local-only and the
+  unattended-on-any-executor claim is withdrawn until it is.
+
+  `SecretTier::TwoFactor` is not consulted by the vault or by sync. It only tags audit
+  events (`crates/ah-authenticator/src/audit.rs`). A tier that does not gate storage or
+  recipients should be documented as an audit label, not as a storage property.
+
+* Repro
+
+  Enroll a TOTP seed with `ah credentials 2fa add-totp <account>` on one host, run
+  `ah credentials push --server <name>`, then `pull` on a second host. The seed file is not
+  among the uploaded objects, so the second host cannot solve the factor.
+
+  I have not run the repro against a live server. The conclusion rests on reading the
+  push path and the ledger, which the exploration traced to the file:line references above.

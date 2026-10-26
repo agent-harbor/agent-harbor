@@ -4,6 +4,7 @@
 //! Credentials-related helpers for the CLI glue layer.
 
 pub mod acquisition_service;
+pub mod codex_refresh;
 pub mod commands;
 pub mod mint;
 pub mod refresh;

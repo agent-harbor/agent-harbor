@@ -379,6 +379,36 @@ pub struct CredentialsConfig {
     /// automated credential switcher (`RAR-AREQ8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switching: Option<crate::llm_policy::CredentialSwitchingConfig>,
+
+    /// `[credentials.codex]`: policy for stored Codex (ChatGPT login) accounts.
+    ///
+    /// Key: `credentials.codex.form-automation`. See [`CodexCredentialsConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex: Option<CodexCredentialsConfig>,
+}
+
+/// `[credentials.codex]`: Codex-specific credential policy (`specs/Codex-OAuth-Refresh.md`).
+#[derive(
+    Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CodexCredentialsConfig {
+    /// Whether AH may type a Codex account's credentials into the ChatGPT login
+    /// page or answer its 2FA challenges automatically (the browser login
+    /// adapters). Off unless set to `true`. Refresh uses the OAuth grant either way.
+    ///
+    /// Key: `credentials.codex.form-automation`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub form_automation: Option<bool>,
+
+    /// This executor's identity in the custody record, compared with each record's
+    /// authorised refresher. Required for `ah credentials refresh` on a Codex account.
+    /// The record is adopted by, and refreshed only on, the host carrying this id.
+    ///
+    /// Key: `credentials.codex.host-id`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
 }
 
 /// The dotted key carrying the explicit plaintext acknowledgement.
