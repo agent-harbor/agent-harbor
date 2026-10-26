@@ -1,0 +1,187 @@
+{
+  "description": "Waits on themselves, on later steps, on nothing, on control nodes, across branches into a deadlock, and on a node that may never run.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "sequence",
+      "id": "main",
+      "steps": [
+        {
+          "kind": "wait",
+          "id": "self",
+          "until": {
+            "on": "operation",
+            "node": "self"
+          }
+        },
+        {
+          "kind": "wait",
+          "id": "ahead",
+          "until": {
+            "on": "operation",
+            "node": "later"
+          }
+        },
+        {
+          "kind": "wait",
+          "id": "ghost",
+          "until": {
+            "on": "operation",
+            "node": "nobody"
+          }
+        },
+        {
+          "kind": "wait",
+          "id": "on-control",
+          "until": {
+            "on": "operation",
+            "node": "main"
+          }
+        },
+        {
+          "kind": "parallel",
+          "id": "fan",
+          "join": {
+            "mode": "all"
+          },
+          "branches": [
+            {
+              "kind": "sequence",
+              "id": "a",
+              "steps": [
+                {
+                  "kind": "wait",
+                  "id": "a-waits",
+                  "until": {
+                    "on": "operation",
+                    "node": "b-work"
+                  }
+                },
+                {
+                  "kind": "session",
+                  "id": "a-work",
+                  "role": "reviewer",
+                  "prompt": "p"
+                }
+              ]
+            },
+            {
+              "kind": "sequence",
+              "id": "b",
+              "steps": [
+                {
+                  "kind": "wait",
+                  "id": "b-waits",
+                  "until": {
+                    "on": "operation",
+                    "node": "a-work"
+                  }
+                },
+                {
+                  "kind": "session",
+                  "id": "b-work",
+                  "role": "reviewer",
+                  "prompt": "p"
+                }
+              ]
+            },
+            {
+              "kind": "sequence",
+              "id": "c",
+              "steps": [
+                {
+                  "kind": "wait",
+                  "id": "c-waits",
+                  "until": {
+                    "on": "operation",
+                    "node": "maybe"
+                  }
+                },
+                {
+                  "kind": "wait",
+                  "id": "c-ok",
+                  "until": {
+                    "on": "operation",
+                    "node": "d-work"
+                  }
+                }
+              ]
+            },
+            {
+              "kind": "sequence",
+              "id": "d",
+              "steps": [
+                {
+                  "kind": "session",
+                  "id": "d-work",
+                  "role": "reviewer",
+                  "prompt": "p"
+                },
+                {
+                  "kind": "condition",
+                  "id": "d-gate",
+                  "test": {
+                    "op": "ref",
+                    "path": "d-work"
+                  },
+                  "whenTrue": {
+                    "kind": "session",
+                    "id": "maybe",
+                    "role": "reviewer",
+                    "prompt": "p"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "kind": "session",
+          "id": "later",
+          "role": "reviewer",
+          "prompt": "p"
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "dependency_cycle",
+        "field": "body.steps[0].until.node",
+        "node": "self"
+      },
+      {
+        "code": "dependency_cycle",
+        "field": "body.steps[1].until.node",
+        "node": "ahead"
+      },
+      {
+        "code": "unknown_reference",
+        "field": "body.steps[2].until.node",
+        "node": "ghost"
+      },
+      {
+        "code": "unknown_port",
+        "field": "body.steps[3].until.node",
+        "node": "on-control"
+      },
+      {
+        "code": "dependency_cycle",
+        "field": "body.steps[4].branches[0].steps[0].until.node",
+        "node": "a-waits"
+      },
+      {
+        "code": "dependency_cycle",
+        "field": "body.steps[4].branches[1].steps[0].until.node",
+        "node": "b-waits"
+      },
+      {
+        "code": "reference_out_of_scope",
+        "field": "body.steps[4].branches[2].steps[0].until.node",
+        "node": "c-waits"
+      }
+    ]
+  }
+}

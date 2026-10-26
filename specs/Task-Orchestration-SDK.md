@@ -1861,7 +1861,17 @@ wait registered first, and the feedback subsystem. Every replica's operation
 progress driver advances unsettled operations with no client reading them.
 `reconcileOperation`, `deliverWaitEvent` and `listWaitEvents` join the SDK.
 
-☐ Graph constructors emit these operation specifications. Structured loops
-materialize acyclic rounds through the existing task graph scheduler; free
-cycles remain invalid. Version non-session node kinds and advertise
-capabilities. See [Graph Workflows](Graph-Workflows.md#shared-operation-api).
+✓ Typed graph constructors ship in `@agent-harbor/workflow-sdk` and the Python
+`agent_harbor.graph` module (Graph-Workflows GW3): they build
+`WorkflowDefinition` data with typed ports, refuse closures, pin script assets,
+and serialize the canonical semantic graph (the server's bytes and digest)
+apart from its layout. `negotiateWorkflowGraph()` / `negotiate_workflow_graph()`
+read `contracts.workflowGraph` and `limits.graphNodes`/`graphDepth` from
+`GET /sdk` and refuse a server that does not read the builder's
+`schemaVersion`; both SDKs validate with ports of the server's validator, held
+to it by shared golden fixtures, and free dependency cycles are refused. See
+[Graph Workflows](Graph-Workflows.md#graph-validation).
+
+☐ Structured loops materialize acyclic rounds through the existing task graph
+scheduler, and non-session node kinds run through the same scheduler (GW4).
+See [Graph Workflows](Graph-Workflows.md#lowering-and-durable-execution).

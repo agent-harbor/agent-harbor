@@ -6422,9 +6422,19 @@ build-loop-driver:
 test-loop-driver:
     yarn workspace @agent-harbor/loop-driver run test:run
 
-# Run the workflow SDK tests (arg parsing, prompt templates, refinement ledger)
+# Run the workflow SDK tests (arg parsing, prompt templates, refinement ledger,
+# graph constructors).
+#
+# Two runners, for the reason `test-sdk` has two: vitest checks runtime
+# behaviour, and `tsc -p tsconfig.eslint.json` type-checks the tests, which is
+# where the graph builder's compile-time claims live (`tests/graph.test.ts`
+# asserts with `@ts-expect-error` that a path its output schema does not declare,
+# or a closure in an expression slot, fails to compile). The package imports
+# `@agent-harbor/sdk` through its `dist/`, so run `just build-loop-driver` first
+# on a clean checkout (`test-typescript` and CI do).
 test-workflow-sdk:
     yarn workspace @agent-harbor/workflow-sdk run test:run
+    cd packages/workflow-sdk && node ../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.eslint.json
 
 # Run the TaskOrchestrationSDK client tests.
 #

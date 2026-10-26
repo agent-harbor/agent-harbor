@@ -1,0 +1,128 @@
+{
+  "definition": {
+    "body": {
+      "body": {
+        "id": "round",
+        "kind": "sequence",
+        "steps": [
+          {
+            "id": "campaign",
+            "input": {
+              "repository": {
+                "op": "ref",
+                "path": "input.repository"
+              },
+              "round": {
+                "op": "ref",
+                "path": "state.rounds"
+              }
+            },
+            "kind": "workflow",
+            "workflow": {
+              "name": "agents-to-dev",
+              "revision": "rev-1"
+            }
+          },
+          {
+            "id": "divergence",
+            "input": {
+              "repository": {
+                "op": "ref",
+                "path": "input.repository"
+              }
+            },
+            "kind": "observe",
+            "observation": "repository.branch-divergence",
+            "outputSchema": {
+              "properties": {
+                "commitsAhead": {
+                  "type": "integer"
+                },
+                "commitsBehind": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "commitsAhead"
+              ],
+              "type": "object"
+            }
+          }
+        ]
+      },
+      "carried": [
+        {
+          "initial": {
+            "op": "literal",
+            "value": 0
+          },
+          "name": "rounds",
+          "next": {
+            "op": "ref",
+            "path": "state.rounds"
+          }
+        }
+      ],
+      "id": "promote",
+      "kind": "repeatUntil",
+      "maxIterations": 5,
+      "until": {
+        "left": {
+          "op": "ref",
+          "path": "divergence.commitsAhead"
+        },
+        "op": "eq",
+        "right": {
+          "op": "literal",
+          "value": 0
+        }
+      }
+    },
+    "description": "Promote agents to dev until nothing is ahead.",
+    "id": "agents-promotion",
+    "inputSchema": {
+      "properties": {
+        "repository": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repository"
+      ],
+      "type": "object"
+    },
+    "output": {
+      "op": "ref",
+      "path": "divergence.commitsBehind"
+    },
+    "policies": {
+      "resources": {
+        "maxIterations": 10
+      }
+    },
+    "schemaVersion": 1
+  },
+  "description": "The spec's promotion loop: a repeat whose until reads a typed observation, carried state, layout kept apart.",
+  "expect": {
+    "canonical": "{\"body\":{\"body\":{\"id\":\"round\",\"kind\":\"sequence\",\"steps\":[{\"id\":\"campaign\",\"input\":{\"repository\":{\"op\":\"ref\",\"path\":\"input.repository\"},\"round\":{\"op\":\"ref\",\"path\":\"state.rounds\"}},\"kind\":\"workflow\",\"workflow\":{\"name\":\"agents-to-dev\",\"revision\":\"rev-1\"}},{\"id\":\"divergence\",\"input\":{\"repository\":{\"op\":\"ref\",\"path\":\"input.repository\"}},\"kind\":\"observe\",\"observation\":\"repository.branch-divergence\",\"outputSchema\":{\"properties\":{\"commitsAhead\":{\"type\":\"integer\"},\"commitsBehind\":{\"type\":\"integer\"}},\"required\":[\"commitsAhead\"],\"type\":\"object\"}}]},\"carried\":[{\"initial\":{\"op\":\"literal\",\"value\":0},\"name\":\"rounds\",\"next\":{\"op\":\"ref\",\"path\":\"state.rounds\"}}],\"id\":\"promote\",\"kind\":\"repeatUntil\",\"maxIterations\":5,\"until\":{\"left\":{\"op\":\"ref\",\"path\":\"divergence.commitsAhead\"},\"op\":\"eq\",\"right\":{\"op\":\"literal\",\"value\":0}}},\"description\":\"Promote agents to dev until nothing is ahead.\",\"id\":\"agents-promotion\",\"inputSchema\":{\"properties\":{\"repository\":{\"type\":\"string\"}},\"required\":[\"repository\"],\"type\":\"object\"},\"output\":{\"op\":\"ref\",\"path\":\"divergence.commitsBehind\"},\"policies\":{\"resources\":{\"maxIterations\":10}},\"schemaVersion\":1}",
+    "diagnostics": [],
+    "digest": "sha256:a625bb0e59de150d55a446730848b9e121800db741192d0b9feb935fa4c7c7e0",
+    "layoutCanonical": "{\"collapsed\":[\"round\"],\"nodes\":{\"divergence\":{\"x\":120.5,\"y\":40},\"promote\":{\"x\":0,\"y\":0}}}",
+    "layoutDiagnostics": []
+  },
+  "layout": {
+    "collapsed": [
+      "round"
+    ],
+    "nodes": {
+      "divergence": {
+        "x": 120.5,
+        "y": 40
+      },
+      "promote": {
+        "x": 0,
+        "y": 0
+      }
+    }
+  }
+}

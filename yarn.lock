@@ -192,7 +192,7 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@agent-harbor/sdk@workspace:js-libs/sdk":
+"@agent-harbor/sdk@workspace:*, @agent-harbor/sdk@workspace:js-libs/sdk":
   version: 0.0.0-use.local
   resolution: "@agent-harbor/sdk@workspace:js-libs/sdk"
   dependencies:
@@ -267,6 +267,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "@agent-harbor/workflow-sdk@workspace:packages/workflow-sdk"
   dependencies:
+    "@agent-harbor/sdk": "workspace:*"
     "@types/node": "npm:^24.10.1"
     commander: "npm:^13.1.0"
     typescript: "npm:5.9.3"
