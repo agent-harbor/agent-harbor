@@ -575,3 +575,74 @@ test.describe('account limits stream: redirects', () => {
     }
   });
 });
+
+test.describe('account limits stream: stopping', () => {
+  test('stop closes an open stream and schedules no reconnect', async () => {
+    let aborted = false;
+    let fetches = 0;
+    const fetchImpl = (async (_url: string, init: { signal: AbortSignal }) => {
+      fetches += 1;
+      // A stream that stays open, as the daemon's does between events.
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          init.signal.addEventListener('abort', () => {
+            aborted = true;
+            controller.error(new DOMException('aborted', 'AbortError'));
+          });
+        },
+      });
+      return new Response(body, { status: 200 });
+    }) as unknown as typeof fetch;
+    const retries: number[] = [];
+    const warnings: string[] = [];
+    const feed = new AccountLimitsEventFeed(() => undefined, {
+      fetchImpl,
+      setTimeoutImpl: ((_fn: () => void, ms: number) => {
+        retries.push(ms);
+        return 1;
+      }) as unknown as typeof setTimeout,
+      clearTimeoutImpl: (() => undefined) as unknown as typeof clearTimeout,
+      logger: { warn: (...args: unknown[]) => warnings.push(args.join(' ')) },
+    });
+    feed.start({ url: 'http://127.0.0.1:4411/', token: 'invented-open-token' });
+    await expect.poll(() => fetches).toBe(1);
+    feed.stop();
+    expect(feed.isRunning()).toBe(false);
+    expect(aborted).toBe(true);
+    // Let the aborted read settle: it neither reconnects nor warns.
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(retries).toEqual([]);
+    expect(warnings).toEqual([]);
+    expect(fetches).toBe(1);
+  });
+
+  test('stop cancels a pending reconnect', async () => {
+    let fetches = 0;
+    const fetchImpl = (async () => {
+      fetches += 1;
+      return new Response('', { status: 503 });
+    }) as unknown as typeof fetch;
+    const TIMER = 42;
+    const cleared: unknown[] = [];
+    let pending: (() => void) | null = null;
+    const feed = new AccountLimitsEventFeed(() => undefined, {
+      fetchImpl,
+      setTimeoutImpl: ((fn: () => void) => {
+        pending = fn;
+        return TIMER;
+      }) as unknown as typeof setTimeout,
+      clearTimeoutImpl: ((handle: unknown) => {
+        cleared.push(handle);
+      }) as unknown as typeof clearTimeout,
+      logger: { warn: () => undefined },
+    });
+    feed.start({ url: 'http://127.0.0.1:4411/', token: 'invented-pending-token' });
+    await expect.poll(() => pending !== null).toBe(true);
+    feed.stop();
+    expect(cleared).toEqual([TIMER]);
+    // Even a timer that fired anyway does not reopen the stream.
+    (pending as unknown as () => void)();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(fetches).toBe(1);
+  });
+});
