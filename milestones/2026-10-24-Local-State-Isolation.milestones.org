@@ -34,6 +34,12 @@
   =issues/2026-10-12-a-newer-ah-migrates-the-shared-database-and-locks-out-the-installed-release.org=,
   =issues/2026-10-24-account-selection-runs-blind-when-the-daemon-database-cannot-be-opened.org=,
   and the operator's reviews of 2026-10-25.
+  2026-10-26, it happened again: on a fleet CI host, a dev build of the unpushed
+  branch =enabled-practices= migrated the release =daemon.sqlite= with a
+  version that =agents= uses for another migration. The fleet pin now
+  registers no session
+  (=issues/2026-10-26-a-dev-build-of-an-unpushed-branch-migrated-a-fleet-hosts-release-database-with-a-colliding-version.org=;
+  evidence for DBISO-AREQ2 and DBISO-AREQ10).
 
   Campaign constraint (operator, 2026-10-25): this campaign keeps the current
   database file names, =daemon.sqlite= and =state.db=, at every location, and
@@ -210,6 +216,11 @@
     - test_name: classification_table_matches_spec
       file: crates/ah-db-migrations/tests/classification.rs
       description: One fixture per class, including a retired genesis row with each recognized checksum and with an unlisted one, a retired genesis row followed by unknown migrations and by a failed row, and an empty tracking table without product tables (all =retired=); a newer-genesis row, a lowest row that is no known genesis, and the current genesis version with another checksum (all =unrecognized=); chain-era markers; a current-genesis store without a stamp; stamps of another channel, checkout and store; and an =ahead= store
+      status: pending
+    - test_name: same_version_collision_classifies_as_unrecognized
+      file: crates/ah-db-migrations/tests/classification.rs
+      description: A current-genesis store whose applied version V is in the build's set with a different checksum, because another branch used V for another migration (the 2026-10-26 shape: =20261025000100_session_prompt_snapshots= applied, =20261025000100_imported_sessions_recording_generation= embedded), classifies as =unrecognized= with V tagged =modified=. The rendered refusal banner names the store, its absolute path and V, and both migration names (the recorded row's description and the embedded file's), as Local-State-Messages.md § Refusal banner specifies for a =modified= line. The store's bytes are unchanged.
+      negative_control: The same store with the build's own checksum at V classifies as =current=
       status: pending
     - test_name: unrecognized_store_is_never_written
       file: crates/ah-local-db/tests/unavailable_store.rs
@@ -430,7 +441,7 @@
 *** Verification
     - test_name: e2e_dev_and_release_builds_share_a_machine
       file: tests/e2e-tests/local-state-isolation/tests/dev_and_release.rs
-      description: The release binary creates sessions; the dev binary (with an extra migration, run from a directory outside any checkout, with =AH_HOME= and =AH_DAEMON_DB_PATH= unset, and once more as an agent launched by =ah agent start=) runs session list, credentials status and a launch; every file under the release roots, the release credential store included, is byte-identical afterwards and the release daemon starts and lists its sessions
+      description: The release binary creates sessions; the dev binary (with an extra migration whose version is also one of the release binary's migrations under another name, the 2026-10-26 collision; run from a directory outside any git worktree, with =AH_DEV_MODE=, =AH_HOME= and =AH_DAEMON_DB_PATH= unset, and once more as an agent launched by =ah agent start=) runs session list, credentials status and a launch; every file under the release roots, the release credential store included, is byte-identical afterwards and the release daemon starts and lists its sessions
       negative_control: The same dev run with =AH_SHARE_RELEASE_STATE=1= finds the release daemon database unavailable (pending migration) and still leaves the release files unchanged
       status: pending
     - test_name: e2e_fresh_database_created_concurrently
@@ -492,6 +503,11 @@
     - test_name: tracking_table_name_is_unchanged_by_flatten
       file: crates/ah-db-migrations/tests/runner.rs
       description: A database created by the post-flatten runner has =ah_schema_migrations= and no =_sqlx_migrations=; the pre-flatten runner's classification of it is its current generation, not legacy
+      status: pending
+    - test_name: pre_flatten_store_with_colliding_version_is_reset_not_refused
+      file: crates/ah-local-db/tests/lineage_reset.rs
+      description: A fixture database of genesis =20260921000001= with sessions, whose row at =20261025000100= is another branch's migration (=session_prompt_snapshots=, with its own table and checksum) instead of the one the retired chain embeds, is opened by a post-flatten build with the real =retired_geneses.toml=. It classifies as =retired=, not =unrecognized=, and is reset at the same path: the quarantine holds the original byte-identical, the sessions are imported, and the foreign table is reported as not in this schema
+      falsifying_mutation: Classify a retired-genesis store by its later rows before its genesis row; the fixture classifies as =unrecognized= and the test fails
       status: pending
     - test_name: affected fleet hosts recovered their session history
       file: none (fleet check, process step)
