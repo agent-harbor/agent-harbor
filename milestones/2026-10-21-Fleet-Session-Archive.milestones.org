@@ -4629,6 +4629,18 @@ reproduced on a clean origin/agents e10ebaef6 worktree (same 2 failures, the
 =path_refused= dead letter in the hub log); not a duplicate; pushed in its
 own commit (9900ab73d).
 
+After the rebase onto 46f229453, the first rerun of
+=an_enrolled_executor_resumes_an_archived_session= failed: the client saw
+=completed= without the outcome labels. The continuation's uploaded
+recording carries the run's own status events, so its status can turn
+terminal before the hub records the executor's answer; the client stopped
+at the first terminal status. It now reads on, for up to 30 s, until the
+exit code or refusal code is recorded, and fails on a nonzero exit code
+or an error code even when the status says =completed=
+(=a_terminal_continuation_is_read_until_its_outcome_is_recorded=). Rerun
+afterwards: =archived_resume_on_executor= 2/2 three times,
+=session_resume_archived= 9/9, the module's unit tests 6/6.
+
 FSA7 stays completed: every deliverable is built and the four verification
 entries pass after the review.
 
