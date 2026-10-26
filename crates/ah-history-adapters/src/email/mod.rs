@@ -16,7 +16,10 @@
 //! - **attachments** keep their name and type, and the text of text
 //!   attachments ([`crate::attachments`]);
 //! - **roles**: the account's own address is `self`; an `Auto-Submitted`
-//!   message other than `no` (RFC 3834) is a `bot`.
+//!   message other than `no` (RFC 3834) is a `bot`;
+//! - **an unreadable message** (too large, not a message) is skipped with a
+//!   warning rather than failing its page ([`readable`]), so one message
+//!   anyone can send cannot stop the account's sync.
 //!
 //! [`threads_of`] groups parsed messages into conversations; the store merges
 //! a thread written again, so a reply fetched in a later page joins its
@@ -190,6 +193,37 @@ pub fn parse_mail(
         attachments,
         automatic,
     })
+}
+
+/// One message read and parsed, or `None` when the message itself cannot be
+/// read (larger than [`MAX_MESSAGE_BYTES`] or the response bound, not a
+/// message): such a message is skipped, with a warning naming its provider
+/// id, because no retry makes it readable, and failing the page would stop
+/// the account's sync at it for good (anyone can send a mailbox an oversized
+/// or broken message). Every other failure (authentication, throttling, the
+/// transport) is returned and ends the page.
+///
+/// # Errors
+///
+/// The failures that are not the message's own.
+pub(crate) fn readable(
+    platform: &'static str,
+    provider_id: &str,
+    parsed: Result<ParsedMail, AdapterError>,
+) -> Result<Option<ParsedMail>, AdapterError> {
+    match parsed {
+        Ok(mail) => Ok(Some(mail)),
+        Err(error @ AdapterError::Malformed { .. }) => {
+            tracing::warn!(
+                platform,
+                message = provider_id,
+                %error,
+                "history adapter skipped a message it cannot read"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// A subject without its reply and forward prefixes, for a thread's title.

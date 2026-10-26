@@ -18,7 +18,8 @@
 //! endpoint must be https, or a loopback host.
 //!
 //! **Position.** A page is one page of the thread list. When the list ends,
-//! the final position names the newest message time seen, and the next pass
+//! the final position names the newest receive time seen (Gmail's `internalDate`,
+//! never a message's own `Date` header, which its sender writes), and the next pass
 //! lists only threads with a message after it (`q=after:<unix time>`),
 //! reading each such thread whole (the store merges it).
 //!
@@ -32,7 +33,7 @@ use ah_local_db::history::{AdapterPage, HistoryAdapter, SyncAccount};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-use super::{ParsedMail, parse_mail, threads_of};
+use super::{ParsedMail, parse_mail, readable, threads_of};
 use crate::error::AdapterError;
 use crate::http::{ApiClient, Secret, Sleeper};
 use crate::model::{decode_position, encode_position, instant_of};
@@ -284,14 +285,24 @@ impl<A: GmailApi> GmailAdapter<A> {
         let mut mails: Vec<(String, ParsedMail)> = Vec::new();
         for thread in &list.threads {
             for message in self.api.thread_messages(thread).await? {
-                let raw = self.api.raw_message(&message.id).await?;
                 let received = message
                     .internal_date
                     .as_deref()
                     .and_then(|ms| ms.parse::<i64>().ok())
                     .and_then(|ms| instant_of(ms.div_euclid(1000), 0));
-                let mail = parse_mail(PLATFORM, &raw, &message.id, received)?;
-                let seen = mail.at.timestamp();
+                let parsed = match self.api.raw_message(&message.id).await {
+                    Ok(raw) => parse_mail(PLATFORM, &raw, &message.id, received),
+                    Err(error) => Err(error),
+                };
+                let Some(mail) = readable(PLATFORM, &message.id, parsed)? else {
+                    continue;
+                };
+                // The incremental mark is Gmail's own receive time
+                // (`internalDate`, which `after:` compares), never the
+                // message's `Date` header: the sender writes that, and a date
+                // in the future would make every later pass ask only for mail
+                // after it. Never later than now, whatever the server says.
+                let seen = received.unwrap_or(mail.at).min(chrono::Utc::now()).timestamp();
                 if position.newest_seen.is_none_or(|newest| seen > newest) {
                     position.newest_seen = Some(seen);
                 }

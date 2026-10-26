@@ -32,7 +32,7 @@ use ah_local_db::history::{AdapterPage, HistoryAdapter, SyncAccount};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::{ParsedMail, parse_mail, threads_of};
+use super::{ParsedMail, parse_mail, readable, threads_of};
 use crate::error::AdapterError;
 use crate::http::{ApiClient, Secret, Sleeper};
 use crate::model::{decode_position, encode_position};
@@ -282,13 +282,21 @@ impl<A: OutlookApi> OutlookAdapter<A> {
         let listing = self.api.messages(position.after, position.next_link.as_deref()).await?;
         let mut mails: Vec<(String, ParsedMail)> = Vec::new();
         for message in &listing.messages {
-            let raw = self.api.mime(&message.id).await?;
-            let mail = parse_mail(PLATFORM, &raw, &message.id, message.received)?;
+            // Graph's receive time marks the pass even for a message that is
+            // then skipped as unreadable, so the next pass does not list it
+            // again.
             if let Some(received) = message.received {
                 if position.newest_seen.is_none_or(|newest| received > newest) {
                     position.newest_seen = Some(received);
                 }
             }
+            let parsed = match self.api.mime(&message.id).await {
+                Ok(raw) => parse_mail(PLATFORM, &raw, &message.id, message.received),
+                Err(error) => Err(error),
+            };
+            let Some(mail) = readable(PLATFORM, &message.id, parsed)? else {
+                continue;
+            };
             let key = message.conversation_id.clone().unwrap_or_else(|| mail.thread.clone());
             mails.push((key, mail));
         }

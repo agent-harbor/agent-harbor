@@ -624,3 +624,123 @@ async fn the_real_outlook_client_speaks_graph() {
     let error = OutlookAdapter::connect(api, None).await.expect_err("401");
     assert!(matches!(error, AdapterError::Auth { .. }), "{error}");
 }
+
+/// A message's `Date` header is its sender's: one dated far in the future
+/// must not become the incremental mark, or every later pass would ask Gmail
+/// only for mail after that date and the mailbox would never sync again. The
+/// mark is Gmail's receive time (`internalDate`), so the next pass still
+/// lists a thread that arrives later.
+#[tokio::test]
+async fn a_future_dated_message_does_not_stop_incremental_gmail_syncs() {
+    let spoofed = mail(
+        "far-future@mail.example",
+        None,
+        "Fixture Spammer <spam@mail.example>",
+        "Fri, 01 Jan 2100 00:00:00 +0000",
+        "A message dated far ahead.",
+    );
+    let later = mail(
+        "later@mail.example",
+        None,
+        "Fixture Ada <ada@mail.example>",
+        "Tue, 20 Oct 2026 12:00:00 +0000",
+        "Arrived after the first pass.",
+    );
+    let fixture = StoreFixture::new();
+    let store = fixture.open().await;
+    let first = GmailAdapter::connect(
+        MockGmailApi::new(SELF).with_message("t-spoofed", "m1", 1_792_483_200, &spoofed),
+        Some(SELF),
+    )
+    .await
+    .expect("connect");
+    assert!(sync_adapter(&store, &first, 10).await.expect("first pass").complete);
+    store.reopen_sync_cursor(EMAIL_SOURCE, first.partition()).await.expect("reopen");
+    let second = GmailAdapter::connect(
+        MockGmailApi::new(SELF)
+            .with_message("t-spoofed", "m1", 1_792_483_200, &spoofed)
+            .with_message("t-later", "m2", 1_792_497_600, &later),
+        Some(SELF),
+    )
+    .await
+    .expect("connect");
+    assert!(sync_adapter(&store, &second, 10).await.expect("second pass").complete);
+    let queries: Vec<Option<String>> = second
+        .api()
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            GmailCall::Threads { query, .. } => Some(query),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(queries, [Some("after:1792483200".to_string())]);
+    let all = transcripts(&store, &every_source()).await;
+    assert_eq!(find(&all, "t-later").messages.len(), 1);
+}
+
+/// One message that cannot be read (here not a message at all; in the wild
+/// one larger than the bounds) is skipped, not fatal: the page and the sync
+/// go on and every other message lands, on Gmail, Outlook and IMAP alike.
+/// Failing the page would stop the account's sync at that message for good,
+/// and anyone can send a mailbox such a message.
+#[tokio::test]
+async fn an_unreadable_message_is_skipped_not_fatal() {
+    use ah_history_adapters::doubles::outlook::MockOutlookApi;
+    use ah_history_adapters::email::outlook::OutlookAdapter;
+    let good = mail(
+        "good@mail.example",
+        None,
+        "Fixture Ada <ada@mail.example>",
+        "Tue, 20 Oct 2026 10:00:00 +0000",
+        "The readable heron note.",
+    );
+    let fixture = StoreFixture::new();
+    let store = fixture.open().await;
+
+    let gmail = GmailAdapter::connect(
+        MockGmailApi::new(SELF)
+            .with_per_page(5)
+            .with_message("t-broken", "m-broken", 1_792_483_200, "")
+            .with_message("t-good", "m-good", 1_792_490_400, &good),
+        Some(SELF),
+    )
+    .await
+    .expect("connect");
+    assert!(sync_adapter(&store, &gmail, 10).await.expect("gmail sync").complete);
+
+    let outlook = OutlookAdapter::connect(
+        MockOutlookApi::new("00000000-0000-4000-8000-00000000f1c5", SELF)
+            .with_per_page(5)
+            .with_message("AAMk-broken", "conv-broken", at(1_792_483_200), "")
+            .with_message("AAMk-good", "conv-good", at(1_792_490_400), &good),
+        Some(SELF),
+    )
+    .await
+    .expect("connect");
+    assert!(sync_adapter(&store, &outlook, 10).await.expect("outlook sync").complete);
+
+    let imap = ImapAdapter::new(
+        MockImapApi::new().with_message("INBOX", 3, "").with_message("INBOX", 4, &good),
+        &imap_server(),
+        None,
+    )
+    .expect("adapter");
+    assert!(sync_adapter(&store, &imap, 10).await.expect("imap sync").complete);
+
+    for (partition_name, conversation) in [
+        ("gmail:fixture.self@mail.example", "t-good"),
+        ("outlook:00000000-0000-4000-8000-00000000f1c5", "conv-good"),
+        ("imap:fixture.self@mail.example", "good@mail.example"),
+    ] {
+        let all = transcripts(&store, &partition(partition_name)).await;
+        assert_eq!(all.len(), 1, "{partition_name}: only the readable thread");
+        assert!(
+            find(&all, conversation).messages[0]
+                .message
+                .body
+                .contains("readable heron note"),
+            "{partition_name}"
+        );
+    }
+}

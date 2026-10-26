@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 use tokio_util::compat::TokioAsyncReadCompatExt as _;
 
-use super::{ParsedMail, parse_mail, threads_of};
+use super::{ParsedMail, parse_mail, readable, threads_of};
 use crate::error::{AdapterError, scrub};
 use crate::http::Secret;
 use crate::model::{decode_position, encode_position};
@@ -384,7 +384,14 @@ impl<A: ImapApi> ImapAdapter<A> {
             }
             for (uid, raw) in self.api.fetch(&batch).await? {
                 let fallback = format!("{mailbox}/{}/{uid}", state.uid_validity);
-                let mail = parse_mail(PLATFORM, &raw, &fallback, None)?;
+                let Some(mail) = readable(
+                    PLATFORM,
+                    &fallback,
+                    parse_mail(PLATFORM, &raw, &fallback, None),
+                )?
+                else {
+                    continue;
+                };
                 mails.push((mail.thread.clone(), mail));
             }
             if let Some(last) = batch.last() {
