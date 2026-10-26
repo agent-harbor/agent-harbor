@@ -15,7 +15,8 @@
 #   soft_secret_refs  cached soft credentials consumed as-is by a warm start:
 #                     `*-setup-token` (LongLivedIssuedToken), `*-api-key` /
 #                     `*-xai-key` / `*-pat` (StaticKey), `*-consumer-lineage`
-#                     (RotatingToken, synced only on explicit opt-in) and
+#                     (RotatingToken, never synced: minted on the
+#                     target executor only, with explicit opt-in) and
 #                     `*-browser-session` / `*-session` (SessionBundle
 #                     storageState). Tier 2a (`AH_LIVE_SOFT_CRED_TESTS=1`)
 #                     decrypts ONLY these, onto a runner with no hard
@@ -56,10 +57,11 @@ hard_secret_refs = ["claude-email-channel"]
 id = "codex"
 provider = "openai"
 login_class = "password"
-# The consumer lineage rotates its refresh token: Tier 2a syncs it only with
-# AH_LIVE_SOFT_CRED_INCLUDE_ROTATING=1, which seals it with `ah credentials mint`
-# on the source (the mint opt-in; `push --include-rotating` alone refuses a
-# rotating login without an LLM proxy host to hand it to, decision Q50).
+# The consumer lineage rotates its refresh token: Tier 2a uses it only with
+# AH_LIVE_SOFT_CRED_INCLUDE_ROTATING=1, and then mints it on the target executor
+# alone (`ah credentials mint --from-stdin`), its single holder; it never crosses
+# the relay (a rotating login is never sealed for every device, decisions Q50,
+# Q59). It must be a lineage no other machine uses or refreshes.
 soft_secret_refs = ["codex-consumer-lineage", "chatgpt-browser-session"]
 hard_secret_refs = ["codex-password", "codex-totp-seed"]
 

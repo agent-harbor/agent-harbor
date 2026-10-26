@@ -34,12 +34,15 @@
 > vault device by `device enroll`, `push --include-rotating` never seals a
 > rotating login for every device, an agy or Gemini CLI login pushed from
 > another device carries its OAuth client, and the Linux packages link the
-> Secret Service for proxy CA keys. ✓ Goose's API-key providers and its ChatGPT
-> and SuperGrok logins (held), Qwen Code's API keys and Copilot CLI's GitHub tokens
-> are served, and the Antigravity GUI is
-> refused in remote mode (decisions Q53-Q57, gap G9; Goose's Gemini and Copilot
-> providers stay open). Every decision is indexed in
-> [§ Decisions](#decisions).
+> Secret Service for proxy CA keys. ✓ No rotating login is sealed for every
+> device on any store, by `add`, `mint`, `push` or `sync`, and copies sealed
+> before are never uploaded or materialized again; `share` refuses one
+> (decisions Q59-Q61, gap G15).
+> ✓ Goose's API-key providers and its ChatGPT and SuperGrok logins (held), Qwen
+> Code's API keys and Copilot CLI's GitHub tokens are served, and the
+> Antigravity GUI is refused in remote mode (decisions Q53-Q57, gap G9;
+> Goose's Gemini and Copilot providers stay open). Every decision is indexed
+> in [§ Decisions](#decisions).
 
 ## Overview
 
@@ -344,6 +347,9 @@ in the file named.
 | Q56 | Remote mode refuses the Antigravity GUI; `agy` serves the same login                                                              | [Goose, Qwen, Copilot § Decisions](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#decisions)             |
 | Q57 | Goose's ChatGPT and SuperGrok logins join the Codex and grok families; Goose runs on a placeholder `tokens.json`                  | [Goose, Qwen, Copilot § Decisions](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#decisions)             |
 | Q58 | agy reads its login from its `--app_data_dir`; the placeholder is written to every app data directory the arguments name          | [Google logins § Decisions](Remote-LLM-Proxy-Google-Logins.md#decisions)                         |
+| Q59 | No rotating login is sealed for every device, on any store; `add`/`mint` keep it local, the handover is its only movement         | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q60 | Rotating logins sealed for every device before Q59 are inert: never uploaded again, never materialized                            | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q61 | `ah credentials share` refuses a rotating login; a team-shared copy of one is never uploaded                                      | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
 
 ## Open Questions
 
@@ -466,6 +472,11 @@ separate network namespaces, decision Q16):
   so and served once `pull` records it
   ([Custody § Verification](Remote-LLM-Proxy-Held-Login-Custody.md#verification),
   [Google logins § Verification](Remote-LLM-Proxy-Google-Logins.md#verification)).
+- No rotating login is distributed (Q59, Q60): `push` and `sync` on the
+  proxy's store upload no copy of its Codex and grok logins, `add` and
+  `mint` on a device keep the login there, and a copy an older release
+  uploaded is never materialized or uploaded again, and `share` refuses one
+  ([Custody § Verification](Remote-LLM-Proxy-Held-Login-Custody.md#verification)).
 - Gemini CLI's Google login is served and refreshed the same way, its
   token-info check and placeholder refresh answered by the proxy; a Gemini
   API key is presented on the Gemini API only; the real Gemini CLI completes

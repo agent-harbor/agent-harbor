@@ -38,7 +38,10 @@ ah credentials mint [OPTIONS]
 DESCRIPTION
   Mint a provider soft credential through the provider's own login or an already-minted
   token file/stdin, store it in the local credential registry, and — when a local vault
-  is initialized — seal it as an `ah-registry-credential/v1` object for `push`/`sync`.
+  is initialized — seal it as an `ah-registry-credential/v1` object for `push`/`sync`. A
+  rotating credential (a `codex login` ChatGPT login) is never sealed for every device (Q59):
+  it stays on this device, and stderr says so; on the LLM proxy's own credential store it is
+  taken into custody, as `add` and `import` take it there.
   `claude` runs `claude setup-token` (`LongLivedIssuedToken`); `codex` runs `codex login`
   and `gemini` runs the Gemini CLI OAuth flow, each in an isolated temporary HOME.
   The only encrypted copy is the vault object; a mint never writes the legacy `.enc` envelope. With no
@@ -348,12 +351,14 @@ ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode|amp|goose|qw
 DESCRIPTION
   `add` launches agent-specific acquisition in an isolated temp HOME, extracts credentials,
   writes a registry entry, and marks status active/expired based on extraction metadata.
-  On a device with a vault it then seals the entry for `push`/`sync`, whatever its kind:
-  adding a login for Agent Harbor is the opt-in into sync. A login whose payload carries a
-  refresh token anywhere, from a provider whose refresh tokens rotate (Codex, Claude, `grok
-  login`), is recorded with `credential_kind` `rotating-token`, as `import` records it, and
-  when it is sealed `add` prints the concurrent-use warning, because the next plain `push`
-  uploads it without one. Other payloads (an API key such as `XAI_API_KEY`, or a Google
+  On a device with a vault it then seals a shareable entry for `push`/`sync`. A login whose
+  payload carries a refresh token anywhere, from a provider whose refresh tokens rotate (Codex,
+  Claude, `grok login`), is recorded with `credential_kind` `rotating-token`, as `import`
+  records it, and is **never sealed for every device** (Q59): it is stored on this device
+  only, `--json` reports `vault_object: null`, and `add` prints a note saying so plus the
+  concurrent-use warning. `push --include-rotating` hands it over to the LLM proxy host; on the
+  proxy's own store `add` takes custody of it instead. `ah credentials mint` follows the same
+  rule for a rotating credential (`--provider codex`). Other payloads (an API key such as `XAI_API_KEY`, or a Google
   login from `agy` or `gemini`, whose refresh token does not rotate) keep an unrecorded kind
   and print no warning.
 
@@ -1048,7 +1053,13 @@ ah credentials share <ACCOUNT> --team <TEAM> [--refresher <MEMBER>] [--server <S
 ah credentials unshare <ACCOUNT> --team <TEAM>
 
 DESCRIPTION
-  Share credentials with teams under authorized-refresher provenance.
+  Share credentials with teams under authorized-refresher provenance. A single-holder
+  (rotating) login (a Codex ChatGPT, `grok login`, Claude Code claude.ai or Amp OAuth
+  login, an OpenCode OAuth entry, any login recorded `rotating-token`) is refused with
+  `single_holder_login_not_distributed` and a non-zero exit, before anything is sealed:
+  every member would hold the same refresh token, and the agent each member runs refreshes
+  it (Remote-LLM-Proxy Q61). A team-shared copy of one shared before Q61 is never uploaded
+  by `push` or `sync` (it is listed under `withheld`).
 ```
 
 ### ah credentials sync / push / pull
@@ -1093,11 +1104,16 @@ DESCRIPTION
   `--include-rotating`. Enrolled hard factors (`ah credentials 2fa`) travel as
   `acct/<account>/2fa-<label>` objects; they need the passphrase (`--passphrase`,
   `AH_VAULT_PASSPHRASE`) because the factor store is encrypted under it, and a `local_only` factor is
-  never exported. Rotating OAuth tokens
-  (`RotatingToken`) are sealed only when opted in (`mint`/`add` on a device with a
-  vault) and emit a concurrent-use warning when sealed by `mint`, `add` or `push`.
-  `import` never opts in: an imported login that carries a rotating refresh token is kept
-  out of the vault (see `ah credentials add / import`). `--include-rotating` never seals
+  never exported. Rotating OAuth tokens (`RotatingToken`, and every single-holder login: a
+  held login shape, an OpenCode OAuth entry other than Copilot's) are **never sealed for
+  every device** by `mint`, `add`, `import`, `push` or `sync`, on any store, the LLM proxy's
+  own included (Q59); `push` skips one ("kept on this device"), and `mint`, `add` and
+  `import` on the proxy's store take custody of a holdable one. A copy sealed for every device
+  before Q59 is never uploaded again (it is listed under `withheld` in the JSON report; with
+  a locked vault every object that may be an agent login is withheld, since its kind is known
+  only once opened, while browser profiles and factors still travel)
+  and never materialized by `pull` (`refused`, `single_holder_login_not_distributed`, Q60);
+  a plain `push` hands it over to the LLM proxy host when there is one. `--include-rotating` never seals
   one for every device: it hands it over to the LLM proxy host (below), and where there is
   no such host of this vault, or the proxy cannot hold the login, it refuses it (`refused`,
   `rotating_login_has_no_custodian`; nothing is sealed or uploaded; the exit status is that
@@ -1112,8 +1128,8 @@ DESCRIPTION
 
   - `push` never uploads a held or retired account. When the server's proxy registration
     (`GET /api/v1/llm-proxy/registration`) names a proxy store of this device's vault, `push`
-    hands each Codex ChatGPT and Grok OIDC login it would seal (`--include-rotating`, or an
-    account already opted into sync) over to that store instead: it refuses while an Agent
+    hands each Codex ChatGPT and Grok OIDC login over to that store (`--include-rotating`, or
+    an account with a copy sealed for every device before Q59): it refuses while an Agent
     Harbor session uses the account, retires the local copies (a native file only after a
     per-file terminal confirmation; otherwise nothing is changed or uploaded and the command
     exits non-zero), and uploads a handover object `handover_<DEVICE_ID>_<object id>` that
@@ -1135,7 +1151,7 @@ OPTIONS
   --status                     Show local vs remote object versions without transferring (`sync` only)
   --dry-run                    Preview sync/push/pull actions without mutating state
   --passphrase <P>             Passphrase for vault unlock (flag -> AH_VAULT_PASSPHRASE -> OS keystore -> prompt)
-  --include-rotating           Hand rotating OAuth logins that were never opted into sync over to the LLM proxy host; refused (never sealed for every device) without one (`sync`, `push`)
+  --include-rotating           Hand rotating OAuth logins over to the LLM proxy host; refused (never sealed for every device) without one (`sync`, `push`)
 ```
 
 ### ah credentials 2fa

@@ -559,13 +559,13 @@ device (or the same one) would write the account back. So `ah credentials remove
 
 ### Sync Policy by Credential Tier
 
-| Credential / Factor Kind                               | Tier      | Default Sync Behavior                 | Rationale & Invariants                                                                                                                                                                                                                                                                                |
-| ------------------------------------------------------ | --------- | ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `LongLivedIssuedToken`, `StaticKey`                    | Soft      | **Synced by default**                 | Stateless across machines; gives every executor immediate warm CLI launch with no refresh-token rotation conflict.                                                                                                                                                                                    |
-| `BrowserSession` (`SessionBundle`, `Migratable`)       | Soft      | **Synced by default**                 | Portable cookies + `localStorage` + `IndexedDB` + `Fingerprint` ([Browser-Session-Migration.md](Browser-Session-Migration.md)); warms target browser profiles so web/chat sessions start without a login ceremony.                                                                                    |
-| `RotatingToken` (Codex `auth.json`, Claude/Grok OAuth) | Soft      | **Opt-in (`--include-rotating`)**     | Synced when minted/added on a vault-enrolled device; never by `import` (below). `push --include-rotating` hands one over to the LLM proxy host and never seals it for every device (Q50). `mint`/`push` print `rotating_credential_warning` (single-executor use); `add` prints it when it seals one. |
-| `Totp`, `SoftTokenCredential`, `InboundAddress`        | Soft/Hard | **Synced by default (when enrolled)** | Hard renewal factors (`SecretTier::TwoFactor`) enabling any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                                                                                                               |
-| `BrowserSession` (`SessionBundle`, `DeviceBound`)      | Soft      | **Structurally excluded (refused)**   | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                                                                                                       |
+| Credential / Factor Kind                               | Tier      | Default Sync Behavior                    | Rationale & Invariants                                                                                                                                                                                                                                                |
+| ------------------------------------------------------ | --------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LongLivedIssuedToken`, `StaticKey`                    | Soft      | **Synced by default**                    | Stateless across machines; gives every executor immediate warm CLI launch with no refresh-token rotation conflict.                                                                                                                                                    |
+| `BrowserSession` (`SessionBundle`, `Migratable`)       | Soft      | **Synced by default**                    | Portable cookies + `localStorage` + `IndexedDB` + `Fingerprint` ([Browser-Session-Migration.md](Browser-Session-Migration.md)); warms target browser profiles so web/chat sessions start without a login ceremony.                                                    |
+| `RotatingToken` (Codex `auth.json`, Claude/Grok OAuth) | Soft      | **Handover only** (`--include-rotating`) | Never sealed for every device, whether imported, minted or added (Q59, below). `push --include-rotating` hands one over to the LLM proxy host and refuses it without one (Q50). `mint`, `add` and `import` print `rotating_credential_warning` (single-executor use). |
+| `Totp`, `SoftTokenCredential`, `InboundAddress`        | Soft/Hard | **Synced by default (when enrolled)**    | Hard renewal factors (`SecretTier::TwoFactor`) enabling any authorized executor to re-authenticate and mint a fresh soft credential unattended when the active soft credential expires.                                                                               |
+| `BrowserSession` (`SessionBundle`, `DeviceBound`)      | Soft      | **Structurally excluded (refused)**      | Bound to the source device's TPM (DBSC, e.g., Google/Gemini); cannot authenticate on another host and is refused with a recorded `DroppedItem`.                                                                                                                       |
 
 **Enforcement and reporting (M21, ✓).** The table is enforced in code
 ([`sync_policy.rs`](../crates/ah-cli/src/credentials/sync_policy.rs),
@@ -589,9 +589,8 @@ device (or the same one) would write the account back. So `ah credentials remove
   refusal records the dropped items (`kind`, cookie name or origin, reason; never a value; at most
   20, then a summary item) and is reported as `refused`, not `skipped`: it is the policy working,
   so it does not make `push` exit non-zero.
-- **Rotating tokens** keep the opt-in described above; every skip names its reason, and the
-  concurrent-use warning is printed by `mint` / `add` when they seal, by `push` when it newly seals
-  one (`--include-rotating`), and by `pull` when it materializes one.
+- **Rotating tokens** are never sealed for every device (Q59, below); every skip and refusal
+  names its reason, and `mint`, `add` and `import` print the concurrent-use warning.
 - **Enrolled hard factors sync by default** (`ah credentials 2fa add-totp|add-passkey`): each
   factor of an account is sealed as its own `ah-factor-credential/v1` object
   `acct/<account>/2fa-<label>` carrying the factor's metadata and its decrypted secret (a TOTP
@@ -654,8 +653,8 @@ executor", so an import is never an implicit opt-in:
   device. The import prints `rotating_credential_warning` and a note that the account stays
   on this device unless `ah credentials push --include-rotating` hands it over to the LLM
   proxy host of the vault.
-- `push` (and `sync --push`) without `--include-rotating` skips it with "rotating OAuth
-  credential not yet opted into sync", because it has no vault object. With
+- `push` (and `sync --push`) without `--include-rotating` skips it with "rotating login
+  kept on this device". With
   `--include-rotating` it is handed over to the LLM proxy host when the server's proxy
   registration names one of this vault and the proxy can hold it; otherwise it is refused
   (`refused`, `rotating_login_has_no_custodian`): nothing is sealed or uploaded, because a
@@ -666,25 +665,35 @@ executor", so an import is never an implicit opt-in:
 - Other imported payloads keep an unrecorded kind and are sealed at import as before.
 
 **Minting or adding a rotating login (✓).** `mint` and `add` acquire a credential for Agent
-Harbor, which on a vault-enrolled device is the opt-in. A minted long-lived token (Claude
-`setup-token`, `long-lived-issued-token`) is sealed at mint and synced by default. A rotating
-credential produced by `mint` (for example `codex login`) or by `add` is sealed at once on a
-vault-enrolled device, so the next plain `push` uploads it:
+Harbor. A minted long-lived token (Claude `setup-token`, `long-lived-issued-token`) and every
+other shareable login are sealed at once on a vault-enrolled device and synced by default. A
+rotating credential produced by `mint` (for example `codex login`) or by `add` is **never
+sealed for every device**, on any store (decision Q59 of
+[Remote-LLM-Proxy.md](Remote-LLM-Proxy.md#decisions)): it stays on the device that signed in,
+exactly like an import, because every object sealed under the UMK can be opened by every
+device of the vault, and two holders of one rotating refresh token invalidate each other.
 
 - `add` classifies the acquired payload exactly as `import` does (`classify_deep`) and records
   `credential_kind = rotating-token` (or `browser-session`); other payloads keep an
-  unrecorded kind. The kind travels in the sealed envelope, so a pulling device treats the
-  account as executor-scoped too.
-- `mint` prints `rotating_credential_warning` for a rotating credential; `add` prints it
-  when the seal succeeds. That warning is the user's only notice: the following `push` finds
-  the object unchanged and reports it under "unchanged", without a warning.
-- On a device with no vault (or a vault that could not be unlocked), nothing is sealed. The
-  next `push` then treats the account like an import: it is skipped, and
-  `--include-rotating` only hands it over to the LLM proxy host (refusing it without one, Q50).
-- With a vault and no LLM proxy host of the vault, the sealed object is uploaded by the next
-  plain `push` and materialized by every device's `pull`, so the login has more than one
-  holder. That is an open gap
-  ([Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G15).
+  unrecorded kind.
+- `mint` and `add` print a note that the login is stored on this device only, and
+  `rotating_credential_warning`; `add --json` reports `vault_object: null` for it.
+- `push` skips it ("kept on this device"); `--include-rotating` hands it over to the LLM
+  proxy host of the vault, its single custodian, and refuses it without one (Q50). On the
+  proxy's own credential store `add` and `mint` take custody instead, as `import` does
+  ([Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md)).
+- `ah credentials share` refuses it (`single_holder_login_not_distributed`, Remote-LLM-Proxy
+  Q61): every member of the team would hold the refresh token.
+- A device that needs a rotating login signs in there itself (its own lineage, the
+  per-executor rule of [Credential-Automation.md](Credential-Automation.md)).
+- Copies sealed for every device before Q59 (by `add`, `mint` or an older release) are
+  inert (Q60): no `push` uploads them again (they are reported under `withheld`), no `pull`
+  materializes them (`refused`, `single_holder_login_not_distributed`), and a plain `push`
+  from the device that has the login hands it over when there is a custodian.
+
+Before Q59, `add` and `mint` sealed a rotating login at once on a vault-enrolled device, so
+the next plain `push` gave every device a copy (gap G15 of
+[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)).
 
 ### Open-Server Blind Relay
 
@@ -726,9 +735,12 @@ credentials work for real agent and browser-chat sessions:
      cross-host vault transfer and authenticate immediately on the remote Linux host.
 3. **Cached soft-credential CI gate (Tier 2a):**
    - In CI (`M15`, `crates/ah-cred-test-server/test-accounts.toml`), cached soft credentials
-     (`soft_secret_refs`: `LongLivedIssuedToken`, `StaticKey`, opt-in `RotatingToken`, and
+     (`soft_secret_refs`: `LongLivedIssuedToken`, `StaticKey`, opt-in `RotatingToken` (minted on the target only), and
      `*-browser-session` `SessionBundle`s) are decoupled from `hard_secret_refs` (`*-password`, `*-totp-seed`,
      soft-passkeys, email magic-link channels).
+   - A rotating lineage (`*-consumer-lineage`) is never propagated (Q59): the gate asserts
+     that no object of it reaches the relay and mints it on the target executor, its single
+     holder, with `ah credentials mint --from-stdin`.
    - The Tier-2a CI gate (`e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask`) seals
      cached soft credentials on a source host/vault, pushes and pulls them through the blind relay to
      a target executor environment with no hard credentials mounted, and verifies live execution via
@@ -909,8 +921,9 @@ email-forwarding setup|status|rotate|revoke|receive`, revocation by `ah credenti
   devices; `e2e_imported_rotating_logins_never_fan_out_without_a_custodian` (Codex and
   `grok login`), `e2e_imported_google_logins_push_without_include_rotating` (agy and Gemini) and
   `e2e_minted_long_lived_claude_token_syncs_without_include_rotating` cover the import rule above.
+  `e2e_added_or_minted_rotating_logins_stay_on_their_device` and
+  `e2e_minted_accounts_materialize_on_a_second_device` cover the `add` / `mint` rule (Q59).
 - [`crates/ah-cli/tests/credentials_commands.rs`](../crates/ah-cli/tests/credentials_commands.rs):
-  verifies `ah credentials mint`, `add`, `import`, `push`, `pull`, and `rotating_credential_warning`
-  opt-in behavior.
+  verifies `ah credentials mint`, `add`, `import`, `push`, `pull`, and `rotating_credential_warning`.
 - [`crates/browser-credentials-migration/tests/session_migration.rs`](../crates/browser-credentials-migration/tests/session_migration.rs):
   verifies `SessionBundle` capture, vault sealing, cross-executor injection, and DBSC refusal.
