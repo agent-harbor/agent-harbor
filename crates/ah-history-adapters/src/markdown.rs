@@ -20,6 +20,18 @@
 //!
 //! Neither converter interprets anything: the output is text for an agent to
 //! read, never markup a browser renders.
+//!
+//! **Bounds.** Both read hostile input (a sender writes an e-mail's HTML, any
+//! workspace member a Slack message), so both run in time linear in their
+//! input and keep their output near its size: every search resumes where the
+//! last one stopped or looks a bounded distance ahead, list indentation and
+//! block-quote nesting are capped ([`MAX_NESTING`]), and a link inside a link
+//! (which HTML does not allow) is not nested again.
+
+/// The deepest list indentation and block-quote nesting rendered; deeper
+/// levels render at this depth, so a deeply nested message cannot make its
+/// Markdown grow with the square of its size.
+pub const MAX_NESTING: usize = 8;
 
 /// Convert Slack `mrkdwn` to Markdown. `user_name` resolves a user id
 /// (`U0123`) and `channel_name` a channel id to a display name.
@@ -48,8 +60,16 @@ pub fn slack_to_markdown(
 fn split_code(text: &str) -> Vec<(&str, bool)> {
     let mut parts = Vec::new();
     let mut rest = text;
+    // The next fence, as an offset into `text`: searched again only once the
+    // split has passed it, so a text of many backtick spans and no fence is
+    // scanned for one once, not once per span.
+    let mut next_fence = text.find("```");
     while !rest.is_empty() {
-        let fence = rest.find("```");
+        let offset = text.len() - rest.len();
+        if next_fence.is_some_and(|at| at < offset) {
+            next_fence = rest.find("```").map(|at| at + offset);
+        }
+        let fence = next_fence.map(|at| at - offset);
         let tick = rest.find('`');
         match (fence, tick) {
             (Some(start), _) if tick == Some(start) => {
@@ -148,6 +168,22 @@ fn slack_angle_tokens(
 fn convert_emphasis(text: &str, marker: char, replacement: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let boundary = |c: Option<&char>| c.is_none_or(|c| !c.is_alphanumeric());
+    // `closer[k]`: the first marker at or after `k`, on `k`'s line, that can
+    // close an emphasis (it follows a non-space and ends a word). Computed
+    // once from the right, so each opener's closer is a lookup rather than a
+    // scan to the end of the line: a long line of unclosed markers stays
+    // linear.
+    let mut closer: Vec<Option<usize>> = vec![None; chars.len() + 1];
+    for j in (1..chars.len()).rev() {
+        closer[j] = if chars[j] == '\n' {
+            None
+        } else if chars[j] == marker && !chars[j - 1].is_whitespace() && boundary(chars.get(j + 1))
+        {
+            Some(j)
+        } else {
+            closer[j + 1]
+        };
+    }
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
@@ -155,18 +191,8 @@ fn convert_emphasis(text: &str, marker: char, replacement: &str) -> String {
             && boundary(i.checked_sub(1).and_then(|p| chars.get(p)))
             && chars.get(i + 1).is_some_and(|c| !c.is_whitespace() && *c != marker)
         {
-            // Find the closing marker on the same line.
-            let mut j = i + 1;
-            let mut found = None;
-            while j < chars.len() && chars[j] != '\n' {
-                if chars[j] == marker && !chars[j - 1].is_whitespace() && boundary(chars.get(j + 1))
-                {
-                    found = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(end) = found {
+            // The closing marker on the same line.
+            if let Some(end) = closer[i + 1] {
                 out.push_str(replacement);
                 out.extend(&chars[i + 1..end]);
                 out.push_str(replacement);
@@ -194,6 +220,14 @@ struct HtmlConverter {
     stack: Vec<Frame>,
     pre: usize,
     lists: Vec<Option<u32>>,
+    /// Open quotes with a frame of their own (at most [`MAX_NESTING`]).
+    quotes: usize,
+    /// Open quotes past [`MAX_NESTING`], rendered at the deepest level.
+    flattened_quotes: usize,
+    /// Whether a link is open, and the `<a>` tags opened inside it: HTML
+    /// does not nest links, so their text is the open link's.
+    link_open: bool,
+    nested_links: usize,
 }
 
 enum Frame {
@@ -262,6 +296,9 @@ impl HtmlConverter {
     }
 
     fn run(&mut self, html: &str) {
+        // Lowercased once, for the case-insensitive search of a skipped
+        // element's end tag (ASCII lowercasing keeps every byte offset).
+        let lower = html.to_ascii_lowercase();
         let mut rest = html;
         while let Some(open) = rest.find('<') {
             self.push_text(&rest[..open]);
@@ -285,9 +322,9 @@ impl HtmlConverter {
                 .to_ascii_lowercase();
             if !closing && matches!(name.as_str(), "script" | "style" | "head" | "title") {
                 // Skip to the matching close tag.
-                let lower = rest.to_ascii_lowercase();
                 let end = format!("</{name}");
-                rest = match lower.find(&end) {
+                let offset = html.len() - rest.len();
+                rest = match lower[offset..].find(&end) {
                     Some(at) => rest[at..].find('>').map_or("", |gt| &rest[at + gt + 1..]),
                     None => "",
                 };
@@ -366,7 +403,7 @@ impl HtmlConverter {
                 if !out.is_empty() && !out.ends_with('\n') {
                     out.push('\n');
                 }
-                out.push_str(&"  ".repeat(depth));
+                out.push_str(&"  ".repeat(depth.min(MAX_NESTING)));
                 out.push_str(&marker);
             }
             ("td" | "th", false) => {
@@ -380,7 +417,10 @@ impl HtmlConverter {
                     self.push_text(&format!("[image: {}]", alt.trim()));
                 }
             }
+            ("a", false) if self.link_open => self.nested_links += 1,
+            ("a", true) if self.nested_links > 0 => self.nested_links -= 1,
             ("a", false) => {
+                self.link_open = true;
                 let href = attribute(body, "href")
                     .map(|href| decode_html_entities(href.trim()))
                     .filter(|href| {
@@ -397,6 +437,7 @@ impl HtmlConverter {
             ("a", true) => {
                 if let Some(Frame::Link { .. }) = self.stack.last() {
                     if let Some(Frame::Link { href, text }) = self.stack.pop() {
+                        self.link_open = false;
                         let text = text.trim().to_string();
                         let rendered = match href {
                             Some(href) if text.is_empty() => format!("<{href}>"),
@@ -408,13 +449,23 @@ impl HtmlConverter {
                     }
                 }
             }
+            ("blockquote", false) if self.quotes >= MAX_NESTING => {
+                self.flattened_quotes += 1;
+                self.block_break();
+            }
+            ("blockquote", true) if self.flattened_quotes > 0 => {
+                self.flattened_quotes -= 1;
+                self.block_break();
+            }
             ("blockquote", false) => {
                 self.block_break();
+                self.quotes += 1;
                 self.stack.push(Frame::Quote(String::new()));
             }
             ("blockquote", true) => {
                 if let Some(Frame::Quote(_)) = self.stack.last() {
                     if let Some(Frame::Quote(text)) = self.stack.pop() {
+                        self.quotes = self.quotes.saturating_sub(1);
                         let quoted: Vec<String> = tidy(&text)
                             .lines()
                             .map(|line| {
@@ -436,15 +487,14 @@ impl HtmlConverter {
     }
 
     fn finish(mut self) -> String {
-        // Unclosed links and quotes keep their text.
-        let mut text = String::new();
-        while let Some(frame) = self.stack.pop() {
-            let inner = match frame {
+        // Unclosed links and quotes keep their text, in document order (the
+        // stack's, bottom first), joined once.
+        self.stack
+            .drain(..)
+            .map(|frame| match frame {
                 Frame::Root(t) | Frame::Quote(t) | Frame::Link { text: t, .. } => t,
-            };
-            text = format!("{inner}{text}");
-        }
-        text
+            })
+            .collect::<String>()
     }
 }
 
@@ -486,7 +536,10 @@ pub fn decode_html_entities(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let after = &rest[amp + 1..];
-        let end = after.find(';').filter(|end| *end <= 10);
+        // A reference is at most ten characters before its `;`: look no
+        // further, so text of many bare `&`s is not scanned to its end once
+        // per `&`.
+        let end = after.bytes().take(11).position(|b| b == b';');
         let Some(end) = end else {
             out.push('&');
             rest = after;
@@ -628,5 +681,91 @@ mod tests {
              ```\nlet x = 1;\n  indented\n```\n\ncafé é ☺  end[image: chart]"
         );
         assert_eq!(html_to_markdown("plain <unclosed"), "plain <unclosed");
+    }
+
+    /// Nesting past [`MAX_NESTING`] renders at the deepest level, and a link
+    /// inside a link is text of the outer one.
+    #[test]
+    fn deep_nesting_renders_at_the_cap() {
+        let lists = format!("<p>top</p>{}<li>deep", "<ul>".repeat(MAX_NESTING + 4));
+        assert_eq!(
+            html_to_markdown(&lists),
+            format!("top\n\n{}- deep", "  ".repeat(MAX_NESTING))
+        );
+        let quotes = format!(
+            "{}deep{}",
+            "<blockquote>".repeat(MAX_NESTING + 4),
+            "</blockquote>".repeat(MAX_NESTING + 4)
+        );
+        assert_eq!(
+            html_to_markdown(&quotes),
+            format!("{}deep", "> ".repeat(MAX_NESTING))
+        );
+        assert_eq!(
+            html_to_markdown(
+                "<a href=\"https://a.example/\">outer <a href=\"https://b.example/\">inner</a> \
+                 tail</a> after"
+            ),
+            "[outer inner tail](https://a.example/) after"
+        );
+    }
+
+    /// Hostile input (an e-mail's HTML is the sender's, a Slack message any
+    /// member's) converts in time linear in its size and into Markdown near
+    /// its size: many skipped elements, bare `&`s, unclosed and nested links,
+    /// deeply nested lists and quotes, and long lines of backtick spans or
+    /// unclosed emphasis. Each of these was quadratic in time or output.
+    #[test]
+    fn hostile_markup_converts_in_linear_time() {
+        // Each input is under a megabyte, which a linear pass converts in
+        // milliseconds even unoptimized; the budget leaves room for a loaded
+        // host, and a quadratic pass over the same input takes far longer.
+        let budget = std::time::Duration::from_secs(2);
+        let html = |input: &str| html_to_markdown(input);
+        let slack = |input: &str| slack_to_markdown(input, &|_| None, &|_| None);
+        // A named input and the converter it is fed to.
+        type Case<'a> = (&'a str, String, &'a dyn Fn(&str) -> String);
+        let cases: Vec<Case<'_>> = vec![
+            ("skipped elements", "<style></style>".repeat(50_000), &html),
+            ("bare ampersands", "&".repeat(600_000), &html),
+            (
+                "unclosed links",
+                "<a href=\"https://x.example/\">word ".repeat(80_000),
+                &html,
+            ),
+            (
+                "nested lists",
+                format!("{}{}", "<ul>".repeat(5_000), "<li>x".repeat(5_000)),
+                &html,
+            ),
+            (
+                "nested quotes",
+                format!(
+                    "{}x{}",
+                    "<blockquote>".repeat(2_000),
+                    "</blockquote>".repeat(2_000)
+                ),
+                &html,
+            ),
+            ("code spans", "`a`".repeat(100_000), &slack),
+            ("unclosed emphasis", "*a ".repeat(80_000), &slack),
+        ];
+        let mut failures = Vec::new();
+        for (name, input, convert) in cases {
+            let started = std::time::Instant::now();
+            let output = convert(&input);
+            let elapsed = started.elapsed();
+            if elapsed > budget {
+                failures.push(format!("{name}: {elapsed:?} for {} bytes", input.len()));
+            }
+            if output.len() > input.len() * 8 + 64 {
+                failures.push(format!(
+                    "{name}: {} bytes of Markdown from {} bytes",
+                    output.len(),
+                    input.len()
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }
