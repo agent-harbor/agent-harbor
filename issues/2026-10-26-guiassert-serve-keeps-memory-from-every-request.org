@@ -1,0 +1,59 @@
+#+TITLE: GuiAssert serve keeps memory from every request it answers
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor, SDS14 (=just bench-screen-capture= on Linux, GuiAssert 0.1.0 as pinned by =flake.lock=, contract =guiassert-desktop/1=)
+  :area: the =guiassert serve= daemon (GuiAssert, =metacraft-labs/GuiAssert=); consumed through =crates/ah-desktop-guiassert= (=TransportKind::Serve=)
+  :owner: GuiAssert; this record is the consumer's, until it is filed in GuiAssert's own ledger
+  :END:
+
+* Observed
+
+  The resident memory of one =guiassert serve --stdio= process grows with
+  every request and is never given back. Measured on Linux (x86_64, a
+  headless =linux-xvfb= session at 1280x800) by sending 60 requests of one
+  verb at a time over a single daemon and reading =VmRSS= of
+  =/proc/<pid>/status=:
+
+  | Verb (60 requests)                  | RSS before | RSS after | Per request |
+  |-------------------------------------+------------+-----------+-------------|
+  | =version=                           | 3 MiB      | 82 MiB    | ~1.3 MiB    |
+  | =tree --focused= (answered exit 3)  | 82 MiB     | 274 MiB   | ~3.2 MiB    |
+  | =screenshot= (1280x800 PNG)         | 274 MiB    | 934 MiB   | ~11 MiB     |
+  | =vision-compare --tiles 4x4=        | 934 MiB    | 1659 MiB  | ~12 MiB     |
+
+  In the benchmark's 2-minute SSIM run (a screenshot and a comparison every
+  second over one daemon) the worker's process tree peaked at 2.9 GiB PSS.
+  At one sample a second a capture loop would grow the daemon by tens of
+  gigabytes an hour. The CLI transport does not have the problem (a process
+  per verb), at about 55 ms of extra CPU per verb for process start-up.
+
+  =just bench-screen-capture= reproduces it: the transport probe reports the
+  daemon's growth per call for each verb ("Daemon memory growth per call").
+
+* Expected
+
+  [[file:../specs/Computer-Use/GuiAssert-Substrate.md][GuiAssert-Substrate.md]] presents =guiassert serve= as the long-lived
+  transport "for latency", and
+  [[file:../specs/Screen-Activity-Archive.md][Screen-Activity-Archive.md]] (Layer 2) has the
+  capture tool run continuously; both assume a daemon whose memory is bounded
+  by its in-flight work, not by the number of requests it has answered.
+
+* Workaround in Agent Harbor
+
+  =ah-screen-capture-bench= restarts the daemon every =--serve-max-requests=
+  requests (default 20; =pipelines::ServeRecycler=), which bounds it at about
+  20 x 12 MiB above its start, and charges the restart to the sample that
+  pays it. SDS15's capture loop needs the same bound until GuiAssert fixes
+  the daemon.
+
+* Suggested direction
+
+  Find what each request retains in the daemon (per-request thread stacks or
+  allocator arenas that are never reclaimed, decoded images held by a
+  per-request cache, or result envelopes kept after delivery) and release it
+  when the request's =result= has been written; add a GuiAssert test that
+  sends a few hundred =version= and =screenshot= requests and requires the
+  daemon's RSS to level off.
