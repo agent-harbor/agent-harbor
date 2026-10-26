@@ -1214,7 +1214,8 @@ bench-sqlite-engines *args:
 # `$CARGO_TARGET_DIR/screen-capture-bench` (`--out-dir` to change it) and
 # removes its scratch (videos, archives) unless `--keep-artifacts`. The full
 # hour per pipeline is the default; `--duration 5m` runs a shortened replay
-# with the same mix, extrapolated linearly in the report. Linux is measured;
+# with the same mix, extrapolated linearly in the report (approximate: it
+# underestimates content-dependent costs, so use it for tests). Linux is measured;
 # other platforms report every pipeline as pending. Needs no AgentHarborFS,
 # snapshot or database; never touches the operator's display. Results are
 # recorded in specs/Screen-Activity-Archive.md.

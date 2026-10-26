@@ -28,7 +28,18 @@
   second over one daemon) the worker's process tree peaked at 2.9 GiB PSS.
   At one sample a second a capture loop would grow the daemon by tens of
   gigabytes an hour. The CLI transport does not have the problem (a process
-  per verb), at about 55 ms of extra CPU per verb for process start-up.
+  per verb), at about 37 ms of extra CPU per verb for process start-up
+  (=version=: 39 ms of CPU per call over the CLI, 2 ms over =serve=, in the
+  full-hour report).
+
+  Reproduced independently in the SDS14 review (same host and binary): the
+  benchmark's transport probe (10 calls per verb, in a headless session)
+  measured 1.1, 2.6, 10.4 and 15.5 MiB per call for =version=, =tree=,
+  =screenshot= and =vision-compare=; and a bare =guiassert serve --stdio=
+  outside any session, sent 300 =version= requests by a script, grew from
+  3 MiB to 53 MiB RSS, linearly (about 0.17 MiB per request), with no sign
+  of levelling off. The growth per request is smaller outside a session, but
+  it is unbounded in both cases.
 
   =just bench-screen-capture= reproduces it: the transport probe reports the
   daemon's growth per call for each verb ("Daemon memory growth per call").

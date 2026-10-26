@@ -240,7 +240,13 @@ DRM fdinfo engine time ([drm-usage-stats](https://docs.kernel.org/gpu/drm-usage-
 bytes are the stored records before encryption. `--duration` shortens a run
 for tests and CI by compressing every phase by the same factor with its
 event rates unchanged; additive figures are then scaled linearly to an hour,
-and the report states the factor.
+and the report states the factor. That scaling is approximate, because a
+compressed phase builds less content than the full one (a shorter chat, a
+shorter document): in a 5-minute run on the same host, `a11y` came out at
+124 CPU-s per hour against the full hour's 224, and `a11y`, `ssim` and
+`video` stored 29–38 % less per hour, while `ssim` and `video-hw` CPU were
+within 6 % (`video` CPU 18 % high). The figures below are therefore from full-hour runs, except
+where marked.
 
 **Linux results** (2026-10-26; Intel Core i9-13900K, 32 logical CPUs,
 Intel UHD Graphics 770 (i915); kernel 6.18; GuiAssert 0.1.0; 1280x800; full
@@ -256,7 +262,7 @@ baseline on a discharging laptop).
 | Continuous video, libx264 (`video`)        | 72 CPU-s     | 2.0 %       | 4 CPU-s               | 374 / 383 MiB   | not used                                 | 21.6 MiB        | —                             |
 | Continuous video, VAAPI H.264 (`video-hw`) | 47 CPU-s     | 1.3 %       | 6 CPU-s               | 63 / 74 MiB     | render 11.9 s, video 7.4 s busy per hour | 9.9 MiB         | —                             |
 
-The same `ssim` pipeline at one sample every 5 s, in a shortened run (10 minutes of the hour's mix, scaled by 6.00 to an hour; same host, same day): **134 CPU-s per hour (3.7 % of a core)**, 144 / 287 MiB PSS, **27.5 MiB** and 342 entries (18 keyframes, 324 diffs) per hour.
+The same `ssim` pipeline at one sample every 5 s, in a shortened run (10 minutes of the hour's mix, scaled by 6.00 to an hour; same host, same day): **134 CPU-s per hour (3.7 % of a core)**, 144 / 287 MiB PSS, **27.5 MiB** and 342 entries (18 keyframes, 324 diffs) per hour. A second 10-minute run in the SDS14 review measured 148 CPU-s (4.1 %), 27.6 MiB and 342 entries per hour. Its CPU figure carries over to an hour, since a sample's cost does not depend on what is on screen; its stored bytes are probably low (see the method above).
 
 Per sample, `a11y` spends 44 ms (mean wall) in `tree --focused`; half of its
 cost is the application and the accessibility bus answering the query.
@@ -264,7 +270,10 @@ cost is the application and the accessibility bus answering the query.
 PNG) and 64 ms in `vision-compare`; encoding a diff or keyframe takes 9 ms.
 Of `ssim`'s 3599 comparisons, the number whose most-changed tile scored above
 each threshold was: 0.02: 1552, 0.05: 1255, **0.1: 630**, 0.15: 521, 0.2: 505,
-0.3: 485. No sample overran its interval, and the fixture app applied all 911
+0.3: 485. The sweep is read from the one run gated at 0.1, whose scores are
+against the last state that gate kept, so the counts for other thresholds
+approximate how many states those thresholds would keep rather than measure
+it. No sample overran its interval, and the fixture app applied all 911
 events in every run (mean lateness at most 2.3 ms).
 
 **GuiAssert transport** (50 calls per verb; CPU includes process start-up):
@@ -327,7 +336,7 @@ Windows are measured.
 | Accessibility snapshot interval | 1 s, stored only on change                                                                                 | The text-first pipeline (SAA-AREQ3) costs 6.2 % of a core and 0.54 MiB an hour at this rate, the cheapest record of what was on screen                                                                                                                                                                                                   |
 | Accessibility full snapshot     | at least every 5 min, deltas between                                                                       | 11 full snapshots and 905 deltas an hour; a reader needs one full snapshot and the deltas after it                                                                                                                                                                                                                                       |
 | SSIM change threshold           | 0.1 on `1 - SSIM` of the most-changed 4x4 tile                                                             | Half of the samples above 0.05 fall between 0.05 and 0.1: small changes, whose text the accessibility pipeline records anyway; above 0.1 the count falls only 17 % more by 0.15, so a higher threshold saves little and risks missing a new line                                                                                         |
-| SSIM sample interval            | 5 s, and only for windows with no usable accessible text                                                   | At 1 s the pixel pipeline costs 17.9 % of a core, nearly all of it GuiAssert's image work, which scales with the sample rate; at 5 s it costs 3.7 % (measured in a shortened run) and stores 27.5 MiB an hour; a change is still recorded within 5 s                                                                                     |
+| SSIM sample interval            | 5 s, and only for windows with no usable accessible text                                                   | At 1 s the pixel pipeline costs 17.9 % of a core, nearly all of it GuiAssert's image work, which scales with the sample rate; at 5 s it costs 3.7–4.1 % (two shortened runs) and stores about 27.5 MiB an hour (likely low; see the method); a change is still recorded within 5 s                                                       |
 | Pixel keyframe interval         | at least every 5 min, diffs of changed 32-px blocks between                                                | 12 keyframes and 619 diffs an hour; no diff chain (diffs are against the last keyframe)                                                                                                                                                                                                                                                  |
 | Entry frequency ceiling         | one entry per pipeline per sample interval                                                                 | Follows from sampling; no burst can exceed it                                                                                                                                                                                                                                                                                            |
 | Continuous video                | off by default; 2 fps, hardware H.264 where available, else libx264 `veryfast` CRF 30, a keyframe a minute | The cheapest complete visual record (1.3 % of a core and 9.9 MiB an hour with VAAPI; 2.0 % and 21.6 MiB with libx264), but it has no per-change entries and exclusions (SAA-AREQ5) would have to be burned into every frame before encoding; for modes that require a full visual record (organization monitoring, agent-session review) |

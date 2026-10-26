@@ -222,7 +222,7 @@ fn method_notes(o: &BenchOptions) -> Vec<String> {
     ];
     if o.duration_ms < 3_600_000 {
         notes.push(format!(
-            "Shortened run: each phase of the hour was compressed by {:.4} with its event rates unchanged; additive figures (CPU-s, bytes, entries, GPU-s, battery) are scaled linearly by {:.2} to an hour.",
+            "Shortened run: each phase of the hour was compressed by {:.4} with its event rates unchanged; additive figures (CPU-s, bytes, entries, GPU-s, battery) are scaled linearly by {:.2} to an hour. The scaling is approximate: a compressed phase builds less content (a shorter chat, a shorter document), so costs that grow with what is on screen (accessibility tree reads, diff and video sizes) come out low, and the workers' start-up is scaled with the rest. Use a full-hour run for measurements.",
             o.duration_ms as f64 / 3_600_000.0,
             3_600_000.0 / o.duration_ms as f64
         ));
