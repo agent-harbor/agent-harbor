@@ -469,6 +469,9 @@ export class AccountLimitsEventFeed {
           authorization: `${UI_TOKEN_SCHEME} ${credential.token}`,
         },
         signal: controller.signal,
+        // The token is for the daemon only: a redirect, to whatever origin,
+        // is a failure, never a request that might carry it elsewhere.
+        redirect: 'error',
       });
       if (!response.ok || response.body === null) {
         throw new Error(`the account limits stream answered ${response.status}`);

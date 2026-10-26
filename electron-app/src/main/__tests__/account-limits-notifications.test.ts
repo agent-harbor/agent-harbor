@@ -17,6 +17,9 @@
  * invented fixture.
  */
 
+import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
+
 import { test, expect } from '@playwright/test';
 import type {
   AccountAvailability,
@@ -528,5 +531,47 @@ test.describe('account limits stream: bounded memory', () => {
     expect(warnings.join('\n')).toContain('exceeds');
     expect(warnings.join('\n')).not.toContain('invented-runaway-token');
     feed.stop();
+  });
+});
+
+test.describe('account limits stream: redirects', () => {
+  test('the feed never follows a redirect, so the token goes to the daemon only', async () => {
+    // Two real loopback servers: the "daemon" redirects the stream to the
+    // other, which stands for any origin the token must not reach.
+    const elsewhere: { authorization: string | null }[] = [];
+    const other = http.createServer((req, res) => {
+      elsewhere.push({ authorization: req.headers.authorization ?? null });
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end('event: snapshot\ndata: {"now_ms":1,"accounts":[]}\n\n');
+    });
+    await new Promise<void>(resolve => other.listen(0, '127.0.0.1', resolve));
+    const otherPort = (other.address() as AddressInfo).port;
+    const daemon = http.createServer((_req, res) => {
+      res.writeHead(307, { Location: `http://127.0.0.1:${otherPort}/collect` });
+      res.end();
+    });
+    await new Promise<void>(resolve => daemon.listen(0, '127.0.0.1', resolve));
+    const daemonPort = (daemon.address() as AddressInfo).port;
+
+    const retries: number[] = [];
+    const events: AccountLimitsEvent[] = [];
+    const feed = new AccountLimitsEventFeed(event => events.push(event), {
+      setTimeoutImpl: ((_fn: () => void, ms: number) => {
+        retries.push(ms);
+        return 1;
+      }) as unknown as typeof setTimeout,
+      clearTimeoutImpl: (() => undefined) as unknown as typeof clearTimeout,
+      logger: { warn: () => undefined },
+    });
+    try {
+      feed.start({ url: `http://127.0.0.1:${daemonPort}/`, token: 'invented-redirect-token' });
+      await expect.poll(() => retries.length, { timeout: 10_000 }).toBe(1);
+      expect(elsewhere).toEqual([]);
+      expect(events).toEqual([]);
+    } finally {
+      feed.stop();
+      await new Promise(resolve => daemon.close(resolve));
+      await new Promise(resolve => other.close(resolve));
+    }
   });
 });
