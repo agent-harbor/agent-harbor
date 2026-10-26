@@ -288,6 +288,36 @@ fn test_al22_body_parsers_report_drift_detail() {
             Expected::Number,
             Observed::OutOfRange,
         ),
+        // A reset further ahead than its window (AL20 review): the
+        // five-hour one eight hours ahead, the weekly one nine days ahead.
+        (
+            UsageEndpoint::ZaiQuotaLimit,
+            |body| {
+                set(
+                    body,
+                    "/data/limits/0/nextResetTime",
+                    json!(NOW_MS + 8 * 3_600_000),
+                )
+            },
+            ErrorClass::ValueOutOfRange,
+            "data.limits[].nextResetTime",
+            Expected::Number,
+            Observed::OutOfRange,
+        ),
+        (
+            UsageEndpoint::ZaiQuotaLimit,
+            |body| {
+                set(
+                    body,
+                    "/data/limits/1/nextResetTime",
+                    json!(NOW_MS + 9 * 86_400_000),
+                )
+            },
+            ErrorClass::ValueOutOfRange,
+            "data.limits[].nextResetTime",
+            Expected::Number,
+            Observed::OutOfRange,
+        ),
     ];
     for (endpoint, break_body, class, path, expected, observed) in cases {
         // Vacuity guard: the well-formed (seeded) body parses.

@@ -1995,10 +1995,13 @@ fn zai_unit_minutes(unit: i64) -> Option<i64> {
     }
 }
 
-/// How far after the observing clock a five-hour reset may lie: five hours
-/// and one minute of clock skew. A later one cannot be this window's (CodexBar
-/// omits it rather than guess a time-zone correction), so it is not stored.
-const ZAI_FIVE_HOUR_RESET_SLACK_MS: i64 = (FIVE_HOURS_SECONDS + 60) * 1_000;
+/// The clock skew a Z.ai reset may show beyond its window's length: one
+/// minute. A window's `nextResetTime` lies at most one window length after
+/// the observing clock; a later one cannot be this window's (CodexBar drops
+/// such a five-hour reset rather than guess a time-zone correction). Here it
+/// is drift, so the mismatch is reported (milestone AL22) instead of being
+/// stored without its reset or, for a spent window, held far too long.
+const ZAI_RESET_SLACK_MS: i64 = 60 * 1_000;
 
 /// The Z.ai body's variants.
 const ZAI_VARIANTS: &[BodyVariant] = &[Variant {
@@ -2042,10 +2045,10 @@ fn integer(object: &Object<'_>, key: &'static str) -> Field<Option<i64>> {
 ///
 /// The used share is `currentValue` (or `usage - remaining`) of `usage` when
 /// `usage` is positive, else `percentage`; the status follows it. The reset
-/// is `nextResetTime` (epoch milliseconds), except a five-hour reset more
-/// than five hours and a minute ahead, which is dropped. Two entries giving
-/// one window, an unknown `unit`, a non-positive `number`, a share outside
-/// `[0, 150]` % or a negative count is drift.
+/// is `nextResetTime` (epoch milliseconds). Two entries giving one window,
+/// an unknown `unit`, a non-positive `number`, a share outside `[0, 150]` %,
+/// a negative count or a reset more than one window length (and a minute)
+/// after the observing clock is drift.
 pub fn parse_zai_quota_limit(body: &[u8], now_ms: i64) -> Result<Vec<BodyWindow>, UsageBodyError> {
     parse_usage_body(UsageEndpoint::ZaiQuotaLimit, body, now_ms)
 }
@@ -2134,10 +2137,16 @@ fn zai_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
             // Two entries for one window: which one counts is unknown.
             return Err(limit.out_of_range("unit"));
         }
-        let reset_at_ms = reset.filter(|reset| {
-            window_kind != WindowKind::Rolling5h || *reset <= now_ms + ZAI_FIVE_HOUR_RESET_SLACK_MS
-        });
         let is_mcp = kind_name == "TIME_LIMIT";
+        // A reset further ahead than one window length (and the skew) is not
+        // this window's: drift. The MCP quota states no length and is not
+        // bounded.
+        let length_ms = (!is_mcp).then(|| minutes.saturating_mul(60_000));
+        if let (Some(reset), Some(length_ms)) = (reset, length_ms) {
+            if reset > now_ms.saturating_add(length_ms).saturating_add(ZAI_RESET_SLACK_MS) {
+                return Err(limit.out_of_range("nextResetTime"));
+            }
+        }
         windows.push(BodyWindow {
             endpoint: ENDPOINT,
             window_kind,
@@ -2148,7 +2157,7 @@ fn zai_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
             limit_value: total.filter(|total| *total > 0.0),
             unit: Some(unit_name.to_string()),
             status: status_from_used_percent(Some(used_percent)),
-            reset_at_ms,
+            reset_at_ms: reset,
             reset_basis: ResetBasis::Absolute,
             // The MCP quota's `unit` and `number` are a marker, not its period
             // (CodexBar reads `unit` 5, `number` 1 as monthly), so it states none.

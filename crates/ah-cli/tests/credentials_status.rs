@@ -1320,13 +1320,23 @@ impl UsageProvider {
             .and_then(|first| first.checked_add_months(chrono::Months::new(1)))
             .expect("the first of next month");
         copilot["quota_reset_date"] = next_month.format("%Y-%m-%d").to_string().into();
+        // Z.ai (AL20): the five-hour window resets in two hours, the weekly
+        // one in three days (a reset further ahead than its window is drift),
+        // the MCP quota in three weeks; Unix milliseconds.
+        let mut zai = ah_cred_test_server::usage::zai_quota_limit_body();
+        let ms_from_now =
+            |hours: i64| (chrono::Utc::now() + chrono::Duration::hours(hours)).timestamp_millis();
+        for (index, hours) in [2, 72, 21 * 24].into_iter().enumerate() {
+            zai["data"]["limits"][index]["nextResetTime"] = ms_from_now(hours).into();
+        }
         use ah_cred_test_server::usage::{UsageFixture, UsageReply, UsageScript};
         state.set_usage_script(
             UsageScript::default()
                 .with(UsageFixture::Anthropic, UsageReply::json(body))
                 .with(UsageFixture::Chatgpt, UsageReply::json(chatgpt))
                 .with(UsageFixture::Gemini, UsageReply::json(gemini))
-                .with(UsageFixture::Copilot, UsageReply::json(copilot)),
+                .with(UsageFixture::Copilot, UsageReply::json(copilot))
+                .with(UsageFixture::Zai, UsageReply::json(zai)),
         );
         Self {
             state,

@@ -1414,9 +1414,8 @@ async fn e2e_deepseek_and_kimi_balance_collectors_produce_credit_windows() {
 /// to `rolling_5h` and the one-week one (`unit` 6, `number` 1) to `weekly`,
 /// each with the used share of its counts (15 % and 25 %), the counts and
 /// `nextResetTime` as the reset; the MCP `TIME_LIMIT` to `other/mcp`. The
-/// plan `level` is the plan tier. A five-hour reset further ahead than five
-/// hours (a clock or zone error) is dropped and the window kept. The request
-/// carries the key as the bearer and the fixed headers only.
+/// plan `level` is the plan tier. The request carries the key as the bearer
+/// and the fixed headers only.
 #[tokio::test]
 async fn e2e_zai_quota_collector_produces_5h_and_weekly_windows() {
     use ah_account_limits::ZaiQuotaLimitCollector;
@@ -1495,16 +1494,15 @@ async fn e2e_zai_quota_collector_produces_5h_and_weekly_windows() {
         &[],
     );
 
-    // An exhausted five-hour window is `limited`; its reset, more than five
-    // hours ahead of the observing clock, cannot be this window's and is
-    // dropped, while the weekly reset days ahead is kept. The share comes
-    // from `percentage` when the body gives no counts.
+    // An exhausted five-hour window is `limited`, with its reset; the weekly
+    // reset days ahead is kept too. The share comes from `percentage` when
+    // the body gives no counts.
     fixture.state.set_usage_script(UsageScript::default().with(
         UsageFixture::Zai,
         UsageReply::json(
             serde_json::json!({"code": 200, "success": true, "data": {"limits": [
                 {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 100,
-                 "nextResetTime": NOW_MS + 8 * 3_600_000},
+                 "nextResetTime": NOW_MS + 3 * 3_600_000},
                 {"type": "TOKENS_LIMIT", "unit": 1, "number": 7, "percentage": 81,
                  "nextResetTime": weekly_reset},
                 {"type": "FUTURE_LIMIT", "unit": 2, "number": 0}
@@ -1520,7 +1518,7 @@ async fn e2e_zai_quota_collector_produces_5h_and_weekly_windows() {
         .expect("the five-hour window");
     assert_eq!(five_hour.values.status, WindowStatus::Limited);
     assert_eq!(five_hour.values.used_percent, Some(100.0));
-    assert_eq!(five_hour.values.reset_at_ms, None, "an implausible reset");
+    assert_eq!(five_hour.values.reset_at_ms, Some(NOW_MS + 3 * 3_600_000));
     let weekly = exhausted
         .windows
         .iter()
@@ -1535,6 +1533,87 @@ async fn e2e_zai_quota_collector_produces_5h_and_weekly_windows() {
         1,
         "one call since the script reset the count"
     );
+    assert_no_quota_spent(&fixture);
+}
+
+/// Review of milestone AL20: a Z.ai reset further ahead of the observing
+/// clock than its window's length (and a minute of skew) cannot be that
+/// window's (a clock or zone error, or another layout), so the whole answer
+/// is drift of `data.limits[].nextResetTime` and records nothing. Dropping
+/// only the reset (CodexBar's choice) would hide the mismatch; keeping it
+/// would hold a spent window for far longer than the window lasts. A reset
+/// within the bound is kept (control).
+#[tokio::test]
+async fn test_zai_reset_beyond_its_window_is_drift() {
+    use ah_account_limits::ZaiQuotaLimitCollector;
+
+    const HOUR_MS: i64 = 3_600_000;
+    let fixture = Fixture::start().await;
+    let collector = ZaiQuotaLimitCollector::with_base_url(&fixture.url);
+    let key = zai_account();
+    let body = |unit: i64, number: i64, reset: i64| {
+        serde_json::json!({"code": 200, "success": true, "data": {"limits": [
+            {"type": "TOKENS_LIMIT", "unit": unit, "number": number, "percentage": 100,
+             "nextResetTime": reset}
+        ]}})
+    };
+    for (what, unit, number, reset, kept) in [
+        ("five hours, 8 h ahead", 3, 5, NOW_MS + 8 * HOUR_MS, false),
+        (
+            "five hours, 5 h 2 min ahead",
+            3,
+            5,
+            NOW_MS + 5 * HOUR_MS + 120_000,
+            false,
+        ),
+        ("five hours, 5 h ahead", 3, 5, NOW_MS + 5 * HOUR_MS, true),
+        (
+            "a week, 9 days ahead",
+            6,
+            1,
+            NOW_MS + 9 * 24 * HOUR_MS,
+            false,
+        ),
+        (
+            "a week, 6 days ahead",
+            6,
+            1,
+            NOW_MS + 6 * 24 * HOUR_MS,
+            true,
+        ),
+        ("a day, 2 days ahead", 1, 1, NOW_MS + 48 * HOUR_MS, false),
+        ("a year ahead", 3, 5, NOW_MS + 365 * 24 * HOUR_MS, false),
+    ] {
+        fixture.state.set_usage_script(UsageScript::default().with(
+            UsageFixture::Zai,
+            UsageReply::json(body(unit, number, reset)),
+        ));
+        let collected = collector.collect(&key, &ctx()).await;
+        if kept {
+            let collected = collected.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert_eq!(collected.windows.len(), 1, "{what}");
+            assert_eq!(
+                collected.windows[0].values.reset_at_ms,
+                Some(reset),
+                "{what}"
+            );
+            continue;
+        }
+        match collected {
+            Err(CollectError::Drift { surface, detail }) => {
+                assert_eq!(surface, "zai.quota_limit", "{what}");
+                assert_eq!(
+                    detail.error_class,
+                    ah_breakage_report::ErrorClass::ValueOutOfRange,
+                    "{what}"
+                );
+                let paths: Vec<String> =
+                    detail.changed_fields.iter().map(|field| field.path().to_string()).collect();
+                assert_eq!(paths, vec!["data.limits[].nextResetTime"], "{what}");
+            }
+            other => panic!("{what}: drift, nothing recorded: {other:?}"),
+        }
+    }
     assert_no_quota_spent(&fixture);
 }
 
