@@ -13,9 +13,12 @@
 //!   on every tick.
 //! * [`breakage`]: the scheduler's breakage reporting into the daemon's
 //!   outbox (milestone AL22).
+//! * [`retention`]: the timer that prunes the history to the retention
+//!   tiers on every open server (milestone AL18).
 
 pub mod breakage;
 pub mod manual;
+pub mod retention;
 pub mod scheduler;
 pub mod settings;
 pub mod sync;

@@ -649,6 +649,95 @@ pub struct AccountLimitsSyncWindows {
     pub windows: Vec<AccountLimitSyncWindow>,
 }
 
+/// The most rows one `GET /account-limits/{account_id}/history` answers
+/// (milestone AL18): a larger `limit` is refused with `400`, not clamped, so a
+/// client never mistakes a silently shortened answer for the whole range.
+pub const ACCOUNT_LIMIT_HISTORY_MAX_LIMIT: i64 = 5_000;
+
+/// The `limit` of a history request that names none.
+pub const ACCOUNT_LIMIT_HISTORY_DEFAULT_LIMIT: i64 = 1_000;
+
+/// Query of `GET /account-limits/{account_id}/history` (milestone AL18).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams, utoipa::ToSchema))]
+pub struct AccountLimitHistoryQuery {
+    /// The window's period (`rolling_5h`, `weekly`, `daily`, `monthly`,
+    /// `per_minute`, `credits`, `overage`, `other`). Required.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_kind: Option<String>,
+    /// The window's scope; the account-wide window (`""`) when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    /// Only rows observed at or after this time (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    /// Only rows observed before this time (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    /// At most this many rows, 1-5000 (default 1000): the newest of the
+    /// range. A larger value is refused (`400`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+}
+
+/// One history row of a window, as stored (milestone AL18): a reading at its
+/// observation time, not rendered at the response time (no presumed reset).
+/// It holds no token, cookie or response body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitHistoryRow {
+    /// When it was observed (skew-corrected Unix milliseconds).
+    pub observed_at_ms: i64,
+    /// The provider's name for the window.
+    pub label: Option<String>,
+    /// Used share, 0-100, as observed.
+    pub used_percent: Option<f64>,
+    /// Used amount in `unit`.
+    pub used: Option<f64>,
+    /// The limit in `unit`.
+    pub limit_value: Option<f64>,
+    /// The unit.
+    pub unit: Option<String>,
+    /// `ok`, `warning`, `limited` or `unknown`, as observed.
+    pub status: String,
+    /// Absolute reset time (Unix milliseconds).
+    pub reset_at_ms: Option<i64>,
+    /// Window length in seconds.
+    pub window_seconds: Option<i64>,
+    /// The source (`proxy_header`, `provider_api`, …).
+    pub source: String,
+    /// Header family or endpoint path, never a query string.
+    pub source_detail: Option<String>,
+    /// The device that observed it.
+    pub device_id: String,
+    /// The observation's ULID.
+    pub observation_id: String,
+    /// Whether it lay more than a minute in the future of the database that
+    /// stored it (it never became the latest row).
+    pub future_skew: bool,
+}
+
+/// `GET /account-limits/{account_id}/history` (milestone AL18).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitHistory {
+    /// The server's clock when it read the rows (Unix milliseconds).
+    pub now_ms: i64,
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The window's period.
+    pub window_kind: String,
+    /// The window's scope (`""` for account-wide).
+    pub scope: String,
+    /// The limit the rows were read with.
+    pub limit: i64,
+    /// Whether older rows of the range were left out by `limit`; read them
+    /// with `until_ms` set to the first row's `observed_at_ms`.
+    pub truncated: bool,
+    /// Oldest first.
+    pub rows: Vec<AccountLimitHistoryRow>,
+}
+
 /// SSE `window_updated`: a window changed or appeared.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

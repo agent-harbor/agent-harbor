@@ -85,7 +85,7 @@ wait-out, which today read the merged snapshot.
 | Observation ingest endpoint and proxy buffer sink       | ⚠     | AL15 implemented (pulled ahead for AL2c): `POST /api/v1/account-limits/observations:batch` and sink (b) (`IngestBufferSink`); sandboxed launches record through it (AL2c). The `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Server sync (workstation daemons)                       | ⚠     | AL16 implemented: the device daemon's sync worker (`ah_rest_server::account_limits::sync`, started by `ah-cli`'s `daemon::account_limits_sync`) pushes in `local_seq` order, applies each acknowledged skew to its own rows and re-merges them, and pulls `GET /api/v1/account-limits/sync/windows`; a named per-client API key binds the device id it names (migration `20261025000300`); `sync_status` in the list, the SSE stream, the CLI note and the WebUI line. The review added the `local_seq_conflict` answer and renumbering, one device per named key (migration `20261025000400`) and the refreshed rows. The live step on the operator's server and workstation is pending                                                              |
 | Executor and remote-proxy reporting                     | ⚠     | AL17 implemented: an enrolled executor reports its observations as `ReportAccountLimitObservations` control messages over its SVID-authenticated QUIC connection (`ah_executor_control_proto::account_limits`; the push-only sync worker of `ah server enrollment-agent`; the gateway answers through `ah_rest_server::enrollment::account_limits`), stored under `executor:<executor id>`; `serve-remote` reports every proxied response's windows as sink (c) with its service token (`account-limits:write`, `ah servers proxy service-token mint --scope`), stored under `proxy:<service token id>`, and renumbers after a `409 local_seq_conflict`. The `just` recipe leg and the live steps have not run yet.                                   |
-| History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| History retention tiers, history route, `--history`     | ⚠     | AL18 implemented: `AccountLimitStore::prune_history` (48 h full, the last row of each UTC hour to 30 d, of each UTC day to 180 d; never a row a latest row was set from, a device's highest `local_seq` or an own row no sync server has acknowledged) on an hourly timer of every open server (`ah_rest_server::account_limits::retention`), `GET /api/v1/account-limits/{account_id}/history`, `getAccountLimitHistory` and `ah credentials status <account> --history <WINDOW> --since <dur>`. The just-recipe legs wait on the snapshot daemon                                                                                                                                                                                                    |
 | Agent screens (the agents' own usage screens)           | ⚠     | AL19 implemented: `ah_account_limits::{variants, screens}` (the variant framework, the pure parsers and the collection-mode allow-lists), `raw-tls-mitm-launch --collection-mode`, the `agent_screen` collector in the daemon (off by default: `agent-screen-enabled`), `refused_requests` in the collector state, the fixture agent `mock-agent-usage`. The `just` recipe legs and the live step have not run yet                                                                                                                                                                                                                                                                                                                                    |
 | Agent limit messages (passive agent output)             | ☐      | AL19b (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Variant recognition in the fallback and body parsers    | ⚠     | AL24 implemented: every usage body (five, and the Code Assist collector's `loadCodeAssist` answer), agent screen and browser page reads through `ah_account_limits::variants`; `last_variant` in the collector state, REST `collectors[]` and `ah credentials status <account>`; the browser runtime answers `unknown_variant` for a JSON lookup of an unknown shape; the page surfaces registered. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                          |
@@ -535,20 +535,52 @@ append-only.
   [Clock skew](#multi-device-synchronization)). A flagged row is kept in
   history and never becomes the latest row.
 
-**Retention (AL18, deferrable).** Until AL18, history is bounded only by
-the deduplication rule below, which writes at most one row per window per
-10 minutes while values are unchanged. AL18 adds tiers. History then keeps,
-per window:
+**Retention (AL18).** Besides the deduplication rule below, which writes at
+most one row per window per 10 minutes while values are unchanged, history
+keeps, per window (`org_id`, `account_id`, `window_kind`, `scope`):
 
-- every observation from the last 48 hours;
-- one observation per hour (the last in that hour) for 30 days;
-- one per day for 180 days.
+- every observation less than 48 hours old (and every row in the future, a
+  `future_skew` row);
+- one observation per hour (the last in that hour) up to 30 days;
+- one per day (the last in that day) up to 180 days;
 
-Pruning runs on a daemon timer (the scheduler tick, once AL10 has landed).
-This bound is enough for a usage graph across a month and a weekly window's
-trend, and it keeps the table small: with the busiest source (proxy headers
-on every response) deduplicated as described below, it stays at tens of
-thousands of rows.
+and nothing older. Hours and days are UTC buckets of `observed_at_ms`;
+"last" is by `observed_at_ms`, then `observation_id`, so the choice does not
+depend on the order rows arrived in. This bound is enough for a usage graph
+across a month and a weekly window's trend, and it keeps the table small:
+with the busiest source (proxy headers on every response) deduplicated as
+described below, it stays at tens of thousands of rows.
+
+**What pruning never removes (AL18).** Whatever its age, a row is kept when
+synchronization or the merge still needs it:
+
+- the row a window's latest row was set from (`account_limit_windows.observation_id`):
+  a re-merge after a skew change reads the window's history, and the pull
+  serves that row's `local_seq` (see [Multi-device synchronization](#multi-device-synchronization));
+- each device's highest `local_seq`: a device numbers its next observation
+  one above it, and the server's `local_seq_conflict` answer names it, so
+  pruning it would hand a number out again;
+- this device's own rows that no server has acknowledged: those after the
+  lowest `last_acked_local_seq` of its sync cursors (each `sync-server`, and
+  an enrolled executor's gateway), and every own row while the sync worker
+  reports `connecting` or `unreachable` before its first acknowledgement.
+  The sync worker pushes exactly these.
+
+The 401/403 breakage rule (AL22) reads proxy evidence of the last hour, and
+the deduplication rule the window's newest row; both lie in the full tier.
+Exercise readings (AL23) are never written to history, so nothing of them is
+pruned.
+
+As implemented (AL18): `AccountLimitStore::prune_history`, one `DELETE` per
+organization ranked with window functions, on both backends. It runs on a
+timer of every open server that serves the store, a device daemon and
+`ah server start` alike (`ah_rest_server::account_limits::retention`: five
+minutes after start, then hourly), not on the refresh scheduler's tick: the
+scheduler runs in device daemons only and its tick returns early while
+refresh is off, while a server is where many devices' history accumulates.
+A pruned observation id is no longer known to the store, so a device that
+re-sends it (a restored older database) has it stored again and pruned
+again on the next pass; the merge key keeps the latest row correct.
 
 **Deduplication.** An observation whose values equal the latest row for its
 window (the same `used_percent`, `used`, `status` and `reset_at_ms` ± 60 s)
@@ -2621,16 +2653,16 @@ utoipa document (`handlers/openapi.rs`), and are mirrored in
 `js-libs/rest-client/src/types.ts`. Every route serves the daemon and the
 server alike:
 
-| Method and path                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /account-limits`                       | All accounts: `{now_ms, accounts: [{account_id, agent, name, limit_provider, plan_tier, signed_in, availability {state, available_at_ms, reason, stale}, windows [{window_kind, scope, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, observed_at_ms, freshness, source, source_detail, device_id}], credentials [{device_id, …facts…}], collectors [{collector, last_outcome, last_success_at_ms, next_due_at_ms, backoff_until_ms, refused_requests?, last_variant}], no_limit_source: bool, credential_summary?}]}`. Query: `provider`, `agent`, `sort=availability\|provider`, `changed_since`. AL3 |
-| `GET /account-limits/{account_id}`          | One account, in the same shape. AL3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `GET /account-limits/{account_id}/history`  | History rows. Query: `window_kind`, `scope`, `since_ms`, `until_ms`, `limit` (≤ 5000). AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started` (`{refresh_id, account_id, now_ms}`), `refresh_finished` (`{refresh_id, account_id, outcome, collector?, windows, until_ms?, detail?, now_ms}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                                                  |
-| `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}` (optional; `allow_browser` reserved until AL13). Answers `202 {refresh_id, accounts}`, or `409 {reason, until_ms, detail?}` with `reason` one of `backoff`, `host_cap`, `signed_out`, `invalid`, `no_collector`, `credential_unavailable`, `settings_invalid`; `no_collector` carries `detail: collectors_disabled` when a collector would serve the account but `credentials.account-limits.collectors` leaves its class out; `404` for an account not in the registry, `503` on a server (no scheduler). AL11                                                           |
-| `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`, or `409 {reason: local_seq_conflict, resume_after_seq}` when another observation of the device holds one of the batch's numbers. AL15, AL16                                                                                                                                                                                                                                                                                                                                                                                               |
-| `GET /account-limits/sync/windows`          | The stored latest rows written after `changed_since` (the server's Unix ms), with each observation's `local_seq`: `{now_ms, windows: [AccountLimitSyncWindow]}`. What a synchronizing device pulls (see Multi-device, "As implemented"). A data endpoint of the `account-limits` source. AL16                                                                                                                                                                                                                                                                                                                                               |
+| Method and path                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /account-limits`                       | All accounts: `{now_ms, accounts: [{account_id, agent, name, limit_provider, plan_tier, signed_in, availability {state, available_at_ms, reason, stale}, windows [{window_kind, scope, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, observed_at_ms, freshness, source, source_detail, device_id}], credentials [{device_id, …facts…}], collectors [{collector, last_outcome, last_success_at_ms, next_due_at_ms, backoff_until_ms, refused_requests?, last_variant}], no_limit_source: bool, credential_summary?}]}`. Query: `provider`, `agent`, `sort=availability\|provider`, `changed_since`. AL3                                                            |
+| `GET /account-limits/{account_id}`          | One account, in the same shape. AL3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `GET /account-limits/{account_id}/history`  | One window's stored history rows, oldest first: `{now_ms, account_id, window_kind, scope, limit, truncated, rows: [{observed_at_ms, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, source, source_detail, device_id, observation_id, future_skew}]}`. Query: `window_kind` (required), `scope` (default `""`), `since_ms` (inclusive), `until_ms` (exclusive), `limit` (1-5000, default 1000; a larger one is refused `400`, never clamped). The newest `limit` rows of the range are answered, with `truncated` when older ones were left out (read them with `until_ms` = the first row's time). `404` for an account the one-account route does not serve. AL18 |
+| `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started` (`{refresh_id, account_id, now_ms}`), `refresh_finished` (`{refresh_id, account_id, outcome, collector?, windows, until_ms?, detail?, now_ms}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                                                                                                             |
+| `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}` (optional; `allow_browser` reserved until AL13). Answers `202 {refresh_id, accounts}`, or `409 {reason, until_ms, detail?}` with `reason` one of `backoff`, `host_cap`, `signed_out`, `invalid`, `no_collector`, `credential_unavailable`, `settings_invalid`; `no_collector` carries `detail: collectors_disabled` when a collector would serve the account but `credentials.account-limits.collectors` leaves its class out; `404` for an account not in the registry, `503` on a server (no scheduler). AL11                                                                                                                      |
+| `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`, or `409 {reason: local_seq_conflict, resume_after_seq}` when another observation of the device holds one of the batch's numbers. AL15, AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `GET /account-limits/sync/windows`          | The stored latest rows written after `changed_since` (the server's Unix ms), with each observation's `local_seq`: `{now_ms, windows: [AccountLimitSyncWindow]}`. What a synchronizing device pulls (see Multi-device, "As implemented"). A data endpoint of the `account-limits` source. AL16                                                                                                                                                                                                                                                                                                                                                                                                          |
 
 A fallback's row of `collectors[]` also carries its exercise (AL23, see
 [Collector health](#collector-health)): `last_exercise_outcome` (`agree`,
@@ -2704,8 +2736,9 @@ renderer's: it depends on the time of display.
 (the daemon, and the CLI's offline reading of the daemon database) lists
 exactly the registry's accounts, with their stored rows. The rows of an
 account removed from the registry stay in the store, which never deletes
-them, but that account is not listed, not served by
-`GET /account-limits/{account_id}` (`404`) and sends no SSE event; adding it
+them (its history is pruned to the retention tiers like any other, AL18),
+but that account is not listed, not served by
+`GET /account-limits/{account_id}` or its history route (`404`) and sends no SSE event; adding it
 back shows its rows again. The dashboard is the operator's current accounts,
 and the store keeps the history. A server that holds no registry lists every
 account the store has rows for.
@@ -2856,6 +2889,20 @@ OPTIONS
 AL4 delivers the read-only command: the table, `--json`, `--watch`,
 `--provider`, `--agent` and `--sort`. AL11 adds `--refresh` (with
 `--timeout-seconds`) and the `refresh-usage` alias; AL18 adds `--history`.
+
+As built (AL18): `ah credentials status <account> --history <WINDOW>`
+reads `GET /account-limits/{account_id}/history` of the one account ACCOUNT
+names (a name several agents share is refused: name it as
+`<agent>:<name>`), or, with no daemon reachable, the same rows from the
+database read-only through the route's own reader
+(`read_account_limit_history`), with the offline note. WINDOW is a window
+kind, or `5h` for `rolling_5h`. `--since` takes a duration back from now
+(`90m`, `36h`, `7d`, `2w`) or an RFC 3339 time; `--scope` names a scoped
+window (`opus`); `--limit` (1-5000, default 1000) keeps the newest rows.
+The table prints one line per stored reading, oldest first (OBSERVED in
+local time, USED, STATUS, RESET, SOURCE, DEVICE), with a footer when older
+rows were left out; `--json` prints the route's answer. It conflicts with
+`--watch` and `--refresh`.
 
 As built (AL11): `--refresh` lists the selected accounts, opens the event
 stream, posts one `POST /account-limits/{account_id}/refresh` per account

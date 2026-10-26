@@ -2385,3 +2385,192 @@ async fn e2e_a_stale_account_is_refreshed_without_a_flag() {
     );
     let _ = child.kill().await;
 }
+
+// ---------------------------------------------------------------------------
+// History (milestone AL18)
+// ---------------------------------------------------------------------------
+
+/// The observation times of a `--history --json` answer, in order.
+fn history_times(history: &ah_rest_api_contract::AccountLimitHistory) -> Vec<i64> {
+    history.rows.iter().map(|row| row.observed_at_ms).collect()
+}
+
+/// `ah credentials status <account> --history weekly --since 7d` against the
+/// daemon it starts, which answers it through the history route: the seeded
+/// weekly rows of the last seven days come back oldest first (a row nine
+/// days old and the 5-hour window's rows do not), `--limit` bounds them to
+/// the newest with `truncated`, the table prints one line per row, and the
+/// offline reading of the database answers the same rows. A name several
+/// agents share, a missing ACCOUNT, an unknown window and `--watch` are
+/// refused, and no output carries a byte of a stored credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_history_route_and_cli() {
+    let mut log = TestLog::new("history");
+    let fixture = Fixture::new("ah-al18-h-").await;
+    let now = now_ms();
+    fixture.seed_windows(now).await;
+    let weekly = |used: f64, at: i64| Window {
+        account_id: "claude:work-a",
+        agent: "claude",
+        provider: LimitProvider::Anthropic,
+        kind: WindowKind::Weekly,
+        status: WindowStatus::Ok,
+        used_percent: used,
+        reset_at_ms: now + 3 * DAY_MS,
+        observed_at_ms: at,
+    };
+    // Outside `--since 7d`.
+    fixture.record(weekly(5.0, now - 9 * DAY_MS)).await;
+    let mut expected = Vec::new();
+    for (used, at) in [
+        (10.0, now - 6 * DAY_MS),
+        (20.0, now - 4 * DAY_MS),
+        (30.0, now - 2 * DAY_MS),
+        (40.0, now - DAY_MS),
+        (50.0, now - 3 * HOUR_MS),
+    ] {
+        fixture.record(weekly(used, at)).await;
+        expected.push(at);
+    }
+    // The seeded weekly reading (limited, five minutes old) is the newest.
+    expected.push(now - 5 * MINUTE_MS);
+    let since = ["work-a", "--history", "weekly", "--since", "7d"];
+
+    let json = fixture.run(&[&since[..], &["--json"]].concat(), &mut log).await;
+    assert!(
+        json.success,
+        "the --json run failed; see {}",
+        log.path.display()
+    );
+    assert!(!json.stderr.contains(status_note()), "the daemon answered");
+    assert!(
+        fixture.daemon.pid_file().exists(),
+        "the command started the daemon"
+    );
+    let history: ah_rest_api_contract::AccountLimitHistory =
+        serde_json::from_str(&json.stdout).expect("--json prints the history shape");
+    assert_eq!(history.account_id, "claude:work-a");
+    assert_eq!(history.window_kind, "weekly");
+    assert_eq!(
+        history_times(&history),
+        expected,
+        "the rows of the last 7 days, in order"
+    );
+    assert!(!history.truncated);
+    assert_eq!(history.rows[0].used_percent, Some(10.0));
+    assert_eq!(history.rows.last().expect("rows").status, "limited");
+
+    let bounded = fixture
+        .run(
+            &[&since[..], &["--json", "--limit", "2"]].concat(),
+            &mut log,
+        )
+        .await;
+    assert!(
+        bounded.success,
+        "the --limit run failed; see {}",
+        log.path.display()
+    );
+    let bounded: ah_rest_api_contract::AccountLimitHistory =
+        serde_json::from_str(&bounded.stdout).expect("JSON");
+    assert_eq!(
+        history_times(&bounded),
+        expected[4..],
+        "the newest two, oldest first"
+    );
+    assert!(bounded.truncated, "older rows were left out");
+    assert_eq!(bounded.limit, 2);
+
+    // `5h` names the 5-hour window, which has one row of its own.
+    let five_hour = fixture.run(&["claude:work-a", "--history", "5h", "--json"], &mut log).await;
+    assert!(
+        five_hour.success,
+        "the 5h run failed; see {}",
+        log.path.display()
+    );
+    let five_hour: ah_rest_api_contract::AccountLimitHistory =
+        serde_json::from_str(&five_hour.stdout).expect("JSON");
+    assert_eq!(five_hour.window_kind, "rolling_5h");
+    assert_eq!(five_hour.rows.len(), 1);
+
+    let table = fixture.run(&since, &mut log).await;
+    assert!(
+        table.success,
+        "the table run failed; see {}",
+        log.path.display()
+    );
+    let lines: Vec<&str> = table.stdout.lines().collect();
+    assert!(
+        lines[0].contains("claude:work-a") && lines[0].contains("weekly"),
+        "{}",
+        lines[0]
+    );
+    for column in ["OBSERVED", "USED", "STATUS", "RESET", "SOURCE", "DEVICE"] {
+        assert!(lines[1].contains(column), "column {column} in {}", lines[1]);
+    }
+    let rows: Vec<&str> = lines[2..].to_vec();
+    assert_eq!(
+        rows.len(),
+        expected.len(),
+        "one line per row:\n{}",
+        table.stdout
+    );
+    assert!(
+        rows[0].contains("10%") && rows[0].contains("proxy"),
+        "{}",
+        rows[0]
+    );
+    assert!(
+        rows.last().expect("rows").contains("limited"),
+        "{}",
+        table.stdout
+    );
+
+    // The database read-only, with no daemon: the same rows.
+    fixture.daemon.stop();
+    let mut offline = fixture.command(&[&since[..], &["--json"]].concat());
+    offline.env("AH_DAEMON_INPROC", "1");
+    let offline = fixture.run_command(offline, &["(offline)"], &mut log).await;
+    assert!(
+        offline.success,
+        "the offline run failed; see {}",
+        log.path.display()
+    );
+    assert!(offline.stderr.contains(status_note()), "the offline note");
+    let offline: ah_rest_api_contract::AccountLimitHistory =
+        serde_json::from_str(&offline.stdout).expect("JSON");
+    assert_eq!(
+        history_times(&offline),
+        expected,
+        "the offline reading answers the same rows"
+    );
+
+    for (args, why) in [
+        (&["--history", "weekly"][..], "no ACCOUNT"),
+        (
+            &["work-a", "--history", "fortnightly"][..],
+            "an unknown window",
+        ),
+        (&["work-a", "--history", "weekly", "--watch"][..], "--watch"),
+        (
+            &["work-a", "--history", "weekly", "--since", "soon"][..],
+            "an unreadable --since",
+        ),
+        (
+            &["work-a", "--history", "weekly", "--limit", "5001"][..],
+            "a limit above 5000",
+        ),
+    ] {
+        let mut command = fixture.command(args);
+        command.env("AH_DAEMON_INPROC", "1");
+        let refused = fixture.run_command(command, args, &mut log).await;
+        assert!(!refused.success, "{why} is refused");
+    }
+
+    for run in [&json, &table] {
+        for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+            assert_no_secret(&format!("--history {stream}"), text);
+            assert_no_token_shaped_word(&format!("--history {stream}"), text);
+        }
+    }
+}

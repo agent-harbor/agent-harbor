@@ -8242,6 +8242,52 @@ export interface AccountLimitsSyncWindows {
   windows: AccountLimitSyncWindow[];
 }
 
+/** Query of `GET /account-limits/{account_id}/history` (AL18). */
+export interface AccountLimitHistoryQuery {
+  /** The window's period (`rolling_5h`, `weekly`, …). Required. */
+  window_kind: string;
+  /** The window's scope; the account-wide window (`''`) when omitted. */
+  scope?: string;
+  /** Only rows observed at or after this time (Unix ms). */
+  since_ms?: number;
+  /** Only rows observed before this time (Unix ms). */
+  until_ms?: number;
+  /** At most this many rows, the newest of the range, 1-5000 (default 1000). Larger is refused (`400`). */
+  limit?: number;
+}
+
+/** One stored history row of a window (AL18): a reading at its observation time. */
+export interface AccountLimitHistoryRow {
+  observed_at_ms: number;
+  label: string | null;
+  used_percent: number | null;
+  used: number | null;
+  limit_value: number | null;
+  unit: string | null;
+  status: string;
+  reset_at_ms: number | null;
+  window_seconds: number | null;
+  source: string;
+  source_detail: string | null;
+  device_id: string;
+  observation_id: string;
+  /** It lay in the future of the storing database and never became the latest row. */
+  future_skew: boolean;
+}
+
+/** `GET /account-limits/{account_id}/history` (AL18). */
+export interface AccountLimitHistory {
+  now_ms: number;
+  account_id: string;
+  window_kind: string;
+  scope: string;
+  limit: number;
+  /** Older rows of the range were left out; read them with `until_ms` = the first row's `observed_at_ms`. */
+  truncated: boolean;
+  /** Oldest first. */
+  rows: AccountLimitHistoryRow[];
+}
+
 /** SSE `window_updated`. */
 export interface AccountLimitWindowUpdated {
   account_id: string;

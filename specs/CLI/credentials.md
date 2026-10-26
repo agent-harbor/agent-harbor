@@ -630,7 +630,31 @@ OPTIONS
                                 1-3600). Accounts still running then are
                                 reported as such and the stored state is shown.
 
-  NOT IMPLEMENTED yet: `--history` (AL18), see Account-Limits-Dashboard.md § CLI.
+  --history <WINDOW>            Print the stored history of one window of the one
+                                account ACCOUNT names, instead of the view
+                                (milestone AL18; requires ACCOUNT, conflicts
+                                with --watch and --refresh). WINDOW is a window
+                                kind: 5h (or rolling_5h), weekly, daily,
+                                monthly, per_minute, credits, overage, other. A
+                                name several agents share is refused (name it
+                                as <agent>:<name>). Reads
+                                GET /api/v1/account-limits/{account_id}/history,
+                                or the database read-only when no daemon can be
+                                reached (with the offline note). With --json,
+                                prints the route's answer ({now_ms, account_id,
+                                window_kind, scope, limit, truncated, rows}).
+  --since <DURATION|RFC3339>    With --history: only rows observed since then,
+                                a duration back from now (90m, 36h, 7d, 2w) or
+                                an RFC 3339 time. All stored rows when omitted
+                                (history keeps 48 h in full, then one row per
+                                hour to 30 days and one per day to 180 days).
+  --scope <SCOPE>               With --history: the window's scope (opus,
+                                sonnet, ...); the account-wide window when
+                                omitted.
+  --limit <N>                   With --history: at most N rows, the newest
+                                (1-5000, default 1000). When older rows were
+                                left out, a footer says so ("truncated" in
+                                --json).
 
 OUTPUT
   The table (no ACCOUNT argument) has one row per account. Invented example:
@@ -772,12 +796,30 @@ OUTPUT
   plan_tier_source}), which is what the two badges render
   (Account-Limits-Dashboard.md § REST API).
 
+  --history prints one line per stored reading of the window, oldest first.
+  Invented example:
+
+    claude:work-a · weekly · 3 rows
+    OBSERVED          USED  STATUS   RESET             SOURCE  DEVICE
+    2026-10-19 09:12  22%   ok       2026-10-23 08:00  proxy   dev-laptop
+    2026-10-22 17:40  64%   ok       2026-10-23 08:00  api     dev-laptop
+    2026-10-25 11:05  100%  limited  2026-10-30 08:00  proxy   dev-desk
+
+  Times are local. USED is the share, or the count or balance in its unit
+  ("12/50 messages", "12.5 usd") when the provider reports no share. A row
+  is the reading as observed: no presumed reset is applied. A reading that
+  lay in the storing database's future reads "(future)" after its status.
+  An empty range prints "no stored history of weekly for claude:work-a in
+  this range".
+
 EXAMPLES
   ah credentials status
   ah credentials status claude:work-a
   ah credentials status claude:work-a --json
   ah credentials status --agent codex --sort availability --watch
   ah credentials status --refresh --provider anthropic
+  ah credentials status claude:work-a --history weekly --since 7d
+  ah credentials status claude:work-a --history 5h --since 2026-10-24T00:00:00Z --json
 ```
 
 ### ah credentials refresh-usage

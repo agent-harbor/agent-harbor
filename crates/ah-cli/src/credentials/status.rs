@@ -119,6 +119,96 @@ pub struct StatusOptions {
     pub refresh: bool,
     /// The longest wait for a `refresh`.
     pub refresh_timeout: Duration,
+    /// `--history`: print one window's stored history of the one account
+    /// `account` names instead of the view (milestone AL18).
+    pub history: Option<HistoryRequest>,
+}
+
+/// `--history <WINDOW>` with `--since`, `--scope` and `--limit` (milestone
+/// AL18): which rows of which window to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRequest {
+    /// The window kind's stored spelling (`rolling_5h`, `weekly`, …).
+    pub window_kind: String,
+    /// The window's scope; the account-wide window when `None`.
+    pub scope: Option<String>,
+    /// Only rows observed at or after this time (Unix milliseconds).
+    pub since_ms: Option<i64>,
+    /// At most this many rows (the newest), 1-5000.
+    pub limit: i64,
+}
+
+impl HistoryRequest {
+    /// Parse the flags at `now_ms`. `window` is a window kind, or `5h` for
+    /// `rolling_5h` (the table's column name); `since` a duration back from
+    /// now (`90m`, `36h`, `7d`, `2w`, `30s`) or an RFC 3339 time.
+    pub fn parse(
+        window: &str,
+        scope: Option<String>,
+        since: Option<&str>,
+        limit: i64,
+        now_ms: i64,
+    ) -> Result<Self> {
+        let spelling = match window.trim().to_ascii_lowercase().as_str() {
+            "5h" => "rolling_5h".to_string(),
+            other => other.to_string(),
+        };
+        let kind = ah_account_limits::WindowKind::parse(&spelling).map_err(|_| {
+            anyhow!(
+                "--history takes a window kind: 5h, {}",
+                ah_account_limits::WindowKind::ALL
+                    .iter()
+                    .map(|kind| kind.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+        let since_ms = since.map(|since| parse_since(since, now_ms)).transpose()?;
+        Ok(Self {
+            window_kind: kind.as_str().to_string(),
+            scope,
+            since_ms,
+            limit,
+        })
+    }
+
+    fn query(&self) -> ah_rest_api_contract::AccountLimitHistoryQuery {
+        ah_rest_api_contract::AccountLimitHistoryQuery {
+            window_kind: Some(self.window_kind.clone()),
+            scope: self.scope.clone(),
+            since_ms: self.since_ms,
+            until_ms: None,
+            limit: Some(self.limit),
+        }
+    }
+}
+
+/// `--since`: a duration back from `now_ms` (a positive whole number and one
+/// of `s`, `m`, `h`, `d`, `w`) or an RFC 3339 time
+/// (<https://www.rfc-editor.org/rfc/rfc3339>).
+fn parse_since(since: &str, now_ms: i64) -> Result<i64> {
+    let since = since.trim();
+    let invalid =
+        || anyhow!("--since takes a duration back from now (90m, 36h, 7d, 2w) or an RFC 3339 time");
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(since) {
+        return Ok(at.timestamp_millis());
+    }
+    let split = since.find(|c: char| !c.is_ascii_digit()).ok_or_else(invalid)?;
+    let (count, unit) = since.split_at(split);
+    let count: i64 = count.parse().map_err(|_| invalid())?;
+    let unit_ms: i64 = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        "w" => 7 * 86_400_000,
+        _ => return Err(invalid()),
+    };
+    if count <= 0 {
+        return Err(invalid());
+    }
+    let back = count.checked_mul(unit_ms).ok_or_else(invalid)?;
+    Ok(now_ms.saturating_sub(back))
 }
 
 impl StatusOptions {
@@ -138,6 +228,9 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
         Some(account) => Some(AccountSelection::resolve(credentials, account).await?),
         None => None,
     };
+    if let Some(history) = &options.history {
+        return run_history(credentials, &options, history).await;
+    }
     let query = options.query();
     // Held logins (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held
     // logins): their state comes from this host's registry, not the daemon.
@@ -408,6 +501,46 @@ impl DaemonConnection {
         response.json().await.context("decoding the account limits list")
     }
 
+    /// `GET /api/v1/account-limits/{account_id}/history` (milestone AL18).
+    async fn history(
+        &self,
+        account_id: &str,
+        query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    ) -> Result<ah_rest_api_contract::AccountLimitHistory> {
+        let mut url = self.url(
+            &format!("/{}/history", percent_encode_segment(account_id)),
+            &AccountLimitsQuery::default(),
+        )?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(kind) = &query.window_kind {
+                pairs.append_pair("window_kind", kind);
+            }
+            if let Some(scope) = &query.scope {
+                pairs.append_pair("scope", scope);
+            }
+            if let Some(since) = query.since_ms {
+                pairs.append_pair("since_ms", &since.to_string());
+            }
+            if let Some(until) = query.until_ms {
+                pairs.append_pair("until_ms", &until.to_string());
+            }
+            if let Some(limit) = query.limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+        }
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, self.authorization())
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .context("reading account limit history from the daemon")?;
+        let response = ensure_success(response).await?;
+        response.json().await.context("decoding the account limit history")
+    }
+
     /// `GET /api/v1/account-limits/events`, as an open response.
     async fn events(&self, query: &AccountLimitsQuery) -> Result<reqwest::Response> {
         let response = self
@@ -485,6 +618,178 @@ impl<'a> OfflineStore<'a> {
         )
         .await
         .map_err(|error| anyhow!("reading the stored account limits: {error}"))
+    }
+}
+
+impl OfflineStore<'_> {
+    async fn history(
+        &self,
+        account_id: &str,
+        query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    ) -> Result<ah_rest_api_contract::AccountLimitHistory> {
+        ah_rest_server::handlers::account_limits::read_account_limit_history(
+            &self.pool,
+            Some(self.credentials),
+            ah_local_db::DEFAULT_TENANT_ID,
+            account_id,
+            query,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .map_err(|error| anyhow!("reading the stored account limit history: {error}"))
+    }
+}
+
+/// `segment` percent-encoded as one URL path segment (`claude:work-a` as
+/// `claude%3Awork-a`, the spelling the routes document).
+fn percent_encode_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+// ---------------------------------------------------------------------------
+// History (milestone AL18)
+// ---------------------------------------------------------------------------
+
+/// `ah credentials status ACCOUNT --history WINDOW`: the stored history of
+/// one window of the one account ACCOUNT names, from the daemon, or from the
+/// database read-only when no daemon can be reached (with the same note as
+/// the view).
+async fn run_history(
+    credentials: &CredentialsConfig,
+    options: &StatusOptions,
+    history: &HistoryRequest,
+) -> Result<()> {
+    let argument = options
+        .account
+        .as_deref()
+        .ok_or_else(|| anyhow!("--history needs an ACCOUNT"))?;
+    let selection = AccountSelection::resolve(credentials, argument).await?;
+    let account_id = match selection.ids.iter().collect::<Vec<_>>().as_slice() {
+        [one] => (*one).clone(),
+        [] => bail!(
+            "no account matches {argument:?} (name it as <agent>:<name>, a registry name or an \
+             alias)"
+        ),
+        several => bail!(
+            "{argument:?} names {} accounts ({}); name one as <agent>:<name> for --history",
+            several.len(),
+            several.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ")
+        ),
+    };
+    let query = history.query();
+    let mut interrupt = Interrupt::install()?;
+    let connection = tokio::select! {
+        connection = DaemonConnection::connect() => connection,
+        () = interrupt.recv() => return Ok(()),
+    };
+    let answer = match connection {
+        Ok(connection) => connection.history(&account_id, &query).await?,
+        Err(ConnectError::Unreachable(reason)) => {
+            tracing::debug!(error = %format!("{reason:#}"), "account limits: no daemon reachable");
+            eprintln!("{OFFLINE_NOTE}");
+            OfflineStore::open(credentials).await?.history(&account_id, &query).await?
+        }
+        Err(ConnectError::Refused(error)) => return Err(error),
+    };
+    let mut out = std::io::stdout();
+    if options.json {
+        let text = serde_json::to_string_pretty(&answer).context("encoding the history")?;
+        writeln!(out, "{text}").context("writing to stdout")?;
+    } else {
+        write!(
+            out,
+            "{}",
+            render_history(&answer, std::io::stdout().is_terminal())
+        )
+        .context("writing to stdout")?;
+    }
+    Ok(())
+}
+
+/// The history as a table, oldest first: when each reading was observed (local
+/// time), the share (or the amount, for a count or a balance), the status, the
+/// reset, the source and the device. Only stored values: a row is a reading
+/// at its time, so no presumed reset is applied.
+pub fn render_history(
+    history: &ah_rest_api_contract::AccountLimitHistory,
+    terminal: bool,
+) -> String {
+    let window = if history.scope.is_empty() {
+        history.window_kind.clone()
+    } else {
+        format!("{} {}", history.window_kind, history.scope)
+    };
+    let mut text = String::new();
+    if history.rows.is_empty() {
+        text.push_str(&format!(
+            "no stored history of {window} for {} in this range\n",
+            history.account_id
+        ));
+        return text;
+    }
+    text.push_str(&format!(
+        "{} · {window} · {} rows\n",
+        history.account_id,
+        history.rows.len()
+    ));
+    let mut table = GridTable::new()
+        .compact(true)
+        .fit_to_terminal(terminal)
+        .headers(["OBSERVED", "USED", "STATUS", "RESET", "SOURCE", "DEVICE"]);
+    if !terminal {
+        table = table.header_style(ratatui::style::Style::default());
+    }
+    for row in &history.rows {
+        table = table.row(vec![
+            history_clock(row.observed_at_ms),
+            history_amount(row),
+            if row.future_skew {
+                format!("{} (future)", row.status)
+            } else {
+                row.status.clone()
+            },
+            row.reset_at_ms.map_or_else(|| "-".to_string(), history_clock),
+            source_name(&row.source).to_string(),
+            row.device_id.clone(),
+        ]);
+    }
+    // As in the view: no trailing blanks.
+    text.extend(table.render().lines().map(|line| format!("{}\n", line.trim_end())));
+    if history.truncated {
+        text.push_str(&format!(
+            "— older rows left out (at most {} rows; raise --limit or narrow --since)\n",
+            history.limit
+        ));
+    }
+    text
+}
+
+/// `at_ms` as local `2026-10-22 18:00`.
+fn history_clock(at_ms: i64) -> String {
+    use chrono::TimeZone as _;
+    chrono::Local.timestamp_millis_opt(at_ms).single().map_or_else(
+        || "?".to_string(),
+        |at| at.format("%Y-%m-%d %H:%M").to_string(),
+    )
+}
+
+/// `41%`, `12/50 messages`, `12.50 usd`, or `-`.
+fn history_amount(row: &ah_rest_api_contract::AccountLimitHistoryRow) -> String {
+    let unit = row.unit.as_deref().map(|unit| format!(" {unit}")).unwrap_or_default();
+    match (row.used_percent, row.used, row.limit_value) {
+        (Some(percent), _, _) => format!("{percent:.0}%"),
+        (None, Some(used), Some(limit)) => format!("{used}/{limit}{unit}"),
+        (None, Some(used), None) => format!("{used}{unit}"),
+        (None, None, Some(limit)) => format!("{limit}{unit} left"),
+        (None, None, None) => "-".to_string(),
     }
 }
 

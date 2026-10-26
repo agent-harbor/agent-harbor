@@ -2220,3 +2220,517 @@ async fn test_browser_profile_throttle_works_before_chat_history_is_opened() {
     assert_eq!(state.deferred_count, 7);
     log.record("the store reads the window and keeps its sweep columns");
 }
+
+// ---------------------------------------------------------------------------
+// History retention tiers (milestone AL18)
+// ---------------------------------------------------------------------------
+
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// `(observed_at_ms, observation_id, local_seq)` of every history row of one
+/// window of `org`, oldest first.
+async fn window_history(
+    db: &Database,
+    org: &str,
+    account_id: &str,
+    kind: WindowKind,
+) -> Vec<(i64, String, i64)> {
+    let sql = ah_local_db::dialect::portable(
+        db.pool(),
+        "SELECT observed_at_ms, observation_id, local_seq FROM account_limit_observations \
+         WHERE org_id = ? AND account_id = ? AND window_kind = ? AND scope = '' \
+         ORDER BY observed_at_ms, observation_id",
+    )
+    .await
+    .expect("portable");
+    sqlx::query(&sql)
+        .bind(org)
+        .bind(account_id)
+        .bind(kind.as_str())
+        .fetch_all(db.pool())
+        .await
+        .expect("read the history")
+        .iter()
+        .map(|row| {
+            (
+                row.try_get::<i64, _>("observed_at_ms").expect("observed_at_ms"),
+                row.try_get::<String, _>("observation_id").expect("observation_id"),
+                row.try_get::<i64, _>("local_seq").expect("local_seq"),
+            )
+        })
+        .collect()
+}
+
+/// The rows the spec's tiers keep of one window's observation times at `now`,
+/// computed independently of the store's SQL: every row younger than 48 h,
+/// the last of each UTC hour younger than 30 d, the last of each UTC day
+/// younger than 180 d, and the window's newest row (it set the latest row,
+/// and here it is also its device's highest `local_seq`).
+fn tier_survivors(times: &[i64], now: i64) -> std::collections::BTreeSet<i64> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut last_of_hour: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut last_of_day: BTreeMap<i64, i64> = BTreeMap::new();
+    for &t in times {
+        let hour = last_of_hour.entry(t.div_euclid(HOUR_MS)).or_insert(t);
+        *hour = (*hour).max(t);
+        let day = last_of_day.entry(t.div_euclid(DAY_MS)).or_insert(t);
+        *day = (*day).max(t);
+    }
+    let newest = times.iter().copied().max();
+    let mut kept = BTreeSet::new();
+    for &t in times {
+        let age = now - t;
+        let keep = age < 48 * HOUR_MS
+            || (age < 30 * DAY_MS && last_of_hour[&t.div_euclid(HOUR_MS)] == t)
+            || (age < 180 * DAY_MS && last_of_day[&t.div_euclid(DAY_MS)] == t)
+            || Some(t) == newest;
+        if keep {
+            kept.insert(t);
+        }
+    }
+    kept
+}
+
+/// Record `readings` of `org` through the real store, in batches of 500
+/// (each one transaction), numbered by the store.
+async fn record_all(store: &AccountLimitStore<'_>, org: &str, readings: Vec<WindowObservation>) {
+    let readings: Vec<(WindowObservation, Option<i64>)> =
+        readings.into_iter().map(|reading| (reading, None)).collect();
+    for chunk in readings.chunks(500) {
+        store.record_batch(org, chunk, None, NOW).await.expect("record a batch");
+    }
+}
+
+/// Milestone AL18, on one backend: a generated 200-day history of one window
+/// at one row per 10 minutes keeps exactly the tiered rows; a second window of
+/// the same account, whose rows share a day with the first's, keeps the last
+/// row of that day of its own (the tiers are per window); a second pass
+/// deletes nothing.
+async fn exercise_tiered_prune(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al18-tiers");
+    let account = "claude:work-a";
+    let step = 10 * MINUTE_MS;
+    let rows_per_day = DAY_MS / step;
+
+    // The second window first, so the weekly window's newest row is the
+    // device's highest `local_seq`. Its two rows 100 days ago share a UTC day
+    // with weekly rows observed later that day; its third row is recent and
+    // takes the latest row.
+    let day = (NOW - 100 * DAY_MS).div_euclid(DAY_MS) * DAY_MS;
+    let five_hour_times = [
+        day + 3 * HOUR_MS + 5 * MINUTE_MS,
+        day + 4 * HOUR_MS + 5 * MINUTE_MS,
+        NOW - HOUR_MS,
+    ];
+    let five_hour: Vec<WindowObservation> = five_hour_times
+        .iter()
+        .enumerate()
+        .map(|(i, &at)| {
+            observation(
+                account,
+                WindowKind::Rolling5h,
+                WindowStatus::Ok,
+                Some(10.0 + i as f64),
+                None,
+                at,
+            )
+        })
+        .collect();
+    record_all(&store, &org, five_hour).await;
+
+    let weekly_times: Vec<i64> =
+        (0..200 * rows_per_day).map(|i| NOW - 200 * DAY_MS + (i + 1) * step).collect();
+    // All but the newest row are written in bulk, numbered after the 5-hour
+    // rows, as the store would number them (28,800 rows through the store
+    // take minutes on a loaded PostgreSQL). The newest goes through the store,
+    // so it sets the window's latest row and takes the next number.
+    let (newest, bulk) = weekly_times.split_last().expect("rows");
+    bulk_insert_history(db, &org, account, WindowKind::Weekly, bulk, 4).await;
+    let newest = observation(
+        account,
+        WindowKind::Weekly,
+        WindowStatus::Ok,
+        Some(99.0),
+        None,
+        *newest,
+    );
+    record_all(&store, &org, vec![newest]).await;
+    let before = window_history(db, &org, account, WindowKind::Weekly).await;
+    assert_eq!(
+        before.len(),
+        weekly_times.len(),
+        "every generated row is in history"
+    );
+    log.record(format!("generated {} weekly rows", before.len()));
+
+    let report = store.prune_history_of(&org, NOW, None).await.expect("prune");
+    let after: Vec<i64> = window_history(db, &org, account, WindowKind::Weekly)
+        .await
+        .iter()
+        .map(|row| row.0)
+        .collect();
+    let expected = tier_survivors(&weekly_times, NOW);
+    let kept: std::collections::BTreeSet<i64> = after.iter().copied().collect();
+    let ages = |set: Vec<&i64>| -> Vec<String> {
+        set.into_iter()
+            .take(10)
+            .map(|t| format!("{}min", (NOW - t) / MINUTE_MS))
+            .collect()
+    };
+    assert!(
+        kept == expected,
+        "the weekly window keeps exactly the tiered rows ({:?}); kept but not expected (age): {:?}; \
+         expected but pruned (age): {:?}",
+        db.backend(),
+        ages(kept.difference(&expected).collect()),
+        ages(expected.difference(&kept).collect()),
+    );
+    assert_eq!(after.len(), expected.len(), "no row is kept twice");
+    // The shape of the tiers, so the generator itself is checked: 48 h at six
+    // rows an hour, the 28 days after it at one row an hour, and the 150 days
+    // after those at one a day (a bucket straddling a boundary is counted
+    // once).
+    let full = after.iter().filter(|&&t| NOW - t < 48 * HOUR_MS).count();
+    let hourly = after
+        .iter()
+        .filter(|&&t| (48 * HOUR_MS..30 * DAY_MS).contains(&(NOW - t)))
+        .count();
+    let daily = after
+        .iter()
+        .filter(|&&t| (30 * DAY_MS..180 * DAY_MS).contains(&(NOW - t)))
+        .count();
+    assert_eq!(full, 288, "every row of the last 48 h");
+    assert!(
+        (671..=673).contains(&hourly),
+        "one row per hour to 30 d: {hourly}"
+    );
+    assert!(
+        (149..=151).contains(&daily),
+        "one row per day to 180 d: {daily}"
+    );
+    assert!(
+        after.iter().all(|&t| NOW - t < 180 * DAY_MS),
+        "nothing older than 180 d"
+    );
+    for pair in after.windows(2) {
+        let (older, newer) = (pair[0], pair[1]);
+        if NOW - newer >= 30 * DAY_MS {
+            assert_ne!(
+                older.div_euclid(DAY_MS),
+                newer.div_euclid(DAY_MS),
+                "one row per day"
+            );
+        } else if NOW - newer >= 48 * HOUR_MS {
+            assert_ne!(
+                older.div_euclid(HOUR_MS),
+                newer.div_euclid(HOUR_MS),
+                "one row per hour"
+            );
+        }
+    }
+
+    let five_hour_after: Vec<i64> = window_history(db, &org, account, WindowKind::Rolling5h)
+        .await
+        .iter()
+        .map(|row| row.0)
+        .collect();
+    assert_eq!(
+        five_hour_after,
+        [five_hour_times[1], five_hour_times[2]],
+        "the 5-hour window keeps the last row of its own day, beside the weekly window's"
+    );
+    assert_eq!(
+        report.deleted as usize,
+        weekly_times.len() + five_hour_times.len() - after.len() - five_hour_after.len(),
+        "the report counts the deleted rows"
+    );
+    let latest = store.latest_windows(&org, Some(account)).await.expect("latest");
+    assert_eq!(latest.len(), 2, "pruning leaves every latest row");
+    assert_eq!(
+        store.next_local_seq(&org, "dev-workstation-a").await.expect("next"),
+        i64::try_from(weekly_times.len() + five_hour_times.len()).expect("fits") + 1,
+        "the device's numbering continues after its highest number"
+    );
+    let again = store.prune_history_of(&org, NOW, None).await.expect("prune again");
+    assert_eq!(again.deleted, 0, "a second pass deletes nothing");
+    log.record(format!(
+        "kept {} weekly rows ({full} full, {hourly} hourly, {daily} daily)",
+        after.len()
+    ));
+}
+
+/// Milestone AL18: `prune_history` keeps exactly the tiered rows, on SQLite
+/// and PostgreSQL.
+#[tokio::test]
+async fn test_prune_history_keeps_tiered_rows() {
+    let mut log = TestLog::new("account-limits-prune-tiers");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_tiered_prune(&mut log, &sqlite).await;
+    log.record("sqlite passed");
+    let postgres = open_postgres().await;
+    exercise_tiered_prune(&mut log, &postgres).await;
+    log.record("postgres passed");
+}
+
+/// Milestone AL18, on one backend: pruning never drops a row the
+/// synchronization or merge rules still need, whatever its age.
+///
+/// * This device's own rows no server has acknowledged: all of them while
+///   it synchronizes without a cursor, then those after the lowest
+///   acknowledgement of its cursors.
+/// * The row a window's latest row was set from.
+/// * A device's highest `local_seq`, so its numbering never repeats.
+async fn exercise_prune_holds(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al18-holds");
+    let own = "dev-own-a";
+    let other = "dev-other-b";
+    let quiet = "dev-quiet-c";
+    let at_device = |mut reading: WindowObservation, device: &str| {
+        reading.values.device_id = device.into();
+        reading
+    };
+    let weekly = |used: f64, at: i64| {
+        observation(
+            "claude:work-a",
+            WindowKind::Weekly,
+            WindowStatus::Ok,
+            Some(used),
+            None,
+            at,
+        )
+    };
+    // Six own rows of one day 100 days ago (seq 1..6; only the sixth is the
+    // last of its day), and a recent own row (seq 7) that takes the latest
+    // row.
+    let day = (NOW - 100 * DAY_MS).div_euclid(DAY_MS) * DAY_MS;
+    let mut own_rows: Vec<WindowObservation> = (0..6)
+        .map(|i| {
+            at_device(
+                weekly(f64::from(i), day + HOUR_MS + i64::from(i) * 10 * MINUTE_MS),
+                own,
+            )
+        })
+        .collect();
+    own_rows.push(at_device(weekly(50.0, NOW - HOUR_MS), own));
+    record_all(&store, &org, own_rows).await;
+    // Another device: the only row of a daily window, 200 days old (it is
+    // that window's latest row), an older-than-180-days row of a 5-hour
+    // window, and that window's recent row (its highest number).
+    // A daily window with a share, not a credits balance: a NULL share
+    // bound before a number on one PostgreSQL connection is refused
+    // (issues/2026-10-26-a-null-used-percent-before-a-number-is-refused-on-postgresql.org).
+    let daily_only = observation(
+        "claude:work-b",
+        WindowKind::Daily,
+        WindowStatus::Ok,
+        Some(3.0),
+        None,
+        NOW - 200 * DAY_MS,
+    );
+    let stale = observation(
+        "claude:work-b",
+        WindowKind::Rolling5h,
+        WindowStatus::Ok,
+        Some(5.0),
+        None,
+        NOW - 199 * DAY_MS,
+    );
+    let recent = observation(
+        "claude:work-b",
+        WindowKind::Rolling5h,
+        WindowStatus::Ok,
+        Some(6.0),
+        None,
+        NOW - 2 * HOUR_MS,
+    );
+    record_all(
+        &store,
+        &org,
+        vec![
+            at_device(daily_only, other),
+            at_device(stale, other),
+            at_device(recent, other),
+        ],
+    )
+    .await;
+    // A device whose only row is 200 days old in a window another device's
+    // newer row leads: its highest (and only) number.
+    let quiet_row = at_device(weekly(7.0, NOW - 200 * DAY_MS), quiet);
+    let quiet_id = quiet_row.values.observation_id.as_str().to_string();
+    record_all(&store, &org, vec![quiet_row]).await;
+
+    let syncing = ah_local_db::UnsyncedHold {
+        own_device_id: own,
+        sync_without_cursor: true,
+    };
+    let deleted = store.prune_history_of(&org, NOW, Some(syncing)).await.expect("prune");
+    let weekly_rows = window_history(db, &org, "claude:work-a", WindowKind::Weekly).await;
+    let own_old: Vec<i64> = weekly_rows
+        .iter()
+        .filter(|row| row.0 >= day && row.0 < day + DAY_MS)
+        .map(|row| row.2)
+        .collect();
+    assert_eq!(
+        own_old,
+        [1, 2, 3, 4, 5, 6],
+        "no own row is pruned before the first acknowledgement"
+    );
+    log.record(format!(
+        "syncing without a cursor: deleted {}",
+        deleted.deleted
+    ));
+
+    // Two servers: the lower acknowledgement decides.
+    for (server, acked) in [("server-a", 5), ("server-b", 3)] {
+        store
+            .write_sync_cursor(
+                &org,
+                &ah_local_db::SyncCursorRow {
+                    server_id: server.into(),
+                    last_acked_local_seq: acked,
+                    last_pulled_cursor: None,
+                    clock_skew_ms: 0,
+                    last_contact_at_ms: Some(NOW),
+                },
+                NOW,
+            )
+            .await
+            .expect("write a cursor");
+    }
+    // Whatever `sync_without_cursor` says, a cursor's acknowledgement rules.
+    let hold = ah_local_db::UnsyncedHold {
+        own_device_id: own,
+        sync_without_cursor: false,
+    };
+    store.prune_history_of(&org, NOW, Some(hold)).await.expect("prune");
+    let weekly_rows = window_history(db, &org, "claude:work-a", WindowKind::Weekly).await;
+    let own_old: Vec<i64> = weekly_rows
+        .iter()
+        .filter(|row| row.0 >= day && row.0 < day + DAY_MS)
+        .map(|row| row.2)
+        .collect();
+    assert_eq!(
+        own_old,
+        [4, 5, 6],
+        "rows after the lowest acknowledgement (3) are held"
+    );
+
+    store
+        .write_sync_cursor(
+            &org,
+            &ah_local_db::SyncCursorRow {
+                server_id: "server-b".into(),
+                last_acked_local_seq: 7,
+                last_pulled_cursor: None,
+                clock_skew_ms: 0,
+                last_contact_at_ms: Some(NOW),
+            },
+            NOW,
+        )
+        .await
+        .expect("advance a cursor");
+    store.prune_history_of(&org, NOW, Some(hold)).await.expect("prune");
+    let weekly_rows = window_history(db, &org, "claude:work-a", WindowKind::Weekly).await;
+    let own_old: Vec<i64> = weekly_rows
+        .iter()
+        .filter(|row| row.0 >= day && row.0 < day + DAY_MS)
+        .map(|row| row.2)
+        .collect();
+    assert_eq!(
+        own_old,
+        [6],
+        "acknowledged rows are pruned to the tier (the last of the day)"
+    );
+
+    // The other devices' rows, which no hold covers.
+    let daily_rows = window_history(db, &org, "claude:work-b", WindowKind::Daily).await;
+    assert_eq!(
+        daily_rows.len(),
+        1,
+        "the row a latest row was set from is kept at 200 days"
+    );
+    let latest = store.latest_windows(&org, Some("claude:work-b")).await.expect("latest");
+    assert!(
+        latest.iter().any(|row| row.values.observation_id.as_str() == daily_rows[0].1),
+        "and it is still the window's latest row"
+    );
+    let five_hour = window_history(db, &org, "claude:work-b", WindowKind::Rolling5h).await;
+    assert_eq!(
+        five_hour.iter().map(|row| row.0).collect::<Vec<_>>(),
+        [NOW - 2 * HOUR_MS],
+        "an older-than-180-days row nothing needs is pruned"
+    );
+    assert!(
+        weekly_rows.iter().any(|row| row.1 == quiet_id),
+        "a device's highest number is kept at 200 days"
+    );
+    assert_eq!(
+        store.next_local_seq(&org, quiet).await.expect("next"),
+        2,
+        "so the device's next number is not handed out again"
+    );
+    log.record("holds kept");
+}
+
+/// Milestone AL18: pruning keeps unacknowledged own rows, the rows latest rows
+/// were set from and each device's highest number, on SQLite and PostgreSQL.
+#[tokio::test]
+async fn test_prune_history_never_drops_unacknowledged_or_merge_rows_on_both_backends() {
+    let mut log = TestLog::new("account-limits-prune-holds");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_prune_holds(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_prune_holds(&mut log, &postgres).await;
+}
+
+/// Insert history rows of one window of `org` at `times` directly, in one
+/// transaction, numbered from `first_seq` on the fixture device, each with a
+/// share that differs from its neighbours' (so the store would have kept
+/// every one): the generator of the AL18 retention test, whose subject is the
+/// pruning, not the recording. The statements hold only numbers and fixed
+/// identifiers, so they are built as text.
+async fn bulk_insert_history(
+    db: &Database,
+    org: &str,
+    account_id: &str,
+    kind: WindowKind,
+    times: &[i64],
+    first_seq: i64,
+) {
+    let mut tx = db.pool().begin().await.expect("begin");
+    for (chunk_index, chunk) in times.chunks(200).enumerate() {
+        let values: Vec<String> = chunk
+            .iter()
+            .enumerate()
+            .map(|(i, &at)| {
+                let index = chunk_index * 200 + i;
+                let seq = first_seq + i64::try_from(index).expect("fits");
+                format!(
+                    "('{org}', '{account_id}', 'claude', '{provider}', '{kind}', '', \
+                     'Current session', {used}.0, NULL, NULL, NULL, 'ok', NULL, 18000, {at}, \
+                     '{source}', 'anthropic-ratelimit-unified', 'dev-workstation-a', '{id}', \
+                     {at}, 'absolute', {seq}, {NOW}, 0)",
+                    provider = LimitProvider::Anthropic.as_str(),
+                    kind = kind.as_str(),
+                    used = index % 97,
+                    source = LimitSource::ProxyHeader.as_str(),
+                    id = ObservationId::generate(at).as_str(),
+                )
+            })
+            .collect();
+        let sql = format!(
+            "INSERT INTO account_limit_observations (org_id, account_id, agent, \
+               limit_provider, window_kind, scope, label, used_percent, used, limit_value, \
+               unit, status, reset_at_ms, window_seconds, observed_at_ms, source, \
+               source_detail, device_id, observation_id, observed_at_raw_ms, reset_basis, \
+               local_seq, received_at_ms, future_skew) VALUES {}",
+            values.join(", ")
+        );
+        sqlx::query(&sql).execute(&mut *tx).await.expect("insert generated history");
+    }
+    tx.commit().await.expect("commit");
+}

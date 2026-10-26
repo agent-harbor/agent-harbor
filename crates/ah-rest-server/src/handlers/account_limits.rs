@@ -174,7 +174,8 @@ async fn read_accounts(
 /// **Which accounts.** With a registry (the daemon, and the CLI's offline
 /// reading of the daemon database), exactly the registry's accounts: the
 /// dashboard shows the operator's current accounts. The rows of an account
-/// removed from the registry stay in the store, where nothing deletes them,
+/// removed from the registry stay in the store (history only down to the
+/// retention tiers, AL18),
 /// but are not listed; adding the account back shows them again
 /// (`specs/Account-Limits-Dashboard.md` § REST API, "Which accounts are
 /// listed"). Without a registry (a server that holds none), every account the
@@ -784,6 +785,142 @@ pub async fn sync_account_limit_windows(
         now_ms: now,
         windows,
     }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/account-limits/{account_id}/history",
+    params(
+        ("account_id" = String, Path, description = "`<agent>:<name>`, percent-encoded (`claude%3Awork-a`)"),
+        ah_rest_api_contract::AccountLimitHistoryQuery
+    ),
+    responses(
+        (status = 200, description = "The window's stored history rows, oldest first; never a secret", body = ah_rest_api_contract::AccountLimitHistory),
+        (status = 400, description = "No or an unknown `window_kind`, `limit` outside 1-5000, or `until_ms` not after `since_ms`"),
+        (status = 401, description = "No data credential (`data-auth-required`)"),
+        (status = 403, description = "A session token not granted `account-limits`"),
+        (status = 404, description = "Neither the registry nor the store knows the account"),
+        (status = 503, description = "The credential registry could not be read")
+    ),
+    tag = "account-limits"
+)]
+/// `GET /api/v1/account-limits/{account_id}/history` (milestone AL18): the
+/// stored history of one window of one account. The same data endpoint as
+/// the other reads (`crate::data_auth`, the `account-limits` source), scoped
+/// to the caller's organization, and the same accounts as
+/// `GET /api/v1/account-limits/{account_id}` (an account removed from the
+/// registry answers `404`, though its rows are kept).
+pub async fn account_limit_history(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    Query(query): Query<ah_rest_api_contract::AccountLimitHistoryQuery>,
+) -> ServerResult<Json<ah_rest_api_contract::AccountLimitHistory>> {
+    Ok(Json(
+        read_account_limit_history(
+            state.db.pool(),
+            state.config.credential_registry.as_ref(),
+            tenant.org_id().as_str(),
+            &account_id,
+            &query,
+            now_ms(),
+        )
+        .await?,
+    ))
+}
+
+/// The history route's answer over any pool and registry: the route's, and
+/// `ah credentials status --history` reading the daemon database when no
+/// daemon is running (milestone AL18), so both answer the same rows.
+pub async fn read_account_limit_history(
+    pool: &AnyPool,
+    registry: Option<&ah_credentials::CredentialsConfig>,
+    org_id: &str,
+    account_id: &str,
+    query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    now_ms: i64,
+) -> ServerResult<ah_rest_api_contract::AccountLimitHistory> {
+    use ah_rest_api_contract::{
+        ACCOUNT_LIMIT_HISTORY_DEFAULT_LIMIT, ACCOUNT_LIMIT_HISTORY_MAX_LIMIT, AccountLimitHistory,
+        AccountLimitHistoryRow,
+    };
+    // Validate before touching the store, so a malformed request costs
+    // nothing; the spelling of an unknown kind is not echoed back.
+    let window_kind = query
+        .window_kind
+        .as_deref()
+        .ok_or_else(|| ServerError::BadRequest("window_kind is required".to_string()))?;
+    let window_kind = ah_account_limits::WindowKind::parse(window_kind).map_err(|_| {
+        ServerError::BadRequest(format!(
+            "window_kind must be one of {}",
+            ah_account_limits::WindowKind::ALL
+                .iter()
+                .map(|kind| kind.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    })?;
+    let limit = query.limit.unwrap_or(ACCOUNT_LIMIT_HISTORY_DEFAULT_LIMIT);
+    if !(1..=ACCOUNT_LIMIT_HISTORY_MAX_LIMIT).contains(&limit) {
+        return Err(ServerError::BadRequest(format!(
+            "limit must be between 1 and {ACCOUNT_LIMIT_HISTORY_MAX_LIMIT}"
+        )));
+    }
+    if matches!((query.since_ms, query.until_ms), (Some(since), Some(until)) if until <= since) {
+        return Err(ServerError::BadRequest(
+            "until_ms must be after since_ms".to_string(),
+        ));
+    }
+    let scope = query.scope.clone().unwrap_or_default();
+    let accounts = read_accounts_from(pool, registry, org_id).await?;
+    if !accounts.contains_key(account_id) {
+        return Err(ServerError::NotFound("no such account".to_string()));
+    }
+    let page = AccountLimitStore::new(pool)
+        .history_page(
+            org_id,
+            ah_local_db::WindowKey {
+                account_id,
+                window_kind,
+                scope: &scope,
+            },
+            query.since_ms,
+            query.until_ms,
+            limit,
+        )
+        .await?;
+    let rows = page
+        .rows
+        .into_iter()
+        .map(|row| {
+            let values = row.observation.values;
+            AccountLimitHistoryRow {
+                observed_at_ms: values.observed_at_ms,
+                label: values.label,
+                used_percent: values.used_percent,
+                used: values.used,
+                limit_value: values.limit_value,
+                unit: values.unit,
+                status: values.status.as_str().to_string(),
+                reset_at_ms: values.reset_at_ms,
+                window_seconds: values.window_seconds,
+                source: values.source.as_str().to_string(),
+                source_detail: values.source_detail,
+                device_id: values.device_id,
+                observation_id: values.observation_id.as_str().to_string(),
+                future_skew: row.future_skew,
+            }
+        })
+        .collect();
+    Ok(AccountLimitHistory {
+        now_ms,
+        account_id: account_id.to_string(),
+        window_kind: window_kind.as_str().to_string(),
+        scope,
+        limit,
+        truncated: page.truncated,
+        rows,
+    })
 }
 
 /// The daemon's synchronization state for `org_id`'s lists and streams: the

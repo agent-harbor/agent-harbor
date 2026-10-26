@@ -309,6 +309,8 @@ import type {
   LeaderboardFilters,
   LeaderboardResponse,
   UserPreferences,
+  AccountLimitHistory,
+  AccountLimitHistoryQuery,
   AccountLimits,
   AccountLimitsEvent,
   AccountLimitsList,
@@ -1728,6 +1730,24 @@ export class ApiClient {
   /** One account's limits (`GET /api/v1/account-limits/{account_id}`). */
   async getAccountLimits(accountId: string): Promise<AccountLimits> {
     return this.request(`/account-limits/${encodeURIComponent(accountId)}`);
+  }
+
+  /**
+   * One window's stored history (`GET /api/v1/account-limits/{account_id}/history`,
+   * AL18): the newest `limit` rows of the range, oldest first, and whether
+   * older rows were left out (`truncated`).
+   */
+  async getAccountLimitHistory(
+    accountId: string,
+    query: AccountLimitHistoryQuery,
+  ): Promise<AccountLimitHistory> {
+    const params = new URLSearchParams();
+    params.set('window_kind', query.window_kind);
+    if (query.scope !== undefined) params.set('scope', query.scope);
+    if (query.since_ms !== undefined) params.set('since_ms', String(query.since_ms));
+    if (query.until_ms !== undefined) params.set('until_ms', String(query.until_ms));
+    if (query.limit !== undefined) params.set('limit', String(query.limit));
+    return this.request(`/account-limits/${encodeURIComponent(accountId)}/history?${params}`);
   }
 
   /**

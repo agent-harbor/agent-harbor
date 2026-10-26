@@ -238,6 +238,32 @@ pub enum CredentialCommands {
         /// The longest wait for `--refresh`, in seconds.
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_seconds: u64,
+        /// Print the stored history of one window of ACCOUNT instead of the
+        /// view: a window kind (`5h` or `rolling_5h`, `weekly`, `daily`,
+        /// `monthly`, `per_minute`, `credits`, `overage`, `other`).
+        #[arg(
+            long,
+            value_name = "WINDOW",
+            requires = "account",
+            conflicts_with_all = ["watch", "refresh"]
+        )]
+        history: Option<String>,
+        /// With `--history`: only rows observed since then, a duration back
+        /// from now (`7d`, `36h`, `90m`, `2w`) or an RFC 3339 time.
+        #[arg(long, value_name = "DURATION|RFC3339", requires = "history")]
+        since: Option<String>,
+        /// With `--history`: the window's scope (`opus`, `sonnet`, …); the
+        /// account-wide window when omitted.
+        #[arg(long, requires = "history")]
+        scope: Option<String>,
+        /// With `--history`: at most this many rows, the newest (1-5000).
+        #[arg(
+            long,
+            requires = "history",
+            default_value_t = ah_rest_api_contract::ACCOUNT_LIMIT_HISTORY_DEFAULT_LIMIT,
+            value_parser = clap::value_parser!(i64).range(1..=ah_rest_api_contract::ACCOUNT_LIMIT_HISTORY_MAX_LIMIT)
+        )]
+        limit: i64,
     },
     /// Remove an account and its credentials, or (with `--service`) a named
     /// service credential from the vault. An account whose login mailbox was
@@ -1186,7 +1212,22 @@ impl CredentialsArgs {
                 watch,
                 refresh,
                 timeout_seconds,
+                history,
+                since,
+                scope,
+                limit,
             } => {
+                let history = history
+                    .map(|window| {
+                        crate::credentials::status::HistoryRequest::parse(
+                            &window,
+                            scope,
+                            since.as_deref(),
+                            limit,
+                            chrono::Utc::now().timestamp_millis(),
+                        )
+                    })
+                    .transpose()?;
                 crate::credentials::status::run_status(
                     &credentials_config,
                     crate::credentials::status::StatusOptions {
@@ -1198,6 +1239,7 @@ impl CredentialsArgs {
                         watch,
                         refresh,
                         refresh_timeout: std::time::Duration::from_secs(timeout_seconds),
+                        history,
                     },
                 )
                 .await
@@ -1287,6 +1329,7 @@ impl CredentialsArgs {
                             watch: false,
                             refresh: true,
                             refresh_timeout: std::time::Duration::from_secs(timeout_seconds),
+                            history: None,
                         },
                     )
                     .await

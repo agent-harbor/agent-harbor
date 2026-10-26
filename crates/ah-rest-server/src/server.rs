@@ -593,6 +593,15 @@ impl Server {
                 );
                 dependency_tasks.push(deriver.abort_handle());
             }
+            // Account limits (AL18): prune the history to the retention
+            // tiers, on a daemon and on a server alike, holding back this
+            // device's observations no sync server has acknowledged yet.
+            let retention = crate::account_limits::retention::spawn_history_retention(
+                std::sync::Arc::clone(&state.db),
+                config.account_limits_device_id.clone(),
+                config.account_limits_sync.clone(),
+            );
+            dependency_tasks.push(retention.abort_handle());
         }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
@@ -3957,6 +3966,11 @@ fn account_limits_routes() -> Router<AppState> {
         .route(
             "/account-limits/:account_id/refresh",
             post(handlers::account_limits::refresh_account_limits),
+        )
+        // One window's stored history (AL18), a read like the others.
+        .route(
+            "/account-limits/:account_id/history",
+            get(handlers::account_limits::account_limit_history),
         )
 }
 

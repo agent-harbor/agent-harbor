@@ -1329,7 +1329,13 @@ async fn e2e_account_limits_endpoints_refuse_tenant_zero_and_session_tokens_with
     let server = start_server(None).await;
     let mut log = FailureLog::new("account_limits_api", "refusals");
     let http = client();
-    let routes = ["", "/claude%3Awork-a", "/events"];
+    // The history route (AL18) is a read like the others.
+    let routes = [
+        "",
+        "/claude%3Awork-a",
+        "/events",
+        "/claude%3Awork-a/history?window_kind=weekly",
+    ];
 
     for route in routes {
         let (status, body, problem) =
@@ -3439,4 +3445,200 @@ async fn an_executor_and_a_named_key_naming_the_same_id_are_two_devices() {
     let (status, body, _) = post(batch(now, vec![upload("claude:work-a", 2, now, 12.0)])).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(ack(&body).acked_through_seq, 2);
+}
+
+// ---------------------------------------------------------------------------
+// The history route (milestone AL18)
+// ---------------------------------------------------------------------------
+
+/// `GET` of `route` with `authorization`, as `(status, body, problem type)`.
+async fn get_with(
+    http: &reqwest::Client,
+    url: &str,
+    authorization: Option<&str>,
+) -> (StatusCode, String, Option<String>) {
+    let mut request = http.get(url);
+    if let Some(authorization) = authorization {
+        request = request.header(header::AUTHORIZATION, authorization);
+    }
+    read(request.send().await.expect("request")).await
+}
+
+/// The observation times of a history answer, in order.
+fn history_times(history: &Value) -> Vec<i64> {
+    history["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row["observed_at_ms"].as_i64().expect("observed_at_ms"))
+        .collect()
+}
+
+/// `GET /api/v1/account-limits/{account_id}/history` (milestone AL18) against
+/// the real server: it answers the stored rows of one window oldest first,
+/// the newest `limit` of them with `truncated` (and the older page through
+/// `until_ms`), narrowed by `since_ms`; it refuses a `limit` above 5000 (and
+/// 0), a missing or unknown `window_kind` and an empty range with `400`, an
+/// account the registry does not hold (one removed from it included) with
+/// `404`, and a caller without a data credential or grant like the other
+/// reads; and no answer carries a byte of a stored credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limit_history_route_bounds_validates_and_authorizes() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "history_route");
+    let http = client();
+    let now = server.seeded_at_ms;
+    // Five more weekly readings of claude:work-a, each a different share, so
+    // each is appended (the seed holds one, two hours old).
+    let mut expected = vec![now - 2 * HOUR_MS];
+    for step in 1..=5 {
+        let at = now - 2 * HOUR_MS + step * 15 * MINUTE_MS;
+        expected.push(at);
+        record(
+            &server.proxy_db,
+            WindowSpec {
+                account_id: "claude:work-a",
+                agent: "claude",
+                provider: LimitProvider::Anthropic,
+                kind: WindowKind::Weekly,
+                status: WindowStatus::Warning,
+                used_percent: Some(80.0 + step as f64),
+                reset_at_ms: Some(now + DAY_MS),
+                observed_at_ms: at,
+            },
+        )
+        .await;
+    }
+    let gui = format!("AhUiToken {}", server.gui_token());
+    let history = |query: &str| server.url(&format!("/claude%3Awork-a/history?{query}"));
+
+    let all = get_json(&http, &history("window_kind=weekly"), &gui).await;
+    log.record(format_args!("all: {all}"));
+    assert_eq!(history_times(&all), expected, "every row, oldest first");
+    assert_eq!(all["account_id"], "claude:work-a");
+    assert_eq!(all["window_kind"], "weekly");
+    assert_eq!(all["scope"], "");
+    assert_eq!(all["limit"], 1000, "the default limit");
+    assert_eq!(all["truncated"], false);
+    let first = &all["rows"][0];
+    assert_eq!(first["status"], "limited", "rows are stored readings");
+    assert_eq!(first["used_percent"], 100.0);
+    assert_eq!(first["source"], "proxy_header");
+    assert_eq!(first["source_detail"], "anthropic-ratelimit-unified");
+    assert_eq!(first["device_id"], PROXY_DEVICE);
+    assert_eq!(first["future_skew"], false);
+    assert_no_secret("history", &all.to_string());
+
+    let newest = get_json(&http, &history("window_kind=weekly&limit=2"), &gui).await;
+    assert_eq!(
+        history_times(&newest),
+        expected[4..],
+        "the newest two, oldest first"
+    );
+    assert_eq!(newest["truncated"], true, "older rows were left out");
+    let older = get_json(
+        &http,
+        &history(&format!(
+            "window_kind=weekly&limit=5000&until_ms={}",
+            expected[4]
+        )),
+        &gui,
+    )
+    .await;
+    assert_eq!(history_times(&older), expected[..4], "the older page");
+    assert_eq!(older["truncated"], false);
+    let since = get_json(
+        &http,
+        &history(&format!("window_kind=weekly&since_ms={}", expected[3])),
+        &gui,
+    )
+    .await;
+    assert_eq!(
+        history_times(&since),
+        expected[3..],
+        "since_ms is inclusive"
+    );
+    let five_hour = get_json(&http, &history("window_kind=rolling_5h"), &gui).await;
+    assert_eq!(
+        five_hour["rows"].as_array().expect("rows").len(),
+        1,
+        "one window only"
+    );
+    let scoped = get_json(&http, &history("window_kind=weekly&scope=opus"), &gui).await;
+    assert!(
+        scoped["rows"].as_array().expect("rows").is_empty(),
+        "another scope's rows"
+    );
+
+    for (query, why) in [
+        ("window_kind=weekly&limit=5001", "a limit above 5000"),
+        ("window_kind=weekly&limit=0", "a limit of 0"),
+        ("limit=10", "no window_kind"),
+        ("window_kind=fortnightly", "an unknown window_kind"),
+        (
+            "window_kind=weekly&since_ms=10&until_ms=10",
+            "an empty range",
+        ),
+    ] {
+        let (status, body, _) = get_with(&http, &history(query), Some(&gui)).await;
+        log.record(format_args!("{why}: {status} {body}"));
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{why}: {body}");
+        assert!(!body.contains("\"rows\""), "{why}: no rows in a refusal");
+    }
+    let (_, body, _) = get_with(&http, &history("window_kind=weekly&limit=5001"), Some(&gui)).await;
+    assert!(body.contains("5000"), "the refusal names the bound: {body}");
+
+    for account in ["claude%3Anobody", "codex%3Aremoved"] {
+        let (status, body, _) = get_with(
+            &http,
+            &server.url(&format!("/{account}/history?window_kind=rolling_5h")),
+            Some(&gui),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{account}: {body}");
+        assert!(!body.contains("rows"), "{account}: nothing of its history");
+    }
+
+    // The same authorization as the other reads.
+    let (status, body, problem) = get_with(&http, &history("window_kind=weekly"), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "no credential: {body}");
+    assert_eq!(
+        problem.as_deref(),
+        Some("https://docs.example.com/errors/data-auth-required")
+    );
+    assert!(!body.contains("observed_at_ms"), "no data in a refusal");
+    let session = |sources: &[&str]| format!("AhSessionToken {}", server.session_token(sources));
+    let (status, _, problem) = get_with(
+        &http,
+        &history("window_kind=weekly"),
+        Some(&session(&[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE])),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "a session token without the grant"
+    );
+    assert_eq!(
+        problem.as_deref(),
+        Some("https://docs.example.com/errors/data-source-not-granted")
+    );
+    let (status, _, _) = get_with(
+        &http,
+        &history("window_kind=weekly"),
+        Some("AhUiToken al18-not-a-minted-token"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "an unminted GUI token");
+    let granted = get_json(
+        &http,
+        &history("window_kind=weekly"),
+        &session(&[ACCOUNT_LIMITS_SOURCE]),
+    )
+    .await;
+    assert_eq!(
+        history_times(&granted),
+        expected,
+        "a granted session token reads it"
+    );
 }

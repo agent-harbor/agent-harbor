@@ -347,6 +347,198 @@
           }
         }
       },
+      "AccountLimitHistory": {
+        "type": "object",
+        "description": "`GET /account-limits/{account_id}/history` (milestone AL18).",
+        "required": [
+          "now_ms",
+          "account_id",
+          "window_kind",
+          "scope",
+          "limit",
+          "truncated",
+          "rows"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "`<agent>:<name>`."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The limit the rows were read with."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The server's clock when it read the rows (Unix milliseconds)."
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitHistoryRow"
+            },
+            "description": "Oldest first."
+          },
+          "scope": {
+            "type": "string",
+            "description": "The window's scope (`\"\"` for account-wide)."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Whether older rows of the range were left out by `limit`; read them\nwith `until_ms` set to the first row's `observed_at_ms`."
+          },
+          "window_kind": {
+            "type": "string",
+            "description": "The window's period."
+          }
+        }
+      },
+      "AccountLimitHistoryQuery": {
+        "type": "object",
+        "description": "Query of `GET /account-limits/{account_id}/history` (milestone AL18).",
+        "properties": {
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "At most this many rows, 1-5000 (default 1000): the newest of the\nrange. A larger value is refused (`400`)."
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The window's scope; the account-wide window (`\"\"`) when omitted."
+          },
+          "since_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Only rows observed at or after this time (Unix milliseconds)."
+          },
+          "until_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Only rows observed before this time (Unix milliseconds)."
+          },
+          "window_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The window's period (`rolling_5h`, `weekly`, `daily`, `monthly`,\n`per_minute`, `credits`, `overage`, `other`). Required."
+          }
+        }
+      },
+      "AccountLimitHistoryRow": {
+        "type": "object",
+        "description": "One history row of a window, as stored (milestone AL18): a reading at its\nobservation time, not rendered at the response time (no presumed reset).\nIt holds no token, cookie or response body.",
+        "required": [
+          "observed_at_ms",
+          "status",
+          "source",
+          "device_id",
+          "observation_id",
+          "future_skew"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "description": "The device that observed it."
+          },
+          "future_skew": {
+            "type": "boolean",
+            "description": "Whether it lay more than a minute in the future of the database that\nstored it (it never became the latest row)."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider's name for the window."
+          },
+          "limit_value": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The limit in `unit`."
+          },
+          "observation_id": {
+            "type": "string",
+            "description": "The observation's ULID."
+          },
+          "observed_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was observed (skew-corrected Unix milliseconds)."
+          },
+          "reset_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Absolute reset time (Unix milliseconds)."
+          },
+          "source": {
+            "type": "string",
+            "description": "The source (`proxy_header`, `provider_api`, …)."
+          },
+          "source_detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Header family or endpoint path, never a query string."
+          },
+          "status": {
+            "type": "string",
+            "description": "`ok`, `warning`, `limited` or `unknown`, as observed."
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The unit."
+          },
+          "used": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Used amount in `unit`."
+          },
+          "used_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Used share, 0-100, as observed."
+          },
+          "window_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Window length in seconds."
+          }
+        }
+      },
       "AccountLimitObservationUpload": {
         "type": "object",
         "description": "One window observation of a batch: the window fields of\n[`AccountLimitWindow`] as the observer recorded them, with its\n`observation_id`, `local_seq`, raw observation time and reset basis. It\nholds no token, cookie or response body.",
