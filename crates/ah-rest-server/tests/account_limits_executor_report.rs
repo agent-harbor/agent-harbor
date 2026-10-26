@@ -25,6 +25,9 @@
 //!   acknowledged without a row, a renumbered executor is told where to
 //!   resume, and a report naming another executor, a malformed batch and a
 //!   gateway without a database store nothing.
+//! * `the_retention_timer_stops_on_a_login_without_account_limit_grants_on_postgres`:
+//!   the AL18 retention timer, on the same restricted login a hosted gateway
+//!   has, stops after one refused pass instead of warning every hour.
 //!
 //! The PostgreSQL leg needs `DATABASE_URL` (the ephemeral cluster the test
 //! recipes and `scripts/with-ephemeral-postgres.sh` provide); its absence
@@ -969,17 +972,12 @@ async fn executor_asks_a_gateway_that_stores_nothing_once(logs: CapturedLogs) {
     pool.shutdown().await;
 }
 
-/// Review of milestone AL17: a database login that may not write the
-/// account-limit tables (a hosted gateway's `ah_executor_gateway`, which
-/// holds only the gateway control plane; the tables are unserved on a hosted
-/// server) stores nothing on any attempt, so the gateway answers
-/// `unavailable`, which the executor does not repeat on that connection,
-/// rather than `internal`, which it retries every round.
-#[tokio::test]
-async fn a_gateway_login_without_account_limit_grants_answers_unavailable_on_postgres() {
-    let mut log = TestLog::new(
-        "a_gateway_login_without_account_limit_grants_answers_unavailable_on_postgres",
-    );
+/// A migrated PostgreSQL database (`DATABASE_URL`, opened by the cluster's
+/// superuser) and the same database through a fresh login with no grant on
+/// any table, as a hosted server's logins hold none on the account-limit
+/// tables. Returns `(owner, restricted, role)`; drop the role with
+/// [`drop_restricted_login`].
+async fn restricted_postgres() -> (Database, Database, String) {
     let url = std::env::var("DATABASE_URL").expect(
         "DATABASE_URL must name the ephemeral PostgreSQL the test recipes provide; \
          refusing a vacuous pass",
@@ -999,12 +997,10 @@ async fn a_gateway_login_without_account_limit_grants_answers_unavailable_on_pos
         require_ssl: false,
         ..Default::default()
     };
-    // Migrated by the cluster's superuser; then a login with no grant on any
-    // table, as the hosted gateway's has none on these.
     let owner = Database::open_postgres(&url, &config)
         .await
         .expect("PostgreSQL opens and migrates");
-    let role = format!("al17_gateway_{}", uuid::Uuid::new_v4().simple());
+    let role = format!("al_restricted_{}", uuid::Uuid::new_v4().simple());
     sqlx::query(&format!("CREATE ROLE {role} LOGIN"))
         .execute(owner.pool())
         .await
@@ -1016,6 +1012,30 @@ async fn a_gateway_login_without_account_limit_grants_answers_unavailable_on_pos
         Database::connect_existing_postgres(restricted_url.as_str(), &PoolConfig::default())
             .await
             .expect("the restricted login connects");
+    (owner, restricted, role)
+}
+
+/// Close `restricted` and drop its login.
+async fn drop_restricted_login(owner: &Database, restricted: Database, role: &str) {
+    restricted.pool().close().await;
+    sqlx::query(&format!("DROP ROLE {role}"))
+        .execute(owner.pool())
+        .await
+        .expect("drop the restricted login");
+}
+
+/// Review of milestone AL17: a database login that may not write the
+/// account-limit tables (a hosted gateway's `ah_executor_gateway`, which
+/// holds only the gateway control plane; the tables are unserved on a hosted
+/// server) stores nothing on any attempt, so the gateway answers
+/// `unavailable`, which the executor does not repeat on that connection,
+/// rather than `internal`, which it retries every round.
+#[tokio::test]
+async fn a_gateway_login_without_account_limit_grants_answers_unavailable_on_postgres() {
+    let mut log = TestLog::new(
+        "a_gateway_login_without_account_limit_grants_answers_unavailable_on_postgres",
+    );
+    let (owner, restricted, role) = restricted_postgres().await;
 
     let executor = format!("exec-al17-{}", uuid::Uuid::new_v4().simple());
     let t0 = now_ms() - 60_000;
@@ -1037,9 +1057,42 @@ async fn a_gateway_login_without_account_limit_grants_answers_unavailable_on_pos
             != executor_device_id(&executor)),
         "nothing stored"
     );
-    restricted.pool().close().await;
-    sqlx::query(&format!("DROP ROLE {role}"))
-        .execute(owner.pool())
+    drop_restricted_login(&owner, restricted, &role).await;
+}
+
+/// Review of milestone AL18: the history retention timer runs on every open
+/// server, a hosted one included, whose login holds no grant on the
+/// account-limit tables. Its pass there fails the same every hour, so it
+/// stops after the first ([`PassOutcome::Stop`], told once) instead of
+/// warning hourly; with the owner's login the same pass prunes and goes on.
+#[tokio::test]
+async fn the_retention_timer_stops_on_a_login_without_account_limit_grants_on_postgres() {
+    use ah_rest_server::account_limits::retention::{PassOutcome, prune_once, prune_pass};
+    use ah_rest_server::account_limits::sync::SyncStatusHandle;
+    let mut log = TestLog::new(
+        "the_retention_timer_stops_on_a_login_without_account_limit_grants_on_postgres",
+    );
+    let (owner, restricted, role) = restricted_postgres().await;
+    let sync = SyncStatusHandle::default();
+    let now = now_ms();
+
+    let error = prune_once(&restricted, Some(EXECUTOR_HOST_DEVICE), &sync, now)
         .await
-        .expect("drop the restricted login");
+        .expect_err("the login may not read the history");
+    log.line(format!("refused: {error}"));
+    assert!(
+        ah_rest_server::account_limits::login_cannot_reach_tables(&error),
+        "a permission refusal: {error}"
+    );
+    assert_eq!(
+        prune_pass(&restricted, Some(EXECUTOR_HOST_DEVICE), &sync, now).await,
+        PassOutcome::Stop,
+        "the timer stops"
+    );
+    assert_eq!(
+        prune_pass(&owner, Some(EXECUTOR_HOST_DEVICE), &sync, now).await,
+        PassOutcome::Continue,
+        "a login that may prune goes on"
+    );
+    drop_restricted_login(&owner, restricted, &role).await;
 }

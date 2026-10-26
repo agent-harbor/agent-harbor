@@ -69,8 +69,57 @@ pub async fn prune_once(
         .await
 }
 
-/// Prune `database`'s history on [`PRUNE_PERIOD`] until the task is aborted.
-/// A failed pass is logged and retried at the next period.
+/// What the timer does after one pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassOutcome {
+    /// Prune again at the next period (a pass succeeded, or failed in a way
+    /// a later one may not).
+    Continue,
+    /// Stop: this server's database login may not touch the account-limit
+    /// tables, which no later pass changes (a hosted server, where they are
+    /// unserved and its login holds no grant on them).
+    Stop,
+}
+
+/// Run one pass and log its outcome: a deletion at `debug`, a failure at
+/// `warn`, except a login that may not reach the tables
+/// ([`crate::account_limits::login_cannot_reach_tables`]), told once at
+/// `info` and answered [`PassOutcome::Stop`], so a hosted server does not
+/// warn every hour about tables it never serves.
+pub async fn prune_pass(
+    database: &Database,
+    own_device_id: Option<&str>,
+    sync: &SyncStatusHandle,
+    now_ms: i64,
+) -> PassOutcome {
+    match prune_once(database, own_device_id, sync, now_ms).await {
+        Ok(report) => {
+            if report.deleted > 0 {
+                tracing::debug!(
+                    deleted = report.deleted,
+                    "account limits: history pruned to the retention tiers"
+                );
+            }
+            PassOutcome::Continue
+        }
+        Err(error) if crate::account_limits::login_cannot_reach_tables(&error) => {
+            tracing::info!(
+                "account limits: this server's database login may not prune the history; \
+                 retention stays off until restart"
+            );
+            PassOutcome::Stop
+        }
+        // A database error names no credential.
+        Err(error) => {
+            tracing::warn!(%error, "account limits: the history could not be pruned");
+            PassOutcome::Continue
+        }
+    }
+}
+
+/// Prune `database`'s history on [`PRUNE_PERIOD`] until the task is aborted
+/// or a pass answers [`PassOutcome::Stop`]. A failed pass is logged and
+/// retried at the next period.
 pub fn spawn_history_retention(
     database: Arc<Database>,
     own_device_id: Option<String>,
@@ -83,17 +132,10 @@ pub fn spawn_history_retention(
         loop {
             interval.tick().await;
             let now = chrono::Utc::now().timestamp_millis();
-            match prune_once(&database, own_device_id.as_deref(), &sync, now).await {
-                Ok(report) if report.deleted > 0 => tracing::debug!(
-                    deleted = report.deleted,
-                    "account limits: history pruned to the retention tiers"
-                ),
-                Ok(_) => {}
-                // A database error names no credential.
-                Err(error) => tracing::warn!(
-                    %error,
-                    "account limits: the history could not be pruned"
-                ),
+            if prune_pass(&database, own_device_id.as_deref(), &sync, now).await
+                == PassOutcome::Stop
+            {
+                return;
             }
         }
     })

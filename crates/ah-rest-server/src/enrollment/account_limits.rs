@@ -107,9 +107,8 @@ pub async fn report_executor_observations(
 }
 
 /// Whether `error` says the gateway's database login cannot reach the
-/// account-limit tables at all: PostgreSQL `insufficient_privilege` (42501)
-/// or `undefined_table` (42P01), SQLSTATE codes of
-/// <https://www.postgresql.org/docs/current/errcodes-appendix.html>.
+/// account-limit tables at all
+/// ([`crate::account_limits::login_cannot_reach_tables`]).
 ///
 /// A hosted executor gateway runs as `ah_executor_gateway`, which holds only
 /// the gateway control plane (`specs/Hosted-Tenant-Isolation.md`), and the
@@ -118,10 +117,9 @@ pub async fn report_executor_observations(
 /// on any attempt, so it answers `unavailable` (the executor then stops
 /// asking on that connection) rather than `internal` (retried every round).
 fn login_may_not_store(error: &ServerError) -> bool {
-    let ServerError::Database(ah_local_db::Error::Database(sqlx::Error::Database(database))) =
-        error
-    else {
-        return false;
-    };
-    matches!(database.code().as_deref(), Some("42501" | "42P01"))
+    matches!(
+        error,
+        ServerError::Database(database)
+            if crate::account_limits::login_cannot_reach_tables(database)
+    )
 }
