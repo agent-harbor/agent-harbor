@@ -454,13 +454,19 @@ async fn deliver(
                 {
                     ErrorClass::Terminal
                 }
-                // A resume's refusals (Fleet-Session-Archive FSA7) are the
-                // executor's answer too: its agent, its configuration or the
-                // source it may read do not change on a redelivery.
+                // A resume's refusals (Fleet-Session-Archive FSA7, FSA7b) are
+                // the executor's answer too: its agent, its configuration or
+                // the source it may read do not change on a redelivery. A
+                // native session in use is terminal as well: a redelivery
+                // would run the agent whenever the owner happened to end, long
+                // after the caller was told it was refused; the caller asks
+                // again instead.
                 code if code == ah_executor_control_proto::RESUME_AGENT_UNAVAILABLE_CODE
                     || code == ah_executor_control_proto::RESUME_SOURCE_REFUSED_CODE
                     || code == ah_executor_control_proto::RESUME_SOURCE_UNUSABLE_CODE
-                    || code == ah_executor_control_proto::RESUME_UNSUPPORTED_CODE =>
+                    || code == ah_executor_control_proto::RESUME_UNSUPPORTED_CODE
+                    || code == ah_executor_control_proto::RESUME_SOURCE_NOT_FOUND_CODE
+                    || code == ah_executor_control_proto::RESUME_SOURCE_IN_USE_CODE =>
                 {
                     ErrorClass::Terminal
                 }

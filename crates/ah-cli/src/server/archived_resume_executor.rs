@@ -35,6 +35,12 @@
 //! a redelivered request answers the first run's result and never runs the
 //! agent twice.
 //!
+//! A request whose source is a native session in this executor's own store
+//! (`ResumeSource::Native`, FSA7b) is answered by
+//! [`crate::server::native_resume_executor`], with the helpers here: the
+//! agent and its binary, the credential, the working-directory checks and the
+//! upload are the same.
+//!
 //! Not built: an executor whose agent sessions run as another account than
 //! its daemon's refuses ([`RESUME_UNSUPPORTED_CODE`]): writing the native
 //! session into that account's store and reading back the recording it makes
@@ -81,7 +87,7 @@ pub struct ExecutorResumeContext<'a> {
     pub runs_as_daemon: &'a (dyn Fn(&Path) -> Result<bool, PullRpcError> + Send + Sync),
 }
 
-fn refusal(code: &str, message: String) -> PullRpcError {
+pub(crate) fn refusal(code: &str, message: String) -> PullRpcError {
     PullRpcError {
         code: code.to_string(),
         message,
@@ -89,22 +95,18 @@ fn refusal(code: &str, message: String) -> PullRpcError {
 }
 
 /// Answer a [`ah_executor_control_proto::PullRpcRequest::ResumeAgent`] on this
-/// executor.
+/// executor: an archived recording ([`ResumeSource::Archived`], the steps of
+/// the module documentation), or a native session in this executor's store,
+/// in place ([`ResumeSource::Native`],
+/// [`crate::server::native_resume_executor`]).
 pub async fn resume_agent_here(
     context: &ExecutorResumeContext<'_>,
     request: ResumeAgentRequest,
 ) -> Result<ResumeAgentPayload, PullRpcError> {
-    let executor = context.executor;
     let continuation = request.session_id.as_str();
     if !ah_rest_server::ahr_events::is_safe_session_id_component(continuation) {
         return Err(PullRpcError::bad_request(format!(
             "resume_agent: the continuation id '{continuation}' is not a safe session id"
-        )));
-    }
-    let ResumeSource::Archived { session_id: source } = &request.source;
-    if !ah_rest_server::ahr_events::is_safe_session_id_component(source) {
-        return Err(PullRpcError::bad_request(format!(
-            "resume_agent: the source id '{source}' is not a safe session id"
         )));
     }
     if request.prompt.trim().is_empty() {
@@ -112,48 +114,42 @@ pub async fn resume_agent_here(
             "resume_agent: the resumed agent's turn (prompt) is empty".to_string(),
         ));
     }
-    let agent = resumable_agent(&request.agent, executor)?;
-    let binary = agent_binary(agent);
-    if which::which(binary).is_err() {
-        return Err(refusal(
-            RESUME_AGENT_UNAVAILABLE_CODE,
-            format!(
-                "executor {executor} cannot resume session {source} in {}: `{binary}` is not on \
-                 its PATH",
-                agent.as_str()
-            ),
-        ));
+    match &request.source {
+        ResumeSource::Archived { session_id } => {
+            let source = session_id.clone();
+            resume_archived_here(context, &request, &source).await
+        }
+        ResumeSource::Native { native_session_id } => {
+            let native_session_id = native_session_id.clone();
+            crate::server::native_resume_executor::resume_native_here(
+                context,
+                &request,
+                &native_session_id,
+            )
+            .await
+        }
     }
-    let (Some(server_url), Some(credentials)) = (context.server_url, context.credentials) else {
-        return Err(refusal(
-            RESUME_UNSUPPORTED_CODE,
-            format!(
-                "executor {executor} has no hub URL or recording credential in its enrollment, \
-                 so it can neither download session {source} nor upload the continuation"
-            ),
-        ));
-    };
-    let credential = credentials.for_session(continuation);
-    let Some(token) = credential.initial().await else {
-        return Err(refusal(
-            RESUME_SOURCE_REFUSED_CODE,
-            format!(
-                "the hub issued executor {executor} no credential for the continuation \
-                 {continuation}: it is not placed on this executor"
-            ),
-        ));
-    };
-    let renewal: Arc<dyn ah_rest_client::CredentialRenewal> = credential;
-    let target = RestTarget::with_recording_credential(server_url, token, renewal)
-        .map_err(|error| PullRpcError::internal(format!("{error:#}")))?;
+}
 
-    let workdir =
-        tempfile::Builder::new()
-            .prefix("ah-executor-resume-")
-            .tempdir()
-            .map_err(|error| {
-                PullRpcError::internal(format!("creating a temporary directory: {error}"))
-            })?;
+/// The archived resume: download the source's AHR, install a native session
+/// from it and resume that (the steps of the module documentation).
+async fn resume_archived_here(
+    context: &ExecutorResumeContext<'_>,
+    request: &ResumeAgentRequest,
+    source: &str,
+) -> Result<ResumeAgentPayload, PullRpcError> {
+    let executor = context.executor;
+    let continuation = request.session_id.as_str();
+    if !ah_rest_server::ahr_events::is_safe_session_id_component(source) {
+        return Err(PullRpcError::bad_request(format!(
+            "resume_agent: the source id '{source}' is not a safe session id"
+        )));
+    }
+    let agent = resumable_agent(&request.agent, executor)?;
+    require_agent_binary(agent, executor, &format!("session {source}"))?;
+    let target = hub_target(context, continuation, &format!("session {source}")).await?;
+
+    let workdir = resume_workdir()?;
     let ahr = workdir.path().join(format!("session-{source}.ahr"));
     match download_recording_classified(&target, source, &ahr).await {
         Ok(()) => {}
@@ -187,26 +183,12 @@ pub async fn resume_agent_here(
                 ),
             )
         })?;
-    (context.check_cwd)(&cwd.to_string_lossy())?;
-    if !cwd.is_dir() {
-        return Err(refusal(
-            RESUME_SOURCE_UNUSABLE_CODE,
-            format!(
-                "the working directory {} of session {source} does not exist on executor \
-                 {executor}; name another with --cwd",
-                cwd.display()
-            ),
-        ));
-    }
-    if !(context.runs_as_daemon)(&cwd)? {
-        return Err(refusal(
-            RESUME_UNSUPPORTED_CODE,
-            format!(
-                "executor {executor} runs agent sessions as another account than its daemon's, \
-                 and resuming an archived session there is not built yet"
-            ),
-        ));
-    }
+    check_resume_cwd(
+        context,
+        &cwd,
+        &format!("session {source}"),
+        "name another with --cwd",
+    )?;
 
     let launch = LaunchOptions {
         prompt: Some(request.prompt.clone()),
@@ -233,28 +215,12 @@ pub async fn resume_agent_here(
     let run = run_under_record(&resumed, &recording, RecordOutput::File(output_log.clone()))
         .await
         .map_err(|error| PullRpcError::internal(format!("{error:#}")))?;
-    let uploaded_frames = match upload_recording(&target, continuation, &recording).await {
-        Ok(frames) => frames,
-        Err(error) => {
-            // The run happened; its recording must outlive this failure.
-            let kept = workdir.keep();
-            warn!(
-                component = "archived-resume",
-                continuation,
-                kept = %kept.display(),
-                "the continuation's recording was not uploaded; it is kept on this executor"
-            );
-            return Err(PullRpcError::internal(format!(
-                "uploading the recording of the continuation {continuation} failed (it is kept \
-                 at {} on executor {executor}): {error:#}",
-                kept.join("continuation.ahr").display()
-            )));
-        }
-    };
+    let uploaded_frames =
+        upload_continuation(&target, continuation, executor, workdir, &recording).await?;
     let native_session_id = resumed.native_session_id.clone();
     let exit_code = run.exit_code.unwrap_or(-1);
     let result = ArchivedResumeResult {
-        source_session_id: Some(source.clone()),
+        source_session_id: Some(source.to_string()),
         executor: executor.to_string(),
         resumed,
         run: Some(run),
@@ -269,6 +235,132 @@ pub async fn resume_agent_here(
     })
 }
 
+/// Refuse `agent` when its binary is not on this executor's `PATH`; `subject`
+/// names what was to be resumed.
+pub(crate) fn require_agent_binary(
+    agent: SessionFileAgent,
+    executor: &str,
+    subject: &str,
+) -> Result<(), PullRpcError> {
+    let binary = agent_binary(agent);
+    if which::which(binary).is_err() {
+        return Err(refusal(
+            RESUME_AGENT_UNAVAILABLE_CODE,
+            format!(
+                "executor {executor} cannot resume {subject} in {}: `{binary}` is not on its PATH",
+                agent.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The hub, reached with this executor's recording-upload credential for the
+/// continuation, which the hub issues only for a session it placed here.
+/// `subject` names what was to be resumed.
+pub(crate) async fn hub_target(
+    context: &ExecutorResumeContext<'_>,
+    continuation: &str,
+    subject: &str,
+) -> Result<RestTarget, PullRpcError> {
+    let executor = context.executor;
+    let (Some(server_url), Some(credentials)) = (context.server_url, context.credentials) else {
+        return Err(refusal(
+            RESUME_UNSUPPORTED_CODE,
+            format!(
+                "executor {executor} has no hub URL or recording credential in its enrollment, \
+                 so it cannot resume {subject} for the hub nor upload the continuation"
+            ),
+        ));
+    };
+    let credential = credentials.for_session(continuation);
+    let Some(token) = credential.initial().await else {
+        return Err(refusal(
+            RESUME_SOURCE_REFUSED_CODE,
+            format!(
+                "the hub issued executor {executor} no credential for the continuation \
+                 {continuation}: it is not placed on this executor"
+            ),
+        ));
+    };
+    let renewal: Arc<dyn ah_rest_client::CredentialRenewal> = credential;
+    RestTarget::with_recording_credential(server_url, token, renewal)
+        .map_err(|error| PullRpcError::internal(format!("{error:#}")))
+}
+
+/// A private temporary directory for one resume's files (the downloaded AHR,
+/// the continuation's recording, the agent's output).
+pub(crate) fn resume_workdir() -> Result<tempfile::TempDir, PullRpcError> {
+    tempfile::Builder::new()
+        .prefix("ah-executor-resume-")
+        .tempdir()
+        .map_err(|error| PullRpcError::internal(format!("creating a temporary directory: {error}")))
+}
+
+/// Check the working directory a resume runs in exactly as an `ExecuteAgent`
+/// `cwd` is checked: inside the roots this executor serves (`path_refused`),
+/// existing (`resume_source_unusable`, with `remedy`), and run as this daemon's
+/// own account (`resume_unsupported` otherwise).
+pub(crate) fn check_resume_cwd(
+    context: &ExecutorResumeContext<'_>,
+    cwd: &Path,
+    subject: &str,
+    remedy: &str,
+) -> Result<(), PullRpcError> {
+    let executor = context.executor;
+    (context.check_cwd)(&cwd.to_string_lossy())?;
+    if !cwd.is_dir() {
+        return Err(refusal(
+            RESUME_SOURCE_UNUSABLE_CODE,
+            format!(
+                "the working directory {} of {subject} does not exist on executor {executor}; \
+                 {remedy}",
+                cwd.display()
+            ),
+        ));
+    }
+    if !(context.runs_as_daemon)(cwd)? {
+        return Err(refusal(
+            RESUME_UNSUPPORTED_CODE,
+            format!(
+                "executor {executor} runs agent sessions as another account than its daemon's, \
+                 and resuming {subject} there is not built yet"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Upload the continuation's recording; on failure the recording (and the
+/// rest of `workdir`) is kept on this executor and its path named.
+pub(crate) async fn upload_continuation(
+    target: &RestTarget,
+    continuation: &str,
+    executor: &str,
+    workdir: tempfile::TempDir,
+    recording: &Path,
+) -> Result<u64, PullRpcError> {
+    match upload_recording(target, continuation, recording).await {
+        Ok(frames) => Ok(frames),
+        Err(error) => {
+            // The run happened; its recording must outlive this failure.
+            let name = recording.file_name().map(PathBuf::from).unwrap_or_default();
+            let kept = workdir.keep();
+            warn!(
+                component = "session-resume",
+                continuation,
+                kept = %kept.display(),
+                "the continuation's recording was not uploaded; it is kept on this executor"
+            );
+            Err(PullRpcError::internal(format!(
+                "uploading the recording of the continuation {continuation} failed (it is kept \
+                 at {} on executor {executor}): {error:#}",
+                kept.join(name).display()
+            )))
+        }
+    }
+}
+
 /// The capability this executor advertises in its `Hello` because it answers
 /// `ResumeAgent` (`sessions.resume`, Executor-Enrollment.md §6.8): the hub
 /// places a continuation only on an executor that advertises it, `Available`,
@@ -281,7 +373,10 @@ pub fn session_resume_feature() -> ah_domain_types::executor_features::FeatureDe
     let mut attributes = std::collections::BTreeMap::new();
     attributes.insert(
         ah_executor_control_proto::SESSION_RESUME_SOURCES_ATTRIBUTE.to_string(),
-        serde_json::json!([ah_executor_control_proto::RESUME_SOURCE_ARCHIVED]),
+        serde_json::json!([
+            ah_executor_control_proto::RESUME_SOURCE_ARCHIVED,
+            ah_executor_control_proto::RESUME_SOURCE_NATIVE,
+        ]),
     );
     FeatureDescriptor {
         name: canonical::SESSIONS_RESUME.clone(),
@@ -293,13 +388,16 @@ pub fn session_resume_feature() -> ah_domain_types::executor_features::FeatureDe
 }
 
 /// The agent a request names, if this path resumes in it.
-fn resumable_agent(agent: &str, executor: &str) -> Result<SessionFileAgent, PullRpcError> {
+pub(crate) fn resumable_agent(
+    agent: &str,
+    executor: &str,
+) -> Result<SessionFileAgent, PullRpcError> {
     match SessionFileAgent::from_export_format(agent) {
         Ok(agent @ (SessionFileAgent::ClaudeCode | SessionFileAgent::Codex)) => Ok(agent),
         _ => Err(refusal(
             RESUME_AGENT_UNAVAILABLE_CODE,
             format!(
-                "executor {executor} resumes an archived session in {}, not in '{agent}'",
+                "executor {executor} resumes sessions in {}, not in '{agent}'",
                 ARCHIVED_RESUME_AGENTS.join(" or ")
             ),
         )),
@@ -307,7 +405,7 @@ fn resumable_agent(agent: &str, executor: &str) -> Result<SessionFileAgent, Pull
 }
 
 /// The command the agent's resume runs.
-fn agent_binary(agent: SessionFileAgent) -> &'static str {
+pub(crate) fn agent_binary(agent: SessionFileAgent) -> &'static str {
     match agent {
         SessionFileAgent::Codex => "codex",
         _ => "claude",
@@ -315,7 +413,7 @@ fn agent_binary(agent: SessionFileAgent) -> &'static str {
 }
 
 /// The last [`OUTPUT_TAIL_BYTES`] of the agent's output, as text.
-fn output_tail(path: &Path) -> String {
+pub(crate) fn output_tail(path: &Path) -> String {
     let bytes = std::fs::read(path).unwrap_or_default();
     let start = bytes.len().saturating_sub(OUTPUT_TAIL_BYTES);
     String::from_utf8_lossy(&bytes[start..]).into_owned()
