@@ -70,21 +70,51 @@ pub struct ParsedExport {
     pub files: Vec<PathBuf>,
 }
 
-/// Read a file of an export, bounded.
+/// Refuse `path` unless it resolves inside the export at `root`.
+///
+/// A symbolic link anywhere below the root, a planted directory link as much
+/// as a linked file, could make the daemon read files of someone else's
+/// choosing into the history (an unzipped archive can carry links). Links
+/// that stay inside the export are harmless and pass; the root itself may
+/// sit under linked directories (the user names it).
+fn ensure_inside(platform: &'static str, root: &Path, path: &Path) -> Result<(), AdapterError> {
+    let io = |detail: String| AdapterError::Io { platform, detail };
+    let real_root =
+        std::fs::canonicalize(root).map_err(|error| io(format!("{}: {error}", root.display())))?;
+    let real =
+        std::fs::canonicalize(path).map_err(|error| io(format!("{}: {error}", path.display())))?;
+    if real.starts_with(&real_root) {
+        Ok(())
+    } else {
+        Err(io(format!(
+            "{} leads out of the export at {}: a symbolic link is not followed",
+            path.display(),
+            root.display()
+        )))
+    }
+}
+
+/// Read a file of the export at `root`, bounded.
 ///
 /// # Errors
 ///
-/// [`AdapterError::Io`] when it cannot be read or is too large.
-pub fn read_export_file(platform: &'static str, path: &Path) -> Result<Vec<u8>, AdapterError> {
+/// [`AdapterError::Io`] when it cannot be read, is too large, or is not a
+/// regular file inside the export.
+pub fn read_export_file(
+    platform: &'static str,
+    root: &Path,
+    path: &Path,
+) -> Result<Vec<u8>, AdapterError> {
     let io = |detail: String| AdapterError::Io { platform, detail };
-    // A file of an export is a regular file: a symbolic link planted in the
-    // export could make the daemon read a file of someone else's choosing
-    // into the history.
+    // A file of an export is a regular file inside it: a symbolic link
+    // planted in the export could make the daemon read a file of someone
+    // else's choosing into the history.
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| io(format!("{}: {error}", path.display())))?;
     if !metadata.is_file() {
         return Err(io(format!("{} is not a regular file", path.display())));
     }
+    ensure_inside(platform, root, path)?;
     if metadata.len() > MAX_EXPORT_FILE_BYTES {
         return Err(io(format!(
             "{} is larger than {MAX_EXPORT_FILE_BYTES} bytes",
@@ -94,26 +124,32 @@ pub fn read_export_file(platform: &'static str, path: &Path) -> Result<Vec<u8>, 
     std::fs::read(path).map_err(|error| io(format!("{}: {error}", path.display())))
 }
 
-/// Read a JSON file of an export.
+/// Read a JSON file of the export at `root`.
 ///
 /// # Errors
 ///
 /// As [`read_export_file`], or [`AdapterError::Malformed`].
 pub fn read_export_json<T: serde::de::DeserializeOwned>(
     platform: &'static str,
+    root: &Path,
     path: &Path,
 ) -> Result<T, AdapterError> {
-    let bytes = read_export_file(platform, path)?;
+    let bytes = read_export_file(platform, root, path)?;
     serde_json::from_slice(&bytes)
         .map_err(|error| AdapterError::malformed(platform, format!("{}: {error}", path.display())))
 }
 
-/// The entries of a directory of an export, sorted, bounded.
+/// The entries of a directory of the export at `root`, sorted, bounded.
 ///
 /// # Errors
 ///
-/// [`AdapterError::Io`].
-pub fn list_dir(platform: &'static str, dir: &Path) -> Result<Vec<PathBuf>, AdapterError> {
+/// [`AdapterError::Io`], also for a directory that leads out of the export.
+pub fn list_dir(
+    platform: &'static str,
+    root: &Path,
+    dir: &Path,
+) -> Result<Vec<PathBuf>, AdapterError> {
+    ensure_inside(platform, root, dir)?;
     let entries = std::fs::read_dir(dir).map_err(|error| AdapterError::Io {
         platform,
         detail: format!("{}: {error}", dir.display()),

@@ -56,7 +56,7 @@ impl ExportParser for SlackExport {
         let users_path = root.join("users.json");
         let users: Vec<SlackUser> = if users_path.is_file() {
             files.push(users_path.clone());
-            read_export_json(PLATFORM, &users_path)?
+            read_export_json(PLATFORM, root, &users_path)?
         } else {
             Vec::new()
         };
@@ -74,7 +74,7 @@ impl ExportParser for SlackExport {
             let path = root.join(file);
             if path.is_file() {
                 files.push(path.clone());
-                let listed: Vec<ExportChannel> = read_export_json(PLATFORM, &path)?;
+                let listed: Vec<ExportChannel> = read_export_json(PLATFORM, root, &path)?;
                 channels.extend(listed.into_iter().map(|channel| (channel, kind)));
             }
         }
@@ -112,12 +112,12 @@ impl ExportParser for SlackExport {
                 continue;
             }
             let mut drafts = Vec::new();
-            for day_file in list_dir(PLATFORM, &dir)? {
+            for day_file in list_dir(PLATFORM, root, &dir)? {
                 if day_file.extension().and_then(|e| e.to_str()) != Some("json") {
                     continue;
                 }
                 files.push(day_file.clone());
-                let messages: Vec<SlackMessage> = read_export_json(PLATFORM, &day_file)?;
+                let messages: Vec<SlackMessage> = read_export_json(PLATFORM, root, &day_file)?;
                 for message in messages {
                     let Some(at) = ts_instant(&message.ts) else {
                         continue;

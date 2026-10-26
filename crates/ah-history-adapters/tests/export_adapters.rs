@@ -346,3 +346,84 @@ async fn malformed_exports_are_refused() {
         assert!(error.to_string().contains("not a regular file"), "{error}");
     }
 }
+
+/// A directory link planted inside an export (an unzipped archive can carry
+/// links) is not followed out of the export: a Slack channel directory, a
+/// Telegram `files` directory and a Discord `messages` directory that link
+/// to a directory elsewhere make the daemon read nothing from there. The
+/// final file being a regular file is not enough: every component below the
+/// export's root must stay inside it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_directory_link_out_of_an_export_is_not_followed() {
+    let account = ah_local_db::history::SyncAccount {
+        platform: "slack".to_string(),
+        account_id: "T0".to_string(),
+        label: None,
+    };
+    let outside = tempfile::tempdir().expect("outside");
+    write(
+        &outside.path().join("2026-10-20.json"),
+        r#"[{"ts": "1792483300.000100", "user": "U0ADA", "text": "outside kestrel secret"}]"#,
+    );
+    write(&outside.path().join("notes.txt"), "outside kestrel secret");
+    write(
+        &outside.path().join("c333/channel.json"),
+        r#"{"id": "333", "type": 1}"#,
+    );
+    write(
+        &outside.path().join("c333/messages.json"),
+        r#"[{"ID": 7001, "Timestamp": "2026-10-20 08:00:00", "Contents": "outside kestrel secret"}]"#,
+    );
+    let leaked = |export: &ah_history_adapters::exports::ParsedExport| {
+        serde_json::to_string(&export.conversations)
+            .expect("json")
+            .contains("outside kestrel secret")
+    };
+
+    // Slack: the DM's directory is a link to a directory elsewhere.
+    let slack = tempfile::tempdir().expect("slack");
+    slack_export(slack.path());
+    std::fs::remove_dir_all(slack.path().join("D0DM")).expect("rm");
+    std::os::unix::fs::symlink(outside.path(), slack.path().join("D0DM")).expect("symlink");
+    match SlackExport.parse(slack.path(), &account, &[]) {
+        Ok(export) => assert!(!leaked(&export), "the Slack export read through the link"),
+        Err(error) => assert!(
+            error.to_string().contains("leads out of the export"),
+            "{error}"
+        ),
+    }
+
+    // Telegram: a message's file sits under `files/`, a link elsewhere.
+    let telegram = tempfile::tempdir().expect("telegram");
+    std::os::unix::fs::symlink(outside.path(), telegram.path().join("files")).expect("symlink");
+    let document = serde_json::json!({
+        "name": "Fixture Bea", "type": "personal_chat", "id": 2002,
+        "messages": [
+            {"id": 1, "type": "message", "date": "2026-10-20T08:01:00", "date_unixtime": "1792483260",
+             "from": "Fixture Bea", "from_id": "user2002", "text": "attached",
+             "file": "files/notes.txt", "file_name": "notes.txt", "mime_type": "text/plain"}
+        ]
+    });
+    write(&telegram.path().join("result.json"), &document.to_string());
+    let export = TelegramExport.parse(telegram.path(), &account, &[]).expect("parse");
+    assert_eq!(export.conversations.len(), 1, "the message itself is kept");
+    assert!(
+        !leaked(&export),
+        "the Telegram export read through the link"
+    );
+
+    // Discord: the package's `messages` directory is a link elsewhere.
+    let discord = tempfile::tempdir().expect("discord");
+    std::os::unix::fs::symlink(outside.path(), discord.path().join("messages")).expect("symlink");
+    match DiscordExport.parse(discord.path(), &account, &[]) {
+        Ok(export) => assert!(
+            !leaked(&export),
+            "the Discord package read through the link"
+        ),
+        Err(error) => assert!(
+            error.to_string().contains("leads out of the export"),
+            "{error}"
+        ),
+    }
+}

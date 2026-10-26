@@ -95,7 +95,7 @@ impl ExportParser for TelegramExport {
             path.to_path_buf()
         };
         let root = file.parent().map(Path::to_path_buf).unwrap_or_default();
-        let document: Value = read_export_json(PLATFORM, &file)?;
+        let document: Value = read_export_json(PLATFORM, &root, &file)?;
         let self_id = document
             .pointer("/personal_information/user_id")
             .and_then(Value::as_i64)
@@ -191,7 +191,7 @@ impl ExportParser for TelegramExport {
                         .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
                         .and_then(|p| {
                             files.push(p.clone());
-                            read_export_file(PLATFORM, &p).ok()
+                            read_export_file(PLATFORM, &root, &p).ok()
                         })
                         .and_then(|bytes| {
                             extract_text(

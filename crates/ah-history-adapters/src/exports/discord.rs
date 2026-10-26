@@ -150,13 +150,13 @@ impl ExportParser for DiscordExport {
         let index_path = messages_dir.join("index.json");
         let index: HashMap<String, Option<String>> = if index_path.is_file() {
             files.push(index_path.clone());
-            read_export_json(PLATFORM, &index_path)?
+            read_export_json(PLATFORM, path, &index_path)?
         } else {
             HashMap::new()
         };
         let mut conversations = Vec::new();
         let mut found_any = false;
-        for dir in list_dir(PLATFORM, &messages_dir)? {
+        for dir in list_dir(PLATFORM, path, &messages_dir)? {
             if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
                 continue;
             }
@@ -166,7 +166,7 @@ impl ExportParser for DiscordExport {
             }
             found_any = true;
             files.push(channel_file.clone());
-            let info: ChannelInfo = read_export_json(PLATFORM, &channel_file)?;
+            let info: ChannelInfo = read_export_json(PLATFORM, path, &channel_file)?;
             let dir_id = dir
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -175,10 +175,10 @@ impl ExportParser for DiscordExport {
             let channel_id = info.id.clone().unwrap_or(dir_id);
             let messages: Vec<PackageMessage> = if dir.join("messages.json").is_file() {
                 files.push(dir.join("messages.json"));
-                read_export_json(PLATFORM, &dir.join("messages.json"))?
+                read_export_json(PLATFORM, path, &dir.join("messages.json"))?
             } else if dir.join("messages.csv").is_file() {
                 files.push(dir.join("messages.csv"));
-                let bytes = read_export_file(PLATFORM, &dir.join("messages.csv"))?;
+                let bytes = read_export_file(PLATFORM, path, &dir.join("messages.csv"))?;
                 parse_csv(&String::from_utf8_lossy(&bytes))
             } else {
                 Vec::new()

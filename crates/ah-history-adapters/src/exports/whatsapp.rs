@@ -148,20 +148,30 @@ fn attached_file(text: &str) -> Option<String> {
     text.strip_suffix(" (file attached)").map(|name| name.trim().to_string())
 }
 
-/// The chat files at `path`.
-fn chat_files(path: &Path) -> Result<Vec<PathBuf>, AdapterError> {
+/// The directory an export at `path` is read within: the directory itself,
+/// or a chat file's own directory (where its attached files lie).
+fn export_root(path: &Path) -> PathBuf {
+    if path.is_file() {
+        path.parent().map(Path::to_path_buf).unwrap_or_default()
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// The chat files at `path`, inside `root`.
+fn chat_files(root: &Path, path: &Path) -> Result<Vec<PathBuf>, AdapterError> {
     if path.is_file() {
         return Ok(vec![path.to_path_buf()]);
     }
     let mut out = Vec::new();
-    for entry in list_dir(PLATFORM, path)? {
+    for entry in list_dir(PLATFORM, root, path)? {
         let Ok(metadata) = std::fs::symlink_metadata(&entry) else {
             continue;
         };
         if metadata.is_file() && entry.extension().and_then(|e| e.to_str()) == Some("txt") {
             out.push(entry);
         } else if metadata.is_dir() {
-            for nested in list_dir(PLATFORM, &entry)? {
+            for nested in list_dir(PLATFORM, root, &entry)? {
                 if std::fs::symlink_metadata(&nested).is_ok_and(|m| m.is_file())
                     && nested.extension().and_then(|e| e.to_str()) == Some("txt")
                 {
@@ -184,7 +194,8 @@ impl ExportParser for WhatsappExport {
         account: &SyncAccount,
         self_names: &[String],
     ) -> Result<ParsedExport, AdapterError> {
-        let files = chat_files(path)?;
+        let root = export_root(path);
+        let files = chat_files(&root, path)?;
         if files.is_empty() {
             return Err(AdapterError::malformed(
                 PLATFORM,
@@ -195,7 +206,7 @@ impl ExportParser for WhatsappExport {
         let mut conversations = Vec::new();
         for file in &files {
             read.push(file.clone());
-            let bytes = read_export_file(PLATFORM, file)?;
+            let bytes = read_export_file(PLATFORM, &root, file)?;
             let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
             // Messages: (header, continuation lines).
             let mut messages: Vec<(Header, String)> = Vec::new();
@@ -246,7 +257,7 @@ impl ExportParser for WhatsappExport {
                         .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
                         .and_then(|p| {
                             read.push(p.clone());
-                            read_export_file(PLATFORM, p).ok()
+                            read_export_file(PLATFORM, &root, p).ok()
                         })
                         .and_then(|bytes| extract_text(&name, None, &bytes));
                     attachments.push(attachment(&name, None, None, text));
