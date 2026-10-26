@@ -11,6 +11,7 @@
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
 pub mod claude;
+pub mod codex_account;
 pub mod config;
 pub mod crypto;
 pub mod email_imap_source;
