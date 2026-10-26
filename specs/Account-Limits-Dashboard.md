@@ -1238,6 +1238,19 @@ the daemon's own zone, an explicit `GMT±h[:mm]`, or one of the fixed North
 American abbreviations `Intl` prints for `en-US` (`PDT`, `EST`, …). A time
 without a date is its next occurrence after the line.
 
+**Forged lines.** The anchor rule cannot tell the agent's limit message from
+the same words the agent prints at line start itself (its prose, or a tool's
+output it repeats), so a session's output can forge a reading. What a
+forgery can do is bounded (AL19b review): it is recorded only for the
+account the session itself is bound to, its status is always `limited` (it
+can make that account look exhausted), and its reset must
+lie no earlier than the line (less a minute) and no later than the longest
+window the message names plus an hour (`rolling_5h`: 5 h; `weekly`: 7 days;
+Codex, whose message names no window: 7 days; Gemini CLI's time of day: a
+day). A reset outside that range is drift (`out_of_range`) and records
+nothing. A later reading of the next window instance from any other source
+outranks a forged one (merge rule).
+
 **The subscriber.** `AgentLimitMessageObserver`
 (`ah_rest_server::account_limits::agent_output`) is a `SessionEventObserver`
 on the daemon's session store: the store calls it for every event it has

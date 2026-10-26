@@ -84,7 +84,11 @@
 //! to its next occurrence, and its offset places a local time. A zone the
 //! message names is placed when it is a UTC spelling, the clock's own zone,
 //! an explicit `GMT±h[:mm]`, or one of the fixed North American
-//! abbreviations `Intl` prints for `en-US`; any other yields `NoReading`.
+//! abbreviations `Intl` prints for `en-US`; any other yields `NoReading`. A
+//! reset must lie between the line (less a minute) and the longest window the
+//! message names plus an hour (`bounded_reset`); one outside is drift
+//! (`out_of_range`), so a line the agent forges cannot hold an account limited
+//! longer than a real window could.
 
 use ah_domain_types::AgentSoftware;
 
@@ -519,6 +523,29 @@ fn small_number(text: &str) -> Option<i32> {
         .flatten()
 }
 
+/// How far past the longest window a printed reset may lie: Claude Code
+/// prints a reset to the hour (`3pm`), so a reset an hour past a window
+/// opened just now is still that window's.
+const RESET_SLACK_MS: i64 = HOUR_MS;
+
+/// `reset_at_ms` when it lies where a limit printed at `now_ms` can reset:
+/// not before the line (less a minute), and no later than the longest window
+/// the message can name (`max_seconds`) plus [`RESET_SLACK_MS`]. Anything
+/// else is [`FieldClass::OutOfRange`], a drift that records nothing. The
+/// bound keeps a line the agent forges (its own prose starting with the
+/// anchor, or a tool's output it repeats) from holding an account limited
+/// for longer than a real window could, and from recording a reset already
+/// past.
+fn bounded_reset(reset_at_ms: i64, now_ms: i64, max_seconds: i64) -> Result<i64, FieldClass> {
+    let latest = now_ms
+        .saturating_add(max_seconds.saturating_mul(1_000))
+        .saturating_add(RESET_SLACK_MS);
+    if reset_at_ms < now_ms.saturating_sub(MINUTE_MS) || reset_at_ms > latest {
+        return Err(FieldClass::OutOfRange);
+    }
+    Ok(reset_at_ms)
+}
+
 /// `clock` read in another offset (a zone the message named).
 fn clock_in(clock: &MessageClock, offset_minutes: i32, zone: &str) -> MessageClock {
     MessageClock {
@@ -629,6 +656,7 @@ fn parse_claude_hit_your_limit(input: &MessageInput) -> Result<PatternReading, F
     };
     let reset_at_ms =
         crate::screens::claude::parse_reset(reset, &clock_in(&input.clock, offset, zone))?;
+    let reset_at_ms = bounded_reset(reset_at_ms, input.clock.now_ms, window_seconds)?;
     Ok(PatternReading::Window(MessageWindow {
         window_kind,
         scope: scope.to_string(),
@@ -708,17 +736,27 @@ fn after_last<'a>(line: &'a str, marker: &str) -> Option<&'a str> {
     Some(rest.trim().trim_end_matches('.').trim())
 }
 
+/// The longest window a Codex usage limit can be (the plan's weekly one):
+/// the message names no window, so its reset is bounded by the longest.
+const CODEX_LONGEST_WINDOW_SECONDS: i64 = SEVEN_DAYS_SECONDS;
+
 /// A Codex usage-limit window: the message names no window, so its kind is
-/// `other` (account-wide), labelled by the pattern.
-fn codex_window(reset_at_ms: i64, reset_basis: ResetBasis) -> PatternReading {
-    PatternReading::Window(MessageWindow {
+/// `other` (account-wide), labelled by the pattern; its reset bounded
+/// ([`bounded_reset`]).
+fn codex_window(
+    reset_at_ms: i64,
+    reset_basis: ResetBasis,
+    now_ms: i64,
+) -> Result<PatternReading, FieldClass> {
+    let reset_at_ms = bounded_reset(reset_at_ms, now_ms, CODEX_LONGEST_WINDOW_SECONDS)?;
+    Ok(PatternReading::Window(MessageWindow {
         window_kind: WindowKind::Other,
         scope: String::new(),
         label: Some("usage_limit".to_string()),
         reset_at_ms,
         reset_basis,
         window_seconds: None,
-    })
+    }))
 }
 
 fn parse_codex_retry_at(input: &MessageInput) -> Result<PatternReading, FieldClass> {
@@ -734,10 +772,11 @@ fn parse_codex_retry_at(input: &MessageInput) -> Result<PatternReading, FieldCla
         // `%b %-d<suffix>, %Y %-I:%M %p`.
         None => parse_codex_date_time(when, offset),
     };
-    Ok(codex_window(
+    codex_window(
         reset_at_ms.ok_or(FieldClass::TypeMismatch)?,
         ResetBasis::Absolute,
-    ))
+        now_ms,
+    )
 }
 
 /// `Mar 4th, 2026 3:05 PM` in local time at `offset`.
@@ -780,10 +819,11 @@ fn parse_codex_retry_in(input: &MessageInput) -> Result<PatternReading, FieldCla
         return Ok(PatternReading::NoReading);
     }
     let duration_ms = parse_codex_duration(duration).ok_or(FieldClass::TypeMismatch)?;
-    Ok(codex_window(
+    codex_window(
         input.clock.now_ms.saturating_add(duration_ms),
         ResetBasis::Relative,
-    ))
+        input.clock.now_ms,
+    )
 }
 
 /// `format_reset_duration`: up to three `N day(s)`, `N hour(s)`,
@@ -878,6 +918,8 @@ fn parse_gemini_usage_limit(input: &MessageInput) -> Result<PatternReading, Fiel
     let clock = parse_clock_12h(clock).ok_or(FieldClass::TypeMismatch)?;
     let reset_at_ms =
         next_clock_time(clock, input.clock.now_ms, offset).ok_or(FieldClass::TypeMismatch)?;
+    // A time of day is at most a day ahead; the bound holds it to that.
+    let reset_at_ms = bounded_reset(reset_at_ms, input.clock.now_ms, DAY_MS / 1_000)?;
     Ok(PatternReading::Window(MessageWindow {
         window_kind: WindowKind::Other,
         scope: scope.to_string(),
@@ -1281,6 +1323,81 @@ mod tests {
         )
         .expect("a reading");
         assert_eq!(reading.breakage(), None);
+    }
+
+    /// Review of milestone AL19b: a line the agent itself prints at line
+    /// start (or a tool's output it repeats) reads like the agent's limit
+    /// message. Such a forgery can only make the session's own account look
+    /// limited, and the reset bound keeps that to what a real window could
+    /// hold: a reset past the longest window the message names (plus an
+    /// hour), or before the line, is drift and records nothing. As
+    /// implemented, `resets Jan 5, 2030, 3pm (UTC)` held an account limited
+    /// for years and AL9's wait-out with it.
+    #[test]
+    fn a_reset_no_real_window_reaches_is_out_of_range() {
+        let out_of_range = |agent, version, text: &str, clock: &MessageClock| {
+            assert!(
+                matches!(
+                    drift(agent, version, text, clock),
+                    VariantError::Parse {
+                        class: FieldClass::OutOfRange,
+                        ..
+                    }
+                ),
+                "{text:?}"
+            );
+        };
+        // Claude Code: years ahead, a weekly reset past a week and an hour,
+        // a session reset days ahead, a reset in a past year.
+        for text in [
+            "You've hit your weekly limit \u{b7} resets Jan 5, 2030, 3pm (UTC)",
+            "You've hit your weekly limit \u{b7} resets Oct 31, 12pm (UTC)",
+            "You've hit your session limit \u{b7} resets Oct 27, 3pm (UTC)",
+            "You've hit your Opus limit \u{b7} resets Oct 27, 2025, 3pm (UTC)",
+        ] {
+            out_of_range(AgentSoftware::Claude, None, text, &utc());
+        }
+        // The edges: a week and an hour on, and the session window five
+        // hours and an hour on, are still readings.
+        let (_, window) = limited(
+            AgentSoftware::Claude,
+            None,
+            "You've hit your weekly limit \u{b7} resets Oct 31, 11am (UTC)",
+            &utc(),
+        );
+        assert_eq!(window.reset_at_ms, at(2026, 10, 31, 11, 0));
+        limited(
+            AgentSoftware::Claude,
+            None,
+            "You've hit your session limit \u{b7} resets 4pm (UTC)",
+            &utc(),
+        );
+        // Codex: a relative reset of years, a dated one past a week, a dated
+        // one in the past.
+        out_of_range(
+            AgentSoftware::Codex,
+            Some("0.40.0"),
+            "You've hit your usage limit. Try again in 9999 days.",
+            &utc(),
+        );
+        out_of_range(
+            AgentSoftware::Codex,
+            Some("0.60.0"),
+            "You\u{2019}ve hit your usage limit. Try again at Dec 4th, 2026 3:05 PM.",
+            &utc(),
+        );
+        out_of_range(
+            AgentSoftware::Codex,
+            Some("0.60.0"),
+            "You\u{2019}ve hit your usage limit. Try again at Oct 4th, 2026 3:05 PM.",
+            &utc(),
+        );
+        limited(
+            AgentSoftware::Codex,
+            Some("0.40.0"),
+            "You've hit your usage limit. Try again in 6 days 23 hours.",
+            &utc(),
+        );
     }
 
     #[test]

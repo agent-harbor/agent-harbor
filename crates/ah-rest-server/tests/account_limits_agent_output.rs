@@ -75,6 +75,20 @@ fn next_three_pm_utc(at_ms: i64) -> i64 {
     }
 }
 
+/// 15:00 UTC three days after `at_ms`, as Claude Code prints a reset on
+/// another day (`Oct 29, 2026, 3pm`, the year included so the test does not
+/// depend on the year turning), and its Unix milliseconds. Within a week of
+/// the line, as a weekly reset is.
+fn weekly_reset_after(at_ms: i64) -> (String, i64) {
+    let day = (at_ms.div_euclid(DAY_MS) + 3) * DAY_MS;
+    let reset_ms = day + 15 * HOUR_MS;
+    let date = chrono::DateTime::from_timestamp_millis(day).expect("a date");
+    (
+        format!("{}, 3pm (UTC)", date.format("%b %-d, %Y")),
+        reset_ms,
+    )
+}
+
 struct Daemon {
     store: Arc<dyn SessionStore>,
     db: Arc<Database>,
@@ -281,11 +295,12 @@ async fn e2e_session_output_limit_message_records_observation() {
     // Printed while the session ran on work-a: the weekly limit, with a date
     // and a year.
     let weekly_at = bound_at + 2 * MINUTE_MS;
+    let (weekly_reset, weekly_reset_ms) = weekly_reset_after(weekly_at);
     publish(
         &daemon,
         &session_id,
         agent_log(
-            "You've hit your weekly limit \u{b7} resets Jan 5, 2030, 3pm (UTC)",
+            &format!("You've hit your weekly limit \u{b7} resets {weekly_reset}"),
             weekly_at,
         ),
     )
@@ -311,7 +326,7 @@ async fn e2e_session_output_limit_message_records_observation() {
         &daemon,
         &session_id,
         agent_log(
-            "You've hit your Sonnet limit \u{b7} resets Jan 5, 2030, 3pm (UTC)",
+            &format!("You've hit your Sonnet limit \u{b7} resets {weekly_reset}"),
             session_at + 2_000,
         ),
     )
@@ -331,11 +346,7 @@ async fn e2e_session_output_limit_message_records_observation() {
         (WindowKind::Weekly, "")
     );
     assert_eq!(weekly.status, WindowStatus::Limited);
-    assert_eq!(
-        weekly.reset_at_ms,
-        Some(1_893_855_600_000),
-        "2030-01-05T15:00Z"
-    );
+    assert_eq!(weekly.reset_at_ms, Some(weekly_reset_ms), "{weekly_reset}");
     assert_eq!(weekly.observed_at_ms, weekly_at);
 
     // work-b: the session window, recorded once, and the Sonnet window.
