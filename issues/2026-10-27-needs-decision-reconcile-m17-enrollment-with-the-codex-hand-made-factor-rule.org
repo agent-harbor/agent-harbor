@@ -1,0 +1,69 @@
+#+TITLE: NEEDS-DECISION: the M17 hard-credential enrollment path and the Codex rule that operators create factors by hand contradict each other, and a Codex account can reach the M17 surface today
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: codex-refresh @ 2cb54c63a5 (mainline Hard-Credential-Enrollment-and-Transfer § 1.5.1, M17)
+  :area: `specs/Hard-Credential-Enrollment-and-Transfer.md` § 1.5.1; `specs/Codex-OAuth-Refresh.md` § Scope; `crates/ah-rest-server/src/handlers/login.rs` (`login_capabilities_for`, canonical provider `chatgpt`)
+  :END:
+
+* Conflict
+
+  Two specs give opposite rules for ChatGPT/Codex factors.
+
+  - `Hard-Credential-Enrollment-and-Transfer.md` § 1.5.1 (M17): `ah credentials enroll` runs the
+    passkey and TOTP drivers, which drive the provider's security pages by design. This is
+    the mainline design.
+  - `Codex-OAuth-Refresh.md` § Scope and AUP Boundary (DEFERRED-OUT-OF-BAND): driving
+    OpenAI's security-settings UI to create or register a factor is excluded. The operator
+    creates factors by hand, and AH only captures the result.
+
+  The Codex spec is the campaign's governing text for Codex accounts, so its rule governs.
+
+* Resolution proposed (for the owner to confirm)
+
+  For any Codex or ChatGPT account, the M17 provider-UI drivers are excluded. Factor creation at
+  OpenAI stays operator-manual, and AH seals only the material the operator supplies (M6). The
+  M17 spec should state this as an explicit provider exclusion, not leave it to the provider
+  table. The owner decides whether that exclusion is a carve-out in M17 or a change to the
+  campaign rule. This note does not choose.
+
+* Finding that needs action now
+
+  `login_capabilities_for` in `crates/ah-rest-server/src/handlers/login.rs` maps `codex` and
+  `openai` to the `chatgpt` provider. The `chatgpt` entry offers `keep_signed_in` with
+  `methods: [Totp]`, and `default: Totp`. So the capability surface advertises TOTP enrolment for a
+  Codex account. This branch did not run any enrolment and did not change this table. Whether the
+  enrolment driver is reachable for a Codex account from that surface was not verified, and the
+  finding is recorded so it is checked before anything else runs.
+
+  Action: confirm that no enrolment driver runs for a Codex account, and either exclude `codex` from
+  the `chatgpt` mapping for enrolment purposes or gate the enrolment path on the provider's
+  AUP status.
+
+* What this note does not do
+
+  - It does not draft a playbook for the ChatGPT passkey or authenticator setup pages. A playbook
+    of selectors and flow for those pages is a description of driving the provider's security UI,
+    which is the excluded act.
+  - It does not specify a zero- or one-login enrolment that rides a live ChatGPT session. That is
+    automated submission of a factor, and it is excluded.
+  - It does not change any code or the login-capability table.
+
+* Guardrails the owner asked to be stated (noted, not a route to the excluded act)
+
+  Operator-authorised, own machine, own accounts, explicit opt-in, and a visible window rather than
+  headless. These are necessary conditions. They do not lift the exclusion on driving the provider's
+  security UI or automating factor submission. Any change to that exclusion belongs to the AUP
+  owner, and the same decision note as 2cb54c63a5 applies.
+
+* Decision requested
+
+  1. Which spec governs for Codex factors: the Codex rule (recommended), or M17.
+  2. Whether `codex` and `openai` are removed from the `chatgpt` enrolment mapping.
+  3. Whether M17's Codex exclusion is written into the M17 spec.
+
+* Repro
+
+  Not run. Read `login_capabilities_for` at the `chatgpt` arm, and `canonical_provider` for `codex`.
