@@ -1161,6 +1161,11 @@ fn example_cli_argv(command: &str) -> Vec<String> {
             "<CHANNEL_ID>" => "cli".to_string(),
             "<PATH>" => "story.txt".to_string(),
             "<TYPE>" => "cli".to_string(),
+            // `--agent` of `ah session resume` takes only the agents that can
+            // resume a session (`claude-code`, `codex`), and `--native` one of
+            // them with that agent's own session id.
+            "<AGENT>" => "claude-code".to_string(),
+            "<AGENT:NATIVE_ID>" => "claude-code:4a0c9f6e-1b2d-4c3e-8f70-0123456789ab".to_string(),
             "<FILE>" => "response.json".to_string(),
             other if other.starts_with('<') && other.ends_with('>') => "value".to_string(),
             other => other.to_string(),
