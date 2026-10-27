@@ -30,6 +30,11 @@
 //!   folder-trust dialog moves with the arrows and is confirmed with Enter;
 //!   Esc cancels the model picker; a bracketed paste lands as one multi-line
 //!   input; Ctrl-C clears it.
+//! * `real_claude_placeholder_launch_asks_no_api_key_question`: a launch that
+//!   hands Claude Code a placeholder credential (a custom `--llm-api`
+//!   endpoint without a key, the same carrier as remote LLM proxy mode's
+//!   `ah-proxy-managed`) starts without "Do you want to use this API key?",
+//!   with the caller's HOME and with an isolated one.
 //!
 //! The real-TUI tests need the binaries (`AH_CLAUDE_BINARY` /
 //! `AH_CODEX_BINARY`, else `claude` / `codex` on `PATH`) and skip with a
@@ -37,11 +42,13 @@
 //! `_AH_TEST_HOME`, `AH_HOME`, `XDG_RUNTIME_DIR`) are temporary directories
 //! with no real credential; Claude Code gets an onboarding-complete
 //! `.claude.json` and no login, Codex a dummy API key in its `auth.json`. No
-//! prompt is ever submitted, so no model request is made. Every test needs `tmux` and skips
+//! prompt is ever submitted, so no model request is made; the placeholder
+//! test's endpoint is a local listener. Every test needs `tmux` and skips
 //! without it.
 
 use std::{
     io::Write as _,
+    net::TcpListener,
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -630,4 +637,66 @@ fn real_codex_tui_accepts_keys_through_the_recorder() {
     tmux.press_until(&mut log, "Esc closes the picker", "Escape", |screen| {
         !screen.contains("Select Model") && screen.contains("OpenAI Codex")
     });
+}
+
+/// Claude Code's question about an `ANTHROPIC_API_KEY` its configuration has
+/// not approved.
+const API_KEY_QUESTION: &str = "Do you want to use this API key";
+
+#[test]
+fn real_claude_placeholder_launch_asks_no_api_key_question() {
+    let name = "real_claude_placeholder_launch_asks_no_api_key_question";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let Some(claude) = agent_binary("AH_CLAUDE_BINARY", "claude") else {
+        eprintln!("SKIP {name}: Claude Code is not installed (AH_CLAUDE_BINARY or claude on PATH)");
+        return;
+    };
+    // The local stand-in endpoint. Nothing is sent to it (no prompt is
+    // submitted); it only has to be an endpoint no real provider is behind.
+    let endpoint = TcpListener::bind("127.0.0.1:0").expect("bind the stand-in endpoint");
+    let url = format!("http://{}", endpoint.local_addr().expect("address"));
+    for (label, isolation) in [("host", "host"), ("isolated", "isolated")] {
+        let mut log = TestLog::new(&format!("{name}-{label}"));
+        log.line(format!("claude: {}", claude.display()));
+        let world = World::new();
+        seed_claude_home(&world.home());
+        let script = world.launch_script(
+            "claude",
+            &["--home-isolation", isolation, "--llm-api", &url],
+            &["--dangerously-skip-permissions"],
+            &[("AH_CLAUDE_BINARY", claude.display().to_string())],
+        );
+        let tmux = TmuxServer::start(world.root.path(), label, &script);
+        let first = tmux.wait_for(&mut log, "the first screen", |screen| {
+            screen.contains("Yes, I trust this folder")
+                || screen.contains(API_KEY_QUESTION)
+                || screen.contains("bypass permissions")
+                || screen.contains("AH-EXITED")
+        });
+        if first.contains("Yes, I trust this folder") {
+            tmux.press_until(&mut log, "Down selects Yes", "Down", |screen| {
+                screen.contains("❯ Yes, I trust this folder")
+            });
+            tmux.press_until(
+                &mut log,
+                "Enter confirms the trust dialog",
+                "Enter",
+                |screen| !screen.contains("Yes, I trust this folder"),
+            );
+        }
+        let screen = tmux.wait_for(&mut log, "the composer or the API key question", |screen| {
+            screen.contains(API_KEY_QUESTION)
+                || screen.contains("bypass permissions")
+                || screen.contains("AH-EXITED")
+        });
+        assert!(
+            !screen.contains(API_KEY_QUESTION) && screen.contains("bypass permissions"),
+            "{label} HOME: Claude Code must start at its composer without asking about an \
+             API key; screen:\n{screen}\nlog: {}",
+            log.path.display()
+        );
+    }
 }

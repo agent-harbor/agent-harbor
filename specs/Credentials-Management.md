@@ -508,6 +508,34 @@ the agent's own base-URL variable) keeps that endpoint and is not wrapped
 unless capture is required
 ([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
 
+#### Placeholder credentials and interactive Claude Code
+
+An interactive Claude Code stops at "Detected a custom API key in your
+environment … Do you want to use this API key?" (default "No") whenever
+`ANTHROPIC_API_KEY` holds a key whose last 20 characters are not in
+`customApiKeyResponses.approved` of the global configuration it reads
+(`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`; Claude Code 2.1.300).
+It asks about no other credential form. A launch with the caller's own HOME
+(`--home-isolation host`, the fleet's `ai --ah-lite`) reads the user's own
+`~/.claude.json`, which Agent Harbor never writes, so approving the key there is
+not an option, and relocating `CLAUDE_CONFIG_DIR` would take the user's
+settings, history and projects away from the session. Therefore:
+
+- **A placeholder** (remote LLM proxy mode's `ah-proxy-managed`, the custom
+  `--llm-api` placeholder) reaches Claude Code as `ANTHROPIC_AUTH_TOKEN`, never
+  as `ANTHROPIC_API_KEY` (`CredentialRole::placeholder_vars`). Claude Code sends
+  it as `Authorization: Bearer` in the same API-billing mode and does not ask.
+  The remote proxy drops every account-bound header (`authorization` and
+  `x-api-key` alike) before it adds the account's, so what the provider sees is
+  unchanged. This holds for host-home and isolated launches, with request
+  capture on or off.
+- **A configured key** (`--llm-api-key`, a preset key, an API-key account) is a
+  real Anthropic API key and stays in `ANTHROPIC_API_KEY`. In an isolated launch
+  the AH-owned session `.claude.json` approves it the way Claude Code records an
+  approval itself (the key's last 20 characters). With the caller's own HOME it
+  asks once, exactly as Claude Code does for a key the user exports.
+- **An operator-exported credential** is untouched (precedence 2 above).
+
 ### Stored accounts with the host HOME
 
 `--home-isolation host` runs the agent against the caller's real HOME. That HOME
