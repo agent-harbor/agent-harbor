@@ -318,6 +318,13 @@ cleanup_test_suite() {
   # unmarked legacy children; suite-tagged Linux children remain attributable
   # through their inherited environment and owner start identity.
   cleanup_test_processes exit
+  if [[ -n "${_real_agent_homes_state+set}" ]]; then
+    if ! printf '%s\n' "$_real_agent_homes_state" |
+      "$(dirname "$0")/check-real-agent-homes.sh" verify &&
+      [[ "$status" -eq 0 ]]; then
+      status=1
+    fi
+  fi
   exit "$status"
 }
 trap cleanup_test_suite EXIT
@@ -860,6 +867,13 @@ else
     require_free_disk_space "$_disk_label" "$_disk_path" "$_min_free_disk_mib"
   done
 fi
+
+# ── Real agent homes ──────────────────────────────────────────────────────
+# Record the developer's real agent configuration (`~/.grok/config.toml`)
+# before the suite; `cleanup_test_suite` fails the run if a test wrote it.
+# See scripts/check-real-agent-homes.sh for why this is checked here, around
+# the whole run, rather than inside individual tests.
+_real_agent_homes_state="$("$(dirname "$0")/check-real-agent-homes.sh" snapshot)"
 
 # ── Resource limits via cgroups ───────────────────────────────────────────
 # Wrap execution in a systemd transient scope to cap memory.  Gracefully
