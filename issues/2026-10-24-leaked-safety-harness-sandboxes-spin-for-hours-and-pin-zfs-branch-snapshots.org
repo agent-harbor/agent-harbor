@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: partly fixed (2026-10-27: the process leak is fixed; proposals 3 and 4 and the ah-cli launch paths remain)
   :recorded: 2026-10-24
   :observed_in: a developer host running several agent-harbor checkouts; leaked processes started 2026-10-23/24, before 678697d4c1d
   :area: tests/safety-harness/tests/layers_fail_closed.rs (layer7_a_case_is_contained_and_reaped, layer7_a_case_that_overruns_is_killed_and_reported), tests/safety-harness/src/bounded.rs, tests/safety-harness/src/lib.rs (SandboxedCommand), crates/sandbox-core (agent-harbor-sandbox-setup)
@@ -85,3 +85,95 @@
      a free-space guard and a reaper that reports clones it cannot destroy
      because they are busy, naming the PIDs and mount namespaces that hold
      them.
+
+* Status 2026-10-27: root cause found, the leak fixed
+
+** Root cause
+
+  =sbx-helper= never asked sandbox-core to kill the sandbox when the helper
+  dies. The sandbox's PID-namespace init (the workload shell) is not the
+  helper's child but its grandchild, behind the setup helper
+  (=agent-harbor-sandbox-setup=, the first child, which stays outside the
+  namespace and waits for the init). sandbox-core arms
+  =PR_SET_PDEATHSIG(SIGKILL)= on both of them only when the launch asks for
+  it (=die_with_parent=, via =Sandbox::with_launcher_lifecycle= or the
+  supervised lifecycle), and =sbx-helper= asked for neither. So the chain of
+  death signals ended at the helper:
+
+  1. the test process dies (=SIGKILL=: a nextest timeout, a killed run), so
+     no layer-7 teardown runs and nothing writes the case cgroup's
+     =cgroup.kill=;
+  2. the harness's own =PR_SET_PDEATHSIG= (678697d4c1d) kills =sbx-helper=;
+  3. the setup helper has no death signal: it is reparented to init (or the
+     nearest subreaper) and keeps waiting for the namespace init, which keeps
+     running the fixture. That is exactly the observed =agent-harbor-sandbox-setup=
+     with =PPid 1= and a spinning =/bin/sh= child.
+
+  On the cgroup tier the case cgroup still holds both, but only a later
+  establishment *in the same cgroup* sweeps it (=reap_stale_cases=), which a
+  run from another checkout or login scope never is.
+
+  Evidence:
+  - Direct reproduction with the helper built at 9e4a83e3e0a: run
+    =sbx-helper --static-mode -- /bin/sh -c 'printf ran > out; while :; do :; done'=
+    under a parent with =setpriv --pdeathsig KILL=, then =SIGKILL= the
+    parent. =sbx-helper= dies; 2 s later =agent-harbor-sandbox-setup= is
+    alive with =PPid 1= and its =/bin/sh= child is in state =R=. With the
+    fix below, nothing of the sandbox is left 2 s later.
+  - The new test =a_harness_killed_mid_case_leaves_no_sandbox_running=
+    (=tests/safety-harness/tests/harness_death.rs=), which =SIGKILL=s a
+    child test process mid-case, fails without the fix with
+    "2 process(es) of the dead harness's sandbox survived it by 10s:
+    agent-harbor-sandbox-setup; /bin/sh -c printf ran > out; read _ ...".
+
+  Hypotheses that were tested and are not the cause:
+  - The death signal being cleared by the setup's credential changes:
+    sandbox-core already re-arms it after them (=setup_helper.rs=: after
+    the namespace identity is anchored, in the namespace init, and after the
+    privilege drop), and with the lifecycle requested the whole chain dies.
+  - The death signal binding to the forking thread: the harness forks
+    =sbx-helper= from the test thread, which outlives the case, and
+    =sbx-helper= forks from the thread that then blocks in =waitpid= on the
+    sandbox, so neither thread can exit while the sandbox runs.
+  - The shell not being the namespace init: it is (=NSpid= ends in 1); the
+    setup helper is outside the namespace, as its parent, which is why its
+    death alone did nothing.
+
+** Fixed
+
+  - =sbx-helper= now launches with =Sandbox::with_launcher_lifecycle=: the
+    setup helper and the namespace init each die with their parent, so a
+    killed helper takes the whole namespace down (the init's death kills
+    every process in it), and the termination signals it receives are
+    forwarded to the sandbox. Proposal 2.
+  - The layer-7 fixtures end by themselves when the harness is gone
+    (proposal 1). =layer7_a_case_is_contained_and_reaped=,
+    =layer7_a_case_that_overruns_is_killed_and_reported= and the four
+    =bounded.rs= unit tests block in =read= on a pipe whose only writer is
+    the test process, held until the case is reaped: only the case's
+    reaping ends them while the test runs, and the test's death closes the
+    pipe and ends them, without a busy loop.
+    =a_launch_that_never_returns_is_killed_at_its_bound_and_leaves_nothing_behind=
+    (no standard input under =run_within=) loops while a marker in its
+    harness root exists, so it ends when the root is removed.
+  - =a_harness_killed_mid_case_leaves_no_sandbox_running= is the
+    regression test asked for in proposal 2. It runs the harness in a child
+    test process, kills it with =SIGKILL= once the case's sandbox is running,
+    and requires every descendant to be gone within 10 s. The parent is a
+    child subreaper for the test, so survivors are its own descendants and
+    are killed and reaped in the failure path; the workload reads a pipe
+    only the parent writes, so even a survivor nothing could kill ends when
+    the parent goes.
+
+** Still open
+
+  - Production launches through =ah-cli= (=create_sandbox=, used by
+    =ah agent start= and the =ah sandbox= commands) do not request the
+    launcher lifecycle either; only =ah branch exec= does. An =ah= process
+    killed with =SIGKILL= therefore leaves its sandbox's setup helper and
+    workload running in the same way (by code inspection; not reproduced).
+    Not changed here; it needs its own decision and tests.
+  - Proposals 3 (a long-lived sandbox mount namespace keeps other
+    workspaces' branch clones mounted) and 4 (free-space guard and a reaper
+    that names the holders of busy clones) are not addressed.
+

@@ -30,6 +30,7 @@
 //! different is one added variant, never a guessed reading.
 
 use ah_breakage_report::{ChangedField, Expected, FieldPath, Observed};
+use ah_domain_types::model_defaults::identifiers;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -781,10 +782,10 @@ fn cursor_dom_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
 /// scopes: `opus`, `sonnet`).
 fn claude_meter_scope(label: &str) -> String {
     let lowered = label.to_ascii_lowercase();
-    if lowered.contains("opus") {
-        "opus".to_string()
-    } else if lowered.contains("sonnet") {
-        "sonnet".to_string()
+    if lowered.contains(identifiers::OPUS) {
+        identifiers::OPUS.to_string()
+    } else if lowered.contains(identifiers::SONNET) {
+        identifiers::SONNET.to_string()
     } else {
         String::new()
     }

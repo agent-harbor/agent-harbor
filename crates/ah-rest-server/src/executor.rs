@@ -1283,6 +1283,11 @@ fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
         AgentType::Cursor => {
             anyhow::bail!("Cursor session writing/resume is not supported")
         }
+        // `ah muse` exists (Muse campaign M4), but Muse has no session writer
+        // to seed a resumed session with until M5/M7.
+        AgentType::Muse => {
+            anyhow::bail!("Muse session writing/resume is not supported yet")
+        }
         AgentType::CopilotChat => {
             anyhow::bail!("VS Code Copilot Chat session writing/resume is not supported")
         }
@@ -1388,6 +1393,7 @@ fn rest_provider_credential_roles(agent_software: &AgentSoftware) -> &'static [C
         AgentSoftware::Opencode => &[llm_credentials::OPENCODE_API_KEY_ROLE],
         AgentSoftware::Goose | AgentSoftware::Qwen => &[llm_credentials::OPENAI_API_KEY_ROLE],
         AgentSoftware::Grok => &[llm_credentials::XAI_API_KEY_ROLE],
+        AgentSoftware::Muse => &[llm_credentials::META_API_KEY_ROLE],
         // Keep the historical generic OpenAI fallback for agent families
         // without a dedicated REST-provider contract. The endpoint mapping is
         // likewise generic in `configure_llm_provider_env_vars` below.
@@ -1440,7 +1446,11 @@ fn rest_provider_credential_transport(
         | AgentSoftware::Opencode
         | AgentSoftware::Goose
         | AgentSoftware::Qwen
-        | AgentSoftware::Grok => RestProviderCredentialTransport::EnvironmentComplete,
+        | AgentSoftware::Grok
+        // Muse reads `META_API_KEY` (`llm_credentials::META_API_KEY_ROLE`,
+        // released by `configure_llm_provider_env_vars`) and `ah muse` applies
+        // the same precedence to it before spawning `muse` (Muse campaign M4).
+        | AgentSoftware::Muse => RestProviderCredentialTransport::EnvironmentComplete,
         AgentSoftware::CursorCli
         | AgentSoftware::Cursor
         | AgentSoftware::AntiGravity
@@ -1490,6 +1500,7 @@ fn append_rest_provider_cli_args(
 /// | Copilot     | `COPILOT_PROVIDER_BASE_URL` (with `/v1` suffix), `COPILOT_PROVIDER_TYPE`, `COPILOT_PROVIDER_API_KEY`, `GH_TOKEN`, `GITHUB_TOKEN`, `COPILOT_MODEL` |
 /// | Gemini      | `GOOGLE_GEMINI_BASE_URL` (without `/v1` suffix), `GEMINI_API_KEY`, `GOOGLE_API_KEY` |
 /// | Amp         | `AMP_URL`, `AMP_API_KEY`                                       |
+/// | Muse        | `META_API_KEY` (the endpoint is the launcher's `--llm-api`)    |
 ///
 /// An agent with no arm here falls through to the generic OpenAI names, which
 /// is right only for the agents that actually read them. Copilot, Gemini and
@@ -1638,6 +1649,14 @@ fn configure_llm_provider_env_vars(
         AgentSoftware::Amp => {
             env_vars.push(("AMP_URL".to_string(), strip_v1_suffix(base_url)));
             debug!("Configured Amp with AMP_URL and AMP_API_KEY");
+        }
+        AgentSoftware::Muse => {
+            // Muse has no endpoint variable: the base URL reaches it as
+            // `--base-url` (from the launcher's `--llm-api`, which
+            // `append_rest_provider_cli_args` always passes). The generic
+            // OpenAI names would be stripped by the adapter anyway, so none
+            // are published; only `META_API_KEY` (added below) is.
+            debug!("Configured Muse with META_API_KEY; the endpoint travels as --llm-api");
         }
         _ => {
             // For other agents, fall back to generic OpenAI-style env vars
@@ -12942,129 +12961,8 @@ mod tests {
         assert_eq!(inline["model"], "agent-harbor/opencode-production");
     }
 
-    #[test]
-    #[serial_test::parallel(env)]
-    fn every_agent_software_has_an_explicit_credential_transport_category() {
-        let complete: HashSet<_> = AgentSoftware::all()
-            .iter()
-            .copied()
-            .filter(|agent| {
-                rest_provider_credential_transport(agent)
-                    == RestProviderCredentialTransport::EnvironmentComplete
-            })
-            .collect();
-        assert_eq!(
-            complete,
-            HashSet::from([
-                AgentSoftware::Claude,
-                AgentSoftware::Codex,
-                AgentSoftware::Copilot,
-                AgentSoftware::Gemini,
-                AgentSoftware::Amp,
-                AgentSoftware::Opencode,
-                AgentSoftware::Goose,
-                AgentSoftware::Qwen,
-                AgentSoftware::Grok,
-            ])
-        );
-        let compatibility: HashSet<_> = AgentSoftware::all()
-            .iter()
-            .copied()
-            .filter(|agent| {
-                rest_provider_credential_transport(agent)
-                    == RestProviderCredentialTransport::CompatibilityArgv
-            })
-            .collect();
-        assert_eq!(
-            compatibility,
-            HashSet::from([
-                AgentSoftware::CursorCli,
-                AgentSoftware::Cursor,
-                AgentSoftware::AntiGravity,
-                AgentSoftware::Antigravity,
-                AgentSoftware::Acp,
-                AgentSoftware::CloudCodex,
-                AgentSoftware::CloudCopilot,
-                AgentSoftware::CloudCursor,
-                AgentSoftware::CloudJules,
-            ])
-        );
-        assert_eq!(
-            complete.len() + compatibility.len(),
-            AgentSoftware::all().len()
-        );
-
-        let provider = test_llm_provider(Some("transport-model"));
-        for agent in AgentSoftware::all() {
-            let mut args = vec!["--existing".to_string(), "value".to_string()];
-            append_rest_provider_cli_args(agent, &provider, &mut args);
-
-            assert_eq!(
-                &args[..4],
-                [
-                    "--existing",
-                    "value",
-                    "--llm-api",
-                    provider.base_url.as_str()
-                ]
-            );
-            let key_positions: Vec<_> = args
-                .iter()
-                .enumerate()
-                .filter_map(|(index, arg)| (arg == "--llm-api-key").then_some(index))
-                .collect();
-            match rest_provider_credential_transport(agent) {
-                RestProviderCredentialTransport::EnvironmentComplete => {
-                    assert!(
-                        key_positions.is_empty(),
-                        "complete {agent:?} transport must keep its credential out of argv: {args:?}"
-                    );
-                    assert_eq!(args.len(), 4);
-                }
-                RestProviderCredentialTransport::CompatibilityArgv => {
-                    assert_eq!(
-                        key_positions,
-                        vec![4],
-                        "compatibility {agent:?} transport must append one scoped credential flag: {args:?}"
-                    );
-                    assert_eq!(args.get(5), Some(&provider.api_key));
-                    assert_eq!(args.len(), 6);
-                }
-            }
-        }
-    }
-
-    #[test]
-    #[serial_test::parallel(env)]
-    fn grok_llm_provider_env_uses_grok_proxy_vars() {
-        let provider = test_llm_provider(Some("grok-composer-2.5-fast"));
-        let mut env_vars = Vec::new();
-
-        configure_llm_provider_env_vars(&AgentSoftware::Grok, &provider, &mut env_vars)
-            .expect("configure Grok provider environment");
-
-        let env: HashMap<_, _> = env_vars.into_iter().collect();
-        assert_eq!(
-            env.get("GROK_CLI_CHAT_PROXY_BASE_URL").map(String::as_str),
-            Some(provider.base_url.as_str()),
-            "Grok headless launches must use the CLI-chat proxy env route"
-        );
-        assert_eq!(
-            env.get("GROK_API_BASE_URL").map(String::as_str),
-            Some(provider.base_url.as_str()),
-            "Grok headless launches must route Responses API calls through the local proxy"
-        );
-        assert_eq!(
-            env.get("GROK_MODELS_BASE_URL").map(String::as_str),
-            Some(provider.base_url.as_str()),
-            "Grok headless launches must use the documented model endpoint override"
-        );
-        assert_eq!(env.get("XAI_API_KEY").map(String::as_str), Some("test-key"));
-        assert!(
-            !env.contains_key("OPENAI_BASE_URL"),
-            "plain Grok launches should not rely on the generic OpenAI base URL fallback"
-        );
-    }
+    // REST provider credential transport tests (`executor/tests/credential_transport.rs`).
+    mod credential_transport;
 
     #[test]
     #[serial_test::parallel(env)]

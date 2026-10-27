@@ -2302,6 +2302,28 @@ impl LlmApiProxy {
             .and_then(|record| record.scenario.effective_initial_prompt())
     }
 
+    /// The model catalog the first loaded scenario declares (`acp.models`), as
+    /// `(model id, display name)` pairs in declaration order; empty when it
+    /// declares none or scenario mode is off. The Muse catalog route serves it.
+    pub async fn first_scenario_models(&self) -> Vec<(String, Option<String>)> {
+        let Some(player) = self.scenario_player.as_ref() else {
+            return Vec::new();
+        };
+        let player = player.read().await;
+        player
+            .scenarios
+            .first()
+            .and_then(|record| record.scenario.acp.as_ref())
+            .and_then(|acp| acp.models.as_ref())
+            .map(|models| {
+                models
+                    .iter()
+                    .map(|model| (model.model_id.clone(), model.name.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Prepare a session with custom routing configuration
     pub async fn prepare_session(
         &self,

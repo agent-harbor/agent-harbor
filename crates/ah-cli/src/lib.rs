@@ -564,6 +564,9 @@ pub enum Commands {
     /// Launch Grok Build agent
     #[command(name = "grok")]
     GrokAgent(agent_launchers::GrokArgs),
+    /// Launch Muse Code agent
+    #[command(name = "muse")]
+    MuseAgent(agent_launchers::MuseArgs),
     /// Launch Sourcegraph Amp agent
     #[command(name = "amp")]
     AmpAgent(agent_launchers::AmpArgs),
@@ -947,6 +950,7 @@ impl Cli {
             Some(Commands::GeminiAgent(_)) => {}
             Some(Commands::GooseAgent(_)) => {}
             Some(Commands::GrokAgent(_)) => {}
+            Some(Commands::MuseAgent(_)) => {}
             Some(Commands::AmpAgent(_)) => {}
             Some(Commands::Cursor(_)) => {}
             Some(Commands::CursorAgent(_)) => {}

@@ -3698,7 +3698,9 @@ impl SessionFileAgent {
             AgentType::CopilotChat => Some(SessionFileAgent::CopilotChat),
             AgentType::Windsurf => Some(SessionFileAgent::Windsurf),
             AgentType::Zed => Some(SessionFileAgent::Zed),
-            AgentType::MockAgent | AgentType::Unknown(_) => None,
+            // Muse's `session.jsonl` reader and writer land with its
+            // campaign's M5.
+            AgentType::Muse | AgentType::MockAgent | AgentType::Unknown(_) => None,
         }
     }
 }

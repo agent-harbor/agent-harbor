@@ -1,0 +1,1929 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Muse Code (`muse`) agent implementation.
+//!
+//! Muse Code is Meta's closed-source terminal coding agent: a native Rust
+//! binary with a full-screen TUI, a headless `exec` mode that streams JSONL
+//! runtime records, `resume`, and **MSP** — a JSON-RPC 2.0 session host served
+//! over stdio by `muse serve`. It has no ACP endpoint, so
+//! [`ah_domain_types::AgentSoftware::supports_acp`] is `false` for it.
+//!
+//! The integration facts this adapter relies on — every flag, variable and
+//! path below — are recorded with their evidence in
+//! `specs/3rd-Party-Agents/Muse.md`; the milestone that introduced the adapter
+//! is M3 of `milestones/Muse-Build-Integration.milestones.org`.
+//!
+//! ## Synthetic HOME
+//!
+//! Muse keeps its state in two XDG roots, on macOS as well as Linux:
+//!
+//! - config: `$XDG_CONFIG_HOME/muse/` — `settings.json`, `auth.json` (file
+//!   credential backend), `trust.json`;
+//! - data: `$XDG_DATA_HOME/muse/` — `sessions/…/session.jsonl`,
+//!   `session-index.db`, the MSP view cache, unpacked plugins and skills.
+//!
+//! Every launch points `HOME` and the XDG roots inside
+//! [`AgentLaunchConfig::home_dir`], selects the **file** credential backend
+//! (`TBH_CREDENTIAL_BACKEND=file`, so a macOS launch never reads or refreshes
+//! the operator's Keychain login), and moves `CODEX_HOME` / `CLAUDE_CONFIG_DIR`
+//! inside the home as well: Muse imports "foreign personal context" (Claude
+//! and Codex rules and skills) from those locations by default.
+//!
+//! The operator's own Muse login is never read, copied or refreshed: the only
+//! credential this adapter passes is `META_API_KEY`, in the child environment.
+//! Projecting an account login (`auth.json`) is Agent Harbor's credentials
+//! subsystem's job (campaign M10), behind an explicit operator confirmation,
+//! because a refresh by Agent Harbor may rotate the refresh token the
+//! operator's own session holds.
+//!
+//! ## Launch modes
+//!
+//! [`MuseLaunchMode`] names the four ways the adapter starts the binary: the
+//! TUI (optionally `resume <ref>`), headless `exec` (optionally continuing a
+//! session with `--session-id`), and the `serve` MSP host. The
+//! [`AgentExecutor::prepare_launch`] entry point derives the mode from the
+//! launch configuration ([`MuseLaunchMode::for_config`]); callers that need a
+//! resume or the MSP host use [`MuseAgent::prepare_launch_mode`].
+
+use crate::binary_resolver;
+use crate::session::import_directory;
+use crate::traits::{
+    AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
+};
+// Muse's single credential role (`META_API_KEY`), in the shape the shared
+// precedence rules take: a configured key wins, a placeholder defers to a key
+// the operator exported. It lives in `llm_credentials` so the REST task
+// executor and `ah agent start` read the same table as this adapter.
+use crate::llm_credentials::META_API_KEY_ROLE;
+use ah_domain_types::{McpServerConfig, McpTransportType, OutputFormat};
+use async_trait::async_trait;
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::{Child, Command};
+use tracing::{debug, info};
+
+/// The executable name, and the variable that pins another binary (the
+/// convention every Agent Harbor adapter uses, e.g. `AH_GROK_BINARY`).
+pub const MUSE_BINARY: &str = "muse";
+pub const MUSE_BINARY_OVERRIDE_ENV: &str = "AH_MUSE_BINARY";
+
+/// The Meta API key variable. It always beats a stored account login
+/// (`muse login --help`), so passing it in the child environment masks the
+/// operator's login for that one process without touching it.
+pub const META_API_KEY: &str = "META_API_KEY";
+
+/// Config root relative to the launch HOME (`$XDG_CONFIG_HOME/muse`, with
+/// `XDG_CONFIG_HOME` set to `<home>/.config`).
+const CONFIG_ROOT: &str = ".config/muse";
+/// Data root relative to the launch HOME (`$XDG_DATA_HOME/muse`).
+const DATA_ROOT: &str = ".local/share/muse";
+
+/// The `settings.json` written into a fresh synthetic home.
+///
+/// Only keys the 1.4.8 binary knows: an unknown **top-level** member is
+/// reported at startup (`tbh: ignoring unknown top-level member in settings
+/// file …`) and an unsupported `schema_version` refuses the run, both verified
+/// offline. `tui.foreign_context_notice_shown` suppresses the TUI's one-time
+/// notice about importing foreign personal context (the key the TUI itself
+/// writes after showing it).
+pub const SEED_SETTINGS_JSON: &str =
+    r#"{"schema_version":1,"tui":{"foreign_context_notice_shown":true}}"#;
+
+/// Name of the archive [`MuseAgent::export_session`] writes into the home.
+const SESSION_ARCHIVE: &str = "muse-session.tar.gz";
+
+/// Prefixes of the provider variables Muse 1.4.8 carries next to its own
+/// provider settings (`ANTHROPIC_API_KEY`/`_BASE_URL`, `OPENAI_…`,
+/// `OPENROUTER_…`). Offline they were inert — neither `echo` nor `meta`
+/// contacted the URLs or used the keys (spec Q11) — but they belong to
+/// provider back ends the binary ships and does not yet expose, and Muse's
+/// tool subprocesses inherit its environment, so Agent Harbor never hands
+/// another provider's credential to Muse.
+const STRIPPED_ENV_PREFIXES: &[&str] = &["ANTHROPIC_", "OPENAI_", "OPENROUTER_"];
+
+/// Credential locations relative to [`AgentLaunchConfig::home_dir`].
+///
+/// `auth.json` is the file credential backend's store
+/// (`$XDG_CONFIG_HOME/muse/auth.json`). Relative on purpose: the caller joins
+/// it to whichever home a launch uses, never to the operator's real HOME
+/// implicitly.
+pub fn credential_paths() -> Vec<PathBuf> {
+    vec![PathBuf::from(CONFIG_ROOT).join("auth.json")]
+}
+
+/// What [`MuseAgent::mcp_config_overrides`] produces: the
+/// `mcpServers.<name>=<json>` values (one `-c` each), and the
+/// `(variable, value)` pairs their `${VAR}` leaves reference.
+pub type MuseMcpOverrides = (Vec<String>, Vec<(String, String)>);
+
+/// How one Muse process is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MuseLaunchMode {
+    /// The interactive TUI (`muse [OPTIONS] [PROMPT]`); with `resume`, the
+    /// session given by its UUID or name (`muse [OPTIONS] resume <ref>`).
+    Tui { resume: Option<String> },
+    /// Headless single prompt (`muse exec [OPTIONS] <PROMPT>`); with
+    /// `session_id`, appended to that existing session (`--session-id`),
+    /// which Muse records as `session.resumed`.
+    Exec { session_id: Option<String> },
+    /// The MSP session host over stdio (`muse serve`).
+    Serve,
+}
+
+impl MuseLaunchMode {
+    /// The mode a plain launch configuration asks for: the TUI when the launch
+    /// is interactive, `exec` otherwise.
+    pub fn for_config(config: &AgentLaunchConfig) -> Self {
+        if config.output_config.non_interactive || !config.interactive {
+            Self::Exec { session_id: None }
+        } else {
+            Self::Tui { resume: None }
+        }
+    }
+}
+
+/// Executor for Meta's Muse Code CLI.
+pub struct MuseAgent {
+    binary_path: String,
+}
+
+impl MuseAgent {
+    /// The binary named by `AH_MUSE_BINARY`, else the preferred `muse` on the
+    /// user's bin directories and `PATH` ([`binary_resolver`]).
+    pub fn new() -> Self {
+        let resolved =
+            binary_resolver::resolve_preferred_binary(MUSE_BINARY, MUSE_BINARY_OVERRIDE_ENV);
+        info!(
+            binary = %resolved.path,
+            source = ?resolved.source,
+            "Using Muse Code binary"
+        );
+        Self {
+            binary_path: resolved.path,
+        }
+    }
+
+    /// An executor for the binary at `path` (tests and pinned installs).
+    pub fn with_binary(path: impl Into<String>) -> Self {
+        Self {
+            binary_path: path.into(),
+        }
+    }
+
+    /// Parse `muse --version` output.
+    ///
+    /// The binary prints `Muse Code 1.4.8 (1.4.8-R6256.1)`; a bare semver is
+    /// accepted too (packagers and the release channel use it). The
+    /// parenthesised build label (`<semver>-R<build>.<n>`) is kept in
+    /// [`AgentVersion::commit`], the field the other adapters use for a
+    /// build identifier. Anything else — another agent's banner, an error —
+    /// is rejected rather than mined for the first number in it.
+    pub fn parse_version(output: &str) -> AgentResult<AgentVersion> {
+        let banner = regex::Regex::new(r"^Muse Code (\d+\.\d+\.\d+)(?: \(([^)\s]+)\))?\s*$")
+            .map_err(|e| AgentError::VersionDetectionFailed(format!("bad version regex: {e}")))?;
+        let bare = regex::Regex::new(r"^v?(\d+\.\d+\.\d+)\s*$")
+            .map_err(|e| AgentError::VersionDetectionFailed(format!("bad version regex: {e}")))?;
+        let line = output.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("");
+        if let Some(caps) = banner.captures(line) {
+            return Ok(AgentVersion {
+                version: caps[1].to_string(),
+                commit: caps.get(2).map(|build| build.as_str().to_string()),
+                release_date: None,
+            });
+        }
+        if let Some(caps) = bare.captures(line) {
+            return Ok(AgentVersion {
+                version: caps[1].to_string(),
+                commit: None,
+                release_date: None,
+            });
+        }
+        Err(AgentError::VersionDetectionFailed(format!(
+            "not a Muse Code version banner: {output:?}"
+        )))
+    }
+
+    /// The config root of a launch home.
+    fn config_root(home: &Path) -> PathBuf {
+        home.join(CONFIG_ROOT)
+    }
+
+    /// The data root of a launch home.
+    fn data_root(home: &Path) -> PathBuf {
+        home.join(DATA_ROOT)
+    }
+
+    /// Write [`SEED_SETTINGS_JSON`] into an isolated home's config root unless
+    /// a `settings.json` is already there (a prepared or imported home keeps
+    /// its own). The caller's own home is never written to.
+    async fn seed_settings(config: &AgentLaunchConfig) -> AgentResult<()> {
+        if !config.uses_isolated_home() {
+            debug!("Muse launch uses the caller's own home; settings.json is left alone");
+            return Ok(());
+        }
+        let root = Self::config_root(&config.home_dir);
+        let settings = root.join("settings.json");
+        if tokio::fs::try_exists(&settings).await.unwrap_or(false) {
+            return Ok(());
+        }
+        tokio::fs::create_dir_all(&root).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Muse config root {root:?}: {e}"
+            ))
+        })?;
+        tokio::fs::write(&settings, SEED_SETTINGS_JSON).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!("Failed to write {settings:?}: {e}"))
+        })
+    }
+
+    /// The `META_API_KEY` this launch hands Muse: a configured key, else (for
+    /// a placeholder) the operator's own exported key or the placeholder.
+    /// `None` leaves the inherited environment alone.
+    fn meta_api_key(config: &AgentLaunchConfig) -> Option<String> {
+        config.credential_for_var_in_roles(&[META_API_KEY_ROLE], META_API_KEY)
+    }
+
+    /// Whether Agent Harbor's posture asks Muse's own approvals and sandbox to
+    /// stand down. `unrestricted` is how a launch says that Agent Harbor (its
+    /// sandbox, or the operator's explicit choice) owns containment; nesting
+    /// Muse's Seatbelt/Bubblewrap sandbox inside Agent Harbor's is untested
+    /// (spec "Known issues"), so the outer one is the only one.
+    fn ah_owns_containment(config: &AgentLaunchConfig) -> bool {
+        config.unrestricted
+    }
+
+    /// True when `name` is one of the provider variables Muse must not see.
+    pub fn is_stripped_env(name: &str) -> bool {
+        STRIPPED_ENV_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+    }
+
+    /// The environment every Muse launch gets (see the module docs), then the
+    /// launch's own `env_vars` — minus the stripped provider variables, which
+    /// are also removed from what the child would inherit.
+    fn apply_env(cmd: &mut Command, config: &AgentLaunchConfig) {
+        let home = &config.home_dir;
+        cmd.env("HOME", home);
+        cmd.env("USERPROFILE", home);
+        cmd.env("XDG_CONFIG_HOME", home.join(".config"));
+        cmd.env("XDG_DATA_HOME", home.join(".local/share"));
+        cmd.env("XDG_CACHE_HOME", home.join(".cache"));
+        cmd.env("TBH_CREDENTIAL_BACKEND", "file");
+        cmd.env("TBH_DISABLE_TELEMETRY", "1");
+        cmd.env("CODEX_HOME", home.join(".codex"));
+        cmd.env("CLAUDE_CONFIG_DIR", home.join(".claude"));
+        // The approval judge is an LLM call that may settle an approval
+        // before Agent Harbor sees it. `exec` and the TUI also get
+        // `--approval-judge off`; `serve` has no such flag, and this variable
+        // (read by `approval_judge_disable_env_is_truthy` in the binary) is
+        // the only switch it takes [inferred from strings; checked against
+        // the LLM mock with MSP approvals in campaign M6].
+        cmd.env("MUSE_DISABLE_APPROVAL_JUDGE", "1");
+        cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
+        ah_core::child_working_dir::set_tokio_child_working_dir(cmd, &config.working_dir);
+
+        if let Some(key) = Self::meta_api_key(config) {
+            cmd.env(META_API_KEY, key);
+        }
+
+        for (key, value) in &config.env_vars {
+            if Self::is_stripped_env(key) {
+                debug!(variable = %key, "Not passing a foreign provider variable to Muse");
+                continue;
+            }
+            cmd.env(key, value);
+        }
+        for (key, _) in std::env::vars_os() {
+            if let Some(key) = key.to_str() {
+                if Self::is_stripped_env(key) {
+                    cmd.env_remove(key);
+                }
+            }
+        }
+    }
+
+    /// Flags shared by the TUI and `exec`: workspace trust for this run only
+    /// (an untrusted workspace's skills and rules are not loaded, and trust
+    /// is not saved), a deterministic approval path, and Agent Harbor's
+    /// containment posture.
+    fn apply_session_flags(cmd: &mut Command, config: &AgentLaunchConfig, headless: bool) {
+        cmd.arg("--trust-workspace");
+        cmd.arg("--approval-judge").arg("off");
+        if Self::ah_owns_containment(config) {
+            cmd.arg("--disable-sandbox");
+        }
+        if headless || Self::ah_owns_containment(config) {
+            cmd.arg("--approval-mode").arg("never");
+        }
+        Self::apply_model(cmd, config);
+    }
+
+    fn apply_model(cmd: &mut Command, config: &AgentLaunchConfig) {
+        if let Some(model) = config.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            cmd.arg("--model").arg(model);
+        }
+    }
+
+    /// The configured LLM endpoint, verbatim. Muse takes the provider base
+    /// URL **with** its `/v1` suffix and derives the catalog URL by dropping
+    /// it (`…/v1` → `GET …/muse-code/models`, verified offline in M1).
+    fn base_url(config: &AgentLaunchConfig) -> Option<&str> {
+        config.api_server.as_deref().map(str::trim).filter(|url| !url.is_empty())
+    }
+
+    /// The `-c endpoint_transport.base_url=<json>` override, the only
+    /// endpoint override `serve` accepts (it has no `--base-url`). The value
+    /// is JSON, as for every `-c` setting.
+    pub fn endpoint_config_override(url: &str) -> String {
+        format!(
+            "endpoint_transport.base_url={}",
+            serde_json::Value::String(url.to_string())
+        )
+    }
+
+    /// Translate Agent Harbor's MCP servers into Muse's per-run `-c`
+    /// settings, one `mcpServers.<name>=<json>` per server (the whole map is
+    /// refused on the command line), plus the environment variables the
+    /// entries reference.
+    ///
+    /// The shape is the **settings** form, settled offline against 1.4.8
+    /// (spec Q9), which differs from the MSP `session/start` wire form:
+    ///
+    /// - `transport` is `"stdio"` (the default, needs `command`, refuses
+    ///   `url`) or `"streamable_http"` (needs `url`); the MSP spelling
+    ///   `streamableHttp` and a `type` key refuse the run. Muse has no SSE
+    ///   transport, so an SSE server is a configuration error rather than a
+    ///   server silently dropped.
+    /// - `env` and `headers` values are *secret leaves*: each must be exactly
+    ///   one `${VAR}` naming a variable set in Muse's environment, and a
+    ///   literal value refuses the run. Every value is therefore passed as a
+    ///   generated variable `AH_MUSE_MCP_<server>_<entry>` (indices, so two
+    ///   names cannot collide) and referenced from the entry.
+    /// - `mode` stays at its default, `required`: a server Agent Harbor
+    ///   configured that fails to start fails the run visibly.
+    ///
+    /// `timeout` and `tools` have no Muse counterpart and are not carried.
+    pub fn mcp_config_overrides(servers: &[McpServerConfig]) -> AgentResult<MuseMcpOverrides> {
+        let mut overrides = Vec::with_capacity(servers.len());
+        let mut env = Vec::new();
+        for (server_index, server) in servers.iter().enumerate() {
+            let name = server.name.as_str();
+            // `-c mcpServers.<name>` addresses one map entry by a dotted
+            // path; any other character would address something else.
+            if name.is_empty()
+                || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err(AgentError::ConfigurationError(format!(
+                    "MCP server name {name:?} cannot be passed to Muse: names must be \
+                     non-empty ASCII letters, digits, '_' or '-'"
+                )));
+            }
+            let mut secret_leaves = |values: &Option<std::collections::HashMap<String, String>>| {
+                let mut entries: Vec<(&String, &String)> =
+                    values.iter().flat_map(|map| map.iter()).collect();
+                entries.sort();
+                let mut object = serde_json::Map::new();
+                for (entry_index, (key, value)) in entries.into_iter().enumerate() {
+                    let var = format!("AH_MUSE_MCP_{server_index}_{entry_index}");
+                    object.insert(
+                        key.clone(),
+                        serde_json::Value::String(format!("${{{var}}}")),
+                    );
+                    env.push((var, value.clone()));
+                }
+                object
+            };
+            let mut entry = serde_json::Map::new();
+            match server.transport_type {
+                McpTransportType::Stdio | McpTransportType::Local => {
+                    let command = server.command.as_deref().ok_or_else(|| {
+                        AgentError::ConfigurationError(format!(
+                            "MCP server {name:?}: a stdio server needs a command"
+                        ))
+                    })?;
+                    entry.insert("transport".into(), "stdio".into());
+                    entry.insert("command".into(), command.into());
+                    if let Some(args) = &server.args {
+                        entry.insert("args".into(), args.clone().into());
+                    }
+                    let leaves = secret_leaves(&server.env);
+                    if !leaves.is_empty() {
+                        entry.insert("env".into(), leaves.into());
+                    }
+                }
+                McpTransportType::Http => {
+                    let url = server.url.as_deref().ok_or_else(|| {
+                        AgentError::ConfigurationError(format!(
+                            "MCP server {name:?}: an HTTP server needs a url"
+                        ))
+                    })?;
+                    entry.insert("transport".into(), "streamable_http".into());
+                    entry.insert("url".into(), url.into());
+                    let leaves = secret_leaves(&server.headers);
+                    if !leaves.is_empty() {
+                        entry.insert("headers".into(), leaves.into());
+                    }
+                }
+                McpTransportType::Sse => {
+                    return Err(AgentError::ConfigurationError(format!(
+                        "MCP server {name:?}: Muse Code has no SSE transport (stdio and \
+                         streamable HTTP only)"
+                    )));
+                }
+            }
+            overrides.push(format!(
+                "mcpServers.{name}={}",
+                serde_json::Value::Object(entry)
+            ));
+        }
+        Ok((overrides, env))
+    }
+
+    /// Append the MCP overrides and set the variables they reference.
+    fn apply_mcp(cmd: &mut Command, config: &AgentLaunchConfig) -> AgentResult<()> {
+        let (overrides, env) = Self::mcp_config_overrides(&config.mcp_servers)?;
+        for value in overrides {
+            cmd.arg("-c").arg(value);
+        }
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
+        Ok(())
+    }
+
+    /// Build the command for one launch in `mode`.
+    ///
+    /// `prepare_launch` is this with [`MuseLaunchMode::for_config`]; resume
+    /// and the MSP host are reachable only through here, because the shared
+    /// launch configuration has no field that names them.
+    pub async fn prepare_launch_mode(
+        &self,
+        config: AgentLaunchConfig,
+        mode: MuseLaunchMode,
+    ) -> AgentResult<Command> {
+        if config.resumed_session_file.is_some() {
+            // Carrying a forked session into a home is the fork milestone's
+            // work (campaign M7); refusing beats resuming the wrong session.
+            return Err(AgentError::ConfigurationError(
+                "Muse cannot yet continue a seeded session file (--resume-session-file); \
+                 resume by session id instead"
+                    .to_string(),
+            ));
+        }
+        if config.copy_credentials {
+            debug!(
+                "Muse launch: the operator's Muse login is never copied; only META_API_KEY \
+                 is passed (account projection is `ah credentials`' job)"
+            );
+        }
+        Self::seed_settings(&config).await?;
+
+        let mut cmd = binary_resolver::agent_command(&self.binary_path);
+        Self::apply_env(&mut cmd, &config);
+
+        let prompt = config.prompt.as_deref().map(str::trim).filter(|p| !p.is_empty());
+        match &mode {
+            MuseLaunchMode::Tui { resume } => {
+                Self::apply_session_flags(&mut cmd, &config, false);
+                if let Some(url) = Self::base_url(&config) {
+                    cmd.arg("--base-url").arg(url);
+                }
+                Self::apply_mcp(&mut cmd, &config)?;
+                // Root options may stand on either side of `resume`
+                // (`muse resume --help`), so the operator's arguments keep
+                // their place before the subcommand.
+                crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+                match resume {
+                    Some(session) => {
+                        if prompt.is_some() {
+                            return Err(AgentError::ConfigurationError(
+                                "`muse resume` takes no prompt; send it once the session \
+                                 is open"
+                                    .to_string(),
+                            ));
+                        }
+                        cmd.arg("resume").arg(session);
+                    }
+                    None => {
+                        if let Some(prompt) = prompt {
+                            cmd.arg(prompt);
+                        }
+                    }
+                }
+                cmd.stdin(Stdio::inherit());
+                cmd.stdout(Stdio::inherit());
+                cmd.stderr(Stdio::inherit());
+            }
+            MuseLaunchMode::Exec { session_id } => {
+                let prompt = prompt.ok_or_else(|| {
+                    AgentError::ConfigurationError(
+                        "Muse non-interactive launch requires a prompt".to_string(),
+                    )
+                })?;
+                cmd.arg("exec");
+                if matches!(
+                    config.output_config.output_format,
+                    OutputFormat::Json | OutputFormat::StreamJson
+                ) {
+                    cmd.arg("--json");
+                }
+                Self::apply_session_flags(&mut cmd, &config, true);
+                // Reminder agents add model calls of their own on every turn,
+                // and foreign personal context would import the host's Claude
+                // and Codex rules; both are `exec`-only switches.
+                cmd.arg("--disable-reminders");
+                cmd.arg("--no-foreign-personal-context");
+                if let Some(url) = Self::base_url(&config) {
+                    cmd.arg("--base-url").arg(url);
+                }
+                if let Some(session_id) = session_id {
+                    cmd.arg("--session-id").arg(session_id);
+                }
+                Self::apply_mcp(&mut cmd, &config)?;
+                crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+                cmd.arg(prompt);
+                cmd.stdin(Stdio::null());
+                cmd.stdout(Stdio::piped());
+                cmd.stderr(Stdio::piped());
+            }
+            MuseLaunchMode::Serve => {
+                cmd.arg("serve");
+                cmd.arg("--trust-workspace");
+                if Self::ah_owns_containment(&config) {
+                    cmd.arg("--disable-sandbox");
+                }
+                Self::apply_model(&mut cmd, &config);
+                if let Some(url) = Self::base_url(&config) {
+                    cmd.arg("-c").arg(Self::endpoint_config_override(url));
+                }
+                Self::apply_mcp(&mut cmd, &config)?;
+                crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+                // The MSP client owns stdin and stdout; it is the host's only
+                // connection (`muse serve --help`).
+                cmd.stdin(Stdio::piped());
+                cmd.stdout(Stdio::piped());
+                cmd.stderr(Stdio::piped());
+            }
+        }
+        debug!(?mode, "Muse command prepared");
+        Ok(cmd)
+    }
+
+    /// Every directory and regular file under `root` (relative to `home`),
+    /// in a stable order, minus the [`Self::is_excluded_from_export`] paths.
+    /// Symlinks and special files (the runtime command sockets) are skipped:
+    /// [`import_directory`] refuses them anyway.
+    fn collect_export_entries(
+        home: &Path,
+        root: &Path,
+        out: &mut Vec<(PathBuf, bool)>,
+    ) -> std::io::Result<()> {
+        let mut children: Vec<_> = std::fs::read_dir(root)?.collect::<Result<_, _>>()?;
+        children.sort_by_key(|entry| entry.file_name());
+        for child in children {
+            let path = child.path();
+            let relative = path.strip_prefix(home).unwrap_or(&path).to_path_buf();
+            if Self::is_excluded_from_export(&relative) {
+                continue;
+            }
+            let metadata = std::fs::symlink_metadata(&path)?;
+            if metadata.is_dir() {
+                out.push((relative, true));
+                Self::collect_export_entries(home, &path, out)?;
+            } else if metadata.is_file() {
+                out.push((relative, false));
+            }
+        }
+        Ok(())
+    }
+
+    /// What a session archive leaves out: the file-backend credential and its
+    /// lock (credential portability is `ah credentials`' job, never a
+    /// side effect of moving a session), and the live runtime directory
+    /// (sockets and the registry of running processes, meaningless in
+    /// another home).
+    fn is_excluded_from_export(relative: &Path) -> bool {
+        let config = Path::new(CONFIG_ROOT);
+        relative == config.join("auth.json")
+            || relative == config.join(".auth.json.lock")
+            || relative.starts_with(Path::new(DATA_ROOT).join("runtime"))
+    }
+
+    /// True when every entry of the archive lies inside one of Muse's two
+    /// roots (or is one of their parent directories). A session archive is
+    /// imported into a HOME, so an entry elsewhere (`.ssh/…`) is refused
+    /// before anything is written.
+    fn archive_is_confined_to_muse_roots(archive: &Path) -> AgentResult<()> {
+        let file = std::fs::File::open(archive).map_err(|e| {
+            AgentError::SessionImportFailed(format!("Failed to open archive {archive:?}: {e}"))
+        })?;
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+        let entries = tar
+            .entries()
+            .map_err(|e| AgentError::SessionImportFailed(format!("Failed to read archive: {e}")))?;
+        let roots = [Path::new(CONFIG_ROOT), Path::new(DATA_ROOT)];
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| AgentError::SessionImportFailed(format!("Bad archive entry: {e}")))?;
+            let path = entry.path().map_err(|e| {
+                AgentError::SessionImportFailed(format!("Bad archive entry path: {e}"))
+            })?;
+            let normal: PathBuf =
+                path.components().filter(|c| !matches!(c, Component::CurDir)).collect();
+            let allowed = normal.as_os_str().is_empty()
+                || roots.iter().any(|root| normal.starts_with(root) || root.starts_with(&normal));
+            if !allowed {
+                return Err(AgentError::SessionImportFailed(format!(
+                    "Muse session archive entry {path:?} is outside {CONFIG_ROOT} and {DATA_ROOT}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for MuseAgent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AgentExecutor for MuseAgent {
+    fn name(&self) -> &'static str {
+        "muse"
+    }
+
+    async fn detect_version(&self) -> AgentResult<AgentVersion> {
+        let output = binary_resolver::agent_command(&self.binary_path)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    AgentError::AgentNotFound(self.binary_path.clone())
+                } else {
+                    AgentError::VersionDetectionFailed(format!("`muse --version` failed: {e}"))
+                }
+            })?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let text = if stdout.trim().is_empty() {
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        } else {
+            stdout.into_owned()
+        };
+        Self::parse_version(&text)
+    }
+
+    async fn prepare_launch(&self, config: AgentLaunchConfig) -> AgentResult<Command> {
+        let mode = MuseLaunchMode::for_config(&config);
+        self.prepare_launch_mode(config, mode).await
+    }
+
+    async fn launch(&self, config: AgentLaunchConfig) -> AgentResult<Child> {
+        let mut cmd = self.prepare_launch(config).await?;
+        cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AgentError::AgentNotFound(self.binary_path.clone())
+            } else {
+                AgentError::ProcessSpawnFailed(e)
+            }
+        })
+    }
+
+    /// Refused: copying the operator's `auth.json` into another home is the
+    /// credentials subsystem's decision (campaign M10), taken only after the
+    /// operator confirms, because a refresh there may rotate the token their
+    /// own session holds.
+    async fn copy_credentials(&self, _src_home: &Path, _dst_home: &Path) -> AgentResult<()> {
+        Err(AgentError::CredentialCopyFailed(
+            "Muse credentials are not copied between homes; pass META_API_KEY or project an \
+             account with `ah credentials`"
+                .to_string(),
+        ))
+    }
+
+    /// `META_API_KEY` from the process environment. The stored login
+    /// (`auth.json` or the Keychain) is deliberately not consulted.
+    async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
+        Ok(crate::llm_credentials::exported_in_process_env(
+            META_API_KEY,
+        ))
+    }
+
+    /// Archive both XDG roots of `home_dir` into `<home>/muse-session.tar.gz`,
+    /// with paths relative to the home, so [`Self::import_session`] restores
+    /// them into another home as they were. See
+    /// [`MuseAgent::is_excluded_from_export`] for what is left out.
+    async fn export_session(&self, home_dir: &Path) -> AgentResult<PathBuf> {
+        let home = home_dir.to_path_buf();
+        let archive = home.join(SESSION_ARCHIVE);
+        let archive_out = archive.clone();
+        tokio::task::spawn_blocking(move || -> AgentResult<()> {
+            let mut entries = Vec::new();
+            for root in [Self::config_root(&home), Self::data_root(&home)] {
+                if root.is_dir() {
+                    let relative = root.strip_prefix(&home).unwrap_or(&root).to_path_buf();
+                    entries.push((relative, true));
+                    Self::collect_export_entries(&home, &root, &mut entries).map_err(|e| {
+                        AgentError::SessionExportFailed(format!("Failed to walk {root:?}: {e}"))
+                    })?;
+                }
+            }
+            if entries.is_empty() {
+                return Err(AgentError::SessionExportFailed(format!(
+                    "No Muse state under {home:?} ({CONFIG_ROOT}, {DATA_ROOT})"
+                )));
+            }
+            let file = std::fs::File::create(&archive_out).map_err(|e| {
+                AgentError::SessionExportFailed(format!("Failed to create {archive_out:?}: {e}"))
+            })?;
+            let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+                file,
+                flate2::Compression::default(),
+            ));
+            builder.follow_symlinks(false);
+            for (relative, is_dir) in entries {
+                let source = home.join(&relative);
+                let result = if is_dir {
+                    builder.append_dir(&relative, &source)
+                } else {
+                    builder.append_path_with_name(&source, &relative)
+                };
+                result.map_err(|e| {
+                    AgentError::SessionExportFailed(format!("Failed to archive {relative:?}: {e}"))
+                })?;
+            }
+            builder.into_inner().and_then(|encoder| encoder.finish()).map_err(|e| {
+                AgentError::SessionExportFailed(format!("Failed to finish archive: {e}"))
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| AgentError::SessionExportFailed(format!("Export task failed: {e}")))??;
+        Ok(archive)
+    }
+
+    async fn import_session(&self, session_archive: &Path, home_dir: &Path) -> AgentResult<()> {
+        let archive = session_archive.to_path_buf();
+        tokio::task::spawn_blocking(move || Self::archive_is_confined_to_muse_roots(&archive))
+            .await
+            .map_err(|e| AgentError::SessionImportFailed(format!("Import check failed: {e}")))??;
+        import_directory(session_archive, home_dir).await
+    }
+
+    /// Normalize `muse exec` output.
+    ///
+    /// With `--json`, stdout is one runtime record per line; the run's result
+    /// is its final `run.terminal.*` record (`completed` carries the reply in
+    /// `payload.text`, `failed` and `cancelled` the cause in
+    /// `payload.reason`). `run.output.delta` records repeat that text in
+    /// pieces and every other record is lifecycle bookkeeping, so neither is
+    /// surfaced. Without `--json` stdout is the reply as plain text.
+    fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {
+        let output = String::from_utf8_lossy(raw_output);
+        let mut events = Vec::new();
+        for line in output.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+                events.push(AgentEvent::Output {
+                    content: line.to_string(),
+                });
+                continue;
+            };
+            let payload_type = record.get("payload_type").and_then(|v| v.as_str()).unwrap_or("");
+            let Some(terminal) = payload_type.strip_prefix("run.terminal.") else {
+                continue;
+            };
+            let field = |name: &str| {
+                record
+                    .pointer(&format!("/payload/{name}"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            if terminal == "completed" {
+                events.push(AgentEvent::Output {
+                    content: field("text"),
+                });
+            } else {
+                let reason = field("reason");
+                events.push(AgentEvent::Error {
+                    message: if reason.is_empty() {
+                        format!("Muse run ended {terminal}")
+                    } else {
+                        reason
+                    },
+                });
+            }
+        }
+        Ok(events)
+    }
+
+    fn config_dir(&self, home: &Path) -> PathBuf {
+        Self::config_root(home)
+    }
+
+    fn state_dir(&self, home: &Path) -> PathBuf {
+        Self::data_root(home)
+    }
+
+    fn credential_paths(&self) -> Vec<PathBuf> {
+        credential_paths()
+    }
+}
+
+/// Unit and real-binary tests.
+///
+/// Mocks: none. The real-binary tests run the installed `muse` (or the one
+/// `AH_MUSE_BINARY` names) with its built-in deterministic `--provider echo`,
+/// which answers `echo: <prompt>` offline with no account; the MCP test's
+/// server is an invented stdio script, not a stand-in for anything Agent
+/// Harbor ships. When no binary is available those tests record a tracked
+/// skip (`ci_skip_tracker`) with the reason. Every run uses a throwaway HOME,
+/// XDG roots, `TMPDIR`, `CODEX_HOME` and `CLAUDE_CONFIG_DIR`, the file
+/// credential backend and telemetry off, and points `HTTPS_PROXY` /
+/// `HTTP_PROXY` / `ALL_PROXY` at a local listener that must see no connection.
+/// No real credential file is read and no token is printed.
+#[cfg(all(test, feature = "muse"))]
+mod tests {
+    use super::*;
+    use ah_domain_types::{AgentOutputConfig, AgentUiStyle};
+    use std::collections::{BTreeMap, HashMap};
+    use std::time::{Duration, SystemTime};
+    use tempfile::TempDir;
+
+    /// A per-test log file holding the full output; a failure names it
+    /// instead of printing it.
+    struct TestLog {
+        path: PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah-agents-muse-test-logs");
+            std::fs::create_dir_all(&dir).expect("create the test log directory");
+            let path = dir.join(format!("{test}-{}.log", std::process::id()));
+            std::fs::write(&path, "").expect("create the test log");
+            Self { path }
+        }
+
+        fn record(&self, section: &str, text: &str) {
+            use std::io::Write as _;
+            let mut file =
+                std::fs::OpenOptions::new().append(true).open(&self.path).expect("open the log");
+            let _ = writeln!(file, "── {section} ──\n{text}");
+        }
+
+        #[track_caller]
+        fn check(&self, condition: bool, message: &str) {
+            if !condition {
+                self.fail(message);
+            }
+        }
+
+        #[track_caller]
+        fn fail(&self, message: &str) -> ! {
+            self.record("FAILURE", message);
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            panic!(
+                "{message} (full log: {}, {size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+
+    /// The real `muse`: `AH_MUSE_BINARY` when set, otherwise `PATH`.
+    fn muse_binary() -> Option<PathBuf> {
+        match std::env::var_os(MUSE_BINARY_OVERRIDE_ENV) {
+            Some(pinned) if !pinned.is_empty() => Some(pinned.into()),
+            _ => which::which(MUSE_BINARY).ok(),
+        }
+    }
+
+    const NO_MUSE: &str = "`muse` (Muse Code) is not on PATH and AH_MUSE_BINARY is unset; this \
+        test runs the real binary with its offline echo provider. Install it (llm-agents \
+        `muse-code`); it joins the dev shell in milestones/Muse-Build-Integration.milestones.org \
+        M12.";
+
+    /// A throwaway HOME (with `TMPDIR` inside it) and a workspace beside it.
+    struct Sandbox {
+        root: TempDir,
+    }
+
+    impl Sandbox {
+        fn new() -> Self {
+            let root = TempDir::new().expect("create the test root");
+            std::fs::create_dir_all(root.path().join("ws")).expect("create the workspace");
+            Self { root }
+        }
+
+        fn home(&self, name: &str) -> PathBuf {
+            let home = self.root.path().join(name);
+            std::fs::create_dir_all(home.join("tmp")).expect("create the synthetic home");
+            home
+        }
+
+        fn workspace(&self) -> PathBuf {
+            self.root.path().join("ws")
+        }
+    }
+
+    /// A local listener every proxy variable points at. Muse honours
+    /// `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY`, so any outbound request the
+    /// echo provider made would arrive here.
+    struct Tripwire {
+        listener: std::net::TcpListener,
+    }
+
+    impl Tripwire {
+        fn new() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind the tripwire");
+            listener.set_nonblocking(true).expect("non-blocking tripwire");
+            Self { listener }
+        }
+
+        fn url(&self) -> String {
+            format!(
+                "http://{}",
+                self.listener.local_addr().expect("tripwire address")
+            )
+        }
+
+        fn was_contacted(&self) -> bool {
+            self.listener.accept().is_ok()
+        }
+    }
+
+    /// The launch configuration every real-binary test starts from: the echo
+    /// provider through the operator's passthrough arguments, a throwaway
+    /// `TMPDIR`, and the proxy tripwire.
+    fn echo_config(
+        home: &Path,
+        work: &Path,
+        prompt: &str,
+        tripwire: &Tripwire,
+    ) -> AgentLaunchConfig {
+        let mut config = base_config(home, work)
+            .prompt(prompt)
+            .passthrough_args(vec!["--provider".to_string(), "echo".to_string()]);
+        config.output_config.output_format = OutputFormat::Json;
+        for proxy in [
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "https_proxy",
+            "http_proxy",
+        ] {
+            config = config.env(proxy, tripwire.url());
+        }
+        config
+            .env("NO_PROXY", "")
+            .env("TMPDIR", home.join("tmp").to_string_lossy().into_owned())
+    }
+
+    fn base_config(home: &Path, work: &Path) -> AgentLaunchConfig {
+        AgentLaunchConfig::new(home)
+            .working_dir(work)
+            .copy_credentials(false)
+            .unrestricted(true)
+            .interactive(false)
+            .output_config(AgentOutputConfig {
+                output_format: OutputFormat::Text,
+                agent_ui_style: AgentUiStyle::Native,
+                non_interactive: true,
+            })
+    }
+
+    fn args(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    /// The variables the command sets (`Some`) or removes (`None`).
+    fn envs(cmd: &Command) -> HashMap<String, Option<String>> {
+        cmd.as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    /// Run a prepared command to completion; returns (success, stdout, stderr).
+    async fn run(mut cmd: Command, log: &TestLog) -> (bool, String, String) {
+        cmd.kill_on_drop(true);
+        log.record("argv", &format!("{:?}", args(&cmd)));
+        let child = cmd.spawn().unwrap_or_else(|e| log.fail(&format!("spawn muse: {e}")));
+        let output =
+            match tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await {
+                Ok(Ok(output)) => output,
+                Ok(Err(e)) => log.fail(&format!("wait for muse: {e}")),
+                Err(_) => log.fail("muse did not finish within 120 s"),
+            };
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        log.record("status", &format!("{:?}", output.status));
+        log.record("stdout", &stdout);
+        log.record("stderr", &stderr);
+        (output.status.success(), stdout, stderr)
+    }
+
+    /// The JSON records of an `exec --json` stdout.
+    fn records(stdout: &str) -> Vec<serde_json::Value> {
+        stdout.lines().filter_map(|line| serde_json::from_str(line).ok()).collect()
+    }
+
+    fn session_id_of(records: &[serde_json::Value]) -> Option<String> {
+        records.iter().find_map(|record| {
+            (record.pointer("/stream/kind")?.as_str()? == "session")
+                .then(|| record.pointer("/stream/id")?.as_str().map(str::to_string))
+                .flatten()
+        })
+    }
+
+    fn files_named(root: &Path, name: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if entry.file_name() == name {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    /// Names, kinds, sizes and mtimes (never contents) of everything under
+    /// the real HOME's Muse locations, plus which of them exist.
+    fn real_muse_snapshot(roots: &[PathBuf]) -> BTreeMap<PathBuf, Option<(bool, u64, SystemTime)>> {
+        let mut snapshot = BTreeMap::new();
+        for root in roots {
+            let mut stack = vec![root.clone()];
+            while let Some(path) = stack.pop() {
+                let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                    snapshot.insert(path, None);
+                    continue;
+                };
+                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                snapshot.insert(path.clone(), Some((meta.is_dir(), meta.len(), mtime)));
+                if meta.is_dir() {
+                    if let Ok(entries) = std::fs::read_dir(&path) {
+                        stack.extend(entries.flatten().map(|entry| entry.path()));
+                    }
+                }
+            }
+        }
+        snapshot
+    }
+
+    /// Where a real Muse would write for the developer running the tests.
+    fn real_muse_roots() -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Some(home) = ah_core::resolve_real_user_home() {
+            roots.push(home.join(".config/muse"));
+            roots.push(home.join(".local/share/muse"));
+            roots.push(home.join(".cache/muse"));
+            roots.push(home.join("Library/Application Support/Muse"));
+        }
+        for var in ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"] {
+            if let Some(dir) = std::env::var_os(var).filter(|dir| !dir.is_empty()) {
+                roots.push(PathBuf::from(dir).join("muse"));
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        roots
+    }
+
+    /// @spec specs/3rd-Party-Agents/Muse.md#version-detection
+    #[test]
+    fn test_muse_parse_version() {
+        let full = MuseAgent::parse_version("Muse Code 1.4.8 (1.4.8-R6256.1)\n").unwrap();
+        assert_eq!(full.version, "1.4.8");
+        assert_eq!(full.commit.as_deref(), Some("1.4.8-R6256.1"));
+
+        let bare = MuseAgent::parse_version("1.4.8").unwrap();
+        assert_eq!(bare.version, "1.4.8");
+        assert_eq!(bare.commit, None);
+
+        let without_build = MuseAgent::parse_version("Muse Code 1.4.11").unwrap();
+        assert_eq!(without_build.version, "1.4.11");
+
+        for unrelated in [
+            "",
+            "zsh: command not found: muse",
+            "Grok Build 0.2.73 (abc123)",
+            "2.1.0 (Claude Code)",
+            "Muse Code",
+            "Muse Code 1.4",
+        ] {
+            assert!(
+                MuseAgent::parse_version(unrelated).is_err(),
+                "{unrelated:?} must not parse as a Muse version"
+            );
+        }
+    }
+
+    /// @spec specs/3rd-Party-Agents/Muse.md#task-start-up-commands
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_muse_prepare_launch_modes() {
+        let log = TestLog::new("test_muse_prepare_launch_modes");
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        let work = root.path().join("ws");
+        std::fs::create_dir_all(&work).unwrap();
+        let agent = MuseAgent::with_binary("/opt/invented/muse");
+        let config = || {
+            base_config(&home, &work)
+                .prompt("say hello")
+                .model("muse-test")
+                .api_server("http://127.0.0.1:4010/v1")
+                .env("OPENAI_API_KEY", "invented-openai")
+                .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+                .env("OPENROUTER_API_KEY", "invented-openrouter")
+                .env("AH_TEST_KEPT", "kept")
+                .passthrough_args(vec!["--reasoning-effort".into(), "low".into()])
+        };
+
+        // Variables every mode sets, and the foreign ones none passes.
+        let check_env = |mode: &str, cmd: &Command| {
+            let env = envs(cmd);
+            log.record(&format!("{mode} env"), &format!("{env:?}"));
+            let path = |rel: &str| Some(home.join(rel).to_string_lossy().into_owned());
+            for (key, want) in [
+                ("HOME", Some(home.to_string_lossy().into_owned())),
+                ("XDG_CONFIG_HOME", path(".config")),
+                ("XDG_DATA_HOME", path(".local/share")),
+                ("XDG_CACHE_HOME", path(".cache")),
+                ("CODEX_HOME", path(".codex")),
+                ("CLAUDE_CONFIG_DIR", path(".claude")),
+                ("TBH_CREDENTIAL_BACKEND", Some("file".into())),
+                ("TBH_DISABLE_TELEMETRY", Some("1".into())),
+                ("MUSE_DISABLE_APPROVAL_JUDGE", Some("1".into())),
+                ("AH_TEST_KEPT", Some("kept".into())),
+            ] {
+                log.check(
+                    env.get(key) == Some(&want),
+                    &format!("{mode}: {key} must be {want:?}"),
+                );
+            }
+            for stripped in ["OPENAI_API_KEY", "ANTHROPIC_BASE_URL", "OPENROUTER_API_KEY"] {
+                log.check(
+                    !matches!(env.get(stripped), Some(Some(_))),
+                    &format!("{mode}: {stripped} must not reach Muse"),
+                );
+            }
+            log.check(
+                cmd.as_std().get_current_dir() == Some(work.as_path()),
+                "cwd is the workspace",
+            );
+        };
+
+        // TUI.
+        let tui = agent
+            .prepare_launch_mode(
+                config().interactive(true),
+                MuseLaunchMode::Tui { resume: None },
+            )
+            .await
+            .unwrap();
+        let expected_tui = [
+            "--trust-workspace",
+            "--approval-judge",
+            "off",
+            "--disable-sandbox",
+            "--approval-mode",
+            "never",
+            "--model",
+            "muse-test",
+            "--base-url",
+            "http://127.0.0.1:4010/v1",
+            "--reasoning-effort",
+            "low",
+            "say hello",
+        ];
+        log.check(
+            args(&tui) == expected_tui,
+            &format!("TUI argv: {:?}", args(&tui)),
+        );
+        check_env("tui", &tui);
+
+        // `prepare_launch` picks the TUI for an interactive launch and exec
+        // otherwise.
+        let mut interactive = config().interactive(true);
+        interactive.output_config.non_interactive = false;
+        log.check(
+            MuseLaunchMode::for_config(&interactive) == MuseLaunchMode::Tui { resume: None },
+            "an interactive launch is the TUI",
+        );
+        log.check(
+            MuseLaunchMode::for_config(&config()) == MuseLaunchMode::Exec { session_id: None },
+            "a non-interactive launch is exec",
+        );
+
+        // A restricted TUI keeps Muse's own sandbox and on-request approvals.
+        let restricted = agent
+            .prepare_launch_mode(
+                config().interactive(true).unrestricted(false),
+                MuseLaunchMode::Tui { resume: None },
+            )
+            .await
+            .unwrap();
+        let restricted_args = args(&restricted);
+        log.check(
+            !restricted_args
+                .iter()
+                .any(|a| a == "--disable-sandbox" || a == "--approval-mode"),
+            &format!("restricted TUI argv: {restricted_args:?}"),
+        );
+
+        // exec, text and json.
+        let exec_text = agent.prepare_launch(config()).await.unwrap();
+        let expected_exec = |json: bool| {
+            let mut v = vec!["exec"];
+            if json {
+                v.push("--json");
+            }
+            v.extend([
+                "--trust-workspace",
+                "--approval-judge",
+                "off",
+                "--disable-sandbox",
+                "--approval-mode",
+                "never",
+                "--model",
+                "muse-test",
+                "--disable-reminders",
+                "--no-foreign-personal-context",
+                "--base-url",
+                "http://127.0.0.1:4010/v1",
+                "--reasoning-effort",
+                "low",
+                "say hello",
+            ]);
+            v
+        };
+        log.check(
+            args(&exec_text) == expected_exec(false),
+            &format!("exec argv: {:?}", args(&exec_text)),
+        );
+        check_env("exec", &exec_text);
+        for format in [OutputFormat::Json, OutputFormat::StreamJson] {
+            let mut json = config();
+            json.output_config.output_format = format;
+            let cmd = agent.prepare_launch(json).await.unwrap();
+            log.check(
+                args(&cmd) == expected_exec(true),
+                &format!("{format:?} argv: {:?}", args(&cmd)),
+            );
+        }
+
+        // Resume: headless by id, and the TUI's `resume <ref>`.
+        let resumed = agent
+            .prepare_launch_mode(
+                config(),
+                MuseLaunchMode::Exec {
+                    session_id: Some("01a168cd-0000-7000-8000-000000000001".into()),
+                },
+            )
+            .await
+            .unwrap();
+        let resumed_args = args(&resumed);
+        log.check(
+            resumed_args
+                .windows(2)
+                .any(|w| w == ["--session-id", "01a168cd-0000-7000-8000-000000000001"])
+                && resumed_args.last().map(String::as_str) == Some("say hello"),
+            &format!("exec resume argv: {resumed_args:?}"),
+        );
+        let tui_resume = agent
+            .prepare_launch_mode(
+                config().interactive(true).prompt(""),
+                MuseLaunchMode::Tui {
+                    resume: Some("quiet-otter".into()),
+                },
+            )
+            .await
+            .unwrap();
+        let tui_resume_args = args(&tui_resume);
+        log.check(
+            tui_resume_args.ends_with(&["resume".to_string(), "quiet-otter".to_string()]),
+            &format!("TUI resume argv: {tui_resume_args:?}"),
+        );
+        log.check(
+            agent
+                .prepare_launch_mode(
+                    config().interactive(true),
+                    MuseLaunchMode::Tui {
+                        resume: Some("quiet-otter".into()),
+                    },
+                )
+                .await
+                .is_err(),
+            "a prompt with `resume` is refused, not dropped",
+        );
+
+        // serve: no --base-url (only the -c override), piped stdio.
+        let serve = agent.prepare_launch_mode(config(), MuseLaunchMode::Serve).await.unwrap();
+        let expected_serve = [
+            "serve",
+            "--trust-workspace",
+            "--disable-sandbox",
+            "--model",
+            "muse-test",
+            "-c",
+            r#"endpoint_transport.base_url="http://127.0.0.1:4010/v1""#,
+            "--reasoning-effort",
+            "low",
+        ];
+        log.check(
+            args(&serve) == expected_serve,
+            &format!("serve argv: {:?}", args(&serve)),
+        );
+        check_env("serve", &serve);
+
+        // A configured key reaches Muse as META_API_KEY.
+        let keyed = agent.prepare_launch(config().api_key("invented-meta-key")).await.unwrap();
+        log.check(
+            envs(&keyed).get(META_API_KEY) == Some(&Some("invented-meta-key".into())),
+            "a configured key is passed as META_API_KEY",
+        );
+
+        // Refusals: exec without a prompt, a seeded session file.
+        log.check(
+            agent.prepare_launch(config().prompt("  ")).await.is_err(),
+            "exec needs a prompt",
+        );
+        log.check(
+            agent
+                .prepare_launch(config().resumed_session_file(Some(work.join("session.jsonl"))))
+                .await
+                .is_err(),
+            "a seeded session file is refused until it can be carried",
+        );
+
+        // The isolated home got the seed settings, exactly.
+        let settings = std::fs::read_to_string(home.join(".config/muse/settings.json")).unwrap();
+        log.check(
+            settings == SEED_SETTINGS_JSON,
+            &format!("seeded settings.json: {settings}"),
+        );
+
+        // The prefix rule behind the stripping.
+        for name in ["ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "OPENROUTER_API_KEY"] {
+            log.check(
+                MuseAgent::is_stripped_env(name),
+                &format!("{name} is stripped"),
+            );
+        }
+        for name in [
+            "META_API_KEY",
+            "HOME",
+            "XDG_DATA_HOME",
+            "TBH_CREDENTIAL_BACKEND",
+        ] {
+            log.check(
+                !MuseAgent::is_stripped_env(name),
+                &format!("{name} is kept"),
+            );
+        }
+    }
+
+    /// The settings seed is only written into an isolated home and never
+    /// replaces a settings.json already there.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn muse_seed_settings_keeps_an_existing_file() {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("home");
+        std::fs::create_dir_all(home.join(".config/muse")).unwrap();
+        std::fs::write(
+            home.join(".config/muse/settings.json"),
+            r#"{"schema_version":1}"#,
+        )
+        .unwrap();
+        MuseAgent::seed_settings(&base_config(&home, root.path())).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(home.join(".config/muse/settings.json")).unwrap(),
+            r#"{"schema_version":1}"#
+        );
+    }
+
+    /// @spec specs/3rd-Party-Agents/Muse.md#where-are-chat-sessions-stored
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_muse_synthetic_home_isolation_echo() {
+        let Some(muse) = muse_binary() else {
+            ci_skip_tracker::skip_void!(NO_MUSE);
+        };
+        let log = TestLog::new("test_muse_synthetic_home_isolation_echo");
+        let sandbox = Sandbox::new();
+        let home = sandbox.home("home");
+        let tripwire = Tripwire::new();
+        let real_roots = real_muse_roots();
+        let before = real_muse_snapshot(&real_roots);
+        log.record(
+            "real roots",
+            &format!("{real_roots:?} ({} entries)", before.len()),
+        );
+
+        let agent = MuseAgent::with_binary(muse.to_string_lossy());
+        let config = echo_config(&home, &sandbox.workspace(), "isolation probe", &tripwire);
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let (ok, stdout, stderr) = run(cmd, &log).await;
+        log.check(ok, "muse exec --provider echo must succeed");
+
+        let records = records(&stdout);
+        let terminal = records.last().cloned().unwrap_or_default();
+        log.check(
+            terminal["payload_type"] == "run.terminal.completed"
+                && terminal["payload"]["text"] == "echo: isolation probe",
+            "the run ends with the echo reply",
+        );
+        let session_id = session_id_of(&records).unwrap_or_else(|| log.fail("no session id"));
+
+        // The session log is under the synthetic data root, in the session's
+        // own directory.
+        let logs = files_named(&home.join(".local/share/muse/sessions"), "session.jsonl");
+        log.record("session logs", &format!("{logs:?}"));
+        log.check(
+            logs.iter()
+                .any(|p| p.parent().and_then(Path::file_name) == Some(session_id.as_ref())),
+            "session.jsonl appears under the synthetic XDG_DATA_HOME",
+        );
+        // The file backend was in force. The record is plain JSON in 1.4.8;
+        // a record nested in a transaction frame is escaped, so both
+        // spellings count.
+        let log_text = logs
+            .iter()
+            .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+            .collect::<String>();
+        log.check(
+            log_text.contains(r#"credential_backend":"file""#)
+                || log_text.contains(r#"credential_backend\":\"file"#),
+            "session.opened.observed records the file credential backend",
+        );
+        log.check(
+            !stderr.contains("unknown top-level member"),
+            "the seeded settings.json has only known keys",
+        );
+
+        // Nothing of this run reached the real HOME, and no request left the
+        // host. The developer's own Muse may be running while the tests do
+        // (its data root then changes underneath us), so the data and cache
+        // roots are checked by this run's session id, while the config root
+        // and the session-name authority, which a running Muse leaves alone,
+        // must gain no entry at all. Every change is in the log either way.
+        let after = real_muse_snapshot(&real_roots);
+        let changed: Vec<_> = after
+            .iter()
+            .filter(|(path, state)| before.get(*path) != Some(state))
+            .map(|(path, _)| path.clone())
+            .chain(before.keys().filter(|path| !after.contains_key(*path)).cloned())
+            .collect();
+        log.record("real HOME changes", &format!("{changed:?}"));
+        log.check(
+            !after.keys().any(|p| p.to_string_lossy().contains(&session_id)),
+            "the session id appears nowhere under the real HOME",
+        );
+        let strict_roots: Vec<&PathBuf> = real_roots
+            .iter()
+            .filter(|root| {
+                root.ends_with(".config/muse") || root.ends_with("Library/Application Support/Muse")
+            })
+            .collect();
+        let created: Vec<&PathBuf> = after
+            .iter()
+            .filter(|(path, state)| {
+                state.is_some()
+                    && !matches!(before.get(*path), Some(Some(_)))
+                    && strict_roots.iter().any(|root| path.starts_with(root))
+            })
+            .map(|(path, _)| path)
+            .collect();
+        log.check(
+            created.is_empty(),
+            &format!("the real Muse config root gained entries: {created:?}"),
+        );
+        log.check(
+            !tripwire.was_contacted(),
+            "no request may reach the proxy tripwire",
+        );
+    }
+
+    /// @spec specs/3rd-Party-Agents/Muse.md#version-detection
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_muse_detect_version_real_binary() {
+        let Some(muse) = muse_binary() else {
+            ci_skip_tracker::skip_void!(NO_MUSE);
+        };
+        let log = TestLog::new("test_muse_detect_version_real_binary");
+        let version = MuseAgent::with_binary(muse.to_string_lossy())
+            .detect_version()
+            .await
+            .unwrap_or_else(|e| log.fail(&format!("detect_version: {e}")));
+        log.record("version", &format!("{version:?}"));
+        log.check(
+            semver::Version::parse(&version.version).is_ok(),
+            &format!("{:?} must be a semver", version.version),
+        );
+        log.check(
+            version
+                .commit
+                .as_deref()
+                .is_some_and(|build| build.starts_with(&version.version)),
+            "the build label starts with the version",
+        );
+    }
+
+    /// @spec specs/3rd-Party-Agents/Muse.md#credentials
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_muse_credential_paths_and_api_key() {
+        let root = TempDir::new().unwrap();
+        let home = root.path().join("synthetic-home");
+        let agent = MuseAgent::with_binary("muse");
+
+        let paths = agent.credential_paths();
+        assert_eq!(paths, vec![PathBuf::from(".config/muse/auth.json")]);
+        for path in &paths {
+            assert!(
+                path.is_relative(),
+                "{path:?} must be relative to the launch home"
+            );
+            let joined = home.join(path);
+            assert!(joined.starts_with(agent.config_dir(&home)), "{joined:?}");
+            if let Some(real) = ah_core::resolve_real_user_home() {
+                assert!(
+                    !joined.starts_with(&real) || home.starts_with(&real),
+                    "{joined:?}"
+                );
+            }
+        }
+        assert_eq!(agent.config_dir(&home), home.join(".config/muse"));
+        assert_eq!(agent.state_dir(&home), home.join(".local/share/muse"));
+        assert!(
+            agent.copy_credentials(&home, &root.path().join("other")).await.is_err(),
+            "the stored login is never copied between homes"
+        );
+
+        use crate::test_support::EnvVarGuard;
+        let with_key = {
+            let _key = EnvVarGuard::set(META_API_KEY, "invented-meta-key");
+            agent.get_user_api_key().await.unwrap()
+        };
+        let blank = {
+            let _key = EnvVarGuard::set(META_API_KEY, "   ");
+            agent.get_user_api_key().await.unwrap()
+        };
+        let unset = {
+            let _key = EnvVarGuard::remove(META_API_KEY);
+            agent.get_user_api_key().await.unwrap()
+        };
+        assert_eq!(with_key.as_deref(), Some("invented-meta-key"));
+        assert_eq!(blank, None, "a blank key is no key");
+        assert_eq!(unset, None);
+    }
+
+    /// @spec specs/3rd-Party-Agents/Muse.md#session-continuation-conversation-resume
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_muse_session_export_import_roundtrip() {
+        let Some(muse) = muse_binary() else {
+            ci_skip_tracker::skip_void!(NO_MUSE);
+        };
+        let log = TestLog::new("test_muse_session_export_import_roundtrip");
+        let sandbox = Sandbox::new();
+        let (home_a, home_b) = (sandbox.home("home-a"), sandbox.home("home-b"));
+        let tripwire = Tripwire::new();
+        let agent = MuseAgent::with_binary(muse.to_string_lossy());
+
+        let first = agent
+            .prepare_launch(echo_config(
+                &home_a,
+                &sandbox.workspace(),
+                "first turn",
+                &tripwire,
+            ))
+            .await
+            .unwrap();
+        let (ok, stdout, _) = run(first, &log).await;
+        log.check(ok, "the first run succeeds");
+        let session_id =
+            session_id_of(&records(&stdout)).unwrap_or_else(|| log.fail("no session id"));
+
+        // An invented credential file in the source home must not travel.
+        std::fs::create_dir_all(home_a.join(".config/muse")).unwrap();
+        std::fs::write(home_a.join(".config/muse/auth.json"), "{}").unwrap();
+
+        let archive = agent.export_session(&home_a).await.unwrap();
+        log.check(
+            archive.starts_with(&home_a),
+            "the archive is written into the source home",
+        );
+        agent.import_session(&archive, &home_b).await.unwrap();
+        log.check(
+            !home_b.join(".config/muse/auth.json").exists(),
+            "auth.json is not exported",
+        );
+        log.check(
+            home_b.join(".config/muse/settings.json").is_file(),
+            "settings.json is carried",
+        );
+
+        let second = agent
+            .prepare_launch_mode(
+                echo_config(&home_b, &sandbox.workspace(), "second turn", &tripwire),
+                MuseLaunchMode::Exec {
+                    session_id: Some(session_id.clone()),
+                },
+            )
+            .await
+            .unwrap();
+        let (ok, stdout, _) = run(second, &log).await;
+        log.check(ok, "the resumed run in the fresh home succeeds");
+        let resumed = records(&stdout);
+        log.check(
+            session_id_of(&resumed).as_deref() == Some(session_id.as_str()),
+            "same session id",
+        );
+        log.check(
+            resumed.last().is_some_and(|r| r["payload"]["text"] == "echo: second turn"),
+            "the resumed run replies",
+        );
+
+        // The resumed log lives in the new home and continues the old one:
+        // Muse writes `session.resumed` there (inside a transaction frame,
+        // so the record is escaped JSON) and both turns are in it.
+        let logs = files_named(&home_b.join(".local/share/muse/sessions"), "session.jsonl");
+        let log_path = logs
+            .iter()
+            .find(|p| p.parent().and_then(Path::file_name) == Some(session_id.as_ref()))
+            .unwrap_or_else(|| log.fail(&format!("no session log for {session_id} in {logs:?}")));
+        let text = std::fs::read_to_string(log_path).unwrap();
+        log.check(
+            text.contains("session.resumed"),
+            "session.resumed is recorded",
+        );
+        log.check(
+            text.contains("echo: first turn") && text.contains("echo: second turn"),
+            "the imported history and the new turn are one session",
+        );
+
+        // A hostile archive is refused before anything is written.
+        let hostile = sandbox.root.path().join("hostile.tar.gz");
+        {
+            let file = std::fs::File::create(&hostile).unwrap();
+            let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+                file,
+                flate2::Compression::default(),
+            ));
+            let mut header = tar::Header::new_gnu();
+            header.set_size(2);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append_data(&mut header, ".ssh/authorized_keys", &b"x\n"[..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let home_c = sandbox.home("home-c");
+        log.check(
+            agent.import_session(&hostile, &home_c).await.is_err(),
+            "entries outside Muse's roots are refused",
+        );
+        log.check(
+            !home_c.join(".ssh").exists(),
+            "nothing of a refused archive is written",
+        );
+        log.check(
+            !tripwire.was_contacted(),
+            "no request may reach the proxy tripwire",
+        );
+    }
+
+    /// @spec specs/3rd-Party-Agents/Muse.md#how-to-run-the-agent-with-a-set-of-mcp-servers
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_muse_mcp_servers_become_config_overrides() {
+        let log = TestLog::new("test_muse_mcp_servers_become_config_overrides");
+        let sandbox = Sandbox::new();
+        let home = sandbox.home("home");
+        let marker = |n: u8| sandbox.root.path().join(format!("mcp-{n}.marker"));
+        let server_script = sandbox.root.path().join("invented-mcp-server.sh");
+        // An invented MCP stdio server: it records that it started (and the
+        // one environment value it was given), then answers `initialize` and
+        // `tools/list` with canned results.
+        std::fs::write(
+            &server_script,
+            r#"#!/bin/sh
+marker="$1"
+echo "started value=${INVENTED_MCP_VALUE:-unset}" >> "$marker"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"invented","version":"0.0.1"}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id" ;;
+    *) [ -n "$id" ] && printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&server_script, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let stdio_server =
+            |name: &str, n: u8, env: Option<HashMap<String, String>>| McpServerConfig {
+                name: name.to_string(),
+                transport_type: McpTransportType::Stdio,
+                command: Some(server_script.to_string_lossy().into_owned()),
+                args: Some(vec![marker(n).to_string_lossy().into_owned()]),
+                url: None,
+                env,
+                headers: None,
+                timeout: Some(1000),
+                tools: None,
+            };
+        let servers = vec![
+            stdio_server(
+                "invented-one",
+                1,
+                Some(HashMap::from([(
+                    "INVENTED_MCP_VALUE".to_string(),
+                    "invented-42".to_string(),
+                )])),
+            ),
+            stdio_server("invented_two", 2, None),
+        ];
+
+        // The translation itself.
+        let (overrides, env) = MuseAgent::mcp_config_overrides(&servers).unwrap();
+        log.record("overrides", &format!("{overrides:?}\n{env:?}"));
+        log.check(overrides.len() == 2, "one override per server");
+        let entry = |value: &str, name: &str| -> serde_json::Value {
+            let json = value
+                .strip_prefix(&format!("mcpServers.{name}="))
+                .unwrap_or_else(|| log.fail(&format!("{value} addresses mcpServers.{name}")));
+            serde_json::from_str(json).unwrap()
+        };
+        let one = entry(&overrides[0], "invented-one");
+        log.check(
+            one["transport"] == "stdio" && one["command"] == servers[0].command.as_deref().unwrap(),
+            "stdio entry",
+        );
+        log.check(
+            one["env"]["INVENTED_MCP_VALUE"] == "${AH_MUSE_MCP_0_0}",
+            "env values are ${VAR} leaves",
+        );
+        log.check(
+            env == vec![("AH_MUSE_MCP_0_0".to_string(), "invented-42".to_string())],
+            "the leaf's variable carries the value",
+        );
+        log.check(
+            entry(&overrides[1], "invented_two").get("env").is_none(),
+            "no env, no env key",
+        );
+
+        let http = McpServerConfig {
+            name: "remote".into(),
+            transport_type: McpTransportType::Http,
+            command: None,
+            args: None,
+            url: Some("http://127.0.0.1:9/mcp".into()),
+            env: None,
+            headers: Some(HashMap::from([(
+                "Authorization".to_string(),
+                "Bearer invented".to_string(),
+            )])),
+            timeout: None,
+            tools: None,
+        };
+        let (http_overrides, http_env) =
+            MuseAgent::mcp_config_overrides(std::slice::from_ref(&http)).unwrap();
+        let remote = entry(&http_overrides[0], "remote");
+        log.check(
+            remote["transport"] == "streamable_http"
+                && remote["url"] == "http://127.0.0.1:9/mcp"
+                && remote["headers"]["Authorization"] == "${AH_MUSE_MCP_0_0}"
+                && http_env[0].1 == "Bearer invented",
+            "HTTP servers use the settings spelling streamable_http with ${VAR} headers",
+        );
+        let sse = McpServerConfig {
+            transport_type: McpTransportType::Sse,
+            ..http.clone()
+        };
+        log.check(
+            MuseAgent::mcp_config_overrides(&[sse]).is_err(),
+            "SSE is refused, not dropped",
+        );
+        let dotted = McpServerConfig {
+            name: "a.b".into(),
+            ..http
+        };
+        log.check(
+            MuseAgent::mcp_config_overrides(&[dotted]).is_err(),
+            "a dotted name is refused",
+        );
+
+        // The real binary accepts both and starts the servers.
+        let Some(muse) = muse_binary() else {
+            ci_skip_tracker::skip_void!(NO_MUSE);
+        };
+        if cfg!(windows) {
+            ci_skip_tracker::skip_void!("the invented MCP server is a POSIX shell script");
+        }
+        let tripwire = Tripwire::new();
+        let agent = MuseAgent::with_binary(muse.to_string_lossy());
+        let config =
+            echo_config(&home, &sandbox.workspace(), "mcp probe", &tripwire).mcp_servers(servers);
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let argv = args(&cmd);
+        log.check(
+            argv.iter().filter(|a| a.starts_with("mcpServers.")).count() == 2
+                && argv
+                    .windows(2)
+                    .filter(|w| w[0] == "-c" && w[1].starts_with("mcpServers."))
+                    .count()
+                    == 2,
+            &format!("two -c mcpServers.<name>= arguments: {argv:?}"),
+        );
+        let (ok, stdout, _) = run(cmd, &log).await;
+        log.check(ok, "muse exec accepts both servers (a refused -c or a failed required server fails the run)");
+        log.check(
+            records(&stdout)
+                .last()
+                .is_some_and(|r| r["payload_type"] == "run.terminal.completed"),
+            "the run completes",
+        );
+        let started = |n: u8| std::fs::read_to_string(marker(n)).unwrap_or_default();
+        log.record("markers", &format!("{:?} / {:?}", started(1), started(2)));
+        log.check(
+            started(1).contains("started value=invented-42"),
+            "server one started with its env value",
+        );
+        log.check(
+            started(2).contains("started value=unset"),
+            "server two started",
+        );
+        log.check(
+            !tripwire.was_contacted(),
+            "no request may reach the proxy tripwire",
+        );
+    }
+
+    #[test]
+    fn muse_parse_output_keeps_the_terminal_record() {
+        let agent = MuseAgent::with_binary("muse");
+        let stream = concat!(
+            r#"{"payload_type":"run.lifecycle.started","payload":{"prompt":"hi"}}"#,
+            "\n",
+            r#"{"payload_type":"run.output.delta","payload":{"text":"echo: hi"}}"#,
+            "\n",
+            r#"{"payload_type":"run.terminal.completed","payload":{"terminal":"completed","text":"echo: hi","reason":null}}"#,
+            "\n",
+        );
+        let events = agent.parse_output(stream.as_bytes()).unwrap();
+        assert!(
+            matches!(events.as_slice(), [AgentEvent::Output { content }] if content == "echo: hi"),
+            "{events:?}"
+        );
+
+        let failed = r#"{"payload_type":"run.terminal.failed","payload":{"terminal":"failed","text":"","reason":"invented failure"}}"#;
+        let events = agent.parse_output(failed.as_bytes()).unwrap();
+        assert!(
+            matches!(events.as_slice(), [AgentEvent::Error { message }] if message == "invented failure"),
+            "{events:?}"
+        );
+
+        let plain = agent.parse_output(b"echo: hi\n").unwrap();
+        assert!(
+            matches!(plain.as_slice(), [AgentEvent::Output { content }] if content == "echo: hi")
+        );
+    }
+
+    #[test]
+    fn muse_agent_name_and_dirs() {
+        let agent = MuseAgent::with_binary("muse");
+        assert_eq!(agent.name(), "muse");
+        let home = Path::new("/invented/home");
+        assert_eq!(agent.config_dir(home), home.join(".config/muse"));
+        assert_eq!(agent.state_dir(home), home.join(".local/share/muse"));
+    }
+}

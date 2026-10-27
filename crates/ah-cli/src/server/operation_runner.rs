@@ -256,6 +256,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn runner(dir: &std::path::Path) -> OperationRunner {
         OperationRunner::new(Arc::new(OperationsConfig::default()), dir.join("runs"))
     }

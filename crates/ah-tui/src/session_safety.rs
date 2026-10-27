@@ -47,11 +47,12 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ah_agents::safety_permission_prompt::{
-    PERMISSION_PROMPT_SOCKET_ENV, PermissionPromptServer, serve_unix,
-};
+use ah_agents::safety_permission_prompt::PERMISSION_PROMPT_SOCKET_ENV;
+#[cfg(unix)]
+use ah_agents::safety_permission_prompt::{PermissionPromptServer, serve_unix};
 use ah_command_trace_proto::exec_veto::{EXEC_VETO_ENV, veto_enabled_by};
 use ah_command_trace_server::exec_policy::{
     RemovalPolicy, SessionPolicyInputs, session_writable_roots,
@@ -131,6 +132,7 @@ pub struct SessionSafety {
     headless_socket: Option<PathBuf>,
     /// The running host-side gate, once [`Self::serve_headless_gate`] has
     /// started it. Held so it is stopped when the session ends.
+    #[cfg(unix)]
     headless_gate: Option<HeadlessGate>,
 }
 
@@ -148,6 +150,7 @@ pub struct SessionSafety {
 /// (`ah-agents/src/bin/safety_permission_prompt_relay.rs`), and the only thing
 /// it is told is this socket's path. Knowing where to ask is not knowing how
 /// to answer.
+#[cfg(unix)]
 struct HeadlessGate {
     /// Set when the session ends, so the serving loop stops between
     /// connections.
@@ -158,6 +161,7 @@ struct HeadlessGate {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 impl Drop for HeadlessGate {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -347,6 +351,7 @@ impl SessionSafety {
             self_test,
             measured_veto: None,
             headless_socket: headless_socket.map(Path::to_path_buf),
+            #[cfg(unix)]
             headless_gate: None,
         })
     }
@@ -417,6 +422,24 @@ impl SessionSafety {
     /// Failing to bind is not fatal and not an acceptance: the session goes on
     /// without a headless host, and a `--print` agent's surviving prompt is
     /// denied by Claude Code rather than answered by anyone.
+    ///
+    /// Off Unix there is no gate to start: the transport is a Unix socket
+    /// (see `safety_permission_prompt_relay`), so a headless agent's
+    /// safety prompts are denied, as when binding fails.
+    #[cfg(not(unix))]
+    pub fn serve_headless_gate(&mut self) {
+        if let Some(socket) = &self.headless_socket {
+            warn!(
+                socket = %socket.display(),
+                "this platform has no host-side safety-prompt gate (it serves a Unix \
+                 socket); a headless agent gets no permission-prompt host and its safety \
+                 prompts are denied"
+            );
+        }
+    }
+
+    /// See the off-Unix variant above for the platform scope.
+    #[cfg(unix)]
     pub fn serve_headless_gate(&mut self) {
         let Some(socket) = self.headless_socket.clone() else {
             return;

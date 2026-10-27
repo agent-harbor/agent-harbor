@@ -810,8 +810,15 @@ DESCRIPTION
                   and issue none of their own while it is valid
                   ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication)).
   status          The proxy's CA fingerprint report as the server vouches for
-                  it: URL, CA SHA-256, not_after, rotated_at, permitted names.
-                  Fails when no proxy has registered.
+                  it: URL, CA SHA-256, not_after, rotated_at, permitted names,
+                  the store it serves and the logins it holds, and (the
+                  custodian's health, decisions Q75 and Q86 of
+                  [Vault-Account-Registry.md](../Vault-Account-Registry.md#the-custodian-syncs-unattended-the-proxy-reads-the-view-q75))
+                  whether the custodian's unattended sync runs (`sync:` ok,
+                  stale, failing or never) and the state of the limit view
+                  the proxy reads (`limits:` fresh, or stale
+                  `limit_view_stale` or missing `limit_view_missing`, whose
+                  load is not counted). Fails when no proxy has registered.
   tokens list     The tokens visible to you, never their values (an owner or
                   operator sees every token of the organization).
   tokens revoke   Revoke a token by id.

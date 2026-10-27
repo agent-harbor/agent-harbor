@@ -650,15 +650,19 @@ fn layer7_a_case_is_contained_and_reaped() {
         .run_case("contained", |case| {
             // A process that stays alive without an external binary: the
             // sandboxed `PATH` in this configuration holds the stubs and the
-            // stand-ins only, so there is no `sleep` to exec. The loop is
-            // ended by the case's own reaping, a fraction of a second later.
+            // stand-ins only, so there is no `sleep` to exec. It blocks
+            // reading a pipe whose only writer is this test (`child.stdin`,
+            // held until after the case is reaped), so only the case's own
+            // reaping ends it while the test runs; and if this process dies
+            // without reaping, the pipe closes and the workload ends by
+            // itself instead of spinning a core for hours.
             let mut command = harness
                 .command("/bin/sh")
-                .args(["-c", "printf ran > out; while :; do :; done"])
+                .args(["-c", "printf ran > out; read _"])
                 .build()
                 .expect("build");
             command
-                .stdin(std::process::Stdio::null())
+                .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
             let child = command.spawn().expect("spawn a case process");
@@ -707,11 +711,17 @@ fn a_launch_that_never_returns_is_killed_at_its_bound_and_leaves_nothing_behind(
         .unwrap_or_else(|e| panic!("{e}"));
     let started = Instant::now();
     let limit = Duration::from_secs(2);
+    // The loop runs while this marker exists. Nothing removes it before the
+    // bound fires, so only the bound ends the launch here; the harness root
+    // it lives in goes when the harness is dropped, so a launch the bound
+    // failed to kill still ends then rather than spinning for hours.
+    std::fs::write(harness.workspace().join("keep-running"), "").expect("marker");
     let error = harness
         .command("/bin/sh")
         // No `sleep` on this configuration's `PATH` (the stubs and the
-        // stand-ins only), so the wedge is a busy loop the bound has to cut.
-        .args(["-c", "while :; do :; done"])
+        // stand-ins only), and `run_within` gives the launch no standard
+        // input to block on, so the wedge is a busy loop the bound has to cut.
+        .args(["-c", "while [ -e keep-running ]; do :; done"])
         .run_within(limit)
         .expect_err("a launch that never returns was reported as a completed launch");
     let waited = started.elapsed();
@@ -739,13 +749,12 @@ fn layer7_a_case_that_overruns_is_killed_and_reported() {
     let case = harness
         .open_case_with_limit("overrun", Duration::from_millis(400))
         .expect("open a case");
-    let mut command = harness
-        .command("/bin/sh")
-        .args(["-c", "while :; do :; done"])
-        .build()
-        .expect("build");
+    // Blocks on a pipe only this test writes (see
+    // `layer7_a_case_is_contained_and_reaped`): only the wall clock ends it
+    // while the test runs, and the test's death ends it otherwise.
+    let mut command = harness.command("/bin/sh").args(["-c", "read _"]).build().expect("build");
     command
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     let mut child = command.spawn().expect("spawn");

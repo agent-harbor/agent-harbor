@@ -374,6 +374,20 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
 
     let (mut account, key_path) =
         store_minted_account(config, provider, &args.account, &credential, None).await?;
+    if matches!(
+        target,
+        crate::credentials::vault_accounts::MintTarget::HeldHere
+    ) {
+        // A re-mint of the credential held here: the same credential, a new
+        // token family (Q85, "Re-authentication").
+        crate::credentials::vault_accounts::record_new_family_here(
+            config,
+            &account.name,
+            account.agent,
+            &credential,
+        )
+        .await?;
+    }
     if matches!(target, crate::credentials::vault_accounts::MintTarget::New) {
         crate::credentials::vault_accounts::record_minted_in_registry(
             config,

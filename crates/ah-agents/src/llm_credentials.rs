@@ -185,6 +185,15 @@ pub const XAI_API_KEY_ROLE: CredentialRole = CredentialRole {
     equivalents: &["GROK_CODE_XAI_API_KEY"],
 };
 
+/// Muse Code's Meta API key. `META_API_KEY` beats a stored account login
+/// (`muse login --help`), so supplying it masks the operator's own login for
+/// that one process without touching it (specs/3rd-Party-Agents/Muse.md,
+/// "Credentials").
+pub const META_API_KEY_ROLE: CredentialRole = CredentialRole {
+    vars: &["META_API_KEY"],
+    equivalents: &[],
+};
+
 /// Cursor's API key and hosted-service bearer token authenticate the same
 /// agent role, but the token must retain its own spelling.
 pub const CURSOR_API_KEY_ROLE: CredentialRole = CredentialRole {
@@ -279,6 +288,7 @@ pub fn launch_credential_roles(agent_name: &str) -> &'static [CredentialRole] {
         "opencode" => &[OPENCODE_API_KEY_ROLE],
         "goose" | "qwen" => &[OPENAI_API_KEY_ROLE],
         "grok" => &[XAI_API_KEY_ROLE],
+        "muse" => &[META_API_KEY_ROLE],
         "cursor" | "cursor-cli" | "cursor-gui" => &[CURSOR_API_KEY_ROLE],
         _ => &[],
     }
@@ -513,6 +523,8 @@ pub const AGENT_CREDENTIAL_ENV_VARS: &[&str] = &[
     "GOOSE_OPENROUTER_API_KEY",
     "GOOSE_PROVIDER__API_KEY",
     "GROK_CODE_XAI_API_KEY",
+    // Muse Code's Meta API key (`META_API_KEY_ROLE`).
+    "META_API_KEY",
     "OPENAI_API_KEY",
     "OPENAI_API_KEY_FILE",
     "OPENCODE_API_KEY",
@@ -926,6 +938,7 @@ mod tests {
             "goose",
             "qwen",
             "grok",
+            "muse",
             "cursor-cli",
         ];
         for agent in agents {
@@ -960,6 +973,12 @@ mod tests {
         assert!(!claude.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(claude.contains(&"GH_TOKEN"));
         assert!(claude.contains(&"_AH_INTERNAL_CREDENTIALS_STORAGE_PATH"));
+        // Muse reads only its Meta key; every other provider's is scrubbed.
+        let muse = unrelated_credential_env_vars("muse");
+        assert!(!muse.contains(&"META_API_KEY"));
+        assert!(muse.contains(&"OPENAI_API_KEY"));
+        assert!(muse.contains(&"ANTHROPIC_API_KEY"));
+        assert!(unrelated_credential_env_vars("claude").contains(&"META_API_KEY"));
         // An agent with no known credential table keeps none.
         assert_eq!(
             unrelated_credential_env_vars("cloud-jules").len(),

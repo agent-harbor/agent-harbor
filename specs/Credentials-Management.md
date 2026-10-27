@@ -1125,9 +1125,13 @@ tests in [`crates/ah-cli/tests/agent_launch_developer_caches.rs`](../crates/ah-c
 adoption (Q80). The design, decisions Q67-Q79, the migration of the current
 deployment and the resolved open questions are in
 [Vault-Account-Registry.md](Vault-Account-Registry.md). ☐ Revision approved
-2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2), being implemented: accounts and the credentials minted in
-them are separate records, so one account can be used on several devices at
-once ([Vault-Account-Credentials.md](Vault-Account-Credentials.md), decisions
+2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2), implemented in three phases (2026-10-27; what
+remains is listed in
+[Vault-Account-Credentials.md § Implementation notes (phase 3)](Vault-Account-Credentials.md#implementation-notes-phase-3)
+and [Operations § Implementation (phase 3)](Vault-Account-Credentials-Operations.md#implementation-phase-3)):
+accounts and the credentials minted in them are separate records, so one
+account can be used on several devices at once
+([Vault-Account-Credentials.md](Vault-Account-Credentials.md), decisions
 Q81-Q92, `VAR-AREQ2`).
 
 ### Authoritative Requirements (`VAR-AREQ1`, `VAR-AREQ2`)

@@ -33,6 +33,7 @@ impl AgentBinary {
             AgentSoftware::Goose => ("goose", None),
             AgentSoftware::Grok => ("grok", None),
             AgentSoftware::Amp => ("amp", None),
+            AgentSoftware::Muse => ("muse", Some("AH_MUSE_BINARY")),
             AgentSoftware::AntiGravity => ("agy", Some("AH_AGY_BINARY")),
             AgentSoftware::Acp => ("acp-agent", None),
             AgentSoftware::CloudCodex
@@ -82,6 +83,7 @@ impl AgentBinary {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
+            AgentSoftware::Muse => "muse",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp",

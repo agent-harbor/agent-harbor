@@ -507,7 +507,10 @@ pub fn limit_provider_for(agent: AgentSoftware, shape: Option<CredentialShape>) 
             }) => LimitProvider::GoogleApi,
             _ => LimitProvider::Unknown,
         },
+        // Muse's limit provider (Meta) is not modelled until its credentials
+        // land (Muse campaign M10).
         AgentSoftware::Amp
+        | AgentSoftware::Muse
         | AgentSoftware::Acp
         | AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot

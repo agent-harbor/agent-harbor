@@ -182,6 +182,10 @@ pub struct CommonAgentFlags {
     #[arg(long = "grok-model")]
     pub grok_model: Option<String>,
 
+    /// Model to use specifically for Muse Code agent (overrides --model)
+    #[arg(long = "muse-model")]
+    pub muse_model: Option<String>,
+
     /// Launch the cloud-hosted variant of the agent (via browser automation).
     ///
     /// Supported by: Codex (cloud-codex), Copilot (cloud-copilot),
@@ -882,6 +886,7 @@ impl CommonAgentFlags {
             claude_model: None,
             gemini_model: None,
             grok_model: self.grok_model,
+            muse_model: self.muse_model,
             mount_rw: Vec::new(),
             overlay: Vec::new(),
             prompt: None, // Set by the caller (launcher macro or code.rs)
@@ -2278,6 +2283,7 @@ mod tests {
         CommonAgentFlags {
             model: None,
             grok_model: None,
+            muse_model: None,
             executor: None,
             requires: Vec::new(),
             cloud: false,
@@ -2560,6 +2566,49 @@ mod tests {
         flags.grok_model = Some("grok-composer-2.5-fast".to_string());
         let args = flags.into_agent_start_args(AgentSoftware::Grok).unwrap();
         assert_eq!(args.grok_model.as_deref(), Some("grok-composer-2.5-fast"));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn muse_model_flag_overrides_generic_model() {
+        let mut flags = default_flags();
+        flags.model = Some("generic-model".to_string());
+        flags.muse_model = Some("muse-invented-model".to_string());
+        let args = flags.into_agent_start_args(AgentSoftware::Muse).unwrap();
+        assert_eq!(args.agent, AgentSoftware::Muse);
+        assert_eq!(args.muse_model.as_deref(), Some("muse-invented-model"));
+        assert_eq!(args.model.as_deref(), Some("generic-model"));
+    }
+
+    /// Muse has no ACP endpoint (MSP instead), so `ah muse --acp` is refused
+    /// with the list of agents that have one rather than launching something
+    /// else.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn acp_mode_muse_returns_error() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let error = flags
+            .into_agent_start_args(AgentSoftware::Muse)
+            .err()
+            .expect("ah muse --acp must be refused")
+            .to_string();
+        assert!(
+            error.contains("--acp is not supported for Muse Code"),
+            "unexpected refusal: {error}"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn launcher_muse_sandbox_on_by_default() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Muse).unwrap();
+        assert!(
+            args.sandbox,
+            "ah muse inherits launcher semantics: sandbox on by default"
+        );
+        assert_eq!(args.sandbox_type, "local");
     }
 
     #[test]

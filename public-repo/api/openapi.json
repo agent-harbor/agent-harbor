@@ -3099,6 +3099,7 @@
           "Goose",
           "Grok",
           "Amp",
+          "Muse",
           "AntiGravity",
           "Antigravity",
           "Acp",
@@ -10230,6 +10231,48 @@
           }
         }
       },
+      "LlmProxyCustodianHealth": {
+        "type": "object",
+        "description": "What the proxy host reports about the custodian's unattended sync and the\nlimit view it reads (decisions Q75 and Q86). States and times only.",
+        "required": [
+          "limit_view",
+          "custodian_sync"
+        ],
+        "properties": {
+          "custodian_sync": {
+            "type": "string",
+            "description": "`ok`, `stale` (no success within 15 minutes), `failing` (the last run\nfailed) or `never` (no run recorded)."
+          },
+          "custodian_sync_succeeded_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the custodian's sync last succeeded."
+          },
+          "limit_view": {
+            "type": "string",
+            "description": "`fresh`, `stale` (`limit_view_stale`: older than 15 minutes; its load\nis ignored) or `missing` (`limit_view_missing`)."
+          },
+          "limit_view_note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the last sync did with the view, when it says\n(`no_sync_server`, `sync_server_unreachable`)."
+          },
+          "limit_view_written_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the view the proxy reads was written."
+          }
+        },
+        "additionalProperties": false
+      },
       "LlmProxyDeviceState": {
         "type": "object",
         "description": "A device's proxy access after a revoke or allow.",
@@ -10445,6 +10488,17 @@
           "updated_at"
         ],
         "properties": {
+          "custodian": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxyCustodianHealth",
+                "description": "The health of the custodian's unattended sync and of the limit view\nit leaves for the proxy (`specs/Vault-Account-Registry.md` decision\nQ75, `specs/Vault-Account-Credentials-Operations.md` decision Q86).\nAbsent when the store is not a vault device's."
+              }
+            ]
+          },
           "held_accounts": {
             "type": "array",
             "items": {
@@ -10506,6 +10560,17 @@
           "name_constraints"
         ],
         "properties": {
+          "custodian": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxyCustodianHealth",
+                "description": "The health of the custodian's unattended sync and of the limit view\nit leaves for the proxy (`specs/Vault-Account-Registry.md` decision\nQ75, `specs/Vault-Account-Credentials-Operations.md` decision Q86).\nAbsent when the store is not a vault device's."
+              }
+            ]
+          },
           "held_accounts": {
             "type": "array",
             "items": {

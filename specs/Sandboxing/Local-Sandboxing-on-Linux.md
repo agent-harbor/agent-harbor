@@ -183,6 +183,8 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - Prevent tracing/inspection of the supervisor/helper (they run outside and are non‑dumpable).
 
+- **A sandbox dies with the launcher that asked for it.** The workload's PID‑namespace init is the launcher's _grandchild_, behind the setup helper (`agent-harbor-sandbox-setup`, which stays outside the namespace and waits for the init), so killing the launcher alone tears nothing down: the setup helper is reparented and the workload runs on. A launcher that requests the launcher lifecycle (`Sandbox::with_launcher_lifecycle`; the supervised lifecycle does the same) gets `PR_SET_PDEATHSIG(SIGKILL)` on the setup helper and on the namespace init, each re‑armed after the credential changes that clear it, so a `SIGKILL`ed launcher takes the whole namespace down with it. `sbx-helper` and `ah branch exec` request it.
+
 ---
 
 ## 7) Networking requirements

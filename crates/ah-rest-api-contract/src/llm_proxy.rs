@@ -310,6 +310,36 @@ pub struct LlmProxyRegistrationRequest {
     /// names and states only, never a token or a token hash.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_accounts: Vec<LlmProxyHeldAccount>,
+    /// The health of the custodian's unattended sync and of the limit view
+    /// it leaves for the proxy (`specs/Vault-Account-Registry.md` decision
+    /// Q75, `specs/Vault-Account-Credentials-Operations.md` decision Q86).
+    /// Absent when the store is not a vault device's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodian: Option<LlmProxyCustodianHealth>,
+}
+
+/// What the proxy host reports about the custodian's unattended sync and the
+/// limit view it reads (decisions Q75 and Q86). States and times only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct LlmProxyCustodianHealth {
+    /// `fresh`, `stale` (`limit_view_stale`: older than 15 minutes; its load
+    /// is ignored) or `missing` (`limit_view_missing`).
+    pub limit_view: String,
+    /// When the view the proxy reads was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_view_written_at: Option<DateTime<Utc>>,
+    /// What the last sync did with the view, when it says
+    /// (`no_sync_server`, `sync_server_unreachable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_view_note: Option<String>,
+    /// `ok`, `stale` (no success within 15 minutes), `failing` (the last run
+    /// failed) or `never` (no run recorded).
+    pub custodian_sync: String,
+    /// When the custodian's sync last succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodian_sync_succeeded_at: Option<DateTime<Utc>>,
 }
 
 /// One rotating login a proxy host holds.
@@ -393,6 +423,12 @@ pub struct LlmProxyRegistration {
     /// names and states only, never a token or a token hash.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_accounts: Vec<LlmProxyHeldAccount>,
+    /// The health of the custodian's unattended sync and of the limit view
+    /// it leaves for the proxy (`specs/Vault-Account-Registry.md` decision
+    /// Q75, `specs/Vault-Account-Credentials-Operations.md` decision Q86).
+    /// Absent when the store is not a vault device's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodian: Option<LlmProxyCustodianHealth>,
 }
 
 #[cfg(test)]

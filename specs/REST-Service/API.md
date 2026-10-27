@@ -5462,6 +5462,15 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   rotating logins to `vault_device` and compares `held_accounts` names with
   its own accounts only when `vault_fingerprint` is its own vault's
   ([Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins](../Remote-LLM-Proxy-Held-Login-Custody.md#sync-of-held-logins)).
+  Optional too, `custodian`: `{ "limit_view": "fresh"|"stale"|"missing",
+"limit_view_written_at"?, "limit_view_note"?:
+"written"|"no_sync_server"|"sync_server_unreachable", "custodian_sync":
+"ok"|"stale"|"failing"|"never", "custodian_sync_succeeded_at"? }`, the
+  health of the custodian's unattended sync and of the limit view the proxy
+  reads (decisions Q75 and Q86 of
+  [Vault-Account-Registry.md](../Vault-Account-Registry.md#the-custodian-syncs-unattended-the-proxy-reads-the-view-q75)),
+  stored with the other custody fields; a value outside these lists is
+  refused (`400`). States and times only.
 - `GET /api/v1/llm-proxy/registration` (user session) → `200`
   `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no
   proxy registered. This is the authenticated fingerprint report a device

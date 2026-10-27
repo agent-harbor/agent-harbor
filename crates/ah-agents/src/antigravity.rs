@@ -2071,6 +2071,7 @@ mod tests {
     /// state replace links rather than writing through them, and nothing is
     /// seeded below a directory on the way that is a link: the files those
     /// links name (another home's agy settings) are never written.
+    #[cfg(unix)]
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn agy_session_settings_never_write_through_a_link() {

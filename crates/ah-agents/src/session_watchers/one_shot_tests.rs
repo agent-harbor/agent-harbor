@@ -1055,3 +1055,111 @@ async fn c2_live_watcher_converts_a_partly_written_multi_block_record_once_whole
 
     assert_eq!(blocks(&events), MULTI_BLOCK_TURN);
 }
+
+// --- A re-appended Claude Code record (issue 2026-10-22) -------------------
+
+/// The re-appended copies a read yields: `Unknown` events that keep the
+/// copy's raw line, in the order of the copies in the file.
+fn re_appended_copies(events: &[SessionFileEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(&event.entry_type, SessionEntryType::Unknown { description }
+                if description.starts_with("Claude Code record written again"))
+        })
+        .map(|event| event.raw_json.clone().expect("a copy keeps its raw line"))
+        .collect()
+}
+
+/// Claude Code 2.1 sometimes writes a transcript record a second time,
+/// whole (the same `uuid` and `parentUuid`), far after the first copy. It
+/// keys a transcript's messages by `uuid` when it loads one, so the copy is
+/// the same message: the read converts it once, at its first place, and
+/// hands the copy on as an `Unknown` event that keeps its raw line
+/// (Native-Session-Migration.md R2, "A record written again").
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_re_appended_claude_record_converts_once() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("re-appended.jsonl");
+    let [prompt, calls, results, answer] = claude_multi_block_turn();
+    write_jsonl(
+        &path,
+        &[
+            prompt,
+            calls.clone(),
+            results.clone(),
+            answer,
+            results.clone(),
+            calls.clone(),
+        ],
+    );
+
+    let events = read_all(ClaudeCodeSessionWatcher::new(path)).await;
+
+    assert_eq!(blocks(&events), MULTI_BLOCK_TURN);
+    assert_eq!(
+        re_appended_copies(&events),
+        [results.to_string(), calls.to_string()],
+        "each copy is kept as its raw line, once"
+    );
+}
+
+/// A watch that starts at a byte offset (a resumed transcript followed from
+/// its length) has not read the records before it, but they converted
+/// earlier: a copy of one of them appended after the offset converts to
+/// nothing new either.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_watch_from_an_offset_does_not_convert_a_copy_of_an_earlier_record() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("re-appended-after-offset.jsonl");
+    let [prompt, calls, results, answer] = claude_multi_block_turn();
+    write_jsonl(&path, &[prompt, calls, results.clone(), answer]);
+    let start = std::fs::metadata(&path).expect("metadata").len();
+
+    let mut watcher = ClaudeCodeSessionWatcher::new(path.clone());
+    let mut rx = watcher.start_at(super::WatchStart::Offset(start)).await.expect("start");
+    let next = claude_user("c2-next", Some("c2-answer"), "Thanks.");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&path).expect("open");
+    std::io::Write::write_all(&mut file, format!("{results}\n{next}\n").as_bytes())
+        .expect("append");
+    drop(file);
+    tokio::time::timeout(HANG_GUARD, async {
+        while !(watcher.has_read_to_end() && watcher.is_caught_up()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the watcher reads the appended records");
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    events.extend(super::stop_and_drain(&mut watcher, &mut rx).await.expect("stop"));
+
+    assert_eq!(blocks(&events), ["user:Thanks."]);
+    assert_eq!(re_appended_copies(&events), [results.to_string()]);
+}
+
+/// Only an identical line is a copy. A record that reuses an earlier
+/// record's `uuid` with different content is not shown to be the same
+/// message, so it converts as written: treating it as a copy would drop its
+/// content (Native-Session-Migration.md R2, "A record written again").
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_record_reusing_a_uuid_with_other_content_converts_as_written() {
+    let dir = TempDir::new().expect("temp dir");
+    let path = dir.path().join("reused-uuid.jsonl");
+    let [prompt, calls, results, answer] = claude_multi_block_turn();
+    let mut reused = answer.clone();
+    reused["message"]["content"] = json!([{"type": "text", "text": "Done, and checked."}]);
+    write_jsonl(&path, &[prompt, calls, results, answer, reused]);
+
+    let events = read_all(ClaudeCodeSessionWatcher::new(path)).await;
+
+    let mut expected = MULTI_BLOCK_TURN.map(str::to_string).to_vec();
+    expected.push("assistant:Done, and checked.".to_string());
+    assert_eq!(blocks(&events), expected);
+    assert!(re_appended_copies(&events).is_empty(), "{events:?}");
+}

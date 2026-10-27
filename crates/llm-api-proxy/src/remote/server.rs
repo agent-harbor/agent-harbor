@@ -708,6 +708,21 @@ impl RemoteProxyServer {
                 }
             }))
         });
+        // Decision Q86: this proxy's live sessions per account reach every
+        // other device (through the limit reporter, the server's ingest) as
+        // `load` reports, checked every minute.
+        let _load_reports = {
+            let accounts = self.shared.accounts.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                let mut schedule = ah_account_limits::LoadReportSchedule::new();
+                let mut ticks = tokio::time::interval(Duration::from_secs(60));
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    accounts.report_load(&mut schedule).await;
+                }
+            }))
+        };
         loop {
             let (stream, peer) = match self.listener.accept().await {
                 Ok(accepted) => accepted,

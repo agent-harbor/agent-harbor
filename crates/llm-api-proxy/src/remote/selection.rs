@@ -84,7 +84,7 @@ pub const MAX_INSPECTED_FAULT_BODY_BYTES: usize = 64 * 1024;
 /// The device id the limit book attributes its observations to. The server
 /// a reporting book posts them to ignores it and stores them under the
 /// proxy's own device, `proxy:<service token id>` (milestone AL17).
-const LIMIT_BOOK_DEVICE: &str = "remote-proxy";
+pub(crate) const LIMIT_BOOK_DEVICE: &str = "remote-proxy";
 
 /// Why a capture session is bound to its account (`selection_reason` of the
 /// capture-session answer, `account_source` of `session.json`).
@@ -280,6 +280,26 @@ impl LimitBook {
             .filter(|(_, until)| **until > now_ms)
             .filter_map(|(id, _)| id.strip_prefix(&prefix).map(str::to_string))
             .collect()
+    }
+
+    /// The book's own latest reading of the window `(kind, scope)` of
+    /// `account_id` (`<agent>:<name>`): when it was observed (Unix ms) and
+    /// whether it holds the account back at `now_ms` (limited, with a reset
+    /// still to come). The limit view of the custodian's sync defers to a
+    /// later reading of the same window (decision Q86).
+    pub fn window_reading(
+        &self,
+        account_id: &str,
+        kind: &str,
+        scope: &str,
+        now_ms: i64,
+    ) -> Option<(i64, bool)> {
+        let kind = WindowKind::parse(kind).ok()?;
+        let inner = self.lock();
+        let values = inner.windows.get(account_id)?.get(&(kind, scope.to_string()))?;
+        let holds = values.status == ah_account_limits::WindowStatus::Limited
+            && values.reset_at_ms.is_some_and(|reset| reset > now_ms);
+        Some((values.observed_at_ms, holds))
     }
 
     /// Hand every window this book records from now on to `reporter` too

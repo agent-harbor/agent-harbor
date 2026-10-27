@@ -434,12 +434,17 @@ async fn push_and_pull_never_carry_a_held_login() {
         "the retired copy is intact",
     );
 
-    // `ah credentials remove` confirms the retirement.
+    // `ah credentials remove` confirms the retirement. The account itself
+    // stays listed from the vault, held by the proxy (VAR-AREQ1: every
+    // device lists every account; a metadata entry, no secret here).
     let (ok, _, _) = device.ah(&mut log, &["credentials", "remove", "work"], &[]);
     log.check(ok, "remove succeeds");
     log.check(
-        device.entry("work", AgentSoftware::Codex).await.is_none(),
-        "the entry is gone",
+        device
+            .entry("work", AgentSoftware::Codex)
+            .await
+            .is_none_or(|entry| entry.is_metadata_entry()),
+        "the retired copy's entry is gone (the account stays listed from the vault)",
     );
     log.check(
         device.retired_key_files("work", "codex").is_empty(),
@@ -1143,6 +1148,7 @@ fn write_amp_secrets(host: &Host, secrets: &Value) -> PathBuf {
     let path = host.home.join(".local/share/amp/secrets.json");
     std::fs::create_dir_all(path.parent().expect("parent")).expect("amp dir");
     std::fs::write(&path, serde_json::to_vec_pretty(secrets).expect("json")).expect("secrets");
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
@@ -1942,6 +1948,7 @@ async fn an_agy_login_pushed_from_a_device_is_served_by_the_proxy_host() {
 /// Write a Goose configured for its `chatgpt_codex` provider into `host`'s
 /// home (`config.yaml` and the provider's `tokens.json`, as Goose 1.50.1
 /// writes them); the `tokens.json` path.
+#[cfg(unix)]
 fn write_goose_chatgpt_login(host: &Host, refresh: &str) -> PathBuf {
     let config = host.home.join(".config/goose");
     std::fs::create_dir_all(config.join("chatgpt_codex")).expect("goose dir");

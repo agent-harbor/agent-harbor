@@ -46,6 +46,7 @@ use crate::types::{Account, AccountRegistry, RateLimitInfo, UsageRecord};
 pub mod account_ref;
 pub mod facts;
 pub mod snapshot;
+pub mod view;
 
 /// The window kinds [`LimitSnapshotSource`] is keyed by, and the sources an
 /// observation names, for callers that do not depend on `ah-account-limits`

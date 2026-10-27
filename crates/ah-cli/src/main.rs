@@ -431,6 +431,7 @@ async fn run() -> Result<()> {
         | Some(Commands::GeminiAgent(_))
         | Some(Commands::GooseAgent(_))
         | Some(Commands::GrokAgent(_))
+        | Some(Commands::MuseAgent(_))
         | Some(Commands::AmpAgent(_))
         | Some(Commands::Cursor(_))
         | Some(Commands::CursorAgent(_))
@@ -1105,6 +1106,7 @@ async fn run() -> Result<()> {
         Some(Commands::GeminiAgent(args)) => args.run(cli.json).await,
         Some(Commands::GooseAgent(args)) => args.run(cli.json).await,
         Some(Commands::GrokAgent(args)) => args.run(cli.json).await,
+        Some(Commands::MuseAgent(args)) => args.run(cli.json).await,
         Some(Commands::AmpAgent(args)) => args.run(cli.json).await,
         Some(Commands::Cursor(args)) => args.run(cli.json).await,
         Some(Commands::CursorAgent(args)) => args.run(cli.json).await,
