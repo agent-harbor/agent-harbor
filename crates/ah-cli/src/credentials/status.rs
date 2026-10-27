@@ -2911,6 +2911,8 @@ mod tests {
             last_refresh: None,
             last_fallback: None,
             reset_credits: None,
+            pacing: None,
+            created_at_ms: None,
             vault_credentials: Vec::new(),
         }
     }

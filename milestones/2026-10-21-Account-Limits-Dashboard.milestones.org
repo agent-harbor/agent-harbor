@@ -5597,6 +5597,211 @@
     - =crates/ah-rest-api-contract/src/account_limits.rs= (=AccountResetCredits::of=); =crates/ah-rest-server/src/handlers/account_limits.rs= (=account_view=); =crates/ah-cli/src/credentials/status.rs= (=banked_resets_cell=, =reset_phrase=).
     - =webui/shared/src/viewmodel/account-limits-vm.ts= (=bankedResetsOf=, =bankableResets=); =webui/app/src/components/portal/AccountLimitsDashboard.tsx=.
 
+** AL28: AL-WEBUI-SORT with AL-WEBUI-DENSE: the 5h underutilization order and the dense table
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL5 AL11b AL25 AL26 AL27
+   :external_prereqs: Credentials-Management.md § Multi-Account Selection Policy (cross-reference only: the 5-hour admission stage, MAS-INV1, MAS-INV2; CRED-SEL / MAS should reuse the score, no decision is taken here)
+   :complexity: medium
+   :END:
+
+*** Goal
+    The operator's requests of 2026-10-26, recorded in
+    =issues/2026-10-27-the-account-limits-dashboard-cannot-order-accounts-by-pacing-and-its-cards-are-not-dense.org=.
+    Spec § "Pacing and the underutilization score" and § WebUI dashboard
+    ("Sorting", "Dense table", "Row detail"):
+    - (a) AL-WEBUI-SORT: a sortable listing whose default is the canonical
+      *5-hour underutilization score* =u / e=, computed in the data layer
+      (=ah_account_limits::pacing=), served on REST with its inputs, and
+      evaluated by the same arithmetic in the WebUI. Depleted 5-hour or
+      weekly accounts are +infinity and go last. Unknown accounts go between
+      the finite scores and the depleted ones. Ties fall to the account id.
+      The other orders are nearest reset, alphabetical and account age. The
+      chosen order persists;
+    - (b) AL-WEBUI-DENSE, folded in: one compact row per account with the
+      5-hour and weekly bars and their ideal-burn markers, the compact reset
+      times, the bankable resets and the liveness; a keyboard-accessible,
+      single-open accordion with the rest; responsive collapse, least
+      important first;
+    - (c) presentation only beyond the score: AL25/AL26 live refresh keeps
+      working, no selection behavior changes (AL-AREQ8).
+
+*** Status
+    Partially completed (2026-10-27). Every deliverable is implemented, and
+    every automated verification below passes under cargo nextest
+    (=AH_TEST_RESOURCE_GUARD=1=, inside =scripts/nix-env.sh=), vitest and tsc,
+    each with a falsifying mutation. Pending: the just-recipe leg (not run:
+    the snapshot daemon restart is pending operator sudo), the Playwright leg
+    (=start-servers.sh= wraps itself in an ephemeral PostgreSQL for the
+    breakage stack, gated by the same rule), and the NEEDS-LIVE visual check.
+    The branch was synced with =git fetch origin && git merge origin/agents=
+    (already up to date at e8395847e2). Platform: its working branch
+    =account-limits=, untouched by AL28.
+
+    *Design decisions* (recorded in the spec):
+    - *One definition, served and evaluated.* =ah_account_limits::pacing=
+      defines the score, the ideal-burn marker (=expected_fraction=) and the
+      nearest reset. The REST server serves =pacing= at the list's =now_ms=.
+      The view model's =pacingOf= ports the same arithmetic and evaluates it
+      at the render time, because the expected share grows every second and
+      =window_updated= carries windows only, not the pacing. The same
+      evaluation is the fallback for a server that predates the field. The
+      shared vectors (=crates/ah-account-limits/tests/fixtures/pacing/vectors.json=)
+      are asserted by the Rust tests and by vitest, so the two cannot drift.
+    - *The floor is time, not a fraction.* The elapsed time is floored at one
+      minute (=MIN_PACING_ELAPSED_MS=), so 1 % in a window's first minute
+      scores 3.0, not +infinity. Expressing it as time keeps it meaningful for
+      any window length.
+    - *Unknown between finite and depleted.* An account with no 5-hour
+      reading may be idle; one that is depleted cannot be used. Ranking
+      unknown accounts last would put them below unusable accounts.
+    - *+infinity on the wire.* JSON has no infinity: a depleted account is
+      =state: depleted= with =score: null= and =depleted_window=.
+    - *Account age* needs the registry's =Account.created=, which no surface
+      served. AL28 adds =created_at_ms= to each REST account: an optional
+      field, absent for an account known only from stored rows.
+    - *Persistence* uses =localStorage= (=agent-harbor.account-limits.sort=),
+      the WebUI's preference mechanism (=ThemeContext.tsx=). An unknown
+      stored value reads as the default. Storage that cannot be read or
+      written leaves the default and is never an error.
+    - *Accordion keyboard*: the account name is a native button
+      (=aria-expanded=, =aria-controls=). Enter and Space toggle in =keydown=
+      with the default prevented, so no synthesized click follows. The
+      detail row stays in the DOM, hidden, so the one-second rebuild updates
+      it in place and an open detail keeps its state.
+
+    *Deviations*:
+    1. =ah credentials status= keeps its own =--sort= (availability,
+       provider). Its =--json= carries the new =pacing= and =created_at_ms=
+       fields, but ordering the table by the score was not natural there
+       (the CLI has no "default" order to replace) and is left out of scope.
+    2. The REST =sort= query parameter is unchanged. The underutilization
+       order is the WebUI's, and every client orders by =pacing= itself.
+    3. The AL5 "card" test ids (=account-limits-card-<id>=, the fragment
+       target, =data-focused=) moved to each account's =<tbody>= unchanged,
+       so the Credentials page link and the existing tests keep working. The
+       per-window meters, the provenance, the Refresh button and the
+       credential sit in the row's detail, so the tests that use them first
+       open the row.
+
+*** Deliverables
+    - [X] Issue: =issues/2026-10-27-the-account-limits-dashboard-cannot-order-accounts-by-pacing-and-its-cards-are-not-dense.org= (searched first: no record of a pacing order or a dense table; grounded in § WebUI dashboard and AL-AREQ1/4/8; the CRED-SEL / MAS cross-reference).
+    - [X] Spec: § "Pacing and the underutilization score" (the formula, the one-minute floor, the depleted override, the unknown ordering, the passed-reset clamp, the served form, the order and its ties, the marker, the other orders, persistence, the cross-reference to account selection); § WebUI dashboard "Sorting", "Dense table", "Row detail"; § REST API (=pacing=, =created_at_ms=); Implementation Status; Planned Changes.
+    - [X] Data layer: =crates/ah-account-limits/src/pacing.rs= (=pacing=, =pacing_order=, =expected_fraction=, =window_length_ms=, =is_depleted=, =nearest_reset_at_ms=, =MIN_PACING_ELAPSED_MS=), re-exported from the crate root.
+    - [X] Contract: =AccountPacing=, =pacing_state=, =AccountLimits.pacing= and =AccountLimits.created_at_ms= (both optional on the wire); OpenAPI regenerated with the =dump_openapi= example (=public-repo/api/openapi.json=, additions only); TS types (=js-libs/rest-client=).
+    - [X] REST (=handlers/account_limits.rs=): =pacing_view= over the windows as served, =created_at_ms= from the registry, in the list, the one-account route and the snapshot (and the CLI's offline reading, which renders through the same view).
+    - [X] WebUI view model (=account-limits-vm.ts=): =pacingOf=, =comparePacing=, =expectedFractionAt=, =isWindowDepletedAt=, =nearestResetAtMs=, =windowLengthMs=; the sort modes =underutilization= (default), =nearest_reset=, =alphabetical=, =account_age= beside =availability= and =provider=, =compareAccounts=, =sortAccounts=, =SORT_OPTIONS=, =SORT_STORAGE_KEY=, =parseSortPreference=; =LimitBarModel= (=toLimitBarModel=), =formatCompactDuration=, =pacingLabel=; the card fields =fiveHour=, =weekly=, =pacing=, =pacingLabel=.
+    - [X] WebUI component (=AccountLimitsDashboard.tsx=): the sort control and sortable headers, the dense table (bars with the ideal-burn marker, compact resets, bankable column, liveness), the single-open accordion with the AL5 card's content, the responsive collapse.
+    - [X] Route (=routes/portal/account-limits.tsx=): the saved sort read at mount and written on change.
+    - [X] Tests updated, none weakened: the component and page tests open the row before using its detail. The CLI's additions list names the two new fields. The Playwright spec opens rows, starts in the new default order, and adds filler accounts so the link target is still below the fold.
+
+*** Verification
+    All Rust runs inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=, 2026-10-27. Mutation backups only under the session scratchpad (=al28/=), each restored and compared with =cmp=.
+
+    - test_name: test_al28_midpoint_pacing_scores_used_over_elapsed
+      file: crates/ah-account-limits/src/pacing.rs
+      description: Half the window elapsed: 50 % scores 1.0 (u 0.5, e 0.5), 20 % 0.4, 80 % 1.6, and the order puts under before at-pace before over.
+      status: passing
+    - test_name: test_al28_nothing_used_scores_zero_with_or_without_a_reset
+      file: crates/ah-account-limits/src/pacing.rs
+      description: u = 0 is =paced= with score 0 with a reset time and without one; a negative reading counts as 0.
+      status: passing
+    - test_name: test_al28_a_window_that_just_started_is_floored_at_one_minute
+      file: crates/ah-account-limits/src/pacing.rs
+      description: A reset one window ahead (nothing elapsed), a reset beyond it (skew) and 30 s in all floor e at 1/300, so 1 % scores 3.0; two minutes in scores 1.5.
+      status: passing
+      falsifying_mutation: M1, the floor removed (=max(0)=): red here and in the shared vectors.
+    - test_name: test_al28_a_depleted_five_hour_or_weekly_window_sorts_last
+      file: crates/ah-account-limits/src/pacing.rs
+      description: 100 % and 104 % 5-hour, and a 100 % weekly beside a light (or unused) 5-hour window, are =depleted= with no score and the window named; depleted orders after unknown and after a 99 % account.
+      status: passing
+      falsifying_mutation: M2, weekly depletion ignored: red here, in the limited-status test and in the shared vectors.
+    - test_name: test_al28_a_limited_status_is_depleted_whatever_the_share
+      file: crates/ah-account-limits/src/pacing.rs
+      description: A =limited= 5-hour window at 62 %, and a =limited= weekly window with no share, are depleted.
+      status: passing
+      negative_control: A =warning= at 85 % is paced.
+    - test_name: test_al28_unknown_data_orders_between_finite_scores_and_depleted
+      file: crates/ah-account-limits/src/pacing.rs
+      description: No windows, only a monthly window, only a scoped 5-hour window, no share, and a share without a reset are each =unknown=; a 99 % account still orders before them.
+      status: passing
+    - test_name: test_al28_a_reset_already_passed_clamps_at_the_window_end
+      file: crates/ah-account-limits/src/pacing.rs
+      description: A reading observed after its reset counts the whole window (e = 1, score = u); no nearest reset; the marker clamps at 1, and at 0 before a window opens.
+      status: passing
+    - test_name: test_al28_equal_scores_tie_and_callers_break_ties_by_account_id
+      file: crates/ah-account-limits/src/pacing.rs
+      description: Equal scores compare equal; sorting with the id tie-break is deterministic.
+      status: passing
+    - test_name: test_al28_the_marker_is_elapsed_over_length_and_defaults_by_kind
+      file: crates/ah-account-limits/src/pacing.rs
+      description: The midpoint of a 5-hour window is 0.5; a stated 4 h length one hour before its reset is 0.75; a weekly window with no stated length two days in is 2/7.
+      status: passing
+      negative_control: No reset, a monthly window with no length, and a stated length of 0 give none.
+    - test_name: test_al28_the_nearest_reset_skips_passed_resets_and_the_banked_reset_row
+      file: crates/ah-account-limits/src/pacing.rs
+      description: The banked-reset row (one minute ahead) and a passed 5-hour reset are skipped; a scoped window's reset counts.
+      status: passing
+    - test_name: test_al28_the_shared_vectors_hold_for_the_server_rule
+      file: crates/ah-account-limits/src/pacing.rs
+      description: Thirteen invented vectors (=tests/fixtures/pacing/vectors.json=), each with the state, score, inputs, depleted window and nearest reset, hold within 1e-9. The view model's test reads the same file.
+      status: passing
+    - test_name: test_al28_the_account_carries_its_pacing_and_age_and_reads_without_them
+      file: crates/ah-rest-api-contract/src/account_limits.rs
+      description: An account from a server that predates AL28 (no =pacing=, no =created_at_ms=) decodes, and absent fields stay off the wire. A paced account carries every input. A depleted one carries =state: depleted=, =score: null= and the window. Both round-trip.
+      status: passing
+    - test_name: e2e_al28_the_list_carries_each_accounts_pacing_and_age
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: A real server over SQLite with a real registry. Codex is =paced= with its score, u, e and nearest reset computed from the list's =now_ms=. Claude A is =depleted= (=weekly=) with the 5-hour reset as its nearest reset. Three accounts are =unknown=. Every account's served value equals =ah_account_limits::pacing= over its served windows. Every =created_at_ms= falls within the test, and the one-account route carries both fields.
+      status: passing
+      falsifying_mutation: M3, the handler serving no =pacing= (red).
+      allowed_mocks: none (the file's header).
+    - test_name: credentials_status --json additions list (AL28 update)
+      file: crates/ah-cli/tests/credentials_status.rs
+      description: (Updated: =e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet= in =crates/ah-cli/tests/credentials_status.rs=.) =--json= keeps every AL4 field; the additions list now names =created_at_ms=, =credential_summary=, =pacing=, =vault_credentials= (sorted, so the key order does not matter).
+      status: passing (in the ah-cli regression set below)
+    - test_name: account-limits view model sorts by 5h underutilization and draws the ideal burn (AL28)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: Eight tests. The shared vectors agree with =pacingOf=. The midpoint, nothing used, a just-started window and a passed reset score as in Rust. The default order is finite, unknown, depleted, with ties by id, in the dashboard's single group. A =window_updated= re-sorts from the windows even when the list served a =pacing=. Nearest reset, alphabetical and account age put unknowns last and skip the banked row. =parseSortPreference= reads every option back and falls back for anything else. The marker sits at 50 % at the midpoint and at 2/7 of a weekly window, with under, over, at-the-marker (under), depleted (full), no reset (no marker), rolled over (presumed 0, no marker) and scoped (no row bar). The compact reset times are formatted.
+      status: passing (vitest: account-limits-vm 91 of 91, with the 83 existing; 30 files and 282 tests across the account-limits VM, component and route directories; rest-client 197 of 197; tsc clean for rest-client, webui-shared and the app; eslint and prettier clean on the changed files)
+      falsifying_mutation: M4, =pacingOf= ignoring weekly depletion (red: shared vectors, order); M5, the saved sort ignored (red); M8, under and over swapped (red here and in two component tests).
+    - test_name: AccountLimitsDashboard dense table (AL28)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: Six tests. One row per account in score order. The 5-hour marker at =left: 50%= over a 20 % green fill. The weekly bar is amber over its marker, the over-pace 5-hour bar amber, and the depleted bar full and red. A missing weekly window is a dash. The compact resets show the clock on hover. Enter, Space and a click open one detail at a time (=aria-expanded=, =aria-controls=, =hidden=), and focus stays on the toggle. The bankable column: =3 banked= (Codex), =0 banked=, Claude =1 available? (unconfirmed)=, and a greyed dash for Copilot. A live =window_updated= re-sorts the rows, keeps the same element and its open detail, and updates the bar. A link opens its row. A refresh in flight shows in the row. The sort control and the headers select orders (=aria-sort=).
+      status: passing (component file 14 of 14, with the 8 existing; three of them updated to open the row first)
+      falsifying_mutation: M6, the marker drawn at the used share (red); M7, the accordion not single-open (red).
+    - test_name: opens in the 5h underutilization order and keeps the chosen order across visits (AL28)
+      file: webui/app/src/__tests__/account-limits-page.test.tsx
+      description: The real route over a faked =fetch= and =EventSource= (the file's mock justification). The page opens in =underutilization=, with the slower account first. Choosing =alphabetical= re-sorts and writes =localStorage=. A new mount opens in the saved order, and an unknown stored value opens in the default.
+      status: passing (the page file 9 of 9; the AL11b refresh test now opens the row first)
+      falsifying_mutation: M9, the choice not written (red); M10, the page opening in =provider= (red).
+    - test_name: cargo nextest run (the AL28 regression set) and clippy
+      description: The crates this change touches.
+      status: passing (2026-10-27) with only known failures: ah-account-limits and ah-rest-api-contract --all-features 478 of 478 (the OpenAPI golden test included); ah-rest-server account-limits binaries and lib 103 of 106, the three executor-report *_on_postgres tests needing DATABASE_URL, which pass through scripts/with-ephemeral-postgres.sh (3 of 3); ah-cli with account-limits-test-support (credentials_status and lib credentials::status) 43 of 43; clippy --all-targets -D warnings clean for ah-account-limits, ah-rest-api-contract, ah-rest-server (--all-features) and ah-cli (account-limits-test-support); rustfmt clean on the changed files.
+    - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts
+      description: (Updated.) The page opens in the 5h underutilization order with the dense row's bar, marker, depleted weekly bar, compact reset and greyed bankable cell. "By provider" groups the rows. Rows are opened before their meters, credential and Refresh buttons are used, and opening one closes the other. The sort choice survives a reload. The link test adds 16 filler accounts so its target row starts below the fold, and checks that the linked row is the one open.
+      status: pending (not run: =start-servers.sh= runs the breakage stack on an ephemeral PostgreSQL, gated on this worktree's snapshot daemon, whose restart is pending operator sudo; tsc and eslint of the spec are clean)
+    - test_name: just test-rust-package ah-account-limits / ah-rest-server account_limits_api
+      description: The new tests through the just recipe.
+      status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest)
+
+    Falsifying mutations (2026-10-27), each run red and restored: M1 the floor removed; M2 weekly depletion ignored (Rust); M3 no served =pacing=; M4 weekly depletion ignored (view model); M5 the saved sort ignored; M6 the marker at the used share; M7 the accordion not single-open; M8 under and over swapped; M9 the sort choice not saved; M10 the page opening in =provider=.
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, after the re-pin that carries AL28; a visual check of the real dashboard, reported by account kind and provider only, never an account name, id or token):
+
+    1. Open the dashboard (=ah webui --open=, then Account limits, or the Electron app's View → Account limits). Success: one compact row per account. The Sort control reads "5h underutilization". Accounts with the most 5-hour headroom against their pace are on top. Accounts with no 5-hour reading come next, and accounts limited on the 5-hour or weekly window are last.
+    2. On a Claude or Codex account mid-window, check that the 5-hour bar's vertical marker sits at about the elapsed share of the window. A reset 2h30m away is the middle of the bar, and the hover text says "ideal burn 50% by now". The fill is green left of the marker and amber right of it. A limited account's bar is full and red.
+    3. The "Resets in" column reads =5h 2h14m= / =wk 3d6h=, the clock time on hover. The Bankable column shows Codex's banked count (=0 banked= explicitly), Claude =1 available?= or =next: <time>?= (unconfirmed), and a greyed dash for providers without the feature.
+    4. Click an account name, or Tab to it and press Enter or Space. Its detail opens with every window, the absolute resets, the pace, the refresh record and the Refresh button. Opening another closes the first.
+    5. Choose "Nearest reset", reload the page, and confirm that the choice is kept. Narrow the window to phone width: the Data column goes first, then the provider line, and the bars, resets and bankable count remain.
+    6. While an account refreshes (a stale turn or the Refresh button), its row's Data cell reads "Refreshing…" and returns to "fresh · just now" when the refresh ends, and the row moves when its score changes.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-account-limits/src/pacing.rs= (=pacing=, =pacing_order=, =expected_fraction=); =tests/fixtures/pacing/vectors.json=.
+    - =crates/ah-rest-api-contract/src/account_limits.rs= (=AccountPacing=); =crates/ah-rest-server/src/handlers/account_limits.rs= (=pacing_view=, =account_view=).
+    - =webui/shared/src/viewmodel/account-limits-vm.ts= (=pacingOf=, =compareAccounts=, =toLimitBarModel=); =webui/app/src/components/portal/AccountLimitsDashboard.tsx= (=AccountRow=, =LimitBar=, =AccountDetail=); =webui/app/src/routes/portal/account-limits.tsx= (=readSortPreference=).
+
 ** AL15: Observation ingest endpoint and the proxy buffer sink
    :PROPERTIES:
    :status: partially_completed

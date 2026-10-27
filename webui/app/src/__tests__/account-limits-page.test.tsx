@@ -7,7 +7,8 @@
  * 60 s polling fallback and reopening a stream the browser gave up on; (AL11b)
  * the Refresh buttons: the POST with `X-AH-Requested-With: webui`, the
  * outcome from the stream, a `409` backoff and a server with no scheduler; and
- * (AL7) the card a `#<account_id>` fragment names.
+ * (AL7) the card a `#<account_id>` fragment names; and (AL28) the default
+ * 5h underutilization order and the sort choice kept in `localStorage`.
  *
  * The real route, view model, component and REST client run in jsdom; only
  * the two browser boundaries are replaced. Mock justification: `fetch` is a
@@ -306,6 +307,65 @@ describe('the account limits page', () => {
     expect(listCalls).toBe(2);
   });
 
+  it('opens in the 5h underutilization order and keeps the chosen order across visits (AL28)', async () => {
+    const key = 'agent-harbor.account-limits.sort';
+    globalThis.localStorage.removeItem(key);
+    try {
+      answer = () =>
+        json(200, {
+          now_ms: Date.now(),
+          accounts: [
+            // 40 % half an hour before its reset: well behind its pace.
+            account(),
+            // 90 % of the same window: ahead of it, so listed after work-a
+            // in the default order, though first by name.
+            {
+              ...account(),
+              account_id: 'claude:a-busy',
+              name: 'a-busy',
+              windows: [window({ used_percent: 90 })],
+            },
+          ],
+        });
+      renderPage();
+      await settle();
+      const order = () =>
+        [...document.querySelectorAll('[data-testid^="account-limits-card-"]')].map(row =>
+          row.getAttribute('data-account-id'),
+        );
+      const select = screen.getByTestId('account-limits-sort') as HTMLSelectElement;
+      expect(select.value).toBe('underutilization');
+      expect(order()).toEqual(['claude:work-a', 'claude:a-busy']);
+
+      // Choosing an order applies it and saves it in the browser.
+      select.value = 'alphabetical';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+      await settle();
+      expect(order()).toEqual(['claude:a-busy', 'claude:work-a']);
+      expect(globalThis.localStorage.getItem(key)).toBe('alphabetical');
+
+      // A new visit opens in the saved order.
+      cleanup();
+      renderPage();
+      await settle();
+      expect((screen.getByTestId('account-limits-sort') as HTMLSelectElement).value).toBe(
+        'alphabetical',
+      );
+      expect(order()).toEqual(['claude:a-busy', 'claude:work-a']);
+
+      // A value this page does not know opens in the default order.
+      cleanup();
+      globalThis.localStorage.setItem(key, 'by-colour');
+      renderPage();
+      await settle();
+      expect((screen.getByTestId('account-limits-sort') as HTMLSelectElement).value).toBe(
+        'underutilization',
+      );
+    } finally {
+      globalThis.localStorage.removeItem(key);
+    }
+  });
+
   it('marks and scrolls to the card a `#<account_id>` fragment names (AL7)', async () => {
     // jsdom lays nothing out and has no `scrollIntoView`; the spy records
     // which element the page asked the browser to bring into view.
@@ -348,6 +408,8 @@ describe('the account limits page', () => {
     stream.emit('snapshot', list());
     await settle();
 
+    // The button is in the row's detail (AL28).
+    screen.getByTestId('account-limits-toggle-claude-work-a').click();
     const button = screen.getByRole('button', { name: 'Refresh limits of work-a (claude)' });
     const line = screen.getByTestId('account-limits-refresh-status-claude-work-a');
     refreshAnswer = () => json(202, { refresh_id: 'r-1', accounts: ['claude:work-a'] });

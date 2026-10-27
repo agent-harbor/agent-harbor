@@ -689,6 +689,7 @@ export type {
   AccountVaultCredential,
   AccountLimitsRefreshRecorded,
   AccountResetCredits,
+  AccountPacing,
   AccountLimitsList,
   AccountLimitsSyncStatus,
   AccountLimitSyncWindow,

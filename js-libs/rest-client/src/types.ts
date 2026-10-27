@@ -8165,11 +8165,45 @@ export interface AccountLimits {
    */
   reset_credits?: AccountResetCredits;
   /**
+   * The account's pacing as of the list's `now_ms` (AL28; spec § "Pacing and
+   * the underutilization score"): the 5-hour underutilization score the
+   * dashboard sorts by default, its inputs and the nearest reset. Absent from
+   * a server that predates it; the view model evaluates the same rule over
+   * `windows` either way, so the order follows time and `window_updated`.
+   */
+  pacing?: AccountPacing;
+  /**
+   * When the account was added to the credential registry (Unix ms; AL28,
+   * the "account age" order). Absent for an account known only from stored
+   * observations, and from a server that predates it.
+   */
+  created_at_ms?: number;
+  /**
    * The credentials minted in the account, as the vault records them
    * (specs/Vault-Account-Credentials-Operations.md § CLI presentation, Q90).
    * Absent when the server reads no registry or the account has none.
    */
   vault_credentials?: AccountVaultCredential[];
+}
+
+/**
+ * An account's 5-hour pacing (AL28; `ah_account_limits::pacing`): how its use
+ * of the rolling 5-hour limit compares with linear pacing. Order: `paced` by
+ * `score` ascending, then `unknown`, then `depleted`; ties by account id.
+ */
+export interface AccountPacing {
+  /** `paced`, `unknown` or `depleted` (the +infinity of the order). */
+  state: 'paced' | 'unknown' | 'depleted' | (string & {});
+  /** `used_fraction / expected_fraction`, 0 when nothing is used; null unless `paced`. */
+  score: number | null;
+  /** The account-wide 5-hour window's used share, 0-1; null without one. */
+  used_fraction: number | null;
+  /** The elapsed share of the 5-hour window, floored at one minute, clamped to 1. */
+  expected_fraction: number | null;
+  /** `rolling_5h` or `weekly` for a depleted account; null otherwise. */
+  depleted_window: string | null;
+  /** The earliest reset still ahead among the windows (banked-reset row excluded), Unix ms. */
+  nearest_reset_at_ms: number | null;
 }
 
 /**

@@ -18,7 +18,7 @@
  */
 
 import { createSignal } from 'solid-js';
-import { cleanup, render, screen } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it } from 'vitest';
 import type {
   AccountCredentialFacts,
@@ -30,8 +30,10 @@ import { AccountLimitsDashboard } from '../AccountLimitsDashboard';
 import {
   DEFAULT_FILTERS,
   applyRefreshFinished,
+  applyWindowUpdated,
   refreshRefused,
   refreshRequested,
+  stateFromList,
   toDashboardModel,
   toRefreshAllModel,
   type RefreshStates,
@@ -219,22 +221,31 @@ describe('AccountLimitsDashboard', () => {
         UTC,
       ),
     );
+    // AL28: the row's own bar is named and valued in words, and the
+    // per-window meters are in the row's detail, behind its toggle.
+    const rowBar = screen.getByRole('meter', { name: '5h used' });
+    expect(rowBar.getAttribute('aria-valuenow')).toBe('40');
+    expect(screen.queryByRole('meter', { name: '5-hour used' })).toBeNull();
+    const toggle = screen.getByRole('button', { name: /work-a/ });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    toggle.click();
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+
     const fiveHour = screen.getByRole('meter', { name: '5-hour used' });
     expect(fiveHour.getAttribute('aria-valuenow')).toBe('40');
     expect(fiveHour.getAttribute('aria-valuetext')).toBe('40%');
     const weekly = screen.getByRole('meter', { name: 'Weekly · opus used' });
     expect(weekly.getAttribute('aria-valuetext')).toBe('62%');
 
-    expect(screen.getByRole('button', { name: 'By provider' }).getAttribute('aria-pressed')).toBe(
-      'true',
-    );
-    expect(
-      screen.getByRole('button', { name: 'Soonest available' }).getAttribute('aria-pressed'),
-    ).toBe('false');
+    // The order is one labelled control now (AL28), on the order shown.
+    const sort = screen.getByRole('combobox', { name: 'Sort' }) as HTMLSelectElement;
+    expect(sort.value).toBe('provider');
+    expect([...sort.options].map(option => option.textContent)).toContain('Soonest available');
     expect(screen.getByRole('combobox', { name: 'Provider' })).toBeTruthy();
     expect(screen.getByRole('combobox', { name: 'State' })).toBeTruthy();
     expect(screen.getByRole('region', { name: 'Claude subscription' })).toBeTruthy();
-    expect(screen.getByRole('article', { name: 'work-a' })).toBeTruthy();
+    expect(screen.getByRole('rowgroup', { name: 'work-a' })).toBeTruthy();
+    expect(screen.getByRole('columnheader', { name: '5h limit' })).toBeTruthy();
   });
 
   it('names the agent credential and the soft/hard state as the CLI does (AL4b)', () => {
@@ -311,6 +322,8 @@ describe('AccountLimitsDashboard Refresh buttons (AL11b)', () => {
 
   it('is named after its account, described by a live outcome line, and absent without a source', () => {
     renderWithRefresh(modelAt({}));
+    // The button is in the row's detail (AL28).
+    screen.getByTestId('account-limits-toggle-claude-work-a').click();
     const button = screen.getByRole('button', { name: 'Refresh limits of work-a (claude)' });
     const status = screen.getByTestId('account-limits-refresh-status-claude-work-a');
     expect(status.getAttribute('role')).toBe('status');
@@ -322,6 +335,7 @@ describe('AccountLimitsDashboard Refresh buttons (AL11b)', () => {
 
   it('stays the same focused element through a refresh, and calls back only when enabled', () => {
     const { setModel, refreshed, refreshedAll } = renderWithRefresh(modelAt({}));
+    screen.getByTestId('account-limits-toggle-claude-work-a').click();
     const button = screen.getByTestId('account-limits-refresh-claude-work-a');
     button.focus();
     button.click();
@@ -399,5 +413,245 @@ describe('AccountLimitsDashboard sync line (AL16)', () => {
     expect(down.getAttribute('data-tone')).toBe('warning');
     setModel(toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, NOW, UTC));
     expect(screen.queryByTestId('account-limits-sync-status')).toBeNull();
+  });
+});
+
+describe('AccountLimitsDashboard dense table (AL28)', () => {
+  /** A 5-hour window `elapsed` into its 5 hours at NOW, `used` % used. */
+  const fiveHour = (used: number, elapsedMs: number, overrides: Partial<AccountLimitWindow> = {}) =>
+    window({ used_percent: used, reset_at_ms: NOW + 5 * HOUR - elapsedMs, ...overrides });
+  const weekly = (used: number, overrides: Partial<AccountLimitWindow> = {}) =>
+    window({
+      window_kind: 'weekly',
+      used_percent: used,
+      reset_at_ms: NOW + 5 * 24 * HOUR,
+      window_seconds: 604_800,
+      ...overrides,
+    });
+  const banked = (count: number, overrides: Partial<AccountLimitWindow> = {}) =>
+    window({
+      window_kind: 'credits',
+      scope: 'reset_credits',
+      used_percent: null,
+      limit_value: count,
+      unit: 'resets',
+      reset_at_ms: null,
+      window_seconds: null,
+      source: 'proxy_body',
+      ...overrides,
+    });
+  const rowOrder = () =>
+    [...document.querySelectorAll('[data-testid^="account-limits-card-"]')].map(row =>
+      row.getAttribute('data-account-id'),
+    );
+
+  it('draws one row per account, with both bars, the marker at the elapsed share and the pace', () => {
+    const accounts = [
+      account('claude:work-a', {}, [fiveHour(20, 150 * MINUTE), weekly(40)]),
+      account('claude:work-b', {}, [fiveHour(80, 150 * MINUTE)]),
+      account('claude:work-c', {}, [fiveHour(97, HOUR, { status: 'limited', freshness: 'held' })]),
+    ];
+    renderDashboard(
+      toDashboardModel(accounts, 'underutilization', DEFAULT_FILTERS, NOW, UTC),
+      'underutilization',
+    );
+    expect(rowOrder()).toEqual(['claude:work-a', 'claude:work-b', 'claude:work-c']);
+    expect(document.querySelectorAll('tbody[data-account-id]')).toHaveLength(3);
+
+    // Midpoint of the 5-hour window: the marker at 50 %, a 20 % fill under it.
+    const bar = screen.getByTestId('account-limits-5h-claude-work-a');
+    expect(bar.getAttribute('data-pace')).toBe('under');
+    expect(screen.getByTestId('account-limits-5h-claude-work-a-marker').style.left).toBe('50%');
+    const fill = screen.getByTestId('account-limits-5h-claude-work-a-fill');
+    expect(fill.style.width).toBe('20%');
+    expect(fill.className).toContain('bg-status-success');
+    expect(screen.getByTestId('account-limits-5h-claude-work-a-percent').textContent).toBe('20%');
+    // Two days into the weekly window, 40 % used: over ideal burn, amber.
+    expect(
+      screen.getByTestId('account-limits-weekly-claude-work-a').getAttribute('data-pace'),
+    ).toBe('over');
+    expect(screen.getByTestId('account-limits-weekly-claude-work-a-fill').className).toContain(
+      'bg-status-warning',
+    );
+    // Over pace on the 5-hour bar.
+    expect(screen.getByTestId('account-limits-5h-claude-work-b-fill').className).toContain(
+      'bg-status-warning',
+    );
+    // Depleted: a full red bar, sorted last; no weekly window is a dash.
+    expect(screen.getByTestId('account-limits-5h-claude-work-c-fill').style.width).toBe('100%');
+    expect(screen.getByTestId('account-limits-5h-claude-work-c-fill').className).toContain(
+      'bg-status-error',
+    );
+    expect(screen.getByTestId('account-limits-weekly-claude-work-c-none')).toBeTruthy();
+    // The compact reset times, with the clock time on hover.
+    const reset = screen.getByTestId('account-limits-reset-claude-work-a-rolling_5h');
+    expect(reset.textContent).toBe('5h 2h30m');
+    expect(reset.getAttribute('title')).toBe('5h resets at 14:30');
+    expect(screen.getByTestId('account-limits-reset-claude-work-a-weekly').textContent).toBe(
+      'wk 5d0h',
+    );
+  });
+
+  it('opens one row at a time with Enter or Space, and closes it again', () => {
+    const accounts = [account('claude:work-a'), account('claude:work-b')];
+    renderDashboard(toDashboardModel(accounts, 'alphabetical', DEFAULT_FILTERS, NOW, UTC));
+    const toggleA = screen.getByTestId('account-limits-toggle-claude-work-a');
+    const toggleB = screen.getByTestId('account-limits-toggle-claude-work-b');
+    const detailA = screen.getByTestId('account-limits-detail-claude-work-a');
+    const detailB = screen.getByTestId('account-limits-detail-claude-work-b');
+    expect(toggleA.tagName).toBe('BUTTON');
+    expect(toggleA.getAttribute('aria-controls')).toBe(detailA.id);
+    expect(detailA.hidden && detailB.hidden).toBe(true);
+
+    toggleA.focus();
+    fireEvent.keyDown(toggleA, { key: 'Enter' });
+    expect(toggleA.getAttribute('aria-expanded')).toBe('true');
+    expect(detailA.hidden).toBe(false);
+    expect(document.activeElement).toBe(toggleA);
+
+    // Space on the other row opens it and closes the first: one open at a time.
+    fireEvent.keyDown(toggleB, { key: ' ' });
+    expect(toggleB.getAttribute('aria-expanded')).toBe('true');
+    expect(detailB.hidden).toBe(false);
+    expect(toggleA.getAttribute('aria-expanded')).toBe('false');
+    expect(detailA.hidden).toBe(true);
+
+    // Enter again closes it; other keys do nothing.
+    fireEvent.keyDown(toggleB, { key: 'Enter' });
+    expect(detailB.hidden).toBe(true);
+    fireEvent.keyDown(toggleB, { key: 'a' });
+    expect(detailB.hidden).toBe(true);
+    // A pointer click toggles too.
+    toggleB.click();
+    expect(detailB.hidden).toBe(false);
+  });
+
+  it('shows the bankable resets: a Codex count, 0, a Claude unconfirmed reading, and none', () => {
+    const accounts = [
+      account('codex:work-a', { limit_provider: 'openai-chatgpt' }, [
+        fiveHour(10, HOUR),
+        banked(3),
+      ]),
+      account('codex:work-b', { limit_provider: 'openai-chatgpt' }, [
+        fiveHour(10, HOUR),
+        banked(0),
+      ]),
+      account('claude:work-a', {}, [fiveHour(10, HOUR), banked(1, { label: 'five_hour' })]),
+      account('copilot:work-a', { limit_provider: 'github-copilot' }, [
+        window({ window_kind: 'monthly', reset_at_ms: NOW + 9 * 24 * HOUR }),
+      ]),
+    ];
+    renderDashboard(toDashboardModel(accounts, 'alphabetical', DEFAULT_FILTERS, NOW, UTC));
+    const cell = (id: string) => screen.getByTestId(`account-limits-bankable-${id}`);
+    expect(cell('codex-work-a').textContent).toBe('3 banked');
+    expect(cell('codex-work-a').getAttribute('data-confirmed')).toBe('true');
+    // 0 is a reading, shown explicitly.
+    expect(cell('codex-work-b').textContent).toBe('0 banked');
+    expect(cell('codex-work-b').getAttribute('data-supported')).toBe('true');
+    // Claude's mapping is unconfirmed (U): marked, and said for screen readers.
+    expect(cell('claude-work-a').getAttribute('data-confirmed')).toBe('false');
+    expect(cell('claude-work-a').textContent).toBe('1 available? (unconfirmed)');
+    // A provider without the feature: a greyed dash.
+    expect(cell('copilot-work-a').getAttribute('data-supported')).toBe('false');
+    expect(cell('copilot-work-a').textContent).toBe('—');
+    expect(cell('copilot-work-a').className).toContain('opacity-60');
+  });
+
+  it('re-sorts and updates a row in place when a live window_updated arrives', () => {
+    const accounts = [
+      account('claude:work-a', {}, [fiveHour(10, 150 * MINUTE)]),
+      account('claude:work-b', {}, [fiveHour(30, 150 * MINUTE)]),
+    ];
+    let state = stateFromList({ now_ms: NOW, accounts }, NOW);
+    const setModel = renderDashboard(
+      toDashboardModel(state.accounts, 'underutilization', DEFAULT_FILTERS, NOW, UTC),
+      'underutilization',
+    );
+    expect(rowOrder()).toEqual(['claude:work-a', 'claude:work-b']);
+    const rowA = screen.getByTestId('account-limits-card-claude-work-a');
+    screen.getByTestId('account-limits-toggle-claude-work-a').click();
+
+    // The stream reports work-a's 5-hour window at 90 %: over pace, so it
+    // moves below work-b, the same element, still open.
+    const result = applyWindowUpdated(
+      state,
+      {
+        account_id: 'claude:work-a',
+        window: fiveHour(90, 150 * MINUTE, { observed_at_ms: NOW }),
+        availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+        now_ms: NOW + SECOND,
+      },
+      NOW + SECOND,
+    );
+    expect(result.applied).toBe(true);
+    state = result.state;
+    setModel(
+      toDashboardModel(state.accounts, 'underutilization', DEFAULT_FILTERS, NOW + SECOND, UTC),
+    );
+    expect(rowOrder()).toEqual(['claude:work-b', 'claude:work-a']);
+    expect(screen.getByTestId('account-limits-card-claude-work-a')).toBe(rowA);
+    expect(screen.getByTestId('account-limits-5h-claude-work-a-percent').textContent).toBe('90%');
+    expect(screen.getByTestId('account-limits-5h-claude-work-a').getAttribute('data-pace')).toBe(
+      'over',
+    );
+    expect(screen.getByTestId('account-limits-detail-claude-work-a').hidden).toBe(false);
+  });
+
+  it('opens the row a link points at, and marks the refresh in flight in the row', () => {
+    const accounts = [
+      account('claude:work-a', {
+        refreshing: { started_at_ms: NOW - 12 * SECOND, trigger: 'stale' },
+      }),
+      account('claude:work-b'),
+    ];
+    render(() => (
+      <AccountLimitsDashboard
+        model={toDashboardModel(accounts, 'alphabetical', DEFAULT_FILTERS, NOW, UTC)}
+        sort="alphabetical"
+        onSortChange={() => {}}
+        filters={DEFAULT_FILTERS}
+        onFiltersChange={() => {}}
+        live="live"
+        focusAccountId="claude:work-b"
+      />
+    ));
+    expect(screen.getByTestId('account-limits-detail-claude-work-b').hidden).toBe(false);
+    expect(
+      screen.getByTestId('account-limits-card-claude-work-b').getAttribute('data-focused'),
+    ).toBe('true');
+    const liveness = screen.getByTestId('account-limits-liveness-claude-work-a');
+    expect(liveness.getAttribute('data-refreshing')).toBe('true');
+    expect(liveness.textContent).toContain('Refreshing…');
+    expect(screen.getByTestId('account-limits-liveness-claude-work-b').textContent).toBe(
+      'fresh · 3m ago · proxy',
+    );
+  });
+
+  it('selects an order through the sort control and the sortable headers', () => {
+    const chosen: string[] = [];
+    render(() => (
+      <AccountLimitsDashboard
+        model={toDashboardModel(
+          [account('claude:work-a')],
+          'underutilization',
+          DEFAULT_FILTERS,
+          NOW,
+          UTC,
+        )}
+        sort="underutilization"
+        onSortChange={sort => chosen.push(sort)}
+        filters={DEFAULT_FILTERS}
+        onFiltersChange={() => {}}
+        live="live"
+      />
+    ));
+    const select = screen.getByTestId('account-limits-sort') as HTMLSelectElement;
+    expect(select.value).toBe('underutilization');
+    fireEvent.change(select, { target: { value: 'nearest_reset' } });
+    screen.getByTestId('account-limits-sort-column-alphabetical').click();
+    expect(chosen).toEqual(['nearest_reset', 'alphabetical']);
+    expect(screen.getByRole('columnheader', { name: '5h limit' }).getAttribute('aria-sort')).toBe(
+      'ascending',
+    );
   });
 });

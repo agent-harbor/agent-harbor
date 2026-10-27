@@ -1033,13 +1033,21 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
         for field in AL4_ACCOUNT_FIELDS {
             assert!(object.contains_key(field), "{field} in {account}");
         }
-        let extra: Vec<&String> = object
+        let mut extra: Vec<&String> = object
             .keys()
             .filter(|key| !AL4_ACCOUNT_FIELDS.contains(&key.as_str()))
             .collect();
+        extra.sort_unstable();
+        // AL28 adds the pacing (the dashboard's default order) and the
+        // registry account's creation time.
         assert_eq!(
             extra,
-            ["credential_summary", "vault_credentials"],
+            [
+                "created_at_ms",
+                "credential_summary",
+                "pacing",
+                "vault_credentials"
+            ],
             "only additions: {account}"
         );
         assert!(

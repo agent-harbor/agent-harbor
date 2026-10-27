@@ -2,36 +2,51 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * AccountLimitsDashboard (Account-Limits-Dashboard AL5).
+ * AccountLimitsDashboard (Account-Limits-Dashboard AL5; the dense table of
+ * AL28, AL-WEBUI-SORT with AL-WEBUI-DENSE).
  *
  * Draws the account limits page from the view model's `DashboardModel`: the
- * sort toggle and filters, one group per limit provider (or one flat list in
- * availability order), and one card per account with its window meters,
- * reset countdowns, availability, provenance, collector notes and credential
- * expiry. It is presentational: the route owns the data, the SSE stream and
- * the clock, and rebuilds the model every second so the countdowns tick.
+ * sort control and filters, then a dense table with one compact row per
+ * account (one table per limit provider in the "By provider" order). A row
+ * shows what matters at a glance: the account with its provider and plan, the
+ * 5-hour and weekly limit bars with their ideal-burn marker, the compact time
+ * to each reset, the bankable resets, and how fresh the reading is. Everything
+ * else (every window's meter with its absolute reset and status, the pacing,
+ * the refresh record and fallback, the collector notes, the banked-reset
+ * details, the per-account Refresh button and the credential expiry) is in the
+ * row's detail, an accordion of which one row is open at a time.
  *
- * It renders only the render model, a whitelist projection of the wire
- * objects (`account-limits-vm.ts`), so no token, cookie or seed can reach the
- * DOM.
+ * It is presentational: the route owns the data, the SSE stream, the clock
+ * and the saved sort, and rebuilds the model every second so the countdowns
+ * and the markers move. It renders only the render model, a whitelist
+ * projection of the wire objects (`account-limits-vm.ts`), so no token,
+ * cookie or seed can reach the DOM.
  *
- * Manual refresh (AL11b): each card with a limit source has a Refresh button,
- * and the toolbar a "Refresh all". The route sends the requests and tracks
- * their outcome; this component draws the view model's `RefreshButtonModel`
- * and `RefreshAllModel`. A button that cannot be used now is
- * `aria-disabled`, not `disabled`: a disabled button drops keyboard focus in
- * some browsers, and a refresh disables the very button the user just
- * pressed, so it would lose focus on every press.
+ * **The ideal-burn marker** (spec § WebUI dashboard, "Dense table"): each bar
+ * carries a vertical line at the share of its window that has elapsed
+ * (`expected_pct = elapsed / length × 100`). A fill at or left of it is under
+ * ideal burn (green), right of it over (amber), and a depleted window is drawn
+ * full (red). The colors are the design system's status tokens; the words are
+ * always in the meter's accessible value and hover text as well.
  *
- * Accessibility: each meter is a `role="meter"` with its value and label, the
- * status is always spelled out beside the color, and the controls are native
- * buttons and selects with labels. Each Refresh button is named after its
- * account and described by its outcome line, a polite live region
- * (`role="status"`) that stays in the DOM so a screen reader announces each
- * change of it.
+ * **Responsive collapse** (least important first): the liveness column's
+ * source text goes first (below `lg`), then the liveness column itself, whose
+ * dot moves into the account cell (below `md`), then the provider and plan
+ * line (below `sm`). The bars, the reset times and the bankable count are
+ * never hidden; on the narrowest screens the table scrolls sideways inside
+ * its frame rather than squeezing them.
+ *
+ * Manual refresh (AL11b): each row with a limit source has a Refresh button in
+ * its detail, and the toolbar a "Refresh all". A button that cannot be used
+ * now is `aria-disabled`, not `disabled`, so it keeps keyboard focus.
+ *
+ * Accessibility: the table has column headers; each row's account name is
+ * the accordion's toggle, a button with `aria-expanded` and `aria-controls`
+ * that Enter and Space operate; each bar and meter is a `role="meter"` with
+ * its value in words; the status is spelled out beside every color.
  */
 
-import { createMemo, For, Show, type JSX } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, Show, type JSX } from 'solid-js';
 
 import type {
   AccountCardModel,
@@ -40,13 +55,16 @@ import type {
   AccountStateFilter,
   CredentialDeviceModel,
   DashboardModel,
+  LimitBarModel,
   LimitTone,
+  PaceTone,
   RefreshAllModel,
   RefreshButtonModel,
   RefreshTone,
   WindowFreshness,
   WindowMeterModel,
 } from '../../viewmodel/account-limits-vm';
+import { SORT_OPTIONS } from '../../viewmodel/account-limits-vm';
 import type { UrgencySeverity } from '../../viewmodel/credentials-vm';
 
 // =============================================================================
@@ -65,7 +83,8 @@ export interface AccountLimitsDashboardProps {
   live: LiveMode;
   /**
    * The account a link opened the page on (`#<account_id>`, from the
-   * Credentials page): its card is marked and the route scrolls to it.
+   * Credentials page): its row is marked and opened, and the route scrolls
+   * to it.
    */
   focusAccountId?: string | null;
   /** Ask for a manual refresh of one account (AL11b); no buttons without it. */
@@ -89,6 +108,9 @@ const REFRESH_BUTTON_CLASS =
   'transition-colors hover:bg-surface-hover aria-disabled:cursor-not-allowed ' +
   'aria-disabled:opacity-60 aria-disabled:hover:bg-transparent';
 
+/** The number of columns of the table, which the detail row spans. */
+const COLUMN_COUNT = 6;
+
 // =============================================================================
 // Design-token mappings (view layer only)
 // =============================================================================
@@ -97,6 +119,14 @@ const TONE_BAR: Record<LimitTone, string> = {
   ok: 'bg-status-success',
   warning: 'bg-status-warning',
   limited: 'bg-status-error',
+  unknown: 'bg-status-neutral',
+};
+
+/** A dense bar's fill: under ideal burn green, over amber, depleted red. */
+const PACE_FILL: Record<PaceTone, string> = {
+  under: 'bg-status-success',
+  over: 'bg-status-warning',
+  depleted: 'bg-status-error',
   unknown: 'bg-status-neutral',
 };
 
@@ -145,14 +175,14 @@ function testIdOf(accountId: string): string {
  * `For` keyed by a string key instead of by object identity.
  *
  * The route rebuilds the whole render model every second so the countdowns
- * tick, which gives every group, card, meter and expiry row a new object each
+ * tick, which gives every group, row, meter and expiry row a new object each
  * time. Solid's `For` keys by identity, so it would tear down and recreate
- * every card's DOM once a second: an expanded "N more devices" would snap
- * shut, keyboard focus inside a card would be lost, and assistive technology
- * would see the meters replaced. Keying by `keyOf` (the account id, the
- * window key, …) keeps each node and updates its text in place; a change of
- * order within a group (an SSE update in the availability order) moves the
- * existing nodes.
+ * every row's DOM once a second: an open accordion or "N more devices" would
+ * snap shut, keyboard focus inside a row would be lost, and assistive
+ * technology would see the meters replaced. Keying by `keyOf` (the account
+ * id, the window key, …) keeps each node and updates its text in place; a
+ * change of order (an SSE update re-sorting the table) moves the existing
+ * nodes.
  */
 function KeyedFor<T>(props: {
   each: readonly T[];
@@ -178,7 +208,188 @@ function KeyedFor<T>(props: {
 }
 
 // =============================================================================
-// Pieces
+// The dense row's cells
+// =============================================================================
+
+/**
+ * A 5-hour or weekly limit bar: the used share, the ideal-burn marker at the
+ * elapsed share of the window, and the percentage. A dash without the window.
+ */
+function LimitBar(props: { bar: LimitBarModel | null; testId: string }) {
+  return (
+    <Show
+      when={props.bar}
+      fallback={
+        <span class="text-muted" data-testid={`${props.testId}-none`}>
+          —
+        </span>
+      }
+    >
+      {bar => (
+        <div
+          class="flex min-w-24 items-center gap-1.5"
+          data-testid={props.testId}
+          data-pace={bar().pace}
+          title={bar().description}
+        >
+          <div
+            role="meter"
+            aria-label={`${bar().label} used`}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={bar().percent ?? undefined}
+            aria-valuetext={bar().description}
+            class="relative h-2 min-w-14 flex-1 overflow-hidden rounded-full bg-bdr"
+          >
+            <Show when={bar().percent !== null}>
+              <div
+                class={`h-full rounded-full ${PACE_FILL[bar().pace]}`}
+                data-testid={`${props.testId}-fill`}
+                style={{ width: `${bar().percent ?? 0}%` }}
+              />
+            </Show>
+            <Show when={bar().expectedPercent !== null}>
+              <div
+                aria-hidden="true"
+                class="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-text-heading"
+                data-testid={`${props.testId}-marker`}
+                style={{ left: `${bar().expectedPercent ?? 0}%` }}
+              />
+            </Show>
+          </div>
+          <span
+            class="w-10 shrink-0 text-right font-mono text-[11px] text-primary tabular-nums"
+            data-testid={`${props.testId}-percent`}
+          >
+            {bar().percentLabel}
+          </span>
+        </div>
+      )}
+    </Show>
+  );
+}
+
+/** The compact times to the 5-hour and weekly resets, the clock time on hover. */
+function ResetTimes(props: { card: AccountCardModel; testId: string }) {
+  const entry = (bar: LimitBarModel | null, short: string, key: string) => (
+    <Show when={bar?.resetIn}>
+      {resetIn => (
+        <span
+          class="whitespace-nowrap"
+          title={bar?.resetAt ? `${bar.label} resets at ${bar.resetAt}` : undefined}
+          data-testid={`${props.testId}-${key}`}
+        >
+          <span class="text-muted">{short}</span> {resetIn()}
+        </span>
+      )}
+    </Show>
+  );
+  return (
+    <div class="flex flex-col font-mono text-[11px] text-primary tabular-nums">
+      {entry(props.card.fiveHour, '5h', 'rolling_5h')}
+      {entry(props.card.weekly, 'wk', 'weekly')}
+      <Show when={!props.card.fiveHour?.resetIn && !props.card.weekly?.resetIn}>
+        <span class="text-muted">—</span>
+      </Show>
+    </div>
+  );
+}
+
+/**
+ * The bankable resets (AL27): the count (`3 banked`, `0 banked`, `1
+ * available`, `next: 18:00`), marked when stale or unconfirmed; a greyed dash
+ * for a provider or account without the feature.
+ */
+function BankableCell(props: { card: AccountCardModel; testId: string }) {
+  return (
+    <Show
+      when={props.card.bankableResets}
+      fallback={
+        <span
+          class="text-muted opacity-60"
+          title="This provider reports no bankable resets"
+          data-testid={props.testId}
+          data-supported="false"
+        >
+          —
+        </span>
+      }
+    >
+      {banked => (
+        <span
+          class={`whitespace-nowrap font-mono text-[11px] ${
+            banked().count > 0 ? 'text-primary' : 'text-secondary'
+          }`}
+          title={`As of ${banked().age} via ${banked().source}${banked().stale ? ', stale' : ''}${
+            banked().confirmed ? '' : ', unconfirmed mapping'
+          }`}
+          data-testid={props.testId}
+          data-supported="true"
+          data-count={banked().count}
+          data-confirmed={banked().confirmed ? 'true' : 'false'}
+          data-stale={banked().stale ? 'true' : undefined}
+        >
+          {banked().label}
+          <Show when={!banked().confirmed}>
+            <span class="ml-0.5 text-status-warning" aria-hidden="true">
+              ?
+            </span>
+            <span class="sr-only"> (unconfirmed)</span>
+          </Show>
+          <Show when={banked().stale}>
+            <span class="ml-1 text-status-warning">stale</span>
+          </Show>
+        </span>
+      )}
+    </Show>
+  );
+}
+
+/** How fresh the account's newest reading is, its source, and a refresh in flight. */
+function LivenessDot(props: { card: AccountCardModel }) {
+  const freshness = () => props.card.provenance?.freshness ?? 'stale';
+  return (
+    <span
+      aria-hidden="true"
+      class={`inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+        props.card.refreshing !== null
+          ? 'animate-pulse bg-brand-primary'
+          : props.card.provenance === null
+            ? 'bg-status-neutral'
+            : TONE_BAR[FRESHNESS_TONE[freshness()]]
+      }`}
+    />
+  );
+}
+
+function LivenessCell(props: { card: AccountCardModel; testId: string }) {
+  return (
+    <div
+      class="flex items-center gap-1.5 text-[11px] text-muted"
+      data-testid={`account-limits-liveness-${props.testId}`}
+      data-freshness={props.card.provenance?.freshness ?? undefined}
+      data-refreshing={props.card.refreshing !== null ? 'true' : undefined}
+    >
+      <LivenessDot card={props.card} />
+      <Show
+        when={props.card.refreshing === null}
+        fallback={<span class="text-secondary">Refreshing…</span>}
+      >
+        <Show when={props.card.provenance} fallback={<span>no data</span>}>
+          {provenance => (
+            <span class="whitespace-nowrap">
+              {provenance().freshnessLabel} · {provenance().age}
+              <span class="hidden lg:inline"> · {provenance().source}</span>
+            </span>
+          )}
+        </Show>
+      </Show>
+    </div>
+  );
+}
+
+// =============================================================================
+// The detail (accordion panel)
 // =============================================================================
 
 function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
@@ -191,7 +402,17 @@ function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
       data-tone={props.meter.tone}
     >
       <div class="flex items-baseline justify-between gap-2 text-xs">
-        <span class="font-medium text-primary">{props.meter.label}</span>
+        <span class="font-medium text-primary">
+          {props.meter.label}
+          <Show when={props.meter.display === 'meter'}>
+            <span
+              class={`ml-1.5 rounded border px-1 py-px text-[10px] font-medium ${TONE_BADGE[props.meter.tone]}`}
+              data-testid={`${testId()}-status`}
+            >
+              {props.meter.tone}
+            </span>
+          </Show>
+        </span>
         <Show
           when={props.meter.display === 'meter'}
           fallback={
@@ -231,12 +452,19 @@ function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
         </div>
       </Show>
       <Show when={props.meter.resetLabel}>
-        <p
-          class={`text-[11px] ${props.meter.freshness === 'held' ? 'text-status-error' : 'text-muted'}`}
-          title={props.meter.resetClock ? `Reset at ${props.meter.resetClock}` : undefined}
-          data-testid={`${testId()}-reset`}
-        >
-          {props.meter.resetLabel}
+        <p class="flex flex-wrap gap-x-2 text-[11px]">
+          <span
+            class={props.meter.freshness === 'held' ? 'text-status-error' : 'text-muted'}
+            title={props.meter.resetClock ? `Reset at ${props.meter.resetClock}` : undefined}
+            data-testid={`${testId()}-reset`}
+          >
+            {props.meter.resetLabel}
+          </span>
+          <Show when={props.meter.resetClock}>
+            <span class="text-muted" data-testid={`${testId()}-reset-at`}>
+              at {props.meter.resetClock}
+            </span>
+          </Show>
         </p>
       </Show>
     </div>
@@ -298,7 +526,7 @@ function CredentialFacts(props: { device: CredentialDeviceModel; accountTestId: 
 }
 
 /**
- * A card's Refresh button and its outcome line. The line is always rendered
+ * A row's Refresh button and its outcome line. The line is always rendered
  * (empty when there is nothing to say), so that the live region exists
  * before its first announcement.
  */
@@ -339,237 +567,375 @@ function RefreshControl(props: {
   );
 }
 
-function AccountCard(props: {
+/** Everything about one account that does not fit its row (the accordion panel). */
+function AccountDetail(props: {
   card: AccountCardModel;
-  focused: boolean;
+  testId: string;
   onRefresh?: ((accountId: string) => void) | undefined;
 }) {
-  const testId = () => testIdOf(props.card.accountId);
+  const testId = () => props.testId;
   return (
-    <article
-      // The fragment target of `/portal/account-limits#<account_id>`.
-      id={props.card.accountId}
-      tabIndex={-1}
-      class={`flex flex-col gap-3 rounded-lg border bg-surface-card p-4 ${
-        props.focused ? 'border-brand-primary ring-2 ring-brand-primary' : 'border-bdr'
-      }`}
-      data-focused={props.focused ? 'true' : undefined}
-      data-testid={`account-limits-card-${testId()}`}
-      data-account-id={props.card.accountId}
-      aria-labelledby={`account-limits-title-${testId()}`}
-    >
-      <header class="flex items-start justify-between gap-3">
-        <div class="min-w-0">
-          <h3
-            id={`account-limits-title-${testId()}`}
-            class="truncate text-sm font-semibold text-heading"
+    <div class="grid grid-cols-1 gap-4 p-3 md:grid-cols-2">
+      <div class="space-y-3">
+        <p class="flex items-center gap-2 text-xs">
+          <span
+            class={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${TONE_BADGE[props.card.availability.tone]}`}
+            data-testid={`account-limits-availability-${testId()}`}
+            data-state={props.card.availability.state}
           >
-            {props.card.name}
-          </h3>
-          <p class="text-xs text-muted">
-            {props.card.agent} · {props.card.providerLabel}
-            <Show when={props.card.planTier}> · {props.card.planTier}</Show>
-          </p>
-        </div>
-        <span
-          class={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-medium ${TONE_BADGE[props.card.availability.tone]}`}
-          data-testid={`account-limits-availability-${testId()}`}
-          data-state={props.card.availability.state}
-        >
-          {props.card.availability.label}
-        </span>
-      </header>
-
-      <Show when={props.card.noLimitSource}>
-        <p
-          class="rounded-md border border-dashed border-bdr px-3 py-2 text-xs text-secondary"
-          data-testid={`account-limits-no-source-${testId()}`}
-        >
-          No limit source: this provider exposes no usage limits to read.
+            {props.card.availability.label}
+          </span>
+          <span
+            class="text-secondary"
+            data-testid={`account-limits-pacing-${testId()}`}
+            data-state={props.card.pacing.state}
+          >
+            5h pace: {props.card.pacingLabel}
+          </span>
         </p>
-      </Show>
-      <Show when={props.card.noObservations}>
-        <p
-          class="rounded-md border border-dashed border-bdr px-3 py-2 text-xs text-secondary"
-          data-testid={`account-limits-no-windows-${testId()}`}
-        >
-          No limit observed yet. Limits appear after the account's next request through Agent
-          Harbor.
-        </p>
-      </Show>
 
-      <Show when={props.card.meters.length > 0}>
-        <div class="space-y-3">
-          <KeyedFor each={props.card.meters} keyOf={meter => meter.key}>
-            {meter => <Meter meter={meter()} accountTestId={testId()} />}
-          </KeyedFor>
-        </div>
-      </Show>
-
-      {/* AL27: the account's bankable resets (Codex count, Claude availability); shown only
-          for an account whose provider reported the feature, 0 included. */}
-      <Show when={props.card.bankableResets}>
-        {banked => (
+        <Show when={props.card.noLimitSource}>
           <p
-            class="flex items-baseline justify-between gap-2 text-xs"
-            data-testid={`account-limits-banked-resets-${testId()}`}
-            data-count={banked().count}
-            data-stale={banked().stale ? 'true' : undefined}
-            data-confirmed={banked().confirmed ? 'true' : 'false'}
+            class="rounded-md border border-dashed border-bdr px-3 py-2 text-xs text-secondary"
+            data-testid={`account-limits-no-source-${testId()}`}
           >
-            <span class="font-medium text-primary">Resets</span>
-            <span class="font-mono text-primary">
-              {banked().label}
-              <span class="ml-1 text-muted">
-                (as of {banked().age}
-                {banked().stale ? ', stale' : ''}
-                {banked().confirmed ? '' : ', unconfirmed'})
-              </span>
-            </span>
+            No limit source: this provider exposes no usage limits to read.
           </p>
-        )}
-      </Show>
-
-      <Show when={props.card.provenance}>
-        {provenance => (
+        </Show>
+        <Show when={props.card.noObservations}>
           <p
-            class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted"
-            data-testid={`account-limits-provenance-${testId()}`}
+            class="rounded-md border border-dashed border-bdr px-3 py-2 text-xs text-secondary"
+            data-testid={`account-limits-no-windows-${testId()}`}
           >
-            <span>
-              From {provenance().source}, {provenance().age}
-            </span>
-            <span
-              class={`rounded border px-1.5 py-px font-medium ${
-                TONE_BADGE[FRESHNESS_TONE[provenance().freshness]]
-              }`}
-              data-testid={`account-limits-freshness-${testId()}`}
-              data-freshness={provenance().freshness}
-            >
-              {provenance().freshnessLabel}
-            </span>
-            <span class="font-mono">{provenance().deviceId}</span>
+            No limit observed yet. Limits appear after the account's next request through Agent
+            Harbor.
           </p>
-        )}
-      </Show>
+        </Show>
 
-      <Show when={props.onRefresh !== undefined && props.card.refresh}>
-        {refresh => (
-          <RefreshControl
-            refresh={refresh()}
-            accountTestId={testId()}
-            onRefresh={() => props.onRefresh?.(props.card.accountId)}
-          />
-        )}
-      </Show>
+        <Show when={props.card.meters.length > 0}>
+          <div class="space-y-3">
+            <KeyedFor each={props.card.meters} keyOf={meter => meter.key}>
+              {meter => <Meter meter={meter()} accountTestId={testId()} />}
+            </KeyedFor>
+          </div>
+        </Show>
 
-      {/* AL25: a refresh in flight, and how a setup token is kept current. */}
-      <Show when={props.card.refreshing}>
-        {refreshing => (
-          <p
-            class="text-[11px] text-muted"
-            aria-live="polite"
-            data-testid={`account-limits-refreshing-${testId()}`}
-          >
-            {refreshing()}
-          </p>
-        )}
-      </Show>
-      <Show when={props.card.refreshNote}>
-        {note => (
-          <p class="text-[11px] text-muted" data-testid={`account-limits-refresh-note-${testId()}`}>
-            {note()}
-          </p>
-        )}
-      </Show>
-      {/* AL26: which path served the last refresh, and the last fallback. */}
-      <Show when={props.card.lastRefresh}>
-        {record => (
-          <p
-            class={`text-[11px] ${record().tone === 'ok' ? 'text-muted' : 'text-status-warning'}`}
-            data-testid={`account-limits-last-refresh-${testId()}`}
-            data-source={record().source ?? undefined}
-            data-fell-back={record().fellBack ? 'true' : undefined}
-          >
-            {record().text}
-          </p>
-        )}
-      </Show>
-      <Show when={props.card.lastFallback}>
-        {record => (
-          <p
-            class="text-[11px] text-muted"
-            data-testid={`account-limits-last-fallback-${testId()}`}
-            data-source={record().source ?? undefined}
-          >
-            {record().text}
-          </p>
-        )}
-      </Show>
-
-      <For each={props.card.collectorNotes}>
-        {note => (
-          <p
-            class="text-[11px] text-status-warning"
-            data-testid={`account-limits-note-${testId()}`}
-          >
-            {note}
-          </p>
-        )}
-      </For>
-
-      <section class="border-t border-bdr pt-3" aria-label="Credential">
-        {/* The CLI's CREDENTIAL kind and SOFT/HARD badge, in words (AL4b). */}
-        <Show when={props.card.credentialSummary}>
-          {summary => (
+        {/* AL27: the account's bankable resets, with their as-of time and mapping. */}
+        <Show when={props.card.bankableResets}>
+          {banked => (
             <p
-              class="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-secondary"
-              data-testid={`account-limits-credential-summary-${testId()}`}
+              class="flex items-baseline justify-between gap-2 text-xs"
+              data-testid={`account-limits-banked-resets-${testId()}`}
+              data-count={banked().count}
+              data-stale={banked().stale ? 'true' : undefined}
+              data-confirmed={banked().confirmed ? 'true' : 'false'}
             >
-              <Show when={summary().agentLabel}>
-                <span
-                  class="font-medium text-primary"
-                  data-testid={`account-limits-agent-credential-${testId()}`}
-                >
-                  {summary().agentLabel}
+              <span class="font-medium text-primary">Resets</span>
+              <span class="font-mono text-primary">
+                {banked().label}
+                <span class="ml-1 text-muted">
+                  (as of {banked().age}
+                  {banked().stale ? ', stale' : ''}
+                  {banked().confirmed ? '' : ', unconfirmed'})
                 </span>
-              </Show>
-              <span data-testid={`account-limits-soft-hard-${testId()}`}>
-                Soft: {summary().softLabel} · Hard: {summary().hardLabel}
               </span>
             </p>
           )}
         </Show>
-        <Show
-          when={props.card.credential}
-          fallback={
-            <p class="text-xs text-muted" data-testid={`account-limits-no-credential-${testId()}`}>
-              Credential expiry not recorded yet.
+      </div>
+
+      <div class="space-y-2">
+        <Show when={props.card.provenance}>
+          {provenance => (
+            <p
+              class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted"
+              data-testid={`account-limits-provenance-${testId()}`}
+            >
+              <span>
+                From {provenance().source}, {provenance().age}
+              </span>
+              <span
+                class={`rounded border px-1.5 py-px font-medium ${
+                  TONE_BADGE[FRESHNESS_TONE[provenance().freshness]]
+                }`}
+                data-testid={`account-limits-freshness-${testId()}`}
+                data-freshness={provenance().freshness}
+              >
+                {provenance().freshnessLabel}
+              </span>
+              <span class="font-mono">{provenance().deviceId}</span>
             </p>
-          }
-        >
-          {device => <CredentialFacts device={device()} accountTestId={testId()} />}
+          )}
         </Show>
-        <Show when={props.card.otherDevices.length > 0}>
-          <details class="mt-2 text-xs">
-            <summary class="cursor-pointer text-secondary hover:text-heading">
-              {props.card.otherDevices.length} more{' '}
-              {props.card.otherDevices.length === 1 ? 'device' : 'devices'}
-            </summary>
-            <div class="mt-2 space-y-3">
-              <KeyedFor each={props.card.otherDevices} keyOf={device => device.deviceId}>
-                {device => (
-                  <div>
-                    <p class="mb-1 font-mono text-[11px] text-muted">{device().deviceId}</p>
-                    <CredentialFacts device={device()} accountTestId={testId()} />
-                  </div>
-                )}
-              </KeyedFor>
-            </div>
-          </details>
+
+        <Show when={props.onRefresh !== undefined && props.card.refresh}>
+          {refresh => (
+            <RefreshControl
+              refresh={refresh()}
+              accountTestId={testId()}
+              onRefresh={() => props.onRefresh?.(props.card.accountId)}
+            />
+          )}
         </Show>
-      </section>
-    </article>
+
+        {/* AL25: a refresh in flight, and how a setup token is kept current. */}
+        <Show when={props.card.refreshing}>
+          {refreshing => (
+            <p
+              class="text-[11px] text-muted"
+              aria-live="polite"
+              data-testid={`account-limits-refreshing-${testId()}`}
+            >
+              {refreshing()}
+            </p>
+          )}
+        </Show>
+        <Show when={props.card.refreshNote}>
+          {note => (
+            <p
+              class="text-[11px] text-muted"
+              data-testid={`account-limits-refresh-note-${testId()}`}
+            >
+              {note()}
+            </p>
+          )}
+        </Show>
+        {/* AL26: which path served the last refresh, and the last fallback. */}
+        <Show when={props.card.lastRefresh}>
+          {record => (
+            <p
+              class={`text-[11px] ${record().tone === 'ok' ? 'text-muted' : 'text-status-warning'}`}
+              data-testid={`account-limits-last-refresh-${testId()}`}
+              data-source={record().source ?? undefined}
+              data-fell-back={record().fellBack ? 'true' : undefined}
+            >
+              {record().text}
+            </p>
+          )}
+        </Show>
+        <Show when={props.card.lastFallback}>
+          {record => (
+            <p
+              class="text-[11px] text-muted"
+              data-testid={`account-limits-last-fallback-${testId()}`}
+              data-source={record().source ?? undefined}
+            >
+              {record().text}
+            </p>
+          )}
+        </Show>
+
+        <For each={props.card.collectorNotes}>
+          {note => (
+            <p
+              class="text-[11px] text-status-warning"
+              data-testid={`account-limits-note-${testId()}`}
+            >
+              {note}
+            </p>
+          )}
+        </For>
+
+        <section class="border-t border-bdr pt-2" aria-label="Credential">
+          {/* The CLI's CREDENTIAL kind and SOFT/HARD badge, in words (AL4b). */}
+          <Show when={props.card.credentialSummary}>
+            {summary => (
+              <p
+                class="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-secondary"
+                data-testid={`account-limits-credential-summary-${testId()}`}
+              >
+                <Show when={summary().agentLabel}>
+                  <span
+                    class="font-medium text-primary"
+                    data-testid={`account-limits-agent-credential-${testId()}`}
+                  >
+                    {summary().agentLabel}
+                  </span>
+                </Show>
+                <span data-testid={`account-limits-soft-hard-${testId()}`}>
+                  Soft: {summary().softLabel} · Hard: {summary().hardLabel}
+                </span>
+              </p>
+            )}
+          </Show>
+          <Show
+            when={props.card.credential}
+            fallback={
+              <p
+                class="text-xs text-muted"
+                data-testid={`account-limits-no-credential-${testId()}`}
+              >
+                Credential expiry not recorded yet.
+              </p>
+            }
+          >
+            {device => <CredentialFacts device={device()} accountTestId={testId()} />}
+          </Show>
+          <Show when={props.card.otherDevices.length > 0}>
+            <details class="mt-2 text-xs">
+              <summary class="cursor-pointer text-secondary hover:text-heading">
+                {props.card.otherDevices.length} more{' '}
+                {props.card.otherDevices.length === 1 ? 'device' : 'devices'}
+              </summary>
+              <div class="mt-2 space-y-3">
+                <KeyedFor each={props.card.otherDevices} keyOf={device => device.deviceId}>
+                  {device => (
+                    <div>
+                      <p class="mb-1 font-mono text-[11px] text-muted">{device().deviceId}</p>
+                      <CredentialFacts device={device()} accountTestId={testId()} />
+                    </div>
+                  )}
+                </KeyedFor>
+              </div>
+            </details>
+          </Show>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+// =============================================================================
+// One account: its row and its detail
+// =============================================================================
+
+/**
+ * One account's `<tbody>`: the dense row and the detail row under it. The
+ * `<tbody>` keeps the AL5 card's test id, fragment id and focus mark, so a
+ * link from the Credentials page (`#<account_id>`) still lands on it.
+ */
+function AccountRow(props: {
+  card: AccountCardModel;
+  focused: boolean;
+  open: boolean;
+  onToggle: () => void;
+  onRefresh?: ((accountId: string) => void) | undefined;
+}) {
+  const testId = () => testIdOf(props.card.accountId);
+  const detailId = () => `account-limits-detail-${testId()}`;
+  return (
+    <tbody
+      // The fragment target of `/portal/account-limits#<account_id>`.
+      id={props.card.accountId}
+      tabIndex={-1}
+      class="border-b border-bdr last:border-b-0"
+      data-focused={props.focused ? 'true' : undefined}
+      data-open={props.open ? 'true' : undefined}
+      data-testid={`account-limits-card-${testId()}`}
+      data-account-id={props.card.accountId}
+      aria-labelledby={`account-limits-title-${testId()}`}
+    >
+      <tr
+        class={`align-middle hover:bg-surface-hover ${
+          props.focused
+            ? 'border-l-2 border-brand-primary bg-brand-primary/10'
+            : props.open
+              ? 'bg-surface-hover'
+              : ''
+        }`}
+        data-testid={`account-limits-row-${testId()}`}
+      >
+        <th scope="row" class="px-2 py-1.5 text-left font-normal">
+          <button
+            type="button"
+            class="flex w-full min-w-0 items-center gap-1.5 text-left"
+            aria-expanded={props.open ? 'true' : 'false'}
+            aria-controls={detailId()}
+            data-testid={`account-limits-toggle-${testId()}`}
+            // Enter and Space toggle here rather than through the browser's
+            // synthesized click, so every input path behaves the same. The
+            // prevented default is what keeps the browser from also
+            // synthesizing that click (on keydown for Enter, keyup for
+            // Space); the click handler serves the pointer.
+            onKeyDown={event => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                props.onToggle();
+              }
+            }}
+            onKeyUp={event => {
+              if (event.key === ' ') event.preventDefault();
+            }}
+            onClick={() => props.onToggle()}
+          >
+            <span
+              aria-hidden="true"
+              class={`text-[10px] text-muted transition-transform ${props.open ? 'rotate-90' : ''}`}
+            >
+              ▶
+            </span>
+            <span class="min-w-0">
+              <span
+                id={`account-limits-title-${testId()}`}
+                class="block truncate text-xs font-semibold text-heading"
+              >
+                {props.card.name}
+              </span>
+              <span class="hidden truncate text-[11px] text-muted sm:block">
+                <span
+                  class="mr-1 rounded border border-bdr bg-surface-inset px-1 font-mono text-[10px] text-secondary"
+                  data-testid={`account-limits-provider-${testId()}`}
+                >
+                  {props.card.agent}
+                </span>
+                {props.card.providerLabel}
+                <Show when={props.card.planTier}> · {props.card.planTier}</Show>
+              </span>
+            </span>
+            <span class="ml-auto md:hidden">
+              <LivenessDot card={props.card} />
+            </span>
+          </button>
+        </th>
+        <td class="px-2 py-1.5">
+          <LimitBar bar={props.card.fiveHour} testId={`account-limits-5h-${testId()}`} />
+        </td>
+        <td class="px-2 py-1.5">
+          <LimitBar bar={props.card.weekly} testId={`account-limits-weekly-${testId()}`} />
+        </td>
+        <td class="px-2 py-1.5">
+          <ResetTimes card={props.card} testId={`account-limits-reset-${testId()}`} />
+        </td>
+        <td class="px-2 py-1.5">
+          <BankableCell card={props.card} testId={`account-limits-bankable-${testId()}`} />
+        </td>
+        <td class="hidden px-2 py-1.5 md:table-cell">
+          <LivenessCell card={props.card} testId={testId()} />
+        </td>
+      </tr>
+      <tr id={detailId()} hidden={!props.open} class="bg-surface-inset/40" data-testid={detailId()}>
+        <td colSpan={COLUMN_COUNT} class="border-t border-bdr">
+          <AccountDetail card={props.card} testId={testId()} onRefresh={props.onRefresh} />
+        </td>
+      </tr>
+    </tbody>
+  );
+}
+
+/** A sortable column header: a button that selects the column's order. */
+function SortHeader(props: {
+  label: string;
+  sort: AccountLimitsSortMode;
+  current: AccountLimitsSortMode;
+  onSortChange: (sort: AccountLimitsSortMode) => void;
+  class?: string;
+}) {
+  const active = () => props.current === props.sort;
+  return (
+    <th
+      scope="col"
+      class={`px-2 py-1.5 text-left font-medium ${props.class ?? ''}`}
+      aria-sort={active() ? 'ascending' : 'none'}
+    >
+      <button
+        type="button"
+        class={`hover:text-heading ${active() ? 'text-heading underline' : ''}`}
+        data-testid={`account-limits-sort-column-${props.sort}`}
+        onClick={() => props.onSortChange(props.sort)}
+      >
+        {props.label}
+      </button>
+    </th>
   );
 }
 
@@ -578,33 +944,34 @@ function AccountCard(props: {
 // =============================================================================
 
 export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
-  const sortButton = (value: AccountLimitsSortMode, label: string) => (
-    <button
-      type="button"
-      aria-pressed={props.sort === value}
-      data-testid={`account-limits-sort-${value}`}
-      class={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-        props.sort === value
-          ? 'bg-brand-primary text-[var(--text-inverse)]'
-          : 'text-secondary hover:bg-surface-hover hover:text-heading'
-      }`}
-      onClick={() => props.onSortChange(value)}
-    >
-      {label}
-    </button>
-  );
+  // The one open row (single-open accordion). A link to an account opens its
+  // row; the operator's toggles win after that.
+  const [openAccountId, setOpenAccountId] = createSignal<string | null>(null);
+  createEffect(() => {
+    const focus = props.focusAccountId;
+    if (focus) setOpenAccountId(focus);
+  });
+  const toggle = (accountId: string) =>
+    setOpenAccountId(open => (open === accountId ? null : accountId));
 
   return (
-    <div class="space-y-5" data-testid="account-limits-dashboard">
+    <div class="space-y-4" data-testid="account-limits-dashboard">
       <div class="flex flex-wrap items-center gap-3">
-        <div
-          class="flex items-center gap-1 rounded-lg border border-bdr bg-surface-card p-1"
-          role="group"
-          aria-label="Order"
-        >
-          {sortButton('provider', 'By provider')}
-          {sortButton('availability', 'Soonest available')}
-        </div>
+        <label class="flex items-center gap-2 text-xs text-secondary">
+          <span>Sort</span>
+          <select
+            class="rounded-md border border-bdr bg-surface-card px-2 py-1.5 text-xs text-primary"
+            data-testid="account-limits-sort"
+            value={props.sort}
+            onChange={event =>
+              props.onSortChange(event.currentTarget.value as AccountLimitsSortMode)
+            }
+          >
+            <For each={SORT_OPTIONS}>
+              {option => <option value={option.value}>{option.label}</option>}
+            </For>
+          </select>
+        </label>
         <label class="flex items-center gap-2 text-xs text-secondary">
           <span>Provider</span>
           <select
@@ -732,23 +1099,64 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
           <KeyedFor each={props.model.groups} keyOf={group => group.provider}>
             {group => (
               <section
-                class="space-y-3"
+                class="space-y-2"
                 data-testid={`account-limits-group-${testIdOf(group().provider)}`}
                 aria-label={group().label}
               >
                 <Show when={props.sort === 'provider'}>
                   <h2 class="text-sm font-semibold text-heading">{group().label}</h2>
                 </Show>
-                <div class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
-                  <KeyedFor each={group().cards} keyOf={card => card.accountId}>
-                    {card => (
-                      <AccountCard
-                        card={card()}
-                        focused={props.focusAccountId === card().accountId}
-                        onRefresh={props.onRefresh}
-                      />
-                    )}
-                  </KeyedFor>
+                <div class="overflow-x-auto rounded-lg border border-bdr bg-surface-card">
+                  <table
+                    class="w-full border-collapse text-xs"
+                    data-testid={`account-limits-table-${testIdOf(group().provider)}`}
+                  >
+                    <thead class="border-b border-bdr text-[11px] text-secondary">
+                      <tr>
+                        <SortHeader
+                          label="Account"
+                          sort="alphabetical"
+                          current={props.sort}
+                          onSortChange={props.onSortChange}
+                        />
+                        <SortHeader
+                          label="5h limit"
+                          sort="underutilization"
+                          current={props.sort}
+                          onSortChange={props.onSortChange}
+                        />
+                        <th scope="col" class="px-2 py-1.5 text-left font-medium">
+                          Weekly limit
+                        </th>
+                        <SortHeader
+                          label="Resets in"
+                          sort="nearest_reset"
+                          current={props.sort}
+                          onSortChange={props.onSortChange}
+                        />
+                        <th scope="col" class="px-2 py-1.5 text-left font-medium">
+                          Bankable
+                        </th>
+                        <th
+                          scope="col"
+                          class="hidden px-2 py-1.5 text-left font-medium md:table-cell"
+                        >
+                          Data
+                        </th>
+                      </tr>
+                    </thead>
+                    <KeyedFor each={group().cards} keyOf={card => card.accountId}>
+                      {card => (
+                        <AccountRow
+                          card={card()}
+                          focused={props.focusAccountId === card().accountId}
+                          open={openAccountId() === card().accountId}
+                          onToggle={() => toggle(card().accountId)}
+                          onRefresh={props.onRefresh}
+                        />
+                      )}
+                    </KeyedFor>
+                  </table>
                 </div>
               </section>
             )}

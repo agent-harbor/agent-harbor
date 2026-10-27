@@ -1,0 +1,100 @@
+{
+  "description": "Shared vectors of the 5-hour underutilization score (specs/Account-Limits-Dashboard.md § Pacing and the underutilization score; milestone AL28). Read by crates/ah-account-limits/src/pacing.rs and by webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts, so the server's rule and the view model's cannot drift apart. Windows are as served at now_ms; numbers compare within 1e-9. Invented data only.",
+  "now_ms": 1792584000000,
+  "vectors": [
+    {
+      "name": "midpoint at pace",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 50, "status": "ok", "reset_at_ms": 1792593000000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+      ],
+      "expected": { "state": "paced", "score": 1.0, "used_fraction": 0.5, "expected_fraction": 0.5, "depleted_window": null, "nearest_reset_at_ms": 1792593000000 }
+    },
+    {
+      "name": "under pace, weekly healthy",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 20, "status": "ok", "reset_at_ms": 1792593000000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+        { "window_kind": "weekly", "scope": "", "used_percent": 40, "status": "ok", "reset_at_ms": 1792843200000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+      ],
+      "expected": { "state": "paced", "score": 0.4, "used_fraction": 0.2, "expected_fraction": 0.5, "depleted_window": null, "nearest_reset_at_ms": 1792593000000 }
+    },
+    {
+      "name": "over pace, one hour into the window",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 90, "status": "warning", "reset_at_ms": 1792598400000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+      ],
+      "expected": { "state": "paced", "score": 4.5, "used_fraction": 0.9, "expected_fraction": 0.2, "depleted_window": null, "nearest_reset_at_ms": 1792598400000 }
+    },
+    {
+      "name": "nothing used scores 0",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 0, "status": "ok", "reset_at_ms": 1792602000000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+      ],
+      "expected": { "state": "paced", "score": 0.0, "used_fraction": 0.0, "expected_fraction": 0.0033333333333333335, "depleted_window": null, "nearest_reset_at_ms": 1792602000000 }
+    },
+    {
+      "name": "window just started: elapsed floored at one minute",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 1, "status": "ok", "reset_at_ms": 1792602000000, "window_seconds": null, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+      ],
+      "expected": { "state": "paced", "score": 3.0, "used_fraction": 0.01, "expected_fraction": 0.0033333333333333335, "depleted_window": null, "nearest_reset_at_ms": 1792602000000 }
+    },
+    {
+      "name": "depleted five-hour window",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792587600000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "held" }
+      ],
+      "expected": { "state": "depleted", "score": null, "used_fraction": 1.0, "expected_fraction": 0.8, "depleted_window": "rolling_5h", "nearest_reset_at_ms": 1792587600000 }
+    },
+    {
+      "name": "depleted weekly window overrides a light five-hour window",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 10, "status": "ok", "reset_at_ms": 1792587600000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+        { "window_kind": "weekly", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792756800000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "held" }
+      ],
+      "expected": { "state": "depleted", "score": null, "used_fraction": 0.1, "expected_fraction": 0.8, "depleted_window": "weekly", "nearest_reset_at_ms": 1792587600000 }
+    },
+    {
+      "name": "no five-hour window is unknown",
+      "windows": [
+        { "window_kind": "weekly", "scope": "", "used_percent": 30, "status": "ok", "reset_at_ms": 1792756800000, "window_seconds": 604800, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+      ],
+      "expected": { "state": "unknown", "score": null, "used_fraction": null, "expected_fraction": null, "depleted_window": null, "nearest_reset_at_ms": 1792756800000 }
+    },
+    {
+      "name": "a share without a reset time is unknown",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 40, "status": "ok", "reset_at_ms": null, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+      ],
+      "expected": { "state": "unknown", "score": null, "used_fraction": 0.4, "expected_fraction": null, "depleted_window": null, "nearest_reset_at_ms": null }
+    },
+    {
+      "name": "only a scoped five-hour window is unknown",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "opus", "used_percent": 10, "status": "ok", "reset_at_ms": 1792587600000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+      ],
+      "expected": { "state": "unknown", "score": null, "used_fraction": null, "expected_fraction": null, "depleted_window": null, "nearest_reset_at_ms": 1792587600000 }
+    },
+    {
+      "name": "a served rolled-over window reads presumed 0",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 0, "status": "unknown", "reset_at_ms": 1792583400000, "window_seconds": 18000, "observed_at_ms": 1792576800000, "freshness": "rolled_over" }
+      ],
+      "expected": { "state": "paced", "score": 0.0, "used_fraction": 0.0, "expected_fraction": 1.0, "depleted_window": null, "nearest_reset_at_ms": null }
+    },
+    {
+      "name": "a reset already passed clamps at the window end",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 70, "status": "ok", "reset_at_ms": 1792582200000, "window_seconds": 18000, "observed_at_ms": 1792583400000, "freshness": "fresh" }
+      ],
+      "expected": { "state": "paced", "score": 0.7, "used_fraction": 0.7, "expected_fraction": 1.0, "depleted_window": null, "nearest_reset_at_ms": null }
+    },
+    {
+      "name": "the banked-reset row is no nearest reset",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 30, "status": "ok", "reset_at_ms": 1792593000000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "fresh" },
+        { "window_kind": "credits", "scope": "reset_credits", "used_percent": null, "status": "ok", "reset_at_ms": 1792584060000, "window_seconds": null, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+      ],
+      "expected": { "state": "paced", "score": 0.6, "used_fraction": 0.3, "expected_fraction": 0.5, "depleted_window": null, "nearest_reset_at_ms": 1792593000000 }
+    }
+  ]
+}
