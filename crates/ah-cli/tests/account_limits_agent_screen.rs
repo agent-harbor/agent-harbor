@@ -297,6 +297,35 @@ struct World {
     agents_dir: PathBuf,
 }
 
+/// A failing test prints the fixture agents' error and launch logs: a
+/// collector outcome of `Drift` says only that the screen was not a known
+/// variant, and the usual cause, a failed usage call, is in the error log.
+/// Neither log holds a credential.
+impl Drop for World {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(self.records.path()) else {
+            return;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".errors") || name.ends_with(".launch.json"))
+            })
+            .collect();
+        paths.sort();
+        for path in paths {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            eprintln!("--- fixture agent record {} ---\n{text}", path.display());
+        }
+    }
+}
+
 impl World {
     async fn new() -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -410,6 +439,10 @@ impl World {
         self.records.path().join(format!("{agent}.helper.pid"))
     }
 
+    fn error_log(&self, agent: &str) -> PathBuf {
+        self.records.path().join(format!("{agent}.errors"))
+    }
+
     /// (Re)write the front `agents/<agent>` that starts the fixture agent
     /// with `script`.
     fn script_agent(&self, agent: &str, script: AgentScript) {
@@ -418,6 +451,7 @@ impl World {
             "keylog": self.keylog(agent),
             "launch_log": self.launch_log(agent),
             "alone_lock": self.records.path().join("agents.lock"),
+            "error_log": self.error_log(agent),
             "prompt_at_startup": script.prompt_at_startup,
             "refresh_at_startup": script.refresh_at_startup,
         });
@@ -441,6 +475,7 @@ impl World {
         let _ = std::fs::remove_file(self.keylog(agent));
         let _ = std::fs::remove_file(self.launch_log(agent));
         let _ = std::fs::remove_file(self.helper_pid(agent));
+        let _ = std::fs::remove_file(self.error_log(agent));
     }
 
     fn plan(&self) -> CollectionCapturePlan {

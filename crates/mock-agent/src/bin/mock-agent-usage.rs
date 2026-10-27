@@ -56,6 +56,11 @@
 //! * `"helper_pid_file"`: start a long-lived helper process at start (as a
 //!   real agent starts MCP or language servers) and write its pid there, so
 //!   a test can see that a run leaves no process of the agent behind.
+//! * `"error_log"`: append one line per provider call that failed (the
+//!   method, the URL and the transport error chain or the HTTP status)
+//!   there. A failed usage call otherwise only leaves the usage lines out,
+//!   which the collector reads as drift, so this is how a test finds out
+//!   why.
 //!
 //! Every value it shows comes from the provider's answer; nothing about a
 //! real account is built in.
@@ -80,6 +85,7 @@ struct Script {
     launch_log: Option<PathBuf>,
     alone_lock: Option<PathBuf>,
     helper_pid_file: Option<PathBuf>,
+    error_log: Option<PathBuf>,
 }
 
 impl Script {
@@ -140,7 +146,7 @@ fn run() -> Result<()> {
         start_helper(path)?;
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let agent = Agent::new(flavor)?;
+    let agent = Agent::new(flavor, script.error_log.clone())?;
     runtime.block_on(async {
         if script.refresh_at_startup {
             agent.refresh_token().await;
@@ -203,10 +209,12 @@ struct Agent {
     flavor: Flavor,
     client: reqwest::Client,
     home: PathBuf,
+    /// The script's `error_log`.
+    error_log: Option<PathBuf>,
 }
 
 impl Agent {
-    fn new(flavor: Flavor) -> Result<Self> {
+    fn new(flavor: Flavor, error_log: Option<PathBuf>) -> Result<Self> {
         let mut builder =
             reqwest::Client::builder().use_rustls_tls().timeout(Duration::from_secs(20));
         for variable in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
@@ -222,6 +230,7 @@ impl Agent {
             flavor,
             client: builder.build()?,
             home,
+            error_log,
         })
     }
 
@@ -318,19 +327,57 @@ impl Agent {
     }
 
     async fn get_json(&self, url: &str) -> Option<Value> {
-        let response = self.request(reqwest::Method::GET, url).send().await.ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        response.json().await.ok()
+        self.answer_json("GET", url, self.request(reqwest::Method::GET, url)).await
     }
 
     async fn post_json(&self, url: &str, body: Value) -> Option<Value> {
-        let response = self.request(reqwest::Method::POST, url).json(&body).send().await.ok()?;
-        if !response.status().is_success() {
+        self.answer_json(
+            "POST",
+            url,
+            self.request(reqwest::Method::POST, url).json(&body),
+        )
+        .await
+    }
+
+    /// The JSON answer of `request`, or `None` with the failure noted in the
+    /// error log.
+    async fn answer_json(
+        &self,
+        method: &str,
+        url: &str,
+        request: reqwest::RequestBuilder,
+    ) -> Option<Value> {
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => {
+                self.note_failure(method, url, &format!("{:#}", anyhow::Error::from(error)));
+                return None;
+            }
+        };
+        let status = response.status();
+        if !status.is_success() {
+            self.note_failure(method, url, &format!("HTTP {status}"));
             return None;
         }
-        response.json().await.ok()
+        match response.json().await {
+            Ok(value) => Some(value),
+            Err(error) => {
+                self.note_failure(method, url, &format!("{:#}", anyhow::Error::from(error)));
+                None
+            }
+        }
+    }
+
+    /// Append `method url: failure` to the error log, if the script names
+    /// one. Best effort: the log only explains a failure, so failing to
+    /// write it changes nothing else.
+    fn note_failure(&self, method: &str, url: &str, failure: &str) {
+        let Some(path) = &self.error_log else {
+            return;
+        };
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{method} {url}: {failure}");
+        }
     }
 }
 
