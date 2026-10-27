@@ -317,6 +317,9 @@ struct PreparedFile {
     dirs: Vec<String>,
     /// The file's name inside its parent.
     name: String,
+    /// Validated on every platform (an invalid mode is refused), applied
+    /// on Unix only.
+    #[cfg_attr(not(unix), allow(dead_code))]
     mode: u32,
     bytes: Vec<u8>,
 }
@@ -651,6 +654,7 @@ fn write_prepared(root: &Dir, file: &PreparedFile) -> Result<WrittenFile, ShimRe
     let refusal = |error: io::Error| ShimRefusal::io(&file.path, &error);
     let mut dir = root.try_clone().map_err(refusal)?;
     for component in &file.dirs {
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         {
@@ -1048,6 +1052,7 @@ pub fn retryable_answer(agent: AgentSoftware, status: u16) -> RetryableAnswer {
     }
 }
 
-#[cfg(test)]
+// The tests drive Unix file modes, inodes, links and socket pairs.
+#[cfg(all(test, unix))]
 #[path = "switch_shim_tests.rs"]
 mod tests;

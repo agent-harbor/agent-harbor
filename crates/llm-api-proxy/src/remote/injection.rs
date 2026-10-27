@@ -3934,6 +3934,7 @@ mod tests {
     /// gets the measured `503`), and the next request's identity is logged as
     /// adopted. Without a shim the request is substituted and nothing is
     /// recorded.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_switched_session_with_a_shim_is_answered_by_m1_and_its_adoption_logged() {
         use super::super::switch_coordinator::SwitchCoordinator;

@@ -325,7 +325,8 @@ fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-#[cfg(test)]
+// Every shim here but one is reached over a Unix socket pair.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use ah_credentials::switch_shim::{

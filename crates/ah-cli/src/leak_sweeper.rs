@@ -21,7 +21,9 @@
 //! run. `AH_LEAK_GC_ENABLED=0` turns both off. `ah health` runs the same
 //! selection without destroying anything and prints what it would do.
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::SystemTime;
 
 /// `0`/`false`/`no`/`off` disables the leak GC (both the daemon's periodic
 /// pass and the sandbox-start orphan sweep).
