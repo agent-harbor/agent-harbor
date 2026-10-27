@@ -66,6 +66,8 @@ path = "../ah-fs-snapshots-traits"
 ah-logging = { workspace = true, features = ["test-utils"] }
 ah-repo = { workspace = true }
 async-trait = "0.1"
+# The real-ZFS leak GC test records a tracked skip where no test dataset exists.
+ci-skip-tracker = { workspace = true }
 libc = "0.2"
 regex = "1.10"
 serial_test = { version = "3", features = ["file_locks"] }

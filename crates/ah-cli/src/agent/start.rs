@@ -9464,7 +9464,12 @@ impl AgentStartArgs {
                     delegated_cgroup_root,
                     self.sandbox_mode.into(),
                     agent_harbor_daemon_dir.as_deref(),
-                )?;
+                )?
+                // The agent's sandbox never outlives this launcher, even when
+                // it is `SIGKILL`ed: the setup helper and the PID-namespace
+                // init die with it, and the init's death kills the whole
+                // namespace. Signals stay this launcher's own to handle.
+                .dying_with_launcher();
 
                 tracing::debug!("Linux sandbox: sandbox configuration created successfully");
 
