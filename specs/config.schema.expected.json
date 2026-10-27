@@ -1568,6 +1568,53 @@
         "null"
       ]
     },
+    "screen-activity": {
+      "additionalProperties": false,
+      "description": "Minimal screen activity section for schema generation (mirrors `ah_config_types::screen_activity::ScreenActivityConfig`).",
+      "properties": {
+        "exclusions": {
+          "additionalProperties": false,
+          "description": "What the capture building blocks never capture, beyond the exclusions that are always on (secure text fields, private browser windows, capture-protected surfaces).",
+          "properties": {
+            "deny-apps": {
+              "description": "Applications never captured: an application id, bundle id or application (X11 `WM_CLASS`) name, matched case-insensitively, `*` matching any run of characters.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "deny-urls": {
+              "description": "Browser windows never captured, by URL: `host`, `host:port`, `host/path-prefix` or a full `scheme://host[:port][/path]`; a host covers its subdomains.",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "paused": {
+          "description": "While true, no capture building block reads the screen (default false). A repository or workspace layer may pause capture, never resume it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "server": {
       "default": [],
       "items": {

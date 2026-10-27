@@ -98,6 +98,17 @@ winapi = { version = "0.3", features = [
   "winioctl",
   "errhandlingapi",
 ] }
+# SDS15 `native-desktop-snapshot`: the UI Automation reader of `ah desktop
+# snapshot` (COM `IUIAutomation`, the foreground window, its display
+# affinity and process image name). Optional until it has been compiled and
+# run on Windows; the same major `ah-agents` already links.
+windows = { version = "0.52", optional = true, features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Threading",
+  "Win32_UI_Accessibility",
+  "Win32_UI_WindowsAndMessaging",
+] }
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_Security",
@@ -310,6 +321,14 @@ test-support = []
 # daemon holding an invented credential would otherwise send it to the
 # provider. Never enabled by a release or Nix package build.
 account-limits-test-support = ["ah-account-limits/test-support"]
+# SDS15: the native accessibility snapshot readers behind `ah desktop
+# snapshot --substrate native` on macOS (AX API) and Windows (UI Automation).
+# OFF by default because neither has been compiled or run yet (no macOS or
+# Windows toolchain on the Linux host they were written on); turn it on, and
+# then on by default, once a macOS and a Windows run have verified them
+# (milestone SDS15, Outstanding Tasks). Linux reads AT-SPI through GuiAssert
+# and needs no feature.
+native-desktop-snapshot = ["dep:windows"]
 
 # Voice backends. These re-expose the corresponding `ah-voice` Cargo features
 # so a release `ah.exe` can be built with voice support compiled in. They are
@@ -410,6 +429,9 @@ ah-devcontainer = { workspace = true }
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
 ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
+# SDS15: `ah desktop snapshot`, `detect-changes` and `detect-windows` are thin
+# CLIs over the capture building blocks (specs/Screen-Activity-Archive.md).
+ah-screen-activity = { workspace = true }
 # Human-cadence jitter only (substrate_pacing.rs): never keys, tokens or
 # anything else that must be unpredictable.
 rand = { version = "0.8", features = ["std", "std_rng"] }
@@ -707,6 +729,9 @@ ah-manager-agent = { workspace = true }
 # `ah-migrate` converges, through the platform's restricted-login fixtures.
 ah-migrate = { path = "../ah-migrate" }
 ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
+# SDS15 `desktop_snapshot_cli`: the private headless session, fixture scene
+# and fake operator desktop `ah desktop snapshot` is tested in.
+ah-private-desktop = { workspace = true }
 # Agent Notification Channel M10: `ah agent evidence show` tests build the
 # process tree and descriptors the `HangDiagnosticEngine` records in a bundle.
 ah-proc-inspect = { workspace = true }

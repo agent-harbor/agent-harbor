@@ -692,6 +692,35 @@ mod schema {
         pub lifetime: Option<String>,
     }
 
+    /// Minimal screen activity section for schema generation
+    /// (mirrors `ah_config_types::screen_activity::ScreenActivityConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ScreenActivity {
+        /// While true, no capture building block reads the screen (default false).
+        /// A repository or workspace layer may pause capture, never resume it.
+        pub paused: Option<bool>,
+        /// What the capture building blocks never capture, beyond the exclusions
+        /// that are always on (secure text fields, private browser windows,
+        /// capture-protected surfaces).
+        pub exclusions: Option<ScreenActivityExclusions>,
+    }
+
+    /// Minimal screen activity exclusions for schema generation (mirrors
+    /// `ah_config_types::screen_activity::ScreenActivityExclusionsConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct ScreenActivityExclusions {
+        /// Applications never captured: an application id, bundle id or
+        /// application (X11 `WM_CLASS`) name, matched case-insensitively, `*`
+        /// matching any run of characters.
+        pub deny_apps: Option<Vec<String>>,
+        /// Browser windows never captured, by URL: `host`, `host:port`,
+        /// `host/path-prefix` or a full `scheme://host[:port][/path]`; a host
+        /// covers its subdomains.
+        pub deny_urls: Option<Vec<String>>,
+    }
+
     /// Minimal remote LLM proxy section for schema generation
     /// (mirrors `ah_config_types::llm_proxy::LlmProxyConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -784,6 +813,8 @@ mod schema {
         pub llm_providers: Option<std::collections::BTreeMap<String, CustomLlmProvider>>,
         #[serde(rename = "step-up")]
         pub step_up: Option<StepUp>,
+        #[serde(rename = "screen-activity")]
+        pub screen_activity: Option<ScreenActivity>,
         #[serde(rename = "llm-proxy")]
         pub llm_proxy: Option<LlmProxy>,
         #[serde(rename = "breakage-reports")]

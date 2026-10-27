@@ -435,6 +435,29 @@ Configuration keys (all security-critical; a repository scope may only make them
 
 **Subsystem Config Type**: `BreakageReportsConfig`
 
+### 6d. Screen Activity Capture (ah-config-types, ah-screen-activity, ah-cli crates)
+
+**Primary Crate**: `ah-config-types` (`ScreenActivityConfig`,
+`CaptureExclusionConfig::from_layers`); consumed by `ah desktop snapshot` and
+`ah desktop detect-windows` (`ah-cli`), which build an
+`ah_screen_activity::exclusions::ExclusionPolicy` from it (milestone SDS15)
+
+Configuration keys (all security-critical; a repository or workspace scope may only make them
+stricter):
+
+- `screen-activity.paused` (boolean, default `false`; `BoolSafe(true)`) - No capture building
+  block reads the screen while true
+  - **Sources**: Screen-Activity-Archive.md §"Capture building blocks as implemented (SDS15)",
+    Configuration.md §"`[screen-activity]` Section"
+- `screen-activity.exclusions.deny-apps` (array of strings, default empty; `GrowIsTightening`) -
+  Applications never captured
+  - **Sources**: Screen-Activity-Archive.md §"Capture building blocks as implemented (SDS15)"
+- `screen-activity.exclusions.deny-urls` (array of strings, default empty; `GrowIsTightening`) -
+  Browser windows never captured, by URL pattern
+  - **Sources**: Screen-Activity-Archive.md §"Capture building blocks as implemented (SDS15)"
+
+**Subsystem Config Type**: `ScreenActivityConfig`
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays
