@@ -1199,6 +1199,13 @@
             "type": "string",
             "description": "`signed_in`, `signed_out`, `invalid` or `unknown`, from the newest\ncredential facts of any device."
           },
+          "vault_credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountVaultCredential"
+            },
+            "description": "The credentials minted in the account, as the vault records them and\nas `ah credentials list --json` shows them under `credentials`\n(`specs/Vault-Account-Credentials-Operations.md` § CLI presentation,\ndecision Q90). Named `vault_credentials` here because `credentials`\nalready carries the per-device credential facts. Omitted when the\nserver reads no registry, or the account has none."
+          },
           "windows": {
             "type": "array",
             "items": {
@@ -1686,6 +1693,176 @@
           "trigger": {
             "type": "string",
             "description": "What started it ([`refresh_trigger`])."
+          }
+        }
+      },
+      "AccountVaultCredential": {
+        "type": "object",
+        "description": "One credential minted in an account (decision Q90): never a secret, only\nits label, kind, holder, state and whether its secret is on the device\nthat answers.",
+        "required": [
+          "id",
+          "label",
+          "kind",
+          "state",
+          "secret_here",
+          "active_here",
+          "in_vault"
+        ],
+        "properties": {
+          "active_here": {
+            "type": "boolean",
+            "description": "Whether it is the credential that device would use."
+          },
+          "conflict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the credential needs the operator: `account_identity_mismatch`\n(its own identity is another provider account than the account's) or\n`concurrent_creation` (recorded under a creation of the name made on\nanother device before it saw the vault's entry); `None` normally."
+          },
+          "credential_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The recorded credential kind (`rotating-token`, ...), when known."
+          },
+          "holder": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountVaultCredentialHolder",
+                "description": "Its holder; `None` for a reusable credential."
+              }
+            ]
+          },
+          "holder_state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountVaultCredentialState",
+                "description": "The holder's last report; `None` for a reusable credential or before\nthe first one."
+              }
+            ]
+          },
+          "id": {
+            "type": "string",
+            "description": "The credential id (`c-` and 12 hex digits); empty for one an older\nrelease's entry implies."
+          },
+          "in_vault": {
+            "type": "boolean",
+            "description": "Whether the vault has its entry."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`non-reusable` (a rotating token family, one holder) or `reusable`."
+          },
+          "label": {
+            "type": "string",
+            "description": "Its label, unique within the account."
+          },
+          "local_copy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`retired` when that device keeps a retired copy of it."
+          },
+          "minted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it was minted (RFC 3339)."
+          },
+          "minted_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How (`sign-in`, `device-code`, `import`, `adoption`, `migration`, ...)."
+          },
+          "secret_here": {
+            "type": "boolean",
+            "description": "Whether its secret is on the device that answers."
+          },
+          "state": {
+            "type": "string",
+            "description": "`active`, `retired` or `removed`."
+          }
+        }
+      },
+      "AccountVaultCredentialHolder": {
+        "type": "object",
+        "description": "The holder of a non-reusable credential.",
+        "required": [
+          "device",
+          "this_device",
+          "serves",
+          "custody",
+          "since"
+        ],
+        "properties": {
+          "custody": {
+            "type": "string",
+            "description": "`held` or `handover-pending`."
+          },
+          "device": {
+            "type": "string",
+            "description": "The holder's vault device id."
+          },
+          "device_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The holder's own name for itself."
+          },
+          "handover_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device a pending handover comes from."
+          },
+          "serves": {
+            "type": "string",
+            "description": "`llm-proxy` (the remote LLM proxy serves it) or `device`."
+          },
+          "since": {
+            "type": "string",
+            "description": "When custody started (RFC 3339)."
+          },
+          "this_device": {
+            "type": "boolean",
+            "description": "Whether the holder is the device that answers."
+          }
+        }
+      },
+      "AccountVaultCredentialState": {
+        "type": "object",
+        "description": "A holder's last report of a credential.",
+        "required": [
+          "state",
+          "since",
+          "reported_at"
+        ],
+        "properties": {
+          "reported_at": {
+            "type": "string",
+            "description": "When the holder reported it (RFC 3339)."
+          },
+          "since": {
+            "type": "string",
+            "description": "Since when (RFC 3339)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok`, `refreshing`, `refresh_unavailable`, `needs_login`,\n`reuse_detected`, `secret_missing`, or a device-used login's registry\nstatus (`active`, `expired`, `error`)."
           }
         }
       },

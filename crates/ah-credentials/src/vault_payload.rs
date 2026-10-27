@@ -133,6 +133,12 @@ pub struct RegistryVaultPayload {
     /// reaches the proxy host).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover_to: Option<String>,
+    /// The two-level model's account-entry fields (revision, lifecycle,
+    /// identity, primary credential; `specs/Vault-Account-Credentials.md`
+    /// § The account entry). Absent in a write of an older release, which
+    /// the merge of decision Q71 treats as such.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<crate::vault_account::AccountEntryMeta>,
 }
 
 impl RegistryVaultPayload {
@@ -172,6 +178,7 @@ impl RegistryVaultPayload {
             holder: None,
             handover_to: None,
             deleted_at: None,
+            entry: None,
         }
     }
 
@@ -210,6 +217,23 @@ impl RegistryVaultPayload {
         self.tombstone && self.deleted_at.is_some()
     }
 
+    /// Whether this is a **holder tombstone**: no credential, a holder, no
+    /// removal. Every release reads it as "a single holder has this login".
+    pub fn is_holder_tombstone(&self) -> bool {
+        self.tombstone && self.deleted_at.is_none() && self.holder.is_some()
+    }
+
+    /// The lifecycle state the entry stands for: its `entry.state` when it
+    /// has one, else what an older release's shape means (a deletion
+    /// tombstone is removed, anything else active).
+    pub fn lifecycle_state(&self) -> crate::vault_account::EntryState {
+        match &self.entry {
+            Some(entry) => entry.state,
+            None if self.is_deletion() => crate::vault_account::EntryState::Removed,
+            None => crate::vault_account::EntryState::Active,
+        }
+    }
+
     /// Parse sealed plaintext as an envelope. Returns `None` for anything that is
     /// not a `ah-registry-credential/v1` document (legacy raw payloads, service
     /// secrets, TOTP seeds, …) so callers can skip them without failing a sync.
@@ -231,6 +255,9 @@ impl RegistryVaultPayload {
     /// `created`/`status` are excluded for the same reason — they are not the
     /// credential.
     pub fn same_content(&self, other: &Self) -> bool {
+        if !crate::vault_account::same_entry_meta(self.entry.as_ref(), other.entry.as_ref()) {
+            return false;
+        }
         if self.tombstone || other.tombstone {
             return self.tombstone == other.tombstone
                 && self.account.name == other.account.name
@@ -296,6 +323,10 @@ impl RegistryVaultPayload {
             // Custody is the receiving device's own state and is never synced
             // (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins).
             holder: None,
+            // The vault view is the projection's to write
+            // (`crate::vault_account`), never the materialized copy's.
+            credentials: Vec::new(),
+            vault: None,
         }
     }
 }

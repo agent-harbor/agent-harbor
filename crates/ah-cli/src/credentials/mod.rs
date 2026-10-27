@@ -36,6 +36,7 @@ pub mod status;
 pub mod sync;
 pub mod sync_policy;
 pub mod usage_refresh;
+pub mod vault_accounts;
 pub mod vault_bridge;
 pub mod vault_unlock;
 pub mod web_reauth;

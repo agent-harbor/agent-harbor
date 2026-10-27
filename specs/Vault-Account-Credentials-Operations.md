@@ -2,7 +2,8 @@
 
 # Vault Accounts and Their Credentials: Operations
 
-> **Status:** ☐ Proposed, 2026-10-26, awaiting the operator's approval.
+> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2); not yet implemented
+> except the credential selector's parsing and the listing of Q90.
 > Part of [Vault-Account-Credentials.md](Vault-Account-Credentials.md), whose
 > terms and objects it uses: minting a credential in an existing account
 > (Q85), selection and limits per account (Q86), retire and remove at both
@@ -259,7 +260,14 @@ normally) and `credentials`:
 
 `holder` and `holder_state` are `null` for a reusable credential;
 `active_here` marks the credential this device would use (§ Local registry
-of the model); `local_copy` is `null` or `retired`. The approved Q79
+of the model); `local_copy` is `null` or `retired`; `conflict` (✓ added in
+phase 1, 2026-10-27) is `null`, `account_identity_mismatch` or
+`concurrent_creation` ([Vault-Account-Credentials.md § Merging concurrent
+edits](Vault-Account-Credentials.md#merging-concurrent-edits-q88)), shown in
+text as `conflict: <code>`. Nothing in the vault marks the custodian, so
+`list` names a credential `held by <device>, not served` when its holder is
+the custodian as this device knows it: a holder of a credential the proxy
+serves, or this device when its store is the proxy's. The approved Q79
 account-level `holder`, `holder_state`, `secret_here` and `distribution`
 are not emitted (Q79 is not implemented, so no consumer reads them).
 
@@ -268,7 +276,13 @@ the account; its CREDENTIAL column summarizes the credentials
 (`2 credentials · 1 here · ok`, or the worst state first:
 `desk: needs login`). The single-account view lists the credentials as
 `list` does. The JSON (the REST list shape) gains the same `credentials`
-array per account instead of Q79's `custody` object.
+array per account instead of Q79's `custody` object. ✓ Implemented under
+the name `vault_credentials` (2026-10-27): in the REST list shape
+`credentials` already holds the per-device credential facts of the
+account-limits store
+([Account-Limits-Dashboard.md § REST API](Account-Limits-Dashboard.md#rest-api)),
+so the array of this design could not take that name there; `list --json`
+names it `credentials`, as specified.
 
 **Command-line additions**, each because no existing one expresses it:
 

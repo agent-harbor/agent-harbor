@@ -184,11 +184,25 @@ impl AccountSelection {
     }
 
     /// Whether the vault object `id` belongs to one of `account_ids` (the
-    /// account object itself, or a handover of it).
+    /// account object itself, a handover of it, or one of its credential
+    /// entries and status objects).
     pub fn selects_object(account_ids: &BTreeSet<String>, id: &str) -> bool {
         account_ids.contains(id)
             || ah_vault::handover_account_object_id(id).is_some_and(|of| account_ids.contains(of))
+            || credential_object_account_id(id).is_some_and(|of| account_ids.contains(&of))
     }
+}
+
+/// The account object id a credential entry or status object id belongs
+/// to: `cred_<name>_<agent>_<id>` (or `credstatus_…`) is the account object
+/// `acct_<name>_<agent>` with a credential id (`c-` and 12 hex digits),
+/// whose fixed shape makes the split unambiguous.
+fn credential_object_account_id(id: &str) -> Option<String> {
+    let rest = id
+        .strip_prefix(ah_vault::CREDENTIAL_STATUS_PREFIX)
+        .or_else(|| id.strip_prefix(ah_vault::CREDENTIAL_PREFIX))?;
+    let (account, credential) = rest.rsplit_once('_')?;
+    ah_credentials::vault_account::is_credential_id(credential).then(|| format!("acct_{account}"))
 }
 
 // ---------------------------------------------------------------------------

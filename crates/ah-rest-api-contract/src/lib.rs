@@ -637,6 +637,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountLimitsRefreshFinished,
             account_limits::AccountRefreshAttempt,
             account_limits::AccountLastRefresh,
+            account_limits::AccountVaultCredential,
+            account_limits::AccountVaultCredentialHolder,
+            account_limits::AccountVaultCredentialState,
             account_limits::AccountLimitsRefreshRecorded
         ))
     )]

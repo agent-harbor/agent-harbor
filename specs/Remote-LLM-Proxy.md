@@ -52,7 +52,7 @@
 > yet implemented: the vault becomes the one registry of every account, held
 > logins included, so every enrolled device lists and manages them
 > ([Vault-Account-Registry.md](Vault-Account-Registry.md), VAR-AREQ1,
-> decisions Q67-Q79). ☐ Proposed revision, awaiting the operator: each account
+> decisions Q67-Q79). ☐ Revision approved 2026-10-27, being implemented: each account
 > is listed with the credentials minted in it, so several devices, the proxy
 > host among them, use one account at once with a credential each
 > ([Vault-Account-Credentials.md](Vault-Account-Credentials.md), VAR-AREQ2,
@@ -262,9 +262,9 @@ host satisfies the policy.
 | [Remote-LLM-Proxy-Goose-Qwen-Copilot.md](Remote-LLM-Proxy-Goose-Qwen-Copilot.md)   | Goose and Qwen Code keys bound to their provider or endpoint, Copilot CLI's GitHub tokens, the Antigravity GUI; decisions Q53-Q56                        |
 | [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)     | Proxy-side account selection, session affinity, runtime switching and wait-out, the portable repository LLM policy (RLP-AREQ6); decisions Q33-Q38, Q94   |
 | [Vault-Account-Registry.md](Vault-Account-Registry.md)                             | ☐ Approved: the vault as the one account registry (VAR-AREQ1), held entries, holder status, the custodian store, migration; decisions Q67-Q79            |
-| [Vault-Account-Credentials.md](Vault-Account-Credentials.md)                       | ☐ Proposed revision: accounts and the credentials minted in them (VAR-AREQ2), identity, objects, status, merge, custody; Q81-Q84, Q87, Q88, Q92          |
-| [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md) | ☐ Proposed: minting a credential in an account, limits and selection per account, retire and remove at both levels, CLI; Q85, Q86, Q89, Q90              |
-| [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migration.md)   | ☐ Proposed: migration of the current deployment into accounts with credentials, and the verification of the two-level model; Q91                         |
+| [Vault-Account-Credentials.md](Vault-Account-Credentials.md)                       | ☐ Approved revision: accounts and the credentials minted in them (VAR-AREQ2), identity, objects, status, merge, custody; Q81-Q84, Q87, Q88, Q92          |
+| [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md) | ☐ Approved: minting a credential in an account, limits and selection per account, retire and remove at both levels, CLI; Q85, Q86, Q89, Q90              |
+| [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migration.md)   | ☐ Approved: migration of the current deployment into accounts with credentials, and the verification of the two-level model; Q91                         |
 
 Related: [LLM-Request-Capture.md](LLM-Request-Capture.md) (the `serve-remote`
 and device-relay interfaces), [Credentials-Management.md § Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts)
@@ -396,18 +396,18 @@ in the file named.
 | Q78 | ☐ Holder tombstones are held entries; copies sealed before Q59 are listed as unclaimed                                                    | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
 | Q79 | ☐ `list` and `status` show holder, state, plan, limits and secret location on every device; JSON gains fields; revised in part by Q90     | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
 | Q80 | Adoption on the custodian: `push --include-rotating [--account]` takes custody in place, with today's holder record and tombstone         | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
-| Q81 | ☐ Proposed: an account and the credentials minted in it are separate records                                                              | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
-| Q82 | ☐ Proposed: identity is the hash of the account id in the credential's claims; a shared identity is reported, merged only by the operator | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
-| Q83 | ☐ Proposed: the account entry keeps the approved wire shape; credential entries beside it; no shared object holds a non-reusable secret   | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
-| Q84 | ☐ Proposed: several credentials per account, one holder per non-reusable credential, none a copy of another                               | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
-| Q85 | ☐ Proposed: a credential is minted in an account by sign-in, device code or an allowed unattended login, never by copying                 | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
-| Q86 | ☐ Proposed: limits, caps, affinity and switching are per account, across its credentials                                                  | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
-| Q87 | ☐ Proposed: one status object per non-reusable credential; plan and limits per account are computed by the reader (revises Q70)           | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
-| Q88 | ☐ Proposed: Q71's merge applies per object; account state dominates its credentials                                                       | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
-| Q89 | ☐ Proposed: retire and remove work on an account or on one credential (`<agent>:<name>/<credential>`)                                     | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
-| Q90 | ☐ Proposed: `list` and `status` show each account with its credentials (revises Q79)                                                      | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
-| Q91 | ☐ Proposed: migration makes every current login a credential of the account of its identity, without a sign-in                            | [Migration](Vault-Account-Credentials-Migration.md#migration-of-the-current-deployment-q91)      |
-| Q92 | ☐ Proposed: claim, handover, adoption and holder tombstones act on credentials                                                            | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q81 | ☐ Approved: an account and the credentials minted in it are separate records                                                              | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q82 | ☐ Approved: identity is the hash of the account id in the credential's claims; a shared identity is reported, merged only by the operator | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q83 | ☐ Approved: the account entry keeps the approved wire shape; credential entries beside it; no shared object holds a non-reusable secret   | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q84 | ☐ Approved: several credentials per account, one holder per non-reusable credential, none a copy of another                               | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q85 | ☐ Approved: a credential is minted in an account by sign-in, device code or an allowed unattended login, never by copying                 | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
+| Q86 | ☐ Approved: limits, caps, affinity and switching are per account, across its credentials                                                  | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
+| Q87 | ☐ Approved: one status object per non-reusable credential; plan and limits per account are computed by the reader (revises Q70)           | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q88 | ☐ Approved: Q71's merge applies per object; account state dominates its credentials                                                       | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q89 | ☐ Approved: retire and remove work on an account or on one credential (`<agent>:<name>/<credential>`)                                     | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
+| Q90 | ☐ Approved: `list` and `status` show each account with its credentials (revises Q79)                                                      | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
+| Q91 | ☐ Approved: migration makes every current login a credential of the account of its identity, without a sign-in                            | [Migration](Vault-Account-Credentials-Migration.md#migration-of-the-current-deployment-q91)      |
+| Q92 | ☐ Approved: claim, handover, adoption and holder tombstones act on credentials                                                            | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
 | Q93 | A sandboxed relay dials the proxy at the address this host resolves its name to; the allowlist admits that address (FC8)                  | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 | Q94 | Roll-over tries each free permitted account once; known-limited ones cost no attempt; the agent's `429` names the earliest reset          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 
@@ -416,7 +416,7 @@ in the file named.
 None. The seven questions of the vault account registry (Q67-Q79) were
 resolved on 2026-10-26, each with its recommended option
 ([Vault-Account-Registry.md § Open Questions](Vault-Account-Registry.md#open-questions)),
-and its proposed revision (Q81-Q92) raises none. Every earlier question is
+and its revision (Q81-Q92, approved 2026-10-27) raises none. Every earlier question is
 resolved; the resolutions are indexed
 in [§ Decisions](#decisions) and kept, with their rationale, in the file each
 row names. The last one, RLP-AREQ3 on a headless Linux proxy host, is

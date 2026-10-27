@@ -381,6 +381,25 @@ pub struct HolderRecord {
     /// provider's error code, or `interrupted_refresh`. Empty after a success.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub last_refresh_error_reason: String,
+    /// The holder's own name for itself (`ah credentials device rename`), as
+    /// the vault entries carry it so every device can show it
+    /// (`specs/Vault-Account-Registry.md` § The held entry). `None` in a
+    /// record written before that design.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    /// Whether the remote LLM proxy serves the login (`llm-proxy`) or the
+    /// holder's own agents use it (`device`). Absent in a record written
+    /// before the vault account registry, which reads as `llm-proxy`: until
+    /// then only the proxy held logins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serves: Option<crate::vault_account::HolderServes>,
+    /// `held`, or `handover-pending` while a handover to `device` is in
+    /// flight from `handover_from` (decision Q72). Absent reads as `held`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custody: Option<crate::vault_account::HolderCustody>,
+    /// The device a pending handover comes from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover_from: Option<String>,
 }
 
 impl HolderRecord {
@@ -396,6 +415,29 @@ impl HolderRecord {
             last_refresh: None,
             last_refresh_error: String::new(),
             last_refresh_error_reason: String::new(),
+            device_name: None,
+            serves: None,
+            custody: None,
+            handover_from: None,
+        }
+    }
+
+    /// What the record says the holder does with the login: `serves`, read
+    /// as `llm-proxy` when the record predates the field.
+    pub fn serves_or_default(&self) -> crate::vault_account::HolderServes {
+        self.serves.unwrap_or(crate::vault_account::HolderServes::LlmProxy)
+    }
+
+    /// The record as the vault carries it: the custody fields only. The
+    /// refresh state changes with every refresh and travels in the holder's
+    /// status object instead (`specs/Vault-Account-Registry.md` § The held
+    /// entry, decision Q87).
+    pub fn custody_only(&self) -> Self {
+        Self {
+            last_refresh: None,
+            last_refresh_error: String::new(),
+            last_refresh_error_reason: String::new(),
+            ..self.clone()
         }
     }
 }
@@ -457,6 +499,18 @@ pub struct Account {
     /// account that is not held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holder: Option<HolderRecord>,
+
+    /// The credentials minted in this account, as this device knows them
+    /// from the vault and from its own store (the `[[accounts.credentials]]`
+    /// tables; `specs/Vault-Account-Credentials.md` § Local registry). Empty
+    /// for an account this device has not seen in the vault yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credentials: Vec<crate::vault_account::LocalCredential>,
+
+    /// What the vault says about the account itself (decision Q67), once
+    /// this device has seen its entry; `None` before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<crate::vault_account::AccountVaultView>,
 }
 
 impl Account {
@@ -476,7 +530,16 @@ impl Account {
             credential_kind: None,
             login_mailbox_server: None,
             holder: None,
+            credentials: Vec::new(),
+            vault: None,
         }
+    }
+
+    /// Whether this entry is a **metadata entry** (decision Q68): an account
+    /// the vault lists whose secrets are all on other devices. It has no key
+    /// file here and is never launched, refreshed, projected or sealed.
+    pub fn is_metadata_entry(&self) -> bool {
+        self.vault.as_ref().is_some_and(|view| view.metadata_only)
     }
 
     /// Set this account's credential-kind classification (builder style).
