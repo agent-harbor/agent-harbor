@@ -139,6 +139,10 @@ fn run() -> Result<()> {
     let Some(call_log) = script.call_log.clone() else {
         return run_script(flavor, &script, &rest);
     };
+    // The first line says which build this is and which roots it will
+    // trust, so a log with no usage line still tells a stale binary or
+    // an unreadable CA bundle apart from a call that never ended.
+    append_line(&call_log, &start_line());
     // A run that fails before its usage call prints its error only to
     // standard error, which the collector reads as an unknown screen: note
     // an error or a panic in the call log too, so the test can say what it
@@ -162,6 +166,39 @@ fn append_line(path: &Path, line: &str) {
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{line}");
     }
+}
+
+/// The call log's first line: this build's call-log revision, and for each
+/// CA variable the agent reads (`Agent::new`) its path and how many
+/// certificates that file holds. Paths and counts only: a CA bundle holds
+/// public certificates, but the log stays small.
+fn start_line() -> String {
+    let roots = ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"]
+        .iter()
+        .map(|variable| match std::env::var_os(variable) {
+            None => format!("{variable}=unset"),
+            Some(path) => match std::fs::read(&path) {
+                Ok(pem) => {
+                    let count = pem
+                        .windows(b"-----BEGIN CERTIFICATE-----".len())
+                        .filter(|window| *window == b"-----BEGIN CERTIFICATE-----")
+                        .count();
+                    format!(
+                        "{variable}={} ({count} certificates)",
+                        path.to_string_lossy()
+                    )
+                }
+                Err(error) => {
+                    format!(
+                        "{variable}={} (unreadable: {error})",
+                        path.to_string_lossy()
+                    )
+                }
+            },
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("start (call log v5); {roots}")
 }
 
 /// The run after the arguments and the script are read.
@@ -380,6 +417,9 @@ impl Agent {
         url: &str,
         request: reqwest::RequestBuilder,
     ) -> Option<Value> {
+        // Noted before sending: a run killed while the call is still open
+        // (its deadline passed) leaves this line without an outcome.
+        self.note_call(method, url, "sending");
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
