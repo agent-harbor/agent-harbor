@@ -6,10 +6,19 @@
 //! Writes user's multiplexer and agent selections to the user-scoped
 //! configuration file (`~/.config/agent-harbor/config.toml`). Preserves
 //! existing configuration keys via read-modify-write.
+//!
+//! A selection a pin covers is **not written** (`specs/Configuration.md`
+//! §"Admin-enforced values"): a pin bound below the user scope — a system pin,
+//! say — masks the user value out of the merge, so writing it would report
+//! success for a value that never takes effect. Each such key is returned as a
+//! [`PinnedWrite`] for the caller to show, and the admin-enforced value stays in
+//! effect.
 
 use super::types::UserSelections;
+use config_core::Scope;
+use config_core::provenance::{PinnedWrite, Provenance};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info};
 
 /// Read existing selections from the user config if available.
@@ -68,18 +77,96 @@ const NEW_FILE_HEADER: &str =
     "# Agent Harbor Configuration\n# Updated by `ah onboard` — feel free to edit manually\n\n";
 
 /// Persist onboarding selections to the user-scoped config file.
+/// The keys onboarding selections are written as, by the name the loader reads
+/// them (`[general]` is hoisted to the root): `general.multiplexer` is the key
+/// `multiplexer`.
+pub const SELECTION_KEYS: [&str; 2] = ["multiplexer", "agents"];
+
+/// What [`persist_selections`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedSelections {
+    /// The user configuration file.
+    pub path: PathBuf,
+    /// The keys written ([`SELECTION_KEYS`] spelling). Empty when every key was
+    /// pinned, in which case the file was not touched.
+    pub written: Vec<&'static str>,
+    /// The keys **not** written because a pin bound below the user scope covers
+    /// them: the admin-enforced value is used. Each names the key, the pinning
+    /// scope and the pinned path, never a value.
+    pub enforced: Vec<PinnedWrite>,
+}
+
+/// The pins a user-scope write is checked against, for a writer with no
+/// configuration resolution of its own: the discovered system and user files
+/// (`config_core::load_all`). A caller that holds a fuller resolution (the CLI,
+/// with the workspace file and database layers) passes its own provenance to
+/// [`persist_selections_at`] instead.
+pub fn user_scope_pins() -> Result<Provenance, OnboardConfigError> {
+    let paths = config_core::paths::discover_paths(None);
+    config_core::load_all(&paths, None)
+        .map(|resolved| resolved.provenance)
+        .map_err(|error| OnboardConfigError::Pins {
+            detail: format!("{error:#}"),
+        })
+}
+
+/// The selection keys a pin keeps out of the user scope, as the refusals a
+/// writer reports.
+pub fn enforced_selection_keys(pins: &Provenance) -> Vec<PinnedWrite> {
+    SELECTION_KEYS
+        .iter()
+        .filter_map(|key| pins.refuse_pinned_write("save", key, Scope::User).err())
+        .collect()
+}
+
+/// Persist onboarding selections to the user-scoped config file, skipping a
+/// key a pin covers ([`persist_selections_at`] with [`user_scope_pins`]).
+pub fn persist_selections(
+    selections: &UserSelections,
+) -> Result<PersistedSelections, OnboardConfigError> {
+    let pins = user_scope_pins()?;
+    persist_selections_at(&user_config_path(), selections, &pins)
+}
+
+/// Persist onboarding selections to `config_path`, the user-scope file,
+/// checked against `pins`.
 ///
 /// A **patch** of `[general].multiplexer` and `[general].agents`, committed
 /// through the shared compare-and-swap writer (`specs/Configuration.md`,
 /// "Writing configuration files"):
 /// 1. the existing file is read as a format-preserving document, so every other
 ///    key, comment and blank line survives;
-/// 2. only the two onboarding keys are set (a new file also gets a header
-///    comment);
+/// 2. only the onboarding keys no pin bound below the user scope covers are set
+///    (a new file also gets a header comment);
 /// 3. the result is swapped into place atomically, and re-applied on top of a
 ///    change another writer made in the meantime instead of overwriting it.
-pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConfigError> {
-    let config_path = user_config_path();
+///
+/// A pinned key is left as the file had it and reported in
+/// [`PersistedSelections::enforced`]; when both are pinned the file is not
+/// written at all. The keys to write are decided once, before the commit, so
+/// the patch a conflict re-applies cannot write a pinned one.
+pub fn persist_selections_at(
+    config_path: &Path,
+    selections: &UserSelections,
+    pins: &Provenance,
+) -> Result<PersistedSelections, OnboardConfigError> {
+    let config_path = config_path.to_path_buf();
+    let enforced = enforced_selection_keys(pins);
+    let written: Vec<&'static str> = SELECTION_KEYS
+        .into_iter()
+        .filter(|key| !enforced.iter().any(|refusal| refusal.key == *key))
+        .collect();
+    if written.is_empty() {
+        info!(
+            path = %config_path.display(),
+            "Every onboarding selection is admin-enforced; the user config is not written"
+        );
+        return Ok(PersistedSelections {
+            path: config_path,
+            written,
+            enforced,
+        });
+    }
 
     info!(
         path = %config_path.display(),
@@ -108,8 +195,17 @@ pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConf
             general_not_a_table.set(true);
             anyhow::bail!("[general] key exists but is not a table");
         }
-        config_core::writer::set_dotted_item(&mut document, "general.multiplexer", &multiplexer)?;
-        config_core::writer::set_dotted_item(&mut document, "general.agents", &agents)?;
+        // Only the selections no pin covers (decided above, once).
+        if written.contains(&"multiplexer") {
+            config_core::writer::set_dotted_item(
+                &mut document,
+                "general.multiplexer",
+                &multiplexer,
+            )?;
+        }
+        if written.contains(&"agents") {
+            config_core::writer::set_dotted_item(&mut document, "general.agents", &agents)?;
+        }
         let rendered = document.to_string();
         Ok(if base.trim().is_empty() {
             format!("{NEW_FILE_HEADER}{rendered}")
@@ -136,7 +232,11 @@ pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConf
     })?;
 
     info!("Onboard selections persisted successfully");
-    Ok(())
+    Ok(PersistedSelections {
+        path: config_path,
+        written,
+        enforced,
+    })
 }
 
 /// Return user-scoped configuration file path.
@@ -201,6 +301,11 @@ pub enum OnboardConfigError {
 
     #[error("Invalid config structure: {detail}")]
     InvalidStructure { detail: String },
+
+    /// The configuration could not be resolved to check the write against
+    /// its pins. Nothing was written.
+    #[error("could not read the configuration's pins: {detail}")]
+    Pins { detail: String },
 }
 
 #[cfg(test)]
@@ -493,5 +598,101 @@ mod tests {
 
         std::env::remove_var("AH_USER_CONFIG_LOCATION");
         std::env::remove_var("XDG_CONFIG_HOME");
+    }
+
+    /// The pins of a system file holding `system` (and no other layer).
+    fn system_pins(dir: &Path, system: &str) -> Provenance {
+        let paths = config_core::paths::Paths {
+            system: dir.join("system.toml"),
+            user: dir.join("absent-user.toml"),
+            repo: None,
+            repo_user: None,
+            cli_config: None,
+        };
+        std::fs::write(&paths.system, system).unwrap();
+        config_core::load_all(&paths, None).expect("resolve").provenance
+    }
+
+    /// THE DEFECT: onboarding wrote `[general] multiplexer`/`agents` with no pin
+    /// check, so a system-pinned multiplexer was silently discarded by the merge
+    /// after `ah onboard` reported it saved. A pinned key is not written and is
+    /// reported (scope and pinned path); an unpinned one still is.
+    #[test]
+    fn a_pinned_selection_is_not_written_and_is_reported() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[general]\nmultiplexer = \"screen\"\n").unwrap();
+        let pins = system_pins(
+            dir.path(),
+            "enforced = [\"multiplexer\"]\nmultiplexer = \"tmux\"\n",
+        );
+        let selections = UserSelections {
+            multiplexer: "zellij".to_string(),
+            agents: vec!["codex".to_string()],
+        };
+
+        let persisted = persist_selections_at(&path, &selections, &pins).expect("persist");
+
+        assert_eq!(persisted.written, vec!["agents"]);
+        assert_eq!(persisted.enforced.len(), 1);
+        assert_eq!(
+            persisted.enforced[0].to_string(),
+            "Cannot save 'multiplexer' in user scope: it is enforced by the system scope's pin \
+             on 'multiplexer', which a user value cannot override"
+        );
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !content.contains("zellij"),
+            "the pinned key was written:\n{content}"
+        );
+        assert!(content.contains("multiplexer = \"screen\""), "{content}");
+        assert!(
+            content.contains("\"codex\""),
+            "the unpinned key was not written:\n{content}"
+        );
+    }
+
+    /// A pin on a table covering both keys, or on each key: nothing is written
+    /// and the file is not touched.
+    #[test]
+    fn when_every_selection_is_pinned_the_file_is_not_written() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let pins = system_pins(dir.path(), "enforced = [\"multiplexer\", \"agents\"]\n");
+        let selections = UserSelections {
+            multiplexer: "zellij".to_string(),
+            agents: vec!["codex".to_string()],
+        };
+
+        let persisted = persist_selections_at(&path, &selections, &pins).expect("persist");
+
+        assert!(persisted.written.is_empty());
+        let mut keys: Vec<&str> = persisted.enforced.iter().map(|e| e.key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["agents", "multiplexer"]);
+        assert!(
+            !path.exists(),
+            "the user file was created although nothing was saved"
+        );
+    }
+
+    /// With no pin, both selections are written, as before.
+    #[test]
+    fn with_no_pin_both_selections_are_written() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let pins = system_pins(dir.path(), "");
+        let selections = UserSelections {
+            multiplexer: "zellij".to_string(),
+            agents: vec!["codex".to_string()],
+        };
+
+        let persisted = persist_selections_at(&path, &selections, &pins).expect("persist");
+
+        assert_eq!(persisted.written, SELECTION_KEYS.to_vec());
+        assert!(persisted.enforced.is_empty());
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("multiplexer = \"zellij\""), "{content}");
+        assert!(content.contains("\"codex\""), "{content}");
     }
 }
