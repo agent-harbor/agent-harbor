@@ -3130,9 +3130,12 @@ dependencies = [
 name = "ah-plugin-host"
 version = "0.6.16"
 dependencies = [
+ "ah-config-types",
  "ah-proc-contain",
  "blake3",
+ "config-core",
  "libc",
+ "schemars 0.8.22",
  "serde",
  "serde_json",
  "sysinfo",
