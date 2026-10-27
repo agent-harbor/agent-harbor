@@ -1617,6 +1617,89 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   configuration by `ah_credentials::routing::{repo_policy_layers_from_resolved,
 routing_layers_from_resolved}`.
 
+### `[credentials]` Section
+
+The credentials registry and account selection
+([Credentials-Management.md](Credentials-Management.md) § Configuration). The
+table is closed: a key not listed here or in the `[credentials.*]` sections of this
+document makes the whole file fail to load (§"A layer that does not load"), with the
+key named.
+
+```toml
+[credentials]
+storage-path = "credentials"     # registry directory
+default-accounts = { codex = "work", claude = "personal" }  # agent type -> account
+selection-strategy = "default"   # default | round-robin | highest-limit | auto
+proxy-auto-switch = false        # proxy retries another account on 401/403/429
+
+[credentials.auto-verify]
+on-start = false                 # verify credentials when Agent Harbor starts
+# interval = 86400               # seconds between background checks; unset: none
+
+[credentials.crypto]             # an encrypted account's key
+memory-kib = 65536               # Argon2id memory cost (64 MiB)
+iterations = 3                   # Argon2id iterations
+parallelism = 1                  # Argon2id lanes
+cache-ttl-secs = 900             # how long an unlocked key stays cached
+
+[credentials.minting]
+on-demand-accounts = []          # accounts this device's daemon may mint in unattended
+```
+
+- **`storage-path`** wins over `$AH_HOME/credentials`, which wins over the
+  platform configuration directory's `agent-harbor/credentials`. A relative path
+  is relative to the configuration directory
+  ([Credentials-Management.md](Credentials-Management.md) § Credential Storage
+  Settings); the reader does not resolve it that way yet, so write an absolute
+  path until it does
+  (`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
+  `llm-api-proxy serve-remote --credentials-config FILE` reads
+  `storage-path` and `default-accounts` from FILE
+  ([LLM-Request-Capture.md](LLM-Request-Capture.md)).
+- **`default-accounts`** is a table from agent type to account name, the
+  "default mapping" step of account resolution
+  ([Credentials-Management.md](Credentials-Management.md) § Account Resolution
+  Algorithm).
+- **`selection-strategy`** is a closed set; a misspelling fails the layer rather than
+  reading as `default`. `--accounts-strategy` overrides it for one invocation.
+- **`[credentials.minting] on-demand-accounts`** entries are `<agent>:<name>` or a bare
+  `<name>` ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md)).
+- Every `[credentials.auto-verify]`, `[credentials.crypto]` and
+  `[credentials.minting]` key is optional, and the tables reject unknown keys.
+- **Read but not yet acted on.** `proxy-auto-switch`, `[credentials.auto-verify]`
+  and `crypto.cache-ttl-secs` are accepted and read into
+  `ah_credentials::config::CredentialsConfig`, but no component acts on them yet:
+  the proxy's account switching is governed by `[credentials.switching]`, nothing
+  verifies credentials on start or on an interval, and the unlocked-key cache uses
+  its built-in lifetime. `crypto.memory-kib`, `iterations` and `parallelism` are
+  the Argon2id cost `ah credentials` uses when it writes an encrypted account's key
+  (`CredentialsConfig::kdf_params`). The minting opt-in follows the status in
+  [CLI/credentials.md](CLI/credentials.md).
+- **Scope.** The reader takes these keys from the merged configuration by the
+  ordinary precedence, so a repository's `.agents/config.toml` can set them, as it
+  could before the table was closed. `[credentials.minting]` is specified as part of
+  the device's user configuration
+  ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md));
+  no production path consumes it yet. Whether `storage-path`, `[credentials.crypto]`
+  or `[credentials.minting]` must be honoured only from trusted scopes is not
+  settled
+  (`issues/2026-10-27-repository-configuration-can-redirect-the-credential-registry-and-weaken-its-encryption.org`).
+- **Other `[credentials]` keys.** `storage`, `plaintext-acknowledged`,
+  `broker-isolation` and `native-projection` are the security-critical credential
+  isolation keys (TPWI M18, `ah_config_types::policy_floor::SecurityCriticalKey`);
+  `[credentials.routing]`, `[credentials.switching]` and `[credentials.selection]`
+  are specified under "Repository LLM Provider/Account Policy and Credential
+  Switching" above, and `[credentials.account-limits]` and
+  `[credentials.usage-refresh]` below.
+- **Types.** `ah_config_types::credential_storage::CredentialsConfig` with its
+  `CredentialAutoVerifyConfig`, `CredentialCryptoConfig` and
+  `CredentialMintingConfig` sub-tables, and
+  `ah_config_types::llm_policy::SelectionStrategy` (the schema, the `credentials`
+  field of `config_core::SchemaRoot`); `ah_credentials::config::CredentialsConfig`
+  reads the merged table (`from_resolved_config`). A test in
+  `crates/ah-credentials/tests/config_precedence_integration.rs` validates every key
+  that reader honours against the schema.
+
 ### `[credentials.account-limits]` Section
 
 The account limits dashboard's refresh scheduler
