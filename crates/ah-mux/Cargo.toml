@@ -61,6 +61,9 @@ tracing = { workspace = true }
 wait-timeout = { workspace = true }
 
 [dev-dependencies]
+# Stand-in executables the tests write and then run (a fake tmux, zellij,
+# kitty or osascript) are written without the ETXTBSY race (`write_executable`).
+ah-test-process-tree = { workspace = true }
 anyhow = "1.0"
 ci-skip-tracker = { workspace = true }
 expectrl = { version = "0.3", features = ["async"] }

@@ -430,9 +430,10 @@ pub struct RelayTarget {
     /// the URL's own `host:port`. The TLS handshake still verifies the URL's
     /// host against the verified CA, so this changes the route, never what
     /// is trusted (like `curl --connect-to`). The launcher sets it for a
-    /// Linux namespace sandbox whose proxy listens on the host's loopback,
-    /// which the sandbox reaches only at its gateway address
-    /// (`sandbox_core::SLIRP_HOST_ADDR`).
+    /// relay in a Linux namespace sandbox: the gateway address
+    /// (`sandbox_core::SLIRP_HOST_ADDR`) for a proxy on the host's loopback,
+    /// and otherwise the address the host resolved the proxy's name to,
+    /// which the sandbox's own resolver may not see (decision Q93).
     pub dial: Option<SocketAddr>,
 }
 

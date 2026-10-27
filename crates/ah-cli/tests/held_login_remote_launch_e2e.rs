@@ -73,6 +73,8 @@
 
 #[path = "../../llm-api-proxy/tests/support/cursor_provider.rs"]
 mod cursor_provider;
+#[path = "common/host_names.rs"]
+mod host_names;
 #[path = "../../llm-api-proxy/tests/support/rotating_provider.rs"]
 mod rotating_provider;
 #[path = "../../llm-api-proxy/tests/support/remote_proxy.rs"]
@@ -89,6 +91,7 @@ use ah_rest_server::config::{AcpConfig, DeploymentMode};
 use ah_rest_server::test_harness::rest_harness::RestHarness;
 use ah_rest_server::test_harness::test_controller::TestTaskController;
 use cursor_provider::CursorSim;
+use host_names::{HostNames, sandbox_available_under};
 use rotating_provider::{RotatingProviderSim, SIM_ANSWER_TEXT, Style};
 use serde_json::{Value, json};
 use support::TestLog;
@@ -249,6 +252,9 @@ impl Server {
 struct Proxy {
     child: Option<Child>,
     port: u16,
+    /// The name the proxy's certificate carries and the device's URL names
+    /// (`--public-name`).
+    public_name: &'static str,
     work: PathBuf,
     credentials_dir: PathBuf,
     stdout_path: PathBuf,
@@ -286,6 +292,31 @@ impl Proxy {
         sim: &RotatingProviderSim,
         cursor: Option<(&CursorSim, &str)>,
         keyed: Option<&KeyedProvider>,
+        work: &Path,
+        log: &mut TestLog,
+    ) -> Self {
+        Self::start_full(server, sim, cursor, keyed, PUBLIC_NAME, work, log).await
+    }
+
+    /// [`Proxy::start`], with the proxy known to the device as `public_name`.
+    async fn start_named(
+        server: &Server,
+        sim: &RotatingProviderSim,
+        public_name: &'static str,
+        work: &Path,
+        log: &mut TestLog,
+    ) -> Self {
+        Self::start_full(server, sim, None, None, public_name, work, log).await
+    }
+
+    /// [`Proxy::start_with`], with the proxy known to the device as
+    /// `public_name`.
+    async fn start_full(
+        server: &Server,
+        sim: &RotatingProviderSim,
+        cursor: Option<(&CursorSim, &str)>,
+        keyed: Option<&KeyedProvider>,
+        public_name: &'static str,
         work: &Path,
         log: &mut TestLog,
     ) -> Self {
@@ -506,7 +537,7 @@ impl Proxy {
             // not routed to a simulator is refused (ah_credentials::outbound_guard).
             .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["--listen", "127.0.0.1:0"])
-            .args(["--public-name", PUBLIC_NAME])
+            .args(["--public-name", public_name])
             .arg("--state-dir")
             .arg(work.join("proxy-state"))
             .arg("--token-verifier")
@@ -546,6 +577,7 @@ impl Proxy {
         let mut proxy = Self {
             child: Some(child),
             port: 0,
+            public_name,
             work: work.to_path_buf(),
             credentials_dir,
             stdout_path,
@@ -582,7 +614,7 @@ impl Proxy {
     }
 
     fn url(&self) -> String {
-        format!("https://{PUBLIC_NAME}:{}", self.port)
+        format!("https://{}:{}", self.public_name, self.port)
     }
 
     fn output(&self) -> String {
@@ -758,7 +790,32 @@ async fn launch_with_agent_args(
     agent_args: &[&str],
     log: &mut TestLog,
 ) -> Launch {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    launch_as(
+        device, agent, account, binary, run, extra_env, agent_args, None, log,
+    )
+    .await
+}
+
+/// [`launch_with_agent_args`]; with `sandboxed_under`, through the direct
+/// launcher with its default Linux namespace sandbox (`ah <agent>` without
+/// `--no-sandbox`), `ah` running under that private name service.
+#[allow(clippy::too_many_arguments)]
+async fn launch_as(
+    device: &Device,
+    agent: &str,
+    account: &str,
+    binary: &Path,
+    run: &str,
+    extra_env: &[(&str, &str)],
+    agent_args: &[&str],
+    sandboxed_under: Option<&HostNames>,
+    log: &mut TestLog,
+) -> Launch {
+    let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
+    let mut command = match sandboxed_under {
+        Some(names) => names.command(ah),
+        None => tokio::process::Command::new(ah),
+    };
     // Free the launch from the test runner's own session and credentials.
     for (name, _) in std::env::vars_os() {
         let Some(name) = name.to_str() else {
@@ -809,7 +866,10 @@ async fn launch_with_agent_args(
         "copilot" => "AH_COPILOT_BINARY",
         _ => "AH_GROK_BINARY",
     };
-    if agent_args.is_empty() {
+    if sandboxed_under.is_some() {
+        // The default launch: `ah <agent>` sandboxes by default on Linux.
+        command.arg(agent).args(["--fs-snapshots", "disable"]);
+    } else if agent_args.is_empty() {
         command.args(["agent", "start", "--agent", agent]);
     } else {
         // Never `--home-isolation host`: that runs the agent in the real
@@ -839,7 +899,9 @@ async fn launch_with_agent_args(
             ("copilot", _) => &["--model", KEYED_MODEL][..],
             _ => &[][..],
         })
-        .args(if agent_args.is_empty() {
+        // Only `ah agent start` takes `--session-id` and `--prompt`; the
+        // direct launcher takes the prompt as its positional argument.
+        .args(if sandboxed_under.is_none() && agent_args.is_empty() {
             vec![
                 "--session-id".to_string(),
                 format!("ses-held-login-{run}"),
@@ -869,10 +931,6 @@ async fn launch_with_agent_args(
         )
         .env("AH_REQUEST_CAPTURE_OUT_DIR", &device.relay_out)
         .env("AH_LOG_LEVEL", "info")
-        // No session bus address for the agent; agy runs file-only anyway,
-        // because the launch makes its keyring-unavailable markers fresh,
-        // so this host's keyring is never read.
-        .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env_remove("TMUX")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -881,6 +939,15 @@ async fn launch_with_agent_args(
     // The agy launch adapter reads `AH_ANTIGRAVITY_BINARY` (`AH_AGY_BINARY`
     // names agy for its OAuth client only); without it the launch would run
     // whatever agy is on `PATH` instead of the binary under test.
+    // No session bus address for the agent; agy runs file-only anyway,
+    // because the launch makes its keyring-unavailable markers fresh, so this
+    // host's keyring is never read. A sandboxed launch keeps it for `ah`
+    // alone: the sandbox asks the user's systemd for its delegated cgroup
+    // scope over the bus, and its environment allowlist does not pass the
+    // address on to the agent.
+    if sandboxed_under.is_none() {
+        command.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    }
     if agent == "agy" {
         command.env("AH_ANTIGRAVITY_BINARY", binary);
     }
@@ -3871,6 +3938,185 @@ async fn e2e_macos_real_claude_code_runs_on_a_proxy_setup_token_account() {
         CLAUDE_SETUP_TOKEN,
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// The default Linux sandbox, with the proxy named by this host's name service
+// (FC8, decision Q93)
+// ---------------------------------------------------------------------------
+
+/// The name the device knows the proxy host by in the sandboxed real-agent
+/// runs: one only this host's name service resolves, as an enrolled device
+/// knows its proxy host by a `.local` mDNS name (`.test` is reserved, RFC
+/// 6761 § 6.2).
+#[cfg(target_os = "linux")]
+const HOST_RESOLVED_NAME: &str = "remote-llm-proxy.test";
+
+/// The private name service of the sandboxed real-agent runs, when the
+/// Linux namespace sandbox can run under it here; otherwise the test is
+/// skipped with the reason (it needs nested unprivileged user namespaces,
+/// `unshare` and a delegated cgroup, as every sandboxed-launch test does).
+#[cfg(target_os = "linux")]
+async fn sandbox_host_names() -> Option<HostNames> {
+    let names = HostNames::new(&[(HOST_RESOLVED_NAME, std::net::Ipv4Addr::LOCALHOST.into())]);
+    match sandbox_available_under(&names, Path::new(env!("CARGO_BIN_EXE_ah"))).await {
+        Ok(()) => Some(names),
+        Err(reason) => {
+            let reason = format!(
+                "the local sandbox cannot start under a private name service on this host \
+                 ({reason})"
+            );
+            let test = ci_skip_tracker::current_test_name();
+            println!("SKIPPED {test}: {reason}");
+            ci_skip_tracker::record_skipped_test(&test, &reason);
+            None
+        }
+    }
+}
+
+/// FC8, decision Q93: the real Claude Code, launched the default way (`ah
+/// claude`, in the Linux namespace sandbox) in remote mode, on a proxy the
+/// device knows by a name only this host's name service resolves. Before
+/// Q93 the relay, inside the sandbox, could not reach the proxy and answered
+/// Claude Code `502` (`ERR_PROXY_TUNNEL`, or with Claude Code 2.1.272 `API
+/// Error: 502 the remote LLM proxy could not be reached`); `--no-sandbox`
+/// worked.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_claude_code_runs_in_the_default_sandbox_on_a_proxy_named_by_this_hosts_name_service()
+ {
+    let Some((claude, version)) = real_claude() else {
+        return;
+    };
+    let Some(names) = sandbox_host_names().await else {
+        return;
+    };
+    let run = "claude-sandboxed";
+    let mut log = TestLog::new("e2e_real_claude_code_runs_in_the_default_sandbox");
+    log.line(format!("claude: {} ({version})", claude.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let backend =
+        CloudCodeBackend::start_for(work.path(), &mut log, "claude", CLAUDE_ANSWER_TEXT, 8).await;
+    sim.set_anthropic_backend(&backend.url());
+    let proxy = Proxy::start_named(&server, &sim, HOST_RESOLVED_NAME, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let launched = launch_as(
+        &device,
+        "claude",
+        CLAUDE_KEY_ACCOUNT,
+        &claude,
+        run,
+        CLAUDE_HERMETIC_ENV,
+        &[],
+        Some(&names),
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    // Before Q93: `ERR_PROXY_TUNNEL`, or (Claude Code 2.1.272) `API Error: 502
+    // the remote LLM proxy could not be reached`.
+    let output = format!("{}{}", launched.stdout, launched.stderr);
+    log.check(
+        !output.contains("ERR_PROXY_TUNNEL") && !output.contains("proxy could not be reached"),
+        "the relay in the sandbox reached the proxy for Claude Code's requests",
+    );
+    check_claude_turn(&mut log, &sim, &launched, run, 0);
+    let mut found = Vec::new();
+    for file in files_under(&[&device.relay_out, &device.home, &device.ah_home]) {
+        if std::fs::read(&file)
+            .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(CLAUDE_KEY))
+        {
+            found.push(file);
+        }
+    }
+    log.check(
+        found.is_empty()
+            && !launched.stdout.contains(CLAUDE_KEY)
+            && !launched.stderr.contains(CLAUDE_KEY),
+        format!("the proxy host's credential is nowhere on the device: {found:?}"),
+    );
+}
+
+/// FC8, decision Q93: the real agy, launched the default way (`ah agy`, in
+/// the Linux namespace sandbox) in remote mode with the Google login the
+/// proxy serves, on a proxy the device knows by a name only this host's name
+/// service resolves. Before Q93 the relay, inside the sandbox, could not
+/// reach the proxy and answered agy's first Cloud Code call `502`
+/// (`loadCodeAssist: Bad Gateway`); `--no-sandbox` worked.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_agy_runs_in_the_default_sandbox_on_a_proxy_named_by_this_hosts_name_service() {
+    let (agy, version) = match real_agent("AH_AGY_BINARY", "agy") {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real agy CLI is unavailable: {reason}"));
+            return;
+        }
+    };
+    if major_minor(&version).is_none_or(|version| version < (1, 4)) {
+        missing_agent(&format!(
+            "the agy CLI at {} is {version:?}; the Google-login design was observed with agy \
+             1.4.5 (set AH_AGY_BINARY to an agy 1.4 or newer)",
+            agy.display()
+        ));
+        return;
+    }
+    let Some(names) = sandbox_host_names().await else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_agy_runs_in_the_default_sandbox");
+    log.line(format!("agy: {} ({version})", agy.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let backend = CloudCodeBackend::start(work.path(), &mut log).await;
+    sim.set_cloud_code_backend(&backend.url());
+    let proxy = Proxy::start_named(&server, &sim, HOST_RESOLVED_NAME, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    // agy's OAuth client, scanned from the binary under test, as in
+    // `e2e_real_agy_runs_on_a_proxy_google_login_and_its_refresh_never_reaches_google`.
+    let client = ah_agents::antigravity::agy_google_oauth_client_from_binary(&agy)
+        .expect("the agy binary embeds a Google OAuth client secret");
+    sim.set_google_client(&client.client_id, &client.client_secret_candidates);
+    proxy.record_google_oauth_client(AGY_GOOGLE, &client).await;
+    let seam = [("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1")];
+    let launched = launch_as(
+        &device,
+        "agy",
+        AGY_GOOGLE,
+        &agy,
+        "agy-sandboxed",
+        &seam,
+        &[],
+        Some(&names),
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        !launched.stdout.contains("Bad Gateway") && !launched.stderr.contains("Bad Gateway"),
+        "the relay in the sandbox reached the proxy (no `502 Bad Gateway`)",
+    );
+    log.check(
+        launched.status.success() && launched.stdout.contains(AGY_ANSWER_TEXT),
+        format!(
+            "the real agy completed its turn through the proxy from the sandbox ({})",
+            launched.status
+        ),
+    );
+    let requests: Vec<_> = sim
+        .inferences()
+        .into_iter()
+        .filter(|record| record.style == Style::Google)
+        .collect();
+    log.check(
+        requests
+            .iter()
+            .any(|record| record.path.starts_with("/v1internal:") && record.status == 200),
+        "agy's Cloud Code requests reached the simulated Cloud Code",
+    );
 }
 
 // ---------------------------------------------------------------------------

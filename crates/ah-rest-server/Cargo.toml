@@ -462,12 +462,6 @@ tracing-test = "0.2"
 which = "6"
 wiremock = "0.6"
 
-# The file identity (volume serial and file index) by which a cached AHR events
-# writer notices that its file was removed or replaced (`ahr_events::FileIdentity`;
-# Unix uses the device and inode from `stat` instead).
-[target.'cfg(not(unix))'.dependencies]
-same-file = { workspace = true }
-
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, features = ["abi-7-40"] }
 
@@ -492,6 +486,9 @@ windows-sys = { version = "0.60", features = [
   # `GetFileInformationByHandle` for the hard-link count in
   # `durable_session_inspection`. The `std` spelling of that query,
   # `MetadataExt::number_of_links`, is nightly-only (`windows_by_handle`).
+  # `GetFileInformationByHandleEx` (`FileIdInfo`) for the file identity by which
+  # a cached AHR events writer notices that its file was removed or replaced
+  # (`ahr_events::FileIdentity`).
   "Win32_Storage_FileSystem",
   "Win32_System_Threading",
 ] }

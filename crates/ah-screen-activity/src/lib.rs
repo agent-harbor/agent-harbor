@@ -43,8 +43,10 @@ pub const CHANGE_GRID: (u32, u32) = (4, 4);
 
 /// The default change threshold on `1 - SSIM` of the most-changed tile.
 ///
-/// Provisional: the archive's capture cost has not been measured yet
-/// (`specs/Screen-Activity-Archive.md` § "Open Questions", milestone SDS14).
+/// Kept after SDS14 measured the capture cost over a scripted hour
+/// (`specs/Screen-Activity-Archive.md` § "Capture cost (SDS14)", "Default
+/// sampling parameters"): half of the samples above 0.05 fall below it, and
+/// raising it to 0.15 removes only 17 % of the states above it.
 /// It is set below GuiAssert's own segmentation default (0.35) because a
 /// single new line of text, such as a status label appearing under a form,
 /// scores about 0.18 in its tile, and the archive exists to record text.

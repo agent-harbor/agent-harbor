@@ -1711,6 +1711,129 @@ async fn links_resolve_in_either_order() {
     );
 }
 
+/// The bytes of a session's `events.ahr`, empty when it does not exist.
+fn recording_bytes(h: &Harness, session_id: &str) -> Vec<u8> {
+    std::fs::read(events_ahr_path(&h.recordings_dir, session_id)).unwrap_or_default()
+}
+
+/// Create a live session through `POST /api/v1/sessions`, naming `parent` as
+/// its fan-out parent (`parentSessionId`), as every live creation route
+/// registers one.
+async fn live_child_of(h: &Harness, auth: &Auth, parent: &str) -> String {
+    let response = auth
+        .apply(h.client.post(format!("{}/api/v1/sessions", h.base_url)))
+        .json(&json!({"prompt": "a live sub-session", "parentSessionId": parent}))
+        .send()
+        .await
+        .expect("create session request");
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "create session: {status} {body}");
+    str_of(&body, "session_id").to_string()
+}
+
+/// No sub-agent's events are projected into an imported session's recording
+/// (Fleet-Session-Archive.md §3, "Sub-agents and forks"): the recording is
+/// the conversion of its native file alone, numbered and stored by its
+/// uploads under the recording generation, and a server-written `SubAgent`
+/// frame would take a sequence number the next upload needs and move the
+/// high-water mark past frames that were never uploaded.
+///
+/// * An imported sub-agent linked to its imported parent uploads its own
+///   recording, and the parent's `events.ahr` stays byte-identical, with the
+///   same high-water mark.
+/// * A live session naming the imported session as its parent
+///   (`parentSessionId`, which registers the fan-out) uploads events, and
+///   the imported parent's recording is again byte-identical.
+/// * A live session naming a live parent still projects into it: the
+///   parent's recording gains the wrapped `SubAgent` event.
+#[tokio::test(flavor = "multi_thread")]
+async fn sub_agent_events_are_never_projected_into_an_imported_recording() {
+    let mut log = TestLog::new("no-projection-into-imported");
+    let h = spawn_server(DeploymentMode::SingleUser).await;
+    let imp = Importer::single_user();
+    let owner = Auth::ApiKey(OWNER_KEY);
+
+    // The imported parent: uploaded and finalized.
+    let (parent, _) = uploaded_session(&h, &imp, "parent").await;
+    let (status, ack) = append(&h, &imp.auth, &parent, 1, "parent", 3, 3).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(3))
+    );
+    assert_eq!(finalize(&h, &imp.auth, &parent, 1, 3).await, StatusCode::OK);
+    let parent_bytes = recording_bytes(&h, &parent);
+    assert!(!parent_bytes.is_empty(), "the parent's recording exists");
+
+    // An imported sub-agent, linked to it, uploads its own recording.
+    let native = Native::lines(&[r#"{"type":"user"}"#]);
+    let mut body = native.body("agent-a1", 1);
+    body["parent_native_session_id"] = json!("parent");
+    body["parent_relation"] = json!("sub_agent");
+    let (status, child) = imp.register(&h, body).await;
+    log.record(format!("imported child: {status} {child}"));
+    assert_eq!(status, StatusCode::OK, "{child}");
+    let child = str_of(&child, "session_id").to_string();
+    assert_eq!(
+        ah_local_db::SpawnParentage::decode(
+            session_row(&h, &imp.org, &child).await.parent_session_ids.as_deref()
+        )
+        .ids(),
+        std::slice::from_ref(&parent),
+        "the sub-agent is linked to its parent"
+    );
+    let (status, ack) = append(&h, &imp.auth, &child, 1, "child", 1, 4).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(4))
+    );
+    assert_eq!(finalize(&h, &imp.auth, &child, 1, 4).await, StatusCode::OK);
+    assert_eq!(recorded(&h, &child), messages("child", 1, 4));
+    assert!(
+        recording_bytes(&h, &parent) == parent_bytes,
+        "an imported sub-agent's upload changed its imported parent's recording"
+    );
+    assert_eq!(acknowledged(&h, &parent).await, Some(3));
+
+    // A live session naming the imported session as its fan-out parent.
+    let live_child = live_child_of(&h, &owner, &parent).await;
+    let (status, ack) = append_request(&h, &owner, &live_child, None, "live", 1, 2).await;
+    log.record(format!("live child of the imported parent: {status} {ack}"));
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(2))
+    );
+    assert!(
+        recording_bytes(&h, &parent) == parent_bytes,
+        "a live sub-session's events were projected into an imported recording: {:?}",
+        recorded(&h, &parent)
+    );
+    assert_eq!(acknowledged(&h, &parent).await, Some(3));
+    let mut expected = messages("old", 1, 2);
+    expected.extend(messages("parent", 3, 3));
+    assert_eq!(recorded(&h, &parent), expected);
+
+    // A live parent still receives its live sub-session's events.
+    ah_local_db::test_insert_minimal_session_row(h.db.pool(), "live-parent", &default_org())
+        .await
+        .expect("live parent");
+    let live_parent_child = live_child_of(&h, &owner, "live-parent").await;
+    let (status, _) = append_request(&h, &owner, &live_parent_child, None, "projected", 1, 1).await;
+    assert_eq!(status, StatusCode::OK);
+    let path = events_ahr_path(&h.recordings_dir, "live-parent");
+    let projected = reconstruct_session_events(&path).expect("the live parent's recording");
+    log.record(format!("live parent: {projected:?}"));
+    assert!(
+        projected.iter().any(|event| matches!(
+            event,
+            SessionEvent::SubAgent(sub_agent)
+                if sub_agent.sub_agent_id == live_parent_child.as_bytes()
+                    && sub_agent.parent_session_id == b"live-parent"
+        )),
+        "a live parent receives its sub-session's events: {projected:?}"
+    );
+}
+
 // =============================================================================
 // PostgreSQL
 // =============================================================================

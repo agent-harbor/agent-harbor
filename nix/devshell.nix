@@ -119,9 +119,26 @@
       # entry would silently undo the managed hook set, and prek would run
       # twice per commit (once directly, once through the moved dispatcher).
       # With the dispatcher present, only prepare the hook environments.
+      #
+      # Otherwise `scripts/install-git-hooks.sh` installs prek's shims wrapped
+      # so that a hook run outside the dev shell (a terminal without direnv,
+      # an IDE) re-enters it: every hook is `language: system` and needs this
+      # shell's PATH. The script handles the dispatcher case itself; the bare
+      # `prek` branches below are for checkouts that predate it (and for the
+      # platform submodule, which has its own hook configuration).
+      #
+      # A hook that re-entered the shell sets AH_GIT_HOOK_IN_DEV_SHELL. Hooks
+      # are not reinstalled from inside a running hook: git is mid-commit or
+      # mid-push, and the wrapper being run is one of the files written.
       prekHookInstaller = ''
         ah_install_prek_hooks() {
-          local hook
+          local hook top
+          [ -z "''${AH_GIT_HOOK_IN_DEV_SHELL:-}" ] || return 0
+          top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+          if [ -n "$top" ] && [ -x "$top/scripts/install-git-hooks.sh" ]; then
+            "$top/scripts/install-git-hooks.sh" --install-hooks >/dev/null 2>&1 || true
+            return 0
+          fi
           hook="$(git rev-parse --git-path hooks/pre-commit 2>/dev/null || true)"
           if [ -n "$hook" ] && grep -q 'reprobuild hook dispatcher' "$hook" 2>/dev/null; then
             prek prepare-hooks >/dev/null 2>&1 || true

@@ -1350,19 +1350,19 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// Decide on an upstream fault answer before anything of it reaches the
     /// agent: replay the request (after a wait, with headers looked up
     /// again through [`UpstreamRequestHooks::rewrite_upstream_headers`]) or
-    /// pass the answer on. `body` is the answer's whole body; `attempt`
-    /// counts the replays of this request so far and `held` their waits.
-    /// The remote proxy's runtime switching and wait-out decide here
-    /// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Runtime switching
-    /// and wait-out).
+    /// pass the answer on. `body` is the answer's whole body; `history` is
+    /// what this request's earlier attempts did, and the hooks note in it
+    /// what they must remember across them (the remote proxy: the accounts
+    /// that answered a fault). The remote proxy's runtime switching and
+    /// wait-out decide here (`specs/Remote-LLM-Proxy-Account-Selection.md`
+    /// § Runtime switching and wait-out, decision Q94).
     fn replay_decision<'a>(
         &'a self,
         _origin_host: &'a str,
         _status: u16,
         _headers: &'a [(String, String)],
         _body: &'a [u8],
-        _attempt: u32,
-        _held: std::time::Duration,
+        _history: &'a mut ReplayHistory,
     ) -> futures::future::BoxFuture<'a, ReplayDecision> {
         Box::pin(async { ReplayDecision::PassOn })
     }
@@ -1371,16 +1371,74 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     fn record_exchange(&self, capture: &MitmCapture);
 }
 
+/// What one request's attempts so far did, for
+/// [`UpstreamRequestHooks::replay_decision`]. One per request: concurrent
+/// requests of a connection each have their own.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ReplayHistory {
+    /// Replays sent so far (each one an upstream attempt after the first).
+    pub(crate) replays: u32,
+    /// The waits before them, in total.
+    pub(crate) held: std::time::Duration,
+    /// What the hooks noted about the attempts, each once, in order. The
+    /// remote proxy notes the account each fault came from, so that one
+    /// request tries every account at most once (decision Q94).
+    pub(crate) tried: Vec<String>,
+}
+
+impl ReplayHistory {
+    /// Note `key`, unless it is noted already.
+    pub(crate) fn note(&mut self, key: &str) {
+        if !self.tried.iter().any(|tried| tried == key) {
+            self.tried.push(key.to_string());
+        }
+    }
+}
+
 /// What [`UpstreamRequestHooks::replay_decision`] decided.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ReplayDecision {
     /// Pass the upstream answer on to the agent.
     PassOn,
+    /// Pass the upstream answer on, changed as the [`PassOnRewrite`] says:
+    /// the remote proxy's `429` when every account it may use is limited
+    /// names the earliest of their resets, not only the reset of the account
+    /// that answered last (decision Q94).
+    PassOnRewritten(PassOnRewrite),
     /// Send the request again after `after`.
     Replay {
         /// How long to wait first.
         after: std::time::Duration,
     },
+}
+
+/// The changes [`ReplayDecision::PassOnRewritten`] makes to an upstream
+/// answer before it is passed on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PassOnRewrite {
+    /// Headers set on the answer, each replacing every header of its name.
+    pub(crate) headers: Vec<(HeaderName, HeaderValue)>,
+    /// The answer's new body, when it changes. The agent's framing is not
+    /// affected: an upstream `content-length` is never forwarded
+    /// (`should_forward_response_header`).
+    pub(crate) body: Option<Vec<u8>>,
+}
+
+impl PassOnRewrite {
+    /// `response` with the rewrite applied.
+    fn apply(self, mut response: reqwest::Response) -> reqwest::Response {
+        for (name, value) in self.headers {
+            response.headers_mut().insert(name, value);
+        }
+        let Some(body) = self.body else {
+            return response;
+        };
+        let mut rebuilt = http::Response::new(reqwest::Body::from(body));
+        *rebuilt.status_mut() = response.status();
+        *rebuilt.version_mut() = response.version();
+        *rebuilt.headers_mut() = response.headers().clone();
+        reqwest::Response::from(rebuilt)
+    }
 }
 
 /// Largest fault body read before [`UpstreamRequestHooks::replay_decision`];
@@ -1415,8 +1473,7 @@ async fn send_upstream_with_replays(
     what: &'static str,
 ) -> Result<UpstreamSend> {
     let mut current = first;
-    let mut attempt: u32 = 0;
-    let mut held = std::time::Duration::ZERO;
+    let mut history = ReplayHistory::default();
     loop {
         let ((forwarded_headers, active_credential), credential_generation) = current;
         let mut builder = upstream_request_builder(
@@ -1450,26 +1507,40 @@ async fn send_upstream_with_replays(
                 active_credential,
             });
         }
+        // The whole fault body is read before the decision, so nothing of an
+        // answer that is replayed ever reaches the agent; an answer that is
+        // not a fault (a streaming `200`) never gets here.
         let (response, body) = buffer_fault_body(response).await?;
         let decision = match &body {
             Some(body) => {
                 hooks
-                    .replay_decision(origin_host, status, &answer_headers, body, attempt, held)
+                    .replay_decision(origin_host, status, &answer_headers, body, &mut history)
                     .await
             }
             None => ReplayDecision::PassOn,
         };
-        let ReplayDecision::Replay { after } = decision else {
-            return Ok(UpstreamSend::Response {
-                response,
-                forwarded_headers,
-                active_credential,
-            });
+        let after = match decision {
+            ReplayDecision::Replay { after } => after,
+            ReplayDecision::PassOn => {
+                return Ok(UpstreamSend::Response {
+                    response,
+                    forwarded_headers,
+                    active_credential,
+                });
+            }
+            ReplayDecision::PassOnRewritten(rewrite) => {
+                let response = rewrite.apply(response);
+                return Ok(UpstreamSend::Response {
+                    response,
+                    forwarded_headers,
+                    active_credential,
+                });
+            }
         };
         drop(response);
         tokio::time::sleep(after).await;
-        held = held.saturating_add(after);
-        attempt += 1;
+        history.held = history.held.saturating_add(after);
+        history.replays = history.replays.saturating_add(1);
         current = match forwarded_request_headers(context, origin_host, agent_headers).await {
             Ok(rewritten) => rewritten,
             Err(refusal) => return Ok(UpstreamSend::Refused(refusal)),

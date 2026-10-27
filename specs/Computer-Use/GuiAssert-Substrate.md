@@ -397,7 +397,10 @@ consume them through the binding, in `crates/ah-screen-activity`:
   against the last keyframe, exceeds the threshold (the rule `vision-segment`
   applies between frames). A first frame and a frame whose size differs from
   the keyframe's are new states without a comparison. The default threshold is
-  0.1, provisional until the archive's capture cost is measured; a recording
+  0.1, kept after SDS14 measured the archive's capture cost
+  ([Screen-Activity-Archive.md § Capture cost](../Screen-Activity-Archive.md#capture-cost-sds14)),
+  which also found that `guiassert serve` keeps memory per request, so a
+  capture loop restarts it after a bounded number of requests; a recording
   is split under the same threshold with `vision-segment` (`segment_states`).
 - **Pixel window detection** (`detect_windows`): `vision-windows`, with its
   image-pixel boxes mapped to desktop coordinates through the capture's

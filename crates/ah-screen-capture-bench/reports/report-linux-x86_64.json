@@ -1,0 +1,399 @@
+{
+  "format": "ah-screen-capture-bench/report/1",
+  "generated_at": "2026-10-26T15:03:01Z",
+  "platform": {
+    "os": "linux",
+    "arch": "x86_64",
+    "kernel": "6.18.55",
+    "cpu_model": "13th Gen Intel(R) Core(TM) i9-13900K",
+    "logical_cpus": 32,
+    "memory_mib": 64000,
+    "gpus": [
+      "0x8086:0xa780 (i915)"
+    ],
+    "battery": {
+      "state": "absent"
+    },
+    "session": "GuiAssert headless session, linux-xvfb backend (Xvfb, private D-Bus and AT-SPI buses)",
+    "guiassert_version": "0.1.0"
+  },
+  "fixture": {
+    "script": "agent-desktop-hour",
+    "script_duration_s": 3600,
+    "timeline_digest": "273d1288db013ebb231f993dd6848879a87458f66ae6273f74d420bc83b13449",
+    "measured_duration_s": 3600.0,
+    "extrapolation_factor": 1.0,
+    "events": 911,
+    "display": [
+      1280,
+      800
+    ]
+  },
+  "parameters": {
+    "sample_interval_ms": 1000,
+    "ssim_threshold": 0.1,
+    "change_grid": [
+      4,
+      4
+    ],
+    "keyframe_interval_ms": 300000,
+    "diff_block_px": 32,
+    "a11y_full_interval_ms": 300000,
+    "video_fps": 2.0,
+    "video_software": "libx264 -preset veryfast -crf 30 (GOP 60 s)",
+    "video_hardware": "h264_vaapi -qp 30 on /dev/dri/renderD128 (GOP 60 s)",
+    "guiassert_transport": "serve",
+    "serve_max_requests": 20
+  },
+  "baseline": {
+    "cpu_s": 24.53,
+    "mean_pss_mib": 69.94312175852673,
+    "peak_pss_mib": 151.392578125
+  },
+  "pipelines": [
+    {
+      "name": "a11y",
+      "description": "Accessibility snapshots on change: the focused window's tree (GuiAssert `tree --focused`, AT-SPI) polled every sample interval, reduced to roles, names, text and bounds, stored as a full snapshot or a delta when it changed (JSON + zstd).",
+      "status": "measured",
+      "pipeline_cpu_s": 121.574847,
+      "pipeline_cpu_sampled_s": 121.54,
+      "session_cpu_s": 127.28,
+      "session_overhead_cpu_s": 102.75,
+      "cpu_s_per_hour": 224.324847,
+      "mean_core_percent": 6.23124575,
+      "mean_pss_mib": 41.20991510905503,
+      "peak_pss_mib": 78.1806640625,
+      "gpu": {
+        "use": "not-used"
+      },
+      "battery": {
+        "battery": "not-applicable",
+        "reason": "this host has no battery"
+      },
+      "bytes": 561932,
+      "bytes_per_hour": 561932.0,
+      "entries": 916,
+      "entries_per_hour": 916.0,
+      "keyframes": 11,
+      "diffs": 905,
+      "samples": 3600,
+      "overruns": 0,
+      "serve_restarts": 179,
+      "errors": 0,
+      "first_error": null,
+      "latency_ms": {
+        "store": {
+          "count": 916,
+          "mean_ms": 0.2584153329694321,
+          "p50_ms": 0.191012,
+          "p95_ms": 0.430303,
+          "max_ms": 7.231863
+        },
+        "tree": {
+          "count": 3600,
+          "mean_ms": 43.90184536527778,
+          "p50_ms": 32.924628,
+          "p95_ms": 86.358715,
+          "max_ms": 189.10587
+        }
+      },
+      "threshold_sweep": [],
+      "replay": {
+        "events": 911,
+        "applied": 911,
+        "max_lateness_ms": 3.751220703125,
+        "mean_lateness_ms": 0.1446290670451427
+      }
+    },
+    {
+      "name": "ssim",
+      "description": "SSIM-gated keyframes plus diffs: a screenshot every sample interval (GuiAssert `screenshot`), compared with the last state through `vision-compare --tiles 4x4` (ah-screen-activity ChangeDetector); a new state is stored as a PNG keyframe or as a PNG atlas of the changed 32-px blocks against the last keyframe.",
+      "status": "measured",
+      "pipeline_cpu_s": 639.5674569999999,
+      "pipeline_cpu_sampled_s": 639.33,
+      "session_cpu_s": 30.35,
+      "session_overhead_cpu_s": 5.82,
+      "cpu_s_per_hour": 645.3874569999999,
+      "mean_core_percent": 17.92742936111111,
+      "mean_pss_mib": 153.28022864612825,
+      "peak_pss_mib": 300.8173828125,
+      "gpu": {
+        "use": "not-used"
+      },
+      "battery": {
+        "battery": "not-applicable",
+        "reason": "this host has no battery"
+      },
+      "bytes": 37692845,
+      "bytes_per_hour": 37692845.0,
+      "entries": 631,
+      "entries_per_hour": 631.0,
+      "keyframes": 12,
+      "diffs": 619,
+      "samples": 3600,
+      "overruns": 0,
+      "serve_restarts": 359,
+      "errors": 0,
+      "first_error": null,
+      "latency_ms": {
+        "screenshot": {
+          "count": 3600,
+          "mean_ms": 118.25109510027785,
+          "p50_ms": 112.425294,
+          "p95_ms": 157.24412700000002,
+          "max_ms": 345.415211
+        },
+        "store": {
+          "count": 631,
+          "mean_ms": 8.835053587955628,
+          "p50_ms": 6.554331,
+          "p95_ms": 23.918832,
+          "max_ms": 40.387621
+        },
+        "vision-compare": {
+          "count": 3599,
+          "mean_ms": 64.01832041511527,
+          "p50_ms": 62.095685,
+          "p95_ms": 87.11825900000001,
+          "max_ms": 218.502835
+        }
+      },
+      "threshold_sweep": [
+        {
+          "threshold": 0.02,
+          "samples_above": 1552
+        },
+        {
+          "threshold": 0.05,
+          "samples_above": 1255
+        },
+        {
+          "threshold": 0.1,
+          "samples_above": 630
+        },
+        {
+          "threshold": 0.15,
+          "samples_above": 521
+        },
+        {
+          "threshold": 0.2,
+          "samples_above": 505
+        },
+        {
+          "threshold": 0.3,
+          "samples_above": 485
+        }
+      ],
+      "replay": {
+        "events": 911,
+        "applied": 911,
+        "max_lateness_ms": 99.5830078125,
+        "mean_lateness_ms": 2.3490088051420144
+      }
+    },
+    {
+      "name": "video",
+      "description": "Continuous video, software encoder: the session's display encoded continuously by ffmpeg (H.264, libx264).",
+      "status": "measured",
+      "pipeline_cpu_s": 67.71682499999997,
+      "pipeline_cpu_sampled_s": 67.69,
+      "session_cpu_s": 28.61,
+      "session_overhead_cpu_s": 4.079999999999998,
+      "cpu_s_per_hour": 71.79682499999997,
+      "mean_core_percent": 1.9943562499999992,
+      "mean_pss_mib": 373.5587488038701,
+      "peak_pss_mib": 382.5869140625,
+      "gpu": {
+        "use": "not-used"
+      },
+      "battery": {
+        "battery": "not-applicable",
+        "reason": "this host has no battery"
+      },
+      "bytes": 22683754,
+      "bytes_per_hour": 22683754.0,
+      "entries": null,
+      "entries_per_hour": null,
+      "keyframes": null,
+      "diffs": null,
+      "samples": null,
+      "overruns": null,
+      "serve_restarts": 0,
+      "errors": 0,
+      "first_error": null,
+      "latency_ms": {},
+      "threshold_sweep": [],
+      "replay": {
+        "events": 911,
+        "applied": 911,
+        "max_lateness_ms": 99.010009765625,
+        "mean_lateness_ms": 2.33584102291438
+      }
+    },
+    {
+      "name": "video-hw",
+      "description": "Continuous video, hardware encoder: as `video`, encoded on the GPU (VAAPI H.264 on Linux).",
+      "status": "measured",
+      "pipeline_cpu_s": 41.67035899999996,
+      "pipeline_cpu_sampled_s": 41.63,
+      "session_cpu_s": 30.2,
+      "session_overhead_cpu_s": 5.669999999999998,
+      "cpu_s_per_hour": 47.340358999999964,
+      "mean_core_percent": 1.3150099722222213,
+      "mean_pss_mib": 62.74886700999361,
+      "peak_pss_mib": 73.7978515625,
+      "gpu": {
+        "use": "used",
+        "busy_s_per_hour": {
+          "copy": 0.0,
+          "render": 11.850834268,
+          "video": 7.427002284,
+          "video-enhance": 0.0
+        }
+      },
+      "battery": {
+        "battery": "not-applicable",
+        "reason": "this host has no battery"
+      },
+      "bytes": 10372220,
+      "bytes_per_hour": 10372220.0,
+      "entries": null,
+      "entries_per_hour": null,
+      "keyframes": null,
+      "diffs": null,
+      "samples": null,
+      "overruns": null,
+      "serve_restarts": 0,
+      "errors": 0,
+      "first_error": null,
+      "latency_ms": {},
+      "threshold_sweep": [],
+      "replay": {
+        "events": 911,
+        "applied": 911,
+        "max_lateness_ms": 99.368896484375,
+        "mean_lateness_ms": 2.3169912763275247
+      }
+    }
+  ],
+  "transport": [
+    {
+      "transport": "cli",
+      "verb": "version",
+      "calls": 50,
+      "wall_ms": {
+        "count": 50,
+        "mean_ms": 43.026270780000004,
+        "p50_ms": 45.936777,
+        "p95_ms": 46.623403,
+        "max_ms": 56.008753
+      },
+      "cpu_ms_per_call": 39.21391999999969,
+      "serve_rss_growth_mib_per_call": null
+    },
+    {
+      "transport": "cli",
+      "verb": "tree",
+      "calls": 50,
+      "wall_ms": {
+        "count": 50,
+        "mean_ms": 65.6335993,
+        "p50_ms": 66.191058,
+        "p95_ms": 76.168454,
+        "max_ms": 76.284447
+      },
+      "cpu_ms_per_call": 52.61600000000044,
+      "serve_rss_growth_mib_per_call": null
+    },
+    {
+      "transport": "cli",
+      "verb": "screenshot",
+      "calls": 50,
+      "wall_ms": {
+        "count": 50,
+        "mean_ms": 136.48901355999996,
+        "p50_ms": 136.997102,
+        "p95_ms": 147.46889199999998,
+        "max_ms": 148.089388
+      },
+      "cpu_ms_per_call": 125.22674000000052,
+      "serve_rss_growth_mib_per_call": null
+    },
+    {
+      "transport": "cli",
+      "verb": "vision-compare",
+      "calls": 50,
+      "wall_ms": {
+        "count": 50,
+        "mean_ms": 93.48320202000002,
+        "p50_ms": 96.308485,
+        "p95_ms": 106.53814,
+        "max_ms": 106.885104
+      },
+      "cpu_ms_per_call": 89.56102000000101,
+      "serve_rss_growth_mib_per_call": null
+    },
+    {
+      "transport": "serve",
+      "verb": "version",
+      "calls": 50,
+      "wall_ms": {
+        "count": 50,
+        "mean_ms": 5.59821108,
+        "p50_ms": 4.608014,
+        "p95_ms": 4.716597999999999,
+        "max_ms": 54.015721
+      },
+      "cpu_ms_per_call": 1.9763800000009724,
+      "serve_rss_growth_mib_per_call": 1.336495535714286
+    },
+    {
+      "transport": "serve",
+      "verb": "tree",
+      "calls": 50,
+      "wall_ms": {
+        "count": 50,
+        "mean_ms": 26.492025319999996,
+        "p50_ms": 26.956648,
+        "p95_ms": 29.326048,
+        "max_ms": 60.35762
+      },
+      "cpu_ms_per_call": 17.275759999997717,
+      "serve_rss_growth_mib_per_call": 3.3143335459183674
+    },
+    {
+      "transport": "serve",
+      "verb": "screenshot",
+      "calls": 50,
+      "wall_ms": {
+        "count": 50,
+        "mean_ms": 112.32771918000002,
+        "p50_ms": 111.442167,
+        "p95_ms": 134.351838,
+        "max_ms": 138.00851
+      },
+      "cpu_ms_per_call": 104.17741999999862,
+      "serve_rss_growth_mib_per_call": 11.067123724489797
+    },
+    {
+      "transport": "serve",
+      "verb": "vision-compare",
+      "calls": 50,
+      "wall_ms": {
+        "count": 50,
+        "mean_ms": 55.23192052000001,
+        "p50_ms": 53.70281,
+        "p95_ms": 61.917765,
+        "max_ms": 101.810341
+      },
+      "cpu_ms_per_call": 53.001260000003185,
+      "serve_rss_growth_mib_per_call": 12.11407844387755
+    }
+  ],
+  "notes": [
+    "Each pipeline ran alone in a fresh GuiAssert headless session (its own Xvfb display, D-Bus and AT-SPI buses, window manager and fixture app), after a baseline run of the same replay with no capture.",
+    "Pipeline CPU is getrusage(RUSAGE_CHILDREN) of the reaped worker (it includes its guiassert serve and ffmpeg children, and their start-up before the replay); session-side CPU is /proc utime+stime+cutime+cstime of the session's process trees between the replay's start and end; the overhead column is that minus the baseline's, so it is noisy near zero.",
+    "Memory is the sum of PSS (smaps_rollup) over the worker's process tree, sampled once a second. GPU is the DRM fdinfo engine time of the worker's process tree (drm-usage-stats); 'not used' means no process of the pipeline had a GPU client with engine time.",
+    "Bytes are the stored records before encryption (archive file with 4-byte framing per entry) or the video file."
+  ]
+}

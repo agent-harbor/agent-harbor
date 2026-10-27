@@ -83,6 +83,13 @@ pub struct RemoteLlmProxyLaunch {
     /// The account the proxy bound the capture session this launch opened
     /// to, with why (`selection_reason`).
     selected: Option<(String, Option<String>)>,
+    /// The route to the proxy from inside the Linux namespace sandbox,
+    /// resolved once, on this host, when the relay command is prepared
+    /// ([`RemoteLlmProxyLaunch::resolve_linux_sandbox_route`]), so the relay's
+    /// `--remote-proxy-dial` and the sandbox's allowlist name the same
+    /// address.
+    #[cfg(target_os = "linux")]
+    linux_sandbox_route: std::sync::OnceLock<LinuxSandboxRoute>,
 }
 
 impl RemoteLlmProxyLaunch {
@@ -165,11 +172,27 @@ fn announce_direct_launch(note: &str) {
 /// nothing else of the agent's LLM traffic, and a proxy on this host's
 /// loopback is reached the way the sandbox reaches any host-loopback LLM
 /// endpoint, at the slirp gateway for that one port.
+///
+/// A proxy named by a host name is dialled at the address **this host**
+/// resolves the name to (decision Q93). The sandbox resolves names only
+/// through its filtering resolver and slirp's DNS forwarder, which see
+/// neither what this host's name service resolves by other means (mDNS
+/// `.local` names, `/etc/hosts` through `nscd`) nor admit an address the
+/// relay learns any other way: the relay's connection was dropped or never
+/// made, and it answered every agent request `502 Bad Gateway`.
+///
+/// The address is admitted for the proxy's port only
+/// ([`LinuxSandboxRoute::egress_port_restrictions`]): the proxy host's other
+/// services stay out of the sandbox's reach. The sandbox's slirp uplink
+/// carries IPv4 only, so a proxy reachable only over IPv6 has no route.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxSandboxRoute {
     /// The hosts (or IP literals) the deny-by-default egress allowlist must
-    /// admit for the agent's LLM traffic: the proxy only.
+    /// admit for the agent's LLM traffic: the proxy only. For a proxy named
+    /// by a host name, the address the relay dials and the name itself; the
+    /// name keeps the sandbox on its filtering resolver, so admitting the
+    /// proxy does not open the sandbox's DNS to every name.
     pub egress_hosts: Vec<String>,
     /// The host-loopback ports the sandbox may reach at
     /// [`sandbox_core::SLIRP_HOST_ADDR`]: the proxy's, when it listens on
@@ -179,42 +202,164 @@ pub struct LinuxSandboxRoute {
     /// (`--remote-proxy-dial`); the TLS handshake still verifies the URL's
     /// host.
     pub dial: Option<std::net::SocketAddr>,
+    /// The proxy's address and port, when it is reached through the egress
+    /// allowlist: the allowlist admits an address whole, and the sandbox
+    /// narrows this one to the proxy's port
+    /// (`sandbox_core::Sandbox::with_egress_port_restrictions`).
+    pub egress_port_restrictions: Vec<std::net::SocketAddr>,
 }
 
 impl RemoteLlmProxyLaunch {
-    /// The route to the proxy from inside the Linux namespace sandbox
-    /// ([`LinuxSandboxRoute`]).
+    /// Resolve the route to the proxy from inside the Linux namespace
+    /// sandbox ([`LinuxSandboxRoute`]), once per launch: a proxy named by a
+    /// host name is looked up here, on this host, with this host's name
+    /// service (decision Q93). Fails when the name does not resolve.
     #[cfg(target_os = "linux")]
-    pub fn linux_sandbox_route(&self) -> LinuxSandboxRoute {
-        linux_sandbox_route_for(&self.proxy.url)
+    pub async fn resolve_linux_sandbox_route(&self) -> anyhow::Result<LinuxSandboxRoute> {
+        if let Some(route) = self.linux_sandbox_route.get() {
+            return Ok(route.clone());
+        }
+        let url = &self.proxy.url;
+        let addresses: Vec<std::net::IpAddr> = if names_a_host(url) {
+            tokio::net::lookup_host((url.bare_host(), url.port()))
+                .await
+                .with_context(|| {
+                    format!(
+                        "resolve the remote LLM proxy's host {} on this host, to route the \
+                         sandboxed relay to it",
+                        url.bare_host()
+                    )
+                })?
+                .map(|address| address.ip())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let route = linux_sandbox_route_for(url, &addresses)?;
+        Ok(self.linux_sandbox_route.get_or_init(|| route).clone())
+    }
+
+    /// The route [`RemoteLlmProxyLaunch::resolve_linux_sandbox_route`]
+    /// resolved. A proxy named by an address needs no resolution; one named
+    /// by a host name and not resolved first is an error, never a route the
+    /// sandboxed relay could not use.
+    #[cfg(target_os = "linux")]
+    pub fn linux_sandbox_route(&self) -> anyhow::Result<LinuxSandboxRoute> {
+        match self.linux_sandbox_route.get() {
+            Some(route) => Ok(route.clone()),
+            None => linux_sandbox_route_for(&self.proxy.url, &[]),
+        }
     }
 }
 
-/// [`RemoteLlmProxyLaunch::linux_sandbox_route`] for the proxy at `url`.
-///
-/// A URL naming this host's loopback (`localhost` or a loopback address,
-/// which the sandbox's network namespace has its own copy of) is reached at
-/// the slirp gateway for its one port; any other host through the egress
-/// allowlist, by its own name.
+/// Whether `url` names its host by a name that must be resolved (neither
+/// `localhost` nor an IP literal).
 #[cfg(target_os = "linux")]
-fn linux_sandbox_route_for(url: &ah_config_types::llm_proxy::LlmProxyUrl) -> LinuxSandboxRoute {
+fn names_a_host(url: &ah_config_types::llm_proxy::LlmProxyUrl) -> bool {
     let host = url.bare_host();
-    let on_host_loopback = host.eq_ignore_ascii_case("localhost")
-        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if on_host_loopback {
+    !host.eq_ignore_ascii_case("localhost") && host.parse::<std::net::IpAddr>().is_err()
+}
+
+/// [`RemoteLlmProxyLaunch::resolve_linux_sandbox_route`] for the proxy at
+/// `url`, whose host name this host resolved to `resolved`.
+///
+/// A proxy on this host's loopback (`localhost`, a loopback address, or a
+/// name resolving to one; the sandbox's network namespace has a loopback of
+/// its own) is reached at the slirp gateway for its one port. A proxy named
+/// by an address is reached through the egress allowlist at that address. A
+/// proxy named by a host name is dialled at an IPv4 address it resolved to
+/// (the first the resolver listed), which the allowlist admits together with
+/// the name. Either address is admitted for the proxy's port only. The
+/// sandbox's slirp uplink carries IPv4 only: a proxy at an IPv6 address, or
+/// named by a host name that resolved to IPv6 addresses only, has no route,
+/// and the launch fails saying so rather than with the relay's `502`.
+#[cfg(target_os = "linux")]
+fn linux_sandbox_route_for(
+    url: &ah_config_types::llm_proxy::LlmProxyUrl,
+    resolved: &[std::net::IpAddr],
+) -> anyhow::Result<LinuxSandboxRoute> {
+    let host = url.bare_host();
+    let gateway_route = || {
         let gateway = sandbox_core::SLIRP_HOST_ADDR;
         LinuxSandboxRoute {
             egress_hosts: vec![gateway.to_string()],
             host_loopback_ports: vec![url.port()],
             dial: Some(std::net::SocketAddr::new(gateway.into(), url.port())),
+            egress_port_restrictions: Vec::new(),
         }
-    } else {
-        LinuxSandboxRoute {
+    };
+    let no_ipv6_route = |what: String| {
+        anyhow::anyhow!(
+            "{what}, and the Linux sandbox's network uplink (slirp4netns) carries IPv4 only, \
+             so the sandboxed relay cannot reach the remote LLM proxy; name the proxy by an \
+             IPv4 address or a name with one in `[llm-proxy] url`, or launch with --no-sandbox"
+        )
+    };
+    if !names_a_host(url) {
+        let on_host_loopback = host.eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if on_host_loopback {
+            return Ok(gateway_route());
+        }
+        let address: std::net::IpAddr = host.parse()?;
+        if address.is_ipv6() {
+            return Err(no_ipv6_route(format!(
+                "the remote LLM proxy is at the IPv6 address {address}"
+            )));
+        }
+        return Ok(LinuxSandboxRoute {
             egress_hosts: vec![host.to_string()],
             host_loopback_ports: Vec::new(),
             dial: None,
-        }
+            egress_port_restrictions: vec![std::net::SocketAddr::new(address, url.port())],
+        });
     }
+    if resolved.is_empty() {
+        anyhow::bail!(
+            "the remote LLM proxy's host {host} was not resolved on this host; the sandboxed \
+             relay cannot be routed to it"
+        );
+    }
+    // The first IPv4 address the resolver listed: the one a `--no-sandbox`
+    // launch's IPv4 connection would use. A loopback one (or, without any
+    // IPv4 address, `::1`) is this host's loopback: the gateway route.
+    let Some(address) = resolved.iter().copied().find(std::net::IpAddr::is_ipv4) else {
+        if resolved.iter().any(std::net::IpAddr::is_loopback) {
+            return Ok(gateway_route());
+        }
+        return Err(no_ipv6_route(format!(
+            "the remote LLM proxy's host {host} resolved on this host to IPv6 addresses only"
+        )));
+    };
+    if address.is_loopback() {
+        return Ok(gateway_route());
+    }
+    let dial = std::net::SocketAddr::new(address, url.port());
+    Ok(LinuxSandboxRoute {
+        egress_hosts: vec![address.to_string(), host.to_string()],
+        host_loopback_ports: Vec::new(),
+        dial: Some(dial),
+        egress_port_restrictions: vec![dial],
+    })
+}
+
+/// Why a remote-mode launch cannot run in the macOS Seatbelt sandbox, if it
+/// cannot (decision Q93, macOS): without `--allow-network` the profile
+/// denies all network, `(deny network*)`, the loopback included, so the
+/// relay can neither listen for the agent nor reach the proxy, and Seatbelt
+/// has no per-destination egress allowlist to admit the proxy alone with.
+/// Refusing up front replaces the agent's `502` or tunnel error with what to
+/// do. Platform-independent so it is tested everywhere; only the macOS
+/// launch calls it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn macos_seatbelt_refusal(sandboxed: bool, allow_network: bool) -> Option<String> {
+    (sandboxed && !allow_network).then(|| {
+        "remote mode cannot run in the default macOS sandbox: its Seatbelt profile denies all \
+         network without --allow-network, the loopback the device relay listens on included, \
+         and has no egress allowlist that could admit the remote LLM proxy alone. Launch with \
+         --allow-network (the sandbox then allows all network) or with --no-sandbox"
+            .to_string()
+    })
 }
 
 impl std::fmt::Debug for RemoteLlmProxyLaunch {
@@ -415,6 +560,8 @@ pub fn resolve_for_launch(
         llm_policy: None,
         associated_account: None,
         selected: None,
+        #[cfg(target_os = "linux")]
+        linux_sandbox_route: std::sync::OnceLock::new(),
     }))
 }
 
@@ -798,8 +945,10 @@ pub async fn prepare_recorded_launch(
 /// the relay drains and unlinks it.
 ///
 /// `in_linux_namespace_sandbox` says the relay will run inside the Linux
-/// namespace sandbox with the agent; a proxy on this host's loopback is then
-/// dialled at the sandbox's gateway ([`LinuxSandboxRoute::dial`]).
+/// namespace sandbox with the agent; the relay then dials the proxy where
+/// `RemoteLlmProxyLaunch::resolve_linux_sandbox_route` says: a proxy on this
+/// host's loopback at the sandbox's gateway, one named by a host name at the
+/// address this host resolves it to (`LinuxSandboxRoute::dial`).
 pub async fn prepare_agent_command(
     launch: &RemoteLlmProxyLaunch,
     agent: &dyn AgentExecutor,
@@ -916,8 +1065,13 @@ pub async fn prepare_agent_command(
         } else {
             Vec::new()
         };
+    // Resolved now, on this host, and kept for the sandbox's allowlist
+    // (decision Q93).
     #[cfg(target_os = "linux")]
-    let dial = in_linux_namespace_sandbox.then(|| launch.linux_sandbox_route().dial).flatten();
+    let dial = match in_linux_namespace_sandbox {
+        true => launch.resolve_linux_sandbox_route().await?.dial,
+        false => None,
+    };
     #[cfg(not(target_os = "linux"))]
     let dial = {
         let _ = in_linux_namespace_sandbox;
@@ -2175,13 +2329,22 @@ mod tests {
     #[serial_test::parallel(env)]
     fn linux_sandbox_route_admits_only_the_proxy() {
         use ah_config_types::llm_proxy::LlmProxyUrl;
-        let remote = LlmProxyUrl::parse("https://proxy.example.com:18443").expect("url");
+        let gateway_route = LinuxSandboxRoute {
+            egress_hosts: vec!["10.0.2.2".to_string()],
+            host_loopback_ports: vec![18443],
+            dial: Some("10.0.2.2:18443".parse().expect("addr")),
+            egress_port_restrictions: Vec::new(),
+        };
+        // An address is reached at that address, for the proxy's port only;
+        // nothing is resolved.
+        let literal = LlmProxyUrl::parse("https://192.0.2.10:18443").expect("url");
         assert_eq!(
-            linux_sandbox_route_for(&remote),
+            linux_sandbox_route_for(&literal, &[]).expect("route"),
             LinuxSandboxRoute {
-                egress_hosts: vec!["proxy.example.com".to_string()],
+                egress_hosts: vec!["192.0.2.10".to_string()],
                 host_loopback_ports: Vec::new(),
                 dial: None,
+                egress_port_restrictions: vec!["192.0.2.10:18443".parse().expect("addr")],
             }
         );
         for local in [
@@ -2191,15 +2354,95 @@ mod tests {
         ] {
             let url = LlmProxyUrl::parse(local).expect("url");
             assert_eq!(
-                linux_sandbox_route_for(&url),
-                LinuxSandboxRoute {
-                    egress_hosts: vec!["10.0.2.2".to_string()],
-                    host_loopback_ports: vec![18443],
-                    dial: Some("10.0.2.2:18443".parse().expect("addr")),
-                },
+                linux_sandbox_route_for(&url, &[]).expect("route"),
+                gateway_route,
                 "{local}"
             );
         }
+        // The slirp uplink carries IPv4 only: an IPv6 proxy has no route, and
+        // the launch says so instead of the relay answering `502`.
+        let v6 = LlmProxyUrl::parse("https://[2001:db8::10]:18443").expect("url");
+        let error = linux_sandbox_route_for(&v6, &[]).expect_err("IPv6 has no route");
+        assert!(error.to_string().contains("IPv4 only"), "{error:#}");
+    }
+
+    /// Decision Q93: a proxy named by a host name is dialled at the address
+    /// this host resolved the name to, and the allowlist admits that address
+    /// for the proxy's port only (with the name, which keeps the sandbox on
+    /// its filtering resolver); before Q93 the route named only the host,
+    /// which the sandboxed relay had to resolve itself and could not reach
+    /// (FC8).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn linux_sandbox_route_dials_the_address_this_host_resolved() {
+        use ah_config_types::llm_proxy::LlmProxyUrl;
+        use std::net::IpAddr;
+        let url = LlmProxyUrl::parse("https://proxy-host.test:18443").expect("url");
+        let v4: IpAddr = "192.0.2.10".parse().expect("ip");
+        let other_v4: IpAddr = "198.51.100.7".parse().expect("ip");
+        let v6: IpAddr = "2001:db8::10".parse().expect("ip");
+        let expected = LinuxSandboxRoute {
+            egress_hosts: vec!["192.0.2.10".to_string(), "proxy-host.test".to_string()],
+            host_loopback_ports: Vec::new(),
+            dial: Some("192.0.2.10:18443".parse().expect("addr")),
+            egress_port_restrictions: vec!["192.0.2.10:18443".parse().expect("addr")],
+        };
+        assert_eq!(
+            linux_sandbox_route_for(&url, &[v4]).expect("route"),
+            expected
+        );
+        // One address only, the first IPv4 one the resolver listed, wherever
+        // it listed it: the allowlist never widens to every address of the
+        // name.
+        assert_eq!(
+            linux_sandbox_route_for(&url, &[v6, v4, other_v4]).expect("route"),
+            expected
+        );
+        // IPv6 addresses only: no route through the IPv4-only uplink.
+        let error = linux_sandbox_route_for(&url, &[v6]).expect_err("IPv6 only");
+        assert!(
+            error.to_string().contains("proxy-host.test")
+                && error.to_string().contains("IPv4 only"),
+            "{error:#}"
+        );
+        // A name this host resolves to its own loopback is the gateway route.
+        let gateway_route = LinuxSandboxRoute {
+            egress_hosts: vec!["10.0.2.2".to_string()],
+            host_loopback_ports: vec![18443],
+            dial: Some("10.0.2.2:18443".parse().expect("addr")),
+            egress_port_restrictions: Vec::new(),
+        };
+        for loopback in [
+            vec!["127.0.0.1".parse().expect("ip")],
+            vec![v6, "127.0.0.1".parse().expect("ip")],
+            vec!["::1".parse().expect("ip")],
+        ] {
+            assert_eq!(
+                linux_sandbox_route_for(&url, &loopback).expect("route"),
+                gateway_route,
+                "{loopback:?}"
+            );
+        }
+        // An unresolved name has no route: never the bare name, which the
+        // sandboxed relay could not reach.
+        let error = linux_sandbox_route_for(&url, &[]).expect_err("unresolved");
+        assert!(error.to_string().contains("proxy-host.test"), "{error:#}");
+    }
+
+    /// Decision Q93, macOS: a sandboxed remote launch without
+    /// `--allow-network` is refused naming both ways out; with either, it is
+    /// not.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn macos_seatbelt_refuses_only_a_sandboxed_launch_without_network() {
+        let refusal = macos_seatbelt_refusal(true, false).expect("refused");
+        assert!(
+            refusal.contains("--allow-network") && refusal.contains("--no-sandbox"),
+            "{refusal}"
+        );
+        assert_eq!(macos_seatbelt_refusal(true, true), None);
+        assert_eq!(macos_seatbelt_refusal(false, false), None);
     }
 
     /// RLP-AREQ6 and decision Q34: the capture-session request carries the

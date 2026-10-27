@@ -2354,3 +2354,20 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # shortening it to fit the 30s default would mean mocking the thing under test.
 filter = 'package(ah-cli) & binary(session_forks_itself)'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# SDS14's `just bench-screen-capture` smoke run
+# (`crates/ah-screen-capture-bench/tests/bench_smoke.rs`): the real benchmark
+# binary over a 6-second replay, in five fresh GuiAssert headless sessions
+# (baseline, a11y, ssim, video, video-hw; each a private Xvfb, D-Bus and
+# AT-SPI bus plus the GTK fixture app) and eight transport-probe workers.
+# Measured on 2026-10-26 (32-core Linux host, debug build): 55 s, of which
+# 30 s is the five replays themselves and the rest session start-up and the
+# probes, so the default 60 s kill (30 s x 2) leaves no margin under load.
+# This allows 240 s (60 s x 4), about four times the measured run; `--profile
+# single`, which `just test-guiassert-binding` uses, already allows 600 s.
+# Halving the replay would save about 15 s and still leave little margin
+# under load (the 25 s of session start-up is fixed), and dropping
+# pipelines would remove the coverage the test exists for.
+filter = 'package(=ah-screen-capture-bench) & binary(=bench_smoke)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }

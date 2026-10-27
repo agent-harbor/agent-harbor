@@ -58,7 +58,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -143,8 +142,10 @@ fn env_wrapper(dir: &Path, name: &str, vm_harness: &Path, env: &[(&str, &str)]) 
     }
     script.push_str(&format!("exec '{}' \"$@\"\n", vm_harness.display()));
     let path = dir.join(name);
-    fs::write(&path, script).expect("write wrapper");
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod wrapper");
+    // Written in a forked child, so no descriptor open for writing can be
+    // inherited by a process another test thread spawns, which would make the
+    // wrapper's exec fail with ETXTBSY ("Text file busy").
+    ah_test_process_tree::write_executable(&path, script).expect("write wrapper");
     path
 }
 

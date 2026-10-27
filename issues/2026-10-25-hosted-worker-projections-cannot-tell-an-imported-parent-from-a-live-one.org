@@ -1,0 +1,85 @@
+#+TITLE: Hosted worker projections cannot tell an imported parent from a live one
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor @ f95182f3280 plus the FSA4 review residuals (code reading during the review; not reproduced by a test, no hosted PostgreSQL posture test covers it)
+  :area: crates/ah-rest-server/src/models.rs (=DatabaseSessionStore::without_imported_parents=); crates/ah-rest-server/src/handlers/recording.rs (=imported_session_recording_generation=); crates/ah-rest-server/src/dependencies.rs (=background_session_store=); the hosted posture of =imported_sessions= (=REQUEST_SIGNED_TENANT_TABLES=, crates/ah-migrate/src/lib.rs)
+  :END:
+
+* Observed
+
+  =DatabaseSessionStore::without_imported_parents= drops imported sessions
+  from the parents a sub-session's events are projected into, by calling
+  =imported_session_recording_generation(&self.db, ...)= for each parent.
+  That function returns =Ok(None)= ("not imported") without querying when
+  the database is PostgreSQL and has no signed tenant transaction context:
+
+  #+begin_src rust
+  if db.backend() == DatabaseBackend::Postgres && !db.has_tenant_transaction_context() {
+      return Ok(None);
+  }
+  #+end_src
+
+  On the real hosted platform (=dependencies.rs=, =real_hosted=) the
+  server's =background_session_store= is
+  =session_store.with_shared_runtime_state_background(background_db)=:
+  the worker login (=AH_WORKER_DATABASE_URL=), opened with no tenant
+  transaction context. It is the store of the default task executor and of
+  the delivery projection recovery, and it shares =parent_registry= with the
+  request store. The worker holds no grant on =imported_sessions=, which the
+  migration (=20261024000500_imported_sessions=) gives request SELECT,
+  INSERT and UPDATE only, so a real query would fail. Every projection made
+  through the background store therefore treats an imported parent as live,
+  and a live sub-session naming an imported parent (=parentSessionId=, or
+  =parent_session_ids= in the delivery projection) gets its =SubAgent=
+  events written into the imported recording, which
+  Fleet-Session-Archive.md §3 "Sub-agents and forks" forbids.
+
+  Making the check fail closed there instead (an error when the store
+  cannot read =imported_sessions=) would stop every projection the hosted
+  background store makes, live parents included.
+
+* Expected
+
+  Fleet-Session-Archive.md §3 "Sub-agents and forks": "No sub-agent's
+  events are projected into an imported session's recording." The section
+  records this case as a known gap pointing here.
+
+* Evidence
+
+  Code reading only: =imported_session_recording_generation= in
+  =crates/ah-rest-server/src/handlers/recording.rs= (the early return
+  above); =background_session_store= and =background_db= in
+  =crates/ah-rest-server/src/dependencies.rs= (the worker connection is
+  opened by =Database::connect_existing_postgres= with no
+  =with_tenant_transaction_context=); the =imported_sessions= row of
+  =REQUEST_SIGNED_TENANT_TABLES= in =crates/ah-migrate/src/lib.rs=
+  (=SELECT, INSERT, UPDATE=, request only).
+
+* Suggested direction
+
+  Not specified; a hosted posture decision (Hosted-Tenant-Isolation.md).
+  Proposed options:
+
+  1. Give the hosted delivery worker role a named SELECT policy on
+     =imported_sessions= (=session_id=, =org_id= only), so the background
+     store can run the same lookup in the child's tenant. Cost: one more
+     worker grant on a request-signed table.
+  2. Mark imported sessions on a table the worker already reads (a column
+     of =sessions=, set by the registration in the same transaction).
+     Cost: a migration in both dialects and a second record of the same
+     fact.
+  3. Refuse, at every live creation route, a =parentSessionId= that names an
+     imported session, so no live child is ever linked to one. Cost: it
+     reverses the §3 rule that a live session may name an imported parent,
+     and does not by itself cover =parent_session_ids= written elsewhere.
+
+* Related
+
+  - milestones/2026-10-21-Fleet-Session-Archive.milestones.org, FSA4
+    ("Residuals of the review").
+  - =sub_agent_events_are_never_projected_into_an_imported_recording= in
+    crates/ah-rest-server/tests/session_import_api.rs covers the SQLite
+    stores only.
