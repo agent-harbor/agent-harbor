@@ -33,7 +33,7 @@
 //!
 //! * **Deduplication** ([`AccountLimitStore::record_observation`]): an
 //!   observation whose values equal the latest row's (the same
-//!   `used_percent`, `used`, `limit_value` (AL27) and `status`, and `reset_at_ms` within
+//!   `used_percent`, `used` and `status`, the banked-reset count (AL27), and `reset_at_ms` within
 //!   [`DEDUP_RESET_TOLERANCE_MS`]) still takes the latest row when its key is
 //!   greater, advancing its `observed_at_ms`, but it is appended to history
 //!   only when the window's newest history row is at least
@@ -614,13 +614,19 @@ fn bind_values<'q>(query: AnyQuery<'q>, values: &'q WindowValues) -> AnyQuery<'q
 }
 
 /// Whether `incoming` carries the same values as `current` under the
-/// deduplication rule: equal `used_percent`, `used`, `limit_value` and
-/// `status`, and `reset_at_ms` within [`DEDUP_RESET_TOLERANCE_MS`] (or both
-/// unknown). `limit_value` counts (milestone AL27) because a balance row
-/// (`credits`: a credit balance, the banked-reset count) changes only there:
-/// without it a changed balance read within ten minutes of the last history
-/// row would reach neither the history nor, since the sync worker pushes
-/// history rows, any other device.
+/// deduplication rule: equal `used_percent`, `used` and `status`, and
+/// `reset_at_ms` within [`DEDUP_RESET_TOLERANCE_MS`] (or both unknown); and,
+/// for the banked-reset row only, an equal `limit_value` (milestone AL27).
+///
+/// The banked-reset count changes only in `limit_value`, and rarely (a reset
+/// earned or spent), so a changed count is a new value: it reaches the
+/// history, and the sync worker pushes it to other devices, at once. Every
+/// other `limit_value` is left out on purpose. A credits balance can change
+/// with every response (Codex's `x-codex-credits-balance` header rides each
+/// one, and a pay-as-you-go balance falls with each call), so comparing it
+/// would append one history row per LLM response, which is what this rule
+/// exists to prevent. Such a balance still updates the latest row at once and
+/// reaches history at the ten-minute period.
 pub fn same_window_values(current: &WindowValues, incoming: &WindowValues) -> bool {
     let resets_match = match (current.reset_at_ms, incoming.reset_at_ms) {
         (None, None) => true,
@@ -629,7 +635,8 @@ pub fn same_window_values(current: &WindowValues, incoming: &WindowValues) -> bo
     };
     current.used_percent == incoming.used_percent
         && current.used == incoming.used
-        && current.limit_value == incoming.limit_value
+        && (!ah_account_limits::is_reset_credits_window(current.window_kind, &current.scope)
+            || current.limit_value == incoming.limit_value)
         && current.status == incoming.status
         && resets_match
 }
@@ -2601,17 +2608,33 @@ mod tests {
             &values(None, unknown, None),
             &values(None, unknown, None)
         ));
-        // A balance that changed is a new value (AL27): the banked-reset
-        // count and a credit balance live in `limit_value` alone.
-        let balance = |count: f64| WindowValues {
+        // A changed banked-reset count is a new value (AL27): it lives in
+        // `limit_value` alone.
+        let banked = |count: Option<f64>| WindowValues {
             window_kind: WindowKind::Credits,
             scope: "reset_credits".into(),
-            limit_value: Some(count),
+            limit_value: count,
             unit: Some("resets".into()),
             ..values(None, ok, None)
         };
-        assert!(same_window_values(&balance(3.0), &balance(3.0)));
-        assert!(!same_window_values(&balance(3.0), &balance(2.0)));
-        assert!(!same_window_values(&balance(0.0), &values(None, ok, None)));
+        assert!(same_window_values(&banked(Some(3.0)), &banked(Some(3.0))));
+        assert!(!same_window_values(&banked(Some(3.0)), &banked(Some(2.0))));
+        assert!(!same_window_values(&banked(Some(0.0)), &banked(None)));
+        // A credits balance that moves is not (AL27 review): it may change
+        // with every response, and history keeps it at the period.
+        let balance = |amount: f64| WindowValues {
+            window_kind: WindowKind::Credits,
+            scope: String::new(),
+            limit_value: Some(amount),
+            unit: Some("credits".into()),
+            ..values(None, ok, None)
+        };
+        assert!(same_window_values(&balance(12.5), &balance(12.25)));
+        // Nor is a limit's own size.
+        let sized = |limit: f64| WindowValues {
+            limit_value: Some(limit),
+            ..base.clone()
+        };
+        assert!(same_window_values(&sized(100.0), &sized(200.0)));
     }
 }

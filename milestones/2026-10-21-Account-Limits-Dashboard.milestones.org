@@ -5410,9 +5410,12 @@
       of the body's surface and variant naming the member's path (proxy at
       once; scheduler through =CollectedLimits::member_drifts=, outcome
       =ok=). No variant id added.
-    - *Deduplication counts =limit_value=.* Without it a changed balance (the
-      count, or a credits balance) read within ten minutes of the last
-      history row reached neither the history nor another device.
+    - *Deduplication counts the banked-reset row's =limit_value=.* Without it
+      a changed count read within ten minutes of the last history row
+      reached neither the history nor another device. Only that row's: the
+      review (2026-10-27) bounded the first form, which compared every
+      =limit_value= and so wrote one history row per response for a credits
+      balance that falls with each call (Codex's =x-codex-credits-balance=).
     - *The opt-in is dropped by the request builder.* =CollectorHttp::request=
       skips =x-openai-codex-luna-reserve= in any case from the fixed and the
       account-bound headers; the proxy adds nothing and passes an agent's own
@@ -5448,7 +5451,7 @@
     - [X] Parser (=bodies.rs=): =UsageReading=, =read_usage_reading= (optional members after the variant), =ChatgptResetCredits= / =parse_chatgpt_reset_credits=, =ClaudeLimitResets= / =parse_anthropic_limit_resets=, =RESET_CREDITS_COUNT_MAX=, =CLAUDE_RESET_WINDOWS=; =model.rs= =RESET_CREDITS_SCOPE=, =RESET_CREDITS_UNIT=, =is_reset_credits_window=.
     - [X] Collectors: =CollectedLimits::member_drifts=; the ChatGPT collector reads through =read_usage_reading=; =CODEX_LUNA_RESERVE_HEADER= dropped by =CollectorHttp::request=; the scheduler reports member drifts (=report_member_drift=, =hand_to_breakage=).
     - [X] Proxy (=llm-api-proxy/src/account_limits.rs=): =usage_body_reading=; member drifts reported as =proxy_body= breakage.
-    - [X] Store (=ah-local-db=): =same_window_values= compares =limit_value=. No migration.
+    - [X] Store (=ah-local-db=): =same_window_values= compares =limit_value= for the banked-reset row only. No migration.
     - [X] Contract: =AccountResetCredits= (+ =of=), =AccountLimits.reset_credits=, =RESET_CREDITS_SCOPE= / =RESET_CREDITS_UNIT=; OpenAPI regenerated (=public-repo/api/openapi.json=); TS types (=js-libs/rest-client=).
     - [X] REST/SSE (=handlers/account_limits.rs=): =reset_credits= on the list, one account and the snapshot (and the CLI's offline reading).
     - [X] CLI (=credentials/status.rs=): OTHER note, details line, =--json=, =--watch= recomputation.
@@ -5514,9 +5517,9 @@
       status: passing (PostgreSQL through scripts/with-ephemeral-postgres.sh)
     - test_name: duplicate_values_tolerate_a_minute_of_reset_drift_and_nothing_else
       file: crates/ah-local-db/src/account_limits.rs
-      description: Extended: equal balances deduplicate, a changed =limit_value= (3 to 2, 0 to none) does not.
+      description: Extended: equal banked-reset counts deduplicate, and a changed count (3 to 2, 0 to none) does not. After the review, a moving credits balance (12.5 to 12.25) and a limit's own size (100 to 200) still deduplicate.
       status: passing
-      falsifying_mutation: M4, =limit_value= dropped from =same_window_values= (red).
+      falsifying_mutation: M4, =limit_value= dropped from =same_window_values= (red). R3 (review), =limit_value= compared for every row (red here, and 200 history rows in the store test).
     - test_name: test_al27_reset_credits_are_read_from_the_banked_reset_row_only
       file: crates/ah-rest-api-contract/src/account_limits.rs
       description: =AccountResetCredits::of= reads the =credits= / =reset_credits= row (count, 0 included, next availability, window, as-of, freshness, source, device); =confirmed= for Codex, not for Claude; the wire form round-trips.
@@ -5561,6 +5564,11 @@
       description: (Review fix 2.) The guard's scanner, on invented text. A claim literal after an early =#[cfg(test)]= item, and fragments after a test module, are reported, including a path split across two literals (=concat!=). The test module itself is skipped. An unterminated test module is an error, not a silent skip to the end of the file. The page-control check applies to the browser usage runtime only, and a refusal-list line only in its own file. The earlier scanner stopped at a file's first =#[cfg(test)]=, so it left most of =api_collectors.rs= (every collector after line 859) and of =mitm.rs= unread. It also did not read =ah-credentials= account_limits, the rest of the proxy and daemon, or the browser usage runtime.
       status: passing
       falsifying_mutation: R2a, the earlier truncating scanner restored (red: =left: []=); R2b, =document.body.click()= added to =browser_usage_runtime.js= (red in the workspace scan).
+    - test_name: test_al27_a_changed_banked_reset_count_reaches_history_on_both_backends (review extension)
+      file: crates/ah-local-db/tests/account_limits_store.rs
+      description: (Review fix 3.) The same test on both backends also records 200 readings of a Codex credits balance (scope ="="), each 0.01 lower, two seconds apart. The latest row holds the newest balance, and the history holds one row, not 200.
+      status: passing (PostgreSQL through scripts/with-ephemeral-postgres.sh)
+      falsifying_mutation: R3, =limit_value= compared for every row, as first implemented (red: =left: 200, right: 1=).
     - test_name: cargo nextest run (the AL27 regression set)
       description: The crates this change touches.
       status: passing (2026-10-26) with only known failures: ah-account-limits and ah-rest-api-contract --all-features 464 of 464; ah-rest-server account-limits binaries and lib 102 of 105 (three executor-report *_on_postgres tests that need DATABASE_URL, which pass through scripts/with-ephemeral-postgres.sh with the PostgreSQL leg: ah-local-db account_limits_store, account_limit_changes, migration_policy and lib account_limits plus those three, 31 of 31); llm-api-proxy --all-features account-limits binaries and lib 34 of 34; ah-cli with account-limits-test-support (credentials_status and account_limits_* binaries, lib credentials::status) 70 of 70; ah-credentials account_limits 22 of 22; clippy --all-targets --all-features -D warnings clean for ah-account-limits, ah-rest-api-contract, ah-rest-server, llm-api-proxy, ah-cli, ah-local-db, ah-credentials and ah-cred-test-server; rustfmt and prettier clean on the changed files.

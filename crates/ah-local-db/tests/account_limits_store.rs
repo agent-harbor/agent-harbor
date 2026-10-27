@@ -791,6 +791,46 @@ async fn exercise_banked_resets(log: &mut TestLog, db: &Database) {
         counts.contains(&Some(3.0)) && counts.contains(&Some(2.0)),
         "{counts:?}"
     );
+
+    // AL27 review: a credits balance that falls with every response (Codex's
+    // `x-codex-credits-balance`, a pay-as-you-go balance) is not a new value
+    // each time. 200 readings in under ten minutes, each lower, take the
+    // latest row at once and append one history row, not 200.
+    let balance_key = WindowKey {
+        account_id: "codex:work-b",
+        window_kind: WindowKind::Credits,
+        scope: "",
+    };
+    let mut last = 0.0;
+    for index in 0..200i64 {
+        let at = NOW + index * 2_000;
+        last = 50.0 - index as f64 * 0.01;
+        let mut reading = banked_resets(last, at);
+        reading.values.scope = String::new();
+        reading.values.unit = Some("credits".into());
+        reading.values.source = LimitSource::ProxyHeader;
+        reading.values.source_detail = Some("codex-credits".into());
+        store
+            .record_observation(&org, &reading, None, at)
+            .await
+            .expect("the balance is stored");
+    }
+    let latest = store.latest_windows(&org, Some("codex:work-b")).await.expect("latest");
+    let balance = latest
+        .iter()
+        .find(|row| row.values.window_kind == WindowKind::Credits && row.values.scope.is_empty())
+        .expect("the balance row");
+    assert_eq!(
+        balance.values.limit_value,
+        Some(last),
+        "the latest row is current"
+    );
+    let history = store.history(&org, balance_key, None, 1_000).await.expect("history");
+    log.record(format!(
+        "credits balance history after 200 falling readings: {} rows",
+        history.len()
+    ));
+    assert_eq!(history.len(), 1, "a falling balance does not flood history");
 }
 
 /// AL27: the banked-reset row is stored by the existing schema on both

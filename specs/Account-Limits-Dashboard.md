@@ -568,8 +568,10 @@ was read, **rolled over**: a reset is presumably available, not observed since. 
 age (the as-of time) and these states; account selection applies its own thresholds to
 `observed_at_ms` (`MAS-INV26`).
 
-**Deduplication.** A changed count with every other value equal is a new value (`limit_value` is
-part of the rule, below), so it reaches the history and the synchronization at once.
+**Deduplication.** A changed count with every other value equal is a new value (the row's
+`limit_value` is part of the rule, below), so it reaches the history and the synchronization at
+once. Only this row's `limit_value` is: a credits balance can move with every response, and keeps
+the ten-minute history period.
 
 **Drift.** Each member is read after the body's variant and outside it (§ Variant recognition,
 "Optional members"): a present member of a shape the parser does not know (not an object, a count
@@ -714,15 +716,17 @@ hosted server, where they are unserved) logs that once and stops the timer
 instead of failing every hour.
 
 **Deduplication.** An observation whose values equal the latest row for its
-window (the same `used_percent`, `used`, `limit_value`, `status` and `reset_at_ms` ±
-60 s) updates `observed_at_ms` of the latest row but is **not** appended to
+window (the same `used_percent`, `used`, `status` and `reset_at_ms` ±
+60 s, and for the banked-reset row the same `limit_value`) updates `observed_at_ms` of the latest row but is **not** appended to
 history, unless the latest stored history row for that window is older than
 10 minutes. Without this rule, the proxy would write one history row per LLM
 response.
-`limit_value` joined the rule with AL27: a balance row (a credits balance, the banked-reset count)
-changes only there, and without it a changed balance read within ten minutes of the last history
-row would reach neither the history nor, since the sync worker pushes history rows, any other
-device.
+The banked-reset count joined the rule with AL27: it changes only in `limit_value`, and rarely,
+and without it a changed count read within ten minutes of the last history row would reach neither
+the history nor, since the sync worker pushes history rows, any other device. Every other
+`limit_value` stays out of the rule. A credits balance can change with every response (Codex's
+`x-codex-credits-balance` header rides each one), so comparing it would write the one history row
+per response that the rule prevents; its latest row is still current at once.
 
 #### `account_credential_facts`: expiry and health, latest per account
 
