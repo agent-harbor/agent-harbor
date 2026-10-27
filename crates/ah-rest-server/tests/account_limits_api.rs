@@ -312,25 +312,74 @@ async fn seed_removed_account_facts_and_collector(db: &Database, now: i64) {
         .expect("seed the removed account's collector");
 }
 
+/// The seeded 5-hour window of `account_id`, for a fixture seeded at
+/// `seeded_at_ms`, or `None` for an account seeded without one.
+/// claude:work-a is fresh at 42.5 % and resets in three hours; codex:work-b
+/// is fresh at 17 % and resets in four.
+fn seeded_rolling_5h(account_id: &str, seeded_at_ms: i64) -> Option<WindowSpec<'_>> {
+    let (agent, provider, used_percent, reset_in_ms) = match account_id {
+        "claude:work-a" => ("claude", LimitProvider::Anthropic, 42.5, 3 * HOUR_MS),
+        "codex:work-b" => ("codex", LimitProvider::OpenAiChatgpt, 17.0, 4 * HOUR_MS),
+        _ => return None,
+    };
+    Some(WindowSpec {
+        account_id,
+        agent,
+        provider,
+        kind: WindowKind::Rolling5h,
+        status: WindowStatus::Ok,
+        used_percent: Some(used_percent),
+        reset_at_ms: Some(seeded_at_ms + reset_in_ms),
+        observed_at_ms: seeded_at_ms - MINUTE_MS,
+    })
+}
+
+/// A later reading of `account_id`'s 5-hour window, as the secret-bytes scan
+/// writes one per SSE frame, in a fixture seeded at `seeded_at_ms`.
+///
+/// It must replace the window's latest row, or the stream has nothing to
+/// announce. The merge key's first component is the window *instance*, the
+/// 5-hour bucket of the reset time (`ah_account_limits::merge::instance`), so
+/// a reading of the same window carries the same reset time as the seeded
+/// one (a rolling window's reset does not move while it runs), not one
+/// recomputed from its own observation time: a reset three hours after the
+/// reading falls in an earlier bucket than codex:work-b's seeded four-hour
+/// reset whenever the clock is one to two hours into a 5-hour bucket, and the
+/// reading is then an older instance that never becomes the latest row.
+fn scan_write_spec(
+    account_id: &str,
+    seeded_at_ms: i64,
+    observed_at_ms: i64,
+    used_percent: f64,
+) -> WindowSpec<'_> {
+    let (agent, provider) = if account_id.starts_with("codex") {
+        ("codex", LimitProvider::OpenAiChatgpt)
+    } else {
+        ("claude", LimitProvider::Anthropic)
+    };
+    // An account seeded without a 5-hour window (claude:idle) gets one that
+    // resets three hours after seeding, the same for every reading.
+    let reset_at_ms = seeded_rolling_5h(account_id, seeded_at_ms)
+        .and_then(|seeded| seeded.reset_at_ms)
+        .unwrap_or(seeded_at_ms + 3 * HOUR_MS);
+    WindowSpec {
+        account_id,
+        agent,
+        provider,
+        kind: WindowKind::Rolling5h,
+        status: WindowStatus::Ok,
+        used_percent: Some(used_percent),
+        reset_at_ms: Some(reset_at_ms),
+        observed_at_ms,
+    }
+}
+
 /// The fixture windows, facts and collector state, as the proxy (and later
 /// collectors) would write them. Times are relative to `now`.
 async fn seed_store(db: &Database, now: i64) {
     // claude:work-a: a fresh 5-hour window at 42.5 %, and a weekly window
     // that is limited until tomorrow (held).
-    record(
-        db,
-        WindowSpec {
-            account_id: "claude:work-a",
-            agent: "claude",
-            provider: LimitProvider::Anthropic,
-            kind: WindowKind::Rolling5h,
-            status: WindowStatus::Ok,
-            used_percent: Some(42.5),
-            reset_at_ms: Some(now + 3 * HOUR_MS),
-            observed_at_ms: now - MINUTE_MS,
-        },
-    )
-    .await;
+    record(db, seeded_rolling_5h("claude:work-a", now).expect("seeded")).await;
     record(
         db,
         WindowSpec {
@@ -346,20 +395,7 @@ async fn seed_store(db: &Database, now: i64) {
     )
     .await;
     // codex:work-b: fresh and available.
-    record(
-        db,
-        WindowSpec {
-            account_id: "codex:work-b",
-            agent: "codex",
-            provider: LimitProvider::OpenAiChatgpt,
-            kind: WindowKind::Rolling5h,
-            status: WindowStatus::Ok,
-            used_percent: Some(17.0),
-            reset_at_ms: Some(now + 4 * HOUR_MS),
-            observed_at_ms: now - MINUTE_MS,
-        },
-    )
-    .await;
+    record(db, seeded_rolling_5h("codex:work-b", now).expect("seeded")).await;
     // codex:quiet: last seen two hours ago with no reset time (stale).
     record(
         db,
@@ -1583,6 +1619,42 @@ async fn e2e_account_limits_endpoints_refuse_tenant_zero_and_session_tokens_with
     );
 }
 
+/// The secret-bytes scan below relies on every write it makes becoming its
+/// window's latest row, so that each one produces a `window_updated` frame.
+/// That has to hold whatever the time of day: the merge key's window
+/// instance is a 5-hour bucket of the reset time, so this walks the fixture's
+/// seeding time across a whole bucket, minute by minute, and checks each
+/// account's first reading replaces the seeded row and each later reading
+/// (one write per frame, a few milliseconds apart) replaces the one before.
+#[test]
+fn secret_scan_writes_replace_the_latest_row_at_any_time_of_day() {
+    const BUCKET_MS: i64 = 5 * HOUR_MS;
+    // An invented instant, moved to the start of its 5-hour bucket.
+    let bucket_start = 1_800_000_000_000_i64 - 1_800_000_000_000_i64.rem_euclid(BUCKET_MS);
+    for offset_minutes in 0..(BUCKET_MS / MINUTE_MS) {
+        let seeded_at = bucket_start + offset_minutes * MINUTE_MS;
+        for account_id in ["claude:work-a", "codex:work-b", "claude:idle"] {
+            let mut latest = seeded_rolling_5h(account_id, seeded_at)
+                .map(|seeded| window_observation(&seeded).values);
+            // The scan starts writing a few seconds after seeding.
+            for reading in 0..20_i64 {
+                let observed = seeded_at + 3_000 + reading;
+                let incoming =
+                    window_observation(&scan_write_spec(account_id, seeded_at, observed, 1.0))
+                        .values;
+                if let Some(current) = &latest {
+                    assert!(
+                        ah_account_limits::merge::replaces(current, &incoming),
+                        "{account_id}: reading {reading} of a fixture seeded \
+                         {offset_minutes} min into a 5-hour bucket is not the latest row"
+                    );
+                }
+                latest = Some(incoming);
+            }
+        }
+    }
+}
+
 /// With registry credentials seeded with marker secrets, every route's body
 /// and the first 50 SSE frames are scanned: no marker appears, while the
 /// seeded account names and window values do (so the scan is not vacuous).
@@ -1624,24 +1696,15 @@ async fn e2e_account_limits_responses_contain_no_secret_bytes() {
     // watcher within a second), so both paths are scanned.
     let accounts = ["claude:work-a", "codex:work-b", "claude:idle"];
     let mut used = 1.0_f64;
+    let mut last_observed = server.seeded_at_ms;
     while frames.len() < 50 {
         let account_id = accounts[frames.len() % accounts.len()];
-        let (agent, provider) = if account_id.starts_with("codex") {
-            ("codex", LimitProvider::OpenAiChatgpt)
-        } else {
-            ("claude", LimitProvider::Anthropic)
-        };
-        let observed = now_ms();
-        let spec = WindowSpec {
-            account_id,
-            agent,
-            provider,
-            kind: WindowKind::Rolling5h,
-            status: WindowStatus::Ok,
-            used_percent: Some(used),
-            reset_at_ms: Some(observed + 3 * HOUR_MS),
-            observed_at_ms: observed,
-        };
+        // Strictly later than every earlier reading, so a reading never ties
+        // an earlier one of its window on observation time, where the merge
+        // would fall back to the random observation ids.
+        let observed = now_ms().max(last_observed + 1);
+        last_observed = observed;
+        let spec = scan_write_spec(account_id, server.seeded_at_ms, observed, used);
         used += 1.0;
         if frames.len() % 5 == 0 {
             record(&server.proxy_db, spec).await;
@@ -2112,6 +2175,31 @@ fn upload(
     }
 }
 
+/// [`upload`] of a later reading of `account_id`'s seeded 5-hour window, in a
+/// fixture seeded at `seeded_at_ms`: it carries the seeded reset time, so it
+/// is the same window instance as the seeded row and replaces it on
+/// observation time alone (see [`scan_write_spec`]). A reset recomputed as
+/// three hours after a reading observed up to a second before the seed would
+/// fall in an earlier 5-hour bucket than the seeded `seeded_at + 3 h` when a
+/// bucket boundary lies between the two, and the reading would never become
+/// the latest row. An account seeded without a 5-hour window keeps
+/// [`upload`]'s reset.
+fn upload_to_seeded_window(
+    account_id: &str,
+    local_seq: i64,
+    observed_at_raw_ms: i64,
+    used_percent: f64,
+    seeded_at_ms: i64,
+) -> ah_rest_api_contract::AccountLimitObservationUpload {
+    let mut reading = upload(account_id, local_seq, observed_at_raw_ms, used_percent);
+    if let Some(seeded_reset) =
+        seeded_rolling_5h(account_id, seeded_at_ms).and_then(|seeded| seeded.reset_at_ms)
+    {
+        reading.reset_at_ms = Some(seeded_reset);
+    }
+    reading
+}
+
 fn batch(
     sent_at_ms: i64,
     observations: Vec<ah_rest_api_contract::AccountLimitObservationUpload>,
@@ -2547,7 +2635,16 @@ async fn e2e_a_named_key_binds_its_device_and_no_other_client_posts_as_it() {
         async move { read(request.send().await.expect("post a batch")).await }
     };
 
-    let first = batch(now, vec![upload("claude:work-a", 1, now - 1_000, 11.0)]);
+    let first = batch(
+        now,
+        vec![upload_to_seeded_window(
+            "claude:work-a",
+            1,
+            now - 1_000,
+            11.0,
+            server.seeded_at_ms,
+        )],
+    );
     let (status, body, _) = post(format!("ApiKey {KEY_A}"), Some(DEVICE), first).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(ack(&body).acked_through_seq, 1);
@@ -2646,6 +2743,7 @@ async fn e2e_a_named_key_binds_one_device_and_its_session_is_the_same_client() {
         }
     };
     let now = now_ms();
+    let seeded_at_ms = server.seeded_at_ms;
     let post = |authorization: String, device: &'static str, used: f64, seq: i64| {
         let request = client()
             .post(server.url("/observations:batch"))
@@ -2656,7 +2754,13 @@ async fn e2e_a_named_key_binds_one_device_and_its_session_is_the_same_client() {
             )
             .json(&batch(
                 now,
-                vec![upload("claude:work-a", seq, now - 1_000 + seq * 100, used)],
+                vec![upload_to_seeded_window(
+                    "claude:work-a",
+                    seq,
+                    now - 1_000 + seq * 100,
+                    used,
+                    seeded_at_ms,
+                )],
             ));
         async move { read(request.send().await.expect("post a batch")).await }
     };

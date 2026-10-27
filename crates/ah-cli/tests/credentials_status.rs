@@ -222,17 +222,7 @@ impl Fixture {
     /// - `codex:work-b`: a 5-hour window that reset an hour ago and was last
     ///   seen before that (rolled over).
     async fn seed_windows(&self, now: i64) {
-        self.record(Window {
-            account_id: "claude:work-a",
-            agent: "claude",
-            provider: LimitProvider::Anthropic,
-            kind: WindowKind::Rolling5h,
-            status: WindowStatus::Ok,
-            used_percent: 72.0,
-            reset_at_ms: now + HOUR_MS + 12 * MINUTE_MS,
-            observed_at_ms: now - 3 * MINUTE_MS,
-        })
-        .await;
+        self.record(seeded_work_a_5h(now)).await;
         self.record(Window {
             account_id: "claude:work-a",
             agent: "claude",
@@ -419,6 +409,79 @@ fn observation(window: &Window<'_>) -> WindowObservation {
         },
         observed_at_raw_ms: window.observed_at_ms,
         reset_basis: ResetBasis::Absolute,
+    }
+}
+
+/// claude:work-a's 5-hour window as `Fixture::seed_windows` seeds it at
+/// `seeded_at`: 72 % (fresh), read three minutes earlier, resetting in an
+/// hour and twelve minutes.
+fn seeded_work_a_5h(seeded_at: i64) -> Window<'static> {
+    Window {
+        account_id: "claude:work-a",
+        agent: "claude",
+        provider: LimitProvider::Anthropic,
+        kind: WindowKind::Rolling5h,
+        status: WindowStatus::Ok,
+        used_percent: 72.0,
+        reset_at_ms: seeded_at + HOUR_MS + 12 * MINUTE_MS,
+        observed_at_ms: seeded_at - 3 * MINUTE_MS,
+    }
+}
+
+/// A later reading of claude:work-a's seeded 5-hour window (a fixture seeded
+/// at `seeded_at`), observed at `observed_at`, which a watch test writes and
+/// expects to see announced.
+///
+/// It must replace the window's latest row, or the watch has nothing to
+/// print. The merge key's first component is the window instance, the 5-hour
+/// bucket of the reset time (specs/Account-Limits-Dashboard.md, Merge rule,
+/// component 1), so the reading carries the seeded reset time (a running
+/// window's reset does not move), not one recomputed from its own
+/// observation time: a reset an hour after the reading lies in an earlier
+/// bucket than the seeded one whenever a bucket boundary falls between the
+/// two, and the reading is then an older instance that never becomes the
+/// latest row.
+fn work_a_5h_reading(
+    seeded_at: i64,
+    observed_at: i64,
+    status: WindowStatus,
+    used_percent: f64,
+) -> Window<'static> {
+    Window {
+        status,
+        used_percent,
+        observed_at_ms: observed_at,
+        ..seeded_work_a_5h(seeded_at)
+    }
+}
+
+/// The watch tests rely on their claude:work-a reading replacing the seeded
+/// row, whatever the time of day. The window instance is a 5-hour bucket of
+/// the reset time, so this walks the seeding time across a whole bucket,
+/// minute by minute, and checks a reading a few seconds to a minute later
+/// replaces the seeded row.
+#[test]
+fn work_a_readings_replace_the_seeded_row_at_any_time_of_day() {
+    const BUCKET_MS: i64 = 5 * HOUR_MS;
+    // An invented instant, moved to the start of its 5-hour bucket.
+    let bucket_start = 1_800_000_000_000_i64 - 1_800_000_000_000_i64.rem_euclid(BUCKET_MS);
+    for offset_minutes in 0..(BUCKET_MS / MINUTE_MS) {
+        let seeded_at = bucket_start + offset_minutes * MINUTE_MS;
+        let seeded = observation(&seeded_work_a_5h(seeded_at)).values;
+        for delay_ms in [1, 3_000, 60_000] {
+            let reading = observation(&work_a_5h_reading(
+                seeded_at,
+                seeded_at + delay_ms,
+                WindowStatus::Warning,
+                91.0,
+            ))
+            .values;
+            assert!(
+                ah_account_limits::merge::replaces(&seeded, &reading),
+                "a reading {delay_ms} ms after a fixture seeded {offset_minutes} min into a \
+                 5-hour bucket is not the latest row"
+            );
+        }
     }
 }
 
@@ -623,7 +686,8 @@ async fn e2e_credentials_status_table_and_json_against_daemon() {
 async fn e2e_credentials_status_watch_emits_ndjson_on_updates() {
     let mut log = TestLog::new("watch");
     let fixture = Fixture::new("ah-al4-w-").await;
-    fixture.seed_windows(now_ms()).await;
+    let seeded_at = now_ms();
+    fixture.seed_windows(seeded_at).await;
 
     let mut child = fixture.command(&["--watch", "--json"]).spawn().expect("spawn the watch");
     let stdout = child.stdout.take().expect("stdout");
@@ -657,16 +721,12 @@ async fn e2e_credentials_status_watch_emits_ndjson_on_updates() {
 
     let now = now_ms();
     fixture
-        .record(Window {
-            account_id: "claude:work-a",
-            agent: "claude",
-            provider: LimitProvider::Anthropic,
-            kind: WindowKind::Rolling5h,
-            status: WindowStatus::Warning,
-            used_percent: 91.0,
-            reset_at_ms: now + HOUR_MS,
-            observed_at_ms: now,
-        })
+        .record(work_a_5h_reading(
+            seeded_at,
+            now,
+            WindowStatus::Warning,
+            91.0,
+        ))
         .await;
     let second = next_json_line(&mut lines, &mut log).await;
     assert_eq!(second["event"], "window_updated", "{second}");
@@ -786,7 +846,8 @@ async fn e2e_credentials_status_offline_reads_stored_state() {
 async fn e2e_credentials_status_output_contains_no_secret_bytes() {
     let mut log = TestLog::new("no_secret");
     let fixture = Fixture::new("ah-al4-s-").await;
-    fixture.seed_windows(now_ms()).await;
+    let seeded_at = now_ms();
+    fixture.seed_windows(seeded_at).await;
 
     for args in [&[][..], &["--json"][..], &["work-a", "--json"][..]] {
         let run = fixture.run(args, &mut log).await;
@@ -809,18 +870,7 @@ async fn e2e_credentials_status_output_contains_no_secret_bytes() {
         .expect("a snapshot line");
     printed.push_str(&snapshot);
     let now = now_ms();
-    fixture
-        .record(Window {
-            account_id: "claude:work-a",
-            agent: "claude",
-            provider: LimitProvider::Anthropic,
-            kind: WindowKind::Rolling5h,
-            status: WindowStatus::Ok,
-            used_percent: 30.0,
-            reset_at_ms: now + HOUR_MS,
-            observed_at_ms: now,
-        })
-        .await;
+    fixture.record(work_a_5h_reading(seeded_at, now, WindowStatus::Ok, 30.0)).await;
     let update = tokio::time::timeout(EVENT_TIMEOUT, lines.next_line())
         .await
         .expect("the update in time")
