@@ -918,9 +918,14 @@ mod tests {
             return;
         };
         let case = containment.open("adopt", Duration::from_secs(30)).expect("open");
+        // Every case process in these tests blocks reading a pipe only this
+        // test process writes (`child.stdin`, held until the case is
+        // reaped): only the case ends it while the test runs, and if the test
+        // dies first the pipe closes and it ends by itself, where a busy loop
+        // would spin a core until someone noticed.
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "while :; do :; done"])
-            .stdin(std::process::Stdio::null())
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -946,8 +951,8 @@ mod tests {
         };
         let case = containment.open("clock", Duration::from_millis(300)).expect("open");
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "while :; do :; done"])
-            .stdin(std::process::Stdio::null())
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -991,8 +996,8 @@ mod tests {
         );
         let case = containment.open("subreaper", Duration::from_secs(30)).expect("open");
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "while :; do :; done"])
-            .stdin(std::process::Stdio::null())
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
@@ -1024,8 +1029,8 @@ mod tests {
         };
         let first = containment.open("first", Duration::from_secs(30)).expect("open");
         let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "while :; do :; done"])
-            .stdin(std::process::Stdio::null())
+            .args(["-c", "read _"])
+            .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()

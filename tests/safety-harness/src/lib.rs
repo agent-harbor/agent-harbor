@@ -1636,9 +1636,12 @@ impl EstablishedSafetyHarness {
 /// `PR_SET_PDEATHSIG` closes that hole in the kernel rather than in the
 /// harness: when the thread that forked the child exits, the kernel sends the
 /// child `SIGKILL`. It is preserved across `execve`, so it reaches the
-/// sandbox helper, and from there the helper's PID namespace carries the
-/// death down to the workload. Set in the child, between `fork` and `exec`,
-/// which is the only place it can be set.
+/// sandbox helper, and from there the helper's own parent-death chain (its
+/// launcher lifecycle: the setup helper and the PID-namespace init each die
+/// with their parent) carries the death down to the workload; the helper's
+/// PID namespace is its grandchild's, not its own, so without that chain the
+/// workload outlived the helper (`tests/harness_death.rs`). Set in the
+/// child, between `fork` and `exec`, which is the only place it can be set.
 ///
 /// It is a backstop for layer 7, never a substitute: `PR_SET_PDEATHSIG` is
 /// cleared on a privilege-changing `exec`, and it fires on the death of the
