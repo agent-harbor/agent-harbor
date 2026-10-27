@@ -663,6 +663,28 @@ durable operator notification is a documented follow-up.
 - **Gap:** the seed is read from stdin, and there is no no-echo prompt. The codebase has none, so on a
   terminal the seed is echoed. Piping it in avoids that.
 
+### M7 driver protocol (alignment before implementation)
+
+The protocol is the one in § Unattended Re-Login Driver Interface (`ah.codex-relogin.v1`). M7 builds
+the AH side of it and a fake driver for tests. It does not build a driver.
+
+- **Settled, built:** the request and result shapes; exit-code classes 0, 10, 11, 12, 13 and other;
+  a deadline that kills the child; a scrubbed child environment: no inherited variables, and one fixed system PATH so the standard tools resolve; an absolute
+  driver path that must be a file; stdout capped at 64 KiB; stderr discarded, never logged; and the
+  validation before commit (protocol, state echo, status, account id in tokens and id token, schema with
+  no extra fields, and a generation fence). A committed driver result mints a new refresh family, as the
+  device login does.
+- **Not built, NEEDS-DECISION** (`issues/2026-10-27-needs-decision-whether-a-stored-codex-totp-factor-may-drive-unattended-login.org`):
+  the `factors[].handle` capability. Redeeming a handle would release a sealed factor to a driver, and that
+  depends on the open unattended-use decision. M7 sends factor labels and kinds only, with no handle.
+- **Not built, operator-set:** the OAuth `scopes` string. The Codex CLI source does not pin one in the
+  paths read so far, so the caller supplies it. A driver is never run without it being set explicitly.
+- **Not wired:** `run_relogin_driver` is not called by the daemon tick, and there is no config key for the
+  driver path yet. Wiring it is a decision, and it follows the unattended-use NEEDS-DECISION. Until then
+  the driver is reachable only from code and tests.
+- **Test double:** a scripted `sh` driver, placed on the process boundary the protocol defines. It is the
+  only fake, and the real driver is out of band (CXR-AREQ8). The test header states this.
+
 ## Consolidated live steps (run once, on the high-mem server, when the branch is ready to land)
 
 1. **M2 adoption and sync.** Set `credentials.codex.host-id` on the high-mem server, run

@@ -57,6 +57,11 @@ impl DeviceFlow {
         })
     }
 
+    /// The issuer origin, as the device endpoints are rooted at it.
+    pub fn issuer(&self) -> &str {
+        &self.issuer
+    }
+
     fn api(&self) -> String {
         format!("{}/api/accounts", self.issuer)
     }
@@ -317,7 +322,7 @@ where
 
 /// Builds the record that a successful device login commits. The family is new, the
 /// state is healthy, and the plan comes from the new id token.
-fn build_relogin_record(
+pub(crate) fn build_relogin_record(
     current: &CodexAccountRecord,
     validated: ValidatedRefresh,
     now: DateTime<Utc>,
