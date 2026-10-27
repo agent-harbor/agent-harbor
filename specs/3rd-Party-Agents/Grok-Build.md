@@ -190,7 +190,10 @@ chmod 600 "$GROK_HOME/auth.json"
 cp crates/ah-agents/tests/fixtures/grok/config.toml "$GROK_HOME/config.toml"
 ```
 
-Minimal `config.toml` (also written by `GrokAgent::prepare_launch()` when absent):
+Minimal `config.toml` (also written by `GrokAgent::prepare_launch()` when absent from an
+AH-owned `GROK_HOME`; a `--home-isolation host` launch running in the caller's own `~/.grok`
+gets neither this file nor the `--llm-api` model entries, only the `GROK_*_BASE_URL`
+variables and `--always-approve`, so nothing outlives the launch there):
 
 ```toml
 [ui]
