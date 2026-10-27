@@ -1577,3 +1577,59 @@ async fn local_gateway_leases_by_the_fleet_tenant_and_releases_on_disconnect() {
     assert!(renewed, "the live lease is renewed");
     assert_eq!(released, "released: Some((false, 1, false, None))");
 }
+
+/// A live connection's SVID is re-checked against the issuance store on the
+/// workstation access point too (Executor-Enrollment §6.7.1, Batch K1): once
+/// the serial the executor presented is revoked, the gateway closes the
+/// connection within one periodic re-check, without waiting for a reconnect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_gateway_closes_a_revoked_svids_live_connection() {
+    let mut log = TestLog::new("local-revoked-live-connection");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let gateway = Gateway::start(&ca, database.clone(), LOCAL_TENANT).await;
+    let svid = issue_leaf(&ca, &executor_spiffe_id("exec-revoked"), &[], true);
+    let now = chrono::Utc::now().timestamp();
+    ah_local_db::IssuedSvidStore::new(database.pool())
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: svid.serial_hex.clone(),
+            tenant: LOCAL_TENANT.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: "exec-revoked".to_string(),
+            spiffe_id: executor_spiffe_id("exec-revoked"),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+        })
+        .await
+        .expect("record the executor's SVID as the local enrollment service does");
+    let (executor, connection) = Executor::connect(
+        &ca,
+        gateway.addr,
+        "exec-revoked",
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let executor = executor.expect("the local executor is admitted while its SVID is active");
+    let revoked = ah_local_db::IssuedSvidStore::new(database.pool())
+        .revoke_by_serial(&svid.serial_hex, chrono::Utc::now().timestamp())
+        .await
+        .expect("revoke the serial");
+    let started = Instant::now();
+    let closed = timeout(PAST_ONE_RENEWAL, connection.closed()).await.is_ok();
+    log.record(format!(
+        "revoked={revoked} closed={closed} after {:?}",
+        started.elapsed()
+    ));
+    executor.close();
+    gateway.wait_finished(1).await;
+    assert_eq!(revoked, 1, "the serial was active");
+    assert!(
+        closed,
+        "the local gateway must close a live connection whose SVID was revoked"
+    );
+}

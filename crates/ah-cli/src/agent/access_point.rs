@@ -4081,40 +4081,60 @@ async fn deliver_svid_refusal(send: &mut quinn::SendStream, org_id: &str) {
     let _ = tokio::time::timeout(SVID_REFUSAL_ACK_TIMEOUT, send.stopped()).await;
 }
 
-/// Refuse a presented SVID the issuance store knows is no longer active, on
-/// **every** database backend.
+/// What the issuance store says about the SVID a connection presented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveSvid {
+    /// The organization the SVID authorizes: its issuance row's tenant on
+    /// PostgreSQL, the local fleet's tenant otherwise.
+    pub tenant: String,
+}
+
+/// Check the SVID a connection presents (or, after a renewal, answers for)
+/// against the issuance store, and resolve the organization it authorizes.
 ///
-/// Fleet Connect M3. [`authoritative_executor_tenant`] already rejects a revoked
-/// serial, but only on PostgreSQL, because it is also the function that resolves
-/// the *tenant* and the SQLite/no-database modes deliberately keep the
-/// single-fleet tenant fallback. That left revocation unenforced on exactly the
-/// deployments a workstation runs: `revoke_executor`'s promise that "future QUIC
-/// reconnects fail the authoritative SVID lookup" held on hosted PostgreSQL and
-/// nowhere else, and §6.7.1's "the reaped executor's SVID is revoked so a stale
+/// Liveness is checked on **every** database backend (Fleet Connect M3): a
+/// serial the store knows must be unrevoked, unexpired and bound to the
+/// certificate's own `vm_id`. Before this was split from the tenant question,
+/// revocation held only on hosted PostgreSQL: `revoke_executor`'s promise that
+/// "future QUIC reconnects fail the authoritative SVID lookup" held nowhere
+/// else, and §6.7.1's "the reaped executor's SVID is revoked so a stale
 /// process resurfacing on the original host can't re-attach as the same
-/// identity" was a claim with nothing behind it.
+/// identity" had nothing behind it.
 ///
-/// Splitting the liveness question out of the tenant question fixes that without
-/// disturbing the fallback: a serial the store has never heard of is left alone
-/// (local development and the pre-enrollment test fixtures mint their own
-/// material and register nothing), while a serial the store *does* know must be
-/// unrevoked, unexpired, and bound to the certificate's own `vm_id`.
-async fn ensure_presented_svid_is_active(
+/// The tenant: hosted gateways use PostgreSQL as the authority and also
+/// reject an unknown serial or one whose SPIFFE id differs from the
+/// certificate's. SQLite and database-less modes keep the single-fleet tenant
+/// fallback for local development and workstation tests: a serial the store
+/// has never heard of is left alone there (development certificates and the
+/// pre-enrollment fixtures register nothing; the mTLS chain check already
+/// ran).
+///
+/// The gateway calls this at `Hello`, and again on the live connection
+/// ([`recheck_live_identity`]).
+pub async fn check_presented_svid(
     database: Option<&Database>,
     cert: &ExecutorCertIdentity,
-) -> Result<()> {
+    local_fallback_tenant: &str,
+) -> Result<LiveSvid> {
     let Some(database) = database else {
-        return Ok(());
+        return Ok(LiveSvid {
+            tenant: local_fallback_tenant.to_string(),
+        });
     };
+    let hosted = database.backend() == DatabaseBackend::Postgres;
     let row = ah_local_db::IssuedSvidStore::new(database.pool())
         .get_by_serial(&cert.serial_hex)
         .await
         .context("look up presented executor SVID serial")?;
-    // Not a serial this server issued: the identity provider is out of band
-    // (dev certs, fixtures). The mTLS chain check already ran; nothing here can
-    // add to it.
     let Some(row) = row else {
-        return Ok(());
+        anyhow::ensure!(
+            !hosted,
+            "executor SVID serial {} is not registered",
+            cert.serial_hex
+        );
+        return Ok(LiveSvid {
+            tenant: local_fallback_tenant.to_string(),
+        });
     };
     anyhow::ensure!(row.revoked_at.is_none(), "executor SVID has been revoked");
     anyhow::ensure!(
@@ -4124,48 +4144,109 @@ async fn ensure_presented_svid_is_active(
     anyhow::ensure!(
         row.vm_id == cert.vm_id,
         "executor SVID issuance vm_id does not match certificate"
+    );
+    if hosted {
+        anyhow::ensure!(
+            row.spiffe_id == cert.spiffe_id,
+            "executor SVID issuance SPIFFE ID does not match certificate"
+        );
+    }
+    Ok(LiveSvid {
+        tenant: if hosted {
+            row.tenant
+        } else {
+            local_fallback_tenant.to_string()
+        },
+    })
+}
+
+/// Re-check, on a live connection, the SVID it answers for
+/// (Executor-Enrollment §3.1.1, "A live connection follows its SVID"): it must
+/// still pass [`check_presented_svid`] and still authorize the organization
+/// the connection was admitted with. The gateway runs
+/// it with its lease renewal and before it releases anything on the
+/// connection: a credential grant, a recording-upload or session-import
+/// token. The command dispatcher re-checks the lease's bound serial before
+/// every command it delivers (`command_dispatch_worker`).
+pub async fn recheck_live_identity(
+    database: Option<&Database>,
+    cert: &ExecutorCertIdentity,
+    tenant: &str,
+) -> Result<()> {
+    let live = check_presented_svid(database, cert, tenant).await?;
+    anyhow::ensure!(
+        live.tenant == tenant,
+        "executor SVID now authorizes another organization"
     );
     Ok(())
 }
 
-/// Resolve the tenant authorized by the exact presented SVID issuance row.
-///
-/// Hosted gateways use PostgreSQL as the authority and reject unknown,
-/// revoked, expired, or identity-mismatched serials. SQLite/no-database modes
-/// retain the single-fleet tenant fallback for local development and existing
-/// workstation tests; their revocation enforcement is
-/// [`ensure_presented_svid_is_active`], which runs first and on every backend.
-async fn authoritative_executor_tenant(
-    database: Option<&Database>,
-    cert: &ExecutorCertIdentity,
-    local_fallback_tenant: &str,
-) -> Result<String> {
-    let Some(database) = database else {
-        return Ok(local_fallback_tenant.to_string());
-    };
-    if database.backend() != DatabaseBackend::Postgres {
-        return Ok(local_fallback_tenant.to_string());
-    }
+/// Close an executor's connection because the SVID it answers for is no
+/// longer active, with the close code and reason that say so
+/// ([`ah_connectivity::control_messages::SVID_NOT_ACTIVE_CLOSE_CODE`]).
+/// Closing, not just leaving the connection's control loop, is what ends
+/// every stream on it at once: a delivery task still holding the connection
+/// (a long-running `ExecuteAgent`) would otherwise keep it open.
+pub fn close_for_inactive_svid(connection: &quinn::Connection) {
+    connection.close(
+        quinn::VarInt::from_u32(ah_connectivity::control_messages::SVID_NOT_ACTIVE_CLOSE_CODE),
+        ah_connectivity::control_messages::HELLO_ACK_SVID_NOT_ACTIVE.as_bytes(),
+    );
+}
 
+/// Adopt `renewed_serial` as the SVID a live connection answers for, after
+/// the executor renewed it (`ControlMessage::SvidRenewed`; Executor-Enrollment
+/// §3.1.1). The serial must be an issuance the store knows, on every backend
+/// (an unknown one would escape every later re-check), of the same executor
+/// id and SPIFFE id, live, of the same organization; and
+/// the lease this gateway holds is rebound to it, so placement reads the
+/// renewed SVID. Returns the identity to re-check from now on.
+async fn adopt_renewed_svid(
+    database: Option<&Database>,
+    gateway_claim: Option<&(Arc<Database>, String, i64)>,
+    cert: &ExecutorCertIdentity,
+    tenant: &str,
+    renewed_serial: &str,
+) -> Result<ExecutorCertIdentity> {
+    let database = database.context("this gateway keeps no issuance store")?;
+    let (lease_db, node_id, epoch) =
+        gateway_claim.context("this gateway holds no lease for the connection")?;
+    anyhow::ensure!(
+        !renewed_serial.is_empty()
+            && renewed_serial.len() <= 64
+            && renewed_serial
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "the renewed serial is not a lowercase hex serial"
+    );
     let row = ah_local_db::IssuedSvidStore::new(database.pool())
-        .get_by_serial(&cert.serial_hex)
+        .get_by_serial(renewed_serial)
         .await
-        .context("look up presented executor SVID serial")?
-        .with_context(|| format!("executor SVID serial {} is not registered", cert.serial_hex))?;
-    anyhow::ensure!(row.revoked_at.is_none(), "executor SVID has been revoked");
+        .context("look up the renewed executor SVID serial")?
+        .context("the renewed serial is not an issuance this deployment knows")?;
     anyhow::ensure!(
-        row.expires_at > Utc::now().timestamp(),
-        "executor SVID issuance row has expired"
+        row.vm_id == cert.vm_id && row.spiffe_id == cert.spiffe_id,
+        "the renewed serial is another executor's"
     );
+    let mut renewed = cert.clone();
+    renewed.serial_hex = renewed_serial.to_string();
+    recheck_live_identity(Some(database), &renewed, tenant).await?;
+    let rebound = ah_local_db::ExecutorGatewayStore::new(lease_db.pool())
+        .rebind_serial(
+            ah_local_db::DEFAULT_CELL_ID,
+            &cert.vm_id,
+            tenant,
+            node_id,
+            *epoch,
+            renewed_serial,
+        )
+        .await
+        .context("rebind the executor-gateway lease to the renewed SVID")?;
     anyhow::ensure!(
-        row.vm_id == cert.vm_id,
-        "executor SVID issuance vm_id does not match certificate"
+        rebound,
+        "this gateway no longer holds the connection's lease"
     );
-    anyhow::ensure!(
-        row.spiffe_id == cert.spiffe_id,
-        "executor SVID issuance SPIFFE ID does not match certificate"
-    );
-    Ok(row.tenant)
+    Ok(renewed)
 }
 
 /// The gateway-wide state every executor connection is served against.
@@ -4493,7 +4574,7 @@ pub async fn handle_executor_connection(
     // executor_id. Fail closed: no/invalid cert, absent/malformed SAN,
     // or a mismatch all reject the connection before it touches the
     // ExecutorRegistry / presence registry / feature store.
-    let cert_identity = match executor_identity_from_peer_cert(&connection) {
+    let mut cert_identity = match executor_identity_from_peer_cert(&connection) {
         Ok(identity) => identity,
         Err(err) => {
             warn!(
@@ -4533,41 +4614,24 @@ pub async fn handle_executor_connection(
     }
 
     // Fleet Connect M3: liveness of the presented identity, on every backend,
-    // before the tenant is resolved. The refusal message is the shared
+    // and the tenant it authorizes. The refusal message is the shared
     // `HELLO_ACK_SVID_NOT_ACTIVE` marker, which is what lets the executor tell
     // "re-run the mint" from "retry with what you have" (§2.4.1 long absence).
-    if let Err(err) = ensure_presented_svid_is_active(database.as_deref(), &cert_identity).await {
-        warn!(
-            remote = %remote_addr,
-            executor_id = %hello_data.executor_id,
-            serial = %cert_identity.serial_hex,
-            error = %err,
-            "rejecting executor connection: SVID is not active in the issuance store"
-        );
-        deliver_svid_refusal(&mut send, &hello_data.authz_context.org_id).await;
-        return Err(err);
-    }
-
-    let authoritative_tenant_id = match authoritative_executor_tenant(
-        database.as_deref(),
-        &cert_identity,
-        expected_tenant_id,
-    )
-    .await
-    {
-        Ok(org_id) => org_id,
-        Err(err) => {
-            warn!(
-                remote = %remote_addr,
-                executor_id = %hello_data.executor_id,
-                serial = %cert_identity.serial_hex,
-                error = %err,
-                "rejecting executor connection: SVID is not active in the hosted issuance store"
-            );
-            deliver_svid_refusal(&mut send, &hello_data.authz_context.org_id).await;
-            return Err(err);
-        }
-    };
+    let authoritative_tenant_id =
+        match check_presented_svid(database.as_deref(), &cert_identity, expected_tenant_id).await {
+            Ok(live) => live.tenant,
+            Err(err) => {
+                warn!(
+                    remote = %remote_addr,
+                    executor_id = %hello_data.executor_id,
+                    serial = %cert_identity.serial_hex,
+                    error = %err,
+                    "rejecting executor connection: SVID is not active in the issuance store"
+                );
+                deliver_svid_refusal(&mut send, &hello_data.authz_context.org_id).await;
+                return Err(err);
+            }
+        };
 
     // Validate org_id (additional guard; the cert SAN is the primary
     // authority for *identity*, while the expected-tenant check binds the
@@ -4861,22 +4925,30 @@ pub async fn handle_executor_connection(
                 break;
             }
             _ = gateway_renewal.tick() => {
-                if let Some((db, node_id, epoch)) = gateway_claim.as_ref() {
-                    if let Err(err) = authoritative_executor_tenant(
-                        Some(db.as_ref()),
+                // Executor-Enrollment §3.1.1: the live connection follows its
+                // SVID, on every backend that keeps an issuance store.
+                if database.is_some() {
+                    if let Err(err) = recheck_live_identity(
+                        database.as_deref(),
                         &cert_identity,
                         &authoritative_tenant_id,
                     )
                     .await
                     {
                         warn!(
+                            target: "ah_audit",
+                            event = "executor_connection_closed_svid_inactive",
                             executor_id = %executor_id,
+                            org_id = %authoritative_tenant_id,
                             serial = %cert_identity.serial_hex,
                             error = %err,
                             "executor SVID is no longer active; closing connection fail-closed"
                         );
+                        close_for_inactive_svid(&connection);
                         break;
                     }
+                }
+                if let Some((db, node_id, epoch)) = gateway_claim.as_ref() {
                     let store = ah_local_db::ExecutorGatewayStore::new(db.pool());
                     match store
                         .renew(
@@ -4953,7 +5025,57 @@ pub async fn handle_executor_connection(
                         // Read until EOF (one-shot per stream) and
                         // dispatch. The access point's only reply on such a
                         // stream is a heartbeat's FeaturesReannounceRequest.
-                        match read_control_message(&mut bi_recv).await {
+                        let message = read_control_message(&mut bi_recv).await;
+                        // Executor-Enrollment §3.1.1: nothing is released on a
+                        // connection whose SVID is no longer active. Checked
+                        // again here, not only with the lease renewal, so a
+                        // revocation takes effect before the next grant or
+                        // token rather than up to one renewal later.
+                        if let Ok(
+                            ControlMessage::RedeemCredentials(_)
+                            | ControlMessage::IssueRecordingUploadToken(_)
+                            | ControlMessage::IssueSessionImportToken(_),
+                        ) = &message
+                        {
+                            if let Err(err) = recheck_live_identity(
+                                database.as_deref(),
+                                &cert_identity,
+                                &authoritative_tenant_id,
+                            )
+                            .await
+                            {
+                                warn!(
+                                    target: "ah_audit",
+                                    event = "executor_connection_closed_svid_inactive",
+                                    executor_id = %executor_id,
+                                    org_id = %authoritative_tenant_id,
+                                    serial = %cert_identity.serial_hex,
+                                    error = %err,
+                                    "refused a request on a connection whose SVID is no longer \
+                                     active; closing connection fail-closed"
+                                );
+                                let refusal = match &message {
+                                    Ok(ControlMessage::RedeemCredentials(_)) => {
+                                        ControlMessage::CredentialRedemptionRefused(
+                                            ah_connectivity::control_messages::CredentialRedemptionRefused {
+                                                code: ah_executor_control_proto::CREDENTIALS_REFUSED_CODE
+                                                    .to_string(),
+                                                message: None,
+                                            },
+                                        )
+                                    }
+                                    _ => ControlMessage::RecordingUploadTokenRefused(
+                                        ah_connectivity::control_messages::RecordingUploadTokenRefused {
+                                            code: RECORDING_UPLOAD_REFUSED_CODE.to_string(),
+                                        },
+                                    ),
+                                };
+                                let _ = send_control_message(&mut bi_send, &refusal).await;
+                                close_for_inactive_svid(&connection);
+                                break;
+                            }
+                        }
+                        match message {
                             Ok(ControlMessage::Heartbeat(hb)) => {
                                 if hb.validate_tenant(&authoritative_tenant_id).is_ok() {
                                     if let Some(exec_lock) = registry
@@ -5138,6 +5260,62 @@ pub async fn handle_executor_connection(
                                         executor_id = %executor_id,
                                         error = %err,
                                         "Failed to answer an account-limit report"
+                                    );
+                                }
+                            }
+                            // Executor-Enrollment §3.1.1: the executor renewed its
+                            // SVID and now answers for the renewed serial.
+                            Ok(ControlMessage::SvidRenewed(renewed)) => {
+                                let answer = match adopt_renewed_svid(
+                                    database.as_deref(),
+                                    gateway_claim.as_ref(),
+                                    &cert_identity,
+                                    &authoritative_tenant_id,
+                                    &renewed.serial_hex,
+                                )
+                                .await
+                                {
+                                    Ok(adopted) => {
+                                        info!(
+                                            target: "ah_audit",
+                                            event = "executor_svid_renewal_adopted",
+                                            executor_id = %executor_id,
+                                            org_id = %authoritative_tenant_id,
+                                            serial = %cert_identity.serial_hex,
+                                            renewed_serial = %adopted.serial_hex,
+                                            "the live connection now answers for the renewed SVID"
+                                        );
+                                        cert_identity = adopted;
+                                        ControlMessage::SvidRenewalAccepted(
+                                            ah_connectivity::control_messages::SvidRenewalAccepted {},
+                                        )
+                                    }
+                                    Err(err) => {
+                                        warn!(
+                                            target: "ah_audit",
+                                            event = "executor_svid_renewal_refused",
+                                            executor_id = %executor_id,
+                                            org_id = %authoritative_tenant_id,
+                                            serial = %cert_identity.serial_hex,
+                                            renewed_serial = %renewed.serial_hex,
+                                            error = %format!("{err:#}"),
+                                            "refused to adopt a renewed SVID; the connection keeps its \
+                                             current one"
+                                        );
+                                        ControlMessage::SvidRenewalRefused(
+                                            ah_connectivity::control_messages::SvidRenewalRefused {
+                                                code: ah_connectivity::control_messages::SVID_RENEWED_REFUSED_CODE
+                                                    .to_string(),
+                                            },
+                                        )
+                                    }
+                                };
+                                if let Err(err) = send_control_message(&mut bi_send, &answer).await
+                                {
+                                    warn!(
+                                        executor_id = %executor_id,
+                                        error = %err,
+                                        "Failed to answer a renewed SVID"
                                     );
                                 }
                             }

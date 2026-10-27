@@ -1813,6 +1813,15 @@ async fn drive_connection(
     let mut ticker = tokio::time::interval(heartbeat.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Executor-Enrollment §3.1.1 / §3.7 "Renewal": the SVID this daemon
+    // redeemed itself is renewed two thirds into its lifetime, while the
+    // connection stays up.
+    let renewal = renewable_identity(entry, &hello_ident.org_id);
+    let mut renew_at = match renewal.as_ref() {
+        Some(identity) => next_renewal_instant(identity).await,
+        None => None,
+    };
+
     // Wrap the heartbeat loop so every return path tears down the
     // dispatcher task too — leaving it orphaned across reconnects would
     // leak handles on the long-lived in-VM daemon.
@@ -1864,6 +1873,13 @@ async fn drive_connection(
                 );
                 return ConnectionOutcome::Disconnected;
             }
+            () = sleep_until_renewal(renew_at) => {
+                let Some(identity) = renewal.as_ref() else {
+                    renew_at = None;
+                    continue;
+                };
+                renew_at = renew_identity(name, identity, conn).await;
+            }
             _ = notify_reload.notified() => {
                 // Reload poke; check if the parent wants us to pause.
                 let s = status.read().await;
@@ -1872,6 +1888,95 @@ async fn drive_connection(
                     return ConnectionOutcome::Disconnected;
                 }
             }
+        }
+    }
+}
+
+/// The identity this enrollment renews itself, if any: the certificate, key and
+/// CA bundle the daemon redeemed into the enrollment's identity directory
+/// (the bootstrap path, `identity-provider = "spiffe"` with a
+/// `bootstrap_source`). Material an operator supplies is rotated by whoever
+/// issued it (`crate::server::svid_renewal`).
+fn renewable_identity(
+    entry: &EnrollmentEntry,
+    org_id: &str,
+) -> Option<crate::server::svid_renewal::RenewableIdentity> {
+    if !matches!(
+        entry.identity_provider,
+        ah_enroll_config::IdentityProviderKind::Spiffe
+    ) {
+        return None;
+    }
+    let bootstrap_source = entry.bootstrap_source.as_deref()?;
+    let identity_dir =
+        production_connector::identity_dir_for_bootstrap_source(bootstrap_source, &entry.name)
+            .ok()?;
+    Some(
+        crate::server::svid_renewal::RenewableIdentity::in_identity_dir(
+            &identity_dir,
+            entry.remote_server.clone(),
+            org_id,
+        ),
+    )
+}
+
+/// When `identity` is next due for renewal, as a timer deadline; `None` when
+/// the certificate cannot be read (nothing to renew).
+async fn next_renewal_instant(
+    identity: &crate::server::svid_renewal::RenewableIdentity,
+) -> Option<tokio::time::Instant> {
+    let due = identity.renew_at_unix().await.ok()?;
+    let wait = u64::try_from(due.saturating_sub(chrono::Utc::now().timestamp())).unwrap_or(0);
+    Some(tokio::time::Instant::now() + Duration::from_secs(wait))
+}
+
+/// A future that completes at `at`, or never.
+async fn sleep_until_renewal(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Renew `identity`, tell the gateway on `conn`, and return when to renew
+/// next: the renewed certificate's due time, or a retry
+/// ([`crate::server::svid_renewal::RENEWAL_RETRY`]) after a failure. A
+/// renewal the gateway does not adopt is still kept on disk: the next
+/// reconnect presents it.
+async fn renew_identity(
+    name: &str,
+    identity: &crate::server::svid_renewal::RenewableIdentity,
+    conn: &quinn::Connection,
+) -> Option<tokio::time::Instant> {
+    match identity.renew().await {
+        Ok(renewed) => {
+            info!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                serial = %renewed.serial_hex,
+                not_after = renewed.not_after_unix,
+                "renewed this enrollment's SVID"
+            );
+            if let Err(err) = crate::server::svid_renewal::announce(conn, &renewed.serial_hex).await
+            {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    error = %format!("{err:#}"),
+                    "the gateway did not adopt the renewed SVID; the next reconnect presents it"
+                );
+            }
+            next_renewal_instant(identity).await
+        }
+        Err(err) => {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                error = %format!("{err:#}"),
+                retry_in_secs = crate::server::svid_renewal::RENEWAL_RETRY.as_secs(),
+                "SVID renewal failed; will retry"
+            );
+            Some(tokio::time::Instant::now() + crate::server::svid_renewal::RENEWAL_RETRY)
         }
     }
 }
@@ -2963,7 +3068,7 @@ pub mod production_connector {
         Ok(RemoteTarget { addr, host })
     }
 
-    fn identity_dir_for_bootstrap_source(
+    pub(crate) fn identity_dir_for_bootstrap_source(
         bootstrap_source: &std::path::Path,
         enrollment_name: &str,
     ) -> Result<std::path::PathBuf> {
@@ -3213,7 +3318,7 @@ pub mod production_connector {
     /// Anything that is not a regular file — a symlink, a directory, a FIFO
     /// — is refused outright rather than unlinked, so this never deletes a
     /// path whose meaning it does not own.
-    async fn write_identity_material(
+    pub(crate) async fn write_identity_material(
         path: &std::path::Path,
         contents: &str,
         mode: u32,
@@ -3261,6 +3366,24 @@ pub mod production_connector {
             .with_context(|| format!("write `{}`", path.display()))?;
         file.sync_all().await.with_context(|| format!("sync `{}`", path.display()))?;
         Ok(())
+    }
+
+    /// The HTTP client an enrollment daemon talks to its server's enrollment
+    /// endpoint with: the bootstrap redemption and the SVID renewal
+    /// (`crate::server::svid_renewal`).
+    ///
+    /// Dev-mode: the LR3 image dials a local server on the host which uses a
+    /// self-signed dev cert. Accept invalid TLS only when explicitly opted in
+    /// via `AH_INSECURE_TLS=1` (set by the build script / dev runner);
+    /// production should pin the CA.
+    pub(crate) fn enrollment_http_client() -> Result<reqwest::Client, anyhow::Error> {
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(10));
+        if std::env::var_os("AH_INSECURE_TLS").is_some() {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        builder.build().context("build reqwest client")
     }
 
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,
@@ -3311,17 +3434,7 @@ pub mod production_connector {
         let base = remote_server.trim_end_matches('/');
         let url = format!("{}/api/v1/executors/enroll", base);
 
-        // Dev-mode: the LR3 image dials a local server on the host
-        // which uses a self-signed dev cert. Accept invalid TLS only
-        // when explicitly opted in via AH_INSECURE_TLS=1 (set by the
-        // build script / dev runner); production should pin the CA.
-        let mut builder = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(10));
-        if std::env::var_os("AH_INSECURE_TLS").is_some() {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        let client = builder.build().context("build reqwest client")?;
+        let client = enrollment_http_client()?;
         let resp = client
             .post(&url)
             .json(&serde_json::json!({

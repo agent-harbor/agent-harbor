@@ -636,6 +636,46 @@ impl<'a> ExecutorGatewayStore<'a> {
         Ok(affected > 0)
     }
 
+    /// Rebind the live lease this node holds on `org_id`'s `executor_id` to
+    /// `svid_serial`, the SVID the executor renewed into while connected
+    /// (Executor-Enrollment §3.1.1, "A service daemon renews its SVID").
+    /// Fenced on `owner_node` + `epoch`, like a renewal, and, on PostgreSQL,
+    /// refused unless the serial is an issuance of this executor for this
+    /// organization ([`Self::claim_authorized`]'s check). Returns `true` when
+    /// it applied. Placement reads the bound serial's issuance, so a lease
+    /// left on the old serial would stop being a candidate when that one
+    /// expired, although its connection is live.
+    pub async fn rebind_serial(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+        org_id: &str,
+        node_id: &str,
+        epoch: i64,
+        svid_serial: &str,
+    ) -> GatewayResult<bool> {
+        self.ensure_serial_authorizes_lease(executor_id, org_id, svid_serial).await?;
+        let sql = portable(
+            self.pool,
+            &format!(
+                "UPDATE executor_gateways SET svid_serial = ? \
+                 WHERE {LEASE_KEY} AND owner_node = ? AND epoch = ?"
+            ),
+        )
+        .await?;
+        let affected = sqlx::query(&sql)
+            .bind(svid_serial)
+            .bind(cell_id)
+            .bind(executor_id)
+            .bind(org_id)
+            .bind(node_id)
+            .bind(epoch)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
+    }
+
     /// Release `org_id`'s lease on `executor_id` this node holds (graceful
     /// drain / clean disconnect): clear `owner_node` + the deadline so a peer
     /// can claim immediately. Fenced on `owner_node` + `epoch`. Returns `true`

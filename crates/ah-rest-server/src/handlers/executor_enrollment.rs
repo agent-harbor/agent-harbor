@@ -1439,6 +1439,11 @@ pub async fn enroll(
 
     match req.method.as_str() {
         "jwt_token" => handle_jwt(service, req).await,
+        // Executor-Enrollment §3.7 "Renewal": an enrolled executor renews its
+        // SVID, proving possession of the current key.
+        ah_executor_control_proto::svid_renewal::SVID_RENEWAL_METHOD => {
+            handle_svid_renewal(service, req).await
+        }
         "iid_aws" => handle_aws_iid(service, req).await,
         // SC13: GCP + Azure IID handlers (structural verification, see
         // the iid.rs module-level docs on the simplified wire shape).
@@ -1550,6 +1555,173 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
         claims.project_id.as_deref(),
     )
     .await
+}
+
+/// The proof of an SVID renewal (`method = "svid_renewal"`;
+/// Executor-Enrollment §3.7, "Renewal").
+#[derive(Debug, Clone, Deserialize)]
+struct SvidRenewalProof {
+    /// The current leaf certificate (PEM).
+    cert_pem: String,
+    /// The organization the current SVID authorizes.
+    org_id: String,
+    /// When the executor signed the renewal statement (Unix seconds).
+    signed_at: i64,
+    /// The signature over the renewal statement with the current key
+    /// (base64 of the ASN.1 DER ECDSA signature).
+    signature: String,
+}
+
+/// `POST /api/v1/executors/enroll` with `method = "svid_renewal"`: renew an
+/// enrolled executor's SVID (Executor-Enrollment §3.7, "Renewal", and
+/// §3.1.1).
+///
+/// The request carries no bearer: what authorizes it is the key of the SVID
+/// being renewed. The leaf must chain to this server's executor CA and still
+/// be valid, the signature over the renewal statement
+/// ([`ah_executor_control_proto::svid_renewal`]) must verify with the leaf's
+/// own public key and be fresh, and the serial must be an active issuance of
+/// the named organization for the leaf's SPIFFE id, read in that
+/// organization's signed transaction. The proof is then spent (the
+/// `enrollment_jtis` store), so a replay renews nothing, and a new leaf is
+/// issued for the same identity with the same scope
+/// ([`rotate_svid_by_serial`]). Every refusal answers the same
+/// `401 renewal_refused`; the reason is audited here.
+async fn handle_svid_renewal(
+    service: EnrollmentService,
+    req: EnrollRequest,
+) -> axum::response::Response {
+    use ah_executor_control_proto::svid_renewal;
+    use x509_parser::prelude::FromDer as _;
+
+    let proof: SvidRenewalProof = match serde_json::from_value(req.proof.clone()) {
+        Ok(proof) => proof,
+        Err(error) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+                format!("malformed svid_renewal proof: {error}"),
+            );
+        }
+    };
+    let refused = |reason: &str| {
+        warn!(
+            target: "ah_audit",
+            event = "executor_svid_renewal_refused",
+            org_id = %proof.org_id,
+            reason = %reason,
+            "refused an executor SVID renewal"
+        );
+        err(
+            StatusCode::UNAUTHORIZED,
+            svid_renewal::SVID_RENEWAL_REFUSED_CODE,
+            "the SVID renewal was refused",
+        )
+    };
+    let now = chrono::Utc::now().timestamp();
+    if !svid_renewal::is_fresh(proof.signed_at, now) {
+        return refused("the renewal was not signed within the freshness window");
+    }
+    let Some(leaf_der) = rustls_pemfile::certs(&mut proof.cert_pem.as_bytes())
+        .next()
+        .and_then(Result::ok)
+    else {
+        return refused("the renewal carries no certificate");
+    };
+    let Ok((_, leaf)) = x509_parser::certificate::X509Certificate::from_der(leaf_der.as_ref())
+    else {
+        return refused("the renewal certificate does not parse");
+    };
+    // The leaf must be one this server's CA signed: a self-made certificate
+    // that merely repeats a known serial proves nothing.
+    let ca_der = service.svid_issuer.ca_cert_der();
+    let Ok((_, ca)) = x509_parser::certificate::X509Certificate::from_der(&ca_der) else {
+        return refused("the executor CA certificate does not parse");
+    };
+    if leaf.verify_signature(Some(ca.public_key())).is_err() {
+        return refused("the renewal certificate is not signed by this server's executor CA");
+    }
+    if !leaf.validity().is_valid() {
+        return refused("the renewal certificate is not valid now");
+    }
+    let Some(spiffe_id) = leaf.subject_alternative_name().ok().flatten().and_then(|san| {
+        san.value.general_names.iter().find_map(|name| match name {
+            x509_parser::extensions::GeneralName::URI(uri) if uri.starts_with("spiffe://") => {
+                Some(uri.to_string())
+            }
+            _ => None,
+        })
+    }) else {
+        return refused("the renewal certificate carries no SPIFFE id");
+    };
+    let serial_hex = leaf.raw_serial_as_string().to_ascii_lowercase().replace(':', "");
+    let Ok(signature) = B64.decode(proof.signature.trim()) else {
+        return refused("the renewal signature is not base64");
+    };
+    if !svid_renewal::verify(
+        &leaf.public_key().subject_public_key.data,
+        &serial_hex,
+        &proof.org_id,
+        proof.signed_at,
+        &signature,
+    ) {
+        return refused("the renewal signature does not verify with the certificate's key");
+    }
+    // Spend the proof before anything is issued for it.
+    let proof_key = {
+        use sha2::{Digest, Sha256};
+        format!("svid-renewal:{}", hex::encode(Sha256::digest(&signature)))
+    };
+    if let Err(response) = consume_single_use(
+        &service,
+        &proof_key,
+        proof.signed_at + svid_renewal::SVID_RENEWAL_FRESHNESS_SECS,
+        &serial_hex,
+    )
+    .await
+    {
+        if response.status() == StatusCode::CONFLICT {
+            return refused("the renewal proof was already used");
+        }
+        return response;
+    }
+    match rotate_svid_for_identity(&service, &proof.org_id, &serial_hex, Some(&spiffe_id)).await {
+        Ok((svid, row)) => {
+            info!(
+                target: "ah_audit",
+                event = "executor_svid_renewed",
+                org_id = %row.tenant,
+                executor_id = %row.vm_id,
+                serial = %serial_hex,
+                renewed_serial = %svid.serial_hex,
+                "renewed an executor SVID"
+            );
+            (
+                StatusCode::OK,
+                Json(EnrollResponse {
+                    spiffe_id: row.spiffe_id,
+                    cert_pem: svid.cert_pem.clone(),
+                    key_pem: svid.key_pem.clone(),
+                    ca_cert_pem: svid.ca_cert_pem.clone(),
+                    serial_hex: svid.serial_hex.clone(),
+                    not_after_unix: svid.not_after_unix,
+                    org_id: row.tenant,
+                    project_id: row.project,
+                    vm_id: row.vm_id,
+                }),
+            )
+                .into_response()
+        }
+        Err(RotationError::Internal(error)) => {
+            warn!(error = %error, "SVID renewal failed");
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "the SVID renewal could not be completed",
+            )
+        }
+        Err(other) => refused(&other.to_string()),
+    }
 }
 
 async fn handle_gcp_iid(
@@ -2204,6 +2376,18 @@ pub async fn rotate_svid_by_serial(
     tenant: &str,
     serial_hex: &str,
 ) -> Result<Arc<crate::enrollment::svid::IssuedSvid>, RotationError> {
+    rotate_svid_for_identity(service, tenant, serial_hex, None).await.map(|(svid, _)| svid)
+}
+
+/// [`rotate_svid_by_serial`], also requiring the issuance to be for
+/// `expected_spiffe_id` when one is given, and returning the new issuance
+/// row with the new leaf.
+async fn rotate_svid_for_identity(
+    service: &EnrollmentService,
+    tenant: &str,
+    serial_hex: &str,
+    expected_spiffe_id: Option<&str>,
+) -> Result<(Arc<crate::enrollment::svid::IssuedSvid>, IssuedSvidRow), RotationError> {
     let mut tx = service
         .db
         .begin_tenant_tx(tenant)
@@ -2213,9 +2397,17 @@ pub async fn rotate_svid_by_serial(
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?
         .ok_or(RotationError::UnknownSerial)?;
+    if expected_spiffe_id.is_some_and(|expected| expected != record.spiffe_id) {
+        return Err(RotationError::UnknownSerial);
+    }
 
     if record.revoked_at.is_some() {
         return Err(RotationError::Revoked);
+    }
+    // An expired SVID is not renewed: renewal extends a live identity, and
+    // an executor that let its SVID expire re-enrolls.
+    if record.expires_at <= chrono::Utc::now().timestamp() {
+        return Err(RotationError::Expired);
     }
 
     let svid = service
@@ -2245,7 +2437,7 @@ pub async fn rotate_svid_by_serial(
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?;
     tx.commit().await.map_err(|e| RotationError::Internal(e.to_string()))?;
-    Ok(svid)
+    Ok((svid, row))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2254,6 +2446,8 @@ pub enum RotationError {
     UnknownSerial,
     #[error("svid has been revoked")]
     Revoked,
+    #[error("svid has expired")]
+    Expired,
     #[error("internal: {0}")]
     Internal(String),
 }

@@ -38,6 +38,7 @@
 use std::{fmt, io, sync::Arc, time::Duration};
 
 pub mod account_limits;
+pub mod svid_renewal;
 pub mod workspace;
 pub use account_limits::{
     AccountLimitObservationsRefused, AccountLimitObservationsReported,
