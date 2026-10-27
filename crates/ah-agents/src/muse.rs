@@ -46,11 +46,16 @@
 //! launch configuration ([`MuseLaunchMode::for_config`]); callers that need a
 //! resume or the MSP host use [`MuseAgent::prepare_launch_mode`].
 
+use crate::binary_resolver;
 use crate::session::import_directory;
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
 };
-use crate::{binary_resolver, llm_credentials::CredentialRole};
+// Muse's single credential role (`META_API_KEY`), in the shape the shared
+// precedence rules take: a configured key wins, a placeholder defers to a key
+// the operator exported. It lives in `llm_credentials` so the REST task
+// executor and `ah agent start` read the same table as this adapter.
+use crate::llm_credentials::META_API_KEY_ROLE;
 use ah_domain_types::{McpServerConfig, McpTransportType, OutputFormat};
 use async_trait::async_trait;
 use std::path::{Component, Path, PathBuf};
@@ -67,14 +72,6 @@ pub const MUSE_BINARY_OVERRIDE_ENV: &str = "AH_MUSE_BINARY";
 /// (`muse login --help`), so passing it in the child environment masks the
 /// operator's login for that one process without touching it.
 pub const META_API_KEY: &str = "META_API_KEY";
-
-/// Muse's single credential role, in the shape the shared precedence rules of
-/// [`crate::llm_credentials`] take: a configured key wins, a placeholder
-/// defers to a key the operator exported.
-const META_API_KEY_ROLE: CredentialRole = CredentialRole {
-    vars: &[META_API_KEY],
-    equivalents: &[],
-};
 
 /// Config root relative to the launch HOME (`$XDG_CONFIG_HOME/muse`, with
 /// `XDG_CONFIG_HOME` set to `<home>/.config`).

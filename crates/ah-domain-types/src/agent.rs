@@ -451,10 +451,9 @@ impl AgentSoftware {
     /// `ah agent start --agent <agent>`. Internal agent types (mock, acp, cloud-*)
     /// do not have launchers.
     pub fn has_direct_launcher(&self) -> bool {
-        // Muse joins this list with its `ah muse` launcher (Muse campaign M4):
-        // the task executor and the REST server launch a direct-launcher
-        // agent as `ah <cli_arg>`, so listing it before the subcommand exists
-        // would turn every Muse task into an unknown-command failure.
+        // The task executor and the REST server launch a direct-launcher
+        // agent as `ah <cli_arg>`, so an agent belongs here only once that
+        // subcommand exists (Muse joined with `ah muse`, Muse campaign M4).
         matches!(
             self,
             AgentSoftware::Codex
@@ -463,6 +462,7 @@ impl AgentSoftware {
                 | AgentSoftware::Gemini
                 | AgentSoftware::Goose
                 | AgentSoftware::Grok
+                | AgentSoftware::Muse
                 | AgentSoftware::Amp
                 | AgentSoftware::CursorCli
                 | AgentSoftware::Cursor
@@ -3540,11 +3540,11 @@ mod tests {
         assert_eq!(muse.to_acp_command_string(), "muse");
 
         // No ACP endpoint; resume by session id; no session writer/watcher,
-        // hooks or credential flow yet (M5, M7, M10); `ah muse` is M4.
+        // hooks or credential flow yet (M5, M7, M10); `ah muse` exists (M4).
         assert!(!muse.supports_acp());
         assert!(!AgentSoftware::acp_capable_variants().contains(&muse));
         assert!(muse.supports_resume());
-        assert!(!muse.has_direct_launcher());
+        assert!(muse.has_direct_launcher());
         assert!(!muse.supports_credentials());
         assert!(!AgentSoftware::credential_capable_variants().contains(&muse));
         assert!(!muse.has_session_writer());

@@ -911,17 +911,28 @@ Environment variables found in the binary [inferred unless noted]:
 
 `AgentSoftware::Muse` (`cli_arg` `muse`, display name "Muse Code",
 `from_str_flexible` aliases `muse`, `muse-code`), `has_direct_launcher` true
-once `ah muse` exists (M4), `supports_acp` false, `supports_resume` true,
+since `ah muse` exists (M4), `supports_acp` false, `supports_resume` true,
 `proxy_agent_type` `muse`, `supports_credentials` true once M10 lands.
 
-**Deviation (M3, proposed by the campaign manager, pending operator approval).** Until M4 ships the `ah muse`
-subcommand, `has_direct_launcher()` is `false` for Muse: the task executor
-and the REST server launch a direct-launcher agent as `ah <cli_arg>`, so
-listing it earlier would turn every Muse task into an unknown-command
-failure. For the same reason `ah review --agent muse` is refused with a
-message naming the missing launcher, and REST launches keep the
-compatibility (argv) credential handoff until the launcher defines an
-environment contract. Also at M3: the upstream provider id
+**Deviation (M3) — resolved by M4.** M3 kept `has_direct_launcher()` `false`
+for Muse until the `ah muse` subcommand existed, because the task executor
+and the REST server launch a direct-launcher agent as `ah <cli_arg>` and
+listing it earlier would have turned every Muse task into an
+unknown-command failure; `ah review --agent muse` was refused for the same
+reason, and REST launches kept the compatibility (argv) credential handoff.
+M4 shipped `ah muse`, so `has_direct_launcher()` is now `true`, `ah review
+--agent muse` launches reviewers through `ah muse`, and REST launches use
+the environment credential contract: the REST task executor releases the
+key as `META_API_KEY` (`llm_credentials::META_API_KEY_ROLE`, the same
+precedence `ah muse` applies: a configured key wins, a placeholder defers to
+the operator's exported key) and passes only the endpoint (`--llm-api`, which
+the launcher hands Muse as `--base-url`) in argv. A test asserts that every
+`has_direct_launcher()` agent is an `ah` subcommand. Launch paths still
+unsupported are refused with a clear error rather than reaching a half-wired
+adapter: `ah muse --acp` (no ACP endpoint; M13), `--cloud`, a seeded fork
+(`--resume-session-file`, M7) and a REST resume of a Muse session (no session
+writer until M5/M7). Still at the M3 stage:
+the upstream provider id
 (`AgentSoftware::upstream_provider_id`) is `None` (Meta is not modelled as a
 provider until M10, so a Muse account satisfies no provider restriction), the
 account-limit provider is `Unknown`, `api.meta.ai` / `auth.meta.com`

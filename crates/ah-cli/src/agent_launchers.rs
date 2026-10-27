@@ -517,6 +517,10 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
             "AH_GROK_MAX_TURNS",
         ],
         AgentSoftware::AntiGravity => &["AGY_API_KEY", "ANTIGRAVITY_HOME", "AGY_API_BASE_URL"],
+        // Muse's synthetic HOME (HOME, the XDG roots, the file credential
+        // backend) is built by its adapter inside the recorded child; only the
+        // key and the binary override come from the caller's environment.
+        AgentSoftware::Muse => &["META_API_KEY", "AH_MUSE_BINARY"],
         _ => &[],
     };
 
@@ -3277,6 +3281,8 @@ define_agent_launcher!(QwenArgs, AgentSoftware::Qwen, "Launch Qwen Code agent");
 
 define_agent_launcher!(GrokArgs, AgentSoftware::Grok, "Launch Grok Build agent");
 
+define_agent_launcher!(MuseArgs, AgentSoftware::Muse, "Launch Muse Code agent");
+
 define_agent_launcher!(
     AntigravityGuiArgs,
     AgentSoftware::Antigravity,
@@ -3872,6 +3878,7 @@ mod tests {
             "opencode" => OpencodeArgs, AgentSoftware::Opencode;
             "qwen" => QwenArgs, AgentSoftware::Qwen;
             "grok" => GrokArgs, AgentSoftware::Grok;
+            "muse" => MuseArgs, AgentSoftware::Muse;
             "antigravity" => AntigravityGuiArgs, AgentSoftware::Antigravity;
             "agy" => AntiGravityArgs, AgentSoftware::AntiGravity;
         };
@@ -4692,6 +4699,62 @@ mod tests {
         assert!(env_vars.contains(&"CURSOR_AUTH_TOKEN=test-token".to_string()));
         assert!(env_vars.contains(&"AH_CURSOR_FORCE_FILE_CREDENTIALS=1".to_string()));
         assert!(env_vars.contains(&"AH_CURSOR_FORCE_HTTP1_AGENT=1".to_string()));
+    }
+
+    /// The task executor and the REST server launch every agent whose
+    /// `has_direct_launcher()` is true as `ah <cli_arg>`, so each of them must
+    /// be a subcommand (or an alias of one) — otherwise those launches fail as
+    /// an unknown command. Muse campaign M4 turned it on for `ah muse`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_direct_launcher_agent_is_an_ah_subcommand() {
+        let subcommands: Vec<String> = crate::on_ah_main_stack(|| {
+            use clap::CommandFactory;
+            crate::Cli::command()
+                .get_subcommands()
+                .flat_map(|command| {
+                    std::iter::once(command.get_name().to_string())
+                        .chain(command.get_all_aliases().map(str::to_string))
+                })
+                .collect()
+        });
+        let launched: Vec<AgentSoftware> = AgentSoftware::all()
+            .iter()
+            .copied()
+            .filter(AgentSoftware::has_direct_launcher)
+            .collect();
+        assert!(launched.contains(&AgentSoftware::Muse));
+        for agent in launched {
+            assert!(
+                subcommands.iter().any(|name| name == agent.cli_arg()),
+                "{agent:?} has a direct launcher, so `ah {}` must exist",
+                agent.cli_arg()
+            );
+        }
+    }
+
+    /// Muse campaign M4: the recorded `ah muse` child gets the Meta key and the
+    /// binary override, and none of the foreign provider variables its adapter
+    /// strips anyway.
+    #[test]
+    #[serial_test::serial(env)]
+    fn muse_recording_forwards_meta_key_and_binary_override_only() {
+        let _env = crate::test_env::EnvSnapshot::take();
+        let _key = EnvGuard::set("META_API_KEY", "invented-meta-key");
+        let _binary = EnvGuard::set("AH_MUSE_BINARY", "/opt/invented/muse");
+        let _openai = EnvGuard::set("OPENAI_API_KEY", "invented-openai-key");
+        let _xai = EnvGuard::set("XAI_API_KEY", "invented-xai-key");
+
+        let env_vars = recording_env_vars_for_agent(AgentSoftware::Muse);
+
+        assert!(env_vars.contains(&"META_API_KEY=invented-meta-key".to_string()));
+        assert!(env_vars.contains(&"AH_MUSE_BINARY=/opt/invented/muse".to_string()));
+        assert!(
+            !env_vars
+                .iter()
+                .any(|value| value.starts_with("OPENAI_") || value.starts_with("XAI_")),
+            "Muse's recorded child must not be handed another provider's key: {env_vars:?}"
+        );
     }
 
     #[test]

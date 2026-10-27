@@ -3165,6 +3165,10 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub grok_model: Option<String>,
 
+    /// Model to use specifically for Muse Code agent (overrides --model)
+    #[arg(long)]
+    pub muse_model: Option<String>,
+
     /// Additional writable paths to bind mount
     #[arg(long)]
     pub mount_rw: Vec<PathBuf>,
@@ -5675,6 +5679,9 @@ impl AgentStartArgs {
                 "GROK_API_BASE_URL",
                 "GROK_MODELS_BASE_URL",
             ],
+            // Muse's endpoint is an argument (`--base-url`), not a variable;
+            // its synthetic HOME is rebuilt by the adapter in the guest.
+            AgentSoftware::Muse => &["META_API_KEY"],
             // agy has no API-key env surface; credentials are the stored OAuth
             // token, reached by relocating GEMINI_DIR.
             AgentSoftware::AntiGravity => &[],
@@ -5701,6 +5708,7 @@ impl AgentStartArgs {
             AgentSoftware::Gemini => Some("GEMINI_API_KEY"),
             AgentSoftware::Goose => Some("OPENAI_API_KEY"),
             AgentSoftware::Grok => Some("XAI_API_KEY"),
+            AgentSoftware::Muse => Some("META_API_KEY"),
             AgentSoftware::AntiGravity => None,
             AgentSoftware::Copilot => Some("GITHUB_TOKEN"),
             AgentSoftware::CursorCli | AgentSoftware::Cursor => Some("CURSOR_API_KEY"),
@@ -5738,6 +5746,7 @@ impl AgentStartArgs {
                 "apiKey",
             ],
             AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "api_key", "apiKey"],
+            AgentSoftware::Muse => &["META_API_KEY"],
             AgentSoftware::Copilot => &[
                 "GITHUB_TOKEN",
                 "GITHUB_COPILOT_TOKEN",
@@ -6284,6 +6293,7 @@ impl AgentStartArgs {
                 "OPENCODE_API_KEY",
             ],
             AgentSoftware::Grok => &["XAI_API_KEY", "GROK_CODE_XAI_API_KEY"],
+            AgentSoftware::Muse => &["META_API_KEY"],
             // agy has no API-key env surface; credentials are the stored OAuth
             // token, reached by relocating GEMINI_DIR.
             AgentSoftware::AntiGravity => &[],
@@ -6334,6 +6344,7 @@ impl AgentStartArgs {
                 | AgentSoftware::Goose
                 | AgentSoftware::Opencode
                 | AgentSoftware::Grok
+                | AgentSoftware::Muse
                 | AgentSoftware::AntiGravity
                 | AgentSoftware::Copilot
                 | AgentSoftware::CursorCli
@@ -7064,6 +7075,7 @@ impl AgentStartArgs {
             AgentSoftware::Copilot => self.copilot_model.clone().or_else(|| self.model.clone()),
             AgentSoftware::Gemini => self.gemini_model.clone().or_else(|| self.model.clone()),
             AgentSoftware::Grok => self.grok_model.clone().or_else(|| self.model.clone()),
+            AgentSoftware::Muse => self.muse_model.clone().or_else(|| self.model.clone()),
             _ => self.model.clone(),
         };
         model.unwrap_or_else(|| "default".to_string())
@@ -12339,6 +12351,10 @@ impl AgentStartArgs {
                 // grok-model takes precedence over model
                 self.grok_model.clone().or_else(|| self.model.clone())
             }
+            AgentSoftware::Muse => {
+                // muse-model takes precedence over model
+                self.muse_model.clone().or_else(|| self.model.clone())
+            }
             AgentSoftware::AntiGravity => self.model.clone(),
             AgentSoftware::Acp => self.model.clone(),
             // For other agents, use the general model flag or None
@@ -13178,6 +13194,7 @@ impl AgentStartArgs {
             AgentSoftware::Gemini => "gemini",
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
+            AgentSoftware::Muse => "muse",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
@@ -14799,6 +14816,7 @@ impl AgentStartArgs {
                 &self.codex_model,
                 &self.gemini_model,
                 &self.grok_model,
+                &self.muse_model,
                 &self.copilot_model,
             ]
             .iter()

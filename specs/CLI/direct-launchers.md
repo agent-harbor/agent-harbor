@@ -33,6 +33,7 @@ SUPPORTED AGENTS
   ah gemini      Google Gemini
   ah goose       Goose
   ah grok        Grok Build
+  ah muse        Muse Code
   ah amp         Sourcegraph Amp
   ah cursor      Cursor CLI (alias: ah cursor-agent, ah cursor-cli)
   ah opencode    OpenCode
@@ -241,13 +242,18 @@ non-interactively (`-p`, `exec`, `run`). The argument each agent receives:
 | `ah agy`      | `--dangerously-skip-permissions`             |
 | `ah codex`    | `--dangerously-bypass-approvals-and-sandbox` |
 | `ah grok`     | `--always-approve`                           |
+| `ah muse`     | `--approval-mode never --disable-sandbox`    |
 | `ah amp`      | `--dangerously-allow-all`                    |
 | `ah opencode` | none                                         |
 
 OpenCode gets no bypass argument from Agent Harbor: its default permission
 set already allows its tools, and an operator who wants its `--auto` passes it
 after `--`. Grok also gets `--always-approve` when launched non-interactively
-under a sandbox.
+under a sandbox. Muse also gets `--approval-judge off` (its LLM approval judge
+would otherwise settle approvals Agent Harbor never sees) and
+`--trust-workspace` (for this run only); its `--llm-api` becomes Muse's
+`--base-url`, its key travels only as `META_API_KEY`, and it always runs in a
+synthetic HOME ([Muse.md](../3rd-Party-Agents/Muse.md)).
 
 The bypass appears on the agent's argv exactly once. When the arguments after
 `--` already contain the same argument (`--flag` or `--flag=value`, before any
@@ -309,6 +315,7 @@ one-shot mode (before any inner `--`):
 | `ah opencode` | `run`                       |
 | `ah claude`   | `-p`, `--print`             |
 | `ah grok`     | `-p`, `--single`            |
+| `ah muse`     | `exec`                      |
 | `ah agy`      | `-p`, `--print`, `--prompt` |
 | `ah amp`      | `-x`, `--execute`           |
 

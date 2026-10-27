@@ -11839,6 +11839,7 @@ dependencies = [
  "ah-core",
  "ah-fs-snapshots-traits",
  "ah-local-db",
+ "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-server",
  "ah-test-paths",
