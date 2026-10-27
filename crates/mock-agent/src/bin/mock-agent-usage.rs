@@ -62,7 +62,8 @@
 //!   top-level members or the transport error chain. Never a value or a
 //!   credential. A failed or unexpected usage answer otherwise only leaves
 //!   the usage lines out, which the collector reads as drift, so this is how
-//!   a test finds out why.
+//!   a test finds out why. A run that fails or panics before its usage
+//!   call is noted there too (`run failed: …`, `run panicked: …`).
 //!
 //! Every value it shows comes from the provider's answer; nothing about a
 //! real account is built in.
@@ -135,6 +136,36 @@ fn run() -> Result<()> {
         Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
         None => Script::default(),
     };
+    let Some(call_log) = script.call_log.clone() else {
+        return run_script(flavor, &script, &rest);
+    };
+    // A run that fails before its usage call prints its error only to
+    // standard error, which the collector reads as an unknown screen: note
+    // an error or a panic in the call log too, so the test can say what it
+    // was.
+    let previous = std::panic::take_hook();
+    let panic_log = call_log.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        append_line(&panic_log, &format!("run panicked: {info}"));
+        previous(info);
+    }));
+    let result = run_script(flavor, &script, &rest);
+    if let Err(error) = &result {
+        append_line(&call_log, &format!("run failed: {error:#}"));
+    }
+    result
+}
+
+/// Append `line` to `path`. Best effort: the call log only explains a run,
+/// so failing to write it changes nothing else.
+fn append_line(path: &Path, line: &str) {
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// The run after the arguments and the script are read.
+fn run_script(flavor: Flavor, script: &Script, rest: &[String]) -> Result<()> {
     // Held until the process ends.
     let lock = script.alone_lock.as_deref().map(|path| {
         let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
@@ -142,7 +173,7 @@ fn run() -> Result<()> {
         (file, alone)
     });
     if let Some(path) = &script.launch_log {
-        write_launch_log(path, &rest, lock.as_ref().map(|(_, alone)| *alone))?;
+        write_launch_log(path, rest, lock.as_ref().map(|(_, alone)| *alone))?;
     }
     if let Some(path) = &script.helper_pid_file {
         start_helper(path)?;
@@ -159,13 +190,13 @@ fn run() -> Result<()> {
     });
     match flavor {
         Flavor::Claude if rest.iter().any(|arg| arg == "-p") => {
-            runtime.block_on(claude_print(&agent, &script, &rest))
+            runtime.block_on(claude_print(&agent, script, rest))
         }
         Flavor::Codex if rest.first().map(String::as_str) == Some("app-server") => {
-            runtime.block_on(codex_app_server(&agent, &script))
+            runtime.block_on(codex_app_server(&agent, script))
         }
         Flavor::Codex => Err(anyhow!("the codex fixture scripts only the app server")),
-        Flavor::Claude | Flavor::Gemini => tui(&runtime, &agent, &script),
+        Flavor::Claude | Flavor::Gemini => tui(&runtime, &agent, script),
     }
 }
 
@@ -379,14 +410,10 @@ impl Agent {
     }
 
     /// Append `method url: outcome` to the call log, if the script names
-    /// one. Best effort: the log only explains a run, so failing to write it
-    /// changes nothing else.
+    /// one.
     fn note_call(&self, method: &str, url: &str, outcome: &str) {
-        let Some(path) = &self.call_log else {
-            return;
-        };
-        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{method} {url}: {outcome}");
+        if let Some(path) = &self.call_log {
+            append_line(path, &format!("{method} {url}: {outcome}"));
         }
     }
 }
