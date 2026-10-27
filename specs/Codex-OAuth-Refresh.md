@@ -685,6 +685,12 @@ the AH side of it and a fake driver for tests. It does not build a driver.
 - **Test double:** a scripted `sh` driver, placed on the process boundary the protocol defines. It is the
   only fake, and the real driver is out of band (CXR-AREQ8). The test header states this.
 
+### M8 operator runbook
+
+The end-to-end operator runbook for the campaign, including the one-session live checklist and the AUP
+statement, is `docs/guides/Codex-Session-Credential-Refresh-Runbook.md`. The unattended-use question is
+still open and is not wired; the runbook says so.
+
 ## Consolidated live steps (run once, on the high-mem server, when the branch is ready to land)
 
 1. **M2 adoption and sync.** Set `credentials.codex.host-id` on the high-mem server, run
