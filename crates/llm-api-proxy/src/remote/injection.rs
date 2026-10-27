@@ -132,7 +132,7 @@ use super::selection::{
 };
 use crate::account_cache::ACCOUNT_BOUND_HEADERS;
 use crate::mitm::{
-    MitmCapture, ReplayDecision, ReplayHistory, UpstreamHeaders, UpstreamRefusal,
+    MitmCapture, ReplayDecision, ReplayHistory, UpstreamAttempt, UpstreamHeaders, UpstreamRefusal,
     UpstreamRequestHooks,
 };
 use crate::rate_limit_wait::RateLimitWaitPolicy;
@@ -1231,6 +1231,14 @@ pub trait UpstreamCredentialSource: Send + Sync {
         None
     }
 
+    /// The store directory the account health file is kept in
+    /// (`ah_credentials::account_health::ACCOUNT_HEALTH_FILE`, decision Q95),
+    /// where `ah credentials status` on this host reads it. The default has
+    /// none: health is then kept in memory only.
+    fn health_store(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// The live sessions of `live` (per session agent and bound account
     /// name) per account, as (agent, name) of the account itself: an
     /// OpenCode session bound to a held Codex login counts toward that
@@ -1536,11 +1544,25 @@ impl RegistryCredentialSource {
         // Limits and load are per account, whichever agent's session met them
         // or runs on it (decision Q39: the provider meters the account), and
         // whichever device's credential of it met them (Q86).
+        // Account health (decision Q95): a successful verification the
+        // registry recorded after an account's 401s began (`ah credentials
+        // verify`, a re-authentication) ends the episode; an unhealthy
+        // account is then held back like a limited one, with no reset to
+        // wait for.
+        for account in &agent_accounts {
+            if let (Some(at), Some(ah_credentials::VerifyResult::Success)) = (
+                account.telemetry.last_verified,
+                account.telemetry.last_verify_result.as_ref(),
+            ) {
+                book.health().record_verified(account.agent, &account.name, at);
+            }
+        }
         let limited: std::collections::HashSet<String> = agent_accounts
             .iter()
             .filter(|account| {
-                account_limited_until(view.as_ref(), book, account.agent, &account.name, now)
-                    .is_some()
+                book.is_unhealthy(account.agent, &account.name)
+                    || account_limited_until(view.as_ref(), book, account.agent, &account.name, now)
+                        .is_some()
             })
             .map(|account| account.name.clone())
             .collect();
@@ -2197,6 +2219,10 @@ impl UpstreamCredentialSource for RegistryCredentialSource {
         read_view(&config, chrono::Utc::now())
     }
 
+    fn health_store(&self) -> Option<PathBuf> {
+        self.load_config().ok()?.storage_dir().ok()
+    }
+
     fn load_by_account<'a>(
         &'a self,
         live: &'a super::selection::LiveBindings,
@@ -2402,6 +2428,11 @@ impl RemoteAccounts {
         let now = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms)?;
         let mut earliest: Option<i64> = None;
         for (agent, name) in &permitted {
+            // An unhealthy account (decision Q95) serves no retry and has no
+            // reset: it neither holds the earliest release back nor names it.
+            if self.book.is_unhealthy(*agent, name) {
+                continue;
+            }
             let until = account_limited_until(view.as_ref(), &self.book, *agent, name, now)?;
             earliest = Some(earliest.map_or(until, |earliest| earliest.min(until)));
         }
@@ -2423,6 +2454,11 @@ pub(crate) struct ConnectionInjection {
     accounts: Arc<RemoteAccounts>,
     /// The account a held request waits on (for `limit_wait_completed`).
     holding: std::sync::Mutex<Option<String>>,
+    /// The credentials of the accounts a request was detoured to
+    /// ([`ReplayDecision::Detour`], decision Q95), by account name: looked
+    /// up again by the detoured attempt and by the hooks that observe its
+    /// answer. At most one per account the session may use.
+    detours: std::sync::Mutex<std::collections::HashMap<String, UpstreamCredential>>,
 }
 
 impl ConnectionInjection {
@@ -2436,11 +2472,26 @@ impl ConnectionInjection {
             session,
             accounts,
             holding: std::sync::Mutex::new(None),
+            detours: std::sync::Mutex::default(),
         }
     }
 
     fn credential(&self) -> UpstreamCredential {
         self.credential.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// The credential an attempt was sent with: the detour's (`detour`
+    /// names its account), else the connection's.
+    fn attempt_credential(&self, detour: Option<&str>) -> UpstreamCredential {
+        detour
+            .and_then(|account| {
+                self.detours
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(account)
+                    .cloned()
+            })
+            .unwrap_or_else(|| self.credential())
     }
 
     fn set_credential(&self, credential: UpstreamCredential) {
@@ -2584,6 +2635,31 @@ impl ConnectionInjection {
         }
     }
 
+    /// The headers of a request presented with `credential`: the agent's
+    /// `headers` with the credential applied, and the credential's version.
+    async fn headers_with(
+        &self,
+        credential: &UpstreamCredential,
+        origin_host: &str,
+        headers: &[(String, String)],
+    ) -> Result<UpstreamHeaders, UpstreamRefusal> {
+        // The listener checked the CONNECT / base-URL host already and the
+        // tunnel is bound to it; this re-check keeps the rule local to the
+        // credential (and covers a switched or detoured account).
+        if !credential.serves_host(origin_host) {
+            return Err(self.refusal(&InjectionError::HostNotServed {
+                account: credential.account_name().to_string(),
+                host: origin_host.to_string(),
+            }));
+        }
+        let (presented, credential_generation) =
+            credential.for_request().await.map_err(|error| self.refusal(&error))?;
+        Ok(UpstreamHeaders {
+            headers: presented.apply(headers),
+            credential_generation,
+        })
+    }
+
     fn event(&self, event: &str, account: &str, reason: &str) -> AccountEventLine {
         AccountEventLine {
             at: chrono::Utc::now(),
@@ -2628,6 +2704,29 @@ impl ConnectionInjection {
         let now_time = chrono::Utc::now();
         let now = now_time.timestamp_millis();
         let account = current.account_name().to_string();
+        // Decision Q95: an unhealthy account (401s persisted, or a second
+        // channel confirmed them) has no reset to wait for; the session moves
+        // to a permitted alternate before anything is sent. With none, its
+        // own answer decides (and a success heals it).
+        if self.accounts.book.is_unhealthy(current.agent(), &account) {
+            return match self
+                .accounts
+                .alternate_for(&self.session, std::slice::from_ref(&account))
+                .await
+            {
+                Some(alternate) => {
+                    tracing::info!(
+                        capture_session_id = %self.session.id(),
+                        from = %account,
+                        to = %alternate.credential.account_name(),
+                        "the session's account is unhealthy; switched before sending"
+                    );
+                    self.switch_to(alternate.credential.clone(), &account, "account_unhealthy");
+                    alternate.credential
+                }
+                None => current,
+            };
+        }
         // Known limited by this proxy's book, or by another device whose
         // credential of the account met the limit (the limit view, Q86).
         let view = self.accounts.source.limit_view();
@@ -2706,6 +2805,11 @@ impl ConnectionInjection {
     /// gets at most one attempt per request (a wait-out hold, on an account
     /// whose reset is near, is the one replay on the same account), and the
     /// replays stay within [`replay_bound`] of the accounts tried.
+    ///
+    /// Decision Q95 (spec § Account health): a `401` is recorded as health
+    /// evidence and moves the session only once the account is unhealthy;
+    /// until then the request alone is detoured once
+    /// ([`ReplayDecision::Detour`]) and a detour's own fault is passed on.
     async fn decide_replay(
         &self,
         status: u16,
@@ -2715,13 +2819,35 @@ impl ConnectionInjection {
     ) -> ReplayDecision {
         use crate::proxy::{RateLimitDecision, WaitOutCause, decide_rate_limit_action};
         use ah_credentials::UpstreamFault;
-        let credential = self.credential();
+        use ah_credentials::account_health::HealthTransition;
+        // The account this attempt was sent on: a detour's, else the
+        // connection's.
+        let credential = self.attempt_credential(history.detour.as_deref());
         // The account's own agent keys its limits: a held login of a family
         // (decision Q39) is one account whichever agent's session met them.
         let account_agent = credential.agent();
         let account = credential.account_name().to_string();
         history.note(&account);
         let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+        // Decision Q95: every provider 401 to the account's credential is
+        // evidence about the account's health, recorded before anything else
+        // decides (the Q21 pass-on below included). A 401 the proxy answers
+        // itself (device token, guest key) never reaches here.
+        let health = (status == 401).then(|| {
+            self.accounts.book.health().record_auth_failure(
+                account_agent,
+                &account,
+                body,
+                &self.accounts.source.settings().health,
+            )
+        });
+        if health == Some(HealthTransition::BecameSuspect) {
+            self.session.record_event(&self.event(
+                "account_suspect",
+                &account,
+                &ah_credentials::account_health::auth_failure_class(body),
+            ));
+        }
         // Q21: a login the proxy refreshes was refreshed by the status
         // observer; its 401 is passed on for the agent to retry.
         if status == 401 && credential.refreshed.is_some() {
@@ -2750,12 +2876,22 @@ impl ConnectionInjection {
                     .book
                     .mark_limited(account_agent, &account, reset.reset_at_ms as i64);
             }
+            // Decision Q95: a 401 is not held back here; account health
+            // (recorded above) decides whether it marks the account.
+            UpstreamFault::AuthFailure { status: 401 } => {}
+            // An account-level 403 (suspended, out of credit) names its cause
+            // in the body: held back as before.
             UpstreamFault::LimitWithoutReset | UpstreamFault::AuthFailure { .. } => {
                 self.accounts.book.mark_limited(account_agent, &account, backoff_until);
             }
             UpstreamFault::Overload { .. } | UpstreamFault::Other => {
                 return ReplayDecision::PassOn;
             }
+        }
+        // One detour per request (decision Q95): the detour's own fault was
+        // recorded and marked above, and its answer goes to the agent.
+        if history.detour.is_some() {
+            return self.pass_on(status, headers, body, now_ms).await;
         }
         // The safety bound, checked after the account is marked: the mark
         // keeps concurrent requests off it however this one ends.
@@ -2769,14 +2905,35 @@ impl ConnectionInjection {
         let moved_on = self.session.binding().account.is_some_and(|bound| {
             bound != account
                 && !history.tried.contains(&bound)
-                && !ah_credentials::held::account_agents_serving(agent)
-                    .into_iter()
-                    .any(|serving| self.accounts.book.is_limited(serving, &bound, now_ms as i64))
+                && !ah_credentials::held::account_agents_serving(agent).into_iter().any(|serving| {
+                    self.accounts.book.is_limited(serving, &bound, now_ms as i64)
+                        || self.accounts.book.is_unhealthy(serving, &bound)
+                })
         });
         if moved_on {
             return ReplayDecision::Replay {
                 after: std::time::Duration::ZERO,
             };
+        }
+        // Decision Q95: a 401 to an account that is not (yet) unhealthy moves
+        // nothing. The session keeps its account and its affinity; this one
+        // request is sent once more on a permitted alternate, so the agent
+        // does not see a fault that may be transient. With no alternate (a
+        // named session, a single account) the 401 goes to the agent.
+        if status == 401 && !self.accounts.book.is_unhealthy(account_agent, &account) {
+            let Some(alternate) = self.accounts.alternate_for(&self.session, &history.tried).await
+            else {
+                return self.pass_on(status, headers, body, now_ms).await;
+            };
+            let to = alternate.credential.account_name().to_string();
+            self.detours
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(to.clone(), alternate.credential);
+            let mut line = self.event("request_detoured", &to, "suspect_401");
+            line.from_account = Some(account);
+            self.session.record_event(&line);
+            return ReplayDecision::Detour { account: to };
         }
         let settings = self.accounts.source.settings();
         let policy = RateLimitWaitPolicy::for_agent(Some(agent), settings.wait_out_up_to);
@@ -2814,6 +2971,11 @@ impl ConnectionInjection {
                     alternate.credential,
                     &account,
                     match reason {
+                        // Decision Q95: only an unhealthy account's 401 gets
+                        // here (a suspect one's was detoured above).
+                        ah_domain_types::AccountLineageReason::AuthFailure if status == 401 => {
+                            "account_unhealthy"
+                        }
                         ah_domain_types::AccountLineageReason::AuthFailure => "auth_failure",
                         _ => "rate_limit",
                     },
@@ -2929,21 +3091,33 @@ impl UpstreamRequestHooks for ConnectionInjection {
             })?;
             let current = self.current_credential().await.map_err(|error| self.refusal(&error))?;
             let current = self.skip_known_limited(current).await;
-            // The listener checked the CONNECT / base-URL host already and
-            // the tunnel is bound to it; this re-check keeps the rule local
-            // to the credential (and covers a switched account).
-            if !current.serves_host(origin_host) {
-                return Err(self.refusal(&InjectionError::HostNotServed {
-                    account: current.account_name().to_string(),
-                    host: origin_host.to_string(),
-                }));
+            self.headers_with(&current, origin_host, headers).await
+        })
+    }
+
+    /// Decision Q95: the one detoured attempt of a request whose account
+    /// answered a `401` but is not unhealthy, on the alternate
+    /// [`ConnectionInjection::decide_replay`] chose. The session's binding
+    /// is not touched.
+    fn rewrite_upstream_headers_on_detour<'a>(
+        &'a self,
+        origin_host: &'a str,
+        headers: &'a [(String, String)],
+        detour: &'a str,
+    ) -> BoxFuture<'a, Result<UpstreamHeaders, UpstreamRefusal>> {
+        Box::pin(async move {
+            let credential = self
+                .detours
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(detour)
+                .cloned();
+            match credential {
+                Some(credential) => self.headers_with(&credential, origin_host, headers).await,
+                // Not reachable (the decision stores it first); the
+                // connection's own account is the safe answer.
+                None => self.rewrite_upstream_headers(origin_host, headers).await,
             }
-            let (credential, credential_generation) =
-                current.for_request().await.map_err(|error| self.refusal(&error))?;
-            Ok(UpstreamHeaders {
-                headers: credential.apply(headers),
-                credential_generation,
-            })
         })
     }
 
@@ -2951,11 +3125,26 @@ impl UpstreamRequestHooks for ConnectionInjection {
         &'a self,
         _origin_host: &'a str,
         status: u16,
-        credential_generation: Option<u64>,
+        attempt: UpstreamAttempt<'a>,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let credential = self.credential();
-            credential.observe_status(status, credential_generation).await;
+            let credential = self.attempt_credential(attempt.detour);
+            credential.observe_status(status, attempt.credential_generation).await;
+            // Decision Q95: a successful answer heals a suspect or unhealthy
+            // account. A 401 that cannot be replayed (a refused WebSocket
+            // upgrade) is recorded here; a replayable one is recorded with
+            // its body's error code by the replay decision.
+            let health = self.accounts.book.health();
+            if status < 400 {
+                health.record_success(credential.agent(), credential.account_name());
+            } else if status == 401 && !attempt.replayable {
+                health.record_auth_failure(
+                    credential.agent(),
+                    credential.account_name(),
+                    b"",
+                    &self.accounts.source.settings().health,
+                );
+            }
         })
     }
 
@@ -2964,10 +3153,11 @@ impl UpstreamRequestHooks for ConnectionInjection {
         _origin_host: &str,
         status: u16,
         headers: &[(String, String)],
+        detour: Option<&str>,
     ) {
         // Recorded under the account's own agent: its limits are the
         // account's, whichever agent's session met them (decision Q39).
-        let credential = self.credential();
+        let credential = self.attempt_credential(detour);
         let account = credential.account_name().to_string();
         let observations = self.accounts.book.observe_headers(
             credential.agent(),
@@ -3008,8 +3198,11 @@ impl UpstreamRequestHooks for ConnectionInjection {
         Box::pin(self.decide_replay(status, headers, body, history))
     }
 
-    fn record_exchange(&self, capture: &MitmCapture) {
-        self.session.record_exchange(capture, self.credential().account_name());
+    /// The exchange is logged against the account its last attempt was
+    /// presented as: a detour's account (decision Q95), not the session's.
+    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>) {
+        self.session
+            .record_exchange(capture, self.attempt_credential(detour).account_name());
     }
 }
 

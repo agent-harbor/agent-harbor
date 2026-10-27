@@ -14,6 +14,8 @@
 //!   held logins (placeholder refreshes, issuer discovery, refusals).
 //! - [`capture`]: capture sessions — their bound account, policy and the
 //!   per-session request logs.
+//! - [`health`]: account health, when `401`s mark an account unhealthy
+//!   (decision Q95).
 //! - [`selection`]: proxy-side account selection, the limit book and the
 //!   selection settings (`specs/Remote-LLM-Proxy-Account-Selection.md`).
 //! - [`path_policy`]: the requests of an injected host that may carry the
@@ -34,6 +36,7 @@ pub mod auth_host;
 pub mod ca;
 pub mod capture;
 pub mod custody;
+pub mod health;
 pub mod injection;
 pub mod path_policy;
 pub mod relay;
@@ -52,6 +55,7 @@ pub use capture::{
     WELL_KNOWN_CAPTURE_SESSIONS,
 };
 pub use custody::{CustodyTracker, RegistrationCustody, mark_store};
+pub use health::AccountHealthMonitor;
 pub use injection::{
     AccountSelection, CredentialAudience, HELD_CREDENTIAL_MISSING, InjectionError,
     ROTATING_CREDENTIAL_UNSUPPORTED, RegistryCredentialSource, SelectedCredential,

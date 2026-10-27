@@ -139,6 +139,40 @@ fn events_of(setup: &ProxySetup, capture_session_id: &str) -> String {
     .unwrap_or_default()
 }
 
+/// The accounts the session's request log (`requests.jsonl`) names, once it
+/// holds at least `count` lines (the line is written after the answer is
+/// passed on).
+async fn logged_accounts(
+    setup: &ProxySetup,
+    log: &mut TestLog,
+    capture_session_id: &str,
+    count: usize,
+) -> Vec<String> {
+    let path = setup
+        .state_dir
+        .join("capture-sessions")
+        .join(capture_session_id)
+        .join("requests.jsonl");
+    let deadline = std::time::Instant::now() + STEP_TIMEOUT;
+    loop {
+        let accounts: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter_map(|line| line["account"].as_str().map(str::to_string))
+            .collect();
+        if accounts.len() >= count {
+            return accounts;
+        }
+        if std::time::Instant::now() > deadline {
+            log.fail(format!(
+                "the request log of {capture_session_id} has {accounts:?}, expected {count} lines"
+            ));
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Spec § Which account a session gets, step 4 and the load fallback:
 /// twelve unnamed sessions over three accounts with a cap of four are spread
 /// four per account, and each session's requests carry its own account's
@@ -1617,5 +1651,248 @@ async fn the_limit_view_shares_limits_and_load_across_devices() {
             answer.account(),
             answer.reason()
         ),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Account health (decision Q95)
+// ---------------------------------------------------------------------------
+
+/// Anthropic's answer to a key it does not accept.
+const AUTH_FAILURE_BODY: &str =
+    r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#;
+
+/// A provider that answers `401` to the keys in the map while their count
+/// lasts (`u32::MAX`: always), and `200` otherwise.
+fn auth_failure_responder(script: Arc<Mutex<HashMap<String, u32>>>) -> Responder {
+    Arc::new(move |request: &ObservedRequest| {
+        let key = request.header_values("x-api-key").concat();
+        let mut script = script.lock().expect("script");
+        match script.get_mut(&key) {
+            Some(remaining) if *remaining > 0 => {
+                *remaining = remaining.saturating_sub(u32::from(*remaining != u32::MAX));
+                SimResponse {
+                    status: 401,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: AUTH_FAILURE_BODY.into(),
+                }
+            }
+            _ => SimResponse::ok(),
+        }
+    })
+}
+
+/// The proxy's health record of `account_id`, from the store's health file.
+fn health_record(setup: &ProxySetup, account_id: &str) -> Option<serde_json::Value> {
+    let path = setup.credentials_dir.join(ah_credentials::account_health::ACCOUNT_HEALTH_FILE);
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    file["accounts"]
+        .as_array()?
+        .iter()
+        .find(|record| record["account_id"] == account_id)
+        .cloned()
+}
+
+/// The health file is written off the request path: wait for `matches`.
+async fn wait_for_health(
+    setup: &ProxySetup,
+    log: &mut TestLog,
+    account_id: &str,
+    what: &str,
+    matches: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + STEP_TIMEOUT;
+    loop {
+        if let Some(record) = health_record(setup, account_id).filter(|record| matches(record)) {
+            log.line(format!("health of {account_id}: {record}"));
+            return record;
+        }
+        if std::time::Instant::now() > deadline {
+            log.fail(format!(
+                "{what}: health of {account_id} is {:?}",
+                health_record(setup, account_id)
+            ));
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Decision Q95 (spec § Account health), against the real binary with its
+/// health clock moved by the test (`AH_ACCOUNT_HEALTH_TEST_CLOCK_OFFSET_FILE`,
+/// read only by the `test-support` build the tests spawn) instead of waiting
+/// minutes:
+///
+/// 1. a single `401` does not move the session: the request is detoured
+///    once to the alternate (the agent sees `200`), the session and its
+///    affinity stay on the account, which is only suspect; its next request
+///    succeeds there and heals it;
+/// 2. `401`s that persist past the 3-minute window (at +0, +2m and +3m10s on
+///    the health clock) mark the account unhealthy: the request that met
+///    the rule switches the session (`account_switched`, reason
+///    `account_unhealthy`), later requests cost the account no attempt, and
+///    a new session is not given it although it is the host's default;
+/// 3. the evidence (state, first `401`, count, window, class, second
+///    channel) is in the store's health file `ah credentials status` reads.
+#[tokio::test]
+async fn a_401_moves_sessions_only_when_it_persists() {
+    let mut log = TestLog::new("a_401_moves_sessions_only_when_it_persists");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(HashMap::<String, u32>::new()));
+    let mut provider =
+        ProviderSim::start_with(work.path(), auth_failure_responder(script.clone())).await;
+    let clock = work.path().join("health-clock-offset-ms");
+    std::fs::write(&clock, "0").expect("write the clock offset");
+    // A cap of 4: the sessions this test opens never push the default
+    // account into the load fallback, so only health decides.
+    let mut setup = setup_with(
+        work.path(),
+        &provider,
+        &["main", "spare"],
+        "[credentials.selection]\nmax-concurrent-per-account = 4\n",
+    )
+    .await;
+    setup.set_default_account("claude", "main");
+    setup.extra_env.push((
+        ah_credentials::account_health::TEST_CLOCK_OFFSET_FILE_ENV.to_string(),
+        clock.clone().into_os_string(),
+    ));
+    let proxy = setup.start(&mut log, "health").await;
+    let ca_pem = setup.ca_pem();
+    let minutes = |offset_ms: i64| std::fs::write(&clock, offset_ms.to_string()).expect("clock");
+
+    // ---- 1. one 401: detour, no switch, healed by the next success ----
+    let first = open(&proxy, &ca_pem, session("health-1")).await;
+    log.check(
+        first.account() == "main",
+        format!("bound to main: {}", first.json),
+    );
+    script.lock().expect("script").insert(key_of("main"), 1);
+    let response = call(&proxy, &ca_pem, &first.auth()).await;
+    log.check(
+        response.status == 200,
+        "the agent does not see the single 401",
+    );
+    let served = served_accounts(&mut provider);
+    log.check(
+        served == ["main", "spare"],
+        format!("the request was detoured once to the alternate: {served:?}"),
+    );
+    let events = events_of(&setup, &first.id());
+    log.line(format!("events: {events}"));
+    log.check(
+        events.contains("\"account_suspect\"")
+            && events.contains("\"authentication_error\"")
+            && events.contains("\"request_detoured\"")
+            && !events.contains("\"account_switched\""),
+        "the account is suspect and the request detoured; the session did not switch",
+    );
+    let logged = logged_accounts(&setup, &mut log, &first.id(), 1).await;
+    log.check(
+        logged == ["spare"],
+        format!("the detoured request is logged against the account that served it: {logged:?}"),
+    );
+    wait_for_health(
+        &setup,
+        &mut log,
+        "claude:main",
+        "suspect after one 401",
+        |record| record["state"] == "suspect" && record["failures"] == 1,
+    )
+    .await;
+    let again = open(&proxy, &ca_pem, session("health-1")).await;
+    log.check(
+        again.account() == "main" && again.reason() == "session_affinity",
+        format!("the affinity stayed on main: {}", again.json),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &first.auth()).await.status == 200
+            && served_accounts(&mut provider) == ["main"],
+        "the session's next request is served by its own account",
+    );
+    let healed = wait_for_health(
+        &setup,
+        &mut log,
+        "claude:main",
+        "healed by a success",
+        |record| record["state"] == "healthy",
+    )
+    .await;
+    log.check(
+        healed["recovered"]["cause"] == "success",
+        format!("recovered by the successful answer: {healed}"),
+    );
+
+    // ---- 2. 401s persisting past the window: unhealthy, sessions move ----
+    script.lock().expect("script").insert(key_of("main"), u32::MAX);
+    let persistent = open(&proxy, &ca_pem, session("health-2")).await;
+    log.check(
+        persistent.account() == "main",
+        "the healed account is selected again",
+    );
+    for (offset, label) in [(0, "+0"), (2 * 60_000, "+2m")] {
+        minutes(offset);
+        let response = call(&proxy, &ca_pem, &persistent.auth()).await;
+        log.check(
+            response.status == 200 && served_accounts(&mut provider) == ["main", "spare"],
+            format!("{label}: the 401 is detoured, the session not moved"),
+        );
+        log.check(
+            !events_of(&setup, &persistent.id()).contains("\"account_switched\""),
+            format!("{label}: no switch while the 401s have not persisted"),
+        );
+    }
+    let suspect = wait_for_health(&setup, &mut log, "claude:main", "still suspect", |record| {
+        record["state"] == "suspect" && record["failures"] == 2
+    })
+    .await;
+    log.check(
+        suspect["second_channel"]["outcome"] == "unavailable",
+        format!("no account-page check here: the persistence rule alone applies: {suspect}"),
+    );
+    minutes(3 * 60_000 + 10_000);
+    let response = call(&proxy, &ca_pem, &persistent.auth()).await;
+    log.check(
+        response.status == 200,
+        "the request that met the rule is served",
+    );
+    log.check(
+        served_accounts(&mut provider) == ["main", "spare"],
+        "the account that met the rule got one attempt",
+    );
+    let events = events_of(&setup, &persistent.id());
+    log.line(format!("events: {events}"));
+    log.check(
+        events.contains("\"account_switched\"") && events.contains("\"account_unhealthy\""),
+        "the session switched because the account is unhealthy",
+    );
+    let unhealthy = wait_for_health(&setup, &mut log, "claude:main", "unhealthy", |record| {
+        record["state"] == "unhealthy"
+    })
+    .await;
+    log.check(
+        unhealthy["cause"] == "persisted"
+            && unhealthy["failures"] == 3
+            && unhealthy["window_ms"] == 180_000
+            && unhealthy["failure_class"] == "authentication_error",
+        format!("the evidence names the rule that marked it: {unhealthy}"),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &persistent.auth()).await.status == 200
+            && served_accounts(&mut provider) == ["spare"],
+        "the session's later requests cost the unhealthy account nothing",
+    );
+    let fresh = open(&proxy, &ca_pem, session("health-3")).await;
+    log.check(
+        fresh.account() == "spare",
+        format!(
+            "a new session is not given the unhealthy default: {}",
+            fresh.json
+        ),
+    );
+    let health_file =
+        std::fs::read_to_string(setup.credentials_dir.join("account-health.json")).expect("read");
+    log.check(
+        !health_file.contains("sk-ant-api03") && !health_file.contains("invalid x-api-key"),
+        "the health file holds no key and no provider message",
     );
 }

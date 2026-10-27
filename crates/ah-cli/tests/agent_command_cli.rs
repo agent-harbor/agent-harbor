@@ -11,7 +11,7 @@
 use ah_cli::agent::command::{
     AhrFlusher, CommandCommands, SessionContext, SwitchOsArgs, SwitchOsHandoff,
 };
-use ah_cli::{AgentCommands, Cli, Commands, Parser};
+use ah_cli::{AgentCommands, Commands};
 use ah_domain_types::OperatingSystem;
 use ah_rest_api_contract::{SwitchOsRequest, SwitchOsResponse};
 use anyhow::Result;
@@ -31,7 +31,7 @@ fn test_agent_command_namespace_registered() {
         "--executor",
         "win-builder-3",
     ];
-    let cli = Cli::try_parse_from(args).expect("switch-os must be dispatchable");
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).expect("switch-os must be dispatchable");
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })
@@ -48,7 +48,7 @@ fn test_agent_command_namespace_registered() {
 #[test]
 fn test_agent_command_switch_os_without_executor() {
     let args = vec!["ah", "agent", "command", "switch-os", "linux"];
-    let cli = Cli::try_parse_from(args).expect("switch-os without executor parses");
+    let cli = ah_cli::try_parse_on_ah_main_stack(args).expect("switch-os without executor parses");
     assert!(matches!(
         cli.command,
         Some(Commands::Agent { subcommand })
@@ -64,7 +64,7 @@ fn test_agent_command_switch_os_without_executor() {
 #[test]
 fn test_agent_command_switch_os_rejects_unknown_os() {
     let args = vec!["ah", "agent", "command", "switch-os", "plan9"];
-    assert!(Cli::try_parse_from(args).is_err());
+    assert!(ah_cli::try_parse_on_ah_main_stack(args).is_err());
 }
 
 /// A flush double that records what it was asked to flush.
@@ -193,14 +193,14 @@ fn test_session_context_requires_session_id() {
 #[test]
 fn test_agent_sandbox_rejected_canonical_ah_sandbox_accepted() {
     let legacy_args = vec!["ah", "agent", "sandbox", "--", "echo", "hi"];
-    let legacy_parse = Cli::try_parse_from(legacy_args);
+    let legacy_parse = ah_cli::try_parse_on_ah_main_stack(legacy_args);
     assert!(
         legacy_parse.is_err(),
         "`ah agent sandbox` must be rejected as an unrecognized subcommand"
     );
 
     let canonical_args = vec!["ah", "sandbox", "--", "echo", "hi"];
-    let canonical_parse = Cli::try_parse_from(canonical_args);
+    let canonical_parse = ah_cli::try_parse_on_ah_main_stack(canonical_args);
     assert!(
         canonical_parse.is_ok(),
         "canonical `ah sandbox` must parse cleanly"

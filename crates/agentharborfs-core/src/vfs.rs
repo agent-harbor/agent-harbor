@@ -2860,10 +2860,13 @@ impl FsCore {
         // Falls through to the byte-copy path on every other
         // configuration (in-memory backstore, non-reflink FS,
         // cross-volume lower/upper, etc.).
-        let abs_lower_path = self.config.overlay.lower_root.as_ref().map(|root| {
-            let rel = path.strip_prefix("/").unwrap_or(path);
-            root.join(rel)
-        });
+        //
+        // The clone's source is the host file the byte copy below would
+        // read, so it comes from the lower layer's own path mapping: an
+        // interposed `path` is already the host path, and joining it onto
+        // `lower_root` named a file that does not exist, so no interposed
+        // copy-up ever took the fast path.
+        let abs_lower_path = lower_fs.host_path(path);
 
         let (content_id, file_len) = match abs_lower_path
             .as_deref()

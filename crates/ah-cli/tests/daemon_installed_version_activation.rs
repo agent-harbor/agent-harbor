@@ -8,9 +8,8 @@
 #![cfg(unix)]
 
 use ah_activation_store::{ActivationStore, LiveReference, LiveReferenceKind, VersionId};
+use ah_cli::Commands;
 use ah_cli::daemon::InstalledVersionStorageMode;
-use ah_cli::{Cli, Commands};
-use clap::Parser;
 use serde_json::Value;
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -43,7 +42,7 @@ const CLI_SYSTEM_SOCKET_DIR: &str = "/run/agentharborfsd";
 #[test]
 fn daemon_activate_installed_version_cli_parses_contract_flags() {
     let log = TestLog::new("daemon_activate_installed_version_cli_parses_contract_flags");
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "server",
         "activate-installed-version",
@@ -113,7 +112,7 @@ fn daemon_activate_installed_version_cli_parses_contract_flags() {
 #[test]
 fn daemon_cleanup_installed_version_cli_parses_contract_flags() {
     let log = TestLog::new("daemon_cleanup_installed_version_cli_parses_contract_flags");
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "server",
         "cleanup-installed-version",

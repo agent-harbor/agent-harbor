@@ -145,6 +145,20 @@ the measuring host).
   [Credentials-Management.md § Runtime Credential Switching](../Credentials-Management.md#runtime-credential-switching))
   is M6. It stays the fallback for the agents and versions that rule 4 selects
   and for the pending request of rule 3.
+- **When a `401` switches a session** (decision Q95,
+  [Remote-LLM-Proxy-Account-Selection.md § Account health](../Remote-LLM-Proxy-Account-Selection.md#account-health)).
+  "Revoked" in [§ The problem](#the-problem) means **unhealthy**: a
+  provider `401` that persists for the window (default 3 minutes, at least
+  two `401`s with no success between) or that Credential-Automation's
+  account-page check confirms. Only then is the session moved, by whichever
+  method its strategy selects, with the reason `account_unhealthy`. A single
+  `401` moves nothing: the session keeps its account (and its prompt
+  cache), and the proxy serves that one request by substitution on a
+  permitted alternate (a _detour_, M6 for one request), so the agent never
+  sees the transient fault. The `401` M1′ sends to an agent is the proxy's
+  own and is never evidence about an account's health. The device's local
+  LLM API proxy applies the same rule to its own switching
+  ([§ Local mode](../Remote-LLM-Proxy-Account-Selection.md#local-mode)).
 - The `apiKeyHelper` path for Claude Code was withdrawn on 2026-09-25
   ([Claude-Code.md § Credential switching](Claude-Code.md#credential-switching)); its
   2026-05-20 measurements are superseded because the helper made them measure

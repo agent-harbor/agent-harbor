@@ -839,6 +839,144 @@ async fn e2e_credentials_status_offline_reads_stored_state() {
     assert_eq!(tables, 1, "the reader created or migrated nothing");
 }
 
+/// Decision Q95 (`specs/Remote-LLM-Proxy-Account-Selection.md` § Account
+/// health; `specs/CLI/credentials.md` § `ah credentials status`): on a proxy
+/// host, the health file the remote LLM proxy keeps in the store
+/// (`account-health.json`, written here with the proxy's own types) is shown
+/// by the table (AVAILABLE), the single-account view ("Health" block: state,
+/// since, why, the 401s and the window, the second channel) and `--json`
+/// (each account's `health` object). The run is offline, which also proves
+/// the health is read from the store and not from the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_credentials_status_shows_account_health_and_its_evidence() {
+    use ah_credentials::account_health::{
+        AccountHealthBook, HealthSettings, SecondChannelResult, write_account_health,
+    };
+    let mut log = TestLog::new("account_health");
+    let fixture = Fixture::new("ah-q95-").await;
+    let now = now_ms();
+    fixture.seed_windows(now).await;
+
+    // What the proxy recorded: claude:work-a met the persistence rule (three
+    // 401s over 3m10s, no account-page check on this host); codex:work-b
+    // answered one 401 a minute ago and is only suspect.
+    let settings = HealthSettings::default();
+    let mut book = AccountHealthBook::new();
+    let first = now - 4 * MINUTE_MS;
+    book.record_auth_failure("claude:work-a", "authentication_error", first, &settings);
+    book.record_second_channel(
+        "claude:work-a",
+        first,
+        SecondChannelResult::unavailable(
+            first,
+            "no account-page check is available on this proxy host",
+        ),
+    );
+    book.record_auth_failure(
+        "claude:work-a",
+        "authentication_error",
+        first + 2 * MINUTE_MS,
+        &settings,
+    );
+    book.record_auth_failure(
+        "claude:work-a",
+        "authentication_error",
+        first + 3 * MINUTE_MS + 10_000,
+        &settings,
+    );
+    book.record_auth_failure(
+        "codex:work-b",
+        "invalid_api_key",
+        now - MINUTE_MS,
+        &settings,
+    );
+    assert!(book.is_unhealthy("claude:work-a"));
+    let store = CredentialsConfig {
+        ah_home_override: Some(fixture.home().to_path_buf()),
+        ..CredentialsConfig::default()
+    }
+    .storage_dir()
+    .expect("the store directory");
+    write_account_health(&store, &book.to_file(now))
+        .await
+        .expect("write the health file");
+
+    let offline = |args: &[&str]| {
+        let mut command = fixture.command(args);
+        command.env("AH_DAEMON_INPROC", "1");
+        command
+    };
+    let table = fixture.run_command(offline(&[]), &[], &mut log).await;
+    assert!(
+        table.success,
+        "the table run failed; see {}",
+        log.path.display()
+    );
+    let work_a = row(&table.stdout, "claude:work-a");
+    assert!(work_a.contains("unhealthy (401)"), "{work_a}");
+    let work_b = row(&table.stdout, "codex:work-b");
+    assert!(work_b.contains("· 401 suspect"), "{work_b}");
+
+    let detail = fixture
+        .run_command(offline(&["claude:work-a"]), &["claude:work-a"], &mut log)
+        .await;
+    assert!(
+        detail.success,
+        "the detail run failed; see {}",
+        log.path.display()
+    );
+    let text = &detail.stdout;
+    for expected in [
+        "  Available          unhealthy (401)\n",
+        "  Health             unhealthy since ",
+        "    why              3 × 401 (authentication_error) over 3m10s, persisting past the 3m \
+         window\n",
+        "    401s             3 from ",
+        "(window 3m, at least 2)\n",
+        "    second channel   unavailable via none at ",
+        ": no account-page check is available on this proxy host\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+    }
+
+    let json = fixture.run_command(offline(&["--json"]), &["--json"], &mut log).await;
+    assert!(
+        json.success,
+        "the JSON run failed; see {}",
+        log.path.display()
+    );
+    let list: serde_json::Value = serde_json::from_str(&json.stdout).expect("JSON");
+    let health = &account_json(&list, "claude:work-a")["health"];
+    assert_eq!(health["state"], "unhealthy", "{health}");
+    assert_eq!(health["cause"], "persisted", "{health}");
+    assert_eq!(health["failures"], 3, "{health}");
+    assert_eq!(health["window_ms"], 180_000, "{health}");
+    assert_eq!(health["first_failure_at_ms"], first, "{health}");
+    assert_eq!(
+        health["second_channel"]["outcome"], "unavailable",
+        "{health}"
+    );
+    assert!(
+        health["why"]
+            .as_str()
+            .is_some_and(|why| why.contains("persisting past the 3m window")),
+        "{health}"
+    );
+    let suspect = &account_json(&list, "codex:work-b")["health"];
+    assert_eq!(suspect["state"], "suspect", "{suspect}");
+    assert_eq!(suspect["failure_class"], "invalid_api_key", "{suspect}");
+    // The JSON stays the REST list shape for every other field.
+    let _: AccountLimitsList =
+        serde_json::from_str(&json.stdout).expect("--json is still the list shape");
+    for (label, text) in [
+        ("table", &table.stdout),
+        ("detail", text),
+        ("json", &json.stdout),
+    ] {
+        assert_no_secret(label, text);
+    }
+}
+
 /// With registry credential files holding marker secrets, the table, the JSON
 /// and the watch's NDJSON contain no marker and nothing shaped like the GUI
 /// token the command minted.
