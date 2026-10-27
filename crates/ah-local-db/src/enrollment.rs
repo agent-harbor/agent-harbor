@@ -28,7 +28,7 @@
 
 use sqlx::{AnyPool, Row};
 
-use crate::db_time::backend_is_postgres;
+use crate::db_time::{backend_is_postgres, conn_is_postgres};
 use crate::dialect::{portable, portable_conn};
 use crate::{Error, Result};
 
@@ -93,6 +93,27 @@ pub struct SvidSessionScope {
 pub const SVID_SCOPE_EXECUTOR: &str = "executor";
 /// `issued_svids.scope` of a per-session VM's identity.
 pub const SVID_SCOPE_SESSION: &str = "session";
+
+/// Advisory-lock namespace of [`IssuedSvidStore::lock_identity_on`].
+const IDENTITY_LOCK_NAMESPACE: &str = "ah:issued-svids:identity:";
+/// Advisory-lock namespace of [`IssuedSvidStore::lock_session_on`].
+const SESSION_LOCK_NAMESPACE: &str = "ah:issued-svids:session:";
+
+/// The lock behind [`IssuedSvidStore::lock_identity_on`] and
+/// [`IssuedSvidStore::lock_session_on`], on `key`.
+async fn lock_issuance_on(conn: &mut sqlx::AnyConnection, key: String) -> Result<()> {
+    if conn_is_postgres(conn) {
+        sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))")
+            .bind(key)
+            .execute(&mut *conn)
+            .await?;
+    } else {
+        sqlx::query("UPDATE issued_svids SET revoked_at = revoked_at WHERE 1 = 0")
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
+}
 
 /// Every `issued_svids` column, in the order [`issued_svid_from_row`] reads
 /// them.
@@ -257,6 +278,57 @@ impl<'a> IssuedSvidStore<'a> {
         row_opt.as_ref().map(issued_svid_from_row).transpose()
     }
 
+    /// Serialize, on the caller's transaction, every statement that issues or
+    /// revokes an SVID of `tenant`'s executor `vm_id` (Executor-Enrollment
+    /// §3.7, "Renewal"). Held until the transaction ends.
+    ///
+    /// Revocation marks the executor's *existing* rows; a renewal that read
+    /// the old row as live before a revocation committed would otherwise
+    /// insert its new serial after the revoking statement took its snapshot,
+    /// and that serial would escape the revocation (PostgreSQL READ COMMITTED
+    /// takes a snapshot per statement:
+    /// <https://www.postgresql.org/docs/current/transaction-iso.html#XACT-READ-COMMITTED>).
+    /// Every renewal, issuance and revocation of the identity takes this lock
+    /// first, and a renewal re-reads the row it renews once it holds it.
+    ///
+    /// * PostgreSQL: a transaction-scoped advisory lock on a key naming the
+    ///   organization and the executor, length-prefixed so no two identities
+    ///   share one (a collision of the hashed key would only serialize two
+    ///   identities that need not wait for each other).
+    /// * SQLite: a write that matches no row, which takes the database writer
+    ///   lock before anything is read, so a deferred transaction is never left
+    ///   to fail its later write with `SQLITE_BUSY_SNAPSHOT`.
+    pub async fn lock_identity_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        vm_id: &str,
+    ) -> Result<()> {
+        lock_issuance_on(
+            conn,
+            format!("{IDENTITY_LOCK_NAMESPACE}{}:{tenant}:{vm_id}", tenant.len()),
+        )
+        .await
+    }
+
+    /// [`Self::lock_identity_on`] for every SVID bound to `tenant`'s session
+    /// `session_id`: a session-scoped renewal and the teardown that revokes the
+    /// session's identities take it, so a renewal never lands after the
+    /// teardown's revocation (Executor-Enrollment §3.1.1).
+    pub async fn lock_session_on(
+        conn: &mut sqlx::AnyConnection,
+        tenant: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        lock_issuance_on(
+            conn,
+            format!(
+                "{SESSION_LOCK_NAMESPACE}{}:{tenant}:{session_id}",
+                tenant.len()
+            ),
+        )
+        .await
+    }
+
     /// Mark every non-revoked row belonging to `vm_id` as revoked at
     /// `revoked_at_unix`. Used by the presence reaper when an executor's
     /// `reattach_window` expires.
@@ -287,8 +359,13 @@ impl<'a> IssuedSvidStore<'a> {
         vm_id: &str,
         revoked_at_unix: i64,
     ) -> Result<u64> {
-        let mut conn = self.pool.acquire().await?;
-        Self::revoke_by_tenant_and_vm_on(&mut conn, tenant, vm_id, revoked_at_unix).await
+        // A transaction of its own, so the issuance lock the revocation takes
+        // ([`Self::lock_identity_on`]) is held until its UPDATE commits.
+        let mut tx = self.pool.begin().await?;
+        let revoked =
+            Self::revoke_by_tenant_and_vm_on(&mut tx, tenant, vm_id, revoked_at_unix).await?;
+        tx.commit().await?;
+        Ok(revoked)
     }
 
     /// [`Self::revoke_by_tenant_and_vm`] on a caller-owned connection,
@@ -301,6 +378,9 @@ impl<'a> IssuedSvidStore<'a> {
         vm_id: &str,
         revoked_at_unix: i64,
     ) -> Result<u64> {
+        // A renewal of this identity in flight finishes first, so its new
+        // serial is among the rows revoked here ([`Self::lock_identity_on`]).
+        Self::lock_identity_on(conn, tenant, vm_id).await?;
         let sql = portable_conn(
             conn,
             r#"
@@ -424,6 +504,9 @@ impl<'a> IssuedSvidStore<'a> {
         session_id: &str,
         revoked_at_unix: i64,
     ) -> Result<u64> {
+        // As for an executor's revocation: a renewal of one of the session's
+        // identities in flight finishes first ([`Self::lock_session_on`]).
+        Self::lock_session_on(conn, tenant, session_id).await?;
         let sql = portable_conn(
             conn,
             &format!(

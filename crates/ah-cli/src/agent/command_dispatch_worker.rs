@@ -714,7 +714,7 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
     request_of(&cmd.verb, cmd.payload.as_deref())
 }
 
-/// [`build_request`] for a command's stored `verb` and `payload`: the request
+/// `build_request` for a command's stored `verb` and `payload`: the request
 /// a command delivers, also read back by the gateway to check what a later
 /// request on the connection is for (`access_point`).
 pub fn request_of(verb: &str, payload: Option<&str>) -> Option<PullRpcRequest> {

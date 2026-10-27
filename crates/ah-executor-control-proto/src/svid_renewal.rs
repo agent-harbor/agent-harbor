@@ -34,7 +34,10 @@ pub const SVID_RENEWAL_DOMAIN: &[u8] = b"agent-harbor/executor-svid-renewal/v1";
 
 /// How far `signed_at` may be from the verifier's clock, in seconds, either
 /// way. A proof is also spent on first use, so the window bounds only how
-/// long a proof that was never presented stays presentable.
+/// long a proof that was never presented stays presentable. What the
+/// verifier spends is the statement ([`signing_input`]), not the signature,
+/// so a second signature over the same statement (ECDSA signatures are
+/// malleable) is a replay; a signer makes one renewal per signing second.
 pub const SVID_RENEWAL_FRESHNESS_SECS: i64 = 300;
 
 /// The error code every refused renewal answers with. The reason is logged

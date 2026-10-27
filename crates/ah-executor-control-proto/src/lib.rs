@@ -831,8 +831,6 @@ impl PullRpcError {
 }
 
 impl PullRpcRequest {
-    /// Stable string used for tracing/log lines. Mirrors the variant name
-    /// in lowercase snake_case.
     /// The session a request acts for, when it names one: the session whose
     /// workspace, recording or run it reads or drives. A gateway delivers a
     /// session-scoped executor identity only requests that name its own
@@ -864,6 +862,8 @@ impl PullRpcRequest {
         }
     }
 
+    /// Stable string used for tracing/log lines. Mirrors the variant name
+    /// in lowercase snake_case.
     pub fn method_name(&self) -> &'static str {
         match self {
             PullRpcRequest::GetSessionDiff { .. } => "get_session_diff",

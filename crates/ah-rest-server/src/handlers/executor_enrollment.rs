@@ -1684,10 +1684,22 @@ async fn handle_svid_renewal(
     ) {
         return refused("the renewal signature does not verify with the certificate's key");
     }
-    // Spend the proof before anything is issued for it.
+    // Spend the proof before anything is issued for it. What is spent is the
+    // signed statement (serial, organization, signing time), not the
+    // signature bytes: an ECDSA signature is malleable, since `(r, n - s)`
+    // verifies wherever `(r, s)` does (SEC 1 v2 §4.1.4,
+    // <https://www.secg.org/sec1-v2.pdf>), and `ring` accepts both. Keyed on
+    // the signature, one observed proof would renew twice.
     let proof_key = {
         use sha2::{Digest, Sha256};
-        format!("svid-renewal:{}", hex::encode(Sha256::digest(&signature)))
+        format!(
+            "svid-renewal:{}",
+            hex::encode(Sha256::digest(svid_renewal::signing_input(
+                &serial_hex,
+                &proof.org_id,
+                proof.signed_at,
+            )))
+        )
     };
     if let Err(response) = consume_single_use(
         &service,
@@ -2177,6 +2189,11 @@ async fn record_issued_unless_scope_conflict(
     row: &IssuedSvidRow,
 ) -> Result<(), IssuanceRefusal> {
     let mut tx = service.db.begin_tenant_tx(&row.tenant).await.map_err(IssuanceRefusal::Store)?;
+    // Two redemptions of one executor id with different scopes must not both
+    // pass the check below before either inserts.
+    IssuedSvidStore::lock_identity_on(&mut tx, &row.tenant, &row.vm_id)
+        .await
+        .map_err(IssuanceRefusal::Store)?;
     let conflict = IssuedSvidStore::has_live_issuance_of_other_scope_on(
         &mut tx,
         &row.tenant,
@@ -2483,6 +2500,24 @@ async fn rotate_svid_for_identity(
         .begin_tenant_tx(tenant)
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?;
+    let found = IssuedSvidStore::get_by_serial_for_tenant_on(&mut tx, tenant, serial_hex)
+        .await
+        .map_err(|e| RotationError::Internal(e.to_string()))?
+        .ok_or(RotationError::UnknownSerial)?;
+    // Serialize with every revocation of this identity (and, for a
+    // session-scoped one, with its session's teardown), then read the row
+    // again under the lock: a revocation that committed while this request
+    // waited is seen, and one that comes later revokes the serial issued here
+    // too ([`IssuedSvidStore::lock_identity_on`]). The identity is locked
+    // before the session, the order every caller uses.
+    IssuedSvidStore::lock_identity_on(&mut tx, tenant, &found.vm_id)
+        .await
+        .map_err(|e| RotationError::Internal(e.to_string()))?;
+    if let Some(session) = found.session.as_ref() {
+        IssuedSvidStore::lock_session_on(&mut tx, tenant, &session.session_id)
+            .await
+            .map_err(|e| RotationError::Internal(e.to_string()))?;
+    }
     let record = IssuedSvidStore::get_by_serial_for_tenant_on(&mut tx, tenant, serial_hex)
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?

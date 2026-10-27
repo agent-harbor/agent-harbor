@@ -2259,6 +2259,31 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
         );
     }
 
+    // The VM enrolls after that mid-flight teardown revoked the session's
+    // (then still empty) identity (Executor-Enrollment §3.1.1): its
+    // session-scoped SVID must not outlive the post-launch teardown either.
+    let svids = ah_local_db::IssuedSvidStore::new(state.db.pool());
+    let now = chrono::Utc::now().timestamp();
+    svids
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: "5e1a7e".to_string(),
+            tenant: ADMISSION_TEST_TENANT.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: vm_name.to_string(),
+            spiffe_id: format!("spiffe://ah.local/ah/executor/{vm_name}"),
+            issued_at: now,
+            expires_at: now + 3_600,
+            revoked_at: None,
+            session: Some(ah_local_db::SvidSessionScope {
+                session_id: session_id.clone(),
+                lease_id: None,
+            }),
+        })
+        .await
+        .expect("the late-enrolled VM's SVID");
+
     // Unblock launch(): the launcher now acquires the resource. This is
     // the moment the leak would occur without the fix.
     launcher.launch_unblock.notify_one();
@@ -2313,6 +2338,16 @@ async fn concurrent_stop_session_during_launch_does_not_leak_resource_acquired_a
     assert!(
         state.active_vm_session_launches.lock().await.is_empty(),
         "REST active-launch registry must be drained after mid-launch cancellation"
+    );
+    assert!(
+        svids
+            .get_by_serial("5e1a7e")
+            .await
+            .expect("read")
+            .expect("row")
+            .revoked_at
+            .is_some(),
+        "the post-launch teardown must revoke the identity the VM enrolled after the          mid-flight teardown"
     );
 }
 

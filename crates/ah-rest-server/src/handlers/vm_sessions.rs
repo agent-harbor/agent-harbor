@@ -553,6 +553,9 @@ pub async fn launch(
                     "VmSessionLauncher::teardown after mid-launch cancellation failed"
                 );
             }
+            // The concurrent teardown revoked the session's identity before
+            // the VM could have enrolled; revoke whatever it enrolled since.
+            revoke_session_identity(&state, &org_id, &session_id, "launch failure").await;
         } else if let Err(cleanup_err) =
             teardown_active_vm_session_launch(&state, &session_id, "launch failure").await
         {
@@ -610,6 +613,9 @@ pub async fn launch(
                 "VmSessionLauncher::teardown after mid-launch cancellation failed"
             );
         }
+        // As above: the VM may have enrolled after the concurrent teardown
+        // revoked the session's identity.
+        revoke_session_identity(&state, &org_id, &session_id, "mid-launch cancellation").await;
         record_vm_session_state(
             &state,
             &req,

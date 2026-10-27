@@ -13,7 +13,9 @@
 //! - the placement matcher, on every scope it applies, never offers a
 //!   per-session VM, while the organization's own executor stays a candidate;
 //! - the connected-executor pool (the hosted placement candidate set) never
-//!   lists, or selects by id, a lease bound to a session-scoped issuance.
+//!   lists, or selects by id, a lease bound to a session-scoped issuance;
+//! - a revocation waits for a renewal of the same identity in flight and
+//!   revokes its new serial too.
 //!
 //! All against the SQLite store (full migration set on open). The hosted
 //! (PostgreSQL) half is driven end to end by
@@ -282,4 +284,54 @@ async fn a_session_is_live_until_it_is_terminal() {
     assert!(ah_local_db::session_is_live_on(&mut conn, "s-running").await.unwrap());
     assert!(!ah_local_db::session_is_live_on(&mut conn, "s-done").await.unwrap());
     assert!(!ah_local_db::session_is_live_on(&mut conn, "s-missing").await.unwrap());
+}
+
+/// SQLite parity of the issuance lock (`IssuedSvidStore::lock_identity_on`,
+/// Executor-Enrollment §3.7 "Renewal"): there it is the database writer lock,
+/// so a revocation of an identity waits while a renewal of it is being
+/// recorded, and then revokes the renewed serial too, as on PostgreSQL
+/// (driven end to end by `hosted_executor_identity`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revocation_waits_for_a_renewal_in_flight_and_revokes_its_serial() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("svids.sqlite").display());
+    let db = Database::open(&url, &ah_local_db::connection::PoolConfig::default())
+        .await
+        .unwrap();
+    let pool = db.pool().clone();
+    IssuedSvidStore::new(&pool)
+        .record_issued(&row("cc01", "vm-race", None))
+        .await
+        .unwrap();
+
+    let mut renewal = pool.begin().await.unwrap();
+    IssuedSvidStore::lock_identity_on(&mut renewal, ORG, "vm-race").await.unwrap();
+    IssuedSvidStore::record_issued_on(&mut renewal, &row("cc02", "vm-race", None))
+        .await
+        .unwrap();
+    let revocation = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            let revoked = IssuedSvidStore::revoke_by_tenant_and_vm_on(&mut tx, ORG, "vm-race", 700)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            revoked
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let waited = !revocation.is_finished();
+    renewal.commit().await.unwrap();
+    let revoked = revocation.await.unwrap();
+
+    assert!(waited, "the revocation must wait for the renewal in flight");
+    assert_eq!(revoked, 2, "the renewed serial is revoked with the old one");
+    let store = IssuedSvidStore::new(&pool);
+    for serial in ["cc01", "cc02"] {
+        assert!(
+            store.get_by_serial(serial).await.unwrap().unwrap().revoked_at.is_some(),
+            "{serial} must be revoked"
+        );
+    }
 }

@@ -22,7 +22,10 @@
 //! - a per-session VM's identity (the bootstrap scope `/vm-sessions/launch`
 //!   mints) never joins the organization's executor pool: another member's
 //!   task is never placed on it, and the gateway delivers it nothing but its
-//!   own session's work.
+//!   own session's work;
+//! - a renewal and a revocation of one identity serialize, so no renewed
+//!   serial outlives a revocation, and a renewal proof is spent by its
+//!   statement, so a malleated copy of its signature renews nothing.
 
 #![allow(clippy::too_many_lines)]
 
@@ -1076,6 +1079,58 @@ fn renewal_body(org: &Org, svid: &Svid, signed_at: i64) -> Value {
     })
 }
 
+/// The other valid encoding of an ASN.1 DER ECDSA P-256 signature `(r, s)`:
+/// `(r, n - s)`, which verifies for the same statement and key (SEC 1 v2
+/// §4.1.4, <https://www.secg.org/sec1-v2.pdf>; `ring` does not require a
+/// low `s`). A verifier that spends the signature bytes would take it for a
+/// fresh proof.
+fn malleated_signature(der: &[u8]) -> Vec<u8> {
+    // The order n of the P-256 group (FIPS 186-4 D.1.2.3).
+    const N: [u8; 32] = [
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63,
+        0x25, 0x51,
+    ];
+    fn integer(bytes: &[u8]) -> (&[u8], &[u8]) {
+        assert_eq!(bytes[0], 0x02, "an INTEGER");
+        let len = usize::from(bytes[1]);
+        (&bytes[2..2 + len], &bytes[2 + len..])
+    }
+    fn encode(value: &[u8]) -> Vec<u8> {
+        let start = value.iter().position(|byte| *byte != 0).unwrap_or(value.len() - 1);
+        let mut content = value[start..].to_vec();
+        if content[0] & 0x80 != 0 {
+            content.insert(0, 0);
+        }
+        let mut out = vec![0x02, u8::try_from(content.len()).expect("short")];
+        out.extend(content);
+        out
+    }
+    assert_eq!(der[0], 0x30, "a SEQUENCE");
+    let (r, rest) = integer(&der[2..]);
+    let (s, _) = integer(rest);
+    let mut s32 = [0u8; 32];
+    let s = &s[s.len().saturating_sub(32)..];
+    s32[32 - s.len()..].copy_from_slice(s);
+    // n - s, big-endian, with borrow.
+    let mut flipped = [0u8; 32];
+    let mut borrow = 0i16;
+    for i in (0..32).rev() {
+        let mut digit = i16::from(N[i]) - i16::from(s32[i]) - borrow;
+        borrow = 0;
+        if digit < 0 {
+            digit += 256;
+            borrow = 1;
+        }
+        flipped[i] = u8::try_from(digit).expect("a byte");
+    }
+    assert_eq!(borrow, 0, "s < n");
+    let body: Vec<u8> = [encode(r), encode(&flipped)].concat();
+    let mut out = vec![0x30, u8::try_from(body.len()).expect("short")];
+    out.extend(body);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Item 2: renewal keeps a service executor's live connection
 // ---------------------------------------------------------------------------
@@ -1084,7 +1139,8 @@ fn renewal_body(org: &Org, svid: &Svid, signed_at: i64) -> Value {
 /// path (the production daemon renewal, `ah_cli::server::svid_renewal`) and
 /// tells the gateway over its live connection, which adopts the renewed
 /// serial: the connection outlives the old SVID's expiry and keeps getting
-/// work. The renewal path refuses a replayed proof, a stale one, one signed
+/// work. The renewal path refuses a replayed proof (byte for byte, or under
+/// the other valid encoding of its ECDSA signature), a stale one, one signed
 /// by another key and a certificate the deployment's CA did not sign.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn hosted_a_service_executor_renews_its_svid_and_keeps_its_connection() {
@@ -1165,8 +1221,30 @@ async fn hosted_a_service_executor_renews_its_svid_and_keeps_its_connection() {
     };
     let now = chrono::Utc::now().timestamp();
     let replayed_body = renewal_body(&org, &renewed_svid, now);
+    // The same statement under the other valid encoding of its signature.
+    let malleate = |body: &Value| {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let signature = b64
+            .decode(body["proof"]["signature"].as_str().expect("signature"))
+            .expect("base64");
+        let mut body = body.clone();
+        body["proof"]["signature"] = json!(b64.encode(malleated_signature(&signature)));
+        body
+    };
+    let malleated_body = malleate(&replayed_body);
     let first = hosted.post("/api/v1/executors/enroll", None, replayed_body.clone()).await;
     let replay = hosted.post("/api/v1/executors/enroll", None, replayed_body).await;
+    let malleated_replay = hosted.post("/api/v1/executors/enroll", None, malleated_body).await;
+    // A malleated signature does verify: over a statement never spent, it
+    // renews, so the refusal above is the replay's.
+    let malleated_fresh = hosted
+        .post(
+            "/api/v1/executors/enroll",
+            None,
+            malleate(&renewal_body(&org, &renewed_svid, now + 1)),
+        )
+        .await;
     let stale = hosted
         .post(
             "/api/v1/executors/enroll",
@@ -1217,8 +1295,14 @@ async fn hosted_a_service_executor_renews_its_svid_and_keeps_its_connection() {
         )
         .await;
     hosted.record(format!(
-        "renewed={renewed:?} lease_serial={lease_serial:?} closed={closed} after={after:?}          first={} replay={} stale={} wrong_key={} foreign={}",
-        first.status, replay.status, stale.status, wrong_key.status, foreign.status
+        "renewed={renewed:?} lease_serial={lease_serial:?} closed={closed} after={after:?}          first={} replay={} malleated_replay={} malleated_fresh={} stale={} wrong_key={} foreign={}",
+        first.status,
+        replay.status,
+        malleated_replay.status,
+        malleated_fresh.status,
+        stale.status,
+        wrong_key.status,
+        foreign.status
     ));
 
     assert_ne!(
@@ -1250,8 +1334,18 @@ async fn hosted_a_service_executor_renews_its_svid_and_keeps_its_connection() {
         "a fresh proof renews: {}",
         first.text
     );
+    assert_eq!(
+        malleated_fresh.status,
+        StatusCode::OK,
+        "a malleated signature over a fresh statement verifies: {}",
+        malleated_fresh.text
+    );
     for (what, response) in [
         ("a replayed proof", &replay),
+        (
+            "a replayed proof under its malleated signature",
+            &malleated_replay,
+        ),
         ("a stale proof", &stale),
         ("a proof signed by another key", &wrong_key),
         ("a certificate another CA signed", &foreign),
@@ -1728,6 +1822,167 @@ async fn hosted_a_per_session_identity_renews_only_while_its_session_is_live() {
         StatusCode::UNAUTHORIZED,
         "a session-scoped identity must not renew past its session: {}",
         ended.text
+    );
+    hosted.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Review: renewal and revocation serialize
+// ---------------------------------------------------------------------------
+
+/// Hold the issuance lock of `org`'s executor `executor_id` in a transaction
+/// of the admin login ([`ah_local_db::IssuedSvidStore::lock_identity_on`]), as
+/// an issuance or revocation of that identity in flight holds it.
+async fn hold_identity_lock(
+    hosted: &Hosted,
+    org: &Org,
+    executor_id: &str,
+) -> sqlx::Transaction<'static, sqlx::Any> {
+    let mut held = hosted.admin.begin().await.expect("begin the holding transaction");
+    ah_local_db::IssuedSvidStore::lock_identity_on(&mut held, &org.org_id, executor_id)
+        .await
+        .expect("take the identity's issuance lock");
+    held
+}
+
+/// Wait until some statement of this database waits for an advisory lock.
+async fn wait_for_a_lock_waiter(hosted: &Hosted) {
+    timeout(STEP_TIMEOUT, async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_catalog.pg_locks \
+                 WHERE locktype = 'advisory' AND NOT granted \
+                   AND database = (SELECT oid FROM pg_catalog.pg_database \
+                                   WHERE datname = current_database())",
+            )
+            .fetch_one(&hosted.admin)
+            .await
+            .expect("read pg_locks");
+            if waiting > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a request must wait for the identity's issuance lock");
+}
+
+async fn live_serials(hosted: &Hosted, org: &Org, executor_id: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT serial_hex FROM issued_svids \
+         WHERE tenant = $1 AND vm_id = $2 AND revoked_at IS NULL ORDER BY serial_hex",
+    )
+    .bind(&org.org_id)
+    .bind(executor_id)
+    .fetch_all(&hosted.admin)
+    .await
+    .expect("read the executor's live issuances")
+}
+
+/// A renewal and a revocation of one identity serialize, whichever comes
+/// first, so no renewed serial outlives the revocation:
+///
+/// - a renewal that read the SVID as live and then waited while a revocation
+///   committed is refused (it re-reads the row once it holds the lock);
+/// - a revocation that waited while a renewal was being recorded revokes the
+///   renewed serial too;
+/// - a revoked SVID does not renew afterwards.
+///
+/// Without the lock, the renewal's new serial is inserted after the revoking
+/// UPDATE took its snapshot (READ COMMITTED), and stays live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_a_renewal_racing_a_revocation_never_outlives_it() {
+    let hosted = Hosted::new("renewal-races-revocation").await;
+    let org = hosted.seed_org().await;
+
+    // A renewal waits for a revocation in flight, which then commits.
+    let (first_id, first) = hosted.seed_pool_executor(&org, "renewal-waits").await;
+    let held = hold_identity_lock(&hosted, &org, &first_id).await;
+    let renewal = hosted.renew_with_proof(&org, &first);
+    let revocation = async {
+        let mut held = held;
+        wait_for_a_lock_waiter(&hosted).await;
+        ah_local_db::IssuedSvidStore::revoke_by_tenant_and_vm_on(
+            &mut held,
+            &org.org_id,
+            &first_id,
+            chrono::Utc::now().timestamp(),
+        )
+        .await
+        .expect("revoke while the renewal waits");
+        held.commit().await.expect("commit the revocation");
+    };
+    let (renewed_after_revocation, ()) = tokio::join!(renewal, revocation);
+    let first_live = live_serials(&hosted, &org, &first_id).await;
+    let renewed_revoked = hosted.renew_with_proof(&org, &first).await;
+
+    // A revocation waits for a renewal being recorded, which then commits.
+    let (second_id, _second) = hosted.seed_pool_executor(&org, "revocation-waits").await;
+    // Hold the lock as a renewal recording its new serial holds it, revoke
+    // over the REST route meanwhile, and only then let that row commit.
+    let mut held = hold_identity_lock(&hosted, &org, &second_id).await;
+    let in_flight = issue_leaf(&hosted.ca, &executor_spiffe_id(&second_id), &[], true);
+    let now = chrono::Utc::now().timestamp();
+    ah_local_db::IssuedSvidStore::record_issued_on(
+        &mut held,
+        &ah_local_db::IssuedSvidRow {
+            serial_hex: in_flight.serial_hex.clone(),
+            tenant: org.org_id.clone(),
+            team_id: Some(org.team_id.clone()),
+            owner_user_id: None,
+            project: None,
+            vm_id: second_id.clone(),
+            spiffe_id: executor_spiffe_id(&second_id),
+            issued_at: now,
+            expires_at: now + 3_600,
+            revoked_at: None,
+            session: None,
+        },
+    )
+    .await
+    .expect("record the in-flight renewal's serial");
+    let revoking = revoke(&hosted, &org, &second_id);
+    let commit = async {
+        wait_for_a_lock_waiter(&hosted).await;
+        held.commit().await.expect("commit the in-flight renewal");
+    };
+    let ((), ()) = tokio::join!(revoking, commit);
+    let second_live = live_serials(&hosted, &org, &second_id).await;
+
+    hosted.record(format!(
+        "renewal_after_revocation={} {} first_live={first_live:?} renewed_revoked={} \
+         in_flight={} second_live={second_live:?}",
+        renewed_after_revocation.status,
+        renewed_after_revocation.text,
+        renewed_revoked.status,
+        in_flight.serial_hex
+    ));
+    assert_eq!(
+        renewed_after_revocation.status,
+        StatusCode::UNAUTHORIZED,
+        "a renewal that waited for a revocation must see it: {}",
+        renewed_after_revocation.text
+    );
+    assert_eq!(
+        renewed_after_revocation.body["error"], "renewal_refused",
+        "{}",
+        renewed_after_revocation.text
+    );
+    assert!(
+        first_live.is_empty(),
+        "no serial of a revoked executor may stay live: {first_live:?}"
+    );
+    assert_eq!(
+        renewed_revoked.status,
+        StatusCode::UNAUTHORIZED,
+        "a revoked SVID must not renew: {}",
+        renewed_revoked.text
+    );
+    assert!(
+        second_live.is_empty(),
+        "a revocation that waited for a renewal must revoke the renewed serial too: \
+         {second_live:?}"
     );
     hosted.finish().await;
 }

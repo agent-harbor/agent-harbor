@@ -1043,15 +1043,27 @@ Two enrollment methods are supported:
    leaf chains to its CA, that the signature verifies with the leaf's key,
    and, in a transaction signed for `org_id`, that the serial is an active
    issuance of that organization for the leaf's SPIFFE id. It spends the
-   proof once (in the store that makes bootstrap tokens single-use), then
-   issues a new leaf for the same SPIFFE id with the same scope:
-   organization, team, owner and session (`rotate_svid_by_serial`). A session-scoped identity is renewed only while
-   its session is live. The old serial stays valid until it expires, so a
-   connection that presented it keeps working; the executor rebinds it to the
-   new serial (§3.1.1). A revoked, expired, unknown or foreign serial, a bad
-   signature, a stale time and a replayed proof are refused with
-   `401 renewal_refused`. A key held by a TPM or KMS (K3) changes only who
-   signs; the proof stays the same.
+   proof once, in the store that makes bootstrap tokens single-use. What it
+   spends is the signed statement, not the signature bytes: an ECDSA
+   signature is malleable (`(r, n - s)` verifies wherever `(r, s)` does), so
+   a key on the signature would let one observed proof renew twice, and an
+   executor makes one renewal per signing second. It then issues a new leaf
+   for the same SPIFFE id with the same scope: organization, team, owner and
+   session (`rotate_svid_by_serial`). A session-scoped identity is renewed
+   only while its session is live. Renewal and revocation serialize per
+   identity: the renewal takes the executor's issuance lock (and its
+   session's, for a session-scoped identity) and re-reads the row under it,
+   and every revocation of the executor, the presence reaper's included, and
+   a session's teardown take the same lock
+   (`IssuedSvidStore::lock_identity_on`, `lock_session_on`). A renewal that
+   waited for a revocation is refused, and a revocation that waited for a
+   renewal revokes the renewed serial too, so no renewal outlives a
+   revocation. The old serial stays valid until it expires, so a connection
+   that presented it keeps working; the executor rebinds it to the new serial
+   (§3.1.1). A revoked, expired, unknown or foreign serial, a bad signature,
+   a stale time and a replayed proof are refused with `401 renewal_refused`.
+   A key held by a TPM or KMS (K3) changes only who signs; the proof stays
+   the same.
 
 2. **`iid_*` / cloud-native node attestation** — preferred where
    available. The in-VM enroller fetches the cloud's native
