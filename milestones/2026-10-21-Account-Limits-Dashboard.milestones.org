@@ -5744,7 +5744,7 @@
       status: passing
     - test_name: test_al28_the_shared_vectors_hold_for_the_server_rule
       file: crates/ah-account-limits/src/pacing.rs
-      description: Thirteen invented vectors (=tests/fixtures/pacing/vectors.json=), each with the state, score, inputs, depleted window and nearest reset, hold within 1e-9. The view model's test reads the same file.
+      description: Fourteen invented vectors (thirteen, and a stated length of 0 added in review, R2) (=tests/fixtures/pacing/vectors.json=), each with the state, score, inputs, depleted window and nearest reset, hold within 1e-9. The view model's test reads the same file.
       status: passing
     - test_name: test_al28_the_account_carries_its_pacing_and_age_and_reads_without_them
       file: crates/ah-rest-api-contract/src/account_limits.rs

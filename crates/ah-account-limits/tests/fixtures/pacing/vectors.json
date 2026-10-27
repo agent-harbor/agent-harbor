@@ -39,6 +39,13 @@
       "expected": { "state": "paced", "score": 3.0, "used_fraction": 0.01, "expected_fraction": 0.0033333333333333335, "depleted_window": null, "nearest_reset_at_ms": 1792602000000 }
     },
     {
+      "name": "a stated length of 0 reads as the five-hour default",
+      "windows": [
+        { "window_kind": "rolling_5h", "scope": "", "used_percent": 30, "status": "ok", "reset_at_ms": 1792593000000, "window_seconds": 0, "observed_at_ms": 1792583880000, "freshness": "fresh" }
+      ],
+      "expected": { "state": "paced", "score": 0.6, "used_fraction": 0.3, "expected_fraction": 0.5, "depleted_window": null, "nearest_reset_at_ms": 1792593000000 }
+    },
+    {
       "name": "depleted five-hour window",
       "windows": [
         { "window_kind": "rolling_5h", "scope": "", "used_percent": 100, "status": "limited", "reset_at_ms": 1792587600000, "window_seconds": 18000, "observed_at_ms": 1792583880000, "freshness": "held" }
