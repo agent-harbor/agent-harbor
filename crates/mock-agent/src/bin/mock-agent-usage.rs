@@ -56,11 +56,13 @@
 //! * `"helper_pid_file"`: start a long-lived helper process at start (as a
 //!   real agent starts MCP or language servers) and write its pid there, so
 //!   a test can see that a run leaves no process of the agent behind.
-//! * `"error_log"`: append one line per provider call that failed (the
-//!   method, the URL and the transport error chain or the HTTP status)
-//!   there. A failed usage call otherwise only leaves the usage lines out,
-//!   which the collector reads as drift, so this is how a test finds out
-//!   why.
+//! * `"call_log"`: append one line per usage or quota call there (not the
+//!   startup prompt or token refresh, whose answers are ignored): the method,
+//!   the URL, and either the status with the names of the answer's
+//!   top-level members or the transport error chain. Never a value or a
+//!   credential. A failed or unexpected usage answer otherwise only leaves
+//!   the usage lines out, which the collector reads as drift, so this is how
+//!   a test finds out why.
 //!
 //! Every value it shows comes from the provider's answer; nothing about a
 //! real account is built in.
@@ -85,7 +87,7 @@ struct Script {
     launch_log: Option<PathBuf>,
     alone_lock: Option<PathBuf>,
     helper_pid_file: Option<PathBuf>,
-    error_log: Option<PathBuf>,
+    call_log: Option<PathBuf>,
 }
 
 impl Script {
@@ -146,7 +148,7 @@ fn run() -> Result<()> {
         start_helper(path)?;
     }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let agent = Agent::new(flavor, script.error_log.clone())?;
+    let agent = Agent::new(flavor, script.call_log.clone())?;
     runtime.block_on(async {
         if script.refresh_at_startup {
             agent.refresh_token().await;
@@ -209,12 +211,12 @@ struct Agent {
     flavor: Flavor,
     client: reqwest::Client,
     home: PathBuf,
-    /// The script's `error_log`.
-    error_log: Option<PathBuf>,
+    /// The script's `call_log`.
+    call_log: Option<PathBuf>,
 }
 
 impl Agent {
-    fn new(flavor: Flavor, error_log: Option<PathBuf>) -> Result<Self> {
+    fn new(flavor: Flavor, call_log: Option<PathBuf>) -> Result<Self> {
         let mut builder =
             reqwest::Client::builder().use_rustls_tls().timeout(Duration::from_secs(20));
         for variable in ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"] {
@@ -230,7 +232,7 @@ impl Agent {
             flavor,
             client: builder.build()?,
             home,
-            error_log,
+            call_log,
         })
     }
 
@@ -339,8 +341,8 @@ impl Agent {
         .await
     }
 
-    /// The JSON answer of `request`, or `None` with the failure noted in the
-    /// error log.
+    /// The JSON answer of `request`, or `None`; either way the call is noted
+    /// in the call log.
     async fn answer_json(
         &self,
         method: &str,
@@ -350,33 +352,41 @@ impl Agent {
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {
-                self.note_failure(method, url, &format!("{:#}", anyhow::Error::from(error)));
+                self.note_call(method, url, &format!("{:#}", anyhow::Error::from(error)));
                 return None;
             }
         };
         let status = response.status();
         if !status.is_success() {
-            self.note_failure(method, url, &format!("HTTP {status}"));
+            self.note_call(method, url, &format!("HTTP {status}"));
             return None;
         }
-        match response.json().await {
-            Ok(value) => Some(value),
+        match response.json::<Value>().await {
+            Ok(value) => {
+                // Member names only: the values are the provider's answer.
+                let members = value
+                    .as_object()
+                    .map(|object| object.keys().cloned().collect::<Vec<_>>().join(","))
+                    .unwrap_or_else(|| "(not an object)".to_string());
+                self.note_call(method, url, &format!("HTTP {status}; members: {members}"));
+                Some(value)
+            }
             Err(error) => {
-                self.note_failure(method, url, &format!("{:#}", anyhow::Error::from(error)));
+                self.note_call(method, url, &format!("{:#}", anyhow::Error::from(error)));
                 None
             }
         }
     }
 
-    /// Append `method url: failure` to the error log, if the script names
-    /// one. Best effort: the log only explains a failure, so failing to
-    /// write it changes nothing else.
-    fn note_failure(&self, method: &str, url: &str, failure: &str) {
-        let Some(path) = &self.error_log else {
+    /// Append `method url: outcome` to the call log, if the script names
+    /// one. Best effort: the log only explains a run, so failing to write it
+    /// changes nothing else.
+    fn note_call(&self, method: &str, url: &str, outcome: &str) {
+        let Some(path) = &self.call_log else {
             return;
         };
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(file, "{method} {url}: {failure}");
+            let _ = writeln!(file, "{method} {url}: {outcome}");
         }
     }
 }
