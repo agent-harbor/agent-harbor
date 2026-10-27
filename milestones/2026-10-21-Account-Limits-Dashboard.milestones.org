@@ -5630,10 +5630,14 @@
     Partially completed (2026-10-27). Every deliverable is implemented, and
     every automated verification below passes under cargo nextest
     (=AH_TEST_RESOURCE_GUARD=1=, inside =scripts/nix-env.sh=), vitest and tsc,
-    each with a falsifying mutation. Pending: the just-recipe leg (not run:
-    the snapshot daemon restart is pending operator sudo), the Playwright leg
-    (=start-servers.sh= wraps itself in an ephemeral PostgreSQL for the
-    breakage stack, gated by the same rule), and the NEEDS-LIVE visual check.
+    each with a falsifying mutation. The Playwright spec passes (5 of 5; the
+    review ran it, since =start-servers.sh= uses only
+    =scripts/with-ephemeral-postgres.sh=, no snapshot daemon). Pending: the
+    just-recipe leg (pending (not run: snapshot daemon restart pending
+    operator sudo)) and the NEEDS-LIVE visual check. The review (2026-10-27)
+    fixed R1, the reset-time cells replaced on every clock tick (their hover
+    text vanished), and R2, a stated window length of 0 untested in the view
+    model (a shared vector added).
     The branch was synced with =git fetch origin && git merge origin/agents=
     (already up to date at e8395847e2). Platform: its working branch
     =account-limits=, untouched by AL28.
@@ -5694,6 +5698,8 @@
     - [X] WebUI component (=AccountLimitsDashboard.tsx=): the sort control and sortable headers, the dense table (bars with the ideal-burn marker, compact resets, bankable column, liveness), the single-open accordion with the AL5 card's content, the responsive collapse.
     - [X] Route (=routes/portal/account-limits.tsx=): the saved sort read at mount and written on change.
     - [X] Tests updated, none weakened: the component and page tests open the row before using its detail. The CLI's additions list names the two new fields. The Playwright spec opens rows, starts in the new default order, and adds filler accounts so the link target is still below the fold.
+    - [ ] Run =just test-rust-package ah-account-limits= and =just test-rust-package ah-rest-server account_limits_api= once this worktree's ah-fs-snapshots daemon runs (pending (not run: snapshot daemon restart pending operator sudo)).
+    - [ ] The NEEDS-LIVE step below.
 
 *** Verification
     All Rust runs inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=, 2026-10-27. Mutation backups only under the session scratchpad (=al28/=), each restored and compared with =cmp=.
@@ -5785,7 +5791,7 @@
       status: passing (2026-10-27) with only known failures: ah-account-limits and ah-rest-api-contract --all-features 478 of 478 (the OpenAPI golden test included); ah-rest-server account-limits binaries and lib 103 of 106, the three executor-report *_on_postgres tests needing DATABASE_URL, which pass through scripts/with-ephemeral-postgres.sh (3 of 3); ah-cli with account-limits-test-support (credentials_status and lib credentials::status) 43 of 43; clippy --all-targets -D warnings clean for ah-account-limits, ah-rest-api-contract, ah-rest-server (--all-features) and ah-cli (account-limits-test-support); rustfmt clean on the changed files.
     - test_name: just webui-test tests/portal/e2e_webui_account_limits_dashboard.spec.ts
       description: (Updated.) The page opens in the 5h underutilization order with the dense row's bar, marker, depleted weekly bar, compact reset and greyed bankable cell. "By provider" groups the rows. Rows are opened before their meters, credential and Refresh buttons are used, and opening one closes the other. The sort choice survives a reload. The link test adds 16 filler accounts so its target row starts below the fold, and checks that the linked row is the one open.
-      status: pending (not run: =start-servers.sh= runs the breakage stack on an ephemeral PostgreSQL, gated on this worktree's snapshot daemon, whose restart is pending operator sudo; tsc and eslint of the spec are clean)
+      status: passing (2026-10-27, run in review: 5 of 5 through =just webui-test=; =start-servers.sh= provisions only =scripts/with-ephemeral-postgres.sh= for the breakage stack, no AgentHarborFS or snapshot daemon, so the manager-approved exception covers it)
     - test_name: just test-rust-package ah-account-limits / ah-rest-server account_limits_api
       description: The new tests through the just recipe.
       status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest)
