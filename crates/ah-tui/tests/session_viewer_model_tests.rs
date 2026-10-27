@@ -1263,6 +1263,35 @@ fn live_recording_shift_tab_passes_through_to_agent() {
     );
 }
 
+/// In LiveRecording mode, Enter (and its C-m spelling) must reach the agent: it
+/// submits the prompt and confirms the agent's dialogs (folder trust,
+/// permissions). Neither `resolves_key()` nor `update()` may claim it, or the
+/// recorder drops it (FC4 UXFIX, HL15).
+#[test]
+fn live_recording_enter_passes_through_to_agent() {
+    let (mut log, log_path) = common::create_test_log("live_enter_passthrough");
+    use std::io::Write;
+
+    let mut vm = create_test_view_model(120, 40, 100);
+    assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
+
+    for enter in [
+        key_event(KeyCode::Enter, KeyModifiers::NONE),
+        key_event(KeyCode::Char('m'), KeyModifiers::CONTROL),
+    ] {
+        let claimed = vm.resolves_key(&enter);
+        let msgs = vm.update(SessionViewerMsg::Key(enter));
+        writeln!(log, "{enter:?}: claimed={claimed} msgs={}", msgs.len()).unwrap();
+        assert!(
+            !claimed && msgs.is_empty(),
+            "{enter:?} must be forwarded to the agent in LiveRecording mode \
+             (claimed={claimed}, msgs={}); log: {}",
+            msgs.len(),
+            log_path.display()
+        );
+    }
+}
+
 /// In LiveRecording mode, scroll-only keys (PageUp, PageDown, Ctrl+Home, Ctrl+End,
 /// Ctrl+F) should still be claimed by `resolves_key()` for terminal scrolling/search.
 #[test]
