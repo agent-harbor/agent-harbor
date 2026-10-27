@@ -2350,14 +2350,17 @@ struct RequestDefinerSpec<'a> {
 /// exact pinned `search_path`; a plain non-leakproof function of the spec's
 /// language and volatility with the exact arguments and result; the exact
 /// body; a direct ACL whose only
-/// non-owner entry is the request role's non-grantable EXECUTE (so no PUBLIC);
-/// and effective EXECUTE for the request role but neither the platform worker,
-/// maintenance, nor any of `denied_roles`.
+/// non-owner entry is `grantee`'s non-grantable EXECUTE (so no PUBLIC); and
+/// effective EXECUTE for `grantee` but neither the platform worker,
+/// maintenance, nor any of `denied_roles`. `grantee` is the request role for
+/// every resolver but the gateway's session-placement predicate, which only the
+/// executor-gateway login executes.
 async fn validate_real_hosted_request_definer(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
     label: &str,
     spec: &RequestDefinerSpec<'_>,
+    grantee: &str,
     denied_roles: &[&str],
 ) -> Result<()> {
     let function = spec.function;
@@ -2402,7 +2405,7 @@ async fn validate_real_hosted_request_definer(
     .bind(spec.arguments)
     .bind(spec.result)
     .bind(spec.body)
-    .bind(&names.request)
+    .bind(grantee)
     .bind(spec.language)
     .bind(spec.volatility)
     .fetch_one(pool)
@@ -2684,7 +2687,8 @@ const REAL_HOSTED_COMMANDS_GATEWAY_PRIVILEGES: &str = "DELETE,SELECT";
 ///   platform audits), exactly the gateway's own constant-true policy applies
 ///   to it, and it holds exactly SELECT, DELETE and UPDATE of the
 ///   claim/result columns;
-/// * the presence resolver's SECURITY DEFINER hardening.
+/// * the presence resolver's SECURITY DEFINER hardening, and the gateway's
+///   session-placement predicate's (executable by the gateway alone).
 ///
 /// A drift here could let one organization read or forge another's executor
 /// enrollment or connection routing, or leave the gateway unable to run. The
@@ -2965,7 +2969,28 @@ async fn validate_real_hosted_executor_gateway_control_plane(
             language: "sql",
             volatility: "s",
         },
+        &names.request,
         &[delivery_worker_role, gateway_role],
+    )
+    .await?;
+
+    // The gateway's session-placement predicate (recording-upload tokens):
+    // the same hardening, executable by the gateway login alone.
+    validate_real_hosted_request_definer(
+        pool,
+        names,
+        "executor-gateway session-placement predicate",
+        &RequestDefinerSpec {
+            function: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION,
+            arguments: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS,
+            result: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT,
+            search_path: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
+            body: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
+            language: "sql",
+            volatility: "s",
+        },
+        gateway_role,
+        &[names.request.as_str(), delivery_worker_role],
     )
     .await
 }
@@ -2994,6 +3019,7 @@ async fn validate_real_hosted_share_grant_resolver(
             language: "sql",
             volatility: "s",
         },
+        &names.request,
         &[delivery_worker_role],
     )
     .await
@@ -3027,6 +3053,7 @@ async fn validate_real_hosted_org_resource_ledger_clear(
             language: "plpgsql",
             volatility: "v",
         },
+        &names.request,
         &[delivery_worker_role, &gateway_role],
     )
     .await

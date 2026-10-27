@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (suspected; found by reading the code during Batch K1, not reproduced)
+  :status: resolved
   :recorded: 2026-10-27
   :observed_in: agent-harbor @ e45b16b9b (agents), while adding Batch K1's session-scope gate to the gateway's recording-upload token path
   :area: crates/ah-local-db/src/executor_gateways.rs (EXECUTOR_GATEWAY_TABLE_PRIVILEGES), crates/ah-rest-server/src/recording_upload_auth.rs (placed_on, live_placement_on), crates/ah-cli/src/agent/access_point.rs (issue_recording_upload_token)
@@ -55,3 +55,34 @@
   issued. Expected to fail today with =recording_upload_refused= and a
   =permission denied for table hosted_executor_assignments= warning in the
   gateway's log.
+
+* Resolution
+
+  Reproduced and fixed in the Batch K1 review. With the gateway reading the
+  placement row directly, the new hosted test
+  =hosted_executor_identity::hosted_a_dedicated_gateway_issues_recording_tokens_only_for_live_placements_on_it=
+  fails as predicted: the token request for a session placed live on the
+  asking executor is refused (=recording_upload_refused=), and the same test
+  shows the gateway login's read of =hosted_executor_assignments= is denied
+  (=permission denied=).
+
+  The gateway login still holds nothing on =hosted_executor_assignments=.
+  Instead it executes one SECURITY DEFINER predicate,
+  =executor_session_placement_is_live(p_org_id, p_executor_id, p_session_id)=
+  (=ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_*=), on the pattern of
+  =executor_gateway_presence()=: owned by the schema owner and created after
+  =SET LOCAL ROLE= to it, =search_path= pinned to =pg_catalog, public=,
+  EXECUTE revoked from PUBLIC and granted to the gateway login alone. It
+  answers only whether that session is placed on that executor of that
+  organization and still live (=assigned= or =running=); the gateway names
+  only its connection's SVID-proven executor and organization. Its owner
+  reads the relation through the owner-only SELECT policy
+  =ah_owner_executor_session_placement=. =ah-migrate= converges both
+  (=converge_executor_gateway_control_plane=), and the real-hosted boot
+  check refuses startup when the predicate's hardening drifts
+  (=validate_real_hosted_executor_gateway_control_plane=). On SQLite the
+  gateway reads the placement row directly, as before.
+
+  Grounding updated: Hosted-Tenant-Isolation.md (resolver registry and the
+  =hosted_executor_assignments= row), Durable-Execution-State-and-HA.md §4
+  (the gateway principal) and Self-Hosted-Fleet.md §3.5.

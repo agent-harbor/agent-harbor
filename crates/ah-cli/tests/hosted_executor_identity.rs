@@ -25,7 +25,10 @@
 //!   own session's work;
 //! - a renewal and a revocation of one identity serialize, so no renewed
 //!   serial outlives a revocation, and a renewal proof is spent by its
-//!   statement, so a malleated copy of its signature renews nothing.
+//!   statement, so a malleated copy of its signature renews nothing;
+//! - the dedicated gateway issues recording-upload tokens for live placements
+//!   on the asking executor through the session-placement predicate, and its
+//!   login reads no placement row.
 
 #![allow(clippy::too_many_lines)]
 
@@ -89,6 +92,9 @@ const GATEWAY_PASSWORD: &str = "ah_k1_gateway_pw";
 /// The deployment's executor credential key, shared by the served server and
 /// the gateway (`AH_EXECUTOR_CREDENTIAL_KEY`).
 const CREDENTIAL_KEY: [u8; 32] = [0x6e; 32];
+/// The hub's session signing secret, from which the gateway derives the key it
+/// signs recording-upload tokens with.
+const RECORDING_SECRET: &str = "hosted-executor-identity-recording-secret";
 
 // ---------------------------------------------------------------------------
 // Logging (one log file per test; its path is printed only on failure)
@@ -485,6 +491,8 @@ struct Hosted {
     enrollment: EnrollmentService,
     /// The delivery worker's login, which enqueues the raw commands.
     worker_url: String,
+    /// What the gateway signs recording-upload tokens with.
+    recording_tokens: ah_rest_server::recording_upload_auth::RecordingUploadTokens,
     base: String,
     client: reqwest::Client,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
@@ -563,6 +571,10 @@ impl Hosted {
             .await
             .expect("register the gateway node");
         let presence = Arc::new(ExecutorPresenceRegistry::new(PresenceConfig::production()));
+        let recording_tokens =
+            ah_rest_server::recording_upload_auth::RecordingUploadTokens::from_session_secret(
+                RECORDING_SECRET,
+            );
         let mut background = Vec::new();
         {
             let context = ExecutorConnectionContext {
@@ -573,7 +585,7 @@ impl Hosted {
                 executor_router: Some(Arc::new(StaticExecutorRouter::new())),
                 host_registry: None,
                 credential_key: ExecutorCredentialKey::from_bytes(&CREDENTIAL_KEY),
-                recording_upload_tokens: None,
+                recording_upload_tokens: Some(recording_tokens.clone()),
             };
             background.push(
                 tokio::spawn(async move {
@@ -682,6 +694,7 @@ impl Hosted {
             gateway_addr,
             enrollment,
             worker_url,
+            recording_tokens,
             base,
             client,
             shutdown: Some(shutdown),
@@ -1983,6 +1996,144 @@ async fn hosted_a_renewal_racing_a_revocation_never_outlives_it() {
         second_live.is_empty(),
         "a revocation that waited for a renewal must revoke the renewed serial too: \
          {second_live:?}"
+    );
+    hosted.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Review: recording-upload tokens on the dedicated gateway
+// ---------------------------------------------------------------------------
+
+/// A session of `org`, placed on `executor_id` with the placement `status`;
+/// returns the session id and the id it runs as on the executor.
+async fn place_session(
+    hosted: &Hosted,
+    org: &Org,
+    executor_id: &str,
+    status: &str,
+) -> (String, String) {
+    let session_id = format!("k1-placed-{}", uniq());
+    let executor_session_id = format!("{session_id}-on-executor");
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "INSERT INTO sessions (id, status, started_at, org_id) VALUES ($1, 'running', $2, $3::uuid)",
+    )
+    .bind(&session_id)
+    .bind(&now)
+    .bind(&org.org_id)
+    .execute(&hosted.admin)
+    .await
+    .expect("seed the session");
+    sqlx::query(
+        "INSERT INTO hosted_executor_assignments (session_id, org_id, executor_id, \
+           executor_session_id, command_id, request_payload, status, assigned_at, updated_at, \
+           team_id) \
+         VALUES ($1, $2, $3, $4, $5, '{}', $6, $7, $7, $8)",
+    )
+    .bind(&session_id)
+    .bind(&org.org_id)
+    .bind(executor_id)
+    .bind(&executor_session_id)
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(status)
+    .bind(&now)
+    .bind(&org.team_id)
+    .execute(&hosted.admin)
+    .await
+    .expect("place the session");
+    (session_id, executor_session_id)
+}
+
+/// A dedicated hosted gateway issues an executor the recording-upload token of
+/// a session placed live on it, through the session-placement predicate
+/// (`executor_session_placement_is_live`), while its login still reads no
+/// placement row. It refuses an ended placement, a session placed on another
+/// executor, a session of another organization naming the same executor id,
+/// and a session that does not exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_a_dedicated_gateway_issues_recording_tokens_only_for_live_placements_on_it() {
+    use ah_connectivity::control_messages::IssueRecordingUploadToken;
+
+    let hosted = Hosted::new("gateway-recording-tokens").await;
+    let org = hosted.seed_org().await;
+    let (executor_id, svid) = hosted.seed_pool_executor(&org, "recording").await;
+    let link = hosted.connect(&executor_id, &org.org_id, &svid).await;
+    let (other_executor, _) = hosted.seed_pool_executor(&org, "elsewhere").await;
+    let other_org = hosted.seed_org().await;
+
+    let (live, live_on_executor) = place_session(&hosted, &org, &executor_id, "running").await;
+    let (assigned, _) = place_session(&hosted, &org, &executor_id, "assigned").await;
+    let (ended, _) = place_session(&hosted, &org, &executor_id, "succeeded").await;
+    let (elsewhere, _) = place_session(&hosted, &org, &other_executor, "running").await;
+    let (foreign, _) = place_session(&hosted, &other_org, &executor_id, "running").await;
+    let unknown = format!("k1-never-placed-{}", uniq());
+
+    let mut answers = Vec::new();
+    for (label, session_id) in [
+        ("live", &live),
+        ("live-on-executor", &live_on_executor),
+        ("assigned", &assigned),
+        ("ended", &ended),
+        ("elsewhere", &elsewhere),
+        ("foreign", &foreign),
+        ("unknown", &unknown),
+    ] {
+        let answer = link
+            .ask(&ControlMessage::IssueRecordingUploadToken(
+                IssueRecordingUploadToken {
+                    session_id: session_id.clone(),
+                },
+            ))
+            .await;
+        answers.push((label, session_id.clone(), answer));
+    }
+    let direct = sqlx::query("SELECT 1 FROM hosted_executor_assignments LIMIT 1")
+        .execute(hosted.gateway_db.pool())
+        .await
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+    hosted.record(format!(
+        "answers={answers:?} gateway_direct_read={direct:?}"
+    ));
+
+    for (label, session_id, answer) in &answers {
+        let issued = matches!(
+            answer,
+            Ok(Some(ControlMessage::RecordingUploadTokenIssued(_)))
+        );
+        let expected = matches!(*label, "live" | "live-on-executor" | "assigned");
+        assert_eq!(
+            issued, expected,
+            "{label} session {session_id}: issued={issued}, expected {expected}: {answer:?}"
+        );
+        if let Ok(Some(ControlMessage::RecordingUploadTokenIssued(issued))) = answer {
+            let claims = hosted.recording_tokens.validate(&issued.token).expect("a valid token");
+            assert_eq!(
+                (
+                    claims.sid.as_str(),
+                    claims.executor_id.as_str(),
+                    claims.org_id.as_str()
+                ),
+                (
+                    session_id.as_str(),
+                    executor_id.as_str(),
+                    org.org_id.as_str()
+                ),
+                "the token names the session, the executor and its organization"
+            );
+        } else {
+            assert!(
+                matches!(
+                    answer,
+                    Ok(Some(ControlMessage::RecordingUploadTokenRefused(_)))
+                ),
+                "{label}: a refusal, not a broken stream: {answer:?}"
+            );
+        }
+    }
+    assert!(
+        direct.as_ref().is_err_and(|error| error.contains("permission denied")),
+        "the gateway login must not read the placement rows directly: {direct:?}"
     );
     hosted.finish().await;
 }

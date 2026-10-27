@@ -725,8 +725,13 @@ connection; [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity
 claim/result columns only — it never enqueues and cannot retarget a command),
 and `executor_features` writes stamped with the organization of the SVID it
 validated (replace and clear, plus UPDATE of `health`, `health_detail` and
-`updated_at` only, for a heartbeat's health diff). `executor_gateways` is
-control plane, keyed by `(cell_id, executor_id, org_id)`: `org_id` is the
+`updated_at` only, for a heartbeat's health diff). It reads no placement:
+to issue an executor its session's recording-upload token it executes one
+SECURITY DEFINER predicate, `executor_session_placement_is_live()`, which
+answers only whether that session is placed on that SVID-proven executor of
+that organization and still live
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)).
+`executor_gateways` is control plane, keyed by `(cell_id, executor_id, org_id)`: `org_id` is the
 organization the connection's validated SVID authorizes, copied from
 `issued_svids.tenant` of the exact serial the gateway validated (never a
 `Hello` claim), and the gateway refuses to bind a lease to any other. It

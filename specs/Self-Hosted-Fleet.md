@@ -244,7 +244,11 @@ enrollment, the SVID its fleet connection to the hub is authenticated with
    id and organization from the connection's verified certificate, never from
    the message, and issues a token only when the hub's durable placement row
    (`hosted_executor_assignments`) places that session on that executor;
-   every refusal is answered identically and audited on the hub.
+   every refusal is answered identically and audited on the hub. A dedicated
+   hosted gateway's login holds no grant on that relation: it asks the
+   SECURITY DEFINER predicate `executor_session_placement_is_live()`, which
+   also requires the placement to be live (`assigned` or `running`)
+   ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#security-definer-resolvers)).
 2. The token is an HS256 JWT (`scope = recording_upload`, the session id, the
    executor id, the organization, a one-hour expiry), signed with a key
    derived (HMAC-SHA256, domain-separated) from the hub's session signing
