@@ -3919,8 +3919,10 @@ Residuals of the review (2026-10-25):
   =issues/2026-10-25-hosted-worker-projections-cannot-tell-an-imported-parent-from-a-live-one.org=).
   The three Windows build breaks are recorded in =issues/= (2026-10-25).
 
-Hosted gap closed (2026-10-27; operator-approved option 2 of the issue,
-a marker the worker can already read, no new grant):
+Hosted gap closed (2026-10-27; option 2 of the issue, a marker the worker
+can already read, chosen by the FSA driver because it needs no grant
+change; the fsa-mgr operator note of 2026-10-27 directed the fix but did
+not pick an option, so this choice awaits operator confirmation):
 - =sessions.imported= (0 or 1, never =NULL=; migration
   =20261027000200_sessions_imported_marker= in both dialects, pinned in the
   migration manifest). =ImportedSessions::insert= sets it in the
