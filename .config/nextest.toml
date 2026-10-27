@@ -140,7 +140,11 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # specs/Agent-Safety-Prompts.md § Testing is the exec-time veto refusing the
 # session's enforcement canary, which only the real `LD_PRELOAD` artifact can
 # do. So does M-S4's layered scenario test, which establishes all seven layers.
-filter = 'binary(exec_check) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered)'
+# `llm-api-proxy`'s collection-mode tests start `raw-tls-mitm-launch`, which
+# refuses to launch without the shim. They clear the proxy's environment, so
+# the proxy finds the artifact by searching its own target directory's `deps/`,
+# where this build puts it (milestone AL19c).
+filter = 'binary(exec_check) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered) | (package(=llm-api-proxy) & binary(collection_mode))'
 setup = 'build-cmdtrace-shim'
 
 [profile.default]
