@@ -46,7 +46,7 @@
 pub mod agent_home_caches;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
 
@@ -61,6 +61,7 @@ use ah_domain_types::starting_point::{
     ProviderNativeArtifactRef, StartingPointArtifact, StartingPointArtifactKind,
     StartingPointRetentionClass, StorageBackend,
 };
+use ah_domain_types::zfs_clone_mount_component;
 use ah_fs_snapshots::cleanup::{GcDisposition, gc_providers};
 use ah_fs_snapshots::resource_provider::local_resource_providers;
 use ah_fs_snapshots::resource_provider::zfs_identity::{ZFS_BRANCH_MARKER, ZFS_CLONE_MARKER};
@@ -2629,23 +2630,28 @@ fn matches_dataset_prefix(dataset: &str, prefixes: &[String]) -> bool {
     })
 }
 
-fn sanitize_zfs_mount_dir_component(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for c in value.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-            out.push(c);
-        } else {
-            out.push('_');
-        }
-    }
-    out.truncate(128);
-    out
+/// The mount-point directory the daemon created for `clone_dataset`. The
+/// component must come from the same shared helper the daemon uses, so the
+/// `-{sha256}` suffix matches and the directory is actually found.
+fn zfs_temp_mountpoint_in(root: &Path, clone_dataset: &str) -> PathBuf {
+    root.join(zfs_clone_mount_component(clone_dataset))
 }
 
 fn remove_zfs_temp_mountpoint(clone_dataset: &str) {
-    let mountpoint =
-        PathBuf::from(AH_ZFS_TEMP_MOUNT_ROOT).join(sanitize_zfs_mount_dir_component(clone_dataset));
-    let _ = std::fs::remove_dir_all(mountpoint);
+    remove_zfs_temp_mountpoint_in(Path::new(AH_ZFS_TEMP_MOUNT_ROOT), clone_dataset);
+}
+
+fn remove_zfs_temp_mountpoint_in(root: &Path, clone_dataset: &str) {
+    let mountpoint = zfs_temp_mountpoint_in(root, clone_dataset);
+    match std::fs::remove_dir_all(&mountpoint) {
+        // Already gone (or never created): cleanup stays idempotent.
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => debug!(
+            "failed to remove ZFS clone mountpoint {} for {clone_dataset}: {err}",
+            mountpoint.display()
+        ),
+    }
 }
 
 pub fn format_zfs_gc_text(report: &ZfsGcReport) -> String {
@@ -4588,6 +4594,54 @@ exit 1
             vec!["rpool/keep-ah_clone_ah_1", "rpool/keep@ah_snapshot_ah_1"],
             "a hyphen-adjacent dataset must not escape the exact configured scope"
         );
+    }
+
+    /// The two fixtures sanitize to the same prefix (mirrors
+    /// `zfs_clone_mount_component_separates_a_legacy_hash_collision`), so only
+    /// the `-{sha256}` suffix tells the daemon-created directories apart.
+    #[test]
+    fn zfs_gc_mountpoint_matches_daemon_naming_including_hash_suffix() {
+        let prefix = format!("pool/{}", "x".repeat(140));
+        let first = format!("{prefix}-50007");
+        let second = format!("{prefix}-55626");
+        let root = PathBuf::from(AH_ZFS_TEMP_MOUNT_ROOT);
+
+        for dataset in [&first, &second] {
+            assert_eq!(
+                zfs_temp_mountpoint_in(&root, dataset),
+                root.join(zfs_clone_mount_component(dataset))
+            );
+        }
+        assert_ne!(
+            zfs_temp_mountpoint_in(&root, &first),
+            zfs_temp_mountpoint_in(&root, &second)
+        );
+    }
+
+    #[test]
+    fn zfs_gc_removes_the_daemon_created_mountpoint_and_tolerates_a_missing_one() {
+        let prefix = format!("pool/{}", "x".repeat(140));
+        let first = format!("{prefix}-50007");
+        let second = format!("{prefix}-55626");
+        let temp = tempfile::tempdir().expect("tempdir");
+        let root = temp.path();
+        let first_dir = root.join(zfs_clone_mount_component(&first));
+        let second_dir = root.join(zfs_clone_mount_component(&second));
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+
+        remove_zfs_temp_mountpoint_in(root, &first);
+        assert!(
+            !first_dir.exists(),
+            "the destroyed clone's directory must go"
+        );
+        assert!(
+            second_dir.exists(),
+            "a same-prefix sibling must be untouched"
+        );
+
+        remove_zfs_temp_mountpoint_in(root, &first);
+        remove_zfs_temp_mountpoint_in(root, "pool/never-created");
     }
 
     #[test]
