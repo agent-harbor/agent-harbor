@@ -1165,6 +1165,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             recordings_dir: recordings_dir
                 .clone()
                 .or_else(|| Some(ah_server::recorder::default_recordings_dir())),
+            // Index recordings as they are uploaded (Fleet-Session-Archive.md
+            // §4), under the history key this server configures below.
+            index_recordings_on_upload: true,
             database_path,
             token_encryption_key_path,
             public_base_url,

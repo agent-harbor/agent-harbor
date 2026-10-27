@@ -1666,6 +1666,16 @@ impl Server {
                 "/sessions/:id/conversation",
                 get(handlers::sessions::export_conversation),
             )
+            // Fleet-Session-Archive FSA5 — search the session index of the
+            // caller's tenant, and excerpt one session around a match.
+            .route(
+                "/search/sessions",
+                get(handlers::session_search::search_sessions),
+            )
+            .route(
+                "/sessions/:id/excerpt",
+                get(handlers::session_search::session_excerpt),
+            )
             // Fleet-Session-Archive FSA4 — register an imported session; its
             // recording uploads through the two routes below.
             .route(

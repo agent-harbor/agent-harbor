@@ -538,6 +538,18 @@ pub struct ServerConfig {
     /// When `None`, AHR event writing is disabled.
     pub recordings_dir: Option<PathBuf>,
 
+    /// Index recordings into the session index as they are uploaded
+    /// (`specs/Fleet-Session-Archive.md` §4): each append of a live session
+    /// adds its events, and each finalize rebuilds the session's entry. The
+    /// index is sealed under the chat history master key, so this is on only
+    /// where the server's key storage is configured: the daemon (`ah server
+    /// start`) and the standalone `ah-rest-server` turn it on, and a server
+    /// built from [`ServerConfig::default`] (tests, embeds) does not, so an
+    /// upload never provisions a key in an OS credential store as a side
+    /// effect. Without it the index still covers every recorded session: a
+    /// search first indexes the sessions whose entry is missing or stale.
+    pub index_recordings_on_upload: bool,
+
     /// The credential registry whose accounts `/api/v1/account-limits` lists
     /// (`specs/Account-Limits-Dashboard.md` § REST API). Only its account
     /// names and agents are read, never a stored credential. The daemon sets it
@@ -1171,6 +1183,7 @@ impl Default for ServerConfig {
             step_up_factors_path: None,
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
+            index_recordings_on_upload: false,
             credential_registry: None,
             account_limits_device_id: None,
             account_limits_manual_refresh: Default::default(),

@@ -1102,6 +1102,7 @@ remote commands.
 ```text
 ah session list [--task <TASK_ID>] [--status <STATUS>] [--remote-server <URL>]
 ah session show <SESSION_ID> [--remote-server <URL>]
+ah session show <SESSION_ID> --around <QUERY> [--context <N>] [--server <NAME|URL>]
 ah session logs <SESSION_ID> [-f|--follow] [--tail <N>] [--remote-server <URL>]
 ah session prompt <SESSION_ID> <MESSAGE> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
 ah session prompt <SESSION_ID> --message <TEXT> [--operation-id <ID>] [--as <PARTICIPANT>] [--remote-server <URL>]
@@ -1109,7 +1110,12 @@ ah session prompt <SESSION_ID> --message-file <FILE> [--operation-id <ID>] [--as
 ah session participants <SESSION_ID> [--remote-server <URL>]
 ```
 
-`show` has alias `get`, and `logs` has alias `tail`. If no prompt input is
+`show` has alias `get`, and `logs` has alias `tail`. With `--around`, `show`
+prints the turns of the session around the turns that match QUERY, from the
+server's session index (`GET /api/v1/sessions/{id}/excerpt`,
+[Fleet-Session-Archive.md](../Fleet-Session-Archive.md) §4), `--context`
+turns (default 2) on each side of each match; `--json` prints the excerpt
+as the server answered it. If no prompt input is
 supplied at all, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
 

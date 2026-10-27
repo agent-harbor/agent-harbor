@@ -2275,6 +2275,9 @@ pub struct AppState {
     /// so history endpoints answer `503 history-unavailable` rather than
     /// touching the user's OS credential store.
     pub chat_history_keys: Arc<dyn ah_local_db::ChatHistoryKeySource>,
+    /// The session index over every recorded session
+    /// (`specs/Fleet-Session-Archive.md` §4; [`crate::session_index`]).
+    pub session_index: Arc<crate::session_index::SessionIndexService>,
 
     /// Session store for managing sessions
     pub session_store: Arc<dyn SessionStore>,

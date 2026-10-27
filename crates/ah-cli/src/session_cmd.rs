@@ -321,6 +321,13 @@ pub struct SessionShowArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
     pub session_id: String,
+    /// Show the turns of the session around the turns that match this text,
+    /// from the server's session index, instead of the session itself.
+    #[arg(long, value_name = "QUERY")]
+    pub around: Option<String>,
+    /// With `--around`: turns shown on each side of a match (default 2).
+    #[arg(long, value_name = "N", requires = "around")]
+    pub context: Option<usize>,
 }
 
 /// Args for `ah session children` and `ah session tree` (milestone M2).
@@ -1059,6 +1066,18 @@ pub async fn handle_session_command(
                 }
                 Ok(())
             }
+        }
+        SessionCommands::Show(args) | SessionCommands::Get(args) if args.around.is_some() => {
+            let around = args.around.as_deref().unwrap_or_default();
+            crate::session_search_cmd::run_session_excerpt(
+                &args.rest,
+                config,
+                &args.session_id,
+                around,
+                args.context.unwrap_or(2),
+                json,
+            )
+            .await
         }
         SessionCommands::Show(args) | SessionCommands::Get(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;

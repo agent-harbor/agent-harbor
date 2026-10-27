@@ -228,6 +228,7 @@ async fn spawn_m2_server_with_recordings_dir(
         marketplace_catalog: ah_rest_server::state::MarketplaceCatalogState::new().into(),
         credentials: None,
         chat_history_keys: ah_rest_server::state::unconfigured_chat_history_keys(),
+        session_index: Default::default(),
         db: Arc::clone(&db),
         background_db: Arc::clone(&db),
         config: config.clone(),

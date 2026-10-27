@@ -21,8 +21,8 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use super::{
-    ChatHistorySessionsResponse, item_from_decrypted, map_chat_history_err, open_store_for_state,
-    sync_live_coding_sessions,
+    ChatHistorySessionsResponse, index_recorded_sessions, item_from_decrypted,
+    map_chat_history_err, open_store_for_state,
 };
 use crate::error::{ServerError, ServerResult};
 use crate::state::AppState;
@@ -318,7 +318,7 @@ fn model_facet_cache() -> &'static ChatModelFacetCache {
 /// titles, snippets or turn content.
 pub async fn get_facets(State(state): State<AppState>) -> ServerResult<Json<ChatHistoryFacets>> {
     let store = open_store_for_state(&state).await?;
-    let _ = sync_live_coding_sessions(&state, &store).await;
+    let _ = index_recorded_sessions(&state).await;
     let facets = store.facets(model_facet_cache()).await.map_err(map_chat_history_err)?;
     Ok(Json(facets))
 }

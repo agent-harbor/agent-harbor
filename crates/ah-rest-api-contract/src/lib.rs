@@ -23,6 +23,7 @@ pub mod org;
 pub mod recording;
 pub mod redaction;
 pub mod sandbox_jobs;
+pub mod session_search;
 pub mod sharing;
 pub mod speculation;
 pub mod sudo;
@@ -57,6 +58,7 @@ pub use login_mailboxes::{
     login_mailbox_problem,
 };
 pub use recording::*;
+pub use session_search::*;
 pub use speculation::*;
 pub use sudo::*;
 pub use switch_os::{

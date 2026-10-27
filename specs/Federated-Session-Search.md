@@ -1,7 +1,7 @@
 ---
 title: Federated Session Search and Native Session Ingestion
 status: Draft
-last_updated: 2026-10-26
+last_updated: 2026-10-27
 ---
 
 # Federated Session Search and Native Session Ingestion
@@ -24,12 +24,12 @@ All native search hits delivered—whether originating from the local workstatio
 | Local Node Native Session Scanner                         | ☐      | Planned (Ripgrep/metadata indexer over local `~/.claude`, `~/.codex`, etc.)                      |
 | Server-to-Executor Fan-out RPC                            | ☐      | Planned (`SearchNativeSessionsRequest` over executor QUIC/gRPC)                                  |
 | Executor Native Session Scanner                           | ☐      | Planned (Reuses local scanner across enrolled fleet executors)                                   |
-| Search Hit Classification (`session_kind`)                | ☐      | Planned (`agent_harbor` vs `agent_native` discriminant in wire types)                            |
+| Search Hit Classification (`session_kind`)                | ✓      | FSA5: `SessionSearchHit` (`ah-rest-api-contract`); the server returns `agent_harbor` hits        |
 | On-the-Fly AHR / `SessionEvent` Streaming                 | ☐      | Planned (Local or executor streams converted timeline events on demand)                          |
 | Snapshotless Forking with Disclaimers                     | ☐      | Planned (CLI prompt banner and TUI/WebUI warning modal)                                          |
-| Unified CLI (`ah search --sessions`, `ah session search`) | ☐      | Planned (Brokered via local resident daemon, works offline and connected)                        |
+| Unified CLI (`ah search --sessions`, `ah session search`) | ☐      | `ah search --sessions` asks one server (FSA5); fan-out, merge and `ah session search` planned    |
 | Federated TUI & WebUI Search Integration                  | ☐      | Planned (Federated result feed with origin and native badges)                                    |
-| Import of native sessions as recorded sessions            | ☐      | Planned ([Fleet-Session-Archive.md](Fleet-Session-Archive.md), FSA3–FSA6)                        |
+| Import of native sessions as recorded sessions            | ☐      | FSA3–FSA5 ✓ (indexed, searchable); bulk upload FSA6 planned ([spec](Fleet-Session-Archive.md))   |
 | Native resume in place on an executor (§7.1)              | ✓      | FSA7b: `ah session resume --native <agent>:<id> --executor <e>` (Claude Code, Codex)             |
 
 ---
@@ -177,7 +177,7 @@ The local daemon initiates parallel streaming searches across:
 
 When an Agent Harbor server receives a session search request, it executes two concurrent operations:
 
-1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry `imported: true` and their origin (§5).
+1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry `imported: true` and their origin (§5). Built (FSA5): `GET /api/v1/search/sessions` searches the server's session index of the caller's tenant, which covers every recorded session in full (Fleet-Session-Archive.md §4 specifies the index, its ranking and the excerpt route). Without `stream=true` it answers one JSON object (`query`, `hits`, `total_hits`, `truncated`, `elapsed_ms`); with it, the §3.1 stream (Server-Sent Events for `Accept: text/event-stream`, else newline-delimited `{"event", "data"}` objects), in which the server is the only node until item 2 is built.
 2. Fans out the search to **all actively connected executors** via the existing control-plane RPC multiplexer:
 
 ```protobuf
@@ -375,11 +375,20 @@ pub enum SessionSearchHit {
         native_file_path: Option<String>,  // path on the origin machine
         node_hostname: Option<String>,     // hostname of the origin machine
         working_directory: Option<String>, // cwd recorded in the native file
+                                           // (or in a live session's recording)
+        /// Where the best match was (`pull_request_call`,
+        /// `linked_pull_request`, `user_message`, `assistant_message`,
+        /// `thinking`, `tool_call`, `metadata`, `tool_result`, `log`,
+        /// `urls`); absent when the query's words are spread over the session.
+        matched_in: Option<String>,
+        /// The pull requests the session is linked to.
+        #[serde(default)]
+        pull_requests: Vec<String>,
     },
     /// Discovered 3rd-party agent session running outside Agent Harbor
     AgentNative {
         session_id: String,
-        source_agent: AgentType,      // ClaudeCode, Codex, OpenCode, etc.
+        source_agent: String,         // "claude-code", "codex", "opencode", …
         title: String,
         origin_node: String,          // "local" or executor ID
         origin_server: Option<String>,// None for local, Some("work-server") for remote
@@ -402,6 +411,7 @@ An **imported** session ([Fleet-Session-Archive.md](Fleet-Session-Archive.md)) i
 - `session_id` is the server's session id; `native_session_id` is the id the agent gave it, and `agent_type` is the agent that wrote it.
 - `origin_node` is the executor id of the machine it was imported from, the same id that machine's live `agent_native` hits carry. `node_hostname`, `native_file_path` and `working_directory` are the values recorded on that machine at import.
 - `has_filesystem_snapshots` is `false`: the session ran outside Agent Harbor.
+- A live session the server ran itself has `origin_node: "local"`. `task_id` is `null` in the server's hits (FSA5). The server leaves `origin_server` `null`; the client that queried it names it.
 - `#[serde(default)]` on `imported`, and absent optional fields, keep the type compatible with hits produced before import existed.
 
 An `agent_native` hit and an imported `agent_harbor` hit for the same session, that is the same `origin_node`, agent and native session id (the `agent_native` hit's `session_id`), are one result. The merged result is the imported hit, which the server can show and resume even when the origin machine is offline.
@@ -581,6 +591,16 @@ OPTIONS
   --format <text|json>       Output format (default: text)
   --timeout <SECS>           Search timeout per executor in seconds (default: 3)
 ```
+
+Built so far (FSA5, [Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4):
+`--server <NAME|URL>` (one server; without it, this machine's daemon),
+`--agent`, `--limit` and `--format text|table|json` (`table` is the same
+table as `text`: one row per hit, then where it matched and the snippet).
+The server answers from its own index. `--server all`, `--executor`,
+`--include-native` and `--timeout` need the executors' fan-out and the merge
+of several servers, which are planned; so is the example output below.
+`ah session show <ID> --around <QUERY> [--context <N>]` prints the turns of
+one session around the turns that match.
 
 #### Example Output
 

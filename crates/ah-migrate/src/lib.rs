@@ -399,12 +399,25 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   org's signed tenant transaction. Nothing deletes a row but the cascade
 ///   of its session's deletion, so the request role gets no DELETE. Its text
 ///   key has no sequence.
+/// * `chat_sessions`, `chat_blind_index`: the session index, the encrypted
+///   entry of every recorded session and its keyed blind-index tokens
+///   (Fleet-Session-Archive.md §4; migration
+///   `20261028000100_chat_history_session_index`). The session index writes
+///   an entry when a recording is appended or finalized and when a search
+///   finds it stale (INSERT, UPDATE; a rebuilt entry first deletes its
+///   tokens), reads entries and tokens to search and excerpt (SELECT), and a
+///   re-import deletes the session's entry with its truncated recording
+///   (DELETE), each in the owning org's signed tenant transaction. The tokens
+///   are inserted and deleted, never updated. Neither text key has a
+///   sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 16] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 18] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
+    ("chat_blind_index", "SELECT, INSERT, DELETE"),
+    ("chat_sessions", "SELECT, INSERT, UPDATE, DELETE"),
     ("cloud_image_intents", "SELECT"),
     ("conversation_dispatches", "SELECT, INSERT, UPDATE"),
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
