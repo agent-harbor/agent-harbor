@@ -528,9 +528,7 @@ mod linux {
         TreeStats, clock_ticks_per_second, read_tree, reaped_children_cpu_seconds,
     };
 
-    /// GuiAssert's Linux backend for a headless session with its own X
-    /// server (GuiAssert: `linux-xvfb starts headless sessions only`).
-    const SESSION_BACKEND: (&str, &str) = ("GUIASSERT_SESSION_BACKEND", "linux-xvfb");
+    use ah_private_desktop::session::SESSION_BACKEND;
 
     struct Context<'a> {
         options: &'a BenchOptions,
@@ -592,16 +590,8 @@ mod linux {
     /// Refuse anything but a private session: the benchmark must never
     /// capture the operator's own display.
     fn ensure_private(session: &Session) -> Result<(), BenchError> {
-        if session.kind == SessionKind::Host
-            || !session.isolation.pixels
-            || !session.env.contains_key("DISPLAY")
-        {
-            return Err(BenchError::Refused(format!(
-                "session {} is not a private display (kind {:?}, isolated pixels {}); refusing to capture it",
-                session.id, session.kind, session.isolation.pixels
-            )));
-        }
-        Ok(())
+        ah_private_desktop::session::ensure_private(session)
+            .map_err(|e| BenchError::Refused(e.to_string()))
     }
 
     impl Context<'_> {

@@ -234,6 +234,9 @@ members = [
   # Experimental Plugin Framework: shared Plugin Protocol contract + core-side
   # compositing/relay helpers (behind experimental.plugins).
   "crates/ah-plugin-protocol",
+  # SDS15: private headless desktops for capture code and its tests
+  # (isolation re-exec, private GuiAssert sessions, the fake operator desktop).
+  "crates/ah-private-desktop",
   # Process containment for anti-halting system
   "crates/ah-proc-contain",
   # Process inspection for anti-halting system
@@ -561,6 +564,7 @@ ah-output-guard = { path = "./crates/ah-output-guard" }
 ah-passthrough-protocol = { path = "./crates/ah-passthrough-protocol" }
 ah-plugin-host = { path = "./crates/ah-plugin-host" }
 ah-plugin-protocol = { path = "./crates/ah-plugin-protocol" }
+ah-private-desktop = { path = "./crates/ah-private-desktop" }
 ah-proc-contain = { path = "./crates/ah-proc-contain" }
 ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-project-materializer = { path = "./crates/ah-project-materializer" }

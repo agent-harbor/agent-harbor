@@ -1079,6 +1079,30 @@ security_critical_keys! {
         // additions stand.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[screen-activity] paused` (SDS15; `specs/Screen-Activity-Archive.md`
+    /// § "Capture building blocks as implemented (SDS15)"): no capture
+    /// building block reads the screen while it is true. A repository or
+    /// workspace layer may pause capture, never resume it.
+    ScreenActivityPaused => "screen-activity.paused",
+        Monotonicity::BoolSafe(true),
+        // absent floor: the default is `false` (capture runs once its owner
+        // turned it on), not the safe `true`.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[screen-activity.exclusions] deny-apps` (SDS15): applications never
+    /// captured. Adding one tightens, so a narrow-only layer may only add.
+    ScreenActivityDenyApps => "screen-activity.exclusions.deny-apps",
+        Monotonicity::GrowIsTightening,
+        // absent floor: the default is the empty list.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[screen-activity.exclusions] deny-urls` (SDS15): URL patterns whose
+    /// browser windows are never captured. Adding one tightens.
+    ScreenActivityDenyUrls => "screen-activity.exclusions.deny-urls",
+        Monotonicity::GrowIsTightening,
+        // absent floor: the default is the empty list.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -2438,12 +2462,13 @@ mod tests {
         // BI5), 2 account-limits fallback exercise keys (device-class,
         // ratio — Account Limits Dashboard AL23) and 5 setup-token probe keys
         // (enabled, min-interval, stale-after, max-per-day, exclude-accounts —
-        // AL25).
+        // AL25) and 3 screen-activity capture keys (paused,
+        // exclusions.deny-apps, exclusions.deny-urls — SDS15).
         assert_eq!(
-            10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5,
-            58
+            10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3,
+            61
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 58);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 61);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2978,6 +3003,11 @@ mod tests {
                 K::AccountLimitsProbeExcludeAccounts,
                 AbsentFloor::LowerScopeStands,
             ),
+            // SDS15: capture is not paused by default (the safe value is
+            // `true`), and both deny lists default to the empty list.
+            (K::ScreenActivityPaused, AbsentFloor::LowerScopeStands),
+            (K::ScreenActivityDenyApps, AbsentFloor::LowerScopeStands),
+            (K::ScreenActivityDenyUrls, AbsentFloor::LowerScopeStands),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {

@@ -1,0 +1,322 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Screen activity capture: the `[screen-activity]` section (SDS15).
+//!
+//! Spec: `specs/Screen-Activity-Archive.md` § "SAA-AREQ5" and § "Capture
+//! building blocks as implemented (SDS15)".
+//!
+//! ```toml
+//! [screen-activity]
+//! paused = false                       # true: no building block reads the screen
+//!
+//! [screen-activity.exclusions]
+//! deny-apps = ["org.example.Vault", "keepassxc"]
+//! deny-urls = ["bank.example", "https://mail.example.com/private"]
+//! ```
+//!
+//! The section configures only what the capture building blocks may **not**
+//! capture. The always-on exclusions (secure text fields, private and
+//! incognito browser windows, capture-protected surfaces) have no key: they
+//! cannot be turned off from any layer, so there is nothing to configure.
+//!
+//! **Narrow-only layering, as for SDS7.** All three keys are security-critical
+//! keys of [`crate::policy_floor`] (`screen-activity.paused`,
+//! `screen-activity.exclusions.deny-apps`, `…deny-urls`) and the layers are
+//! folded in precedence order by [`crate::policy_floor::narrow_layer`]. A layer
+//! for which [`crate::policy_floor::data_source_layer_may_widen`] is false (the
+//! repository and workspace layers, and every untrusted layer) may only
+//! tighten: pause capture, never resume it; add deny-list entries, never
+//! remove them. Its relaxations are ignored and reported in
+//! [`CaptureExclusionConfig::ignored_relaxations`]. The user's and the
+//! organization's layers set the value outright. The archive is the user's
+//! (or the organization's) record of the screen, which no repository owns, so
+//! the same rule as for the user's data sources applies.
+//!
+//! The patterns are strings here. Their syntax is the capture building
+//! block's (`ah_screen_activity::exclusions`), which parses them when it
+//! builds its policy and refuses to capture when one is malformed: a
+//! malformed deny-list entry must not silently capture what it meant to
+//! exclude.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::policy_floor::{
+    ConfigScopeTier, ScopeRef, SecurityCriticalKey, SecurityValue, data_source_layer_may_widen,
+    narrow_layer,
+};
+
+/// The longest accepted deny-list entry: a hostile configuration cannot make
+/// every capture compare against an unbounded string.
+pub const MAX_PATTERN_LEN: usize = 2048;
+
+/// The most entries a deny list may hold after folding.
+pub const MAX_PATTERNS: usize = 4096;
+
+/// `[screen-activity]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ScreenActivityConfig {
+    /// While true, no capture building block reads the screen (default false).
+    /// A repository or workspace layer may pause capture, never resume it.
+    pub paused: Option<bool>,
+    /// What the capture building blocks never capture, beyond the exclusions
+    /// that are always on (secure text fields, private browser windows,
+    /// capture-protected surfaces).
+    pub exclusions: Option<ScreenActivityExclusionsConfig>,
+}
+
+/// `[screen-activity.exclusions]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ScreenActivityExclusionsConfig {
+    /// Applications never captured: an application id, bundle id or
+    /// application (X11 `WM_CLASS`) name, matched case-insensitively, `*`
+    /// matching any run of characters.
+    pub deny_apps: Option<Vec<String>>,
+    /// Browser windows never captured, by URL: `host`, `host:port`,
+    /// `host/path-prefix` or a full `scheme://host[:port][/path]`; a host
+    /// covers its subdomains.
+    pub deny_urls: Option<Vec<String>>,
+}
+
+/// The effective `[screen-activity]` configuration after every layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaptureExclusionConfig {
+    /// Whether capture is paused.
+    pub paused: bool,
+    /// The application deny list, in first-seen order.
+    pub deny_apps: Vec<String>,
+    /// The URL deny list, in first-seen order.
+    pub deny_urls: Vec<String>,
+    ignored: Vec<String>,
+}
+
+impl CaptureExclusionConfig {
+    /// Fold the `[screen-activity]` section of every layer, lowest precedence
+    /// first. A layer's section that does not parse fails the whole
+    /// resolution: the caller must then refuse to capture rather than run
+    /// with a deny list it could not read.
+    pub fn from_layers<'a>(
+        layers: impl IntoIterator<Item = (&'a str, ConfigScopeTier, &'a Value)>,
+    ) -> Result<Self, String> {
+        let mut paused: Option<SecurityValue> = None;
+        let mut deny_apps: Option<SecurityValue> = None;
+        let mut deny_urls: Option<SecurityValue> = None;
+        let mut ignored = Vec::new();
+        for (tag, tier, document) in layers {
+            let Some(section) = document.get("screen-activity").filter(|v| !v.is_null()) else {
+                continue;
+            };
+            let config: ScreenActivityConfig = serde_json::from_value(section.clone())
+                .map_err(|e| format!("{tag}: invalid [screen-activity] section: {e}"))?;
+            let may_widen = data_source_layer_may_widen(&ScopeRef::new(tag, tier));
+            let mut step = |key: SecurityCriticalKey,
+                            current: &mut Option<SecurityValue>,
+                            requested: SecurityValue| {
+                let outcome = narrow_layer(key, current.as_ref(), &requested, may_widen);
+                if let Some(rejected) = outcome.rejected {
+                    ignored.push(format!(
+                        "{tag}: {} = {rejected} would relax screen capture exclusions and was \
+                         ignored (this layer may only narrow it)",
+                        key.dotted()
+                    ));
+                }
+                *current = outcome.value;
+            };
+            if let Some(value) = config.paused {
+                step(
+                    SecurityCriticalKey::ScreenActivityPaused,
+                    &mut paused,
+                    SecurityValue::Bool(value),
+                );
+            }
+            if let Some(exclusions) = config.exclusions {
+                if let Some(apps) = exclusions.deny_apps {
+                    let apps = checked_patterns(tag, "deny-apps", apps)?;
+                    step(
+                        SecurityCriticalKey::ScreenActivityDenyApps,
+                        &mut deny_apps,
+                        SecurityValue::List(apps),
+                    );
+                }
+                if let Some(urls) = exclusions.deny_urls {
+                    let urls = checked_patterns(tag, "deny-urls", urls)?;
+                    step(
+                        SecurityCriticalKey::ScreenActivityDenyUrls,
+                        &mut deny_urls,
+                        SecurityValue::List(urls),
+                    );
+                }
+            }
+        }
+        let resolved = Self {
+            paused: matches!(paused, Some(SecurityValue::Bool(true))),
+            deny_apps: list_of(deny_apps),
+            deny_urls: list_of(deny_urls),
+            ignored,
+        };
+        for (field, list) in [
+            ("deny-apps", &resolved.deny_apps),
+            ("deny-urls", &resolved.deny_urls),
+        ] {
+            if list.len() > MAX_PATTERNS {
+                return Err(format!(
+                    "[screen-activity.exclusions] {field} has {} entries after every layer; at \
+                     most {MAX_PATTERNS} are accepted",
+                    list.len()
+                ));
+            }
+        }
+        Ok(resolved)
+    }
+
+    /// The relaxations a narrow-only layer attempted, for the caller to report
+    /// (as an audit warning, like the data-source policy's).
+    pub fn ignored_relaxations(&self) -> &[String] {
+        &self.ignored
+    }
+}
+
+/// Trimmed entries, refusing empty and over-long ones (the pattern syntax is
+/// checked by the building block).
+fn checked_patterns(tag: &str, field: &str, raw: Vec<String>) -> Result<Vec<String>, String> {
+    raw.into_iter()
+        .map(|entry| {
+            let entry = entry.trim().to_string();
+            if entry.is_empty() {
+                Err(format!(
+                    "{tag}: [screen-activity.exclusions] {field} has an empty entry"
+                ))
+            } else if entry.len() > MAX_PATTERN_LEN {
+                Err(format!(
+                    "{tag}: [screen-activity.exclusions] {field} has an entry longer than \
+                     {MAX_PATTERN_LEN} bytes"
+                ))
+            } else {
+                Ok(entry)
+            }
+        })
+        .collect()
+}
+
+fn list_of(value: Option<SecurityValue>) -> Vec<String> {
+    match value {
+        Some(SecurityValue::List(items)) => items,
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fold(layers: &[(&str, ConfigScopeTier, Value)]) -> CaptureExclusionConfig {
+        CaptureExclusionConfig::from_layers(layers.iter().map(|(t, tier, v)| (*t, *tier, v)))
+            .expect("resolves")
+    }
+
+    #[test]
+    fn nothing_configured_is_unpaused_with_empty_deny_lists() {
+        let resolved = fold(&[("user", ConfigScopeTier::InvokingUser, json!({}))]);
+        assert_eq!(resolved, CaptureExclusionConfig::default());
+    }
+
+    #[test]
+    fn repository_and_workspace_layers_only_narrow() {
+        let user = json!({"screen-activity": {
+            "paused": true,
+            "exclusions": {"deny-apps": ["org.example.Vault"], "deny-urls": ["bank.example"]}
+        }});
+        for tag in [
+            "repo",
+            "repo-user",
+            "db-repo",
+            "db-workspace",
+            "workspace-file",
+        ] {
+            for tier in ConfigScopeTier::ALL {
+                let repo = json!({"screen-activity": {
+                    "paused": false,
+                    "exclusions": {"deny-apps": ["org.example.Notes"], "deny-urls": []}
+                }});
+                let resolved = fold(&[
+                    ("user", ConfigScopeTier::InvokingUser, user.clone()),
+                    (tag, *tier, repo),
+                ]);
+                assert!(resolved.paused, "{tag}/{tier:?} resumed capture");
+                assert_eq!(
+                    resolved.deny_apps,
+                    ["org.example.Vault", "org.example.Notes"],
+                    "{tag}/{tier:?}: an entry may be added, none removed"
+                );
+                assert_eq!(resolved.deny_urls, ["bank.example"], "{tag}/{tier:?}");
+                assert!(
+                    resolved
+                        .ignored_relaxations()
+                        .iter()
+                        .any(|line| line.contains("screen-activity.paused")),
+                    "{tag}/{tier:?}: the attempted resume is reported"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_repository_layer_may_pause_and_add() {
+        let resolved = fold(&[
+            ("user", ConfigScopeTier::InvokingUser, json!({})),
+            (
+                "repo",
+                ConfigScopeTier::Untrusted,
+                json!({"screen-activity": {"paused": true,
+                    "exclusions": {"deny-urls": ["intranet.example"]}}}),
+            ),
+        ]);
+        assert!(resolved.paused);
+        assert_eq!(resolved.deny_urls, ["intranet.example"]);
+        assert!(resolved.ignored_relaxations().is_empty());
+    }
+
+    #[test]
+    fn the_users_layer_may_widen_a_lower_layer() {
+        let resolved = fold(&[
+            (
+                "system",
+                ConfigScopeTier::Configured,
+                json!({"screen-activity": {"paused": true,
+                    "exclusions": {"deny-apps": ["a", "b"]}}}),
+            ),
+            (
+                "user",
+                ConfigScopeTier::InvokingUser,
+                json!({"screen-activity": {"paused": false,
+                    "exclusions": {"deny-apps": ["b"]}}}),
+            ),
+        ]);
+        assert!(!resolved.paused);
+        assert_eq!(resolved.deny_apps, ["b"]);
+    }
+
+    #[test]
+    fn malformed_sections_fail_the_resolution() {
+        for bad in [
+            json!({"screen-activity": {"pause": true}}),
+            json!({"screen-activity": {"exclusions": {"deny-apps": "vault"}}}),
+            json!({"screen-activity": {"exclusions": {"deny-apps": ["  "]}}}),
+            json!({"screen-activity": {"exclusions": {"deny-urls": ["x".repeat(MAX_PATTERN_LEN + 1)]}}}),
+        ] {
+            let layers = [("repo", ConfigScopeTier::Untrusted, bad.clone())];
+            assert!(
+                CaptureExclusionConfig::from_layers(
+                    layers.iter().map(|(t, tier, v)| (*t, *tier, v))
+                )
+                .is_err(),
+                "{bad}"
+            );
+        }
+    }
+}

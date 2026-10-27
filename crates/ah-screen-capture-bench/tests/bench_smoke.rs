@@ -38,13 +38,12 @@
 mod linux {
     use std::collections::BTreeSet;
     use std::io::Read as _;
-    use std::os::unix::net::UnixListener;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
+    use ah_private_desktop::fake_desktop::FakeDesktop;
     use ah_screen_capture_bench::fixture::{ActivityScript, expand};
-    use ah_screen_capture_bench::measure::{descendants, parse_stat};
     use ah_screen_capture_bench::report::{GpuUse, Outcome, Report};
 
     const DURATION_MS: u64 = 6_000;
@@ -84,112 +83,8 @@ mod linux {
         (!gtk).then(|| "python3 has no GTK 4 bindings (enter the Nix dev shell)".to_string())
     }
 
-    /// The operator desktop the test pretends to have.
-    struct FakeDesktop {
-        home: PathBuf,
-        runtime: PathBuf,
-        /// `DBUS_SESSION_BUS_ADDRESS`'s socket and `$XDG_RUNTIME_DIR/bus`.
-        buses: Vec<(PathBuf, UnixListener)>,
-    }
-
-    impl FakeDesktop {
-        const DISPLAY: &str = ":4242";
-        const WAYLAND_DISPLAY: &str = "ah-scb-smoke-wayland";
-        const BENCH_ISOLATED: &str = "AH_SCREEN_CAPTURE_BENCH_ISOLATED=1";
-
-        fn new(dir: &Path) -> Self {
-            let home = dir.join("sentinel-home");
-            let runtime = dir.join("sentinel-runtime");
-            std::fs::create_dir(&home).unwrap();
-            std::fs::create_dir(&runtime).unwrap();
-            let buses = [dir.join("sentinel-bus"), runtime.join("bus")]
-                .into_iter()
-                .map(|path| {
-                    let listener = UnixListener::bind(&path).expect("bind a fake bus");
-                    listener.set_nonblocking(true).unwrap();
-                    (path, listener)
-                })
-                .collect();
-            Self {
-                home,
-                runtime,
-                buses,
-            }
-        }
-
-        fn apply(&self, command: &mut Command) {
-            command
-                .env("DISPLAY", Self::DISPLAY)
-                .env("WAYLAND_DISPLAY", Self::WAYLAND_DISPLAY)
-                .env(
-                    "DBUS_SESSION_BUS_ADDRESS",
-                    format!("unix:path={}", self.buses[0].0.display()),
-                )
-                .env("XDG_RUNTIME_DIR", &self.runtime)
-                .env("HOME", &self.home)
-                .env_remove("AH_SCREEN_CAPTURE_BENCH_ISOLATED");
-        }
-
-        /// The fake-desktop variables in one `environ` block.
-        fn leaks(&self, environ: &[u8]) -> Vec<String> {
-            let bus = self.buses[0].0.display().to_string();
-            let runtime = self.runtime.display().to_string();
-            let home = self.home.display().to_string();
-            environ
-                .split(|b| *b == 0)
-                .filter_map(|var| std::str::from_utf8(var).ok())
-                .filter(|var| {
-                    *var == format!("DISPLAY={}", Self::DISPLAY)
-                        || *var == format!("WAYLAND_DISPLAY={}", Self::WAYLAND_DISPLAY)
-                        || var.contains(&bus)
-                        || var.contains(&runtime)
-                        || var.contains(&home)
-                })
-                .map(str::to_string)
-                .collect()
-        }
-
-        /// Every process under `root` whose environment carries the fake
-        /// desktop, as `pid comm: VAR=value`. The root itself is skipped
-        /// until it has re-executed into its isolated environment, since
-        /// it starts with the test's environment by construction.
-        fn scan(&self, root: i32) -> BTreeSet<String> {
-            let parents: Vec<(i32, i32)> = std::fs::read_dir("/proc")
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok())
-                .filter_map(|pid| {
-                    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-                    Some((pid, parse_stat(&stat)?.0))
-                })
-                .collect();
-            let mut found = BTreeSet::new();
-            for pid in descendants(&[root], &parents) {
-                let Ok(environ) = std::fs::read(format!("/proc/{pid}/environ")) else {
-                    continue;
-                };
-                let isolated =
-                    environ.split(|b| *b == 0).any(|v| v == Self::BENCH_ISOLATED.as_bytes());
-                if pid == root && !isolated {
-                    continue;
-                }
-                let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
-                for leak in self.leaks(&environ) {
-                    found.insert(format!("{pid} {}: {leak}", comm.trim()));
-                }
-            }
-            found
-        }
-
-        /// The fake buses that something connected to.
-        fn connected_buses(&self) -> Vec<PathBuf> {
-            self.buses
-                .iter()
-                .filter(|(_, l)| l.accept().is_ok())
-                .map(|(p, _)| p.clone())
-                .collect()
-        }
-    }
+    /// The isolation marker the benchmark sets once it has re-executed.
+    const BENCH_ISOLATED: &str = "AH_SCREEN_CAPTURE_BENCH_ISOLATED";
 
     fn measured<'a>(
         report: &'a Report,
@@ -219,7 +114,7 @@ mod linux {
         }
         let dir = tempfile::Builder::new().prefix("ah-scb-smoke-").tempdir().unwrap();
         let out_dir = dir.path().join("out");
-        let desktop = FakeDesktop::new(dir.path());
+        let desktop = FakeDesktop::new(dir.path(), BENCH_ISOLATED).expect("fake desktop");
         let log = TestLog(std::env::temp_dir().join(format!("ah-test-{test}.log")));
 
         let mut command = Command::new(env!("CARGO_BIN_EXE_ah-screen-capture-bench"));
@@ -344,15 +239,10 @@ mod linux {
             .filter(|e| e.file_name().to_string_lossy().starts_with("work-"))
             .collect();
         assert!(leftovers.is_empty(), "work directory left behind");
-        assert_eq!(
-            std::fs::read_dir(&desktop.home).unwrap().count(),
-            0,
-            "the real HOME was written"
-        );
-        assert_eq!(
-            std::fs::read_dir(&desktop.runtime).unwrap().count(),
-            1,
-            "the real XDG_RUNTIME_DIR was written (only the fake bus belongs there)"
+        assert!(
+            desktop.written().is_empty(),
+            "the real HOME or XDG_RUNTIME_DIR was written: {:?}",
+            desktop.written()
         );
     }
 }

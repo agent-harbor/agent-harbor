@@ -3,23 +3,49 @@
 
 [package]
 name = "ah-screen-activity"
-description = "Screen Activity Archive building blocks: change detection and pixel-only window detection through GuiAssert's vision verbs"
+description = "Screen Activity Archive capture building blocks: accessibility snapshots with exclusions applied in place, SSIM change detection and pixel-only window detection through GuiAssert"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# `ExclusionPolicy::disabled_for_negative_control`: a policy that excludes
+# nothing, for the negative controls of the exclusion tests only. No shipped
+# binary enables it; the crate's own tests turn it on through the
+# self-dev-dependency below.
+negative-control = []
+
 [dependencies]
-# Every pixel computation (SSIM, segmentation, window detection) is a
-# GuiAssert vision verb run through the binding; this crate holds only Agent
-# Harbor's policy over the results.
+# Every pixel computation (SSIM, segmentation, window detection, OCR) and
+# every desktop read is a GuiAssert verb run through the binding; this crate
+# holds Agent Harbor's policy over the results.
 ah-desktop-guiassert = { workspace = true }
+# Frames are decoded and redacted in memory (PNG is GuiAssert's capture
+# format; the same major the CLI already links).
+png = "0.18"
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+# URL deny-list matching: the WHATWG parser, with IDNA host mapping.
+url = { workspace = true }
+# The accessibility record format (moved here from the SDS14 benchmark).
+zstd = { workspace = true }
 
 [dev-dependencies]
-# The tests run the real `guiassert-fixture` and record a skip when it is
-# absent (and fail instead under AH_REQUIRE_GUIASSERT_FIXTURE=1).
+# The private headless session and the fake operator desktop the end-to-end
+# tests run in (shared with the SDS14 benchmark).
+ah-private-desktop = { workspace = true }
+# The negative controls of the exclusion tests.
+ah-screen-activity = { path = ".", features = ["negative-control"] }
+# The tests run the real `guiassert-fixture` / `guiassert` and record a skip
+# when it is absent (and fail instead under AH_REQUIRE_GUIASSERT_FIXTURE=1).
 ci-skip-tracker = { workspace = true }
 tempfile = { workspace = true }
 which = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# statfs(2), to stage frames on tmpfs only.
+nix = { workspace = true, features = ["fs"] }

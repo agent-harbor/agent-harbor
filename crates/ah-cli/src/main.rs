@@ -1047,6 +1047,15 @@ async fn run() -> Result<()> {
                     ah_cli::use_cmd::desktop::DesktopCommands::Ocr(ref args) => {
                         args.clone().run().await
                     }
+                    ah_cli::use_cmd::desktop::DesktopCommands::Snapshot(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::DetectChanges(ref args) => {
+                        args.clone().run().await
+                    }
+                    ah_cli::use_cmd::desktop::DesktopCommands::DetectWindows(ref args) => {
+                        args.clone().run().await
+                    }
                     ah_cli::use_cmd::desktop::DesktopCommands::SrStart(ref args) => {
                         args.clone().run().await
                     }

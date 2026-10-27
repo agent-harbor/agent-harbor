@@ -75,10 +75,14 @@
 //! 8. **A dead owner.** See *Liveness* below.
 //!
 //! Only then is [`std::fs::remove_dir_all`] called. On Linux that is the
-//! `openat`-based implementation: it opens every component with
+//! `openat`-based implementation (`library/std/src/sys/fs/unix.rs`,
+//! `remove_dir_impl`): it opens every component with
 //! `O_NOFOLLOW | O_DIRECTORY` and unlinks with `unlinkat`, so it never
-//! traverses a symlink, and if the final component were swapped for a
-//! symlink after check 2 it would be `unlink`ed rather than followed.
+//! traverses a symlink. If the final component were swapped for a symlink
+//! after check 2, one of two things happens and both are safe: std's own
+//! `lstat` sees the symlink and `unlink`s it without following it, or the
+//! swap lands after that `lstat`, the `openat` fails with `ELOOP`/`ENOTDIR`
+//! at the deletion root, and nothing is removed at all.
 //!
 //! # Liveness
 //!
@@ -187,8 +191,10 @@ impl OwnedDirKind {
 ///
 /// Three of these fields pin the marker to one directory object — `path`,
 /// `dev` and `ino` — and two identify the run that owns it — `pid` and
-/// `boot_id`. `created_unix` is for the log only; nothing decides on it (see
-/// the module docs on why there is no age floor).
+/// `boot_id`. `created_unix` is forensic: it is written into the file so a
+/// human who finds a leftover marker can see when the run that left it
+/// started, and nothing in this module reads it (see the module docs on why
+/// there is no age floor).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerMarker {
     /// Which kind of directory this marker was written for.
@@ -309,12 +315,12 @@ impl OwnerMarker {
     }
 
     /// Read and parse the marker at `path`, refusing anything that is not a
-    /// small regular file owned by this user.
+    /// small regular file owned by `euid`.
     ///
     /// A symlink is refused rather than followed: a marker that could point
     /// outside the candidate would let a file elsewhere authorise this
     /// directory's removal.
-    fn read(path: &Path) -> Result<Self, String> {
+    fn read(path: &Path, euid: u32) -> Result<Self, String> {
         let meta = std::fs::symlink_metadata(path)
             .map_err(|e| format!("no owner marker ({OWNER_MARKER_FILE}): {e}"))?;
         if meta.file_type().is_symlink() {
@@ -332,11 +338,10 @@ impl OwnerMarker {
                 meta.len()
             ));
         }
-        if meta.uid() != effective_uid() {
+        if meta.uid() != euid {
             return Err(format!(
-                "the {OWNER_MARKER_FILE} marker is owned by uid {}, not by this user ({})",
-                meta.uid(),
-                effective_uid()
+                "the {OWNER_MARKER_FILE} marker is owned by uid {}, not by this user ({euid})",
+                meta.uid()
             ));
         }
         let text = std::fs::read_to_string(path)
@@ -385,7 +390,8 @@ impl OwnerMarker {
 ///
 /// # Errors
 ///
-/// The directory cannot be resolved or stat'd, the marker cannot be written,
+/// The directory cannot be resolved or stat'd, its canonical path is one the
+/// marker's text format cannot carry verbatim, the marker cannot be written,
 /// or this host publishes no boot id (without one the sweep cannot tell a
 /// recycled pid from a live owner, so a marker that lacked it would be
 /// useless and is not written at all).
@@ -408,7 +414,8 @@ pub fn write_owner_marker(dir: &Path, kind: OwnedDirKind) -> Result<PathBuf, Str
 ///
 /// # Errors
 ///
-/// As [`write_owner_marker`], plus a `pid` of zero.
+/// As [`write_owner_marker`], plus a `pid` of zero or a `dir` whose
+/// canonical path the marker's text format cannot carry.
 pub fn write_owner_marker_for_pid(
     dir: &Path,
     kind: OwnedDirKind,
@@ -423,6 +430,27 @@ pub fn write_owner_marker_for_pid(
         .map_err(|e| format!("stat {} to mark it: {e}", path.display()))?;
     if !meta.is_dir() {
         return Err(format!("{} is not a directory", path.display()));
+    }
+    // The marker is a line-oriented, tab-separated text file, so a path it
+    // cannot carry verbatim — one that is not UTF-8 (`Display` would
+    // substitute U+FFFD) or that holds a tab, a newline or any other control
+    // character (`parse` would see a split field or a truncated line) — would
+    // produce a marker that can never match its own directory. That is a
+    // silent, permanent leak: exactly the failure this mechanism exists to
+    // end, and the one shape of it a later sweep could not recover from. So
+    // it is refused here, where the caller logs it loudly, rather than
+    // written and trusted.
+    let recorded = path.to_str().ok_or_else(|| {
+        format!(
+            "{} is not UTF-8, so a marker cannot record it",
+            path.display()
+        )
+    })?;
+    if let Some(bad) = recorded.chars().find(|c| c.is_control()) {
+        return Err(format!(
+            "{} holds the control character {bad:?}, so a marker cannot record it",
+            path.display()
+        ));
     }
     let boot_id = boot_id()?;
     let marker = OwnerMarker {
@@ -478,13 +506,19 @@ impl SweepReport {
 }
 
 /// Everything one [`sweep`] decides against, gathered once so [`classify`]
-/// takes the parent, its device, the kind, the mount table and the boot id
-/// as one immutable context.
+/// takes the parent, its device, the uid, the kind, the mount table and the
+/// boot id as one immutable context.
 struct SweepContext<'a> {
     /// The canonical parent. The only directory a removal can be inside.
     parent: &'a Path,
     /// `st_dev` of `parent`.
     parent_dev: u64,
+    /// The uid a candidate and its marker must be owned by: this process's
+    /// effective uid. In the context rather than read from the process at
+    /// the point of use, for the same reason `parent_dev` and `this_boot`
+    /// are — every input one decision reads is one immutable value, which
+    /// is also what lets a test exercise the check without another user.
+    euid: u32,
     kind: OwnedDirKind,
     /// Every mount point of this mount namespace.
     mounts: &'a [PathBuf],
@@ -526,6 +560,7 @@ pub fn sweep(parent: &Path, kind: OwnedDirKind) -> Result<SweepReport, String> {
     let context = SweepContext {
         parent: &parent,
         parent_dev: parent_meta.dev(),
+        euid: effective_uid(),
         kind,
         mounts: &mounts,
         this_boot: this_boot.as_deref(),
@@ -612,16 +647,16 @@ fn classify(context: &SweepContext<'_>, candidate: &Path, name: &str) -> Result<
     }
 
     // Check 5.
-    if meta.uid() != effective_uid() {
+    if meta.uid() != context.euid {
         return Err(format!(
             "it is owned by uid {}, not by this user ({})",
             meta.uid(),
-            effective_uid()
+            context.euid
         ));
     }
 
     // Check 6: the owner marker, pinned to this directory object.
-    let marker = OwnerMarker::read(&candidate.join(OWNER_MARKER_FILE))?;
+    let marker = OwnerMarker::read(&candidate.join(OWNER_MARKER_FILE), context.euid)?;
     marker.matches(context.kind, candidate, meta.dev(), meta.ino())?;
 
     // Check 7.
@@ -741,11 +776,14 @@ fn process_is_alive(pid: u32) -> bool {
 /// octal-escaped (`proc_pid_mountinfo(5)`,
 /// <https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html>).
 ///
-/// An unreadable `mountinfo` yields an empty list. That is not a hole: the
-/// device check already refuses a mount *at* a candidate, and this list only
-/// adds the ability to refuse a mount *inside* one. Treating an unreadable
-/// `mountinfo` as "no mounts" keeps the sweep working on a host without it,
-/// and a removal is still bounded by every other check.
+/// An unreadable `mountinfo` yields an empty list, which keeps the sweep
+/// working on a host without it. What still stands between the sweep and a
+/// mount then is the owner marker's inode: anything mounted *at* a candidate
+/// makes `lstat` report the mounted directory's `st_ino`, not the one the
+/// marker recorded, so check 6 refuses it — and that, not the device check,
+/// is the general backstop, because a bind mount from the same filesystem
+/// has its parent's `st_dev` and check 4 would let it through. A mount
+/// *inside* a candidate is the case only this list can refuse.
 fn mount_points() -> Vec<PathBuf> {
     let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return Vec::new();
@@ -757,14 +795,21 @@ fn mount_points() -> Vec<PathBuf> {
 }
 
 /// Undo `mountinfo`'s octal escaping of space, tab, newline and backslash.
+///
+/// A mount point is an arbitrary byte string, so this works on bytes
+/// throughout. Reading the three digits after a backslash as a `&str` slice
+/// instead would panic whenever that slice ended inside a multi-byte
+/// character — unreachable from the kernel, which escapes every literal
+/// backslash as `\134`, but this parses a file it does not control and a
+/// panic here would abort an establishment with no refusal and no log.
 fn unescape_mountinfo(field: &str) -> std::ffi::OsString {
     use std::os::unix::ffi::OsStringExt as _;
     let bytes = field.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 3 < bytes.len() {
-            if let Ok(value) = u8::from_str_radix(&field[i + 1..i + 4], 8) {
+        if bytes[i] == b'\\' {
+            if let Some(value) = bytes.get(i + 1..i + 4).and_then(octal_escape) {
                 out.push(value);
                 i += 4;
                 continue;
@@ -774,6 +819,20 @@ fn unescape_mountinfo(field: &str) -> std::ffi::OsString {
         i += 1;
     }
     std::ffi::OsString::from_vec(out)
+}
+
+/// Three ASCII octal digits as the byte they denote, or `None` when they are
+/// not three octal digits or do not fit in a byte.
+fn octal_escape(digits: &[u8]) -> Option<u8> {
+    let mut value: u16 = 0;
+    for digit in digits {
+        let digit = digit.checked_sub(b'0')?;
+        if digit > 7 {
+            return None;
+        }
+        value = value * 8 + u16::from(digit);
+    }
+    u8::try_from(value).ok()
 }
 
 #[cfg(test)]
@@ -1017,9 +1076,13 @@ mod tests {
     #[test]
     fn a_symlinked_candidate_is_refused_and_its_target_untouched() {
         let parent = parent("sweep-symlink-");
-        // The symlink's target stands in for `$HOME` or `/`. It is itself
-        // marked as a stale harness root, so the *only* thing between the
-        // sweep and it is the symlink check.
+        // The symlink's target stands in for `$HOME` or `/`. The symlink
+        // check is the *first* thing between the sweep and it, and this is
+        // the test that holds that check in place: with it gone the refusal
+        // falls to `is_dir` (an `lstat`ed symlink is not a directory), then
+        // to check 3 (it resolves to a different final component) and then
+        // to the missing marker, and the reason this test asserts on stops
+        // saying "symlink".
         let elsewhere = parent.path.join("pretend-home");
         std::fs::create_dir(&elsewhere).expect("the symlink target");
         std::fs::write(elsewhere.join("precious"), b"a whole home directory").expect("content");
@@ -1181,7 +1244,7 @@ mod tests {
             write_owner_marker(&dir, OwnedDirKind::HarnessRoot).expect("write the marker");
         assert_eq!(marker_path, dir.join(OWNER_MARKER_FILE));
 
-        let marker = OwnerMarker::read(&marker_path).expect("read it back");
+        let marker = OwnerMarker::read(&marker_path, effective_uid()).expect("read it back");
         assert_eq!(marker.pid, std::process::id());
         assert_eq!(marker.kind, OwnedDirKind::HarnessRoot);
         let meta = std::fs::symlink_metadata(&dir).expect("stat");
@@ -1194,6 +1257,307 @@ mod tests {
         assert!(reason_for(&report, &dir).contains("this run"));
     }
 
+    /// The marker is pinned to the directory *object*, not just to its
+    /// path. A directory restored or unpacked into the very same path is a
+    /// new inode, and the marker's bytes do not authorise its removal.
+    ///
+    /// The new inode is obtained by creating the replacement *beside* the
+    /// original and renaming it into place — exactly what `mv`ing an
+    /// unpacked archive over a leftover does, and deterministic, because
+    /// both directories exist at once and so cannot share an inode.
+    #[test]
+    fn a_marker_from_an_earlier_inode_at_the_same_path_is_refused() {
+        let parent = parent("sweep-restored-");
+        let stale = plant(
+            &parent.path,
+            OwnedDirKind::HarnessRoot,
+            "Resto1",
+            dead_pid(),
+            &this_boot(),
+        );
+        let marker = std::fs::read_to_string(stale.join(OWNER_MARKER_FILE)).expect("the marker");
+        let original_ino = std::fs::symlink_metadata(&stale).expect("stat").ino();
+
+        let restored = parent.path.join("unpacked-elsewhere");
+        std::fs::create_dir(&restored).expect("the restored copy");
+        std::fs::write(restored.join("precious"), b"restored content").expect("content");
+        std::fs::write(restored.join(OWNER_MARKER_FILE), &marker).expect("the restored marker");
+        let restored_ino = std::fs::symlink_metadata(&restored).expect("stat").ino();
+        assert_ne!(
+            restored_ino, original_ino,
+            "two directories that exist at once cannot share an inode"
+        );
+        std::fs::remove_dir_all(&stale).expect("remove the original");
+        std::fs::rename(&restored, &stale).expect("move the restored copy into place");
+
+        let report = sweep(&parent.path, OwnedDirKind::HarnessRoot).expect("the sweep");
+
+        assert!(
+            stale.join("precious").is_file(),
+            "a marker recorded against an earlier inode authorised a removal: {report:?}"
+        );
+        assert!(report.removed.is_empty(), "{report:?}");
+        let reason = reason_for(&report, &stale);
+        assert!(reason.contains("records device"), "{reason}");
+    }
+
+    /// The context [`classify`] decides in, built by hand so the refusals
+    /// whose real trigger a test cannot produce are still falsifiable: a
+    /// candidate on another device and a mount at or under it need
+    /// `mount(2)`, a foreign owner needs a second uid, an unreadable boot id
+    /// needs a host without `/proc`, and a candidate that resolves elsewhere
+    /// needs to win a race against the sweep. Each of those decisions reads
+    /// exactly one of this context's fields, so substituting that one field
+    /// exercises the check itself; everything else — the directory, its
+    /// marker, `/proc` liveness, the removal — is the real thing, and every
+    /// such test carries a positive control with the real value so a
+    /// refusal cannot come from an inert [`classify`].
+    fn context<'a>(
+        parent: &'a Path,
+        parent_dev: u64,
+        mounts: &'a [PathBuf],
+        this_boot: Option<&'a str>,
+    ) -> SweepContext<'a> {
+        SweepContext {
+            parent,
+            parent_dev,
+            euid: effective_uid(),
+            kind: OwnedDirKind::HarnessRoot,
+            mounts,
+            this_boot,
+        }
+    }
+
+    /// A candidate whose device is not its parent's is refused: something is
+    /// mounted there, and a recursive removal would empty it.
+    #[test]
+    fn a_candidate_on_another_device_is_refused() {
+        let parent = parent("sweep-other-device-");
+        let boot = this_boot();
+        let name = "ah-safety-Devic1";
+        let stale = plant(
+            &parent.path,
+            OwnedDirKind::HarnessRoot,
+            "Devic1",
+            dead_pid(),
+            &boot,
+        );
+        let parent_dev = std::fs::symlink_metadata(&parent.path).expect("stat").dev();
+        let no_mounts: Vec<PathBuf> = Vec::new();
+
+        // The control first: with the parent's real device this candidate is
+        // removable, so the refusal below is the device check alone.
+        classify(
+            &context(&parent.path, parent_dev, &no_mounts, Some(&boot)),
+            &stale,
+            name,
+        )
+        .expect("the same device is accepted");
+
+        // `^ 1` is certainly not the parent's device, which is what a mount
+        // at the candidate looks like.
+        let reason = classify(
+            &context(&parent.path, parent_dev ^ 1, &no_mounts, Some(&boot)),
+            &stale,
+            name,
+        )
+        .expect_err("a candidate on another device must be refused");
+        assert!(reason.contains("something is mounted there"), "{reason}");
+    }
+
+    /// A mount at or under a candidate is refused, because
+    /// [`std::fs::remove_dir_all`] walks into one. A sibling whose name
+    /// merely begins with the candidate's is not a mount under it — the
+    /// comparison is by path component, not by string prefix.
+    #[test]
+    fn a_mount_at_or_under_a_candidate_is_refused() {
+        let parent = parent("sweep-mounted-");
+        let boot = this_boot();
+        let name = "ah-safety-Mount1";
+        let stale = plant(
+            &parent.path,
+            OwnedDirKind::HarnessRoot,
+            "Mount1",
+            dead_pid(),
+            &boot,
+        );
+        let parent_dev = std::fs::symlink_metadata(&parent.path).expect("stat").dev();
+
+        for mounts in [vec![stale.clone()], vec![stale.join("rw")]] {
+            let reason = classify(
+                &context(&parent.path, parent_dev, &mounts, Some(&boot)),
+                &stale,
+                name,
+            )
+            .expect_err("a mount at or under a candidate must be refused");
+            assert!(
+                reason.contains("is a mount point at or under it"),
+                "{reason}"
+            );
+        }
+
+        // Neither of these is a mount *under* the candidate: one is the
+        // parent, the other only shares a string prefix with it.
+        let elsewhere = vec![
+            parent.path.clone(),
+            parent.path.join(format!("{name}-extra")),
+        ];
+        classify(
+            &context(&parent.path, parent_dev, &elsewhere, Some(&boot)),
+            &stale,
+            name,
+        )
+        .expect("a mount beside or above the candidate is not a mount under it");
+    }
+
+    /// A candidate the sweep does not own is refused, and so is a marker it
+    /// does not own — a file another user wrote must never be able to
+    /// authorise a removal. The real trigger needs a second uid; the uid the
+    /// checks compare against is the substituted input here.
+    #[test]
+    fn a_directory_or_marker_this_user_does_not_own_is_refused() {
+        let parent = parent("sweep-foreign-uid-");
+        let boot = this_boot();
+        let name = "ah-safety-NotUs1";
+        let stale = plant(
+            &parent.path,
+            OwnedDirKind::HarnessRoot,
+            "NotUs1",
+            dead_pid(),
+            &boot,
+        );
+        let parent_dev = std::fs::symlink_metadata(&parent.path).expect("stat").dev();
+        let no_mounts: Vec<PathBuf> = Vec::new();
+        // Certainly not this process's euid, which is what a directory
+        // another user created in a shared parent looks like.
+        let someone_else = effective_uid() ^ 1;
+
+        let mut wrong_owner = context(&parent.path, parent_dev, &no_mounts, Some(&boot));
+        wrong_owner.euid = someone_else;
+        let reason = classify(&wrong_owner, &stale, name)
+            .expect_err("a directory this user does not own must be refused");
+        // The *directory*'s own refusal, by its exact wording: the marker
+        // check below says "not by this user" too, so a looser assertion
+        // here would be satisfied by the marker check alone.
+        assert!(reason.starts_with("it is owned by uid "), "{reason}");
+
+        let reason = OwnerMarker::read(&stale.join(OWNER_MARKER_FILE), someone_else)
+            .expect_err("a marker this user does not own must be refused");
+        assert!(reason.contains("is owned by uid"), "{reason}");
+
+        // The control: with this user's real uid the same candidate and the
+        // same marker are both accepted.
+        classify(
+            &context(&parent.path, parent_dev, &no_mounts, Some(&boot)),
+            &stale,
+            name,
+        )
+        .expect("this user's own directory is accepted");
+        OwnerMarker::read(&stale.join(OWNER_MARKER_FILE), effective_uid())
+            .expect("this user's own marker is accepted");
+    }
+
+    /// Check 3 is a backstop: a candidate must resolve to exactly
+    /// `<canonical parent>/<name>`. Nothing [`sweep`] itself builds can
+    /// violate it — it joins the name onto an already-canonical parent, and
+    /// check 2 has refused a symlink by the time check 3 runs — so only a
+    /// race could: a final component replaced between the `lstat` and the
+    /// `canonicalize`. Calling [`classify`] directly is therefore the only
+    /// way to hold the check in place.
+    #[test]
+    fn a_candidate_that_resolves_elsewhere_is_refused() {
+        let parent = parent("sweep-resolves-");
+        let boot = this_boot();
+        let stale = plant(
+            &parent.path,
+            OwnedDirKind::HarnessRoot,
+            "Resol1",
+            dead_pid(),
+            &boot,
+        );
+        let parent_dev = std::fs::symlink_metadata(&parent.path).expect("stat").dev();
+        let no_mounts: Vec<PathBuf> = Vec::new();
+
+        // The final component it resolves to is not the name it was found
+        // under, which is what a swapped final component looks like.
+        let reason = classify(
+            &context(&parent.path, parent_dev, &no_mounts, Some(&boot)),
+            &stale,
+            "ah-safety-Other1",
+        )
+        .expect_err("a candidate that resolves to another name must be refused");
+        assert!(reason.contains("a different name than"), "{reason}");
+
+        // It resolves outside the parent being swept, which is what a
+        // symlink above the candidate would look like.
+        let deeper = parent.path.join("deeper");
+        std::fs::create_dir(&deeper).expect("a deeper parent");
+        let reason = classify(
+            &context(&deeper, parent_dev, &no_mounts, Some(&boot)),
+            &stale,
+            "ah-safety-Resol1",
+        )
+        .expect_err("a candidate outside the swept parent must be refused");
+        assert!(
+            reason.contains("is not the directory being swept"),
+            "{reason}"
+        );
+    }
+
+    /// Without this boot's id a recorded pid cannot be told from a recycled
+    /// one, so nothing is removed at all.
+    #[test]
+    fn an_unreadable_boot_id_removes_nothing() {
+        let parent = parent("sweep-no-boot-id-");
+        let boot = this_boot();
+        let name = "ah-safety-NoBoo1";
+        let stale = plant(
+            &parent.path,
+            OwnedDirKind::HarnessRoot,
+            "NoBoo1",
+            dead_pid(),
+            &boot,
+        );
+        let parent_dev = std::fs::symlink_metadata(&parent.path).expect("stat").dev();
+        let no_mounts: Vec<PathBuf> = Vec::new();
+
+        let reason = classify(
+            &context(&parent.path, parent_dev, &no_mounts, None),
+            &stale,
+            name,
+        )
+        .expect_err("no boot id must mean no removal");
+        assert!(reason.contains("publishes no boot id"), "{reason}");
+    }
+
+    /// A path the marker's text format cannot carry verbatim is refused at
+    /// write time, loudly, rather than producing a marker that could never
+    /// match its own directory — a leak no later sweep could recover from.
+    #[test]
+    fn a_path_a_marker_cannot_carry_is_refused_at_write_time() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let parent = parent("sweep-odd-path-");
+        for name in [
+            OsStr::new("holds\ta tab"),
+            OsStr::new("holds\na newline"),
+            OsStr::from_bytes(b"not-utf8-\xff"),
+        ] {
+            let dir = parent.path.join(name);
+            std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
+            let error = write_owner_marker(&dir, OwnedDirKind::HarnessRoot)
+                .expect_err("a path a marker cannot carry must be refused");
+            assert!(
+                error.contains("a marker cannot record it"),
+                "{name:?}: {error}"
+            );
+            assert!(
+                !dir.join(OWNER_MARKER_FILE).exists(),
+                "{name:?}: a marker was written anyway"
+            );
+        }
+    }
+
     #[test]
     fn mountinfo_escapes_are_undone() {
         assert_eq!(unescape_mountinfo("/mnt/a\\040b"), OsStr::new("/mnt/a b"));
@@ -1202,6 +1566,14 @@ mod tests {
             unescape_mountinfo("/mnt/back\\134slash"),
             OsStr::new("/mnt/back\\slash")
         );
+        // A non-octal escape is left alone, and a backslash before
+        // multi-byte text does not make this slice a character in half.
+        assert_eq!(unescape_mountinfo("/mnt/\\99x"), OsStr::new("/mnt/\\99x"));
+        assert_eq!(
+            unescape_mountinfo("\\\u{e9}\u{e9}"),
+            OsStr::new("\\\u{e9}\u{e9}")
+        );
+        assert_eq!(unescape_mountinfo("/mnt/\\400"), OsStr::new("/mnt/\\400"));
     }
 
     /// The two facts the liveness rule and the mount-point check rest on.

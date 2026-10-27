@@ -1,4 +1,4 @@
-<!-- cspell:words unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW -->
+<!-- cspell:words unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc -->
 
 ## AH Configuration
 
@@ -396,6 +396,10 @@ Configuration keys are therefore split into two classes:
     only add accounts to `exclude-accounts`, and its values of the other three
     are ignored (see
     [`[credentials.account-limits]`](#credentialsaccount-limits-section)).
+  - `[screen-activity] paused` and `[screen-activity.exclusions] deny-apps`
+    and `deny-urls` — a repository or workspace layer may pause screen
+    capture and add deny-list entries, never resume capture or remove an
+    entry (see [`[screen-activity]`](#screen-activity-section)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -942,6 +946,38 @@ key-storage = "os-store"   # default; or "file"
 
 Typed as `ah_config_types::history::HistoryConfig`. The daemon reads it at
 startup and the `ah chat-history` commands on each run.
+
+### `[screen-activity]` Section
+
+What the screen capture building blocks never capture
+([Screen-Activity-Archive.md § Capture building blocks as implemented (SDS15)](Screen-Activity-Archive.md#capture-building-blocks-as-implemented-sds15)),
+read by `ah desktop snapshot` and `ah desktop detect-windows` on each run.
+
+```toml
+[screen-activity]
+paused = false                       # default; true: no building block reads the screen
+
+[screen-activity.exclusions]
+deny-apps = ["org.example.Vault", "keepassxc"]
+deny-urls = ["bank.example", "https://mail.example.com/private"]
+```
+
+- `deny-apps`: an application id, bundle id or application name (X11
+  `WM_CLASS`), compared case-insensitively; `*` matches any run of
+  characters.
+- `deny-urls`: `host`, `host:port`, `host/path-prefix` or
+  `scheme://host[:port][/path-prefix]`. A host covers its subdomains and is
+  compared after IDNA mapping (a leading `www.` is dropped, since browsers
+  hide it); a path prefix matches at a segment boundary,
+  case-insensitively and after percent-decoding.
+
+Secure text fields, private and incognito browser windows and
+capture-protected windows are always excluded and have no key. All three
+keys are security-critical: the repository and workspace layers may only
+pause capture and add entries. A malformed entry, or a configuration that
+does not load, refuses the capture. Typed as
+`ah_config_types::screen_activity::ScreenActivityConfig`, folded by
+`CaptureExclusionConfig::from_layers`.
 
 ### `[milestones]` Section
 
