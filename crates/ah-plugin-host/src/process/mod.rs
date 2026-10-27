@@ -1151,6 +1151,9 @@ mod tests {
     // and has per-process handle quotas in the millions.
     #[cfg(unix)]
     mod descriptors;
+    // Every OS: judging a re-run of this test binary needs no namespace (the
+    // namespace tests are its Linux consumer).
+    mod inner_run;
     #[cfg(target_os = "linux")]
     mod namespace;
 }
