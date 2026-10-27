@@ -34,7 +34,7 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
   [coverage audit](Remote-LLM-Proxy-Coverage.md) lists the gaps.
 - [Vault-Account-Registry.md](Vault-Account-Registry.md) — the approved design that makes the
   vault the one registry of every account, held logins included
-  ([§ Vault Account Registry](#vault-account-registry), `VAR-AREQ1`), and its proposed revision
+  ([§ Vault Account Registry](#vault-account-registry), `VAR-AREQ1`), and its revision
   [Vault-Account-Credentials.md](Vault-Account-Credentials.md), which lists each account with the
   credentials minted in it so several devices can use one account (`VAR-AREQ2`).
 - [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) - the proposed test strategy for
@@ -71,7 +71,9 @@ Where `{config-dir}` follows Agent Harbor's user configuration directory in the[
 
 ### Account Metadata
 
-The `accounts.toml` file maintains account registry with user-friendly names, automatically derived aliases, and per-account encryption settings. Account uniqueness is determined by the (name, agent) pair, allowing the same name to be reused across different agents:
+The `accounts.toml` file maintains account registry with user-friendly names, automatically derived aliases, and per-account encryption settings. Account uniqueness is determined by the (name, agent) pair, allowing the same name to be reused across different agents.
+
+Agent Harbor rewrites `accounts.toml` whenever the registry changes (`add`, `remove`, `set`, custody changes, and, since the vault became the account registry (VAR-AREQ1, [Vault-Account-Credentials.md § Local registry](Vault-Account-Credentials.md#local-registry)), every `sync`, `push` or `pull` that changes the device's view of the vault: the `[[accounts.credentials]]` and `[accounts.vault]` tables). A rewrite keeps every value but not comments or hand-made layout, so a setting written by hand (a holder record, `models`, policy weights) must be a key, not a comment.
 
 ```toml
 [[accounts]]
@@ -1122,10 +1124,10 @@ tests in [`crates/ah-cli/tests/agent_launch_developer_caches.rs`](../crates/ah-c
 ☐ Approved, 2026-10-26 (commit `bd53ba150`); nothing is implemented except
 adoption (Q80). The design, decisions Q67-Q79, the migration of the current
 deployment and the resolved open questions are in
-[Vault-Account-Registry.md](Vault-Account-Registry.md). ☐ Proposed revision,
-2026-10-26, awaiting the operator: accounts and the credentials minted in them
-are separate records, so one account can be used on several devices at once
-([Vault-Account-Credentials.md](Vault-Account-Credentials.md), decisions
+[Vault-Account-Registry.md](Vault-Account-Registry.md). ☐ Revision approved
+2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2), being implemented: accounts and the credentials minted in
+them are separate records, so one account can be used on several devices at
+once ([Vault-Account-Credentials.md](Vault-Account-Credentials.md), decisions
 Q81-Q92, `VAR-AREQ2`).
 
 ### Authoritative Requirements (`VAR-AREQ1`, `VAR-AREQ2`)
@@ -1138,7 +1140,7 @@ decision
 
 _Approved 2026-10-26 (commit `bd53ba150`)._
 
-> **Revision 2026-10-26, awaiting the operator's re-approval.** The outcome
+> **Revision 2026-10-26, approved 2026-10-27** (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2). The outcome
 > is unchanged. One phrase changes, because an account can now have several
 > credentials, each with its own holder
 > ([Vault-Account-Credentials.md](Vault-Account-Credentials.md)), so "which
@@ -1146,7 +1148,7 @@ _Approved 2026-10-26 (commit `bd53ba150`)._
 >
 > - Approved: "and for each one which device holds its secret, whether it is
 >   active or retired"
-> - Proposed: "and for each one its credentials and which device holds each
+> - Approved 2026-10-27: "and for each one its credentials and which device holds each
 >   one's secret, whether it is active or retired"
 >
 > Nothing else in this areq changes: "single-holder login" still names each
@@ -1177,7 +1179,7 @@ distributed to another device; only a handover to a new holder moves it.
 
 #### VAR-AREQ2: One account can be used on several devices at once
 
-_Stated 2026-10-26; proposed wording, awaiting the operator's confirmation._
+_Stated 2026-10-26; wording approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2)._
 The operator's statement is quoted under _Rationale_; the outcome is the first
 paragraph, and the means the operator named (a credential minted per device)
 is recorded as a non-negotiable constraint.

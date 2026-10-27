@@ -63,6 +63,7 @@ pub mod storage;
 pub mod two_factor;
 pub mod types;
 pub mod validation;
+pub mod vault_account;
 pub mod vault_payload;
 
 /// Re-export key types for convenience

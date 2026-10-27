@@ -1689,7 +1689,24 @@ impl HeldCells {
             return Self::default();
         };
         let mut cells = std::collections::BTreeMap::new();
+        let this_device = ah_credentials::held::this_host_device_id(credentials);
         for account in &registry.accounts {
+            // An account listed from the vault, or one with several
+            // credentials, is summarized over its credentials (decision Q90).
+            if account.is_metadata_entry() || account.credentials.len() > 1 {
+                let entries = ah_credentials::vault_account::credential_list_entries(
+                    account,
+                    this_device.as_deref(),
+                    false,
+                );
+                if let Some(summary) = credentials_summary(&entries) {
+                    cells.insert(
+                        format!("{}:{}", account.agent.cli_arg(), account.name),
+                        HeldCell::Label(summary),
+                    );
+                    continue;
+                }
+            }
             let Some(label) = ah_credentials::held::custody_label(account) else {
                 continue;
             };
@@ -1725,6 +1742,53 @@ impl HeldCells {
             HeldCell::Access(None) => "held".to_string(),
         })
     }
+}
+
+/// The CREDENTIAL cell of an account summarized over its credentials
+/// (`specs/Vault-Account-Credentials-Operations.md` § CLI presentation): the
+/// worst state first (`desk: needs login`), else `2 credentials · 1 here ·
+/// ok`. `None` for an account with no credential listed.
+pub fn credentials_summary(
+    entries: &[ah_credentials::vault_account::CredentialListEntry],
+) -> Option<String> {
+    use ah_credentials::vault_account::EntryState;
+    let active: Vec<_> = entries.iter().filter(|entry| entry.state == EntryState::Active).collect();
+    if active.is_empty() {
+        return entries.first().map(|entry| entry.state.as_str().to_string());
+    }
+    let failing = active.iter().find(|entry| {
+        entry.holder_state.as_ref().is_some_and(|state| {
+            matches!(
+                state.state.as_str(),
+                "needs_login"
+                    | "reuse_detected"
+                    | "refresh_unavailable"
+                    | "secret_missing"
+                    | "expired"
+                    | "error"
+            )
+        })
+    });
+    if let Some(entry) = failing {
+        let state = entry
+            .holder_state
+            .as_ref()
+            .map(|state| state.state.replace('_', " "))
+            .unwrap_or_default();
+        let label = if entry.label.is_empty() {
+            "-"
+        } else {
+            entry.label.as_str()
+        };
+        return Some(format!("{label}: {state}"));
+    }
+    let here = active.iter().filter(|entry| entry.secret_here).count();
+    let noun = if active.len() == 1 {
+        "credential"
+    } else {
+        "credentials"
+    };
+    Some(format!("{} {noun} · {here} here · ok", active.len()))
 }
 
 /// The placeholder of a window, AVAILABLE-adjacent or AGE cell of an account
@@ -2847,6 +2911,7 @@ mod tests {
             last_refresh: None,
             last_fallback: None,
             reset_credits: None,
+            vault_credentials: Vec::new(),
         }
     }
 

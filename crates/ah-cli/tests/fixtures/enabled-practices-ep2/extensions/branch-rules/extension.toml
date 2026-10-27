@@ -1,0 +1,36 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Enabled-Practices EP2 fixture: a file-form practice with one fragment per
+# target, an option interpolated into fragment text, and a role- and
+# tier-limited fragment.
+name = "branch-rules"
+title = "Branch rules (fixture)"
+version = "1.0.0"
+description = "Fixture practice contributing base, role and task fragments."
+categories = ["practice"]
+
+[[options]]
+key = "landing-branch"
+type = "string"
+default = "agents"
+
+[[prompt_fragments]]
+id = "base-rules"
+target = "base"
+order = 100
+path = "prompts/base-rules.md"
+
+[[prompt_fragments]]
+id = "reviewer-checklist"
+target = "role"
+roles = ["reviewer"]
+tiers = ["full"]
+order = 10
+path = "prompts/reviewer-checklist.md"
+
+[[prompt_fragments]]
+id = "task-brief"
+target = "task"
+roles = ["implementation", "reviewer"]
+path = "prompts/task-brief.md"

@@ -3608,6 +3608,33 @@ impl TaskExecutor {
             extra_cli_args.push(prompt_file.to_string_lossy().into_owned());
             prompt = None;
         }
+        // A resumed session reuses the prompt it was created with
+        // (`specs/Enabled-Practices.md` § "Prompt assembly"): its recorded
+        // snapshot, never a fresh assembly from today's configuration. Its
+        // system text is re-applied on the agent's channel; the turns that
+        // already carried the task fragments are in the restored session.
+        let org_id = session
+            .session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        if let Some(recorded) = ah_local_db::PromptSnapshotStore::new(self.db.pool())
+            .get(&org_id, session_id)
+            .await?
+        {
+            let snapshot = ah_prompt_assembly::PromptSnapshot::from_json(&recorded.snapshot)
+                .with_context(|| {
+                    format!("refusing to relaunch session {session_id}: its prompt snapshot")
+                })?;
+            if agent_type != "acp" {
+                let path = crate::session_prompt::write_snapshot_file(
+                    &rest_child_socket_dir(session_id),
+                    &snapshot,
+                )?;
+                extra_cli_args.push("--prompt-snapshot".to_string());
+                extra_cli_args.push(path.to_string_lossy().into_owned());
+            }
+        }
         extra_cli_args.extend(resumed_agent_cli_args(launch_config));
         Ok(ResumedLaunchInputs {
             prompt: prompt.unwrap_or_default(),
@@ -4875,13 +4902,14 @@ impl TaskExecutor {
         // skill/MCP artifacts), except a set the final enablement step refuses,
         // which refuses the launch. A disabled `affects_sessions = true` Extra is
         // excluded by the resolver (EX16 fail-safe).
-        if let Some(extras_request) = crate::extras_consume::take_task_extras(session_id) {
+        let task_extras_request = crate::extras_consume::take_task_extras(session_id);
+        if let Some(extras_request) = task_extras_request.as_ref() {
             if let Err(error) = self
                 .consume_task_extras(
                     session_id,
                     &internal_session,
                     provisioned_workspace.as_deref(),
-                    &extras_request,
+                    extras_request,
                 )
                 .await
             {
@@ -4910,6 +4938,50 @@ impl TaskExecutor {
                 return Err(error);
             }
         }
+
+        // Enabled-Practices EP2: the session's prompt, assembled once at
+        // creation through the one assembly function the CLI shares
+        // (`crate::session_prompt`), or reused from its recorded snapshot. An
+        // assembly failure — a missing asset, a failing prompt program, an
+        // unresolved option — refuses the launch like a refused Extension set:
+        // a session whose instructions were silently dropped would look
+        // configured and not be.
+        let prompt_snapshot = match crate::session_prompt::session_prompt_snapshot(
+            &self.db,
+            session_id,
+            &internal_session.session,
+            task_extras_request.as_ref(),
+            &self.entitlement_source,
+        )
+        .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                let error = error.context(format!(
+                    "refusing to launch session {session_id}: its prompt could not be assembled"
+                ));
+                error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
 
         // Emit workspace ready event after successful provisioning.
         let mount_path = &internal_session.session.workspace.mount_path;
@@ -5283,6 +5355,15 @@ impl TaskExecutor {
             internal_session.session.llm_provider.as_ref(),
             internal_session.session.agent.acp_stdio_launch_command.as_ref(),
         );
+
+        // The assembled prompt travels to the launcher as a file, delivered
+        // verbatim (`--prompt-snapshot`). `ah acp client` launches an external
+        // ACP agent and takes no launcher flags of this kind.
+        if let Some(snapshot) = prompt_snapshot.as_ref().filter(|_| agent_type != "acp") {
+            let path = crate::session_prompt::write_snapshot_file(&child_socket_dir, snapshot)?;
+            extra_cli_args.push("--prompt-snapshot".to_string());
+            extra_cli_args.push(path.to_string_lossy().into_owned());
+        }
 
         // Determine the working copy mode for the agent process.
         //

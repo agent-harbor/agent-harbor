@@ -8164,6 +8164,12 @@ export interface AccountLimits {
    * from a server that predates it; a count of 0 is served as 0.
    */
   reset_credits?: AccountResetCredits;
+  /**
+   * The credentials minted in the account, as the vault records them
+   * (specs/Vault-Account-Credentials-Operations.md § CLI presentation, Q90).
+   * Absent when the server reads no registry or the account has none.
+   */
+  vault_credentials?: AccountVaultCredential[];
 }
 
 /**
@@ -8188,6 +8194,33 @@ export interface AccountResetCredits {
   device_id: string;
   /** The provider's field mapping is confirmed (Codex); `false` while unconfirmed (U, Claude). */
   confirmed?: boolean;
+}
+
+/** One credential minted in an account (Q90). Never a secret. */
+export interface AccountVaultCredential {
+  id: string;
+  label: string;
+  kind: 'non-reusable' | 'reusable' | (string & {});
+  credential_kind?: string | null;
+  state: 'active' | 'retired' | 'removed' | (string & {});
+  minted_at?: string | null;
+  minted_by?: string | null;
+  holder?: {
+    device: string;
+    device_name?: string | null;
+    this_device: boolean;
+    serves: 'llm-proxy' | 'device' | (string & {});
+    custody: 'held' | 'handover-pending' | (string & {});
+    since: string;
+    handover_from?: string | null;
+  } | null;
+  holder_state?: { state: string; since: string; reported_at: string } | null;
+  secret_here: boolean;
+  active_here: boolean;
+  local_copy?: string | null;
+  in_vault: boolean;
+  /** `account_identity_mismatch` or `concurrent_creation` when the operator must act. */
+  conflict?: string | null;
 }
 
 /** A refresh in flight (AL25; spec § "In-flight refreshes"). */

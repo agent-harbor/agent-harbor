@@ -1457,7 +1457,12 @@ impl RegistryCredentialSource {
             });
         }
 
-        let agent_accounts: Vec<Account> = serving;
+        // An account the store lists from the vault without a secret of it
+        // (a metadata entry: every credential is held by another device) is
+        // never a candidate (`specs/Vault-Account-Registry.md` § The vault is
+        // the account registry); named, it is refused as inactive.
+        let agent_accounts: Vec<Account> =
+            serving.into_iter().filter(|account| !account.is_metadata_entry()).collect();
         let no_account = || InjectionError::NoAccount {
             agent: agent.cli_arg().to_string(),
         };
@@ -1526,6 +1531,11 @@ impl RegistryCredentialSource {
     ) -> Result<UpstreamCredential, InjectionError> {
         let this_device = ah_credentials::held::this_host_device_id(&config);
         let held_here = ah_credentials::held::is_held_by(&account, this_device.as_deref());
+        if account.is_metadata_entry() {
+            return Err(InjectionError::AccountInactive {
+                account: account.name,
+            });
+        }
         // A held login whose refresh was rejected is `expired`; its own code
         // says why, rather than "inactive".
         if let Some(failure) = HeldFailure::recorded(&account).filter(|_| held_here) {

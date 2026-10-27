@@ -328,7 +328,7 @@ fn init_git_workspace(workspace: &Path) -> Result<()> {
 /// M10's fourth-from-last deliverable, asserted where it can actually fail:
 /// `ah-lib/tests/role-prompt-capabilities.test.ts` proves every role prompt
 /// carries the include marker and
-/// `role_prompt::tests::test_every_working_role_prompt_states_the_in_session_capabilities`
+/// `ah_prompt_assembly::role::tests::test_every_working_role_prompt_states_the_in_session_capabilities`
 /// proves the marker expands — but neither can see the gap this cell exists
 /// for, which is capability text that is present in the repository and absent
 /// from what the agent was told. Read off the LLM API Proxy's capture, so "the

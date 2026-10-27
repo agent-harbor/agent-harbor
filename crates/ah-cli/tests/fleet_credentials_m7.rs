@@ -1636,9 +1636,11 @@ async fn test_background_pass_materializes_retries_and_applies_tombstones() {
     assert!(!registry_labels(&b).await.contains("second/claude"));
 }
 
-/// The edges of a removal: an account the sync policy never sealed gets no
-/// tombstone (and so no deletion reaches another device from it), and a removal
-/// made while the vault is locked is recorded in `pending-removals.json`
+/// The edges of a removal: a rotating login the sync policy never seals is
+/// still recorded in the vault, as a held entry with no secret (the vault is
+/// the account registry, VAR-AREQ1, `specs/Vault-Account-Credentials.md`), so
+/// its removal is a tombstone that reaches every device; and a removal made
+/// while the vault is locked is recorded in `pending-removals.json`
 /// (owner-only, no credential) and sealed by the next unlocked push (G9c).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial]
@@ -1679,31 +1681,30 @@ async fn test_removal_edges_unsealed_account_and_locked_vault() {
         matches!(row["status"].as_str(), Some("skipped" | "refused")),
         "the policy keeps it local: {row}"
     );
+    let held = local_envelope(&a, &local_id);
     assert!(
-        relay.object_version(&local_id).is_none(),
-        "nothing was uploaded for it"
+        held["tombstone"] == true
+            && held["credential"].is_null()
+            && !contains_bytes(held.to_string().as_bytes(), b"invented-refresh"),
+        "only its held entry, with no secret, is in the vault: {held}"
     );
 
     let removed = a.must_json(&["credentials", "--json", "remove", "local-only"], &log);
-    assert_eq!(removed["vault_removal"], "not-synced", "{removed}");
+    assert_eq!(removed["vault_removal"], "tombstoned", "{removed}");
     let pushed = a.must_json(
         &["credentials", "--json", "push", "--server", RELAY_NAME],
         &log,
     );
     assert!(
-        !string_set(&pushed["pushed"]).contains(&local_id),
-        "no tombstone was uploaded: {pushed}"
+        string_set(&pushed["pushed"]).contains(&local_id),
+        "the removal is uploaded: {pushed}"
     );
+    let removal = local_envelope(&a, &local_id);
     assert!(
-        relay.object_version(&local_id).is_none(),
-        "the relay never learns of it"
-    );
-    assert!(
-        ah_vault::Vault::open(a.credentials_dir())
-            .read_object(&local_id)
-            .expect("read")
-            .is_none(),
-        "no tombstone object exists in A's own vault"
+        removal["tombstone"] == true
+            && removal["deleted_at"].is_string()
+            && removal["entry"]["state"] == "removed",
+        "the held entry became a deletion tombstone: {removal}"
     );
 
     // A removal while the vault is locked is recorded, not lost.

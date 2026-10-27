@@ -273,6 +273,8 @@ impl AgentStartArgs {
             non_interactive: true,
             branch: None,
             role: None,
+            prompt_snapshot: None,
+            resolved_prompt: Default::default(),
             agent_ui_style: ah_domain_types::AgentUiStyle::Native,
             strict_output_spec: false,
             llm_api: None,

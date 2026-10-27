@@ -110,6 +110,19 @@ impl MockVaultRelay {
         );
     }
 
+    /// Take `id` off the relay, returning `(version, ciphertext)` as it was
+    /// stored: a test hides one device's write from another this way, to
+    /// stage two writes neither device saw before making its own.
+    #[allow(dead_code)]
+    pub fn remove_object(&self, id: &str) -> Option<(i64, String)> {
+        self.state
+            .objects
+            .lock()
+            .expect("lock")
+            .remove(id)
+            .map(|object| (object.version, object.ciphertext))
+    }
+
     /// Stop serving.
     #[allow(dead_code)]
     pub async fn stop(self) {

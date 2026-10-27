@@ -3,8 +3,8 @@
 > **Status:** ✓ Measured — every pinned version of Claude Code, Codex, grok,
 > agy, OpenCode, Amp, Cursor Agent, Gemini CLI and Goose, with the protocol of
 > [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md)
-> (2026-10-26). ☐ Proposed — the requirement ACS-AREQ1 (stated by the
-> operator on 2026-10-26, wording awaiting confirmation) and the shim of
+> (2026-10-26). ✓ The requirement ACS-AREQ1 (stated by the operator on
+> 2026-10-26) is approved, 2026-10-27. ☐ Proposed — the shim of
 > [Credential-Switching-Shim.md](Credential-Switching-Shim.md), which is
 > specified only: it is implemented after the operator approves it.
 >
@@ -52,7 +52,7 @@ decision
 
 ### ACS-AREQ1: Rotation does not depend on impersonating a closed-source agent where its measured behaviour allows
 
-_Stated 2026-10-26; proposed wording, awaiting the operator's confirmation._
+_Stated 2026-10-26; wording approved by the operator 2026-10-27._
 
 For every agent and version whose measured behaviour offers a way for the
 agent itself to present the new account's credential, Agent Harbor switches

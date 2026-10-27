@@ -147,11 +147,14 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 16] = [
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
-/// tracker persists only off the real-hosted plane. The feed log itself has hosted
+/// tracker persists only off the real-hosted plane, and the per-session prompt
+/// snapshots (`20261027000100_session_prompt_snapshots`, Enabled-Practices
+/// EP2), which the local task executor writes and a hosted deployment does not
+/// run. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 18] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 19] = [
     "agents",
     "runtimes",
     "operations",
@@ -170,6 +173,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 18] = [
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
     "cache_gap_samples",
+    "session_prompt_snapshots",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and

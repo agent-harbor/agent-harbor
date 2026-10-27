@@ -344,6 +344,88 @@ pub struct ProjectMaterializerPart {
     pub required_capabilities: Vec<String>,
 }
 
+/// Where a [`PromptFragment`]'s text goes in an assembled prompt
+/// (`specs/Enabled-Practices.md` § "Prompt assembly").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PromptFragmentTarget {
+    /// After the base prompt, before the role prompt, in the system text.
+    Base,
+    /// After the role prompt, in the system text.
+    Role,
+    /// In the task turn (the first user message), never in the system text.
+    Task,
+}
+
+impl PromptFragmentTarget {
+    /// The manifest token (`base`, `role`, `task`).
+    pub fn token(self) -> &'static str {
+        match self {
+            PromptFragmentTarget::Base => "base",
+            PromptFragmentTarget::Role => "role",
+            PromptFragmentTarget::Task => "task",
+        }
+    }
+}
+
+/// The prompt tiers a fragment can be limited to: the `lite` prompt appended
+/// to an agent's own system prompt, and the `full` prompt that replaces it.
+pub const PROMPT_TIERS: &[&str] = &["full", "lite"];
+
+/// The `<!-- ah-lib:include … -->` marker that `ah-lib` prompt assets use to
+/// pull in a shared fragment. Fragment text is **not** an `ah-lib` asset, so a
+/// fragment file carrying the marker is refused at install-time validation
+/// (`specs/Extensions.md` § "`[[prompt_fragments]]`").
+pub const AH_LIB_INCLUDE_MARKER: &str = "<!-- ah-lib:include";
+
+/// A `[[prompt_fragments]]` part: instruction text the Extension contributes to
+/// the prompts of sessions whose resolved Extension set contains it
+/// (`specs/Extensions.md` § "`[[prompt_fragments]]`").
+///
+/// Exactly one of [`path`](Self::path) (a file) and
+/// [`program`](Self::program) (a prompt program run under the workflow-command
+/// contract, `ah_workflows::prompt_program`) is set.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptFragment {
+    /// Stable ID, unique among the Extension's fragments; the last ordering
+    /// tie-breaker.
+    pub id: String,
+    /// Where the text goes.
+    pub target: PromptFragmentTarget,
+    /// The roles whose sessions receive it; empty means every role.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+    /// The tiers (`full`, `lite`) that receive it; empty means both.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiers: Vec<String>,
+    /// Position within the target: ascending, then Extension name, then
+    /// [`id`](Self::id).
+    #[serde(default)]
+    pub order: i64,
+    /// The fragment file: a plain path inside the Extension, an `ah-lib://`
+    /// asset or an admin `ah-db://` virtual file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The prompt program, a path inside the Extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+}
+
+impl PromptFragment {
+    /// The fragment's file path when it is a plain path inside the Extension's
+    /// payload (not an `ah-lib://` or `ah-db://` reference).
+    pub fn payload_path(&self) -> Option<&str> {
+        self.path.as_deref().filter(|path| !path.contains("://"))
+    }
+
+    /// Whether this fragment applies to `role` at `tier`.
+    pub fn applies_to(&self, role: &str, tier: &str) -> bool {
+        (self.roles.is_empty() || self.roles.iter().any(|r| r == role))
+            && (self.tiers.is_empty() || self.tiers.iter().any(|t| t == tier))
+    }
+}
+
 /// The declared type of an [`ExtraOption`] — mirrors the
 /// `string | bool | int | enum | secret-ref | duration` set from
 /// `specs/Extensions.md` §"Options & Schema-Driven Dialogs".
@@ -521,6 +603,12 @@ pub struct ExtraManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub project_materializers: Vec<ProjectMaterializerPart>,
 
+    /// `[[prompt_fragments]]` — instruction text contributed to the prompts of
+    /// the sessions whose resolved Extension set contains this Extension
+    /// (`specs/Extensions.md` § "`[[prompt_fragments]]`").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_fragments: Vec<PromptFragment>,
+
     /// `[[options]]` — the typed, user-settable options schema; values
     /// interpolate into pieces via `${options.<key>}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -606,8 +694,10 @@ impl ExtraManifest {
     ///   transports reach the network, and `stdio`/`local` transports execute an
     ///   arbitrary command), OR
     /// - any code-bearing `[[plugins]]`, `[[ui_plugins]]`,
-    ///   `[[active_proxy_plugins]]` or `[[project_materializers]]` entry
-    ///   (requests code execution).
+    ///   `[[active_proxy_plugins]]` or `[[project_materializers]]` entry, or a
+    ///   `[[prompt_fragments]]` entry in the `program` form (requests code
+    ///   execution: a prompt program runs on the launching host when the
+    ///   session's prompt is assembled).
     ///
     /// This warning never grants execution, broker access or response mutation.
     ///
@@ -623,6 +713,7 @@ impl ExtraManifest {
             || !self.ui_plugins.is_empty()
             || !self.active_proxy_plugins.is_empty()
             || !self.project_materializers.is_empty()
+            || self.prompt_fragments.iter().any(|fragment| fragment.program.is_some())
     }
 
     /// The platform entitlement SKU this Extra requires when it is a **paid**
@@ -642,12 +733,15 @@ impl ExtraManifest {
     /// **Derived** when [`affects_sessions`](Self::affects_sessions) is unset:
     /// `true` iff the Extra contributes any agent-affecting piece — a
     /// `[[skills]]`, `[[mcp_servers]]`, `[[credentials]]`, or agent-native
-    /// `[[plugins]]` entry. An Active Proxy part always affects sessions and
-    /// rejects an explicit `false`. A pure `[[ui_plugins]]`-only Extra is
+    /// `[[plugins]]` entry. An Active Proxy part and a `[[prompt_fragments]]`
+    /// part always affect sessions and reject an explicit `false` (a fragment
+    /// only takes effect in a session, and deriving `true` is what makes a
+    /// fragment-only Extension selectable per role). A pure `[[ui_plugins]]`-only Extra is
     /// workspace-surface-only and derives `false`. An explicit declaration
     /// overrides the derivation only for packages without Active Proxy parts.
     pub fn affects_sessions(&self) -> bool {
         !self.active_proxy_plugins.is_empty()
+            || !self.prompt_fragments.is_empty()
             || self.affects_sessions.unwrap_or({
                 !self.skills.is_empty()
                     || !self.mcp_servers.is_empty()
@@ -943,6 +1037,8 @@ impl ExtraManifest {
             }
         }
 
+        self.validate_prompt_fragments()?;
+
         if !self.active_proxy_plugins.is_empty() && self.affects_sessions == Some(false) {
             return Err(ExtraError::Validation(
                 "Active Proxy parts require affects_sessions = true".into(),
@@ -1066,6 +1162,98 @@ impl ExtraManifest {
             }
         }
 
+        Ok(())
+    }
+
+    /// Validate the `[[prompt_fragments]]` parts (`specs/Extensions.md`
+    /// § "`[[prompt_fragments]]`"): unique IDs; exactly one of `path` and
+    /// `program`; a `program` and a plain `path` stay inside the Extension; a
+    /// `path` URI is `ah-lib://` or `ah-db://`; `tiers` name real tiers; no role
+    /// or tier is listed twice; and an explicit `affects_sessions = false` is
+    /// refused, because a fragment only takes effect in a session.
+    ///
+    /// The fragment file's *content* (an `ah-lib:include` marker is refused) is
+    /// checked where the payload is captured, `crate::payload`.
+    fn validate_prompt_fragments(&self) -> Result<(), ExtraError> {
+        if self.prompt_fragments.is_empty() {
+            return Ok(());
+        }
+        let fail = |message: String| {
+            Err(ExtraError::Validation(format!(
+                "extra '{}': {message}",
+                self.name
+            )))
+        };
+        if self.affects_sessions == Some(false) {
+            return fail(
+                "[[prompt_fragments]] require affects_sessions = true (a fragment only takes \
+                 effect in a session); remove `affects_sessions = false`"
+                    .to_string(),
+            );
+        }
+        let mut ids = HashSet::new();
+        for fragment in &self.prompt_fragments {
+            if crate::capability::validate_identifier(&fragment.id).is_err() {
+                return fail(format!(
+                    "prompt fragment id '{}' must start with a letter or digit and use only \
+                     letters, digits, '.', '_' or '-'",
+                    fragment.id
+                ));
+            }
+            if !ids.insert(fragment.id.as_str()) {
+                return fail(format!(
+                    "prompt fragment id '{}' is not unique within the extension",
+                    fragment.id
+                ));
+            }
+            match (fragment.path.as_deref(), fragment.program.as_deref()) {
+                (Some(_), Some(_)) | (None, None) => {
+                    return fail(format!(
+                        "prompt fragment '{}' must declare exactly one of `path` and `program`",
+                        fragment.id
+                    ));
+                }
+                (Some(path), None) => validate_fragment_reference(&self.name, &fragment.id, path)?,
+                (None, Some(program)) => validate_relative_payload_path(
+                    &format!(
+                        "extra '{}': prompt fragment '{}' program",
+                        self.name, fragment.id
+                    ),
+                    program,
+                )?,
+            }
+            let mut tiers = HashSet::new();
+            for tier in &fragment.tiers {
+                if !PROMPT_TIERS.contains(&tier.as_str()) {
+                    return fail(format!(
+                        "prompt fragment '{}' names unknown tier '{tier}' (tiers: {})",
+                        fragment.id,
+                        PROMPT_TIERS.join(", ")
+                    ));
+                }
+                if !tiers.insert(tier.as_str()) {
+                    return fail(format!(
+                        "prompt fragment '{}' lists tier '{tier}' more than once",
+                        fragment.id
+                    ));
+                }
+            }
+            let mut roles = HashSet::new();
+            for role in &fragment.roles {
+                if role.trim().is_empty() || role.trim() != role {
+                    return fail(format!(
+                        "prompt fragment '{}' names an empty or padded role '{role}'",
+                        fragment.id
+                    ));
+                }
+                if !roles.insert(role.as_str()) {
+                    return fail(format!(
+                        "prompt fragment '{}' lists role '{role}' more than once",
+                        fragment.id
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1318,6 +1506,25 @@ pub fn load_extra<P: AsRef<Path>>(dir: P) -> Result<Extra, ExtraError> {
         })
 }
 
+/// [`load_extra`], also answering the payload bytes it captured, keyed by
+/// Extension-relative path.
+///
+/// Prompt assembly reads a fragment file's text from these bytes rather than
+/// reopening the file, so the text it assembles is exactly the text the
+/// Extension's content address covers (`specs/Enabled-Practices.md`: the system
+/// text is a function of the configuration, the Extension set and the asset
+/// versions).
+pub fn load_extension_payload<P: AsRef<Path>>(
+    dir: P,
+) -> Result<(Extra, std::collections::BTreeMap<String, Vec<u8>>), ExtraError> {
+    crate::payload::PayloadSnapshot::capture(dir.as_ref())
+        .map(|snapshot| (snapshot.extra().clone(), snapshot.files().clone()))
+        .map_err(|error| match error.downcast::<ExtraError>() {
+            Ok(typed) => typed,
+            Err(error) => ExtraError::Validation(format!("invalid Extra payload: {error:#}")),
+        })
+}
+
 /// Compute a blake3 content address over the manifest and (optionally) its
 /// payload. Uses tagged, length-prefixed framing (the agentharborfs-cas idiom) so
 /// the digest is unambiguous and stable.
@@ -1337,6 +1544,36 @@ pub(crate) fn compute_content_address<'a>(
         hasher.update(bytes);
     }
     hasher.finalize().to_hex().to_string()
+}
+
+/// Validate a `[[prompt_fragments]]` `path`: a plain path inside the Extension,
+/// an `ah-lib://` asset path (relative, no `..`), or an `ah-db://` virtual file.
+fn validate_fragment_reference(extension: &str, id: &str, path: &str) -> Result<(), ExtraError> {
+    let field = format!("extra '{extension}': prompt fragment '{id}' path");
+    if let Some(asset) = path.strip_prefix("ah-lib://") {
+        let traverses = asset.split('/').any(|segment| segment == ".." || segment == ".");
+        if asset.is_empty() || asset.starts_with('/') || asset.contains('\\') || traverses {
+            return Err(ExtraError::Validation(format!(
+                "{field} = '{path}' must name an ah-lib asset by a relative path without '..'"
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(virtual_file) = path.strip_prefix("ah-db://") {
+        if virtual_file.trim().is_empty() {
+            return Err(ExtraError::Validation(format!(
+                "{field} = '{path}' names no virtual file"
+            )));
+        }
+        return Ok(());
+    }
+    if path.contains("://") {
+        return Err(ExtraError::Validation(format!(
+            "{field} = '{path}' uses an unsupported scheme; use a path inside the extension, \
+             ah-lib:// or ah-db://"
+        )));
+    }
+    validate_relative_payload_path(&field, path)
 }
 
 /// Validate a payload path is a non-empty, recipe-relative path that stays

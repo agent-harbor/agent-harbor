@@ -182,7 +182,7 @@ fn combine_sandbox_execution_and_cgroup_cleanup<T>(
 /// [`acquire_delegated_scope`].
 #[cfg(target_os = "linux")]
 pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
-    match acquire_delegated_scope(None)? {
+    match acquire_delegated_scope(None, &[])? {
         DelegatedScope::Entered(root) => Ok(root),
         DelegatedScope::Relaunched(end) => end.exit(),
     }
@@ -268,11 +268,19 @@ impl DelegatedRelaunchEnd {
 /// before the relaunch installed its own handlers (a launch with an adopted
 /// session row handles them from before it registered the row); one waiting
 /// there is acted on as if it had arrived during the relaunch.
+///
+/// `handover` is handed to the relaunched invocation as extra environment
+/// entries when this is the outer one: state the outer invocation already
+/// computed that the inner one must not compute again (the session's
+/// assembled prompt,
+/// `crate::agent::prompt_assembly::PROMPT_SNAPSHOT_HANDOFF_ENV`). The entries
+/// are set on the relaunch command only, never in this process's environment.
 #[cfg(target_os = "linux")]
 pub(crate) fn acquire_delegated_scope(
     early: Option<
         &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::launch_wait::ReceivedSignal>,
     >,
+    handover: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> Result<DelegatedScope> {
     let expected_scope = match std::env::var_os(DELEGATED_SCOPE_ENV) {
         Some(value) => {
@@ -281,7 +289,9 @@ pub(crate) fn acquire_delegated_scope(
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("{DELEGATED_SCOPE_ENV} is not valid UTF-8"))?
         }
-        None => return relaunch_in_delegated_scope(early).map(DelegatedScope::Relaunched),
+        None => {
+            return relaunch_in_delegated_scope(early, handover).map(DelegatedScope::Relaunched);
+        }
     };
 
     validate_scope_leaf(&expected_scope)?;
@@ -352,6 +362,7 @@ fn relaunch_in_delegated_scope(
     mut early: Option<
         &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::launch_wait::ReceivedSignal>,
     >,
+    handover: &[(std::ffi::OsString, std::ffi::OsString)],
 ) -> Result<DelegatedRelaunchEnd> {
     use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     use std::os::unix::process::ExitStatusExt as _;
@@ -407,6 +418,7 @@ fn relaunch_in_delegated_scope(
         .arg(&current_exe)
         .args(&original_args)
         .env(DELEGATED_SCOPE_ENV, &scope_leaf)
+        .envs(handover.iter().map(|(key, value)| (key, value)))
         .spawn()
         .with_context(|| {
             format!(

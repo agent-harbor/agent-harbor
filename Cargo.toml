@@ -240,6 +240,10 @@ members = [
   "crates/ah-proc-inspect",
   # Project materializer protocol: client, preparer checks, conformance suite
   "crates/ah-project-materializer",
+  # Enabled-Practices EP2: the one session prompt assembly (base prompt, role
+  # prompt, `[[prompt_fragments]]`) the CLI launchers and the REST server's
+  # spawn paths share.
+  "crates/ah-prompt-assembly",
   # Custody of the LLM proxy CA private keys (RLP-AREQ3)
   "crates/ah-proxy-ca-custody",
   # Recording and replay
@@ -560,6 +564,7 @@ ah-plugin-protocol = { path = "./crates/ah-plugin-protocol" }
 ah-proc-contain = { path = "./crates/ah-proc-contain" }
 ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-project-materializer = { path = "./crates/ah-project-materializer" }
+ah-prompt-assembly = { path = "./crates/ah-prompt-assembly" }
 ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }

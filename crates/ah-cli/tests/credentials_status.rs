@@ -1025,7 +1025,9 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
         );
     }
 
-    // --json: every AL4 field, unchanged in kind, plus the summary.
+    // --json: every AL4 field, unchanged in kind, plus the summary and the
+    // account's credentials (`vault_credentials`, decision Q90 of
+    // `specs/Vault-Account-Credentials-Operations.md`).
     for account in list["accounts"].as_array().expect("accounts") {
         let object = account.as_object().expect("an account object");
         for field in AL4_ACCOUNT_FIELDS {
@@ -1035,7 +1037,18 @@ async fn e2e_credentials_status_table_shows_al4b_badges_and_no_data_yet() {
             .keys()
             .filter(|key| !AL4_ACCOUNT_FIELDS.contains(&key.as_str()))
             .collect();
-        assert_eq!(extra, ["credential_summary"], "only additions: {account}");
+        assert_eq!(
+            extra,
+            ["credential_summary", "vault_credentials"],
+            "only additions: {account}"
+        );
+        assert!(
+            account["vault_credentials"].as_array().is_some_and(|credentials| credentials
+                .iter()
+                .all(|credential| credential["in_vault"] == false
+                    && credential["secret_here"] == true)),
+            "a login of this device not yet in the vault: {account}"
+        );
         assert!(account["no_limit_source"].is_boolean());
         assert!(account["limit_provider"].is_string());
     }

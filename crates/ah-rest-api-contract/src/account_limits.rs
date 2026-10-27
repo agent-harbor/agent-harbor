@@ -327,6 +327,14 @@ pub struct AccountLimits {
     /// predates it. A count of 0 is served as 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<AccountResetCredits>,
+    /// The credentials minted in the account, as the vault records them and
+    /// as `ah credentials list --json` shows them under `credentials`
+    /// (`specs/Vault-Account-Credentials-Operations.md` § CLI presentation,
+    /// decision Q90). Named `vault_credentials` here because `credentials`
+    /// already carries the per-device credential facts. Omitted when the
+    /// server reads no registry, or the account has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vault_credentials: Vec<AccountVaultCredential>,
 }
 
 /// The scope of an account's banked-reset row among its `windows` (a
@@ -410,6 +418,90 @@ impl AccountResetCredits {
             confirmed: CONFIRMED_RESET_PROVIDERS.contains(&limit_provider),
         })
     }
+}
+
+/// One credential minted in an account (decision Q90): never a secret, only
+/// its label, kind, holder, state and whether its secret is on the device
+/// that answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountVaultCredential {
+    /// The credential id (`c-` and 12 hex digits); empty for one an older
+    /// release's entry implies.
+    pub id: String,
+    /// Its label, unique within the account.
+    pub label: String,
+    /// `non-reusable` (a rotating token family, one holder) or `reusable`.
+    pub kind: String,
+    /// The recorded credential kind (`rotating-token`, ...), when known.
+    #[serde(default)]
+    pub credential_kind: Option<String>,
+    /// `active`, `retired` or `removed`.
+    pub state: String,
+    /// When it was minted (RFC 3339).
+    #[serde(default)]
+    pub minted_at: Option<String>,
+    /// How (`sign-in`, `device-code`, `import`, `adoption`, `migration`, ...).
+    #[serde(default)]
+    pub minted_by: Option<String>,
+    /// Its holder; `None` for a reusable credential.
+    #[serde(default)]
+    pub holder: Option<AccountVaultCredentialHolder>,
+    /// The holder's last report; `None` for a reusable credential or before
+    /// the first one.
+    #[serde(default)]
+    pub holder_state: Option<AccountVaultCredentialState>,
+    /// Whether its secret is on the device that answers.
+    pub secret_here: bool,
+    /// Whether it is the credential that device would use.
+    pub active_here: bool,
+    /// `retired` when that device keeps a retired copy of it.
+    #[serde(default)]
+    pub local_copy: Option<String>,
+    /// Whether the vault has its entry.
+    pub in_vault: bool,
+    /// Why the credential needs the operator: `account_identity_mismatch`
+    /// (its own identity is another provider account than the account's) or
+    /// `concurrent_creation` (recorded under a creation of the name made on
+    /// another device before it saw the vault's entry); `None` normally.
+    #[serde(default)]
+    pub conflict: Option<String>,
+}
+
+/// The holder of a non-reusable credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountVaultCredentialHolder {
+    /// The holder's vault device id.
+    pub device: String,
+    /// The holder's own name for itself.
+    #[serde(default)]
+    pub device_name: Option<String>,
+    /// Whether the holder is the device that answers.
+    pub this_device: bool,
+    /// `llm-proxy` (the remote LLM proxy serves it) or `device`.
+    pub serves: String,
+    /// `held` or `handover-pending`.
+    pub custody: String,
+    /// When custody started (RFC 3339).
+    pub since: String,
+    /// The device a pending handover comes from.
+    #[serde(default)]
+    pub handover_from: Option<String>,
+}
+
+/// A holder's last report of a credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountVaultCredentialState {
+    /// `ok`, `refreshing`, `refresh_unavailable`, `needs_login`,
+    /// `reuse_detected`, `secret_missing`, or a device-used login's registry
+    /// status (`active`, `expired`, `error`).
+    pub state: String,
+    /// Since when (RFC 3339).
+    pub since: String,
+    /// When the holder reported it (RFC 3339).
+    pub reported_at: String,
 }
 
 /// A refresh of an account in flight (milestone AL25): the stored reading

@@ -1,6 +1,7 @@
 # Vault Accounts and Their Credentials: Migration and Verification
 
-> **Status:** ☐ Proposed, 2026-10-26, awaiting the operator's approval.
+> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2); step 4's publication of
+> the custodian's held entries is implemented, the rest is not.
 > Part of [Vault-Account-Credentials.md](Vault-Account-Credentials.md). It
 > replaces
 > [Vault-Account-Registry.md § Migration of the current deployment](Vault-Account-Registry.md#migration-of-the-current-deployment)

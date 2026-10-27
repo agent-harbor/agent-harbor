@@ -1388,6 +1388,59 @@ impl LoopModeTest {
         }
     }
 
+    /// The private daemon's REST base URL (`http://127.0.0.1:<port>`), for a
+    /// command that names it as its server (`ah agent start --server <url>`).
+    pub fn daemon_base_url(&self) -> Result<String> {
+        self.daemon_rest_base_url()
+    }
+
+    /// `PUT /api/v1{path}` with a JSON body, returning status and JSON body as
+    /// [`Self::rest_get`] does.
+    pub fn rest_put(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value)> {
+        match ureq::put(&self.rest_url(path)?).send_json(body) {
+            Ok(response) => Ok((response.status(), response.into_json().unwrap_or_default())),
+            Err(ureq::Error::Status(code, response)) => {
+                Ok((code, response.into_json().unwrap_or_default()))
+            }
+            Err(error) => Err(error).with_context(|| format!("PUT {path}")),
+        }
+    }
+
+    /// `POST /api/v1{path}` as `task_id`'s SDK: a task-scoped token minted the
+    /// way `ah exec` mints one (`POST /tasks/{id}/sdk-token`), presented as
+    /// `Authorization: AhSdkToken <token>` — the credential an `ah-lib` loop's
+    /// `sdk.spawnSession` carries.
+    pub fn sdk_post(
+        &self,
+        task_id: &str,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value)> {
+        let (status, minted) = self.rest_post(
+            &format!("/tasks/{task_id}/sdk-token"),
+            serde_json::json!({}),
+        )?;
+        anyhow::ensure!(
+            status < 300,
+            "minting an SDK token for {task_id} answered {status}: {minted}"
+        );
+        let token = minted["token"].as_str().context("a minted SDK token")?.to_string();
+        match ureq::post(&self.rest_url(path)?)
+            .set("Authorization", &format!("AhSdkToken {token}"))
+            .send_json(body)
+        {
+            Ok(response) => Ok((response.status(), response.into_json().unwrap_or_default())),
+            Err(ureq::Error::Status(code, response)) => {
+                Ok((code, response.into_json().unwrap_or_default()))
+            }
+            Err(error) => Err(error).with_context(|| format!("SDK POST {path}")),
+        }
+    }
+
     /// Run `ah <args>` and stop it — and everything it started — as soon as
     /// `stop_after` appears on stdout, or after `seconds`, whichever is first.
     ///

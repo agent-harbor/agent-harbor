@@ -3513,8 +3513,13 @@ fn join_or_dash(values: &[String]) -> String {
 async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) -> Result<()> {
     let registry = load_registry(config).await?;
     let accounts = registry.all_accounts().await;
+    let this_device = ah_credentials::held::this_host_device_id(config);
 
     if json {
+        let accounts = accounts
+            .iter()
+            .map(|account| list_account_json(config, account, this_device.as_deref()))
+            .collect::<Result<Vec<_>>>()?;
         let payload = json!({ "accounts": accounts });
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
@@ -3525,6 +3530,12 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
         return Ok(());
     }
 
+    // The custodian holds the logins the LLM proxy serves; one it holds
+    // without serving it is listed "not served" (migration step 4).
+    let custodians = ah_credentials::vault_account::custodian_devices(
+        accounts.iter(),
+        ah_credentials::proxy_store::proxy_store_device(config).as_deref(),
+    );
     let mut grouped: BTreeMap<String, Vec<_>> = BTreeMap::new();
     for acct in &accounts {
         let key = format!("{:?}", acct.agent);
@@ -3537,22 +3548,159 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
             if compact {
                 println!("- {} [{}]", acct.name, list_status_label(acct, true));
             } else {
+                let fields = ah_credentials::vault_account::AccountListFields::of(acct);
+                let mut notes = Vec::new();
+                if let Some(plan) = &fields.plan {
+                    notes.push(plan.clone());
+                }
+                if fields.unclaimed {
+                    notes.push(
+                        "unclaimed (sealed by an older release; no holder recorded)".to_string(),
+                    );
+                }
+                if !fields.in_vault {
+                    notes.push("not yet in the vault".to_string());
+                }
+                if !fields.identity_shared_with.is_empty() {
+                    notes.push(format!(
+                        "shares its identity with {} (`ah credentials merge` joins them)",
+                        fields.identity_shared_with.join(", ")
+                    ));
+                }
                 println!(
-                    "  {} {} (aliases: {})",
+                    "  {} {} (aliases: {}){}",
                     acct.name,
                     list_status_label(acct, false),
                     if acct.aliases.is_empty() {
                         "-".to_string()
                     } else {
                         acct.aliases.join(", ")
+                    },
+                    if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  {}", notes.join(" · "))
                     }
                 );
+                let legacy = legacy_key_present(config, acct);
+                for credential in ah_credentials::vault_account::credential_list_entries(
+                    acct,
+                    this_device.as_deref(),
+                    legacy,
+                ) {
+                    println!("     {}", credential_line(&credential, &custodians));
+                }
             }
         }
         println!();
     }
 
     Ok(())
+}
+
+/// Whether the login a registry entry stores before the vault recorded it
+/// (`keys/<name>/<agent>.{json,enc}`) is on this device.
+fn legacy_key_present(config: &CredentialsConfig, account: &ah_credentials::Account) -> bool {
+    credential_file_path(config, &account.name, &account.agent, account.encrypted)
+        .is_ok_and(|path| path.is_file())
+}
+
+/// One account of `ah credentials list --json`: the registry fields it
+/// always had, and the fields of the vault account registry
+/// (`specs/Vault-Account-Credentials-Operations.md` § CLI presentation,
+/// decision Q90): `state`, `identity` (its source, never the hash), `plan`,
+/// `limits`, `in_vault`, `identity_shared_with` and `credentials`. No field
+/// carries a secret.
+fn list_account_json(
+    config: &CredentialsConfig,
+    account: &ah_credentials::Account,
+    this_device: Option<&str>,
+) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(account)?;
+    let fields = ah_credentials::vault_account::AccountListFields::of(account);
+    let credentials = ah_credentials::vault_account::credential_list_entries(
+        account,
+        this_device,
+        legacy_key_present(config, account),
+    );
+    if let Some(object) = value.as_object_mut() {
+        // The registry's own view tables are rendered below, not as stored.
+        object.remove("vault");
+        object.insert("state".into(), serde_json::to_value(fields.state)?);
+        object.insert("identity".into(), serde_json::to_value(fields.identity)?);
+        object.insert("plan".into(), serde_json::to_value(&fields.plan)?);
+        object.insert("limits".into(), serde_json::to_value(&fields.limits)?);
+        object.insert("in_vault".into(), serde_json::to_value(fields.in_vault)?);
+        object.insert(
+            "identity_shared_with".into(),
+            serde_json::to_value(&fields.identity_shared_with)?,
+        );
+        object.insert("credentials".into(), serde_json::to_value(&credentials)?);
+    }
+    Ok(value)
+}
+
+/// The indented line of one credential in `ah credentials list`: label,
+/// kind, holder (and whether the proxy serves it), state, and whether its
+/// secret is here (`specs/Vault-Account-Credentials-Operations.md` § CLI
+/// presentation).
+fn credential_line(
+    credential: &ah_credentials::vault_account::CredentialListEntry,
+    custodians: &std::collections::BTreeSet<String>,
+) -> String {
+    use ah_credentials::vault_account::{CredentialReuse, EntryState, HolderServes};
+    let holder = match (&credential.holder, credential.kind) {
+        (_, CredentialReuse::Reusable) => "every device".to_string(),
+        (Some(holder), _) => {
+            let mut phrase = if holder.this_device {
+                "held here".to_string()
+            } else {
+                format!(
+                    "held by {}",
+                    holder.device_name.as_deref().unwrap_or(&holder.device)
+                )
+            };
+            if holder.serves == HolderServes::LlmProxy {
+                phrase.push_str(", served by the LLM proxy");
+            } else if custodians.contains(&holder.device) {
+                phrase.push_str(", not served");
+            }
+            phrase
+        }
+        (None, _) => "no holder recorded".to_string(),
+    };
+    let state = match (&credential.holder_state, credential.state) {
+        (_, EntryState::Retired) => "retired".to_string(),
+        (_, EntryState::Removed) => "removed".to_string(),
+        (Some(reported), _) => reported.state.replace('_', " "),
+        (None, _) => "active".to_string(),
+    };
+    let secret = if credential.state != EntryState::Active {
+        "none"
+    } else if credential.secret_here {
+        "here"
+    } else {
+        "not here"
+    };
+    let mut line = format!(
+        "{:<14} {:<13} {holder} · {state}   secret: {secret}",
+        if credential.label.is_empty() {
+            "-"
+        } else {
+            &credential.label
+        },
+        credential.kind.as_str()
+    );
+    if !credential.in_vault {
+        line.push_str("   (not yet in the vault)");
+    }
+    if credential.local_copy.is_some() {
+        line.push_str("   retired copy here (`ah credentials remove` deletes it)");
+    }
+    if let Some(conflict) = &credential.conflict {
+        line.push_str(&format!("   conflict: {conflict}"));
+    }
+    line
 }
 
 /// `ah credentials remove <ACCOUNT>`: revoke the account's login mailbox on
@@ -4138,6 +4286,12 @@ fn status_label(status: &AccountStatus, compact: bool) -> String {
 /// surfaces").
 fn list_status_label(account: &ah_credentials::Account, compact: bool) -> String {
     let status = status_label(&account.status, compact);
+    // An account listed from the vault shows its holders on its credential
+    // lines; its compatibility holder record is not a custody of this
+    // device's.
+    if account.is_metadata_entry() {
+        return status;
+    }
     match ah_credentials::held::custody_label(account) {
         // A retired account's label already says it.
         Some(custody) if account.status == AccountStatus::Retired => {

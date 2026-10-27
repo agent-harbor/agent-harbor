@@ -53,6 +53,10 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 ah-delegated-agent-session = { path = ".", features = ["test-support"] }
+# Enabled-Practices EP2: the delegated-prompt cell enables every built-in
+# Extension and reads the base and role prompts it must not carry.
+ah-extensions = { workspace = true }
+ah-lib-loader = { workspace = true }
 # Integration tests construct a MockNotificationRouter against the
 # Notification Routing trait surface; reuse the same workspace dep.
 ah-notification-routing = { workspace = true }

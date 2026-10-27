@@ -1,3 +1,5 @@
+<!-- cspell:ignore credstatus -->
+
 # AH CLI: Credential Management
 
 [← Back to CLI Overview](README.md)
@@ -549,6 +551,21 @@ DESCRIPTION
   Display accounts grouped by agent with status indicators; secret values are masked
   and never printed to stdout. JSON output includes `name`, `agent`, `aliases`,
   `encrypted`, `status`, `created`, `last_used`.
+
+  Every account the vault lists is shown, with one indented line per credential: label,
+  kind, holder (`held here`, `held by <device>`; `, served by the LLM proxy`, or `, not
+  served` for a credential the custodian holds without serving it), state, whether its
+  secret is here, and `conflict: <code>` when the operator must act
+  (`account_identity_mismatch`, or `concurrent_creation` for a credential recorded under a
+  creation of the name made on another device before it saw the vault's entry: listed under
+  the account, never dropped). JSON adds per account `state`, `identity` (`claims`,
+  `asserted` or `unknown`; never the hash), `plan`, `limits`, `in_vault`,
+  `identity_shared_with` and `credentials[]` (`id`, `label`, `kind`, `credential_kind`,
+  `state`, `minted_at`, `minted_by`, `holder`, `holder_state`, `secret_here`,
+  `active_here`, `local_copy`, `in_vault`, `conflict`)
+  ([Vault-Account-Credentials-Operations.md § CLI presentation](../Vault-Account-Credentials-Operations.md#cli-presentation-q90)).
+  A login this device stores that the vault has not recorded is listed as a credential
+  `not yet in the vault`.
 
 OPTIONS
   --scope <SCOPE>               Filter by scope (system, user, repo, session)
@@ -1214,6 +1231,28 @@ DESCRIPTION
     ([Remote-LLM-Proxy-Held-Login-Custody.md § Adopting a login already in the proxy's store](../Remote-LLM-Proxy-Held-Login-Custody.md#adopting-a-login-already-in-the-proxys-store),
     Q80).
 
+  **The vault as the account registry** (VAR-AREQ1, ✓ phase 1 implemented 2026-10-27;
+  [Vault-Account-Credentials.md](../Vault-Account-Credentials.md)): `push` and `sync` also
+  record every credential whose secret this device holds as a credential entry
+  (`cred/<name>/<agent>/<id>`), its status object (`credstatus/…`, non-reusable credentials
+  only; refresh-token hashes, never a token) and the account entry `acct/<name>/<agent>`; a
+  single-holder login's account entry keeps the holder-tombstone shape with no secret, so it
+  is uploaded even where the login itself never is (`registry.published[]` in the JSON,
+  `recorded in the vault` in text). A login the vault cannot record yet is reported with
+  why (`account_name_taken`, `identity_assertion_required`, `refresh_token_shared`) and stays
+  on this device, used as before. After every pull and push the device's `accounts.toml` is
+  recomputed as a view of the vault: accounts whose credentials are all on other devices
+  are listed there as metadata entries (no key file; refused for a local launch with
+  `credential_held_elsewhere` or `credential_held_by_llm_proxy`), and each account gets
+  `[[accounts.credentials]]` and `[accounts.vault]` tables. **`accounts.toml` is rewritten
+  when that view changes**, as every other command that changes the registry rewrites it:
+  comments and hand-made layout in it are not preserved (the values are), so hand-written
+  settings (a holder record, `models`, policy weights) belong in keys, not comments. A pulled
+  account entry retires this device's login of the same name only as a copy: a login whose
+  refresh token the account records, or, when the identity of either side is unknown, one
+  this device's sync ledger traces to a copy sealed for every device before Q59; any other
+  is kept and reported (`account_name_taken`, `identity_assertion_required`).
+
   `--account <ACCOUNT>` (`<agent>:<name>`, or `<name>` for that name under every agent;
   repeatable) limits the push direction to those registry accounts: only they are sealed,
   handed over or adopted, only their objects (and their handover objects) are uploaded, and
@@ -1565,7 +1604,7 @@ DESCRIPTION
   adoption writes
   ([Vault-Account-Registry.md](../Vault-Account-Registry.md#cli-presentation-q79)).
 
-- ☐ **Accounts and their credentials (proposed revision, VAR-AREQ2, decisions Q81-Q92):**
+- ☐ **Accounts and their credentials (revision approved 2026-10-27, VAR-AREQ2, decisions Q81-Q92; being implemented):**
 
   ```text
   ah credentials retire <ACCOUNT>[/<CREDENTIAL>] [--force] [--json]

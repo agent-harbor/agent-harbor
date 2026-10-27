@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::credentials::adoption;
 use crate::credentials::custody;
 use crate::credentials::sync_policy;
+use crate::credentials::vault_accounts;
 use crate::credentials::vault_bridge;
 use crate::credentials::vault_unlock;
 use crate::login::session::SessionStore;
@@ -94,7 +95,7 @@ pub async fn run_sync_command(
     }
 
     let (server, transport) = sync_transport(args.server.as_deref(), config, &credentials_dir)?;
-    let client = VaultSyncClient::new(transport);
+    let client = with_entry_merger(VaultSyncClient::new(transport), credentials_config);
 
     // `--account`: the registry accounts the push direction looks at, and the
     // vault objects it uploads (theirs only). Resolved before any preview, so
@@ -219,6 +220,21 @@ pub async fn run_sync_command(
             .await
             .context("seal registry credentials into the vault before pushing")?;
             bridge.sealed.extend(handed_over);
+            // The vault is the account registry (VAR-AREQ1): every credential
+            // this device holds gets its entries, never its secret when it is
+            // a single-holder login.
+            let published = vault_accounts::publish(
+                &mut vault,
+                credentials_config,
+                passphrase.as_deref(),
+                &|account| {
+                    selection.selects(account) && !skip.contains_key(&custody::key_of(account))
+                },
+                Some(&client),
+            )
+            .await
+            .context("record this device's credentials in the vault")?;
+            bridge.merge(published);
         } else {
             bridge.warnings.push(
                 "vault is locked, so credentials added or refreshed since they were last sealed \
@@ -349,6 +365,12 @@ pub async fn run_sync_command(
             passphrase.as_deref(),
         )
         .await;
+    } else if vault.is_unlocked() {
+        // A push alone: this device's own view follows what it published.
+        let view = vault_accounts::refresh_view(&mut vault, credentials_config)
+            .await
+            .context("list the vault's accounts in the registry")?;
+        bridge.listed.extend(view.listed);
     }
     vault.lock();
 
@@ -717,6 +739,12 @@ pub(crate) async fn apply_pulled_objects(
     bridge.materialized.extend(handovers.taken);
     bridge.skipped.extend(handovers.skipped);
     bridge.warnings.extend(handovers.warnings);
+    // The registry as a view of the vault (decision Q67): every account the
+    // vault lists, metadata entries included, with its credentials.
+    let view = vault_accounts::refresh_view(vault, credentials_config)
+        .await
+        .context("list the vault's accounts in the registry")?;
+    bridge.listed.extend(view.listed);
     Ok(PullApplication {
         bridge,
         failure: handovers.failure,
@@ -823,6 +851,19 @@ fn ensure_no_skipped_profiles(skipped_profiles: &[String]) -> Result<()> {
         skipped_profiles.len(),
         skipped_profiles.join("\n  ")
     )
+}
+
+/// `client` with the merge policy of the vault's account, credential and
+/// status objects ([`vault_accounts::EntryMerger`]; decisions Q71, Q88),
+/// when this store is a vault device (its id stamps merged versions).
+pub(crate) fn with_entry_merger(
+    client: VaultSyncClient,
+    credentials_config: &CredentialsConfig,
+) -> VaultSyncClient {
+    match ah_credentials::held::this_host_device_id(credentials_config) {
+        Some(device) => client.with_merger(vault_accounts::EntryMerger::new(device)),
+        None => client,
+    }
 }
 
 /// Resolve the vault relay to talk to and authenticate a transport for it,
@@ -974,6 +1015,11 @@ fn print_report(
                 ("sealed from registry", &bridge.sealed),
                 ("added to registry", &bridge.materialized),
                 ("kept newer local entry", &bridge.kept_local),
+                ("recorded in the vault", &bridge.published),
+                (
+                    "listed from the vault (secret on another device)",
+                    &bridge.listed,
+                ),
             ] {
                 if !items.is_empty() {
                     println!("  {label}: {}", items.join(", "));
