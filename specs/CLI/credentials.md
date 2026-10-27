@@ -63,6 +63,22 @@ OPTIONS
                                 object (committing XChaCha20-Poly1305, UMK + 2SKD), never the legacy
                                 passphrase-only `.enc` file. The flag stays so the error can name the remedy.
   --browser-cmd <CMD>           Browser command for the provider login (passed as $BROWSER).
+  --device-code                 codex only: sign in with Codex's device-code flow (a verification URL
+                                and a one-time code to confirm on any device with a browser); refused
+                                for another provider or a server without it (`device_code_unavailable`).
+                                AH_CODEX_AUTH_ISSUER (env) replaces the issuer with a loopback
+                                server in a debug (test) build only; a release build refuses it
+                                (the issuer receives the sign-in, so a redirect would phish it).
+  --same-account                Into an existing account whose identity, or the new login's, is not
+                                read from claims: assert, without a terminal, that they are one account.
+
+  An `--account` the vault already lists as an active account gets a new credential of this
+  device (decision Q85): the new login's identity must be the account's
+  (`account_identity_mismatch`), its refresh token must not be one the account records
+  (`refresh_token_shared`), and `--from-file` / `--from-stdin` (a login Agent Harbor did not
+  see signed in) need the confirmation on a terminal that it was signed in on this device
+  (`import_into_existing_account` without one). An account whose credential this device holds
+  is re-minted in place, with the same checks.
 
 CDP-ATTACHED CONSENT MINT (claude; M20 CM3)
   --browser-profile <NAME>      Attach to this managed Agent Browser Profile (e.g. one created by
@@ -526,9 +542,24 @@ DESCRIPTION
   ([Remote-LLM-Proxy-Goose-Qwen-Copilot.md](../Remote-LLM-Proxy-Goose-Qwen-Copilot.md),
   decisions Q53-Q55).
 
+  **NAME is an account the vault already lists** (decision Q85): `add` runs the agent's own
+  sign-in and `import` reads the agent's login, and either records it as a new credential of
+  that account held by this device (`minted_by` `sign-in` or `import`), never a second
+  account. Its identity, read from its claims, must be the account's
+  (`account_identity_mismatch` otherwise; an unknown identity on either side needs the
+  operator's assertion: a terminal prompt, or `add --same-account`), and its refresh token must
+  not be one the account records (`refresh_token_shared`). `import` into an account that
+  already has a credential asks on a terminal whether the login was signed in on this device
+  and is refused without one (`import_into_existing_account`, naming `add`); it then retires
+  the agent's own copy (a native file after its per-file confirmation). A login of the
+  identity of another active account under a new NAME is refused
+  (`account_exists_under_other_name`, naming it). A shareable credential (an API key, a
+  setup token, a Google login) is not minted into an existing account in this release.
+
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.
   --passphrase <P>              Passphrase to use when `--encrypted` is set (prompts if omitted).
+  --same-account                `add` into an existing account: assert the identity without a terminal.
 
 EXAMPLES
   ah credentials add codex "work-codex"
@@ -921,10 +952,63 @@ DESCRIPTION
   `pending` (the vault could not be unlocked without a prompt; the removal is sealed by
   the next unlocked push) or `holder-kept` (the proxy host's custody record stands).
 
+  **An account of the vault, or one credential of it** (decision Q89, `<agent>:<name>`,
+  `<name>`, or `<agent>:<name>/<credential>` with the credential's label or id) is removed
+  from any device: deletion tombstones over the account entry and every credential entry and
+  status object of it, or over the one credential (the account stays); each holder deletes its
+  secret at its next sync. Destroying a login another device holds asks on a terminal, naming
+  each holder, and without one is refused unless `--force`. On a device keeping a retired copy
+  of it, the copy is deleted first and nothing else is removed in that run; a retired copy is
+  not removed while a handover of it from this device is under way (its journal exists, or the
+  vault records the handover pending). Removing a credential flagged `concurrent_creation` or
+  `account_identity_mismatch` is how such a flag is settled.
+
 OPTIONS
   --service <NAME>              Remove the named service credential from the vault instead
-  --force                       Remove the account even when its login mailbox cannot be revoked
+  --force                       Remove the account even when its login mailbox cannot be revoked,
+                                and a login another device holds without a terminal confirmation
   --json                        Output JSON confirmation
+```
+
+### ah credentials retire
+
+```text
+ah credentials retire <ACCOUNT>[/<CREDENTIAL>] [--force] [--json]
+
+DESCRIPTION
+  Retire an account of the vault, or one credential of it, from any device (decisions Q73,
+  Q89). A retired account stays listed with no secret anywhere: every holder deletes its key
+  file and refresh journal at its next sync, and the LLM proxy stops serving it. A retired
+  credential leaves its account active; a reusable one's secret is dropped (the oldest other
+  reusable credential becomes primary). The entries are sealed here and uploaded by the next
+  push or background sync. Destroying a login another device holds asks on a terminal,
+  naming each holder, and without one is refused unless `--force`. Nothing is revoked at the
+  provider. A retired account comes back only through a new login under its name.
+
+OPTIONS
+  --force                       Retire a login another device holds without a terminal confirmation
+  --json                        Output JSON
+```
+
+### ah credentials merge
+
+```text
+ah credentials merge <ACCOUNT> --into <ACCOUNT> [--same-account] [--json]
+
+DESCRIPTION
+  Merge two accounts the operator confirms are one provider account (decision Q82 rule 5;
+  never done automatically: `list` and `status` name the accounts that share an identity).
+  Each credential of the first is re-recorded under the second with its id, label (suffixed
+  on a collision) and holder, the first name becomes an alias of the second, and the first
+  entry becomes a deletion tombstone naming the second. Key files are not moved. Refused
+  (`account_identity_mismatch`) when both identities are read from claims and differ; when
+  either is not, the operator asserts it on a terminal or with `--same-account`. Every write
+  is idempotent: an interrupted merge is completed by running it again.
+
+OPTIONS
+  --into <ACCOUNT>              The account the first is merged into
+  --same-account                Assert, without a terminal, that the two are one account
+  --json                        Output JSON
 ```
 
 ### ah credentials verify
@@ -1604,7 +1688,7 @@ DESCRIPTION
   adoption writes
   ([Vault-Account-Registry.md](../Vault-Account-Registry.md#cli-presentation-q79)).
 
-- ☐ **Accounts and their credentials (revision approved 2026-10-27, VAR-AREQ2, decisions Q81-Q92; being implemented):**
+- ◐ **Accounts and their credentials (revision approved 2026-10-27, VAR-AREQ2, decisions Q81-Q92; phase 2 implemented 2026-10-27: `retire`, `remove` and `merge` at both levels, `--same-account`, `--device-code`, `[credentials.minting] on-demand-accounts` (the configuration and the decision; the daemon does not start an unattended mint yet), the credential selector of `push`/`sync --account`; `login` into an existing account, and the selector of `reauth` and `verify`, are not yet implemented):**
 
   ```text
   ah credentials retire <ACCOUNT>[/<CREDENTIAL>] [--force] [--json]

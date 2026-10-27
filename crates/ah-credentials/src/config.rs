@@ -121,6 +121,13 @@ pub struct CredentialsConfig {
     #[serde(default)]
     pub proxy_auto_switch: bool,
 
+    /// `[credentials.minting]`: which accounts this device's daemon may mint
+    /// a credential in unattended (`on-demand-accounts`,
+    /// `specs/Vault-Account-Credentials-Operations.md` § Minting a credential
+    /// in an existing account, decision Q85).
+    #[serde(default)]
+    pub minting: crate::vault_account::MintingConfig,
+
     /// Base configuration directory (resolved by config-core)
     /// This is set when extracting from resolved configuration
     #[serde(skip)]
@@ -1092,6 +1099,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            minting: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
         };
@@ -1135,6 +1143,7 @@ mod tests {
             crypto: Default::default(),
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
+            minting: Default::default(),
             base_config_dir: None,
             ah_home_override: None,
         };

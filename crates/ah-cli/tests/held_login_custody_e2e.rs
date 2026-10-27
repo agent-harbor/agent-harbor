@@ -639,7 +639,27 @@ async fn a_device_login_moves_to_the_proxy_host_through_push_and_pull() {
             grants.iter().map(|g| g.outcome).collect::<Vec<_>>()
         ),
     );
+    let held_login: Value = serde_json::from_slice(
+        &std::fs::read(fleet.proxy.key_file("work", "codex")).expect("the held key file"),
+    )
+    .expect("the held login");
+    let held_refresh = held_login["tokens"]["refresh_token"].as_str().expect("refresh token");
     for (id, plaintext) in fleet.opened_objects() {
+        // Since decision Q92 the intake also records the credential entry
+        // and its status object (no secret in either); the account and
+        // handover objects are tombstones.
+        if id.starts_with("cred_") || id.starts_with("credstatus_") {
+            log.check(
+                plaintext.as_deref().is_some_and(|bytes| {
+                    serde_json::from_slice::<Value>(bytes)
+                        .is_ok_and(|object| object.get("secret").is_none_or(Value::is_null))
+                        && !contains(bytes, &login.refresh_token)
+                        && !contains(bytes, held_refresh)
+                }),
+                format!("{id} carries no token"),
+            );
+            continue;
+        }
         let payload = plaintext.as_deref().and_then(RegistryVaultPayload::parse);
         log.check(
             payload.is_some_and(|payload| payload.tombstone),

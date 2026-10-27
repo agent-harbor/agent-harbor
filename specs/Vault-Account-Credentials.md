@@ -4,9 +4,14 @@
 
 > **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2), with every item of
 > [§ For the operator's approval](#for-the-operators-approval). Phase 1 of 3
-> is being implemented: the two-level data model and object layout (Q81,
+> is implemented: the two-level data model and object layout (Q81,
 > Q83), identity (Q82), status objects (Q87), the merge rules (Q71, Q88), the
-> local view (Q67) and the listing (Q90). It revises the approved
+> local view (Q67) and the listing (Q90). Phase 2 is implemented (2026-10-27):
+> claims, handover and adoption on credentials with their journals and the
+> claim's compare-and-set (Q92, Q72), minting in an existing account (Q85,
+> without the daemon's unattended trigger), retire and remove at both levels
+> (Q89) and `merge` (Q82 rule 5); limits per account (Q86) and the rest of the
+> migration (Q91) are phase 3. It revises the approved
 > [Vault-Account-Registry.md](Vault-Account-Registry.md) (approved 2026-10-26,
 > commit `bd53ba150`) with the operator's refinement that an **account** and
 > the **credentials minted in it** are different things. Decisions Q81-Q92
@@ -680,3 +685,56 @@ login` stores (`~/.grok/auth.json`, one `https://auth.x.ai::<client>`
    `identity_assertion_required` (§ When the vault and the secrets
    disagree) unless the ledger traces it to a sealed copy. Whether to hash
    `claudeAiOauth.refreshToken` the same way is for Phase 2, with claims.
+
+   Phase 2 finding (2026-10-27): the hash is computed for every held login
+   shape, `claudeAiOauth` included (a login with an access token, a refresh
+   token and valid scopes), so a stored Claude login does get
+   `family_sha256` and recent hashes; only a login whose refresh token
+   Agent Harbor does not read gets none. Such a login degrades safely: its
+   empty hash never matches a recorded one (it is never retired as a copy
+   on a hash), its import into an account that has a credential always
+   needs the operator's confirmation on a terminal (Q84), and its claim gets
+   a random credential id (no compare-and-set by family). The question
+   stays open for the operator.
+
+## Implementation notes (phase 2)
+
+Recorded for review, 2026-10-27; each is an interpretation of the approved
+text, not a new decision:
+
+1. **The key file of a minted credential.** A credential minted on a device
+   that holds no credential of the account is written to the account's own
+   key path (`keys/<name>/<agent>.json`), not `keys/<name>/<agent>.<id>.json`:
+   every launch, refresh and proxy path reads that path, and this release
+   mints into an account only on a device that holds none of it (`add` and
+   `import` of an account held here are refused, naming `reauth`; `mint`
+   re-mints the credential held here in place, with the identity and copy
+   checks). Its local table records `key_path`, and its journals keep the
+   approved names for a credential at the legacy key path. A device holding
+   two credentials of one account (Q84, the migration) is left to phase 3.
+   Until then, a mint into an existing account on a device with a key file
+   at the account's key path that the device is not recorded as holding
+   (a retired copy not yet deleted, a file the registry does not list) is
+   refused before any sign-in, so no key file is ever overwritten.
+2. **A claim's credential id** is derived from the token family it claims
+   (`c-` and 12 hex digits of a SHA-256 over the account, its generation and
+   `family_sha256`), so two devices claiming one family write one object and
+   the relay's `409` orders them (Q69's compare-and-set): a device's first
+   claim refused with `409` against another device's claim yields to it,
+   whatever `since` the two clocks stamped (review fix, 2026-10-27). Q71's
+   `since` order still decides two independent creations of one name whose
+   credential entries record one family under different ids, and a
+   re-assertion of custody recorded earlier; there a clock skew larger than
+   the gap between the two claims can make the device that claimed later
+   the holder, and the other retires its copy at its next sync. A sign-in, a
+   device-code mint and an import keep random ids.
+3. **Status objects of removed credentials** are tombstoned with
+   `holder_state.state = "removed"` at the next sequence, keeping the recent
+   hashes that tell a copy of the removed credential.
+4. **Reusable credentials** (an API key, a setup token, a Google login) are
+   not minted into an existing account in this phase; `add`, `mint` and
+   `import` of one under an existing account's name are refused, as before.
+5. **A merged account on a holder.** The absorbed account's registry entry
+   stays on a device that holds one of its credentials (its key file is not
+   moved, Q82 rule 5), is listed under the target, and keeps launching under
+   the old name; the target's alias is added on every other device.

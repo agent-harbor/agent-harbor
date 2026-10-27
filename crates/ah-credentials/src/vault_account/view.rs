@@ -96,6 +96,12 @@ pub struct LocalCredential {
     /// never dropped (VAR-AREQ1).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub concurrent_creation: bool,
+    /// The operator asserted, when this device attached the credential to
+    /// the account, that it is the account's (Q82 rule 3: a terminal
+    /// confirmation or `--same-account`); the publish records the account's
+    /// identity as `asserted`. Only set on a credential not yet in the vault.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identity_asserted: bool,
 }
 
 impl Default for LocalCredential {
@@ -120,6 +126,7 @@ impl Default for LocalCredential {
             in_vault: false,
             revision: 0,
             concurrent_creation: false,
+            identity_asserted: false,
         }
     }
 }
@@ -163,6 +170,7 @@ impl LocalCredential {
             in_vault: true,
             revision: entry.entry.revision,
             concurrent_creation: false,
+            identity_asserted: false,
         }
     }
 }
@@ -268,6 +276,39 @@ impl VaultSnapshot {
                 .cmp(&(b.credential.minted_at, &b.credential.id))
         });
         credentials
+    }
+
+    /// The record `credential` lives under now: itself, or, when its account
+    /// was merged into another (Q82 rule 5), the credential of the same id
+    /// the merge re-recorded under that account. A merge moves credentials,
+    /// it never removes them, so the absorbed account's removal is not the
+    /// credential's.
+    pub fn current_record<'a>(&'a self, credential: &'a CredentialEntry) -> &'a CredentialEntry {
+        let merged_into = self
+            .account(&credential.account.name, credential.account.agent)
+            .and_then(|account| account.entry.as_ref())
+            .and_then(|meta| meta.merged_into.as_deref());
+        let Some(target) = merged_into else {
+            return credential;
+        };
+        self.credentials
+            .iter()
+            .find(|moved| {
+                moved.account.name == target
+                    && moved.account.agent == credential.account.agent
+                    && moved.credential.id == credential.credential.id
+            })
+            .unwrap_or(credential)
+    }
+
+    /// The state `credential` is in (its own, or its account's when that is
+    /// later; Q88), following a merge ([`Self::current_record`]).
+    pub fn effective_state_of(&self, credential: &CredentialEntry) -> EntryState {
+        let record = self.current_record(credential);
+        super::lifecycle::effective_state(
+            self.account(&record.account.name, record.account.agent),
+            record,
+        )
     }
 
     /// The status object of `credential` that its current holder wrote
@@ -383,10 +424,32 @@ pub fn project(
             .position(|account| &account.name == name && account.agent == agent);
 
         if state == EntryState::Removed {
-            if let Some(index) = index.filter(|index| registry.accounts[*index].is_metadata_entry())
-            {
-                registry.accounts.remove(index);
-                report.unlisted.push(label);
+            let merged_into = payload.entry.as_ref().and_then(|meta| meta.merged_into.clone());
+            match index {
+                Some(index) if registry.accounts[index].is_metadata_entry() => {
+                    registry.accounts.remove(index);
+                    report.unlisted.push(label);
+                }
+                // An account merged into another (Q82 rule 5) whose
+                // credential is on this device: the entry stays, so that the
+                // key file is found where it is (a merge never moves one)
+                // and a launch under the old name keeps working; it is
+                // listed under the account it was merged into.
+                Some(index) if merged_into.is_some() => {
+                    let account = &mut registry.accounts[index];
+                    account.vault = Some(AccountVaultView {
+                        state,
+                        retired_at: None,
+                        identity: payload.entry.as_ref().and_then(|meta| meta.identity.clone()),
+                        revision: payload.entry.as_ref().map_or(0, |meta| meta.revision),
+                        in_vault: true,
+                        metadata_only: false,
+                        unclaimed: false,
+                        identity_shared_with: Vec::new(),
+                        merged_into,
+                    });
+                }
+                _ => {}
             }
             continue;
         }
@@ -480,8 +543,83 @@ pub fn project(
             }
         }
     }
+    carry_merged_key_paths(registry);
+    carry_vault_aliases(registry, snapshot);
     mark_shared_identities(registry);
     report
+}
+
+/// Give every account the aliases its vault entry records (an absorbed
+/// account's name after a merge, Q82 rule 5, among them), unless another
+/// entry of this device already uses the name (the entry of an account merged
+/// away, whose key file is here, keeps it).
+fn carry_vault_aliases(registry: &mut AccountRegistry, snapshot: &VaultSnapshot) {
+    let listed =
+        |account: &Account| account.vault.as_ref().is_none_or(|view| view.merged_into.is_none());
+    let mut additions: Vec<(usize, String)> = Vec::new();
+    for (index, account) in registry.accounts.iter().enumerate() {
+        if !listed(account) {
+            continue;
+        }
+        let Some(entry) = snapshot.account(&account.name, account.agent) else {
+            continue;
+        };
+        for alias in &entry.account.aliases {
+            if account.has_alias(alias) || *alias == account.name {
+                continue;
+            }
+            // A name another entry of this device uses stays that entry's,
+            // an entry merged away included: a launch under the old name
+            // keeps finding the key file it has.
+            let taken = registry.accounts.iter().enumerate().any(|(other, candidate)| {
+                other != index && (candidate.name == *alias || candidate.has_alias(alias))
+            });
+            if !taken {
+                additions.push((index, alias.clone()));
+            }
+        }
+    }
+    for (index, alias) in additions {
+        registry.accounts[index].add_alias(alias);
+    }
+}
+
+/// After a merge (Q82 rule 5) the credentials of the absorbed account are
+/// listed under the account they were merged into, but a credential whose
+/// secret is on this device keeps its key file where it is, under the
+/// absorbed name (the merge rewrites vault entries and local registries,
+/// never a key file). Its `key_path` is carried over, so the target's
+/// listing says the secret is here.
+fn carry_merged_key_paths(registry: &mut AccountRegistry) {
+    let moved: Vec<(AgentSoftware, String, String, String)> = registry
+        .accounts
+        .iter()
+        .filter_map(|account| {
+            let target = account.vault.as_ref()?.merged_into.clone()?;
+            Some(account.credentials.iter().filter_map(move |credential| {
+                Some((
+                    account.agent,
+                    target.clone(),
+                    credential.id.clone(),
+                    credential.key_path.clone()?,
+                ))
+            }))
+        })
+        .flatten()
+        .collect();
+    for (agent, target, id, key_path) in moved {
+        if let Some(credential) = registry
+            .accounts
+            .iter_mut()
+            .filter(|account| account.agent == agent && account.name == target)
+            .flat_map(|account| account.credentials.iter_mut())
+            .find(|credential| {
+                !id.is_empty() && credential.id == id && credential.key_path.is_none()
+            })
+        {
+            credential.key_path = Some(key_path);
+        }
+    }
 }
 
 /// The credential views of `payload`'s account: its credential entries, or
@@ -494,8 +632,12 @@ fn credentials_view(
 ) -> Vec<LocalCredential> {
     let entries = snapshot.credentials_of(payload);
     if !entries.is_empty() {
+        // A removed credential is gone (a deletion tombstone, Q89): not
+        // listed. Removing it is also how the operator settles a credential
+        // flagged `concurrent_creation` or `account_identity_mismatch`.
         return entries
             .into_iter()
+            .filter(|entry| entry.entry.state != EntryState::Removed)
             .map(|entry| LocalCredential {
                 concurrent_creation: entry.account.created != payload.account.created,
                 ..LocalCredential::from_entry(entry, state, snapshot.status_of(entry))
