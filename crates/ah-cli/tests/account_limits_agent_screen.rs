@@ -124,6 +124,29 @@ fn sibling_binary(name: &str) -> PathBuf {
     path
 }
 
+/// The directory the fixture agent writes its records to, which the test
+/// reads back.
+///
+/// On macOS the agent may write only to the system temporary directories
+/// and to its run's own home, working and capture directories (the AL19c
+/// Seatbelt profile). The collector passes the agent no `TMPDIR`, so a real
+/// agent's temporary files land in an allowed system directory. The test's
+/// own temporary directory follows the test runner's `TMPDIR`, which can be
+/// anywhere, such as a shared per-worktree root outside the system ones.
+/// So on macOS the records go to a fresh directory under `/private/tmp`,
+/// which the profile allows. Elsewhere they go to the usual temporary
+/// directory.
+fn fixture_record_dir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("al19-agent-records-");
+    if cfg!(target_os = "macos") {
+        builder.tempdir_in("/private/tmp")
+    } else {
+        builder.tempdir()
+    }
+    .expect("the fixture agent's record directory")
+}
+
 /// The fixture agent binary the fronts in `agents_dir` start.
 ///
 /// On macOS the collected agent runs under collection mode's Seatbelt
@@ -264,6 +287,10 @@ struct AgentScript {
 /// the fixture agents and the collector.
 struct World {
     dir: tempfile::TempDir,
+    /// Where the fixture agent writes what the test reads back (its key
+    /// log, launch log, helper pid and the lock that proves it ran alone):
+    /// see [`fixture_record_dir`].
+    records: tempfile::TempDir,
     provider: Provider,
     registry: CredentialsConfig,
     scratch: PathBuf,
@@ -293,6 +320,7 @@ impl World {
             agents_dir: dir.path().join("agents"),
             scratch: dir.path().join("scratch"),
             dir,
+            records: fixture_record_dir(),
             provider,
             registry,
         };
@@ -371,15 +399,15 @@ impl World {
     }
 
     fn keylog(&self, agent: &str) -> PathBuf {
-        self.dir.path().join(format!("{agent}.keys"))
+        self.records.path().join(format!("{agent}.keys"))
     }
 
     fn launch_log(&self, agent: &str) -> PathBuf {
-        self.dir.path().join(format!("{agent}.launch.json"))
+        self.records.path().join(format!("{agent}.launch.json"))
     }
 
     fn helper_pid(&self, agent: &str) -> PathBuf {
-        self.dir.path().join(format!("{agent}.helper.pid"))
+        self.records.path().join(format!("{agent}.helper.pid"))
     }
 
     /// (Re)write the front `agents/<agent>` that starts the fixture agent
@@ -389,7 +417,7 @@ impl World {
         let mut body = json!({
             "keylog": self.keylog(agent),
             "launch_log": self.launch_log(agent),
-            "alone_lock": self.dir.path().join("agents.lock"),
+            "alone_lock": self.records.path().join("agents.lock"),
             "prompt_at_startup": script.prompt_at_startup,
             "refresh_at_startup": script.refresh_at_startup,
         });
