@@ -156,6 +156,21 @@ for each session file:
     registration writes one, with an empty prompt (an imported session had
     no Agent Harbor task). A side table leaves the `sessions` column lists,
     which every session query reads in both database dialects, unchanged.
+  - The one exception is `sessions.imported` (0 or 1, never `NULL`), which
+    marks the same fact on the session row for a reader that cannot read
+    `imported_sessions`. On the hosted platform that table is
+    request-signed, while the server's background store, which also
+    projects sub-session events (Sub-agents and forks, below), connects as
+    the worker login: it reads `sessions` through its cross-organization
+    policy and holds no grant on `imported_sessions`.
+    `ImportedSessions::insert` sets the marker in the transaction that
+    writes the `imported_sessions` row, and nothing changes it afterwards: a
+    session is imported from its creation or never. No session query's
+    column list reads it; the projection reads it alone
+    (`SessionStore::is_imported`). Migration
+    `20261027000200_sessions_imported_marker` (both dialects) adds it,
+    marks the sessions that already have an `imported_sessions` row, and
+    changes no grant or policy (Hosted-Tenant-Isolation.md).
   - Creating a session through `SessionStore::create_session` takes a task
     request and queues the agent for placement. Registration writes the
     `sessions` row (status `completed`, the cwd as its workspace path, the
@@ -249,8 +264,9 @@ for each session file:
     frames that were never uploaded, so a grown file's `append` would skip
     them; it would also escape the generation check and survive no
     re-import. The projection therefore skips every parent that is an
-    imported session (an `imported_sessions` row in the child's tenant):
-    neither its recording nor its subscribers receive the wrapped event.
+    imported session (a `sessions` row in the child's tenant with the
+    `imported` marker set, Registration above): neither its recording nor
+    its subscribers receive the wrapped event.
     - An imported sub-agent is linked only through `parent_session_ids`
       and is a recorded session of its own. Its upload publishes to its own
       subscribers, and the parent's recording is unchanged.
@@ -258,15 +274,13 @@ for each session file:
       session of the tenant may be one). It keeps the link, and its own
       recording, but the imported parent receives none of its events.
     - The check is `DatabaseSessionStore::without_imported_parents`, applied
-      on each projection path. The in-memory store holds no imported
-      session: registration writes database rows only.
-    - Known gap: on the hosted platform the projections the server's
-      background store makes (its worker login, which holds no grant on the
-      request-signed `imported_sessions`) are not filtered, because that
-      store cannot tell an imported parent from a live one. Closing it needs
-      either a worker-readable marker or a worker grant, a hosted posture
-      decision recorded in
-      `issues/2026-10-25-hosted-worker-projections-cannot-tell-an-imported-parent-from-a-live-one.org`.
+      on each projection path. It reads the marker through the store that
+      makes the projection: the request store in the request's signed
+      tenant transaction, and on the hosted platform the background store
+      on the worker login, which needs no grant on `imported_sessions`
+      for it. The marker is the check's only source, so every store
+      decides alike. A failed read projects nothing. The in-memory store
+      holds no imported session: registration writes database rows only.
   - A session that was continued in another names its continuation
     (Claude Code 2.1.280's `continued-in` record, `continuedInSessionId`,
     which the conversion carries raw): the registration carries it as
@@ -1215,6 +1229,9 @@ names what does not exist yet and the milestone that builds it.
   `crates/ah-local-db/src/imported_sessions.rs`, over the `imported_sessions`
   table (migrations `20261024000500_imported_sessions` and
   `20261025000100_imported_sessions_recording_generation`, both dialects;
+  the `sessions.imported` marker, migration
+  `20261027000200_sessions_imported_marker`, read by
+  `SessionStore::is_imported`;
   request-signed in hosted mode, `REQUEST_SIGNED_TENANT_TABLES` in
   `crates/ah-migrate/src/lib.rs`); the route
   `handlers::session_import::import_session` in

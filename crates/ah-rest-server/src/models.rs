@@ -3138,19 +3138,19 @@ impl DatabaseSessionStore {
     /// uploaded, and bypass the generation check, so an imported parent
     /// receives none (neither in its recording nor on its broadcast channel).
     ///
+    /// A parent is imported when its `sessions.imported` marker is set
+    /// ([`ah_local_db::SessionStore::is_imported`]), read through this
+    /// store's own database principal. The marker, not `imported_sessions`,
+    /// is the one source: on the hosted platform the background store
+    /// connects as the worker login, which reads `sessions` but holds no
+    /// grant on the request-signed `imported_sessions`, and both stores must
+    /// decide alike.
+    ///
     /// The parent is looked up in the child's tenant (`org_id`, else the
     /// child's own): every route that names a parent requires it in the
     /// request's tenant. An error is returned, and nothing is projected, when
     /// the lookup fails, because a parent that cannot be shown to be live
     /// must not be written to.
-    ///
-    /// Known gap: a hosted background store (the worker login, PostgreSQL
-    /// with no signed tenant transaction context) cannot read
-    /// `imported_sessions`, which is request-signed, so
-    /// [`crate::handlers::recording::imported_session_recording_generation`]
-    /// reports every parent there as not imported and the projections that
-    /// store makes are not filtered
-    /// (`issues/2026-10-25-hosted-worker-projections-cannot-tell-an-imported-parent-from-a-live-one.org`).
     async fn without_imported_parents(
         &self,
         child_session_id: &str,
@@ -3168,16 +3168,13 @@ impl DatabaseSessionStore {
                     .await?
             }
         };
+        let sessions = self.db_session_store(&tenant);
         let mut parents = BTreeSet::new();
         for parent_id in candidates {
-            let imported = crate::handlers::recording::imported_session_recording_generation(
-                &self.db, &tenant, &parent_id,
-            )
-            .await
-            .map_err(|error| {
+            let imported = sessions.is_imported(&parent_id).await.map_err(|error| {
                 anyhow::anyhow!("checking whether parent {parent_id} is imported: {error}")
             })?;
-            if imported.is_some() {
+            if imported {
                 debug!(
                     child_session_id,
                     parent_session_id = %parent_id,
