@@ -7153,6 +7153,7 @@ dependencies = [
  "ah-config-types",
  "anyhow",
  "config 0.14.1",
+ "dunce",
  "fs2",
  "jsonschema 0.17.1",
  "libc",

@@ -203,6 +203,20 @@ pub struct SchemaRoot {
     #[serde(default, rename = "project-materializers")]
     pub project_materializers: Option<ah_config_types::project_materializers::ProjectMaterializers>,
 
+    // The trusted `[plugin-host]` policy (Plugin Framework X10): restart,
+    // crash-window, circuit, deadline, I/O and resource limits for every plugin
+    // child an owner supervises. Settable only from trusted scopes;
+    // `ah_plugin_host::config::effective_policy` refuses it from a repository's
+    // `.agents/config*.toml`. See `specs/Configuration.md` §"`[plugin-host]`
+    // Section" and `specs/Plugin-Framework.md` §"Trusted `[plugin-host]` policy".
+    //
+    // A plain comment, not a doc comment, on purpose: a field's doc comment
+    // would replace the table's own schema description (generated from the knob
+    // table in `ah_config_types::plugin_host`), and `build.rs`'s mirror of this
+    // field would have to repeat it word for word.
+    #[serde(default, rename = "plugin-host")]
+    pub plugin_host: Option<ah_config_types::plugin_host::PluginHostPolicyConfig>,
+
     /// Collections stay at known top-level keys
     #[serde(default)]
     pub server: Vec<ah_config_types::server::Server>,
