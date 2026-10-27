@@ -3680,6 +3680,11 @@ Spec amendments (Fleet-Session-Archive.md):
   description: On the hosted non-owner request login under forced RLS (the recipe's ephemeral PostgreSQL, migrated by ah-migrate with the platform security layer): the import route creates, links, verifies, appends (reopening a finalized recording) and re-imports through signed tenant transactions, refuses an older converter with 409, keys sessions per tenant; the recording routes' check refuses another executor and another tenant; unsigned reads, updates and inserts of imported_sessions see or change nothing, and the request role cannot DELETE
   status: passing 2026-10-25 (review, at origin/agents 5296e9b5701)
   falsifying_mutation: removing imported_sessions from ah-migrate's REQUEST_SIGNED_TENANT_TABLES failed it at "imported_sessions must be ENABLE+FORCE RLS" (2026-10-25, reverted, file byte-identical)
+- test_name: just test-rust-package-focused ah-rest-server --test draft_store_request_role_pg hosted_worker_projection_skips_an_imported_parent
+  file: Justfile
+  description: On the hosted delivery worker login (no tenant transaction context, no grant on imported_sessions, which the test proves), the background store built as real_hosted builds it does not project a live child's event into an imported parent registered through the production import route: the parent's events.ahr is byte-identical and its high-water mark unchanged; the worker reads the sessions.imported marker; a live child of a live parent still projects its SubAgent event through the same store
+  status: passing 2026-10-27 (at session-archive after merging origin/agents 1eac691609c); 16/16 draft_store_request_role_pg
+  falsifying_mutation: ignoring the marker in without_imported_parents (if imported && false) failed it at "a live sub-session's event was projected into an imported recording through the worker store"; restoring the previous imported_sessions lookup (imported_session_recording_generation) failed it at the same assertion, which shows the test exercises the worker path the gap was on; both reverted, file byte-identical (2026-10-27)
 
 *** Implementation Details
 The route (=handlers::session_import::import_session=):
@@ -3905,13 +3910,48 @@ Residuals of the review (2026-10-25):
   =x86_64-pc-windows-gnu= and =-msvc= (and shown to be compiled there by an
   injected type error), against the =windows-sys= 0.60.2 signatures; the
   mutation above re-run, red at the live sub-session's projection, reverted
-  byte-identically. Known gap, recorded rather than fixed: on the hosted
+  byte-identically. Known gap, recorded rather than fixed (closed
+  2026-10-27, "Hosted gap closed" below): on the hosted
   platform the background store (worker login, no grant on the
   request-signed =imported_sessions=) cannot see that a parent is imported,
   so its projections are not filtered; closing it is a hosted posture
   decision (§3 "Sub-agents and forks", and
   =issues/2026-10-25-hosted-worker-projections-cannot-tell-an-imported-parent-from-a-live-one.org=).
   The three Windows build breaks are recorded in =issues/= (2026-10-25).
+
+Hosted gap closed (2026-10-27; operator-approved option 2 of the issue,
+a marker the worker can already read, no new grant):
+- =sessions.imported= (0 or 1, never =NULL=; migration
+  =20261027000200_sessions_imported_marker= in both dialects, pinned in the
+  migration manifest). =ImportedSessions::insert= sets it in the
+  registration's transaction, right after it writes the =imported_sessions=
+  row, and fails when the tenant has no session row to mark; nothing clears
+  it. The migration marks the sessions that already have an
+  =imported_sessions= row; on PostgreSQL it lifts FORCE RLS on both tables
+  for the backfill and restores it, as =20261001000001= does.
+- No grant or policy changes: the platform worker's =ah_worker_cross_org=
+  policy and table-level grant on =sessions= (=rls.sql=), which the session
+  delivery worker inherits, cover the new column, as the request role's
+  tenant floor does.
+- =DatabaseSessionStore::without_imported_parents= reads only the marker
+  (=SessionStore::is_imported=, through the store's own principal: signed
+  tenant transaction on the request store, the worker login's plain
+  transaction on the background store). The =imported_sessions= lookup is
+  no longer part of the projection, so both stores decide alike; the
+  recording routes still read =imported_sessions= for the generation. The
+  live-session path is unchanged.
+- Tests: =hosted_worker_projection_skips_an_imported_parent= (above);
+  =imported_sessions::tests= in =ah-local-db= (the insert marks, a lost key
+  race marks nothing, another tenant does not see the marker, an import
+  without a session row fails; the SQLite upgrade backfills).
+- Spec amendments: Fleet-Session-Archive.md §3 Registration (the marker,
+  who sets it, why it exists), "Sub-agents and forks" (the rule reads the
+  marker through every store; the "Known gap" item removed), §7 anchors;
+  Hosted-Tenant-Isolation.md (the =sessions= row names the marker's
+  reader). The issue file
+  =issues/2026-10-25-hosted-worker-projections-cannot-tell-an-imported-parent-from-a-live-one.org=
+  is deleted as fixed (recording-issues.md: closing an issue is deleting
+  its file).
 
 *** Key Source Files
 - crates/ah-rest-server/src/handlers/session_import.rs - the route, =decide=, =complete_reimport=
@@ -3922,6 +3962,7 @@ Residuals of the review (2026-10-25):
 - crates/ah-rest-server/src/handlers/recording.rs - =append_imported=, =require_current_generation=
 - crates/ah-rest-server/src/quic_recording_ingest.rs - =ingest_recording_stream=, which refuses imported sessions
 - crates/ah-local-db/migrations/20261025000100_imported_sessions_recording_generation.up.sql - the recording generation (PostgreSQL twin under =postgres/=)
+- crates/ah-local-db/migrations/20261027000200_sessions_imported_marker.up.sql - the =sessions.imported= marker and its backfill (PostgreSQL twin under =postgres/=)
 - crates/ah-rest-server/src/recording_upload_auth.rs - the =session_import= scope, =issue_session_import_token=, =authorize_recording_upload=
 - crates/ah-rest-server/src/middleware/tenant.rs - =resolve_recording_upload_request=: route reach and tenant of both scopes
 - crates/ah-cli/src/agent/access_point.rs - the gateway's answer to =IssueSessionImportToken=
