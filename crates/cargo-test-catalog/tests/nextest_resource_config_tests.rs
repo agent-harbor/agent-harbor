@@ -6434,6 +6434,104 @@ fn cleanup_test_processes_scans_proc_without_invoking_ps() {
     }
 }
 
+/// `scripts/run-test-suite.sh` fails a run that wrote the real agent
+/// configuration (`scripts/check-real-agent-homes.sh`). The Grok launcher
+/// once wrote the sandbox-mode matrix's `--llm-api` endpoint
+/// (`http://127.0.0.1:9/v1`) into the developer's real `~/.grok/config.toml`
+/// from an `ah` child of a test that redirected only `HOME`, which no
+/// assertion inside a single nextest process could see.
+///
+/// The "real" home here is a scratch directory named by both `HOME` and
+/// `_AH_TEST_HOME` (the passwd-home stand-in), so this test never touches the
+/// developer's home; the wrapper checks the passwd home as well, which this
+/// test leaves alone and so must stay unchanged.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_fails_a_run_that_writes_the_real_grok_config() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create temp root");
+    let fake_repo = temp.path().join("fake-worktree");
+    let temp_base = temp.path().join("tmp-base");
+    fs::create_dir_all(&fake_repo).expect("create fake worktree");
+    fs::create_dir_all(&temp_base).expect("create temp base");
+    let git_init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&fake_repo)
+        .output()
+        .expect("run git init");
+    assert!(git_init.status.success(), "git init failed: {git_init:?}");
+
+    let run = |label: &str, home: &Path, script: &str| {
+        let output = Command::new(root.join("scripts/run-test-suite.sh"))
+            .args(["bash", "-c", script])
+            .current_dir(&fake_repo)
+            .env("HOME", home)
+            .env("_AH_TEST_HOME", home)
+            .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+            .env("AH_TEST_TMPDIR_BASE", &temp_base)
+            .env_remove("AH_TEST_TMPDIR")
+            .output()
+            .expect("run test suite wrapper");
+        let log = write_resource_config_log(
+            &root,
+            &format!("run-test-suite-real-grok-config-{label}"),
+            format!(
+                "status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        (output, log)
+    };
+    let pollute = "mkdir -p \"$HOME/.grok\" && printf '[endpoints]\\nmodels_base_url = \
+                   \"http://127.0.0.1:9/v1\"\\n' >> \"$HOME/.grok/config.toml\"";
+
+    // A run that leaves the home alone passes, also when it reads the file.
+    let quiet = temp.path().join("quiet-home");
+    fs::create_dir_all(quiet.join(".grok")).expect("create quiet home");
+    fs::write(quiet.join(".grok/config.toml"), "[ui]\nyolo = false\n").expect("seed config");
+    let (output, log) = run(
+        "quiet",
+        &quiet,
+        "cat \"$HOME/.grok/config.toml\" >/dev/null",
+    );
+    assert!(
+        output.status.success(),
+        "a run that wrote nothing must pass; log={}",
+        log.display()
+    );
+
+    // Changing the user's config, or creating one where there was none,
+    // fails the run even though the command itself succeeded.
+    for (label, seeded) in [("changed", true), ("created", false)] {
+        let home = temp.path().join(format!("{label}-home"));
+        fs::create_dir_all(&home).expect("create home");
+        if seeded {
+            fs::create_dir_all(home.join(".grok")).expect("create grok home");
+            fs::write(home.join(".grok/config.toml"), "[ui]\nyolo = false\n").expect("seed config");
+        }
+        let (output, log) = run(label, &home, pollute);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let config = home.join(".grok/config.toml").canonicalize().expect("config written");
+        assert!(
+            !output.status.success(),
+            "a run that wrote the real ~/.grok/config.toml must fail ({label}); log={}",
+            log.display()
+        );
+        assert!(
+            stderr.contains(&format!("{label}: {}", config.display())),
+            "the failure must name the written file ({label}); log={}",
+            log.display()
+        );
+        assert!(
+            !stderr.contains("127.0.0.1:9"),
+            "the guard must not print the file's content; log={}",
+            log.display()
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn run_test_suite_defaults_isolate_ah_daemon_paths() {

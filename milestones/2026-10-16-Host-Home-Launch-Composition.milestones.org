@@ -1953,3 +1953,155 @@
 
 *** Outstanding Tasks
     - None.
+
+** HL14: Tests and host-home Grok launches never write the real ~/.grok/config.toml (GROKTEST, from FC8)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL5 HL13
+   :complexity: small
+   :END:
+
+   Found in FC8: the operator's real =~/.grok/config.toml= on a workstation
+   carried, on top of their own settings, =[endpoints] models_base_url =
+   "http://127.0.0.1:9/v1"= and =[model.grok-build]= /
+   =[model."grok-composer-2.5-fast"]= entries with that =base_url=,
+   =api_backend = "responses"= and an =env_key=. Every later plain =grok=
+   (and =ai --ah-lite grok=) sent its requests to the discard port, and
+   remote-mode sessions that link or copy the file got the same endpoints. The
+   operator cleaned the file (the polluted copy was kept aside, last written
+   2026-10-09); this milestone read it only, never wrote it. No new flag,
+   subcommand or environment variable.
+
+   Root cause. The only code that writes a Grok =config.toml= is
+   =GrokAgent::prepare_session_grok_home_for_launch=
+   (=write_minimal_config=, =write_proxy_model_config=, shared by the native
+   and ACP launch paths); it wrote into =<launch home>/.grok= whenever no
+   =GROK_HOME= was named in the launch environment, whether or not that home
+   was Agent Harbor's. A =--home-isolation host= launch's home is
+   =resolve_real_user_home()=, the passwd entry, not =$HOME= (as in HL13).
+   =tests/agent-matrix/sandbox-modes/tests/grok_sandbox_modes.rs= ran
+   =ah grok --home-isolation host --llm-api http://127.0.0.1:9/v1= with only
+   =HOME= redirected, so the launcher rewrote the developer's real file with
+   the cell's endpoint and model ids (=grok-build=, the xAI default then, and
+   the launch's model). =56a94b270ce= (2026-10-16) added =_AH_TEST_HOME= to
+   that test and recorded the launcher half in
+   =issues/2026-10-16-host-home-launches-and-tests-still-write-into-the-users-real-agent-homes.org=,
+   but the polluted file stayed and nothing would have caught a recurrence.
+   The audit of every other test that launches Grok with the host home
+   (=host_home_credential_capture=, =transparent_capture_ahr=,
+   =launcher_basic=, =launcher_resume_carry=, the Claude and Grok
+   sandbox-mode cells, ah-cli's host-home unit tests) found them all giving
+   =_AH_TEST_HOME= a scratch home; the ah-agents unit tests use temporary
+   launch homes; =held_login_remote_launch_e2e= never uses the host home.
+
+   The production code had the same bug, not only the tests: a real
+   =ah grok --home-isolation host --llm-api URL= (or an API-key launch under
+   default request capture, which gets the CLI chat proxy URL), without
+   =--account=, rewrote the user's =~/.grok/config.toml= permanently, and a
+   plain host-home launch wrote the minimal =permission_mode =
+   "always-approve"= / =yolo = true= config when the user had none. Remote
+   mode carries whatever that file holds: a held-login launch links every
+   entry of the prepared =GROK_HOME= (=config.toml= included) into its
+   session directory (=held_placeholder::write_placeholder_home=), and an
+   isolated launch copies =.grok/config.toml= into its session home
+   (=credential_paths=). Those copies are not filtered for loopback
+   endpoints: with the launcher no longer writing them, the file holds only
+   what the user put there, and a loopback =base_url= can be a deliberate
+   local gateway.
+
+*** Deliverables
+    - [X] A host-home Grok launch without an AH-owned =GROK_HOME= in its
+      launch environment leaves the caller's =~/.grok= untouched: no
+      =config.toml=, no model entries, no =auth.json= copy. Its endpoint
+      reaches Grok through =GROK_CLI_CHAT_PROXY_BASE_URL=,
+      =GROK_API_BASE_URL= and =GROK_MODELS_BASE_URL= (Grok fetches the
+      model list from the endpoint's =/models=), =--always-approve= stays a
+      flag. =--account= launches (the HL5 projection home) and isolated
+      launches are unchanged.
+    - [X] Suite guard: =scripts/check-real-agent-homes.sh=, run by
+      =scripts/run-test-suite.sh= (every =just test-*= recipe), records the
+      digest of =.grok/config.toml= under every home a test could take for
+      the real one (the passwd entry, =$HOME=, =_AH_TEST_HOME=) before the
+      run and fails the run, naming the file, when it was created, changed or
+      removed. Paths and digests only; the content (which can hold
+      =env_key=/=api_key=) is never printed.
+    - [X] Specs: specs/3rd-Party-Agents/Grok-Build.md (the minimal config is
+      written only into an AH-owned =GROK_HOME=). The 2026-10-16 issue
+      records item 1 as fixed and stays open for its other two items.
+
+*** Verification
+    - Guard design. nextest runs each test in its own process, and the
+      writes come from =ah= children those tests spawn, so no assertion
+      inside one test sees another test's writes, and a nextest setup script
+      runs only before the tests (there is no teardown hook). The wrapper
+      every recipe goes through already brackets the run (its EXIT trap), so
+      the before/after comparison sits there, reads the real home only, and
+      keeps its snapshot in a shell variable that no per-run temp cleanup
+      can lose. Only =config.toml= is compared: Grok's own interactive use
+      rewrites sessions, caches and =auth.json= all the time, so a
+      whole-tree comparison would fail on the operator's concurrent =grok=.
+      A concurrent test run of another checkout can still be the writer; the
+      message says so. Because =_AH_TEST_HOME= is one of the protected
+      homes, a run under a scratch =_AH_TEST_HOME= checks the scratch home,
+      which is how the guard is proven without touching the real one.
+    - Mutation proof (the passwd-home stand-in =_AH_TEST_HOME= set to a
+      scratch home seeded with a user config, =ah= rebuilt, the four
+      =grok_sandbox_modes= cells through =just test-rust-package-focused
+      agent-matrix-sandbox-modes=): unmutated, 4/4 pass and the stand-in is
+      unchanged. With the cell's =_AH_TEST_HOME= line removed (the original
+      offending test), the cells reach the stand-in, but the launcher fix
+      keeps it unchanged and the run passes. With that and the launcher fix
+      reverted, the cells still report 4/4 passed while the run fails with
+      "ERROR: the test run wrote the real agent configuration: changed:
+      <stand-in>/.grok/config.toml", and the stand-in holds exactly the FC8
+      shape (=[endpoints] models_base_url = "http://127.0.0.1:9/v1"=, a
+      =[model."grok-4.7"]= entry with that =base_url=, =api_backend= and
+      =env_key=). The real =~/.grok/config.toml= digest was the same before
+      and after every run.
+    - test_name: host_home_launch_never_writes_the_callers_grok_home
+      description: A host-home launch (home = the `_AH_TEST_HOME` stand-in, `HOME` redirected elsewhere, `--llm-api http://127.0.0.1:9/v1`, an API key, model `grok-composer-2.5-fast`, credential copying on), with and without an existing user `config.toml`: the stand-in's tree is byte-identical afterwards, the redirected HOME stays empty, `GROK_HOME` is the caller's `.grok`, and the three `GROK_*_BASE_URL` variables carry the endpoint.
+      file: crates/ah-agents/src/grok.rs
+      status: passing 2026-10-26; fails with the host-home early return disabled ("a host-home Grok launch wrote into the caller's home (seeded: true)")
+    - test_name: run_test_suite_fails_a_run_that_writes_the_real_grok_config
+      description: `scripts/run-test-suite.sh` around a command, with `HOME` and `_AH_TEST_HOME` naming a scratch home: a run that only reads `.grok/config.toml` passes; one that appends a loopback endpoint to it, or creates it, fails although the command succeeded, names the file as changed/created, and does not print its content.
+      file: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs
+      status: passing 2026-10-26; fails with the wrapper's snapshot disabled
+
+*** Implementation Details
+    Run: =just test-rust-package-focused ah-agents host_home_launch_never_writes_the_callers_grok_home=
+    and =just test-rust-package-focused cargo-test-catalog run_test_suite_fails_a_run_that_writes_the_real_grok_config=.
+
+    - =crates/ah-agents/src/grok.rs=: =prepare_session_grok_home_for_launch=
+      returns the caller's =.grok= without preparing it when the launch home
+      is the caller's own (=!AgentLaunchConfig::uses_isolated_home()=) and the
+      launch environment names no =GROK_HOME=.
+    - =scripts/check-real-agent-homes.sh= (new) and
+      =scripts/run-test-suite.sh= (snapshot before the run, verify in
+      =cleanup_test_suite=; a failed verify turns a passing run into exit 1).
+    - Package suites (2026-10-26, =just test-rust-package <crate>= in the dev
+      shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=), each run through the
+      new guard, which passed every time: ah-agents 1822/1824 (the two known
+      =sandbox_integration_tests= failures, HL13); agent-matrix-sandbox-modes
+      9/9; cargo-test-catalog 820/823: =detected_pty_test_sources_are_accounted_for_by_resource_group=
+      and =e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group=
+      fail alone on the unmodified tree too (source scans of files this
+      change does not touch), and =e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout=
+      times out alone at 600 s in its nested =nextest list= (unrelated to the
+      wrapper). Focused: ah-command-trace-e2e-tests =grok|host_home= 8/8,
+      ah-cli =grok= host-home / =held_placeholder= 3/3. Clippy (=-D warnings=,
+      all targets) on ah-agents and cargo-test-catalog and =cargo fmt= are
+      clean. The real =~/.grok/config.toml= digest was unchanged throughout.
+    - 2026-10-27, after =just build-rust-test-binaries=: launcher-commands-e2e
+      =grok= 3/3 and ah-cli =grok= 44/44 (the two SSH remote-agent-matrix
+      cells first failed only because a disk-pressure cleanup had removed
+      =ah-remote-session-daemon=; they pass with it rebuilt).
+
+*** Key Source Files
+    - crates/ah-agents/src/grok.rs - The host-home early return and its test.
+    - scripts/check-real-agent-homes.sh - The suite guard.
+    - scripts/run-test-suite.sh - Snapshot and verify around every run.
+    - crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs - The guard's own test.
+
+*** Outstanding Tasks
+    - None for HL14. The issue's prompt-directory item (2) and the
+      unattributed real-agent state (3) stay open there.
