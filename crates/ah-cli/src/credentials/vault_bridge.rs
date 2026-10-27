@@ -86,6 +86,12 @@ pub struct BridgeReport {
     /// Accounts this device lists from the vault without a secret of them
     /// (metadata entries created by this pass, `agent:name`; decision Q68).
     pub listed: Vec<String>,
+    /// Objects this pass uploaded at once, with their local version then: a
+    /// claim's compare-and-set (Q69) and a handover's upload (Q72). The
+    /// push that follows reports them as pushed and does not put them again
+    /// unless they changed since.
+    #[serde(skip)]
+    pub uploaded: BTreeMap<String, u64>,
 }
 
 impl BridgeReport {
@@ -101,6 +107,7 @@ impl BridgeReport {
         self.outcomes.extend(other.outcomes);
         self.published.extend(other.published);
         self.listed.extend(other.listed);
+        self.uploaded.extend(other.uploaded);
     }
 }
 
@@ -806,6 +813,18 @@ async fn materialize_one(
     // removes this device's copy, unless that copy was created after the
     // removal (the name was re-added here).
     if remote.is_deletion() {
+        // An entry of the two-level model whose account is still active
+        // (`active, no credential`: its last credential was retired or
+        // removed, `specs/Vault-Account-Credentials.md` § The account entry)
+        // is not a removal here, and neither is the tombstone of an account
+        // merged into another (Q82 rule 5): its credentials moved, and a key
+        // file of one stays where it is. What the vault says per credential
+        // is applied by the lifecycle pass and the view.
+        let merged = remote.entry.as_ref().is_some_and(|meta| meta.merged_into.is_some());
+        if merged || remote.lifecycle_state() == ah_credentials::vault_account::EntryState::Active {
+            report.unchanged.push(label);
+            return Ok(report);
+        }
         return apply_deletion(config, &remote, local.as_ref(), label).await;
     }
 

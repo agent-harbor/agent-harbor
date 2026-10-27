@@ -22,33 +22,57 @@
 //! - [`merge`]: merging concurrent versions of an entry (Q71, Q88);
 //! - [`selector`]: `<agent>:<name>[/<credential>]` (Q89);
 //! - [`view`]: the local registry as a view of the vault and what `list` /
-//!   `status` show of it (Q67, Q90).
+//!   `status` show of it (Q67, Q90);
+//! - [`attach`]: whether a new credential may be recorded in an account
+//!   (Q82, Q84, Q85);
+//! - [`lifecycle`]: retire and remove at both levels, and the account entry
+//!   derived from its credentials (Q83, Q89);
+//! - [`account_merge`]: the operator's merge of two accounts (Q82 rule 5);
+//! - [`handover`]: the journals of a handover (Q72, Q92);
+//! - [`on_demand`]: unattended minting by the daemon (Q85).
 
+pub mod account_merge;
+pub mod attach;
 pub mod entry;
+pub mod handover;
 pub mod identity;
+pub mod lifecycle;
 pub mod merge;
+pub mod on_demand;
 pub mod selector;
 pub mod view;
 
 #[cfg(test)]
 mod compat_tests;
 
+pub use account_merge::{MergePlan, MergeRefusal, MergeSides, merge_requirements, plan_merge};
+pub use attach::{
+    ACCOUNT_EXISTS_UNDER_OTHER_NAME, ACCOUNT_IDENTITY_MISMATCH, AccountSide, AttachRefusal,
+    IMPORT_INTO_EXISTING_ACCOUNT, NewCredential, Requirements, UNATTENDED_IDENTITY_UNKNOWN,
+    account_with_same_identity, attach_requirements, identity_after_attach,
+};
 pub use entry::{
     ACCOUNT_CREDENTIAL_FORMAT, AccountEntryMeta, CREDENTIAL_STATUS_FORMAT, CredentialAccountRef,
     CredentialEntry, CredentialEntryMeta, CredentialInfo, CredentialReuse, CredentialStatus,
     EntryState, HolderCustody, HolderServes, HolderStateReport, MintedBy,
-    RECENT_REFRESH_TOKEN_HASHES, SECRET_IN_ACCOUNT_ENTRY, StatusAccountRef, credential_entry_id,
-    credential_status_id, is_credential_id, is_credential_object_of, new_credential_id,
-    remember_refresh_token_hash,
+    RECENT_REFRESH_TOKEN_HASHES, SECRET_IN_ACCOUNT_ENTRY, StatusAccountRef, claim_credential_id,
+    credential_entry_id, credential_status_id, is_credential_id, is_credential_object_of,
+    new_credential_id, remember_refresh_token_hash,
 };
 pub use identity::{
     AccountIdentity, IDENTITY_DOMAIN, IdentitySource, identity_hash, identity_of,
     identity_of_claude_token_response,
 };
-pub use merge::{
-    MergeStamp, account_revision, custody_winner, merge_account_entries, merge_credential_entries,
-    merge_identity, same_account_entry, same_credential_entry, same_entry_meta, status_supersedes,
+pub use lifecycle::{
+    DeriveInput, account_with_state, credential_with_state, derive_account_entry, effective_state,
+    holders_elsewhere, removed_status,
 };
+pub use merge::{
+    MergeStamp, account_revision, custody_winner, first_claim_yields, merge_account_entries,
+    merge_credential_entries, merge_identity, same_account_entry, same_credential_entry,
+    same_entry_meta, status_supersedes,
+};
+pub use on_demand::{MintingConfig, OnDemandDecision, OnDemandInput, on_demand_decision};
 pub use selector::{Selector, SelectorError};
 pub use view::{
     AccountListFields, AccountVaultView, CredentialListEntry, HolderListView, HolderStateListView,

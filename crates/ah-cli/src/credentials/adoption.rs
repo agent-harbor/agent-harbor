@@ -15,7 +15,8 @@
 //! the login in place ([`adopt_on_custodian`]), and `--account` narrows it to
 //! the named accounts ([`AccountSelection`]). This is the interface of the
 //! proposed decision Q77 of `specs/Vault-Account-Registry.md`, writing
-//! today's holder record and holder tombstone.
+//! a holder record and, since decision Q92, a credential entry of the
+//! account (`minted_by = "adoption"`) with the account entry derived from it.
 //!
 //! An adoption first checks, changing nothing, that no other copy is known:
 //! no Agent Harbor session uses the account, the server's proxy registration
@@ -53,7 +54,7 @@ use std::io::{BufRead as _, IsTerminal as _, Write as _};
 use ah_credentials::custody::{self, Adoption, HeldRecordProblem, LoginCopy};
 use ah_credentials::held::{self, RefreshRequest};
 use ah_credentials::storage::{load_registry, read_account_credentials};
-use ah_credentials::{Account, AccountStatus, AgentSoftware, CredentialsConfig};
+use ah_credentials::{Account, AccountStatus, CredentialsConfig};
 use ah_vault::{LocalObject, Vault};
 use ah_vault_sync_client::VaultSyncClient;
 use anyhow::{Context as _, Result, bail};
@@ -102,11 +103,13 @@ pub const SEALED_COPY_REPLACED: &str = "sealed_copy_replaced";
 // ---------------------------------------------------------------------------
 
 /// The accounts `push` / `sync --account <ACCOUNT>` limit the run to: each
-/// `<agent>:<name>` (one account) or `<name>` (that name under every agent).
-/// Empty means every account.
+/// `<agent>:<name>` (one account), `<name>` (that name under every agent),
+/// or `<agent>:<name>/<credential>` (the account, when the credential this
+/// device holds of it is that one: hand over or claim one credential,
+/// decision Q89). Empty means every account.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AccountSelection {
-    selectors: Vec<(Option<AgentSoftware>, String)>,
+    selectors: Vec<ah_credentials::vault_account::Selector>,
 }
 
 impl AccountSelection {
@@ -120,12 +123,21 @@ impl AccountSelection {
             if value.is_empty() {
                 bail!("--account needs an account name (`<agent>:<name>` or `<name>`)");
             }
-            let selector = match value.split_once(':') {
-                Some((agent, name)) if !name.is_empty() => match agent.parse::<AgentSoftware>() {
-                    Ok(agent) => (Some(agent), name.to_string()),
-                    Err(_) => (None, value.to_string()),
-                },
-                _ => (None, value.to_string()),
+            let selector = match ah_credentials::vault_account::Selector::parse(value) {
+                Ok(selector) => selector,
+                // A value that is no valid name (a prefix that is no agent,
+                // `team:work`) names nothing, as it always did, rather than
+                // failing: `ensure_all_match` reports it.
+                Err(ah_credentials::vault_account::SelectorError::InvalidName { .. })
+                    if !value.contains('/') =>
+                {
+                    ah_credentials::vault_account::Selector {
+                        agent: None,
+                        account: value.to_string(),
+                        credential: None,
+                    }
+                }
+                Err(error) => bail!("--account {error}"),
             };
             selectors.push(selector);
         }
@@ -137,12 +149,23 @@ impl AccountSelection {
         self.selectors.is_empty()
     }
 
+    /// Whether `selector` names `account` (by its own name: a push acts on
+    /// this device's registry entries), and, for a credential selector,
+    /// whether the credential this device holds of it is the one named.
+    fn names(selector: &ah_credentials::vault_account::Selector, account: &Account) -> bool {
+        selector.account == account.name
+            && selector.agent.is_none_or(|agent| agent == account.agent)
+            && (!selector.is_credential()
+                || account
+                    .credentials
+                    .iter()
+                    .filter(|credential| credential.key_path.is_some())
+                    .any(|credential| selector.matches_credential(credential)))
+    }
+
     /// Whether `account` is selected.
     pub fn selects(&self, account: &Account) -> bool {
-        self.is_all()
-            || self.selectors.iter().any(|(agent, name)| {
-                *name == account.name && agent.is_none_or(|agent| agent == account.agent)
-            })
+        self.is_all() || self.selectors.iter().any(|selector| Self::names(selector, account))
     }
 
     /// Fail, naming them, when a selector matches no account of `accounts`
@@ -151,22 +174,15 @@ impl AccountSelection {
         let missing: Vec<String> = self
             .selectors
             .iter()
-            .filter(|(agent, name)| {
-                !accounts.iter().any(|account| {
-                    account.name == *name && agent.is_none_or(|agent| agent == account.agent)
-                })
-            })
-            .map(|(agent, name)| match agent {
-                Some(agent) => format!("{}:{name}", agent.cli_arg()),
-                None => name.clone(),
-            })
+            .filter(|selector| !accounts.iter().any(|account| Self::names(selector, account)))
+            .map(ah_credentials::vault_account::Selector::display)
             .collect();
         if missing.is_empty() {
             return Ok(());
         }
         bail!(
-            "--account {}: no such account in this credential store (`ah credentials list` \
-             lists them); nothing was pushed",
+            "--account {}: no such account in this credential store, or no such credential of it \
+             on this device (`ah credentials list` lists them); nothing was pushed",
             missing.join(", ")
         )
     }
@@ -316,8 +332,10 @@ pub async fn adopt_on_custodian(
     for account in registry.accounts.iter().filter(|account| selection.selects(account)) {
         if let Some(holder) = &account.holder {
             if holder.device == device {
-                pass.outcomes
-                    .push(already_held(credentials_config, vault, account, &mut pass.skip).await?);
+                pass.outcomes.push(
+                    already_held(credentials_config, vault, client, account, &mut pass.skip)
+                        .await?,
+                );
             } else if account.status != AccountStatus::Retired {
                 pass.outcomes.push(AdoptionOutcome::refused(
                     account,
@@ -570,16 +588,17 @@ pub async fn adopt_on_custodian(
             Adoption::Adopted(held) => held,
             // Another process held it between the checks and now.
             Adoption::AlreadyHeld(current) => {
-                pass.outcomes
-                    .push(already_held(credentials_config, vault, &current, &mut pass.skip).await?);
+                pass.outcomes.push(
+                    already_held(credentials_config, vault, client, &current, &mut pass.skip)
+                        .await?,
+                );
                 continue;
             }
         };
-        let holder = held.holder.clone().expect("adoption writes a holder record");
-        let tombstone = cli_custody::write_tombstone(vault, &held, holder)?;
+        let tombstone = record_adopted(credentials_config, vault, client, &held).await?;
         let mut message = format!(
             "held by the LLM proxy on this host (device {device}); the vault object {tombstone} \
-             is a holder tombstone"
+             is the account's entry, with no secret"
         );
         if candidate.sealed_copy {
             message.push_str(", replacing the copy sealed for every device");
@@ -603,6 +622,7 @@ pub async fn adopt_on_custodian(
 async fn already_held(
     credentials_config: &CredentialsConfig,
     vault: &mut Vault,
+    client: &VaultSyncClient,
     account: &Account,
     skip: &mut BTreeMap<(String, String), String>,
 ) -> Result<AdoptionOutcome> {
@@ -628,16 +648,60 @@ async fn already_held(
         );
         return Ok(outcome);
     }
-    let id = vault_bridge::registry_object_id(&account.name, &account.agent);
     if vault_bridge::has_sealed_copy(vault, &account.name, &account.agent) {
-        cli_custody::write_tombstone(vault, account, holder)?;
+        let id = record_adopted(credentials_config, vault, client, account).await?;
         outcome.notes.push(SEALED_COPY_REPLACED.to_string());
         outcome.tombstone = Some(id);
-        outcome.message = "already held here; its copy sealed for every device is now a holder \
-                           tombstone"
+        outcome.message = "already held here; its copy sealed for every device is now the \
+                           account's entry, with no secret"
             .to_string();
     }
     Ok(outcome)
+}
+
+/// Record the login `held` adopted on this custodian as a credential of the
+/// account of its identity, with `serves = "llm-proxy"` and `minted_by =
+/// "adoption"`, and the account entry derived from it (decisions Q80, Q92:
+/// what adoption writes is a credential entry, no longer today's holder
+/// tombstone). The account entry replaces a copy sealed for every device;
+/// it is uploaded by the push, the credential entry at once (a claim, Q69).
+///
+/// When the vault cannot record it (the publish withholds it, naming why),
+/// the older release's holder tombstone is written instead, so that a copy
+/// sealed for every device never stays on the relay. Returns the account
+/// object id.
+async fn record_adopted(
+    credentials_config: &CredentialsConfig,
+    vault: &mut Vault,
+    client: &VaultSyncClient,
+    held: &Account,
+) -> Result<String> {
+    let id = vault_bridge::registry_object_id(&held.name, &held.agent);
+    let report = crate::credentials::vault_accounts::publish(
+        vault,
+        credentials_config,
+        None,
+        &|account: &Account| account.name == held.name && account.agent == held.agent,
+        crate::credentials::vault_accounts::PublishOptions {
+            relay: Some(client),
+            explicit_claims: false,
+            minted_by: Some(ah_credentials::vault_account::MintedBy::Adoption),
+        },
+    )
+    .await
+    .context("record the adopted login in the vault")?;
+    let recorded = vault_bridge::open_payload(vault, &id)
+        .ok()
+        .flatten()
+        .is_some_and(|entry| entry.tombstone && entry.entry.is_some());
+    if !recorded {
+        let holder = held.holder.clone().expect("adoption writes a holder record");
+        cli_custody::write_tombstone(vault, held, holder)?;
+        for warning in report.warnings {
+            tracing::warn!("{warning}");
+        }
+    }
+    Ok(id)
 }
 
 /// Every refused adoption is left alone by the reconcile too, which would
@@ -765,6 +829,33 @@ pub async fn verify_adopted(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_credentials::AgentSoftware;
+
+    /// `--account <agent>:<name>/<credential>` (Q89) selects the account
+    /// when the credential this device holds of it is the one named.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn account_selection_takes_a_credential_selector() {
+        let mut work = Account::new("work".into(), AgentSoftware::Codex);
+        work.credentials = vec![ah_credentials::vault_account::LocalCredential {
+            id: "c-0123456789ab".into(),
+            label: "laptop".into(),
+            key_path: Some("keys/work/codex.json".into()),
+            ..Default::default()
+        }];
+        for value in [
+            "codex:work/laptop",
+            "codex:work/c-0123456789ab",
+            "work/laptop",
+        ] {
+            let selection = AccountSelection::parse(&[value.to_string()]).unwrap();
+            assert!(selection.selects(&work), "{value}");
+        }
+        let other = AccountSelection::parse(&["codex:work/desk".to_string()]).unwrap();
+        assert!(!other.selects(&work));
+        assert!(other.ensure_all_match(std::slice::from_ref(&work)).is_err());
+        assert!(AccountSelection::parse(&["codex:work/".to_string()]).is_err());
+    }
 
     #[test]
     #[serial_test::parallel(env)]

@@ -17,7 +17,7 @@
 //! | descriptive (`aliases`) | the later `descriptive_updated_at` wins, then the lower device id |
 //! | identity | set once: `claims` > `asserted` > `unknown`; two different `claims` values keep the recorded one (a mismatch the caller reports) |
 //! | account entry: derived (`credential`, compatibility `holder`, `primary_credential`) | from the version with the higher revision (a tie: the received one); recomputed by the next writer |
-//! | credential entry: custody (`holder`) | a successor wins (the version whose holder is the other's handover target, or whose `handover_from` is the other's holder); for one holder `held` beats `handover-pending`; else the earlier `since`, then the lower device id |
+//! | credential entry: custody (`holder`) | a successor wins (the version whose holder is the other's handover target, or whose `handover_from` is the other's holder); for one holder `held` beats `handover-pending`; else the earlier `since`, then the lower device id; a device's first claim refused by the relay yields to the claim the relay holds ([`first_claim_yields`]) |
 //! | credential entry: fixed fields | from the recorded version |
 //!
 //! An envelope **without `entry`** is the write of an older release: it is
@@ -431,6 +431,42 @@ pub fn merge_credential_entries(
     }
 }
 
+/// Whether `incoming`, this device's (`device`) first write of a claim of a
+/// login that exists before this design (`minted_by` `migration` or
+/// `adoption`, the id derived from the token family), yields to `recorded`,
+/// the version the relay already holds when it refused the claim with
+/// `409` (decision Q69's compare-and-set).
+///
+/// Two devices claiming one family write one object, so the relay orders
+/// them: the claim that reached it first is the earlier claim of Q71. The
+/// custody rule of [`custody_winner`] compares `since`, which two devices
+/// stamp with their own clocks; applied here, a later claimer whose clock
+/// runs behind would take custody from a device that the relay already
+/// confirmed as holder and that may have refreshed the login since (its
+/// refresh spends the other's token). The custody rule stays for every
+/// other conflict: a handover's successor, two versions of one holder's
+/// custody, and a re-assertion of custody recorded earlier (its `since` is
+/// the recorded one, and its write is not a first revision of a claim).
+pub fn first_claim_yields(
+    recorded: &CredentialEntry,
+    incoming: &CredentialEntry,
+    device: &str,
+) -> bool {
+    let first_claim = incoming.entry.revision <= 1
+        && incoming.entry.state == EntryState::Active
+        && matches!(
+            incoming.credential.minted_by,
+            super::entry::MintedBy::Migration | super::entry::MintedBy::Adoption
+        )
+        && incoming.credential.minted_on == device
+        && incoming.holder.as_ref().is_some_and(|holder| holder.device == device);
+    let held_elsewhere = recorded.account.created == incoming.account.created
+        && recorded.holder.as_ref().is_some_and(|holder| {
+            holder.device != device && holder.handover_from.as_deref() != Some(device)
+        });
+    first_claim && held_elsewhere
+}
+
 /// Which of two versions of one status object a reader keeps: of one
 /// custody, the higher `sequence` (it never goes back); of two custodies,
 /// the later report. `true` when `incoming` is to be installed.
@@ -814,5 +850,58 @@ mod tests {
         let merged = merge_credential_entries(&old, &retired, &stamp("dev-x"));
         assert_eq!(merged.entry.state, EntryState::Retired);
         assert_eq!(merged.credential.label, "proxy-host");
+    }
+
+    /// Q69: two devices' first claims of one family are ordered by the
+    /// relay, never by their clocks. B's claim, refused with `409` against
+    /// A's, yields even when B's clock stamped an earlier `since`; the
+    /// custody rule still decides every other conflict.
+    #[test]
+    fn a_first_claim_refused_by_the_relay_yields_whatever_the_clocks_say() {
+        let _log = TestLog::new("vault_merge_first_claim_yields");
+        let claim = |device: &str, since: u32| {
+            let mut entry = credential(1, holder(device, since));
+            entry.credential.minted_on = device.into();
+            entry.credential.minted_at = at(since);
+            entry
+        };
+        // A's claim reached the relay first; B's clock runs ten minutes
+        // behind, so its claim carries the earlier `since`.
+        let on_relay = claim("dev-a", 20);
+        let b_claim = claim("dev-b", 10);
+        assert!(first_claim_yields(&on_relay, &b_claim, "dev-b"));
+        // The custody rule alone would have handed it to B.
+        let by_clock = merge_credential_entries(&on_relay, &b_claim, &stamp("dev-b"));
+        assert_eq!(by_clock.holder.unwrap().device, "dev-b");
+        // An adoption's first claim yields too.
+        let mut adopted = claim("dev-b", 10);
+        adopted.credential.minted_by = MintedBy::Adoption;
+        assert!(first_claim_yields(&on_relay, &adopted, "dev-b"));
+
+        // Not a first claim of this device: the custody rule decides.
+        // A later revision (a re-assertion of recorded custody).
+        let mut reasserted = claim("dev-b", 10);
+        reasserted.entry.revision = 3;
+        assert!(!first_claim_yields(&on_relay, &reasserted, "dev-b"));
+        // A sign-in's credential (a random id, never contested).
+        let mut signed_in = claim("dev-b", 10);
+        signed_in.credential.minted_by = MintedBy::SignIn;
+        assert!(!first_claim_yields(&on_relay, &signed_in, "dev-b"));
+        // Another device's write merged here.
+        assert!(!first_claim_yields(&on_relay, &b_claim, "dev-c"));
+        // The relay's version is this device's own custody, or a handover
+        // from this device: not another device's claim.
+        assert!(!first_claim_yields(&claim("dev-b", 5), &b_claim, "dev-b"));
+        let mut successor = claim("dev-a", 20);
+        successor.holder.as_mut().unwrap().handover_from = Some("dev-b".into());
+        assert!(!first_claim_yields(&successor, &b_claim, "dev-b"));
+        // A retired claim of this device is a lifecycle write, not a claim.
+        let mut retired = claim("dev-b", 10);
+        retired.entry.state = EntryState::Retired;
+        assert!(!first_claim_yields(&on_relay, &retired, "dev-b"));
+        // Another generation of the account: the generation rule decides.
+        let mut other_generation = claim("dev-b", 10);
+        other_generation.account.created = at(3);
+        assert!(!first_claim_yields(&on_relay, &other_generation, "dev-b"));
     }
 }

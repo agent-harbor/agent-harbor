@@ -2,8 +2,10 @@
 
 # Vault Accounts and Their Credentials: Operations
 
-> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2); not yet implemented
-> except the credential selector's parsing and the listing of Q90.
+> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2). Implemented (phase 2,
+> 2026-10-27): Q85 except the daemon's unattended trigger (the configuration
+> and the decision are implemented), Q89, and the CLI additions of Q90; Q86
+> is not yet implemented.
 > Part of [Vault-Account-Credentials.md](Vault-Account-Credentials.md), whose
 > terms and objects it uses: minting a credential in an existing account
 > (Q85), selection and limits per account (Q86), retire and remove at both

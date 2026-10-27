@@ -9,6 +9,7 @@ pub mod amp;
 pub mod cdp_consent;
 pub mod commands;
 pub mod custody;
+pub mod device_code;
 pub mod device_enrollment;
 pub mod email_forwarding;
 pub mod email_forwarding_agent;

@@ -360,6 +360,54 @@ pub fn new_credential_id() -> String {
     format!("c-{}", hex::encode(bytes))
 }
 
+/// The domain separator of [`claim_credential_id`].
+const CLAIM_ID_DOMAIN: &str = "ah-credential-claim/v1";
+
+/// The id of the credential a **claim** records for a login that already
+/// exists (decisions Q69 and Q92: the automatic claim of a device's first
+/// sync, an adoption, the claim of a copy sealed before Q59): `c-` and the
+/// first 12 hex digits of `SHA-256(domain \n name \n agent \n created \n
+/// family_sha256)`.
+///
+/// A claim is a statement about one **token family**, so two devices that
+/// claim the same family (the same login, materialized on both from a
+/// sealed copy, or copied by hand) write the **same** credential entry. The
+/// relay then orders the two writes: the first claim is stored at version 1
+/// and the second is refused with `409`, which is the compare-and-set of
+/// Q69 ("every claim is written against the object version it read"). With
+/// two random ids both claims would be stored and the family would have two
+/// holders.
+///
+/// The id has the shape of a random one ([`is_credential_id`]) and reveals
+/// nothing the entry does not already carry (`family_sha256` is in it). It
+/// is never reused: a second claim of a family the account already records
+/// is refused (`refresh_token_shared`), and another generation of the
+/// account (`created`) gives another id. A login whose refresh token is not
+/// known (`family_sha256` empty) gets a random id ([`new_credential_id`]).
+pub fn claim_credential_id(
+    name: &str,
+    agent: AgentSoftware,
+    created: DateTime<Utc>,
+    family_sha256: &str,
+) -> String {
+    use sha2::Digest as _;
+    if family_sha256.is_empty() {
+        return new_credential_id();
+    }
+    let mut hasher = sha2::Sha256::new();
+    for part in [
+        CLAIM_ID_DOMAIN,
+        name,
+        agent.cli_arg(),
+        &created.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        family_sha256,
+    ] {
+        hasher.update(part.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("c-{}", &hex::encode(hasher.finalize())[..12])
+}
+
 fn sanitize(text: &str) -> String {
     text.chars()
         .map(|c| match c {
@@ -604,6 +652,40 @@ mod tests {
         assert_ne!(id, new_credential_id());
         assert!(!is_credential_id("c-XYZ"));
         assert!(!is_credential_id("c-3f9a1c2b7d1"));
+    }
+
+    /// Two claims of one token family name one credential entry, so the
+    /// relay's compare-and-set orders them (Q69); another family, account
+    /// or generation names another; an unknown family gets a random id.
+    #[test]
+    fn claims_of_one_family_name_one_credential() {
+        let _log = TestLog::new("vault_entry_claim_ids");
+        let created = credential_entry().account.created;
+        let id = claim_credential_id("work-a", AgentSoftware::Codex, created, &"ab".repeat(32));
+        assert!(is_credential_id(&id), "{id}");
+        assert_eq!(
+            id,
+            claim_credential_id("work-a", AgentSoftware::Codex, created, &"ab".repeat(32))
+        );
+        for other in [
+            claim_credential_id("work-a", AgentSoftware::Codex, created, &"cd".repeat(32)),
+            claim_credential_id("work-b", AgentSoftware::Codex, created, &"ab".repeat(32)),
+            claim_credential_id("work-a", AgentSoftware::Grok, created, &"ab".repeat(32)),
+            claim_credential_id(
+                "work-a",
+                AgentSoftware::Codex,
+                created + chrono::Duration::seconds(1),
+                &"ab".repeat(32),
+            ),
+        ] {
+            assert_ne!(id, other);
+        }
+        let unknown = claim_credential_id("work-a", AgentSoftware::Codex, created, "");
+        assert!(is_credential_id(&unknown));
+        assert_ne!(
+            unknown,
+            claim_credential_id("work-a", AgentSoftware::Codex, created, "")
+        );
     }
 
     #[test]
