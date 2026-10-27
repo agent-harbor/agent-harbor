@@ -1637,7 +1637,6 @@ fn wait_for_webdriver_endpoint(endpoint: &str, timeout: Duration) -> Result<()> 
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn desktop_session_artifacts_dir(session_id: &str) -> PathBuf {
     std::env::temp_dir().join("ah-desktop-artifacts").join(session_id)
 }

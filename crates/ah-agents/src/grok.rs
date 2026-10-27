@@ -1484,6 +1484,7 @@ exit 0
     }
 
     /// The tree under `dir` as sorted `(relative path, content)` pairs.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn tree_snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
         fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
             let Ok(entries) = std::fs::read_dir(dir) else {

@@ -61,9 +61,10 @@ impl UiaSnapshotSource {
     /// A reader on a COM multithreaded apartment.
     pub fn new() -> anyhow::Result<Self> {
         // SAFETY: plain COM initialisation and instantiation; `S_FALSE`
-        // (already initialised) is success.
+        // (already initialised) is success. (`windows` 0.52 already answers a
+        // `Result` here.)
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            CoInitializeEx(None, COINIT_MULTITHREADED)?;
             let automation: IUIAutomation =
                 CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
             let walker = automation.ControlViewWalker()?;

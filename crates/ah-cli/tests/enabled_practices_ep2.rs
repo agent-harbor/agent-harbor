@@ -93,16 +93,19 @@ impl Drop for TestLog {
 // ---------------------------------------------------------------------------
 
 /// The committed fixture Extensions.
+#[cfg(unix)]
 fn fixture_extensions_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/enabled-practices-ep2/extensions")
 }
 
 /// The committed golden files.
+#[cfg(unix)]
 fn golden_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/enabled-practices-ep2")
 }
 
 /// Load a fixture Extension (or any Extension directory) for assembly.
+#[cfg(unix)]
 fn load(dir: &Path, options: &[(&str, &str)]) -> AssemblyExtension {
     let overrides: BTreeMap<String, String> =
         options.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
@@ -170,12 +173,14 @@ impl LaunchFixture {
         }
     }
 
+    #[cfg(unix)]
     fn store(&self) -> PathBuf {
         self.home.join("extensions")
     }
 
     /// Install a committed fixture Extension into the store, as
     /// `ah extensions add` leaves it.
+    #[cfg(unix)]
     fn install_fixture(&self, name: &str) -> PathBuf {
         let target = self.store().join(name);
         copy_tree(&fixture_extensions_dir().join(name), &target);
@@ -234,6 +239,7 @@ impl LaunchFixture {
     }
 }
 
+#[cfg(unix)]
 fn copy_tree(from: &Path, to: &Path) {
     fs::create_dir_all(to).expect("create the copy");
     for entry in fs::read_dir(from).expect("read the source tree") {

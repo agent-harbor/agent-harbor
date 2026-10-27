@@ -49,6 +49,7 @@ pub const CDHASH_LEN: usize = 20;
 
 /// Upper bound on the record's size. A valid record is a few hundred bytes;
 /// the bound keeps a hostile file from being read whole.
+#[cfg(unix)]
 const MAX_RECORD_BYTES: u64 = 4096;
 
 /// The identity of the CLI built from the same revision as this daemon.
@@ -269,6 +270,7 @@ pub fn attest_unsigned_peer(
 /// root-owned daemon (or by the executable's owner while the daemon runs as
 /// someone else) would let that user widen trust it could not otherwise
 /// widen, so it is refused.
+#[cfg(unix)]
 fn record_owner_is_trusted(record_owner: u32, daemon_euid: u32, daemon_owner: u32) -> bool {
     record_owner == 0 || (record_owner == daemon_euid && record_owner == daemon_owner)
 }

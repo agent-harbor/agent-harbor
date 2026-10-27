@@ -1143,6 +1143,7 @@ fn write_amp_secrets(host: &Host, secrets: &Value) -> PathBuf {
     let path = host.home.join(".local/share/amp/secrets.json");
     std::fs::create_dir_all(path.parent().expect("parent")).expect("amp dir");
     std::fs::write(&path, serde_json::to_vec_pretty(secrets).expect("json")).expect("secrets");
+    #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
@@ -1942,6 +1943,7 @@ async fn an_agy_login_pushed_from_a_device_is_served_by_the_proxy_host() {
 /// Write a Goose configured for its `chatgpt_codex` provider into `host`'s
 /// home (`config.yaml` and the provider's `tokens.json`, as Goose 1.50.1
 /// writes them); the `tokens.json` path.
+#[cfg(unix)]
 fn write_goose_chatgpt_login(host: &Host, refresh: &str) -> PathBuf {
     let config = host.home.join(".config/goose");
     std::fs::create_dir_all(config.join("chatgpt_codex")).expect("goose dir");

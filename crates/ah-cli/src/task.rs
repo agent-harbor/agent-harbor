@@ -2243,15 +2243,10 @@ impl TaskCreateArgs {
         primaries.contains(branch)
     }
 
-    /// Ensure the working tree is clean before creating a metadata commit.
-    ///
-    /// The task-file case used to be exempt: those commits were path-limited to
-    /// the file being written, so a user's own changes were left alone. Only
-    /// metadata-only commits remain, and they are NOT path-limited, so the
-    /// guard now applies whenever one is going to be made — including under an
-    /// explicitly dirty starting point, which previously skipped it.
+    /// Default task creation requires a clean tree. Explicit dirty captures
+    /// preserve user staging through the index-safe metadata-only commit.
     fn should_require_clean_working_tree(&self, create_metadata_commits: bool) -> bool {
-        create_metadata_commits
+        create_metadata_commits && self.starting_point != Some(StartingPointMode::Dirty)
     }
 
     /// Ensure working tree is clean before creating commits or task files.
@@ -3121,7 +3116,7 @@ impl TaskCreateArgs {
 
         let message = self.build_metadata_commit_message(repo, branch_name);
         let status = Command::new("git")
-            .args(["commit", "--allow-empty", "-m", &message])
+            .args(["commit", "--allow-empty", "--only", "-m", &message])
             .current_dir(repo.root())
             .status()
             .context("Failed to spawn git commit for metadata-only commit")?;
@@ -7401,26 +7396,18 @@ exit {}
         Ok(())
     }
 
-    /// Verifies the clean-tree guard now follows the metadata-commit flag alone.
-    ///
-    /// This replaces a test of the task-file exemption: those commits were
-    /// path-limited to the file being written, so an explicitly dirty starting
-    /// point was allowed to keep the user's own changes unstaged. Only
-    /// metadata-only commits remain and they are not path-limited, so the
-    /// exemption went with the files — a dirty starting point no longer skips
-    /// the guard, which is a deliberate tightening and the reason this test
-    /// asserts the opposite of what it used to.
+    /// Explicit dirty captures preserve staging while default task creation
+    /// continues to require a clean tree when metadata commits are enabled.
     #[test]
     #[serial_test::parallel(env)]
-    fn test_clean_tree_guard_follows_metadata_commit_flag() {
+    fn test_clean_tree_guard_preserves_explicit_dirty_metadata_mode() {
         let dirty_args = TaskCreateArgs {
             starting_point: Some(StartingPointMode::Dirty),
             ..base_task_args()
         };
         assert!(
-            dirty_args.should_require_clean_working_tree(true),
-            "metadata-only commits are not path-limited, so even an explicit dirty \
-             starting point must require a clean tree"
+            !dirty_args.should_require_clean_working_tree(true),
+            "explicit dirty captures preserve staging through index-safe metadata commits"
         );
         assert!(
             !dirty_args.should_require_clean_working_tree(false),

@@ -112,7 +112,6 @@ fn main() -> std::process::ExitCode {
 /// initialization failure, and an MCP server's stderr is the channel its
 /// client surfaces to whoever launched it — the only party that can fix a
 /// missing socket.
-#[cfg(unix)]
 #[allow(clippy::disallowed_methods)] // operator-facing startup failure (see Logging-Guidelines)
 fn refuse(reason: &str) -> std::process::ExitCode {
     eprintln!("ah safety permission-prompt relay: {reason}");
@@ -125,9 +124,8 @@ fn main() -> std::process::ExitCode {
     // A Windows headless surface needs a named pipe and is not in this
     // initiative's scope (`specs/Agent-Safety-Prompts.md`: Windows has no
     // milestone, and S5 covers macOS).
-    eprintln!(
-        "ah safety permission-prompt relay: the host-side safety-prompt gate is reached over a \
-         Unix socket, which this platform does not provide"
-    );
-    std::process::ExitCode::from(2)
+    refuse(
+        "the host-side safety-prompt gate is reached over a Unix socket, which this platform \
+         does not provide",
+    )
 }

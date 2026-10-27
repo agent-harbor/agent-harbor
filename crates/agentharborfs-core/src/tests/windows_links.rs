@@ -1142,3 +1142,27 @@ mod lower_layer_links {
         assert!(!core.branch_path_crosses_link(branch, p("/tdir/inner.txt")));
     }
 }
+
+#[test]
+fn nt_prefixed_unicode_absolute_directory_target_is_followed() {
+    let s = Session::new();
+    let target = s.ws("é€-target");
+    s.core.mkdir(&s.pid, &target, 0o755).unwrap();
+    let file = s.create(&target.join("inner.txt")).unwrap();
+    std::fs::write(file, "UNICODE").unwrap();
+    let nt = format!(r"\??\{}", target.display());
+    s.core
+        .create_link(&s.pid, &s.ws("l_unicode"), &nt, LinkKind::DirectorySymlink, false)
+        .unwrap();
+    assert_eq!(s.read(&s.ws("l_unicode").join("inner.txt")).unwrap(), "UNICODE");
+}
+
+#[test]
+fn an_unknown_unicode_nt_namespace_is_preserved_without_slicing_utf8() {
+    for prefix in [r"\??\", r"\\?\"] {
+        assert_eq!(
+            FsCore::link_target_host_spelling(&format!("{prefix}é€")),
+            String::from(r"\\?\é€")
+        );
+    }
+}

@@ -1364,6 +1364,7 @@ async fn non_idempotent_exec_dispatch_crash_reports_outcome_unknown() {
 
 /// A fenced `ExecuteOperation` for `command_id` running `content` as a
 /// script in `cwd`.
+#[cfg(unix)]
 fn fenced_execute_operation(
     command_id: &str,
     shard: &str,
@@ -1402,6 +1403,7 @@ fn fenced_execute_operation(
 }
 
 /// How many times a program recorded a run in `marker` (one line per run).
+#[cfg(unix)]
 fn runs_in(marker: &std::path::Path) -> usize {
     std::fs::read_to_string(marker).map(|text| text.lines().count()).unwrap_or(0)
 }
