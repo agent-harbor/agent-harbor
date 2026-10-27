@@ -1655,10 +1655,12 @@ async fn e2e_al27_proxy_records_a_claude_limit_reset_from_the_usage_body_and_cla
 // ---------------------------------------------------------------------------
 
 /// The invented credential of the drained-launch account.
+#[cfg(unix)]
 const CREDENTIAL_WORK_DRAIN: &str = "invented-oauth-credential-work-drain";
 
 /// The exit code the stand-in agent ends with: the launch must report it as
 /// its own whatever the recorder does.
+#[cfg(unix)]
 const STAND_IN_EXIT_CODE: i32 = 7;
 
 /// The stand-in agent of the drained-launch test: one inference request to
@@ -1667,6 +1669,7 @@ const STAND_IN_EXIT_CODE: i32 = 7;
 /// `NODE_EXTRA_CA_CERTS`), then it writes the response's status line to
 /// `argv[1]` and exits at once with [`STAND_IN_EXIT_CODE`] — the shape of an
 /// operator's one-prompt `--non-interactive` session.
+#[cfg(unix)]
 const STAND_IN_AGENT_PY: &str = r#"
 import json, os, socket, ssl, sys, urllib.parse
 marker, token, code = sys.argv[1], sys.argv[2], int(sys.argv[3])
@@ -1704,6 +1707,7 @@ sys.exit(code)
 
 /// One real `llm-api-proxy raw-tls-mitm-launch` of the stand-in agent, with
 /// the limit recorder configured as `ah agent start` configures it (AL2b).
+#[cfg(unix)]
 struct DrainedLaunch {
     child: tokio::process::Child,
     /// Where the stand-in writes the status line of its one response, the
@@ -1711,6 +1715,7 @@ struct DrainedLaunch {
     marker: PathBuf,
 }
 
+#[cfg(unix)]
 impl DrainedLaunch {
     fn start(dir: &Path, provider_url: &str, database: &Path) -> Self {
         Self::start_with(
@@ -1811,8 +1816,10 @@ impl DrainedLaunch {
 /// Hold the daemon database's write lock (`BEGIN EXCLUSIVE`) until dropped
 /// or [`WriteLock::release`]d: the recorder's write then waits on
 /// `busy_timeout`, deterministically, for as long as the test chooses.
+#[cfg(unix)]
 struct WriteLock(Option<sqlx::SqliteConnection>);
 
+#[cfg(unix)]
 impl WriteLock {
     async fn take(database: &Path) -> Self {
         use sqlx::Connection as _;
@@ -1961,6 +1968,7 @@ async fn raw_mitm_launch_drains_the_last_limit_write_before_it_exits() {
 // ---------------------------------------------------------------------------
 
 /// The invented credential of the ingest account.
+#[cfg(unix)]
 const CREDENTIAL_WORK_INGEST: &str = "invented-oauth-credential-work-ingest";
 
 /// The daemon's own device id in the ingest test: the device a session

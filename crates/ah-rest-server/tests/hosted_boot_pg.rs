@@ -3,6 +3,9 @@
 
 // Direct DDL matches the access_point_rls_runtime_pg / m0b test convention.
 #![allow(clippy::disallowed_methods)]
+// The hosted-operation scenarios (and the executor and gateway fixtures only
+// they use) are Unix-only, so off Unix those fixtures are compiled but unused.
+#![cfg_attr(not(unix), allow(dead_code))]
 
 //! The REAL `ah-rest-server` hosted surface serves the DB-backed
 //! `ah_platform_api::platform_router` over a forced-RLS PostgreSQL request pool,

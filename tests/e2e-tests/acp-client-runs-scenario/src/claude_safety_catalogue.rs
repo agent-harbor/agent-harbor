@@ -1392,6 +1392,10 @@ mod tests {
                     row.id
                 );
                 if let Verdict::VetoAllows { stub, argv } = &form.verdict {
+                    // The harness (and its stub list) is Unix-only.
+                    #[cfg(not(unix))]
+                    let _ = stub;
+                    #[cfg(unix)]
                     assert!(
                         ah_safety_harness::STUBBED_COMMANDS.contains(stub),
                         "{}: the allow-form names `{stub}`, which layer 4 does not stub",

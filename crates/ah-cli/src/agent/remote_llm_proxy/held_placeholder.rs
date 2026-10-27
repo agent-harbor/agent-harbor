@@ -385,7 +385,9 @@ fn write_goose_placeholder_home(
         )
     })?;
     let bytes = serde_json::to_vec_pretty(&tokens).context("serialise the placeholder login")?;
+    #[cfg(unix)]
     let home = command_env(prepared, "HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+    #[cfg(unix)]
     let xdg = |name: &str, default: &str| {
         command_env(prepared, name)
             .filter(|value| !value.is_empty())
@@ -585,6 +587,7 @@ fn write_agy_placeholder_home(
 /// Gemini CLI's cached Google account (`google_accounts.json`): the
 /// device's own login's e-mail, which a session on the proxy's login must
 /// not inherit.
+#[cfg(unix)]
 const GEMINI_ACCOUNTS_FILE: &str = "google_accounts.json";
 
 /// Gemini CLI's settings file in `.gemini`.

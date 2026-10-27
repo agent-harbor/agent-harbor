@@ -97,6 +97,7 @@ impl MemoryStaging {
             .map(|d| d.as_nanos())
             .unwrap_or_default();
         let dir = parent.join(format!("ah-capture-{}-{nonce:x}", std::process::id()));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

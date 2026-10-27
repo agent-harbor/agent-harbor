@@ -130,6 +130,7 @@ fn tree() -> (Tree, RemovalPolicy) {
     ] {
         fs::create_dir_all(directory).expect("create directory");
     }
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&home, workspace.join("link-to-home")).expect("home link");
     let policy = RemovalPolicy::for_workspace(&workspace)
         .with_writable_root(&scratch)
@@ -616,15 +617,6 @@ fn both_sides_read_one_find_argument_language() {
             Verdict::Deny(home.clone()),
         ),
         find(
-            "-L dereferences the start points named on the command line",
-            &["find", "-L", "link-to-home", "-delete"],
-            workspace,
-            true,
-            &["link-to-home"],
-            true,
-            Verdict::Deny(home.clone()),
-        ),
-        find(
             "an -exec through a wrapper is still an -exec rm",
             &["find", &home, "-exec", "env", "rm", "-rf", "{}", ";"],
             workspace,
@@ -697,8 +689,23 @@ fn both_sides_read_one_find_argument_language() {
         follows_links: false,
         verdict: Verdict::Deny(home.clone()),
     });
+    // The link `tree()` makes for this row exists on Unix only (Windows
+    // creates symlinks only with a privilege).
+    #[cfg(unix)]
+    rows.push(find(
+        "-L dereferences the start points named on the command line",
+        &["find", "-L", "link-to-home", "-delete"],
+        workspace,
+        true,
+        &["link-to-home"],
+        true,
+        Verdict::Deny(home.clone()),
+    ));
 
-    assert!(rows.len() >= 14, "the table must not quietly shrink");
+    assert!(
+        rows.len() >= if cfg!(unix) { 14 } else { 13 },
+        "the table must not quietly shrink"
+    );
     for row in &rows {
         let argv: Vec<Vec<u8>> = bytes(&row.argv);
 

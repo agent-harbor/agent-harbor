@@ -1768,6 +1768,7 @@ mod tests {
 
     // ---- The systemd credential (decision Q62) -----------------------------
 
+    #[cfg(unix)]
     use ah_proxy_ca_custody::SystemdCredential;
 
     /// A credentials directory as the service manager leaves it for a
@@ -1786,9 +1787,11 @@ mod tests {
     }
 
     /// A store every call of which fails: consulting it fails the load.
+    #[cfg(unix)]
     #[derive(Debug)]
     struct FailingStore;
 
+    #[cfg(unix)]
     impl CaKeyStore for FailingStore {
         fn store_name(&self) -> &'static str {
             "the failing test store"
@@ -1810,6 +1813,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl FailingStore {
         fn failure(&self) -> CaKeyStoreError {
             CaKeyStoreError::Failed {

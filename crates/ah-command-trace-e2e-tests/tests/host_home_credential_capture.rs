@@ -20,6 +20,11 @@
 //!   backend, so no real provider is reached; it does not turn capture on.
 //! - Credentials are fake, and HOME (`HOME` and `_AH_TEST_HOME`) and `AH_HOME`
 //!   are temporary directories.
+//!
+//! Unix only: every scenario here is a Unix test (the launcher's PTY and the
+//! command-trace shim), so off Unix the file has no tests and is compiled out.
+
+#![cfg(unix)]
 
 #[path = "support/capture_ahr.rs"]
 mod capture_ahr;

@@ -107,6 +107,7 @@ const MIRRORED_HOME_FILE: &str = "mirrored-home";
 /// How often a launch holding an agy projection home refreshes its keyring
 /// markers, well inside agy's one-hour window
 /// ([`ah_agents::antigravity::AGY_KEYRING_UNAVAILABLE_MARKER_TTL`]).
+#[cfg(unix)]
 const AGY_MARKER_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// The `HOME` agy runs with for the projection home `projection_home`.
@@ -269,6 +270,7 @@ pub(super) async fn mirror_host_home_for_agy(
 /// process lives and the home exists, so a session longer than agy's
 /// one-hour window does not go back to the OS keyring (where a refresh would
 /// be saved into the caller's own agy login).
+#[cfg(unix)]
 fn spawn_agy_marker_refresh(projection_home: PathBuf) {
     static REFRESHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
     let Ok(mut refreshed) = REFRESHED.lock() else {
