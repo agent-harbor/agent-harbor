@@ -1283,6 +1283,11 @@ fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
         AgentType::Cursor => {
             anyhow::bail!("Cursor session writing/resume is not supported")
         }
+        // No Muse session writer and no `ah muse` launcher yet (Muse campaign
+        // M4/M5).
+        AgentType::Muse => {
+            anyhow::bail!("Muse session writing/resume is not supported yet")
+        }
         AgentType::CopilotChat => {
             anyhow::bail!("VS Code Copilot Chat session writing/resume is not supported")
         }
@@ -1441,7 +1446,10 @@ fn rest_provider_credential_transport(
         | AgentSoftware::Goose
         | AgentSoftware::Qwen
         | AgentSoftware::Grok => RestProviderCredentialTransport::EnvironmentComplete,
-        AgentSoftware::CursorCli
+        // Muse has no launcher yet (Muse campaign M4), so no environment
+        // contract exists to rely on; keep the argv handoff until it does.
+        AgentSoftware::Muse
+        | AgentSoftware::CursorCli
         | AgentSoftware::Cursor
         | AgentSoftware::AntiGravity
         | AgentSoftware::Antigravity
@@ -12978,6 +12986,7 @@ mod tests {
         assert_eq!(
             compatibility,
             HashSet::from([
+                AgentSoftware::Muse,
                 AgentSoftware::CursorCli,
                 AgentSoftware::Cursor,
                 AgentSoftware::AntiGravity,

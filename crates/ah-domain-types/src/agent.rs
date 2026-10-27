@@ -52,6 +52,10 @@ pub enum AgentSoftware {
     Grok,
     /// Sourcegraph Amp Code agent
     Amp,
+    /// Meta Muse Code CLI agent (`muse`): native TUI plus the MSP session host
+    /// (`muse serve`); no ACP endpoint (specs/3rd-Party-Agents/Muse.md).
+    #[cfg_attr(feature = "clap", value(alias = "muse-code"))]
+    Muse,
     /// AntiGravity CLI agent
     #[cfg_attr(feature = "clap", value(name = "agy", alias = "anti-gravity"))]
     AntiGravity,
@@ -216,6 +220,16 @@ const AGENT_SOFTWARE_ALIASES: &[AgentSoftwareAlias] = &[
         match_rule: AgentSoftwareAliasMatch::Normalized,
     },
     AgentSoftwareAlias {
+        alias: "muse",
+        software: AgentSoftware::Muse,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
+        alias: "musecode",
+        software: AgentSoftware::Muse,
+        match_rule: AgentSoftwareAliasMatch::Normalized,
+    },
+    AgentSoftwareAlias {
         alias: "agy",
         software: AgentSoftware::AntiGravity,
         match_rule: AgentSoftwareAliasMatch::Normalized,
@@ -332,6 +346,7 @@ impl AgentSoftware {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
+            AgentSoftware::Muse => "muse",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp",
@@ -390,6 +405,7 @@ impl AgentSoftware {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",         // Amp CLI binary
+            AgentSoftware::Muse => "muse",       // No ACP mode; see supports_acp().
             AgentSoftware::AntiGravity => "agy", // AntiGravity CLI binary
             AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp-client", // Generic ACP client
@@ -416,6 +432,8 @@ impl AgentSoftware {
             AgentSoftware::CursorCli => &[], // Placeholder
             AgentSoftware::Cursor => &[], // Placeholder
             AgentSoftware::Amp => &[],   // Amp uses --execute for non-interactive mode
+            // Muse has no ACP endpoint (MSP over `muse serve` instead).
+            AgentSoftware::Muse => &[],
             // agy has no ACP mode; see supports_acp().
             AgentSoftware::AntiGravity => &[],
             AgentSoftware::Antigravity => &[],
@@ -433,6 +451,10 @@ impl AgentSoftware {
     /// `ah agent start --agent <agent>`. Internal agent types (mock, acp, cloud-*)
     /// do not have launchers.
     pub fn has_direct_launcher(&self) -> bool {
+        // Muse joins this list with its `ah muse` launcher (Muse campaign M4):
+        // the task executor and the REST server launch a direct-launcher
+        // agent as `ah <cli_arg>`, so listing it before the subcommand exists
+        // would turn every Muse task into an unknown-command failure.
         matches!(
             self,
             AgentSoftware::Codex
@@ -452,6 +474,10 @@ impl AgentSoftware {
     }
 
     /// Check if this agent has native ACP (Agent Client Protocol) support.
+    ///
+    /// Muse is absent on purpose: it has no ACP endpoint (its structured
+    /// surface is MSP over `muse serve`); an MSP→ACP bridge is a separate,
+    /// optional decision (Muse campaign M13).
     pub fn supports_acp(&self) -> bool {
         matches!(
             self,
@@ -509,6 +535,7 @@ impl AgentSoftware {
             AgentSoftware::Goose => "goose",
             AgentSoftware::Grok => "grok",
             AgentSoftware::Amp => "amp",
+            AgentSoftware::Muse => "muse",
             AgentSoftware::AntiGravity => "agy",
             AgentSoftware::Antigravity => "antigravity",
             AgentSoftware::Acp => "acp",
@@ -545,6 +572,7 @@ impl AgentSoftware {
             AgentSoftware::Goose => "Goose",
             AgentSoftware::Grok => "Grok Build",
             AgentSoftware::Amp => "Amp Code",
+            AgentSoftware::Muse => "Muse Code",
             AgentSoftware::AntiGravity => "AntiGravity CLI",
             AgentSoftware::Antigravity => "Antigravity",
             AgentSoftware::Acp => "ACP Client",
@@ -575,6 +603,7 @@ impl AgentSoftware {
             | AgentSoftware::Goose
             | AgentSoftware::Grok
             | AgentSoftware::Amp
+            | AgentSoftware::Muse
             | AgentSoftware::AntiGravity
             | AgentSoftware::Antigravity
             | AgentSoftware::Acp
@@ -662,6 +691,10 @@ impl AgentSoftware {
             | AgentSoftware::Acp
             | AgentSoftware::Qwen
             | AgentSoftware::Amp => None,
+            // Meta is not modelled as an upstream provider until the Muse
+            // campaign's M10 (credentials parity), so a Muse account satisfies
+            // no provider restriction.
+            AgentSoftware::Muse => None,
         }
     }
 
@@ -679,6 +712,7 @@ impl AgentSoftware {
             AgentSoftware::Goose,
             AgentSoftware::Grok,
             AgentSoftware::Amp,
+            AgentSoftware::Muse,
             AgentSoftware::AntiGravity,
             AgentSoftware::Antigravity,
             AgentSoftware::Acp,
@@ -691,6 +725,8 @@ impl AgentSoftware {
 
     /// Whether this agent supports session resume (loading previous conversation)
     pub fn supports_resume(&self) -> bool {
+        // Muse resumes by session id (`muse resume <ref>`, `muse exec
+        // --session-id <uuid>`), verified with its offline echo provider.
         matches!(
             self,
             Self::Claude
@@ -698,6 +734,7 @@ impl AgentSoftware {
                 | Self::Opencode
                 | Self::Goose
                 | Self::Grok
+                | Self::Muse
                 | Self::AntiGravity
         )
     }
@@ -894,7 +931,8 @@ impl AgentSoftware {
                 verified_version: "GitHub Copilot CLI 1.0.40",
                 last_verified: "2026-05-20",
             },
-            Self::Amp => CredentialSwitchingCapability {
+            // Muse: no credential path is classified until the campaign's M10.
+            Self::Amp | Self::Muse => CredentialSwitchingCapability {
                 preferred_strategy: CredentialSwitchStrategy::FailClosed,
                 subscription_strategy: CredentialSwitchStrategy::FailClosed,
                 fallback_strategy: None,
@@ -1044,6 +1082,7 @@ impl AgentSoftware {
             | Self::Qwen
             | Self::Grok
             | Self::Amp
+            | Self::Muse
             | AgentSoftware::AntiGravity => ExtraTranslationCapability {
                 skills: ExtraPieceSupport::Unverified,
                 mcp: ExtraPieceSupport::Unverified,
@@ -1197,6 +1236,15 @@ impl AgentSoftware {
         // remote mode `ampcode.com` is session-scoped
         // ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]).
         const AMP: &[ProviderHost] = &[ProviderHost::new(REMOTE_PROXY_AMP_HOST, Prod)];
+        // Muse's `meta` provider serves the catalog and inference on
+        // `api.meta.ai` (specs/3rd-Party-Agents/Muse.md, "API endpoints");
+        // `auth.meta.com` is its login host and is never redirected to a
+        // scripted backend. Production does not connect-redirect Muse until
+        // the campaign's M9, so both are `HermeticTestOnly`.
+        const MUSE: &[ProviderHost] = &[
+            ProviderHost::new("api.meta.ai", TestOnly),
+            ProviderHost::forward_only("auth.meta.com", TestOnly),
+        ];
         // GitHub Copilot CLI's model API (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`
         // § GitHub Copilot CLI, decision Q55), where it presents its GitHub
         // token. In remote mode it is session-scoped
@@ -1235,6 +1283,7 @@ impl AgentSoftware {
             AgentSoftware::Goose => ProviderModel::HostedSubscription { hosts: GOOSE },
             AgentSoftware::Grok => ProviderModel::HostedSubscription { hosts: GROK },
             AgentSoftware::Amp => ProviderModel::HostedSubscription { hosts: AMP },
+            AgentSoftware::Muse => ProviderModel::HostedSubscription { hosts: MUSE },
             AgentSoftware::Copilot => ProviderModel::HostedSubscription { hosts: COPILOT },
             AgentSoftware::AntiGravity => ProviderModel::HostedSubscription { hosts: ANTIGRAVITY },
             AgentSoftware::Antigravity => ProviderModel::HostedSubscription { hosts: ANTIGRAVITY },
@@ -2754,6 +2803,10 @@ mod tests {
             vec!["ampcode.com"]
         );
         assert_eq!(
+            host_names(AgentSoftware::Muse.provider_model().connect_redirect_hosts()),
+            vec!["api.meta.ai", "auth.meta.com"]
+        );
+        assert_eq!(
             host_names(AgentSoftware::Copilot.provider_model().connect_redirect_hosts()),
             vec!["api.githubcopilot.com", "api.openai.com"]
         );
@@ -2853,6 +2906,11 @@ mod tests {
         assert_eq!(
             prod_host_names(&AgentSoftware::Amp.provider_model()),
             vec!["ampcode.com"]
+        );
+        // Muse is not connect-redirected in production until its campaign's M9.
+        assert_eq!(
+            prod_host_names(&AgentSoftware::Muse.provider_model()),
+            Vec::<&str>::new()
         );
         assert_eq!(
             prod_host_names(&AgentSoftware::Copilot.provider_model()),
@@ -3456,6 +3514,89 @@ mod tests {
         );
         assert!(AgentSoftware::all().contains(&AgentSoftware::Grok));
         assert!(AgentSoftware::acp_capable_variants().contains(&AgentSoftware::Grok));
+    }
+
+    /// Muse campaign M3: `AgentSoftware::Muse` answers every helper with the
+    /// value specs/3rd-Party-Agents/Muse.md ("Catalog surfaces") gives for
+    /// this stage. Exhaustive matches make a missing arm a compile error; this
+    /// pins the values.
+    #[test]
+    fn test_muse_agent_software_helpers() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-domain-muse-agent-software-helpers-{}.log",
+            std::process::id()
+        ));
+        std::fs::write(&log_path, "checking Muse AgentSoftware helpers\n")
+            .expect("test log should be written");
+
+        let muse = AgentSoftware::Muse;
+        assert_eq!(muse.cli_arg(), "muse");
+        assert_eq!(muse.to_string(), "muse");
+        assert_eq!(muse.display_name(), "Muse Code");
+        assert_eq!(muse.short_display_name(), "Muse Code");
+        assert_eq!(muse.proxy_agent_type(), "muse");
+        assert_eq!(muse.acp_binary_name(), "muse");
+        assert!(muse.acp_args().is_empty());
+        assert_eq!(muse.to_acp_command_string(), "muse");
+
+        // No ACP endpoint; resume by session id; no session writer/watcher,
+        // hooks or credential flow yet (M5, M7, M10); `ah muse` is M4.
+        assert!(!muse.supports_acp());
+        assert!(!AgentSoftware::acp_capable_variants().contains(&muse));
+        assert!(muse.supports_resume());
+        assert!(!muse.has_direct_launcher());
+        assert!(!muse.supports_credentials());
+        assert!(!AgentSoftware::credential_capable_variants().contains(&muse));
+        assert!(!muse.has_session_writer());
+        assert!(!muse.has_session_watcher());
+        assert!(!muse.has_snapshot_hooks());
+        assert!(!muse.supports_sub_agents());
+        assert!(!muse.supports_append_system_prompt());
+        assert!(!muse.supports_replace_system_prompt());
+        assert_eq!(
+            muse.interrupted_subagent_resume_behavior(),
+            InterruptedSubAgentResumeBehavior::NotApplicable
+        );
+        let credentials = muse.credential_switching_capability();
+        assert_eq!(
+            credentials.preferred_strategy,
+            CredentialSwitchStrategy::FailClosed
+        );
+        assert_eq!(credentials.verified_version, "unclassified");
+        assert_eq!(muse.supports_mcp(), ExtraPieceSupport::Unverified);
+        assert_eq!(muse.supports_skills(), ExtraPieceSupport::Unverified);
+        assert_eq!(muse.supports_plugins(), ExtraPieceSupport::Unverified);
+        let ProviderModel::HostedSubscription { hosts } = muse.provider_model() else {
+            panic!("Muse ships its own hosted provider (Meta)");
+        };
+        assert!(hosts.iter().all(|h| h.scope == ProviderHostScope::HermeticTestOnly));
+        assert!(hosts.iter().any(|h| h.host == "auth.meta.com" && h.forward_only));
+
+        // Registry membership and every spelling.
+        assert!(AgentSoftware::all().contains(&muse));
+        for spelling in ["muse", "muse-code", "Muse_Code", "MuseCode", "MUSE"] {
+            assert_eq!(
+                AgentSoftware::from_str_flexible(spelling),
+                Some(muse),
+                "{spelling}"
+            );
+        }
+        assert_eq!("muse-code".parse::<AgentSoftware>(), Ok(muse));
+        assert_eq!(AgentSoftware::from_config_spelling("Muse"), Some(muse));
+        assert_eq!(AgentSoftware::from_config_spelling("muse"), Some(muse));
+        assert_eq!(AgentSoftware::from_str_flexible("musee"), None);
+        #[cfg(feature = "clap")]
+        {
+            use clap::ValueEnum;
+            assert_eq!(
+                <AgentSoftware as ValueEnum>::from_str("muse", false),
+                Ok(muse)
+            );
+            assert_eq!(
+                <AgentSoftware as ValueEnum>::from_str("muse-code", false),
+                Ok(muse)
+            );
+        }
     }
 
     #[test]

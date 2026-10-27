@@ -23,6 +23,7 @@ default = [
   "goose",
   "grok-build",
   "amp",
+  "muse",
 ]
 # Feature gates for each agent backend
 claude = []
@@ -38,6 +39,7 @@ crush = []
 groq = []
 amp = []
 grok-build = []
+muse = []
 windsurf = []
 # Feature for Rust proxy tests
 rust-proxy-tests = []

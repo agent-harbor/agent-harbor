@@ -155,6 +155,7 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
         AgentSoftware::Gemini => Box::new(ah_agents::gemini()),
         AgentSoftware::Acp => Box::new(ah_agents::acp()),
         AgentSoftware::Amp => Box::new(ah_agents::amp()),
+        AgentSoftware::Muse => Box::new(ah_agents::muse()),
         AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor

@@ -642,6 +642,14 @@ pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<Launche
                  `ah codex`, …); --agent acp is not supported here"
             );
         }
+        // `ah muse` arrives with the Muse campaign's M4; until then a review
+        // through it would fail as an unknown subcommand.
+        AgentSoftware::Muse => {
+            anyhow::bail!(
+                "ah review launches each reviewer through an agent's direct launcher; Muse Code \
+                 has none yet (`ah muse` is pending), so --agent muse is not supported here"
+            );
+        }
     };
     Ok(launcher)
 }

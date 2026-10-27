@@ -642,6 +642,12 @@ pub const AGENTS: &[AgentCoverage] = &[
         agent: AgentSoftware::Amp,
         providers: &[LimitProvider::Unknown],
     },
+    // Muse's Meta account limits are not modelled until its credentials land
+    // (Muse campaign M10); `limit_provider_for` answers `Unknown`.
+    AgentCoverage {
+        agent: AgentSoftware::Muse,
+        providers: &[LimitProvider::Unknown],
+    },
     AgentCoverage {
         agent: AgentSoftware::AntiGravity,
         providers: &[LimitProvider::GoogleCodeAssist],
@@ -750,6 +756,7 @@ mod tests {
             | AgentSoftware::Goose
             | AgentSoftware::Grok
             | AgentSoftware::Amp
+            | AgentSoftware::Muse
             | AgentSoftware::AntiGravity
             | AgentSoftware::Antigravity
             | AgentSoftware::Acp
@@ -1010,6 +1017,7 @@ mod tests {
             (AgentSoftware::Qwen, None),
             (AgentSoftware::CloudJules, None),
             (AgentSoftware::Amp, None),
+            (AgentSoftware::Muse, None),
         ] {
             assert_eq!(sources(agent, shape, None), Vec::new(), "{agent:?}");
         }

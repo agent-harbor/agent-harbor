@@ -705,6 +705,8 @@ pub enum AgentType {
     OpenCode,
     /// xAI Grok Build CLI agent
     Grok,
+    /// Meta Muse Code CLI agent (`muse`)
+    Muse,
     /// Google's Gemini CLI agent
     Gemini,
     /// Alibaba's Qwen Code agent (a Gemini CLI fork)
@@ -743,6 +745,7 @@ impl AgentType {
             AgentType::Goose => "Goose",
             AgentType::OpenCode => "OpenCode",
             AgentType::Grok => "Grok Build",
+            AgentType::Muse => "Muse Code",
             AgentType::Gemini => "Gemini",
             AgentType::Qwen => "Qwen",
             AgentType::Copilot => "GitHub Copilot",
@@ -1472,6 +1475,8 @@ mod tests {
         assert_eq!(AgentType::Goose.display_name(), "Goose");
         assert_eq!(AgentType::OpenCode.display_name(), "OpenCode");
         assert_eq!(AgentType::Grok.display_name(), "Grok Build");
+        assert_eq!(AgentType::Muse.display_name(), "Muse Code");
+        assert_eq!(serde_json::to_string(&AgentType::Muse).unwrap(), "\"muse\"");
         assert_eq!(AgentType::MockAgent.display_name(), "Mock Agent");
         assert_eq!(
             AgentType::Unknown("custom-agent".to_string()).display_name(),
@@ -1497,6 +1502,7 @@ mod tests {
             AgentType::Goose,
             AgentType::OpenCode,
             AgentType::Grok,
+            AgentType::Muse,
             AgentType::MockAgent,
             AgentType::Unknown("custom".to_string()),
         ];

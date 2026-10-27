@@ -130,6 +130,9 @@ impl RefreshTokenSemantics {
             | AgentSoftware::CursorCli
             | AgentSoftware::Cursor
             | AgentSoftware::Amp
+            // Muse (Meta login): refresh rotation is not yet ruled out
+            // (specs/3rd-Party-Agents/Muse.md Q4, settled in its campaign's M10).
+            | AgentSoftware::Muse
             | AgentSoftware::Acp
             | AgentSoftware::CloudCodex
             | AgentSoftware::CloudCopilot
