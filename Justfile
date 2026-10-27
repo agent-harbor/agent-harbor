@@ -970,13 +970,12 @@ test-results-output name *args:
 # Reads the JUnit XML (auto-detected) to build a nextest filter expression,
 # then runs those tests with the single profile.
 # Pass extra nextest args after the target name (e.g. --no-capture).
+# A line recipe, so it runs in the dev shell (see `test-rust-package`).
 [positional-arguments]
 test-rust-rerun-failed *args: build-rust-test-binaries
-    #!/usr/bin/env bash
-    set -euo pipefail
-    filter=$(python3 "{{root-dir}}/scripts/parse-test-results.py" rerun-filter)
-    echo "Rerunning failed tests with filter:"
-    echo "  $filter"
+    filter=$(python3 "{{root-dir}}/scripts/parse-test-results.py" rerun-filter); \
+    echo "Rerunning failed tests with filter:"; \
+    echo "  $filter"; \
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" \
         bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT={{root-dir}} {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} --profile single -E '$filter'$({{quote-args}})"
 
@@ -985,31 +984,33 @@ test-rust-rerun-failed *args: build-rust-test-binaries
 # is not skipped just because the first leg failed — and the recipe exits
 # non-zero if either failed, so a red platform suite cannot hide behind a green
 # parent one. Set AH_SKIP_PLATFORM_TESTS=1 to run only this workspace.
+#
+# The platform leg runs only for an UNQUALIFIED `just test-rust`. Two reasons,
+# both about not doing something surprising with the arguments:
+#   1. Meaning. Selectors written for this workspace do not transfer — an
+#      `-E 'package(ah-cli)'` matches nothing over there, and nextest exits 4
+#      on an empty selection, so forwarding would fail a run the user had
+#      deliberately narrowed.
+#   2. Surprise. A narrowed run is a request about THIS workspace; widening it
+#      to a second workspace the caller did not name would run tests they did
+#      not ask for.
+# Narrowed runs therefore say so rather than half-doing it; `just test-platform
+# <args>` remains available for narrowing the platform side.
+#
+# A line recipe (one shell command joined with `\`), so it runs in the dev
+# shell: a shebang recipe bypasses `set shell` (see `test-rust-package`).
 
 # Run Rust tests (this workspace + the commercial platform workspace)
 [positional-arguments]
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    #!/usr/bin/env bash
-    set -uo pipefail
-    status=0
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
-    # The platform leg runs only for an UNQUALIFIED `just test-rust`. Two
-    # reasons, both about not doing something surprising with the arguments:
-    #   1. Meaning. Selectors written for this workspace do not transfer — an
-    #      `-E 'package(ah-cli)'` matches nothing over there, and nextest exits 4
-    #      on an empty selection, so forwarding would fail a run the user had
-    #      deliberately narrowed.
-    #   2. Surprise. A narrowed run is a request about THIS workspace; widening
-    #      it to a second workspace the caller did not name would run tests
-    #      they did not ask for.
-    # Narrowed runs therefore say so rather than half-doing it; `just
-    # test-platform <args>` remains available for narrowing the platform side.
-    if [ "$#" -eq 0 ]; then
-      just test-platform || status=$?
-    else
-      echo "note: extra args given, so the commercial platform leg was skipped."
-      echo "      run 'just test-platform' (or 'just test-platform <args>') for it."
-    fi
+    status=0; \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
+    if [ "$#" -eq 0 ]; then \
+      just test-platform || status=$?; \
+    else \
+      echo "note: extra args given, so the commercial platform leg was skipped."; \
+      echo "      run 'just test-platform' (or 'just test-platform <args>') for it."; \
+    fi; \
     exit $status
 
 # Single-test runs fall through to the commercial platform workspace when the
@@ -1032,32 +1033,37 @@ test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driv
 # through to the platform workspace, because the named package already says
 # where the test lives. `test-rust-package-focused` remains the narrow recipe:
 # this one still pre-builds the helper binaries.
+#
+# Nextest's exit 4 ("no tests to run") falls through to the platform workspace
+# only when there is actually a second workspace to search. Without the `-f`
+# guard an absent submodule would turn it into the no-op success of
+# `test-platform-impl`, so a typo'd test name would report GREEN having run
+# nothing at all.
+#
+# A LINE recipe (one shell command joined with `\`), not a `#!/usr/bin/env
+# bash` one: a shebang recipe bypasses `set shell` (`scripts/nix-env.sh`), so
+# outside the dev shell it ran with the caller's PATH, without the dev shell's
+# cargo-nextest and PostgreSQL (see `test-rust-package`).
 [doc('Run tests by name across the whole workspace (slow; prefer test-rust-package-focused <crate> <filter>)')]
 [positional-arguments]
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    #!/usr/bin/env bash
-    set -uo pipefail
-    status=0
-    selector='{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'
-    package_selected=0
-    for a in "$@"; do
-      case "$a" in
-        -p|-p?*|--package|--package=*) package_selected=1 ;;
-      esac
-    done
-    if [ "$package_selected" -eq 1 ]; then
-      selector=''
-    fi
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} '"$selector"' --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
-    # Only fall through when there is actually a second workspace to search.
-    # Without the `-f` guard an absent submodule would turn nextest's exit 4
-    # ("no tests to run") into the no-op success of `test-platform-impl`, so a
-    # typo'd test name would report GREEN having run nothing at all.
-    if [ "$status" -eq 4 ] && [ "$package_selected" -eq 0 ] && [ -f "{{commercial-manifest}}" ]; then
-      echo "No match in this workspace — retrying in the commercial platform workspace..."
-      status=0
-      just test-platform-single "$@" || status=$?
-    fi
+    status=0; \
+    selector='{{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'; \
+    package_selected=0; \
+    for a in "$@"; do \
+      case "$a" in \
+        -p|-p?*|--package|--package=*) package_selected=1 ;; \
+      esac; \
+    done; \
+    if [ "$package_selected" -eq 1 ]; then \
+      selector=''; \
+    fi; \
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} '"$selector"' --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?; \
+    if [ "$status" -eq 4 ] && [ "$package_selected" -eq 0 ] && [ -f "{{commercial-manifest}}" ]; then \
+      echo "No match in this workspace — retrying in the commercial platform workspace..."; \
+      status=0; \
+      just test-platform-single "$@" || status=$?; \
+    fi; \
     exit $status
 
 # Run tests for a single package (avoids `--workspace` enumeration overhead).
@@ -1401,34 +1407,39 @@ test-just-variadic-args:
 # `just test-platform-filter '<expr>'`, which predates that, carries the
 # expression in AH_NEXTEST_FILTER_EXPR instead and expands it as a quoted array
 # element below; both routes remain supported.
+#
+# A missing platform/ is skipped, which is right for a developer without
+# submodule access but WRONG for a job that exists to run these tests: a
+# checkout that silently failed to fetch the submodule would otherwise report
+# success having run nothing. Anything that requires the platform sets
+# AH_REQUIRE_PLATFORM=1.
+#
+# A filter expression narrows the run, so a stale exported
+# AH_NEXTEST_FILTER_EXPR would make a suite that ran almost nothing look green;
+# it is announced on stderr whenever it is in force. The database gate always
+# runs: missing tooling must fail before nextest, otherwise the *_pg suites can
+# return early and falsely report success.
+#
+# A LINE recipe (one shell command joined with `\`), not a `#!/usr/bin/env
+# bash` one: a shebang recipe bypasses `set shell` (`scripts/nix-env.sh`), so
+# outside the dev shell it ran without the dev shell's cargo-nextest and
+# PostgreSQL (see `test-rust-package`). `"$1"` is `profile`.
 [private]
 [positional-arguments]
 test-platform-impl profile *args:
-    #!/usr/bin/env bash
-    set -uo pipefail
-    if [ ! -f "{{commercial-manifest}}" ]; then
-      # Skipping is right for a developer without submodule access, but WRONG
-      # for a job that exists to run these tests: a checkout that silently
-      # failed to fetch the submodule would otherwise report success having run
-      # nothing. Anything that requires the platform sets AH_REQUIRE_PLATFORM=1.
-      if [ "${AH_REQUIRE_PLATFORM:-}" = "1" ]; then
-        echo "ERROR: AH_REQUIRE_PLATFORM=1 but platform/ is not checked out." >&2
-        echo "       The submodule failed to initialize; refusing to pass vacuously." >&2
-        exit 1
-      fi
-      echo "platform/ submodule not checked out — skipping commercial platform tests."
-      echo "  run: git submodule update --init platform"
-      exit 0
-    fi
-    # A filter expression narrows the run, so a stale exported
-    # AH_NEXTEST_FILTER_EXPR would make a suite that ran almost nothing look
-    # green. Announce it on stderr whenever it is in force: a narrowing nobody
-    # can see is the "falsely report success" failure one level up.
-    if [ -n "${AH_NEXTEST_FILTER_EXPR:-}" ]; then
-      echo "note: platform run NARROWED by AH_NEXTEST_FILTER_EXPR=${AH_NEXTEST_FILTER_EXPR}" >&2
-    fi
-    # Always use the database gate: missing tooling must fail before nextest,
-    # otherwise the *_pg suites can return early and falsely report success.
+    if [ ! -f "{{commercial-manifest}}" ]; then \
+      if [ "${AH_REQUIRE_PLATFORM:-}" = "1" ]; then \
+        echo "ERROR: AH_REQUIRE_PLATFORM=1 but platform/ is not checked out." >&2; \
+        echo "       The submodule failed to initialize; refusing to pass vacuously." >&2; \
+        exit 1; \
+      fi; \
+      echo "platform/ submodule not checked out — skipping commercial platform tests."; \
+      echo "  run: git submodule update --init platform"; \
+      exit 0; \
+    fi; \
+    if [ -n "${AH_NEXTEST_FILTER_EXPR:-}" ]; then \
+      echo "note: platform run NARROWED by AH_NEXTEST_FILTER_EXPR=${AH_NEXTEST_FILTER_EXPR}" >&2; \
+    fi; \
     exec "{{root-dir}}/scripts/run-test-suite.sh" \
       "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
       bash -c 'filter_args=(); if [ -n "${AH_NEXTEST_FILTER_EXPR:-}" ]; then filter_args=(-E "$AH_NEXTEST_FILTER_EXPR"); fi; CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --manifest-path "{{commercial-manifest}}" --config-file "{{commercial-nextest-config}}" --profile {{profile}} "${filter_args[@]}"'"$(shift; {{quote-args}})"
