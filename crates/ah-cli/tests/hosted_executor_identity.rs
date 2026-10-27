@@ -19,6 +19,10 @@
 //!   it after the revocation: no command, no credential grant;
 //! - a service executor renews its SVID over the existing rotation path and
 //!   keeps its live connection past the old certificate's expiry;
+//! - a per-session VM's identity (the bootstrap scope `/vm-sessions/launch`
+//!   mints) never joins the organization's executor pool: another member's
+//!   task is never placed on it, and the gateway delivers it nothing but its
+//!   own session's work.
 
 #![allow(clippy::too_many_lines)]
 
@@ -47,6 +51,7 @@ use ah_platform_api::schema::PgNames;
 use ah_platform_api::test_support::{self, HostedFixture};
 use ah_rest_server::config::PlatformConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_rest_server::enrollment::EnrollmentService;
 use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
 use ah_rest_server::executor_routing::StaticExecutorRouter;
 use ah_rest_server::{DeploymentMode, Server, ServerConfig};
@@ -313,11 +318,12 @@ fn executor_client_config(ca: &TestCa, svid: &Svid) -> ClientConfig {
 // The executor side: a connection that records every request it is sent
 // ---------------------------------------------------------------------------
 
-/// One request the gateway delivered to an executor: the RPC verb and its
-/// command id (the fencing operation id).
+/// One request the gateway delivered to an executor: the RPC verb, the session
+/// it names (if any) and its command id (the fencing operation id).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Delivered {
     verb: String,
+    session_id: Option<String>,
     command_id: String,
 }
 
@@ -471,6 +477,9 @@ struct Hosted {
     gateway_db: Arc<Database>,
     ca: TestCa,
     gateway_addr: std::net::SocketAddr,
+    /// The served server's enrollment service: what `/vm-sessions/launch`
+    /// mints its per-VM bootstrap tokens with.
+    enrollment: EnrollmentService,
     /// The delivery worker's login, which enqueues the raw commands.
     worker_url: String,
     base: String,
@@ -640,6 +649,8 @@ impl Hosted {
             .await
             .expect("hosted dependencies");
         let (state, server_background) = dependencies.into_state_with_abort_handles();
+        let enrollment =
+            state.enrollment_service.clone().expect("the hosted server runs enrollment");
         let server = Box::pin(Server::with_state(config, state))
             .await
             .expect("the production hosted server accepts the restricted principals");
@@ -666,6 +677,7 @@ impl Hosted {
             gateway_db,
             ca,
             gateway_addr,
+            enrollment,
             worker_url,
             base,
             client,
@@ -768,6 +780,7 @@ impl Hosted {
                 issued_at: now - 1,
                 expires_at: now + 3_600,
                 revoked_at: None,
+                session: None,
             })
             .await
             .expect("record the executor's SVID");
@@ -816,6 +829,7 @@ impl Hosted {
                     };
                     delivered.lock().await.push(Delivered {
                         verb: fenced.request.method_name().to_string(),
+                        session_id: fenced.request.session_id().map(str::to_string),
                         command_id: fenced.fencing.operation_id.clone(),
                     });
                     if fenced.request.method_name() == "execute_agent" {
@@ -849,8 +863,9 @@ impl Hosted {
         }
     }
 
-    /// Wait until `executor_id`'s lease for `org_id` is held (or released),
-    /// read from the lease row itself.
+    /// Wait until `executor_id`'s lease for `org_id` is held (or released).
+    /// Read from the lease row itself rather than through the placement
+    /// queries, which a session-scoped identity never satisfies.
     async fn wait_lease(&self, executor_id: &str, org_id: &str, live: bool) {
         timeout(STEP_TIMEOUT, async {
             loop {
@@ -947,6 +962,14 @@ impl Hosted {
         worker.close().await;
         self.record(format!("enqueued {verb} {command_id} for {executor_id}"));
         command_id
+    }
+
+    /// `POST /api/v1/executors/enroll` with `method = "svid_renewal"` for
+    /// `svid`, with a fresh proof of possession signed by its key
+    /// ([`ah_executor_control_proto::svid_renewal::sign`]).
+    async fn renew_with_proof(&self, org: &Org, svid: &Svid) -> Response {
+        let body = renewal_body(org, svid, chrono::Utc::now().timestamp());
+        self.post("/api/v1/executors/enroll", None, body).await
     }
 
     async fn command_state(&self, command_id: &str) -> Option<CommandState> {
@@ -1397,6 +1420,314 @@ async fn hosted_a_revoked_svids_live_connection_is_delivered_no_command() {
     assert!(
         closed,
         "the gateway must close a revoked executor's live connection"
+    );
+    hosted.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Item 3: a per-session VM identity and the pool
+// ---------------------------------------------------------------------------
+
+/// Redeem the bootstrap token `/vm-sessions/launch` mints for a per-session VM
+/// of `session_id` (its production scope,
+/// [`ah_rest_server::handlers::vm_sessions::vm_session_bootstrap_scope`]) at
+/// `POST /api/v1/executors/enroll`, as the VM's enrollment daemon redeems it.
+async fn redeem_session_vm_token(
+    hosted: &Hosted,
+    org: &Org,
+    vm_name: &str,
+    session_id: &str,
+) -> Response {
+    let scope = ah_rest_server::handlers::vm_sessions::vm_session_bootstrap_scope(
+        vm_name,
+        &org.org_id,
+        Some("ah-local-default".to_string()),
+        session_id,
+    );
+    let minted = hosted.enrollment.token_issuer.mint(scope).expect("mint the VM's token");
+    hosted
+        .post(
+            "/api/v1/executors/enroll",
+            None,
+            json!({
+                "method": "jwt_token",
+                "proof": { "token": minted.token },
+                "vm_id": vm_name,
+            }),
+        )
+        .await
+}
+
+/// [`redeem_session_vm_token`], which must succeed: the VM's executor id and
+/// SVID.
+async fn enroll_session_vm(
+    hosted: &Hosted,
+    org: &Org,
+    vm_name: &str,
+    session_id: &str,
+) -> (String, Svid) {
+    let enrolled = redeem_session_vm_token(hosted, org, vm_name, session_id).await;
+    assert_eq!(
+        enrolled.status,
+        StatusCode::OK,
+        "the VM redeems its token: {}",
+        enrolled.text
+    );
+    (
+        enrolled.body["vm_id"].as_str().expect("vm_id").to_string(),
+        svid_from_enroll_response(&enrolled.body),
+    )
+}
+
+/// A per-session VM's identity is not an executor of the organization's pool:
+/// another member's task, placed with no executor named, is never placed on
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_a_per_session_vm_identity_never_joins_the_pool() {
+    let hosted = Hosted::new("session-vm-not-in-pool").await;
+    let org = hosted.seed_org().await;
+    let other_member = hosted.seed_user(&org.org_id, &org.team_id, "member").await;
+    let vm_name = format!("k1-session-vm-{}", uniq());
+    let vm_session = format!("vm-session-{vm_name}-{}", uniq());
+    let (vm_executor_id, vm_svid) = enroll_session_vm(&hosted, &org, &vm_name, &vm_session).await;
+    let link = hosted.connect(&vm_executor_id, &org.org_id, &vm_svid).await;
+
+    // Another member creates a task naming no executor.
+    let created = hosted
+        .post(
+            "/api/v1/tasks",
+            Some((&other_member, &org)),
+            json!({
+                "prompt": "k1 another member's task",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": format!("/k1-ws-{}/task", uniq()),
+                "working_copy_mode": "in_place",
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "k1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "native"}
+            }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let delivered = link.delivered().await;
+    hosted.record(format!(
+        "member={} create={} delivered={delivered:?}",
+        other_member.user_id, created.status
+    ));
+    assert!(
+        delivered.is_empty(),
+        "another member's task must never be delivered to a per-session VM: {delivered:?}"
+    );
+    assert_ne!(
+        created.status,
+        StatusCode::CREATED,
+        "a task with no pool executor must not be placed: {}",
+        created.text
+    );
+
+    // Pinned to the VM's executor id, still nothing.
+    let pinned = hosted
+        .post(
+            "/api/v1/tasks",
+            Some((&other_member, &org)),
+            json!({
+                "prompt": "k1 a task naming the VM",
+                "repo": {"mode": "none"},
+                "runtime": {"type": "local"},
+                "workspace_path": format!("/k1-ws-{}/task", uniq()),
+                "working_copy_mode": "in_place",
+                "output": {"format": "text", "flavor": "native"},
+                "agents": [{
+                    "agent": {"software": "Codex", "version": "latest"},
+                    "model": "k1-model",
+                    "count": 1,
+                    "settings": {}
+                }],
+                "taskExecutor": {"engine": "native"},
+                "labels": {"agentHarbor.executorId": vm_executor_id}
+            }),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_ne!(
+        pinned.status,
+        StatusCode::CREATED,
+        "a task pinned to a per-session VM must not be placed on it: {}",
+        pinned.text
+    );
+    assert!(
+        link.delivered().await.is_empty(),
+        "nothing may be delivered to a per-session VM but its own session's work"
+    );
+
+    // A per-session VM cannot take a pool executor's id, nor the other way
+    // round.
+    let (pool_executor_id, _pool_svid) = hosted.seed_pool_executor(&org, "pool").await;
+    let taken =
+        redeem_session_vm_token(&hosted, &org, &pool_executor_id, "vm-session-takeover").await;
+    hosted.record(format!("takeover={} {}", taken.status, taken.text));
+    assert_eq!(
+        taken.status,
+        StatusCode::CONFLICT,
+        "a per-session VM must not enroll under a pool executor's id: {}",
+        taken.text
+    );
+    assert_eq!(taken.body["error"], "executor_id_in_use", "{}", taken.text);
+    hosted.finish().await;
+}
+
+/// A per-session VM's identity is delivered nothing but its own session's
+/// work: a command for another session is refused at dispatch (terminal) and
+/// never reaches it, the credential grant of such a command is not released
+/// to it, and its own session's command is delivered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_a_per_session_identity_gets_only_its_own_sessions_work() {
+    let hosted = Hosted::new("session-vm-own-work-only").await;
+    let org = hosted.seed_org().await;
+    let vm_name = format!("k1-session-vm-{}", uniq());
+    let own_session = format!("vm-session-{vm_name}-own");
+    let other_session = format!("k1-other-session-{}", uniq());
+    let (vm_executor_id, vm_svid) = enroll_session_vm(&hosted, &org, &vm_name, &own_session).await;
+    let link = hosted.connect(&vm_executor_id, &org.org_id, &vm_svid).await;
+
+    let own = hosted
+        .enqueue(
+            &org.org_id,
+            &vm_executor_id,
+            &own_session,
+            "get_session_diff",
+            json!({ "session_id": own_session }),
+            None,
+        )
+        .await;
+    let other = hosted
+        .enqueue(
+            &org.org_id,
+            &vm_executor_id,
+            &other_session,
+            "get_session_diff",
+            json!({ "session_id": other_session }),
+            None,
+        )
+        .await;
+    let other_run = uuid::Uuid::new_v4().to_string();
+    let sealed = credential_grant(&org.org_id, &vm_executor_id, &other_run);
+    {
+        let command = EnqueueCommand {
+            command_id: other_run.clone(),
+            executor_id: vm_executor_id.clone(),
+            cell_id: DEFAULT_CELL_ID.to_string(),
+            shard_id: shard_id_for(&org.org_id, "session", &other_session),
+            org_id: org.org_id.clone(),
+            shard_epoch: 1,
+            verb: "execute_agent".to_string(),
+            payload: Some(
+                json!({
+                    "session_id": other_session,
+                    "agent": "codex",
+                    "credential_reference": sealed.reference,
+                })
+                .to_string(),
+            ),
+            idempotent: false,
+            priority: 0,
+            expires_in_secs: Some(600),
+        };
+        let worker = any_pool(&hosted.worker_url).await;
+        CommandStore::new(&worker)
+            .enqueue_with_credential_grant(
+                &command,
+                &NewCredentialGrant {
+                    secret_sha256: &sealed.secret_sha256,
+                    sealed_bundle: &sealed.sealed_bundle,
+                },
+            )
+            .await
+            .expect("enqueue another session's credentialed run");
+        worker.close().await;
+    }
+    link.wait_delivered(&own).await;
+    // Every command has had several dispatch passes.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let redemption = link
+        .ask(&ControlMessage::RedeemCredentials(RedeemCredentials {
+            command_id: other_run.clone(),
+            reference: sealed.reference.clone(),
+        }))
+        .await;
+    let delivered = link.delivered().await;
+    let other_state = hosted.command_state(&other).await;
+    let other_run_state = hosted.command_state(&other_run).await;
+    hosted.record(format!(
+        "delivered={delivered:?} other={other_state:?} other_run={other_run_state:?}          redemption={redemption:?}"
+    ));
+    assert!(
+        delivered.iter().all(|d| d.session_id.as_deref() == Some(own_session.as_str())),
+        "only the VM's own session's work may reach it: {delivered:?}"
+    );
+    assert!(
+        matches!(other_state, Some(state) if state.is_terminal()),
+        "another session's command is refused for good, not left to retry: {other_state:?}"
+    );
+    assert!(
+        matches!(other_run_state, Some(state) if state.is_terminal()),
+        "another session's run is refused for good: {other_run_state:?}"
+    );
+    assert!(
+        !matches!(redemption, Ok(Some(ControlMessage::CredentialsRedeemed(_)))),
+        "another session's credentials must never be released to a per-session VM:          {redemption:?}"
+    );
+    hosted.finish().await;
+}
+
+/// A per-session VM's identity lives no longer than its session: it renews
+/// while the session is live, and not once the session has ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_a_per_session_identity_renews_only_while_its_session_is_live() {
+    let hosted = Hosted::new("session-vm-renewal-bounded").await;
+    let org = hosted.seed_org().await;
+    let vm_name = format!("k1-session-vm-{}", uniq());
+    let session_id = format!("vm-session-{vm_name}-bounded");
+    sqlx::query(
+        "INSERT INTO sessions (id, status, started_at, org_id) VALUES ($1, 'running', $2, $3::uuid)",
+    )
+    .bind(&session_id)
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(&org.org_id)
+    .execute(&hosted.admin)
+    .await
+    .expect("seed the VM's session");
+    let (_, vm_svid) = enroll_session_vm(&hosted, &org, &vm_name, &session_id).await;
+
+    let live = hosted.renew_with_proof(&org, &vm_svid).await;
+    sqlx::query("UPDATE sessions SET status = 'completed' WHERE id = $1")
+        .bind(&session_id)
+        .execute(&hosted.admin)
+        .await
+        .expect("end the session");
+    let renewed = svid_from_enroll_response(&live.body);
+    let ended = hosted.renew_with_proof(&org, &renewed).await;
+    hosted.record(format!(
+        "live={} {} ended={} {}",
+        live.status, live.text, ended.status, ended.text
+    ));
+    assert_eq!(
+        live.status,
+        StatusCode::OK,
+        "renewal while live: {}",
+        live.text
+    );
+    assert_eq!(
+        ended.status,
+        StatusCode::UNAUTHORIZED,
+        "a session-scoped identity must not renew past its session: {}",
+        ended.text
     );
     hosted.finish().await;
 }

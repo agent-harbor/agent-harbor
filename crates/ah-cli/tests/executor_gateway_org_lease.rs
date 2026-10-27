@@ -330,6 +330,16 @@ impl Gateway {
     /// `run_fleet_service` does before accepting a connection) and run
     /// `handle_executor_connection` for every connection it accepts.
     async fn start(ca: &TestCa, database: Arc<Database>, local_tenant: &str) -> Self {
+        Self::start_with_recording_tokens(ca, database, local_tenant, None).await
+    }
+
+    /// [`Self::start`], issuing recording-upload tokens with `tokens`.
+    async fn start_with_recording_tokens(
+        ca: &TestCa,
+        database: Arc<Database>,
+        local_tenant: &str,
+        tokens: Option<ah_rest_server::recording_upload_auth::RecordingUploadTokens>,
+    ) -> Self {
         let endpoint = Endpoint::server(gateway_server_config(ca), "127.0.0.1:0".parse().unwrap())
             .expect("bind the gateway endpoint");
         let addr = endpoint.local_addr().expect("gateway address");
@@ -359,7 +369,7 @@ impl Gateway {
                 // so it registers no assignable host.
                 host_registry: None,
                 credential_key: None,
-                recording_upload_tokens: None,
+                recording_upload_tokens: tokens,
             };
             let (outcomes, finished) = (outcomes.clone(), finished.clone());
             tokio::spawn(async move {
@@ -783,6 +793,7 @@ impl HostedCell {
                     issued_at: now - 1,
                     expires_at: now + 3_600,
                     revoked_at: None,
+                    session: None,
                 })
                 .await
                 .expect("record the organization's SVID for the instance");
@@ -1602,6 +1613,7 @@ async fn a_local_gateway_closes_a_revoked_svids_live_connection() {
             issued_at: now - 1,
             expires_at: now + 3_600,
             revoked_at: None,
+            session: None,
         })
         .await
         .expect("record the executor's SVID as the local enrollment service does");
@@ -1632,4 +1644,118 @@ async fn a_local_gateway_closes_a_revoked_svids_live_connection() {
         closed,
         "the local gateway must close a live connection whose SVID was revoked"
     );
+}
+
+/// Ask the gateway, over `connection`, for `message`'s answer on a stream of
+/// its own.
+async fn ask(connection: &quinn::Connection, message: &ControlMessage) -> Option<ControlMessage> {
+    let (mut send, mut recv) = connection.open_bi().await.expect("open a request stream");
+    write_message(&mut send, message).await.expect("send the request");
+    timeout(STEP_TIMEOUT, read_message(&mut recv))
+        .await
+        .expect("the gateway answers in time")
+        .expect("read the answer")
+}
+
+/// A session-scoped identity (a per-session VM's; Executor-Enrollment §3.1.1)
+/// is issued a recording-upload token for its own session only, even for
+/// another session placed on the same executor id, and never a session-import
+/// token; the workstation access point applies the same scope as a hosted
+/// gateway.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_scoped_identity_gets_tokens_only_for_its_own_session() {
+    use ah_connectivity::control_messages::{IssueRecordingUploadToken, IssueSessionImportToken};
+    let mut log = TestLog::new("session-scoped-tokens");
+    let ca = generate_test_ca();
+    let (database, _dir) = local_database().await;
+    let gateway = Gateway::start_with_recording_tokens(
+        &ca,
+        database.clone(),
+        LOCAL_TENANT,
+        Some(ah_rest_server::recording_upload_auth::RecordingUploadTokens::ephemeral()),
+    )
+    .await;
+    let executor_id = "vm-session-exec";
+    let svid = issue_leaf(&ca, &executor_spiffe_id(executor_id), &[], true);
+    let now = chrono::Utc::now().timestamp();
+    ah_local_db::IssuedSvidStore::new(database.pool())
+        .record_issued(&ah_local_db::IssuedSvidRow {
+            serial_hex: svid.serial_hex.clone(),
+            tenant: LOCAL_TENANT.to_string(),
+            team_id: None,
+            owner_user_id: None,
+            project: None,
+            vm_id: executor_id.to_string(),
+            spiffe_id: executor_spiffe_id(executor_id),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+            session: Some(ah_local_db::SvidSessionScope {
+                session_id: "vm-own".to_string(),
+                lease_id: None,
+            }),
+        })
+        .await
+        .expect("record the VM's session-scoped SVID");
+    // Both sessions are placed on the executor id, so only the scope tells
+    // them apart.
+    for session in ["vm-own", "vm-other"] {
+        sqlx::query("INSERT INTO sessions (id, status, started_at) VALUES (?, 'running', ?)")
+            .bind(session)
+            .bind("2026-10-26T00:00:00Z")
+            .execute(database.pool())
+            .await
+            .expect("seed a session");
+        ah_local_db::HostedExecutorAssignmentStore::new(database.pool())
+            .assign(ah_local_db::NewHostedExecutorAssignment {
+                session_id: session,
+                org_id: LOCAL_TENANT,
+                team_id: None,
+                executor_id,
+                executor_session_id: session,
+                command_id: &format!("command-{session}"),
+                request_payload: "{}",
+            })
+            .await
+            .expect("place the session on the executor");
+    }
+    let (executor, connection) = Executor::connect(
+        &ca,
+        gateway.addr,
+        executor_id,
+        &svid,
+        LOCAL_TENANT,
+        base_features(),
+    )
+    .await;
+    let executor = executor.expect("the VM is admitted");
+    let token_for = |session: &str| {
+        ControlMessage::IssueRecordingUploadToken(IssueRecordingUploadToken {
+            session_id: session.to_string(),
+        })
+    };
+    let own = ask(&connection, &token_for("vm-own")).await;
+    let other = ask(&connection, &token_for("vm-other")).await;
+    let import = ask(
+        &connection,
+        &ControlMessage::IssueSessionImportToken(IssueSessionImportToken {}),
+    )
+    .await;
+    let issued = |answer: &Option<ControlMessage>| {
+        matches!(answer, Some(ControlMessage::RecordingUploadTokenIssued(_)))
+    };
+    log.record(format!(
+        "own={} other={} import={}",
+        issued(&own),
+        issued(&other),
+        issued(&import)
+    ));
+    executor.close();
+    gateway.wait_finished(1).await;
+    assert!(issued(&own), "the VM's own session gets its token: {own:?}");
+    assert!(
+        !issued(&other),
+        "another session's recording token must not be issued to a per-session VM"
+    );
+    assert!(!issued(&import), "a per-session VM imports no sessions");
 }

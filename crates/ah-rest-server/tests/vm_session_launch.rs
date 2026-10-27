@@ -646,6 +646,22 @@ async fn rest_endpoint_launches_vm_session() {
     assert_eq!(launch_calls[0].memory_mb, Some(12_288));
     assert_eq!(launch_calls[0].disk_gb, Some(96));
     assert_eq!(launch_calls[0].base_image.as_deref(), Some(base_image));
+    // Executor-Enrollment §3.1.1: the VM's token is session-scoped, bound to
+    // the session this launch created, so the SVID it redeems never joins the
+    // organization's executor pool.
+    let minted = harness
+        .issuer
+        .validate(&launch_calls[0].bootstrap_jwt)
+        .expect("the launcher's token is the live issuer's");
+    assert_eq!(minted.jti, bootstrap_jti, "the token is the launch's");
+    assert_eq!(
+        minted.session_scope().expect("a known scope"),
+        Some(ah_local_db::SvidSessionScope {
+            session_id: session_id.to_string(),
+            lease_id: None,
+        }),
+        "a per-session VM's token must be scoped to its session"
+    );
     assert_eq!(
         launch_calls[0]
             .starting_point_selection
@@ -700,6 +716,7 @@ async fn rest_endpoint_launches_vm_session() {
         project_id: Some("lr3-test-project".to_string()),
         feature_set_hint: vec![],
         expires_at: None,
+        session: None,
     };
     let probe = harness.issuer.mint(probe_scope).expect("probe mint");
     // The probe JTI is fresh (UUIDv4) — we use it to confirm `validate`
@@ -1707,6 +1724,77 @@ async fn stop_session_tears_down_active_vm_launch_once() {
         launcher.recorded_teardown_calls().await,
         vec!["vm-stop-teardown".to_string()],
         "teardown must not run twice for the same session"
+    );
+}
+
+/// Tearing a VM session down revokes the session-scoped SVIDs of its VM
+/// (Executor-Enrollment §3.1.1: a per-session VM's identity lives no longer
+/// than its session), and only those.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_session_revokes_the_vm_sessions_identity() {
+    let session_store = Arc::new(ah_rest_server::models::InMemorySessionStore::new());
+    let ids = session_store.create_session(&stop_task_request()).await.expect("seed session");
+    let session_id = ids[0].clone();
+    let mut seeded = session_store.get_session(&session_id).await.unwrap().unwrap();
+    seeded.session.status = ah_rest_api_contract::SessionStatus::Running;
+    session_store.update_session(&session_id, &seeded).await.unwrap();
+
+    let mut state = deps_into_state_for_stop().await;
+    state.session_store = session_store.clone() as Arc<dyn SessionStore>;
+    state.task_controller = None;
+    let presence = Arc::new(ExecutorPresenceRegistry::new(
+        PresenceConfig::tight_for_tests(),
+    ));
+    state.vm_session_launcher = StubVmSessionLauncher::new(presence);
+    state.active_vm_session_launches.lock().await.insert(
+        session_id.clone(),
+        vm_launch_spec_for_stop("vm-stop-revoke"),
+    );
+    let service = state.enrollment_service.clone().expect("the mock state runs enrollment");
+    let now = chrono::Utc::now().timestamp();
+    let row = |serial: &str, session: Option<&str>| ah_local_db::IssuedSvidRow {
+        serial_hex: serial.to_string(),
+        tenant: ADMISSION_TEST_TENANT.to_string(),
+        team_id: None,
+        owner_user_id: None,
+        project: None,
+        vm_id: "vm-stop-revoke".to_string(),
+        spiffe_id: "spiffe://ah.local/ah/executor/vm-stop-revoke".to_string(),
+        issued_at: now - 1,
+        expires_at: now + 3_600,
+        revoked_at: None,
+        session: session.map(|session_id| ah_local_db::SvidSessionScope {
+            session_id: session_id.to_string(),
+            lease_id: None,
+        }),
+    };
+    let store = ah_local_db::IssuedSvidStore::new(service.db.pool());
+    store
+        .record_issued(&row("51ab", Some(&session_id)))
+        .await
+        .expect("the VM's SVID");
+    store
+        .record_issued(&row("51cd", Some("another-vm-session")))
+        .await
+        .expect("another session's SVID");
+
+    stop_session(
+        Extension(admission_tenant_ctx()),
+        State(state.clone()),
+        Path(session_id.clone()),
+    )
+    .await
+    .expect("stop tears down the VM session");
+
+    let own = store.get_by_serial("51ab").await.expect("read").expect("row");
+    let other = store.get_by_serial("51cd").await.expect("read").expect("row");
+    assert!(
+        own.revoked_at.is_some(),
+        "the torn-down session's identity must be revoked"
+    );
+    assert!(
+        other.revoked_at.is_none(),
+        "another session's identity must be left alone"
     );
 }
 

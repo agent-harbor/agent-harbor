@@ -833,6 +833,37 @@ impl PullRpcError {
 impl PullRpcRequest {
     /// Stable string used for tracing/log lines. Mirrors the variant name
     /// in lowercase snake_case.
+    /// The session a request acts for, when it names one: the session whose
+    /// workspace, recording or run it reads or drives. A gateway delivers a
+    /// session-scoped executor identity only requests that name its own
+    /// session (`specs/Executor-Enrollment.md` §3.1.1), so a request that
+    /// names none (a branch, the executor itself) is never one of them.
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            PullRpcRequest::GetSessionDiff { session_id }
+            | PullRpcRequest::GetSessionDiffPath { session_id, .. }
+            | PullRpcRequest::ReadSessionFile { session_id, .. }
+            | PullRpcRequest::GetSessionLogs { session_id, .. }
+            | PullRpcRequest::GetRecordingMoments { session_id }
+            | PullRpcRequest::RecordingSeek { session_id, .. }
+            | PullRpcRequest::GetRecordingHistory { session_id, .. }
+            | PullRpcRequest::StreamSessionEvents { session_id }
+            | PullRpcRequest::AwaitAgentResult { session_id, .. }
+            | PullRpcRequest::Workspace { session_id, .. }
+            | PullRpcRequest::CancelOperation { session_id } => Some(session_id),
+            PullRpcRequest::ExecuteAgent { session_id, .. } => session_id.as_deref(),
+            PullRpcRequest::ExecuteOperation(request) => Some(&request.session_id),
+            PullRpcRequest::ResumeAgent(request) => Some(&request.session_id),
+            PullRpcRequest::ListBranches { .. }
+            | PullRpcRequest::BranchStatus { .. }
+            | PullRpcRequest::BranchDiff { .. }
+            | PullRpcRequest::ReadBranchFile { .. }
+            | PullRpcRequest::WriteBranchFile { .. }
+            | PullRpcRequest::Heartbeat { .. }
+            | PullRpcRequest::Goodbye { .. } => None,
+        }
+    }
+
     pub fn method_name(&self) -> &'static str {
         match self {
             PullRpcRequest::GetSessionDiff { .. } => "get_session_diff",

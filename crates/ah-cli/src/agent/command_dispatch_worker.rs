@@ -43,7 +43,9 @@
 //! issuance row of the SVID serial the command's `(cell_id, executor_id,
 //! org_id)` lease is bound to. A revoked or expired SVID is never delivered
 //! to: its connection is closed and the command requeued for the executor's
-//! next, re-authenticated connection.
+//! next, re-authenticated connection. A session-scoped identity (a
+//! per-session VM's) is delivered only a command for its own session; any
+//! other is dead-lettered as terminal (`executor_session_scope`).
 //!
 //! The worker is leaderless: any gateway may run one. The executor-side journal
 //! (non-idempotent commands) and durable accepted-epoch (stale-epoch fence)
@@ -396,7 +398,7 @@ async fn prepare_dispatch(
 
     // Executor-Enrollment §3.1.1: re-check the identity the connection answers
     // for before anything is delivered on it.
-    match delivery_identity(pool, cmd).await {
+    match delivery_identity(pool, cmd, &request).await {
         DeliveryIdentity::Deliver => {}
         DeliveryIdentity::Inactive(reason) => {
             warn!(
@@ -436,6 +438,30 @@ async fn prepare_dispatch(
                     ah_local_db::DEFAULT_MAX_ATTEMPTS,
                     RETRY_BACKOFF_SECS,
                     Some(r#"{"reason":"executor identity unavailable"}"#),
+                    gateway_node,
+                )
+                .await;
+            return None;
+        }
+        DeliveryIdentity::OutOfScope { bound_session } => {
+            warn!(
+                target: "ah_audit",
+                event = "executor_command_refused_session_scope",
+                command_id = %cmd.command_id,
+                executor_id = %cmd.executor_id,
+                org_id = %cmd.org_id,
+                bound_session = %bound_session,
+                command_session = ?request.session_id(),
+                "refusing a command for another session than the one this executor identity is \
+                 bound to (terminal)"
+            );
+            let _ = store
+                .record_failure(
+                    &cmd.command_id,
+                    ErrorClass::Terminal,
+                    ah_local_db::DEFAULT_MAX_ATTEMPTS,
+                    RETRY_BACKOFF_SECS,
+                    Some(r#"{"error":"executor_session_scope"}"#),
                     gateway_node,
                 )
                 .await;
@@ -607,6 +633,9 @@ enum DeliveryIdentity {
     Inactive(String),
     /// The identity could not be read (a database error): requeue, try again.
     Unknown(String),
+    /// A session-scoped identity, and the command is for another session (or
+    /// for none).
+    OutOfScope { bound_session: String },
 }
 
 /// Re-check the identity a claimed command would be delivered to
@@ -618,7 +647,11 @@ enum DeliveryIdentity {
 /// admits development certificates (`access_point::check_presented_svid`).
 /// A connection with no lease row was registered without one and is
 /// delivered to as before.
-async fn delivery_identity(pool: &AnyPool, cmd: &ClaimedCommand) -> DeliveryIdentity {
+async fn delivery_identity(
+    pool: &AnyPool,
+    cmd: &ClaimedCommand,
+    request: &PullRpcRequest,
+) -> DeliveryIdentity {
     let hosted = match ah_local_db::db_time::backend_is_postgres(pool).await {
         Ok(hosted) => hosted,
         Err(error) => return DeliveryIdentity::Unknown(error.to_string()),
@@ -664,16 +697,28 @@ async fn delivery_identity(pool: &AnyPool, cmd: &ClaimedCommand) -> DeliveryIden
             "the executor's lease is bound to another identity's SVID".to_string(),
         );
     }
-    DeliveryIdentity::Deliver
+    match row.session {
+        Some(session) if request.session_id() != Some(session.session_id.as_str()) => {
+            DeliveryIdentity::OutOfScope {
+                bound_session: session.session_id,
+            }
+        }
+        _ => DeliveryIdentity::Deliver,
+    }
 }
 
 /// Map a command `(verb, payload)` to the executor [`PullRpcRequest`] it
 /// dispatches. The payload is the JSON-encoded request body. Returns `None` for
 /// an unsupported verb (→ terminal dead-letter).
 fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
-    let payload: serde_json::Value = cmd
-        .payload
-        .as_deref()
+    request_of(&cmd.verb, cmd.payload.as_deref())
+}
+
+/// [`build_request`] for a command's stored `verb` and `payload`: the request
+/// a command delivers, also read back by the gateway to check what a later
+/// request on the connection is for (`access_point`).
+pub fn request_of(verb: &str, payload: Option<&str>) -> Option<PullRpcRequest> {
+    let payload: serde_json::Value = payload
         .and_then(|p| serde_json::from_str(p).ok())
         .unwrap_or(serde_json::Value::Null);
     // M7-BYO1 HTTP replicas enqueue the complete typed request under a
@@ -696,7 +741,7 @@ fn build_request(cmd: &ClaimedCommand) -> Option<PullRpcRequest> {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect::<Vec<_>>()
     };
-    match cmd.verb.as_str() {
+    match verb {
         "execute_agent" => {
             let credential_files: Vec<AgentCredentialFile> =
                 decode_payload_vec(&payload, "credential_files")?;

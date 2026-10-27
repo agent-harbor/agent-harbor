@@ -1079,6 +1079,7 @@ mod tests {
                 issued_at: 1,
                 expires_at: i64::MAX / 2,
                 revoked_at: None,
+                session: None,
             })
             .await
             .expect("svid");

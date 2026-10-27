@@ -4087,6 +4087,11 @@ pub struct LiveSvid {
     /// The organization the SVID authorizes: its issuance row's tenant on
     /// PostgreSQL, the local fleet's tenant otherwise.
     pub tenant: String,
+    /// Executor-Enrollment §3.1.1: the session a session-scoped identity (a
+    /// per-session VM's) serves. Such a connection is delivered nothing but
+    /// that session's work. `None` for an executor of the fleet, and for a
+    /// serial the local store does not know.
+    pub session: Option<ah_local_db::SvidSessionScope>,
 }
 
 /// Check the SVID a connection presents (or, after a renewal, answers for)
@@ -4119,6 +4124,7 @@ pub async fn check_presented_svid(
     let Some(database) = database else {
         return Ok(LiveSvid {
             tenant: local_fallback_tenant.to_string(),
+            session: None,
         });
     };
     let hosted = database.backend() == DatabaseBackend::Postgres;
@@ -4134,6 +4140,7 @@ pub async fn check_presented_svid(
         );
         return Ok(LiveSvid {
             tenant: local_fallback_tenant.to_string(),
+            session: None,
         });
     };
     anyhow::ensure!(row.revoked_at.is_none(), "executor SVID has been revoked");
@@ -4157,13 +4164,14 @@ pub async fn check_presented_svid(
         } else {
             local_fallback_tenant.to_string()
         },
+        session: row.session,
     })
 }
 
 /// Re-check, on a live connection, the SVID it answers for
 /// (Executor-Enrollment §3.1.1, "A live connection follows its SVID"): it must
 /// still pass [`check_presented_svid`] and still authorize the organization
-/// the connection was admitted with. The gateway runs
+/// and the session scope the connection was admitted with. The gateway runs
 /// it with its lease renewal and before it releases anything on the
 /// connection: a credential grant, a recording-upload or session-import
 /// token. The command dispatcher re-checks the lease's bound serial before
@@ -4172,11 +4180,16 @@ pub async fn recheck_live_identity(
     database: Option<&Database>,
     cert: &ExecutorCertIdentity,
     tenant: &str,
+    session: Option<&ah_local_db::SvidSessionScope>,
 ) -> Result<()> {
     let live = check_presented_svid(database, cert, tenant).await?;
     anyhow::ensure!(
         live.tenant == tenant,
         "executor SVID now authorizes another organization"
+    );
+    anyhow::ensure!(
+        live.session.as_ref() == session,
+        "executor SVID's session scope changed"
     );
     Ok(())
 }
@@ -4198,7 +4211,7 @@ pub fn close_for_inactive_svid(connection: &quinn::Connection) {
 /// the executor renewed it (`ControlMessage::SvidRenewed`; Executor-Enrollment
 /// §3.1.1). The serial must be an issuance the store knows, on every backend
 /// (an unknown one would escape every later re-check), of the same executor
-/// id and SPIFFE id, live, of the same organization; and
+/// id and SPIFFE id, live, of the same organization and session scope; and
 /// the lease this gateway holds is rebound to it, so placement reads the
 /// renewed SVID. Returns the identity to re-check from now on.
 async fn adopt_renewed_svid(
@@ -4206,6 +4219,7 @@ async fn adopt_renewed_svid(
     gateway_claim: Option<&(Arc<Database>, String, i64)>,
     cert: &ExecutorCertIdentity,
     tenant: &str,
+    session: Option<&ah_local_db::SvidSessionScope>,
     renewed_serial: &str,
 ) -> Result<ExecutorCertIdentity> {
     let database = database.context("this gateway keeps no issuance store")?;
@@ -4230,7 +4244,7 @@ async fn adopt_renewed_svid(
     );
     let mut renewed = cert.clone();
     renewed.serial_hex = renewed_serial.to_string();
-    recheck_live_identity(Some(database), &renewed, tenant).await?;
+    recheck_live_identity(Some(database), &renewed, tenant, session).await?;
     let rebound = ah_local_db::ExecutorGatewayStore::new(lease_db.pool())
         .rebind_serial(
             ah_local_db::DEFAULT_CELL_ID,
@@ -4247,6 +4261,41 @@ async fn adopt_renewed_svid(
         "this gateway no longer holds the connection's lease"
     );
     Ok(renewed)
+}
+
+/// Whether a session-scoped connection may redeem the credential grant of
+/// `command_id`: the command must be one delivered to this executor of this
+/// organization, for the connection's own session (Executor-Enrollment
+/// §3.1.1). Read on the gateway's own login from the durable command.
+async fn command_is_for_session(
+    database: Option<&Database>,
+    executor_id: &str,
+    org_id: &str,
+    command_id: &str,
+    session: &ah_local_db::SvidSessionScope,
+) -> bool {
+    let Some(database) = database else {
+        return false;
+    };
+    match ah_local_db::CommandStore::new(database.pool())
+        .delivery_of(command_id, executor_id, org_id)
+        .await
+    {
+        Ok(Some((verb, payload))) => {
+            crate::agent::command_dispatch_worker::request_of(&verb, payload.as_deref())
+                .is_some_and(|request| request.session_id() == Some(session.session_id.as_str()))
+        }
+        Ok(None) => false,
+        Err(error) => {
+            warn!(
+                executor_id = %executor_id,
+                command_id = %command_id,
+                error = %error,
+                "could not read the command a credential redemption names"
+            );
+            false
+        }
+    }
 }
 
 /// The gateway-wide state every executor connection is served against.
@@ -4617,9 +4666,9 @@ pub async fn handle_executor_connection(
     // and the tenant it authorizes. The refusal message is the shared
     // `HELLO_ACK_SVID_NOT_ACTIVE` marker, which is what lets the executor tell
     // "re-run the mint" from "retry with what you have" (§2.4.1 long absence).
-    let authoritative_tenant_id =
+    let (authoritative_tenant_id, bound_session) =
         match check_presented_svid(database.as_deref(), &cert_identity, expected_tenant_id).await {
-            Ok(live) => live.tenant,
+            Ok(live) => (live.tenant, live.session),
             Err(err) => {
                 warn!(
                     remote = %remote_addr,
@@ -4932,6 +4981,7 @@ pub async fn handle_executor_connection(
                         database.as_deref(),
                         &cert_identity,
                         &authoritative_tenant_id,
+                        bound_session.as_ref(),
                     )
                     .await
                     {
@@ -5041,6 +5091,7 @@ pub async fn handle_executor_connection(
                                 database.as_deref(),
                                 &cert_identity,
                                 &authoritative_tenant_id,
+                                bound_session.as_ref(),
                             )
                             .await
                             {
@@ -5170,14 +5221,48 @@ pub async fn handle_executor_connection(
                             // connection's SVID-proven executor and
                             // organization.
                             Ok(ControlMessage::RedeemCredentials(redeem)) => {
-                                let answer = redeem_executor_credentials(
-                                    database.as_deref(),
-                                    credential_key.as_ref(),
-                                    &executor_id,
-                                    &authoritative_tenant_id,
-                                    &redeem,
-                                )
-                                .await;
+                                // A session-scoped identity redeems only its own
+                                // session's credentials (§3.1.1).
+                                let in_scope = match bound_session.as_ref() {
+                                    None => true,
+                                    Some(session) => {
+                                        command_is_for_session(
+                                            database.as_deref(),
+                                            &executor_id,
+                                            &authoritative_tenant_id,
+                                            &redeem.command_id,
+                                            session,
+                                        )
+                                        .await
+                                    }
+                                };
+                                let answer = if in_scope {
+                                    redeem_executor_credentials(
+                                        database.as_deref(),
+                                        credential_key.as_ref(),
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                        &redeem,
+                                    )
+                                    .await
+                                } else {
+                                    warn!(
+                                        target: "ah_audit",
+                                        event = "executor_credential_redemption_refused",
+                                        executor_id = %executor_id,
+                                        org_id = %authoritative_tenant_id,
+                                        command_id = %redeem.command_id,
+                                        reason = "the command is not for the session this identity is bound to",
+                                        "refused an executor's credential redemption"
+                                    );
+                                    ControlMessage::CredentialRedemptionRefused(
+                                        ah_connectivity::control_messages::CredentialRedemptionRefused {
+                                            code: ah_executor_control_proto::CREDENTIALS_REFUSED_CODE
+                                                .to_string(),
+                                            message: None,
+                                        },
+                                    )
+                                };
                                 if let Err(err) = send_control_message(&mut bi_send, &answer).await
                                 {
                                     warn!(
@@ -5193,14 +5278,36 @@ pub async fn handle_executor_connection(
                             // bound to this connection's SVID-proven executor
                             // and organization.
                             Ok(ControlMessage::IssueRecordingUploadToken(ask)) => {
-                                let answer = issue_recording_upload_token(
-                                    database.as_deref(),
-                                    recording_upload_tokens.as_ref(),
-                                    &executor_id,
-                                    &authoritative_tenant_id,
-                                    &ask,
-                                )
-                                .await;
+                                // A session-scoped identity gets only its own
+                                // session's recording token (§3.1.1).
+                                let answer = if bound_session
+                                    .as_ref()
+                                    .is_some_and(|session| session.session_id != ask.session_id)
+                                {
+                                    warn!(
+                                        target: "ah_audit",
+                                        event = "recording_upload_token_refused",
+                                        executor_id = %executor_id,
+                                        org_id = %authoritative_tenant_id,
+                                        session_id = %ask.session_id,
+                                        reason = "another session than the one this identity is bound to",
+                                        "refused an executor's recording-upload token"
+                                    );
+                                    ControlMessage::RecordingUploadTokenRefused(
+                                        ah_connectivity::control_messages::RecordingUploadTokenRefused {
+                                            code: RECORDING_UPLOAD_REFUSED_CODE.to_string(),
+                                        },
+                                    )
+                                } else {
+                                    issue_recording_upload_token(
+                                        database.as_deref(),
+                                        recording_upload_tokens.as_ref(),
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                        &ask,
+                                    )
+                                    .await
+                                };
                                 if let Err(err) = send_control_message(&mut bi_send, &answer).await
                                 {
                                     warn!(
@@ -5216,14 +5323,32 @@ pub async fn handle_executor_connection(
                             // bound to this connection's SVID-proven executor,
                             // organization and owner.
                             Ok(ControlMessage::IssueSessionImportToken(_)) => {
-                                let answer = issue_session_import_token(
-                                    database.as_deref(),
-                                    recording_upload_tokens.as_ref(),
-                                    &executor_id,
-                                    &authoritative_tenant_id,
-                                    &cert_identity.serial_hex,
-                                )
-                                .await;
+                                // A per-session VM imports nothing: it serves
+                                // one placed session (§3.1.1).
+                                let answer = if bound_session.is_some() {
+                                    warn!(
+                                        target: "ah_audit",
+                                        event = "session_import_token_refused",
+                                        executor_id = %executor_id,
+                                        org_id = %authoritative_tenant_id,
+                                        reason = "a session-scoped identity imports no sessions",
+                                        "refused an executor's session-import token"
+                                    );
+                                    ControlMessage::RecordingUploadTokenRefused(
+                                        ah_connectivity::control_messages::RecordingUploadTokenRefused {
+                                            code: RECORDING_UPLOAD_REFUSED_CODE.to_string(),
+                                        },
+                                    )
+                                } else {
+                                    issue_session_import_token(
+                                        database.as_deref(),
+                                        recording_upload_tokens.as_ref(),
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                        &cert_identity.serial_hex,
+                                    )
+                                    .await
+                                };
                                 if let Err(err) = send_control_message(&mut bi_send, &answer).await
                                 {
                                     warn!(
@@ -5271,6 +5396,7 @@ pub async fn handle_executor_connection(
                                     gateway_claim.as_ref(),
                                     &cert_identity,
                                     &authoritative_tenant_id,
+                                    bound_session.as_ref(),
                                     &renewed.serial_hex,
                                 )
                                 .await

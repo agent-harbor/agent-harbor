@@ -900,6 +900,10 @@ impl<'a> ExecutorGatewayStore<'a> {
     /// and on the authorization, so the answer does not depend on row security
     /// alone.
     ///
+    /// Only a lease bound to an `executor`-scoped issuance is listed: a
+    /// per-session VM's session-scoped identity is never a candidate
+    /// (Executor-Enrollment §3.1.1).
+    ///
     /// Locally (SQLite) the same predicates read `executor_gateways` directly.
     /// There a lease is keyed by the local fleet's tenant, which need not be
     /// the tenant the local issuance store stamped, so the organization
@@ -954,6 +958,11 @@ impl<'a> ExecutorGatewayStore<'a> {
         };
         let limit_clause = if limit_one { " LIMIT 1" } else { "" };
         let relation = rows.relation();
+        // Executor-Enrollment §3.1.1: only an executor of the organization's
+        // fleet is live here. A per-session VM's identity is session-scoped;
+        // it holds a lease while connected but is never a candidate, nor
+        // reported as one of the organization's connected executors.
+        let scope = crate::enrollment::SVID_SCOPE_EXECUTOR;
         let sql = portable_conn(
             conn,
             &format!(
@@ -974,6 +983,7 @@ impl<'a> ExecutorGatewayStore<'a> {
                           AND s.serial_hex = g.svid_serial
                           AND s.revoked_at IS NULL
                           AND s.expires_at > ?
+                          AND s.scope = '{scope}'
                           {team_clause}
                  )
                    {requested_clause}
@@ -1307,6 +1317,7 @@ mod tests {
                 issued_at: 100,
                 expires_at: 10_000,
                 revoked_at: None,
+                session: None,
             })
             .await
             .unwrap();

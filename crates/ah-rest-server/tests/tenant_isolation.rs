@@ -5418,6 +5418,7 @@ async fn test_executor_inventory_includes_org_scoped_live_byo_gateway() {
                 issued_at: now - 1,
                 expires_at: now + 3_600,
                 revoked_at: None,
+                session: None,
             })
             .await
             .expect("record active executor SVID");

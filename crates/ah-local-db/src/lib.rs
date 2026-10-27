@@ -159,7 +159,8 @@ pub use delegated_agents::{
 /// rotation eligibility / revocation table.
 pub use enrollment::{
     BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
-    IssuedSvidStore, PickupRedeemOutcome,
+    IssuedSvidStore, PickupRedeemOutcome, SVID_SCOPE_EXECUTOR, SVID_SCOPE_SESSION,
+    SvidSessionScope, session_is_live_on,
 };
 
 /// Replay / retry state of the provider-neutral inbound message API.
