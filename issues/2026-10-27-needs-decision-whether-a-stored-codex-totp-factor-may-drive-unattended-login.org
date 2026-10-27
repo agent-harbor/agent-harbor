@@ -1,0 +1,39 @@
+#+TITLE: NEEDS-DECISION: whether a stored Codex TOTP factor may ever be used for unattended re-login, and under which selection rule
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor @ the CXR M6 commit
+  :area: `specs/Credential-Automation.md` (autonomy dial, CRED-AREQ4); `specs/Credentials-Management.md` (selection, MAS-AREQ6); `specs/Codex-OAuth-Refresh.md` § Factors
+  :END:
+
+* Observed
+
+  CXR M6 seals an operator-provided TOTP seed for a Codex account in the vault. Storage only:
+  nothing in this branch reads the seed to produce a code, submits a code, or drives a provider
+  page. The operator enters codes by hand, as with the M5 device approval.
+
+  Whether a sealed factor should ever be *used* unattended is a policy question with two open
+  parts that the specs do not settle for Codex:
+
+  1. The autonomy level of an account decides whether stored factors may satisfy an unattended
+     login (CRED-AREQ4, `LoginAutonomy::StoredFactors`). Codex accounts do not yet have a
+     recorded autonomy level in the custody record.
+  2. The selection rule that decides when an account with a factor is preferred or excluded is
+     being finalised in the Credentials-Management selection policy (CRED-SEL, MAS-AREQ6 and the
+     operator decisions OD-16..OD-27). Those decisions are still proposed.
+
+* Expected
+
+  The operator decides, in the CRED-SEL / autonomy specs: (a) whether a Codex TOTP factor
+  may inform any unattended path at all, and if so, under which autonomy level; and (b) how
+  such an account is ranked or excluded by selection. Until then M6 stays storage only, and
+  nothing in the refresh or re-login paths reads a stored factor.
+
+  Note also that any use would be a driver outside this build (CXR-AREQ8), because AH must not
+  submit a code to a provider page itself.
+
+* Repro
+
+  Not applicable: this is a decision, not a defect.

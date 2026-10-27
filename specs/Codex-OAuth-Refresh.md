@@ -641,6 +641,28 @@ state, and the opt-in breakage telemetry. Both need decisions in another campaig
 `issues/2026-10-27-codex-needs-attention-has-no-dashboard-state-or-durable-route.org`. A dedicated
 durable operator notification is a documented follow-up.
 
+### M6 as built (operator TOTP factors, storage only)
+
+- **Scope:** Codex accounts only. `ah credentials 2fa add-totp <codex-account>` reads the Base32 seed
+  from stdin (`--secret` still works, with a deprecation warning; removal is scheduled for a later
+  release, per O5). Passkeys are refused for Codex (O3).
+- **Storage:** the seed is a sealed vault service object `codex-totp-<label>`, and the label index
+  is `codex-totp-index`. Both are in the vault sync ledger, so the high-mem store receives them.
+  Listing reads only the index, so no seed is decrypted to list. The validator is the authenticator
+  crate's own Base32 decoder.
+- **Fixes the earlier defect for Codex:** the older `2fa` store writes under `keys/`, which sync does
+  not read (`issues/2026-10-26-the-two-factor-store-documents-a-sync-it-does-not-perform.org`). The
+  Codex path does not use that store. Non-Codex accounts are unchanged.
+- **Not built, on purpose:** no code generation, no code submission, no provider UI, and no unattended
+  use of the factor. Whether it may ever be used is recorded as a NEEDS-DECISION issue
+  (`issues/2026-10-27-needs-decision-whether-a-stored-codex-totp-factor-may-drive-unattended-login.org`).
+- **Tests:** `crates/ah-cli/tests/codex_totp_m6.rs` (seven cases over a real vault: sealed and synced,
+  never plaintext on disk, duplicate refused without overwrite, invalid seed writes nothing, wrong
+  passphrase refused, removal clears index and seed, unknown removal refused) and
+  `crates/ah-credentials/src/codex_factor.rs` unit tests (six).
+- **Gap:** the seed is read from stdin, and there is no no-echo prompt. The codebase has none, so on a
+  terminal the seed is echoed. Piping it in avoids that.
+
 ## Consolidated live steps (run once, on the high-mem server, when the branch is ready to land)
 
 1. **M2 adoption and sync.** Set `credentials.codex.host-id` on the high-mem server, run
@@ -654,7 +676,10 @@ durable operator notification is a documented follow-up.
 4. **M5 browser approval.** Run `ah credentials reauth <codex-account> --method codex-device` on a
    NeedsReauth account, open the printed URL, and approve the code. This is the operator's own act. It
    is the one step that cannot be automated, by the AUP boundary.
-5. **Decision, not a run.** Choose where a rejected token is surfaced durably (the issue above).
+5. **M6 factor storage.** Operator creates the TOTP factor at OpenAI by hand, then pipes the seed to
+   `ah credentials 2fa add-totp <codex-account>` on the high-mem server. Confirm `2fa list` shows it, and
+   that the `codex-totp-index` object reaches the server. AH does not enter or submit any code.
+6. **Decision, not a run.** Choose where a rejected token is surfaced durably (the issue above).
 
 ## Test Strategy
 

@@ -8,6 +8,7 @@ pub mod adoption;
 pub mod amp;
 pub mod cdp_consent;
 pub mod codex_refresh;
+pub mod codex_totp;
 pub mod commands;
 pub mod custody;
 pub mod device_enrollment;

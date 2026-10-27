@@ -1667,6 +1667,10 @@ async fn run_twofa_command(
 ) -> Result<()> {
     use ah_credentials::two_factor::{ManagedPasskeyCredential, VaultTwoFactorStore};
 
+    if crate::credentials::codex_totp::dispatch(config, &command, json).await? {
+        return Ok(());
+    }
+
     match command {
         TwofaCommands::AddTotp {
             account,

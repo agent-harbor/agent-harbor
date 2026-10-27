@@ -19,6 +19,7 @@ pub mod claude;
 pub mod claude_email_login;
 pub mod codex_account;
 pub mod codex_device;
+pub mod codex_factor;
 pub mod codex_oauth;
 pub mod codex_refresh;
 pub mod codex_schedule;
