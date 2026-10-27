@@ -43,6 +43,7 @@ pub mod research;
 pub mod sandbox;
 pub mod sandbox_defaults;
 pub mod sandbox_profiles;
+pub mod screen_activity;
 pub mod secret_shielding;
 pub mod server;
 pub mod session_trust;

@@ -123,7 +123,8 @@ pub struct AccountLimitWindow {
     /// `overage` or `other`.
     pub window_kind: String,
     /// `""` for the account-wide window, else a model family, feature,
-    /// provider limit id or bucket.
+    /// provider limit id or bucket; `reset_credits` for the banked-reset row
+    /// of a `credits` window (milestone AL27, [`AccountResetCredits`]).
     pub scope: String,
     /// The provider's name for the window.
     pub label: Option<String>,
@@ -317,6 +318,190 @@ pub struct AccountLimits {
     /// the same shape; omitted when none did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fallback: Option<AccountLastRefresh>,
+    /// The account's bankable rate-limit resets, one form for every provider
+    /// (milestone AL27; `specs/Account-Limits-Dashboard.md` § "Banked
+    /// resets"; Codex's banked count, Claude's usable-now and next-available
+    /// time): [`AccountResetCredits::of`] over `windows`. Omitted when the
+    /// account has no banked-reset row: a provider or an account without the
+    /// feature, an account not observed since AL27, or a server that
+    /// predates it. A count of 0 is served as 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<AccountResetCredits>,
+    /// The credentials minted in the account, as the vault records them and
+    /// as `ah credentials list --json` shows them under `credentials`
+    /// (`specs/Vault-Account-Credentials-Operations.md` § CLI presentation,
+    /// decision Q90). Named `vault_credentials` here because `credentials`
+    /// already carries the per-device credential facts. Omitted when the
+    /// server reads no registry, or the account has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vault_credentials: Vec<AccountVaultCredential>,
+}
+
+/// The scope of an account's banked-reset row among its `windows` (a
+/// `credits` window whose `limit_value` is the count, unit
+/// [`RESET_CREDITS_UNIT`]); `ah_account_limits::RESET_CREDITS_SCOPE`.
+pub const RESET_CREDITS_SCOPE: &str = "reset_credits";
+
+/// The unit of the banked-reset row; `ah_account_limits::RESET_CREDITS_UNIT`.
+pub const RESET_CREDITS_UNIT: &str = "resets";
+
+/// An account's bankable rate-limit resets, as of the response (milestone
+/// AL27; `specs/Account-Limits-Dashboard.md` § "Banked resets"): one form for
+/// every provider that has them, read passively from the usage answer the
+/// account's agent or collector already receives. Codex states a count of
+/// banked resets (`rate_limit_reset_credits.available_count`); Claude states
+/// whether a reset is usable now and when the next one becomes available
+/// (its usage body's `cedar_ember` / `juniper_tide` members, unconfirmed on
+/// the wire). A fact to show; nothing here claims a reset.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountResetCredits {
+    /// How many resets are usable now: Codex's banked count (`3 banked`),
+    /// Claude's usable grant count (usually 0 or 1, `1 available`). 0 is a
+    /// reading: the account has the feature and nothing usable now.
+    pub available_count: u32,
+    /// When the next reset becomes available (Unix milliseconds), when the
+    /// provider states it and none is usable now (Claude's
+    /// `next_available_at`); `null` otherwise (Codex states none).
+    #[serde(default)]
+    pub next_available_at_ms: Option<i64>,
+    /// The windows a reset clears, as the provider names them
+    /// (`five_hour`, `five_hour,seven_day`); `null` when it does not say.
+    #[serde(default)]
+    pub window: Option<String>,
+    /// When it was last observed (Unix milliseconds, skew-corrected): the
+    /// reading's `as_of`.
+    pub observed_at_ms: i64,
+    /// `fresh`, `stale`, or `rolled_over` when the stated
+    /// `next_available_at` has passed since it was read (a reset is
+    /// presumably available, not observed since); spec § Staleness and
+    /// presumed resets.
+    pub freshness: String,
+    /// `proxy_body`, `provider_api` or `browser_page`.
+    pub source: String,
+    /// The device that observed it.
+    pub device_id: String,
+    /// Whether the provider's field mapping is confirmed: `true` for Codex,
+    /// whose client source reads the count exactly as stored; `false` for
+    /// Claude, whose mapping is read from its client bundle and marked U
+    /// (unconfirmed) until a live observation confirms it.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+/// The limit providers whose banked-reset mapping is confirmed
+/// ([`AccountResetCredits::confirmed`]).
+const CONFIRMED_RESET_PROVIDERS: &[&str] = &["openai-chatgpt"];
+
+impl AccountResetCredits {
+    /// The bankable resets `windows` of an account of `limit_provider`
+    /// state: their banked-reset row ([`RESET_CREDITS_SCOPE`]), when it has a
+    /// whole, non-negative count. The one rule the server, the CLI and the
+    /// WebUI view model apply, so that a client also reads it from a server
+    /// that predates the field and after a `window_updated` event.
+    pub fn of(limit_provider: &str, windows: &[AccountLimitWindow]) -> Option<Self> {
+        let row = windows.iter().find(|window| {
+            window.window_kind == "credits" && window.scope == RESET_CREDITS_SCOPE
+        })?;
+        let count = row
+            .limit_value
+            .filter(|count| count.is_finite() && *count >= 0.0 && count.fract() == 0.0)
+            .filter(|count| *count <= f64::from(u32::MAX))?;
+        Some(AccountResetCredits {
+            available_count: count as u32,
+            next_available_at_ms: row.reset_at_ms,
+            window: row.label.clone(),
+            observed_at_ms: row.observed_at_ms,
+            freshness: row.freshness.clone(),
+            source: row.source.clone(),
+            device_id: row.device_id.clone(),
+            confirmed: CONFIRMED_RESET_PROVIDERS.contains(&limit_provider),
+        })
+    }
+}
+
+/// One credential minted in an account (decision Q90): never a secret, only
+/// its label, kind, holder, state and whether its secret is on the device
+/// that answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountVaultCredential {
+    /// The credential id (`c-` and 12 hex digits); empty for one an older
+    /// release's entry implies.
+    pub id: String,
+    /// Its label, unique within the account.
+    pub label: String,
+    /// `non-reusable` (a rotating token family, one holder) or `reusable`.
+    pub kind: String,
+    /// The recorded credential kind (`rotating-token`, ...), when known.
+    #[serde(default)]
+    pub credential_kind: Option<String>,
+    /// `active`, `retired` or `removed`.
+    pub state: String,
+    /// When it was minted (RFC 3339).
+    #[serde(default)]
+    pub minted_at: Option<String>,
+    /// How (`sign-in`, `device-code`, `import`, `adoption`, `migration`, ...).
+    #[serde(default)]
+    pub minted_by: Option<String>,
+    /// Its holder; `None` for a reusable credential.
+    #[serde(default)]
+    pub holder: Option<AccountVaultCredentialHolder>,
+    /// The holder's last report; `None` for a reusable credential or before
+    /// the first one.
+    #[serde(default)]
+    pub holder_state: Option<AccountVaultCredentialState>,
+    /// Whether its secret is on the device that answers.
+    pub secret_here: bool,
+    /// Whether it is the credential that device would use.
+    pub active_here: bool,
+    /// `retired` when that device keeps a retired copy of it.
+    #[serde(default)]
+    pub local_copy: Option<String>,
+    /// Whether the vault has its entry.
+    pub in_vault: bool,
+    /// Why the credential needs the operator: `account_identity_mismatch`
+    /// (its own identity is another provider account than the account's) or
+    /// `concurrent_creation` (recorded under a creation of the name made on
+    /// another device before it saw the vault's entry); `None` normally.
+    #[serde(default)]
+    pub conflict: Option<String>,
+}
+
+/// The holder of a non-reusable credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountVaultCredentialHolder {
+    /// The holder's vault device id.
+    pub device: String,
+    /// The holder's own name for itself.
+    #[serde(default)]
+    pub device_name: Option<String>,
+    /// Whether the holder is the device that answers.
+    pub this_device: bool,
+    /// `llm-proxy` (the remote LLM proxy serves it) or `device`.
+    pub serves: String,
+    /// `held` or `handover-pending`.
+    pub custody: String,
+    /// When custody started (RFC 3339).
+    pub since: String,
+    /// The device a pending handover comes from.
+    #[serde(default)]
+    pub handover_from: Option<String>,
+}
+
+/// A holder's last report of a credential.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountVaultCredentialState {
+    /// `ok`, `refreshing`, `refresh_unavailable`, `needs_login`,
+    /// `reuse_detected`, `secret_missing`, or a device-used login's registry
+    /// status (`active`, `expired`, `error`).
+    pub state: String,
+    /// Since when (RFC 3339).
+    pub since: String,
+    /// When the holder reported it (RFC 3339).
+    pub reported_at: String,
 }
 
 /// A refresh of an account in flight (milestone AL25): the stored reading
@@ -1056,6 +1241,86 @@ mod tests {
             label: label.into(),
             enrolled_at: 1,
         }
+    }
+
+    fn served_window(kind: &str, scope: &str, limit_value: Option<f64>) -> AccountLimitWindow {
+        AccountLimitWindow {
+            window_kind: kind.into(),
+            scope: scope.into(),
+            label: None,
+            used_percent: None,
+            used: None,
+            limit_value,
+            unit: Some(RESET_CREDITS_UNIT.into()),
+            status: "ok".into(),
+            reset_at_ms: None,
+            window_seconds: None,
+            observed_at_ms: 1_800_000_000_000,
+            freshness: "stale".into(),
+            source: "proxy_body".into(),
+            source_detail: Some("/backend-api/wham/usage".into()),
+            device_id: "dev-invented".into(),
+        }
+    }
+
+    /// AL27: the banked resets are the `credits`/`reset_credits` row's
+    /// count, 0 included, with its age, freshness, source and device; no
+    /// such row (or a credits balance of another scope, or a count that is
+    /// no whole number) is no banked resets at all.
+    #[test]
+    fn test_al27_reset_credits_are_read_from_the_banked_reset_row_only() {
+        let codex =
+            |windows: &[AccountLimitWindow]| AccountResetCredits::of("openai-chatgpt", windows);
+        let banked = codex(&[
+            served_window("credits", "", Some(12.5)),
+            served_window("credits", RESET_CREDITS_SCOPE, Some(3.0)),
+        ])
+        .expect("the row is read");
+        assert_eq!(
+            banked,
+            AccountResetCredits {
+                available_count: 3,
+                next_available_at_ms: None,
+                window: None,
+                observed_at_ms: 1_800_000_000_000,
+                freshness: "stale".into(),
+                source: "proxy_body".into(),
+                device_id: "dev-invented".into(),
+                confirmed: true,
+            }
+        );
+        assert_eq!(
+            codex(&[served_window("credits", RESET_CREDITS_SCOPE, Some(0.0))])
+                .map(|banked| banked.available_count),
+            Some(0)
+        );
+        // Claude: the same form, with the next availability and the cleared
+        // window, and its mapping unconfirmed (U).
+        let mut claude_row = served_window("credits", RESET_CREDITS_SCOPE, Some(0.0));
+        claude_row.reset_at_ms = Some(1_800_100_000_000);
+        claude_row.label = Some("five_hour".into());
+        let claude = AccountResetCredits::of("anthropic", &[claude_row]).expect("read");
+        assert_eq!(claude.available_count, 0);
+        assert_eq!(claude.next_available_at_ms, Some(1_800_100_000_000));
+        assert_eq!(claude.window.as_deref(), Some("five_hour"));
+        assert!(!claude.confirmed);
+        for windows in [
+            vec![],
+            vec![served_window("credits", "", Some(3.0))],
+            vec![served_window("other", RESET_CREDITS_SCOPE, Some(3.0))],
+            vec![served_window("credits", RESET_CREDITS_SCOPE, None)],
+            vec![served_window("credits", RESET_CREDITS_SCOPE, Some(-1.0))],
+            vec![served_window("credits", RESET_CREDITS_SCOPE, Some(2.5))],
+        ] {
+            assert_eq!(codex(&windows), None, "{windows:?}");
+        }
+        // The field is omitted when absent and read back when present.
+        let encoded = serde_json::to_value(&banked).expect("encode");
+        assert_eq!(encoded["available_count"], 3);
+        assert_eq!(
+            serde_json::from_value::<AccountResetCredits>(encoded).expect("decode"),
+            banked
+        );
     }
 
     /// Each registry kind maps to one plain kind and label; a Claude

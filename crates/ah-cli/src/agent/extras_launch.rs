@@ -338,11 +338,7 @@ pub fn resolve_launch_enablement(
     // 4. Classify an Extra by loading its manifest from the store (an
     //    unresolvable name is treated conservatively as session-affecting with no
     //    SKU, matching the resolver's `None` handling).
-    let facts = |name: &str| -> Option<ExtraFacts> {
-        let dir = store.extra_dir(name)?;
-        let extra = load_extra(&dir).ok()?;
-        Some(ExtraFacts::from_manifest(&extra.manifest))
-    };
+    let facts = |name: &str| ExtraFacts::from_store(store, name);
 
     // 5. Resolve: union base + `--with`/`--without` + disabled/entitlement clamps
     //    + `affects_sessions` routing.

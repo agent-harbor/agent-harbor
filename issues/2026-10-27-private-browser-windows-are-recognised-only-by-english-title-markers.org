@@ -1,0 +1,53 @@
+#+TITLE: Private browser windows are recognised only by English title markers
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor, SDS15 review (=ah_screen_activity::exclusions::has_private_marker=, =PRIVATE_TITLE_SUFFIXES=, =ALWAYS_PRIVATE_APPS=)
+  :area: the private-window exclusion of the capture building blocks (SAA-AREQ5)
+  :owner: agent-harbor (Screen Activity Archive, SDS15 follow-up)
+  :END:
+
+* Observed
+
+  A window is taken for a private browser window when its window-manager
+  title or accessible window name ends in one of the English markers
+  Chromium, Brave, Edge and Firefox append (" (Incognito)", " (Private)",
+  "InPrivate", "Private Browsing"), or when its application is Tor Browser
+  or Mullvad Browser. Nothing else is consulted. A private window is
+  therefore captured whenever its title carries no such marker:
+
+  - the browser runs in another language: the marker is part of the
+    localized window title, written in that language, and no localized
+    marker is listed;
+  - the browser is in permanent private mode without a marker (Firefox with
+    =browser.privatebrowsing.autostart=, which titles its windows like normal
+    ones), unless it is one of the always-private applications;
+  - Safari, whose private windows carry no title marker (already an
+    Outstanding Task of SDS15 for macOS);
+  - a browser this list does not know.
+
+  The reverse error is harmless and accepted: a normal window whose page
+  title ends in a marker (a page titled "Notes (Private)") is excluded.
+
+  The title read is the window manager's (=_NET_WM_NAME= on X11, the
+  toplevel title on Wayland) and the accessible window name, not the
+  rendered title bar, so a narrow window does not lose the marker to
+  ellipsis; whether a browser shortens a long page title before appending
+  the marker was not checked against a real browser (the end-to-end test
+  uses a GTK stand-in, see the SDS15 Outstanding Tasks).
+
+* Expected
+
+  [[file:../specs/Screen-Activity-Archive.md][Screen-Activity-Archive.md]] SAA-AREQ5: private and incognito windows are
+  never captured, whatever the browser's language.
+
+* Proposed
+
+  A signal that does not depend on the UI language, where a browser exposes
+  one: an incognito-only element of the browser's accessibility tree, or a
+  window property; or, failing those, the localized markers of the shipped
+  browser locales, generated from the browsers' own translation catalogs
+  rather than written by hand. Each needs a real-browser test (the SDS15
+  Outstanding Task "a real-browser variant of the exclusion test").

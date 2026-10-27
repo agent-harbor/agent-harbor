@@ -21,18 +21,17 @@ path = "src/main.rs"
 # the archive's own ChangeDetector, so the benchmark measures the code SDS15
 # builds on rather than a copy of it.
 ah-desktop-guiassert = { workspace = true }
+# The isolated re-execution and the private-session check, shared with the
+# SDS15 capture building block tests.
+ah-private-desktop = { workspace = true }
 ah-screen-activity = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
 hex = { workspace = true }
-# Diff encoding of keyframes decodes and re-encodes PNG (the format GuiAssert
-# captures in); the same major the CLI already links.
-png = "0.18"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-zstd = { workspace = true }
 
 [dev-dependencies]
 # The smoke test needs the real GuiAssert, Xvfb, ffmpeg and python3 with GTK 4

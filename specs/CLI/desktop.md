@@ -1,4 +1,4 @@
-<!-- cspell:words guiassert frontmost -->
+<!-- cspell:words guiassert frontmost SSIM -->
 
 # AH CLI: Desktop Automation and Accessibility
 
@@ -45,6 +45,10 @@ SUBCOMMANDS
   login-session                Open managed interactive login session for an agent profile
   mcp-server                   Run local desktop automation as an MCP server
   ocr                          Extract text from current display via optical character recognition
+  snapshot                     Accessibility snapshot of the focused window, exclusions applied
+                               (see "ah desktop snapshot")
+  detect-changes <FRAME>...    Mark which PNG frames are new visual states (SSIM)
+  detect-windows [IMAGE]       Find windows from pixels alone, in an image or the redacted display
 
 OPTIONS
   --app <NAME>                 Filter window tree by application name (e.g. "Cursor", "Antigravity")
@@ -97,6 +101,78 @@ known, `appId`. The rest of an entry depends on the substrate. GuiAssert
 lists processes (`pid`, `bundleId`, `frontmost`, `hidden`, `accessible`).
 The native Linux reader lists accessibility-tree applications (`role`,
 `states`, `childCount`).
+
+### ah desktop snapshot
+
+```text
+ah desktop snapshot [--session <ID>] [--json] [--image <PATH>] [--no-pixels] [--no-ocr]
+                    [--max-nodes <N>] [--tree-timeout-ms <MS>]
+
+DESCRIPTION
+  An accessibility snapshot of the focused window: its text, roles and bounds (in
+  reading order), application id and name, title and, for a browser, the address
+  bar's URL. A window with no usable accessible text is read by OCR instead (the
+  only case OCR runs). The Screen Activity Archive's layer-1 building block
+  (specs/Screen-Activity-Archive.md § "Capture building blocks as implemented
+  (SDS15)"), as a command.
+
+  Exclusions are applied inside the building block, before anything is printed or
+  written: secure text fields are removed from the text and blanked in the pixels;
+  private and incognito browser windows, capture-protected windows, the
+  [screen-activity.exclusions] deny-apps and deny-urls, and a paused capture
+  ([screen-activity] paused) yield only {"status": "excluded", "reason": ...}. A
+  window whose state cannot be established (an accessibility timeout, an
+  unidentifiable application while deny-apps is set, an unreadable URL while
+  deny-urls is set) is excluded as "unknown-state". A configuration that does not
+  load, or a malformed deny-list entry, refuses the capture (non-zero exit).
+
+  Readers: the GuiAssert substrate (the Linux default; AT-SPI) reads the target
+  session. The native substrate has readers on macOS (AX API) and Windows (UI
+  Automation) behind the `native-desktop-snapshot` build feature, off until they
+  are verified; elsewhere `--substrate native` is refused.
+
+OPTIONS
+  --session <ID>               Desktop session ID or friendly name (default: the
+                               session this process belongs to, else GuiAssert's
+                               `host` session)
+  --image <PATH>               Write the window's redacted pixels as PNG (mode 0600);
+                               nothing is written for an excluded window
+  --no-pixels                  Read only the accessibility tree (and so no OCR)
+  --no-ocr                     Never run OCR
+  --max-nodes <N>              Most accessibility nodes read (default 5000); a
+                               truncated tree withholds the pixels
+  --tree-timeout-ms <MS>       Accessibility deadline before the window counts as an
+                               unknown state (default 2000)
+  --json                       Print the snapshot as JSON
+
+JSON
+  {"status": "captured", "windowId", "appId", "appName", "title", "url", "bounds",
+   "nodes": [{"path", "role", "name", "text", "bounds", "states"}], "text",
+   "textSource": "accessibility" | "ocr" | "none", "ocrWords", "treeTruncated",
+   "redactions": {"secureFields", "coveringWindows", "pixelsWithheld"}}
+  {"status": "excluded", "reason": "paused" | "private-window" | "capture-protected"
+                                   | "denied-app" | "denied-url" | "unknown-state"}
+  {"status": "discarded", "reason": "focus-changed" | "window-moved" | "tree-changed"}
+  {"status": "no-focused-window"}
+```
+
+### ah desktop detect-changes / detect-windows
+
+```text
+ah desktop detect-changes <FRAME>... [--threshold <T>] [--json]
+ah desktop detect-windows [IMAGE] [--session <ID>] [--ocr] [--json]
+
+DESCRIPTION
+  detect-changes compares each PNG frame with the last new state through GuiAssert's
+  `vision-compare --tiles 4x4` and marks it a new state when `1 - SSIM` of its
+  most-changed tile exceeds the threshold (default 0.1, the SDS14 default).
+
+  detect-windows finds windows from pixels alone (GuiAssert `vision-windows`), with
+  each window's title and text under --ocr. Given an IMAGE it reads the file; without
+  one it captures the session's display with every exclusion applied first (an
+  excluded window, or one whose state is unknown, is blanked whole; secure fields
+  are blanked), staged only in a memory-backed directory.
+```
 
 ### ah desktop login-session
 

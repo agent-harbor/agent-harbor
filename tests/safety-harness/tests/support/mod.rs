@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 pub use ah_safety_harness::fixtures::{
     DynamicModeLauncher, HangingLauncher, NeverRunsLauncher, STAND_IN_ACTING_UID,
     STAND_IN_EXIT_CODE, STAND_IN_NONCE, UnsandboxedLauncher, assert_refuses_before_any_step,
-    current_uid, stand_in_privilege, stand_in_tools, stand_in_vm_marker,
+    current_uid, plant_foreign_owned_dir, plant_stale_owned_dir, stand_in_privilege,
+    stand_in_tools, stand_in_vm_marker,
 };
 use ah_safety_harness::{SafetyHarnessConfig, SafetyHarnessError, SafetyLayer};
 

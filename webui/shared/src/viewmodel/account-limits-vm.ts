@@ -411,6 +411,81 @@ export function isBalanceWindow(window: AccountLimitWindow): boolean {
 }
 
 /**
+ * The scope of an account's banked-reset row (AL27; spec § "Banked resets";
+ * `ah_rest_api_contract::RESET_CREDITS_SCOPE`): a `credits` window whose
+ * `limit_value` is the number of rate-limit resets the provider holds banked.
+ */
+export const RESET_CREDITS_SCOPE = 'reset_credits';
+
+/** Whether the window is the account's banked-reset row (AL27). */
+export function isResetCreditsWindow(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'credits' && window.scope === RESET_CREDITS_SCOPE;
+}
+
+/**
+ * An account's bankable resets as the card and the dense table show them
+ * (AL27): one form for every provider (`AccountResetCredits`).
+ */
+export interface BankedResetsModel {
+  /** Resets usable now: Codex's banked count, Claude's usable grant(s); 0 is a reading. */
+  count: number;
+  /** When the next reset becomes available (Unix ms), when stated and none is usable now. */
+  nextAvailableAtMs: number | null;
+  /** The windows a reset clears (`five_hour`, `five_hour,seven_day`), when stated. */
+  window: string | null;
+  /** `3 banked` (Codex), `1 available` / `next: 18:00` / `0 available` (Claude). */
+  label: string;
+  /** The provider's field mapping is confirmed; `false` while it is U (Claude). */
+  confirmed: boolean;
+  /** It was not read within its freshness budget. */
+  stale: boolean;
+  /** How long ago it was read: `20m ago`. */
+  age: string;
+  /** Where it was read: `proxy`, `provider API`, `browser`. */
+  source: string;
+}
+
+/**
+ * The account's bankable resets at `nowMs` (AL27), by the contract's rule
+ * (`AccountResetCredits::of`): the banked-reset row of `windows`, whose
+ * count must be a whole number of at least 0. The row is read rather than
+ * `reset_credits`, so that a `window_updated` event (which updates only the
+ * windows) moves it; the served field stands in when the windows lack the
+ * row. `null` for an account whose provider reported no such feature.
+ */
+export function bankedResetsOf(
+  account: AccountLimits,
+  nowMs: number,
+  clock: ClockFormat = {},
+): BankedResetsModel | null {
+  const row = account.windows.find(isResetCreditsWindow);
+  const served = account.reset_credits;
+  const count = row ? row.limit_value : (served?.available_count ?? null);
+  if (count === null || !Number.isInteger(count) || count < 0) return null;
+  const observedAt = row ? row.observed_at_ms : (served?.observed_at_ms ?? nowMs);
+  const freshness = row ? windowFreshnessAt(row, nowMs) : served?.freshness;
+  const source = row ? row.source : (served?.source ?? '');
+  const next = (row ? row.reset_at_ms : served?.next_available_at_ms) ?? null;
+  const window = (row ? row.label : served?.window) ?? null;
+  const codex = account.limit_provider === 'openai-chatgpt';
+  let label = `${count} ${codex ? 'banked' : 'available'}`;
+  if (count === 0 && next !== null) {
+    const at = formatClockTime(next, nowMs, clock);
+    label = next <= nowMs ? `next: ${at} (passed; not observed since)` : `next: ${at}`;
+  }
+  return {
+    count,
+    nextAvailableAtMs: count === 0 ? next : null,
+    window,
+    label,
+    confirmed: served?.confirmed ?? codex,
+    stale: freshness === 'stale',
+    age: formatAge(Math.max(0, nowMs - observedAt)),
+    source: sourceLabel(source),
+  };
+}
+
+/**
  * The account's availability at `nowMs`. As served, except that an account
  * the server reported held until a time that has now passed is available
  * (its held windows have rolled over; spec § Availability).
@@ -801,7 +876,16 @@ export interface AccountCardModel {
    * that predates it.
    */
   credentialSummary: CredentialSummaryModel | null;
+  /** Every window but the banked-reset row, which is a count, not a meter. */
   meters: WindowMeterModel[];
+  /**
+   * The account's bankable rate-limit resets (AL27), one form for Codex
+   * (its banked count) and Claude (usable now, or the next availability):
+   * the field the AL-WEBUI-DENSE "Bankable resets" column renders, as its
+   * `label` (`3 banked`, `1 available`, `next: 18:00`). 0 is a reading;
+   * `null` when the provider or the account has no such feature.
+   */
+  bankableResets: BankedResetsModel | null;
   provenance: ProvenanceModel | null;
   /** The newest device's facts, shown expanded. */
   credential: CredentialDeviceModel | null;
@@ -1310,7 +1394,9 @@ export function toAccountCardModel(
   nowMs: number,
   options: RenderOptions = {},
 ): AccountCardModel {
-  const windows = orderWindows(account.windows);
+  // The banked-reset row is shown as a count of its own (AL27).
+  const windows = orderWindows(account.windows.filter(window => !isResetCreditsWindow(window)));
+  const bankableResets = bankedResetsOf(account, nowMs, options.clock);
   const newest = account.windows.reduce<AccountLimitWindow | null>(
     (best, window) =>
       best === null || window.observed_at_ms > best.observed_at_ms ? window : best,
@@ -1345,6 +1431,7 @@ export function toAccountCardModel(
     noObservations: !account.no_limit_source && account.windows.length === 0,
     credentialSummary: summary === null ? null : toCredentialSummaryModel(summary, nowMs),
     meters: windows.map(window => toWindowMeterModel(window, nowMs, options)),
+    bankableResets,
     provenance:
       newest === null
         ? null

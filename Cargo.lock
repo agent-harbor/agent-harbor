@@ -1314,9 +1314,11 @@ dependencies = [
  "ah-notification-routing",
  "ah-passthrough-protocol",
  "ah-platform-api",
+ "ah-private-desktop",
  "ah-proc-contain",
  "ah-proc-inspect",
  "ah-project-materializer",
+ "ah-prompt-assembly",
  "ah-proxy-ca-custody",
  "ah-recorder",
  "ah-remote-exec",
@@ -1334,6 +1336,7 @@ dependencies = [
  "ah-sandbox-windows",
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
+ "ah-screen-activity",
  "ah-semantic-index",
  "ah-server",
  "ah-snapshot-service",
@@ -1470,6 +1473,7 @@ dependencies = [
  "wait-timeout",
  "which 6.0.3",
  "winapi",
+ "windows 0.52.0",
  "windows-sys 0.60.2",
  "wiremock",
  "x509-parser 0.16.0",
@@ -1963,6 +1967,8 @@ dependencies = [
  "ah-delegated-agent-session",
  "ah-delegated-agent-workspace",
  "ah-domain-types",
+ "ah-extensions",
+ "ah-lib-loader",
  "ah-local-db",
  "ah-notification-routing",
  "async-trait",
@@ -3155,6 +3161,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-private-desktop"
+version = "0.6.16"
+dependencies = [
+ "ah-desktop-guiassert",
+ "ci-skip-tracker",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-proc-contain"
 version = "0.6.16"
 dependencies = [
@@ -3204,6 +3220,26 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "ah-prompt-assembly"
+version = "0.6.16"
+dependencies = [
+ "ah-domain-types",
+ "ah-extensions",
+ "ah-file-ref",
+ "ah-lib-loader",
+ "ah-local-db",
+ "ah-workflows",
+ "anyhow",
+ "config-core",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3541,6 +3577,7 @@ dependencies = [
  "ah-plugin-protocol",
  "ah-proc-contain",
  "ah-project-materializer",
+ "ah-prompt-assembly",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",
@@ -3561,6 +3598,7 @@ dependencies = [
  "ah-vault",
  "ah-vm",
  "ah-voice",
+ "ah-workflows",
  "ah-workspace-delta",
  "anyhow",
  "argon2",
@@ -3848,10 +3886,18 @@ name = "ah-screen-activity"
 version = "0.6.16"
 dependencies = [
  "ah-desktop-guiassert",
+ "ah-private-desktop",
+ "ah-screen-activity",
  "ci-skip-tracker",
+ "nix 0.30.1",
+ "png 0.18.1",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 1.0.69",
+ "url",
  "which 7.0.3",
+ "zstd",
 ]
 
 [[package]]
@@ -3859,19 +3905,18 @@ name = "ah-screen-capture-bench"
 version = "0.6.16"
 dependencies = [
  "ah-desktop-guiassert",
+ "ah-private-desktop",
  "ah-screen-activity",
  "chrono",
  "ci-skip-tracker",
  "clap",
  "hex",
  "nix 0.30.1",
- "png 0.18.1",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
- "zstd",
 ]
 
 [[package]]
@@ -4483,6 +4528,7 @@ version = "0.6.16"
 dependencies = [
  "ah-repo",
  "async-trait",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -12245,11 +12291,15 @@ dependencies = [
 name = "loop-modes-e2e"
 version = "0.1.0"
 dependencies = [
+ "ah-fs-snapshots",
+ "ah-fs-snapshots-daemon",
  "ah-scenario-format",
  "ah-server",
  "ah-test-paths",
  "anyhow",
  "ci-skip-tracker",
+ "fs-snapshots-test-harness",
+ "rusqlite",
  "serde_json",
  "sysinfo",
  "tempfile",

@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::credentials::adoption;
 use crate::credentials::custody;
 use crate::credentials::sync_policy;
+use crate::credentials::vault_accounts;
 use crate::credentials::vault_bridge;
 use crate::credentials::vault_unlock;
 use crate::login::session::SessionStore;
@@ -94,7 +95,7 @@ pub async fn run_sync_command(
     }
 
     let (server, transport) = sync_transport(args.server.as_deref(), config, &credentials_dir)?;
-    let client = VaultSyncClient::new(transport);
+    let client = with_entry_merger(VaultSyncClient::new(transport), credentials_config);
 
     // `--account`: the registry accounts the push direction looks at, and the
     // vault objects it uploads (theirs only). Resolved before any preview, so
@@ -166,6 +167,16 @@ pub async fn run_sync_command(
     let passphrase = unlocked.as_ref().and_then(|how| how.passphrase().map(str::to_string));
 
     let mut bridge = vault_bridge::BridgeReport::default();
+    // A handover or an intake interrupted on this device is recovered first
+    // (decision Q72's crash table, per credential).
+    let mut recovered = vault_bridge::BridgeReport::default();
+    if vault.is_unlocked() {
+        let recovery = custody::recover_journals(&mut vault, credentials_config, Some(&client))
+            .await
+            .context("recover an interrupted handover")?;
+        recovered.warnings = recovery.lines;
+        recovered.uploaded = recovery.uploaded;
+    }
     // Managed browser profiles this push could not seal. They are reported with
     // the rest of the bridge report, and make the command fail once the objects
     // that could be sealed have been uploaded.
@@ -195,10 +206,11 @@ pub async fn run_sync_command(
                     skip.extend(adopted.skip.clone());
                 }
             }
-            let (handover_skip, handed_over) = hand_over_held_logins(
+            let (handover_skip, handed_over, handover_uploaded) = hand_over_held_logins(
                 config,
                 credentials_config,
                 &mut vault,
+                &client,
                 &args,
                 &selection,
                 &adopted.skip,
@@ -219,6 +231,27 @@ pub async fn run_sync_command(
             .await
             .context("seal registry credentials into the vault before pushing")?;
             bridge.sealed.extend(handed_over);
+            bridge.uploaded.extend(handover_uploaded);
+            // The vault is the account registry (VAR-AREQ1): every credential
+            // this device holds gets its entries, never its secret when it is
+            // a single-holder login.
+            let published = vault_accounts::publish(
+                &mut vault,
+                credentials_config,
+                passphrase.as_deref(),
+                &|account| {
+                    selection.selects(account) && !skip.contains_key(&custody::key_of(account))
+                },
+                vault_accounts::PublishOptions {
+                    relay: Some(&client),
+                    // `--account` names the logins to claim explicitly (Q69).
+                    explicit_claims: !selection.is_all(),
+                    minted_by: None,
+                },
+            )
+            .await
+            .context("record this device's credentials in the vault")?;
+            bridge.merge(published);
         } else {
             bridge.warnings.push(
                 "vault is locked, so credentials added or refreshed since they were last sealed \
@@ -278,8 +311,17 @@ pub async fn run_sync_command(
         Default::default()
     };
 
-    let (report, withheld) =
-        sync_pass(&client, &mut vault, direction, upload_only.as_ref()).await?;
+    let (report, withheld) = {
+        bridge.merge(recovered);
+        sync_pass(
+            &client,
+            &mut vault,
+            direction,
+            upload_only.as_ref(),
+            &bridge.uploaded,
+        )
+        .await?
+    };
     if withheld.locked && !withheld.ids.is_empty() {
         bridge.warnings.push(
             "vault is locked, so no agent login was uploaded (whether one is a rotating login, \
@@ -349,6 +391,12 @@ pub async fn run_sync_command(
             passphrase.as_deref(),
         )
         .await;
+    } else if vault.is_unlocked() {
+        // A push alone: this device's own view follows what it published.
+        let view = vault_accounts::refresh_view(&mut vault, credentials_config)
+            .await
+            .context("list the vault's accounts in the registry")?;
+        bridge.listed.extend(view.listed);
     }
     vault.lock();
 
@@ -388,15 +436,21 @@ pub async fn run_sync_command(
 ///
 /// Returns the accounts the reconcile must skip (with the reason) and the
 /// labels handed over.
+#[allow(clippy::too_many_arguments)]
 async fn hand_over_held_logins(
     config: &ConfigResult,
     credentials_config: &CredentialsConfig,
     vault: &mut Vault,
+    client: &VaultSyncClient,
     args: &SyncArgs,
     selection: &adoption::AccountSelection,
     adoption_skip: &BTreeMap<(String, String), String>,
     passphrase: Option<&str>,
-) -> Result<(BTreeMap<(String, String), String>, Vec<String>)> {
+) -> Result<(
+    BTreeMap<(String, String), String>,
+    Vec<String>,
+    BTreeMap<String, u64>,
+)> {
     let mut skip = BTreeMap::new();
     let mut registry = ah_credentials::storage::load_registry(credentials_config)
         .await
@@ -424,11 +478,11 @@ async fn hand_over_held_logins(
         }
     }
     if candidates.is_empty() {
-        return Ok((skip, Vec::new()));
+        return Ok((skip, Vec::new(), BTreeMap::new()));
     }
     let registration = match custody::read_registration(args.server.as_deref(), config).await {
         Ok(Some(registration)) => registration,
-        Ok(None) => return Ok((skip, Vec::new())),
+        Ok(None) => return Ok((skip, Vec::new(), BTreeMap::new())),
         Err(error) => {
             for account in &candidates {
                 if account.holder.is_none() {
@@ -441,7 +495,7 @@ async fn hand_over_held_logins(
                     );
                 }
             }
-            return Ok((skip, Vec::new()));
+            return Ok((skip, Vec::new(), BTreeMap::new()));
         }
     };
     let roster = vault.read_devices().context("read the vault device roster")?;
@@ -461,7 +515,7 @@ async fn hand_over_held_logins(
         .collect();
     custody::refuse_held_copies(&unreported, &view)?;
     let Some(target) = view.handover_target.clone() else {
-        return Ok((skip, Vec::new()));
+        return Ok((skip, Vec::new(), BTreeMap::new()));
     };
     let opted_in: BTreeSet<(String, String)> = candidates
         .iter()
@@ -484,12 +538,13 @@ async fn hand_over_held_logins(
             format!("handed over to the LLM proxy host (device {target})"),
         );
     }
-    let handed_over = custody::execute_handovers(vault, credentials_config, plan, &target).await?;
+    let (handed_over, uploaded) =
+        custody::execute_handovers(vault, credentials_config, plan, &target, Some(client)).await?;
     let handed_over = handed_over
         .into_iter()
         .map(|label| format!("{label} (handover to device {target})"))
         .collect();
-    Ok((skip, handed_over))
+    Ok((skip, handed_over, uploaded))
 }
 
 /// The local objects a [`sync_pass`] did not upload
@@ -516,6 +571,7 @@ pub async fn sync_pass(
     vault: &mut Vault,
     direction: SyncDirection,
     only: Option<&BTreeSet<String>>,
+    already_uploaded: &BTreeMap<String, u64>,
 ) -> Result<(SyncReport, Withheld)> {
     let mut report = SyncReport::default();
     let mut withheld = Withheld {
@@ -534,6 +590,44 @@ pub async fn sync_pass(
             })
             .cloned()
             .collect();
+        // What this pass already uploaded at once (a claim, a handover) is
+        // reported as pushed, and put again only when it changed since.
+        let state = vault.read_sync_state()?;
+        let (done, to_push): (Vec<String>, Vec<String>) = to_push.into_iter().partition(|id| {
+            already_uploaded.get(id).is_some_and(|version| {
+                state.objects.get(id).is_some_and(|object| object.version == *version)
+            })
+        });
+        report.pushed.extend(done);
+        // A handover object (sealed to its target device, not under the UMK
+        // alone) that the relay already has at this version was pulled, not
+        // written here: putting it again would meet the relay's version and
+        // open it to resolve the conflict, which only its target can. Only a
+        // handover written here, or a tombstone over one, is uploaded.
+        let has_handover = to_push.iter().any(|id| ah_vault::handover_target(id).is_some());
+        let to_push = if has_handover {
+            let relay: BTreeMap<String, i64> = client
+                .transport()
+                .list_objects()
+                .await?
+                .objects
+                .into_iter()
+                .map(|object| (object.object_id, object.version))
+                .collect();
+            let state = vault.read_sync_state()?;
+            to_push
+                .into_iter()
+                .filter(|id| {
+                    ah_vault::handover_target(id).is_none()
+                        || vault_bridge::is_tombstone_object(vault, id)
+                        || state.objects.get(id).is_none_or(|object| {
+                            relay.get(id).is_none_or(|version| *version < object.version as i64)
+                        })
+                })
+                .collect()
+        } else {
+            to_push
+        };
         client.push_objects(vault, &to_push, &mut report).await?;
         let ids = ids
             .into_iter()
@@ -618,6 +712,14 @@ pub async fn run_background_pass(
     if unlocked {
         vault_bridge::apply_pending_removals(vault, credentials_config).await?;
     }
+    let recovered = if unlocked {
+        custody::recover_journals(vault, credentials_config, Some(client))
+            .await
+            .context("recover an interrupted handover")?
+            .uploaded
+    } else {
+        BTreeMap::new()
+    };
     let previous = if unlocked {
         vault_bridge::snapshot_registry_objects(vault)?
     } else {
@@ -633,7 +735,7 @@ pub async fn run_background_pass(
     };
     // The daemon never uploads a single-holder login's sealed copy either
     // (decisions Q59, Q60): the same pass as `ah credentials sync`.
-    let (sync, _withheld) = sync_pass(client, vault, direction, None).await?;
+    let (sync, _withheld) = sync_pass(client, vault, direction, None, &recovered).await?;
     let mut bridge = vault_bridge::BridgeReport::default();
     if unlocked {
         // Re-apply EVERY registry envelope the vault holds, not only the objects
@@ -703,6 +805,12 @@ pub(crate) async fn apply_pulled_objects(
             }
         }
     }
+    // What the vault says per credential comes first (Q71, Q73, Q89): the
+    // secrets of credentials retired or removed are deleted here, and a copy
+    // of a credential another device holds is retired.
+    let lifecycle = vault_accounts::apply_lifecycle(vault, credentials_config)
+        .await
+        .context("apply the vault's retirements and removals")?;
     let mut bridge = vault_bridge::materialize_into_registry(
         vault,
         credentials_config,
@@ -712,11 +820,23 @@ pub(crate) async fn apply_pulled_objects(
     )
     .await
     .context("materialize pulled credentials into the registry")?;
+    bridge.merge(lifecycle);
 
     let handovers = take_handovers(client, credentials_config, vault, &report.pulled).await?;
     bridge.materialized.extend(handovers.taken);
     bridge.skipped.extend(handovers.skipped);
     bridge.warnings.extend(handovers.warnings);
+    // A handing device whose handover the target took drops its journal.
+    let recovered = custody::recover_journals(vault, credentials_config, Some(client))
+        .await
+        .context("recover an interrupted handover")?;
+    bridge.warnings.extend(recovered.lines);
+    // The registry as a view of the vault (decision Q67): every account the
+    // vault lists, metadata entries included, with its credentials.
+    let view = vault_accounts::refresh_view(vault, credentials_config)
+        .await
+        .context("list the vault's accounts in the registry")?;
+    bridge.listed.extend(view.listed);
     Ok(PullApplication {
         bridge,
         failure: handovers.failure,
@@ -754,11 +874,13 @@ async fn take_handovers(
         .cloned()
         .collect();
     let mut upload = Vec::new();
+    let mut taken = Vec::new();
     for id in ids {
         if vault_bridge::is_tombstone_object(vault, &id) {
             continue;
         }
         match custody::take_handover(vault, credentials_config, &id, &device).await {
+            Ok(custody::HandoverOutcome::Deferred { warning }) => report.warnings.push(warning),
             Ok(custody::HandoverOutcome::Discarded {
                 warning,
                 upload: ids,
@@ -772,6 +894,7 @@ async fn take_handovers(
                 report: custody_report,
             }) => {
                 upload.extend(ids);
+                taken.push((account.name.clone(), account.agent));
                 let label = vault_bridge::account_label(&account.name, &account.agent);
                 for (from, to) in &custody_report.retired {
                     report.skipped.push(format!(
@@ -806,6 +929,8 @@ async fn take_handovers(
             .push_objects(vault, &upload, &mut uploaded)
             .await
             .context("upload the tombstones that replace the handover")?;
+        // T3 done: the entries and tombstones are uploaded.
+        custody::finish_intakes(credentials_config, &taken).await;
     }
     Ok(report)
 }
@@ -823,6 +948,19 @@ fn ensure_no_skipped_profiles(skipped_profiles: &[String]) -> Result<()> {
         skipped_profiles.len(),
         skipped_profiles.join("\n  ")
     )
+}
+
+/// `client` with the merge policy of the vault's account, credential and
+/// status objects ([`vault_accounts::EntryMerger`]; decisions Q71, Q88),
+/// when this store is a vault device (its id stamps merged versions).
+pub(crate) fn with_entry_merger(
+    client: VaultSyncClient,
+    credentials_config: &CredentialsConfig,
+) -> VaultSyncClient {
+    match ah_credentials::held::this_host_device_id(credentials_config) {
+        Some(device) => client.with_merger(vault_accounts::EntryMerger::new(device)),
+        None => client,
+    }
 }
 
 /// Resolve the vault relay to talk to and authenticate a transport for it,
@@ -974,6 +1112,11 @@ fn print_report(
                 ("sealed from registry", &bridge.sealed),
                 ("added to registry", &bridge.materialized),
                 ("kept newer local entry", &bridge.kept_local),
+                ("recorded in the vault", &bridge.published),
+                (
+                    "listed from the vault (secret on another device)",
+                    &bridge.listed,
+                ),
             ] {
                 if !items.is_empty() {
                     println!("  {label}: {}", items.join(", "));

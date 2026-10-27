@@ -28,24 +28,6 @@ use clap::{Parser, Subcommand};
 /// own (see [`isolate`]).
 const ISOLATED_ENV: &str = "AH_SCREEN_CAPTURE_BENCH_ISOLATED";
 
-/// Variables that would point a child at the operator's own desktop. The
-/// benchmark only ever talks to the private sessions it starts, so none of
-/// them may reach any process it spawns.
-const DESKTOP_ENV: &[&str] = &[
-    "DISPLAY",
-    "XAUTHORITY",
-    "WAYLAND_DISPLAY",
-    "WAYLAND_SOCKET",
-    "SWAYSOCK",
-    "I3SOCK",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "AT_SPI_BUS_ADDRESS",
-    "XDG_CURRENT_DESKTOP",
-    "XDG_SESSION_TYPE",
-    "XDG_SESSION_DESKTOP",
-    "DESKTOP_SESSION",
-];
-
 #[derive(Debug, Parser)]
 #[command(
     name = "ah-screen-capture-bench",
@@ -166,52 +148,13 @@ fn parse_duration_ms(value: &str) -> Result<u64, String> {
     }
 }
 
-/// Re-execute this program with the operator's desktop variables removed, a
+/// Re-execute this program without the operator's desktop variables, with a
 /// fixture home and a private runtime directory (both under `work_dir`), so
 /// that no process the benchmark starts can reach the operator's display,
-/// buses or home. Returns only in the isolated process (or on platforms
-/// without `exec`).
-///
-/// `XDG_RUNTIME_DIR` is replaced rather than kept: with no
-/// `DBUS_SESSION_BUS_ADDRESS`, D-Bus clients (GLib's GDBus, sd-bus, zbus)
-/// fall back to `$XDG_RUNTIME_DIR/bus`, the operator's session bus on a
-/// systemd host (the user-bus convention of `sd_bus_open_user(3)`,
-/// <https://www.freedesktop.org/software/systemd/man/latest/sd_bus_open_user.html>).
+/// buses or home (`ah_private_desktop::isolation::reexec_isolated`). Returns
+/// only in the isolated process (or on platforms without `exec`).
 fn isolate(work_dir: &std::path::Path) -> std::io::Result<()> {
-    if std::env::var_os(ISOLATED_ENV).is_some() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        use std::os::unix::process::CommandExt as _;
-        let home = work_dir.join("home");
-        let runtime = work_dir.join("runtime");
-        std::fs::create_dir_all(&home)?;
-        std::fs::create_dir_all(&runtime)?;
-        // The XDG Base Directory spec requires the runtime directory to be
-        // owned by the user with mode 0700.
-        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))?;
-        let mut command = std::process::Command::new(std::env::current_exe()?);
-        command.args(std::env::args_os().skip(1));
-        for key in DESKTOP_ENV {
-            command.env_remove(key);
-        }
-        command
-            .env(ISOLATED_ENV, "1")
-            .env("XDG_RUNTIME_DIR", &runtime)
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", home.join(".local/share"))
-            .env("XDG_CACHE_HOME", home.join(".cache"))
-            .env("XDG_STATE_HOME", home.join(".local/state"));
-        Err(command.exec())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = work_dir;
-        Ok(())
-    }
+    ah_private_desktop::isolation::reexec_isolated(ISOLATED_ENV, work_dir)
 }
 
 fn default_out_dir() -> PathBuf {

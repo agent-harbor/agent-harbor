@@ -42,6 +42,10 @@ struct MockState {
     /// The LLM proxy registration `GET /api/v1/llm-proxy/registration`
     /// answers (`404` while unset).
     registration: Arc<Mutex<Option<Value>>>,
+    /// Object ids `GET /api/v1/vault/objects` leaves out of its listing,
+    /// while `GET` and `PUT` of them work as usual
+    /// ([`MockVaultRelay::hide_from_listing`]).
+    hidden_from_listing: Arc<Mutex<std::collections::BTreeSet<String>>>,
 }
 
 /// A running relay; [`MockVaultRelay::stop`] shuts it down.
@@ -108,6 +112,36 @@ impl MockVaultRelay {
                 ciphertext,
             },
         );
+    }
+
+    /// Take `id` off the relay, returning `(version, ciphertext)` as it was
+    /// stored: a test hides one device's write from another this way, to
+    /// stage two writes neither device saw before making its own.
+    #[allow(dead_code)]
+    pub fn remove_object(&self, id: &str) -> Option<(i64, String)> {
+        self.state
+            .objects
+            .lock()
+            .expect("lock")
+            .remove(id)
+            .map(|object| (object.version, object.ciphertext))
+    }
+
+    /// Leave `id` out of the object listing (a device that lists the relay
+    /// before it writes does not see it), while a `PUT` of it still meets
+    /// the stored version and a `GET` still answers it: a test stages two
+    /// writes made from the same read this way, the second refused with
+    /// `409` (decision Q69's compare-and-set). [`Self::show_in_listing`]
+    /// ends it.
+    #[allow(dead_code)]
+    pub fn hide_from_listing(&self, id: &str) {
+        self.state.hidden_from_listing.lock().expect("lock").insert(id.to_string());
+    }
+
+    /// List `id` again ([`Self::hide_from_listing`]).
+    #[allow(dead_code)]
+    pub fn show_in_listing(&self, id: &str) {
+        self.state.hidden_from_listing.lock().expect("lock").remove(id);
     }
 
     /// Stop serving.
@@ -213,8 +247,10 @@ async fn list_objects(State(state): State<MockState>, headers: HeaderMap) -> Res
         return resp;
     }
     let objects = state.objects.lock().expect("lock");
+    let hidden = state.hidden_from_listing.lock().expect("lock").clone();
     let list: Vec<Value> = objects
         .iter()
+        .filter(|(id, _)| !hidden.contains(*id))
         .map(|(id, o)| json!({ "objectId": id, "version": o.version }))
         .collect();
     (StatusCode::OK, Json(json!({ "objects": list }))).into_response()

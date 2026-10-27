@@ -1,0 +1,42 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-prompt-assembly"
+description = "Shared session prompt assembly: base prompt, role prompt and the prompt fragments of the session's enabled Extensions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# `AgentSoftware` answers which system-prompt channel an agent has.
+ah-domain-types = { workspace = true }
+# Extension manifests (`[[prompt_fragments]]`), payload capture, option
+# resolution, slots and the per-role set resolver.
+ah-extensions = { workspace = true }
+# Prompt references (`ah-lib://`, plain paths, `ah-db://`) are parsed by the
+# one file-reference parser, which carries the `ah-lib://` traversal guard.
+ah-file-ref = { workspace = true }
+# Base and role prompts resolve through the ah-lib overlay chain.
+ah-lib-loader = { workspace = true }
+# The database handle `ah-db://` fragment virtual files are read through, on the
+# server's spawn paths (`virtual_files`).
+ah-local-db = { workspace = true }
+# Prompt programs run under the workflow-command contract.
+ah-workflows = { workspace = true }
+anyhow = { workspace = true }
+# Configuration provenance: the origin of each key that shaped a prompt.
+config-core = { workspace = true }
+hex = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+# The role-registry cells drive a nested include through a temporary ah-lib
+# overlay.
+tempfile = { workspace = true }
+# `virtual_files` cells read a real in-memory SQLite virtual-files store.
+tokio = { workspace = true, features = ["macros", "rt"] }

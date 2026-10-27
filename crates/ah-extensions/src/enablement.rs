@@ -51,7 +51,8 @@ use serde_json::Value as J;
 use crate::entitlement::{EntitlementSource, enforce_entitlement};
 use crate::floor::{ref_identity, resolve_extras};
 use crate::fragment::{DisabledExtra, disabled_extras, enabled_flags};
-use crate::schema::ExtraManifest;
+use crate::schema::{ExtraManifest, load_extra};
+use crate::store::ExtensionStore;
 
 /// The manifest-derived facts the resolver needs about one Extra: where it is
 /// selectable (`affects_sessions`, EX10) and whether it is a paid Extra whose
@@ -74,6 +75,20 @@ impl ExtraFacts {
             affects_sessions: manifest.affects_sessions(),
             paid_sku: manifest.paid_sku().map(str::to_string),
         }
+    }
+
+    /// Classify the Extension `name` by loading its manifest from `store`: the
+    /// `facts` callback the set resolvers ([`resolve_enablement`],
+    /// [`resolve_role_extras`](crate::role::resolve_role_extras)) take.
+    ///
+    /// Returns `None` both when the store has no Extension by that name and when
+    /// its manifest fails to load. The resolvers read `None` conservatively as a
+    /// session-affecting Extension with no paid SKU, so an unresolvable name is
+    /// never silently routed away from a session.
+    pub fn from_store<S: ExtensionStore + ?Sized>(store: &S, name: &str) -> Option<Self> {
+        let dir = store.extension_dir(name)?;
+        let extra = load_extra(&dir).ok()?;
+        Some(Self::from_manifest(&extra.manifest))
     }
 }
 

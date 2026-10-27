@@ -199,6 +199,7 @@ impl AccountLimitCollector for FixtureCollector {
                 facts: None,
                 retry_after: None,
                 variant: None,
+                member_drifts: Vec::new(),
             }),
             Answer::Error(error) => Err(error),
         }
@@ -1679,6 +1680,7 @@ impl AccountLimitCollector for GatedCollector {
             facts: None,
             retry_after: None,
             variant: None,
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -1754,6 +1756,7 @@ impl AccountLimitCollector for SplitCollector {
             facts: None,
             retry_after: None,
             variant: None,
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -2244,6 +2247,7 @@ impl AccountLimitCollector for RacingPlanCollector {
             }),
             retry_after: None,
             variant: None,
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -2962,6 +2966,7 @@ impl AccountLimitCollector for PageArmsCollector {
             facts: None,
             retry_after: None,
             variant: Some(variant),
+            member_drifts: Vec::new(),
         })
     }
 }

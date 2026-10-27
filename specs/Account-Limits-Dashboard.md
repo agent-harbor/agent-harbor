@@ -2,7 +2,7 @@
 
 # Account Limits Dashboard
 
-> **Status:** ☐ Planned. Milestones AL1-AL25 in
+> **Status:** ☐ Planned. Milestones AL1-AL27 in
 > [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The
 > current state of the code is described in [Current state](#current-state),
@@ -93,6 +93,7 @@ wait-out, which today read the merged snapshot.
 | Fallback exercise                                       | ⚠     | AL23 implemented: `[credentials.account-limits.fallback-exercise]` (`device-class`, `ratio` through the policy floor, `max-per-day`); one seeded Bernoulli draw per successful scheduled refresh, the least recently exercised fallback, its reading compared (`ah_account_limits::exercise::compare`) and discarded; the exercise columns in the collector state, REST `collectors[]`, `ah credentials status <account>` and the WebUI note. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Staleness-triggered refresh and the setup-token probe   | ⚠     | AL25 (AL-AUTO-REFRESH) implemented: a stale window triggers a refresh through the account's quota-free path with no flag (`auto-refresh`); `anthropic.unified_probe` reads a Claude setup-token account's unified headers from one bounded probe, unattended only where `[credentials.account-limits.probe]` allows it and on `--refresh` always, throttled per account; `refreshing` in REST, the CLI and the WebUI card. The live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Fallback chain, refresh record and live WebUI refresh   | ⚠     | AL26 (AL-FALLBACK-TELEMETRY) implemented: an active refresh (a stale turn or an operator's) passes a failed path (transport, throttle, drift) on to the next, in the order usage API, browser page, agent screen, probe (`active_paths`), under every path's own standing, pacing, per-host cap and the probe's bounds; each turn that called a path is recorded in memory as the account's `last_refresh` and `last_fallback` (REST, the SSE `snapshot` and `refresh_recorded`, the view model and the card's line); a fallback the primary's failure caused is handed to `SchedulerBreakage::observe_fallback_taken`, which builds nothing while `REPORT_FALLBACK_TAKEN` is off (no report class); the WebUI marks every refresh live from `refresh_started` and `refresh_finished` and never POSTs one on its own; the long-running proxy's prepared sessions report breakage over the outbox route. The just-recipe leg and the NEEDS-LIVE step remain.                                                                                                                                                          |
+| Banked resets (Codex count, Claude availability)        | ⚠     | AL27 (AL-RESET-CREDITS) implemented: the bankable resets of an account, read passively from the usage bodies the proxy and the provider-API collectors already see (Codex `rate_limit_reset_credits.available_count`; Claude `juniper_tide` / `cedar_ember`, unconfirmed U), stored as the `credits` / `reset_credits` row, served as `reset_credits` (REST, SSE), the CLI OTHER note and the WebUI card and view-model field `bankableResets`. No request is added; no claim, list or reserve opt-in is ever sent. See [Banked resets](#banked-resets).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Goals `[status:proposed]`
@@ -218,6 +219,11 @@ the display**, to show "N banked resets (next expires in 3 d, as of 20 min ago)"
 limit state in `ah credentials status` and the WebUI. It extends the `available_resets` and
 `reset_expiries` fields below and changes no existing one; questions 48 to 57 of the data contract list
 what it needs.
+
+The read and display part is milestone AL27 ([Banked resets](#banked-resets)), for Codex and, from
+the Claude Code bundle (unconfirmed), for Claude: the count and its `as_of_ms` are stored per
+account and shown; the list read (OD-33), the claim and the reserve opt-in stay out, and the
+selection snapshot keeps `available_resets` at 0, so AL-AREQ8 stands.
 
 The operator added the next three goals on 2026-10-23, when the follow-ups
 of the Claude manual-refresh path were scheduled. None of them delays the
@@ -392,7 +398,7 @@ What exists today, verified on `agents` @ `c7326da697`:
   `claude:work-a`; the registry's own serde spelling is `Claude`) and `<name>` is the registry name. This pair is already the
   registry's uniqueness key ([Credentials-Management.md § Account
   Metadata](Credentials-Management.md#account-metadata)), and it is
-  preserved by vault sync across devices. ☐ Proposed (Q81, Q86 of
+  preserved by vault sync across devices. ☐ Approved 2026-10-27 (Q81, Q86 of
   [Vault-Account-Credentials.md](Vault-Account-Credentials.md)): an account
   can have several credentials, one per device that uses it; observations
   through any of them are recorded under the account's `account_id`, and a
@@ -495,6 +501,113 @@ and otherwise one of:
 
 `label` is the provider's human-readable name of the window, where it has
 one.
+
+#### Banked resets
+
+Serves: AL-AREQ1, AL-AREQ6, AL-AREQ11; milestone AL27 (AL-RESET-CREDITS). Read and display only:
+spending a reset stays outside this campaign (AL-AREQ8), and the claim belongs to account
+selection ([Credentials-Management.md § Banked reset credits](Credentials-Management.md#mas-reset-credits)).
+
+Two providers let an account bank rate-limit resets, and both state them in the usage answer the
+proxy already observes and the provider-API collectors already fetch:
+
+| Provider           | Member of the usage body                                                                                                                                                                   | Source of the mapping                                                                                                                                 | Status |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------ |
+| Codex (ChatGPT)    | `wham/usage` `rate_limit_reset_credits: {available_count: i64}` (optional), beside `rate_limit_upsell` (optional, opaque)                                                                  | `RateLimitStatusWithResetCredits` in `third-party/codex/codex-rs/backend-client/src/types.rs`, read by `get_rate_limits_with_reset_credits`           | source |
+| Claude (Claude.ai) | `/api/oauth/usage` `juniper_tide: {eligible, available?, next_available_at?, resets_per_week?, …}` and `cedar_ember: {eligible, grants[]?, next_grant_id?, cooldown_until?, …}` (optional) | The Claude Code 2.1.300 bundle's own schemas for the body it fetches as `/api/oauth/usage?at_wall=1&skip_spend=1` (and `?cedar_ember=1&skip_spend=1`) | **U**  |
+
+**U** means unconfirmed on the wire: no provider document states these members, the bundle shows
+only how Claude Code reads them, and whether a plain `/api/oauth/usage` request (the provider-API
+collector's) carries them is not known. A live observation (AL27's NEEDS-LIVE step) confirms which
+member distinguishes "usable now" from "next available at" on a limited and on an unlimited
+account. Until then the served value says `confirmed: false`.
+
+**Not a grant: `representative-claim`.** `anthropic-ratelimit-unified-representative-claim` names
+the window the aggregate `-status` and `-reset` describe, which the header table already reads as
+the binding window. The Claude Code bundle reads it the same way (the `rateLimitType` of a limit
+error) and looks the reset offer up in the usage body for that window; its presence is not a
+grant, and this spec does not read it as one.
+
+**The row.** The count is a `credits` window with the scope `reset_credits`
+(`ah_account_limits::RESET_CREDITS_SCOPE`), one per account:
+
+- `limit_value`: the resets usable now. Codex: `available_count`. Claude: the next grant's
+  `resets_left` when `usable_now` and not paused (`cedar_ember`, preferred when the account is
+  eligible for it, since it states counts), else 1 when `juniper_tide.available`, else 0;
+- `reset_at_ms`: when the next reset becomes available, when none is usable now and the body states
+  it (`juniper_tide.next_available_at`, `cedar_ember.cooldown_until`); `NULL` for Codex;
+- `label`: the windows a reset clears, from a fixed list of Claude window names only
+  (`five_hour` for the session-limit reset, the next grant's `clears`); `NULL` for Codex;
+- `unit` `resets`, `status` `ok`, no `used`, `used_percent` or `window_seconds`; `source`
+  `proxy_body` or `provider_api` (or `browser_page` for the ChatGPT page, which reads the same
+  JSON), `source_detail` the endpoint path.
+
+An account that is not eligible (`eligible: false`), or whose body has neither member, gets no
+row: the feature does not exist for it. 0 is a reading of its own and is stored. Nothing else of
+the members is kept: no grant id, no label text, no `event_props`, no upsell content. Codex's
+`rate_limit_upsell` is noted by the parser (`ChatgptResetCredits::upsell_present`) and not
+stored: Codex shows it only for the signed-in account, and its content is the backend's banner.
+
+**Why a window and not a facts column.** `account_credential_facts` is per device and describes
+the device's stored credential; a reset count is provider state of the account, the same on every
+device, like a window. As a row of `account_limit_windows` it inherits, with no new code path: the
+merge rule (the newest observation from any source or device), staleness and its as-of time
+(`observed_at_ms`, which `MAS-INV26` asks for), history and its retention tiers (AL18), and
+synchronization (AL15 to AL17 push and pull observations, whatever their kind and scope). **Why an
+existing kind with a new scope, and not a new `window_kind`.** The `window_kind` `CHECK` of
+migration `20261021000100_account_limits` would need a table rebuild on SQLite, and a device, a
+server or a client of an earlier build would refuse or mis-render an unknown kind; a server that
+predates AL27 stores, serves and synchronizes a `credits` row with an unknown scope unchanged. So
+AL27 needs no migration. The cost is that every surface that renders `credits` rows must leave this
+one out of its balances (the CLI, the WebUI and the dashboard summary do; Electron notifications
+ignore `credits` rows already).
+
+**Freshness.** The row has no limit to hold, so it is never **held**; it is **fresh** or **stale**
+by the budget of any window, and, when it states a next availability that has passed since it
+was read, **rolled over**: a reset is presumably available, not observed since. Surfaces show the
+age (the as-of time) and these states; account selection applies its own thresholds to
+`observed_at_ms` (`MAS-INV26`).
+
+**Deduplication.** A changed count with every other value equal is a new value (the row's
+`limit_value` is part of the rule, below), so it reaches the history and the synchronization at
+once. Only this row's `limit_value` is: a credits balance can move with every response, and keeps
+the ten-minute history period.
+
+**Drift.** Each member is read after the body's variant and outside it (§ Variant recognition,
+"Optional members"): a present member of a shape the parser does not know (not an object, a count
+that is not a whole number from 0 to 1 000, a missing `eligible`) is a drift of **that member
+only**. The row is left out, the stored count is not touched, every other window of the body is
+recorded, and the drift is reported as a breakage event of the body's surface and recognised
+variant naming the member's path (the proxy and the scheduler alike; the collector's outcome is
+`ok`). No variant id is added.
+
+**Passive only.** No collector, proxy path or scheduler sends a request for the resets: the
+count rides the usage answer the agent or the collector already gets. In particular:
+
+- the provider-API collectors never send Codex's Luna Reserve opt-in
+  (`x-openai-codex-luna-reserve: 1`; their request builder drops it even when a credential's
+  headers carry it), never call Codex's list (`GET …/rate-limit-reset-credits`, CRED-SEL OD-33:
+  only after probe P4) or claim (`POST …/rate-limit-reset-credits/consume`), and never call
+  Claude's claim (`POST /api/organizations/{orgId}/reset_rate_limits`);
+- the proxy adds no header and no request; an agent's own opt-in header passes unchanged (the
+  agent is then the client that applies the reserve);
+- the agent-screen collector's collection-mode allow-lists hold no claim or list path. Its Codex
+  TUI fallback route runs the Codex TUI, which asks with the opt-in set; collection mode strips
+  every passive-read opt-in header (`ah_account_limits::screens::PASSIVE_READ_OPT_IN_HEADERS`)
+  from what it forwards, so the provider never receives it from a collection, while an agent's
+  ordinary session keeps its own header
+  (`issues/2026-10-26-the-codex-status-screen-route-of-the-agent-screen-collector-opts-the-account-in-to-luna-reserve.org`,
+  resolved).
+
+**Not a selection input.** The selection snapshot keeps `available_resets` at 0
+(`rate_limit_info_from_window`), and no availability, held-window or fault rule reads the row:
+banked supply counts only when a claim is reachable without a human (`MAS-INV26`), which is
+account selection's decision.
+
+**Served form.** `AccountResetCredits` (REST, SSE, the CLI's `--json`) normalizes both providers:
+`available_count`, `next_available_at_ms`, `window`, `observed_at_ms`, `freshness`, `source`,
+`device_id`, `confirmed`. Surfaces word it by provider: Codex `3 banked`; Claude `1 available`,
+`next: 18:00`, or `0 available`.
 
 #### `account_limit_windows`: latest state per window
 
@@ -603,11 +716,17 @@ hosted server, where they are unserved) logs that once and stops the timer
 instead of failing every hour.
 
 **Deduplication.** An observation whose values equal the latest row for its
-window (the same `used_percent`, `used`, `status` and `reset_at_ms` ± 60 s)
-updates `observed_at_ms` of the latest row but is **not** appended to
+window (the same `used_percent`, `used`, `status` and `reset_at_ms` ±
+60 s, and for the banked-reset row the same `limit_value`) updates `observed_at_ms` of the latest row but is **not** appended to
 history, unless the latest stored history row for that window is older than
 10 minutes. Without this rule, the proxy would write one history row per LLM
 response.
+The banked-reset count joined the rule with AL27: it changes only in `limit_value`, and rarely,
+and without it a changed count read within ten minutes of the last history row would reach neither
+the history nor, since the sync worker pushes history rows, any other device. Every other
+`limit_value` stays out of the rule. A credits balance can change with every response (Codex's
+`x-codex-credits-balance` header rides each one), so comparing it would write the one history row
+per response that the rule prevents; its latest row is still current at once.
 
 #### `account_credential_facts`: expiry and health, latest per account
 
@@ -1197,6 +1316,11 @@ local metadata keeps a stored plan while the metadata names none and the
 credential's kind is unchanged. The row has one `source`, so after a
 recomputation the kept plan is attributed to `credential_metadata`
 (recorded in the AL12b review).
+
+The same answers carry the bankable resets (AL27, [Banked resets](#banked-resets)): the ChatGPT
+collector records them from its one `wham/usage` call and makes no other. No collector sends
+Codex's Luna Reserve opt-in (`x-openai-codex-luna-reserve`): the request builder drops it from
+the fixed and the account-bound headers alike (`api_collectors::CODEX_LUNA_RESERVE_HEADER`).
 
 #### Rank 3: agent output
 
@@ -2293,6 +2417,16 @@ The rules:
 8. **Adding a variant** is one fixture (the recorded shape with invented
    values), one recogniser, one parse function and one registry entry.
 
+**Optional members (AL27).** A member a body may or may not carry, whose absence says only that
+the account or the backend lacks a feature (today the ChatGPT body's `rate_limit_reset_credits`
+and the Anthropic body's `cedar_ember` and `juniper_tide`, [Banked resets](#banked-resets)), is
+read after the variant's strict parse and outside it, so rule 5 applies to it alone: a present
+member of an unknown shape is a drift of that member (the recognised variant's id, the member's
+path and class), its row is left out, and every other window of the body is recorded. Its
+recognition is the member's presence; no variant changes and no id is registered. A collection
+with such a drift succeeds (outcome `ok`, no drift backoff), and the drift is reported like any
+other (`CollectedLimits::member_drifts` in the scheduler; the proxy reports it at once).
+
 #### Fallback exercise
 
 A fallback that runs only when the primary path fails is tested only on
@@ -2924,7 +3058,7 @@ server alike:
 
 | Method and path                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /account-limits`                       | All accounts: `{now_ms, accounts: [{account_id, agent, name, limit_provider, plan_tier, signed_in, availability {state, available_at_ms, reason, stale}, windows [{window_kind, scope, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, observed_at_ms, freshness, source, source_detail, device_id}], credentials [{device_id, …facts…}], collectors [{collector, last_outcome, last_success_at_ms, next_due_at_ms, backoff_until_ms, refused_requests?, last_variant}], no_limit_source: bool, credential_summary?}]}`. Query: `provider`, `agent`, `sort=availability\|provider`, `changed_since`. AL3                                                                                                                                                                                                                                                                                                           |
+| `GET /account-limits`                       | All accounts: `{now_ms, accounts: [{account_id, agent, name, limit_provider, plan_tier, signed_in, availability {state, available_at_ms, reason, stale}, windows [{window_kind, scope, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, observed_at_ms, freshness, source, source_detail, device_id}], credentials [{device_id, …facts…}], collectors [{collector, last_outcome, last_success_at_ms, next_due_at_ms, backoff_until_ms, refused_requests?, last_variant}], no_limit_source: bool, credential_summary?, vault_credentials?}]}` (`vault_credentials`: the credentials minted in the account, [Vault-Account-Credentials-Operations.md § CLI presentation](Vault-Account-Credentials-Operations.md#cli-presentation-q90)). Query: `provider`, `agent`, `sort=availability\|provider`, `changed_since`. AL3                                                                                              |
 | `GET /account-limits/{account_id}`          | One account, in the same shape. AL3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `GET /account-limits/{account_id}/history`  | One window's stored history rows, oldest first: `{now_ms, account_id, window_kind, scope, limit, truncated, rows: [{observed_at_ms, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, source, source_detail, device_id, observation_id, future_skew}]}`. Query: `window_kind` (required), `scope` (default `""`), `since_ms` (inclusive), `until_ms` (exclusive), `before_observation_id` (with `until_ms` only: also the rows observed at `until_ms` whose id sorts before it), `limit` (1-5000, default 1000; a larger one is refused `400`, never clamped). The newest `limit` rows of the range are answered, with `truncated` when older ones were left out (read them with `until_ms` and `before_observation_id` = the first row's `observed_at_ms` and `observation_id`, so rows sharing that millisecond are neither skipped nor repeated). `404` for an account the one-account route does not serve. AL18 |
 | `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started` (`{refresh_id, account_id, now_ms}`), `refresh_finished` (`{refresh_id, account_id, outcome, collector?, windows, until_ms?, detail?, now_ms}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
@@ -2960,6 +3094,15 @@ server never has them. `refresh_started` of an unattended run also names
 its `collector`, and the stream sends `refresh_recorded` (`{account_id,
 last_refresh, last_fallback?, now_ms}`) after every refresh that called a
 path (after its `refresh_finished`, for an operator's refresh).
+
+From AL27 ([Banked resets](#banked-resets)) an account whose provider reported bankable resets
+carries `reset_credits: {available_count, next_available_at_ms, window, observed_at_ms, freshness,
+source, device_id, confirmed}` (`AccountResetCredits::of` over its windows, the one rule every
+client applies), in the list, the one-account route and the SSE `snapshot`, from a daemon and a
+server alike; it is omitted for an account with no banked-reset row, and a count of 0 is served.
+The row itself stays in `windows` (`credits` / `reset_credits`), so `window_updated` carries a
+change of it and a client recomputes the field; a client of an earlier build sees one more
+`credits` window.
 
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
 
@@ -3170,6 +3313,16 @@ AL4 delivers the read-only command: the table, `--json`, `--watch`,
 `--provider`, `--agent` and `--sort`. AL11 adds `--refresh` (with
 `--timeout-seconds`) and the `refresh-usage` alias; AL18 adds `--history`.
 
+As built (AL27, [Banked resets](#banked-resets)): an account whose provider reported bankable
+resets gains a note in the OTHER column after its other windows, `resets: 3 banked` (Codex),
+`resets: 1 available` or `resets: next: 18:00` (Claude), with `(stale)` when the reading is
+stale and `(passed; not observed since)` when a stated next availability has gone by; 0 is shown
+(`resets: 0 banked`), and an account without the feature has no note. The banked-reset row is
+never counted among the OTHER windows or drawn as a credits balance. The single-account view
+lists it as `banked resets` with its source and age, and `unconfirmed` for a Claude account.
+`--json` carries the served `reset_credits`; `--watch` recomputes it when a `window_updated`
+changes the row.
+
 As built (AL18): `ah credentials status <account> --history <WINDOW>`
 reads `GET /account-limits/{account_id}/history` of the one account ACCOUNT
 names (a name several agents share is refused: name it as
@@ -3362,6 +3515,13 @@ The page shows:
   - A **meter per window**, with label, percent bar and used/limit when
     known. A live countdown to `reset_at` ticks client-side every second
     and is re-based on each SSE update. The meter is colored by status.
+  - (AL27, [Banked resets](#banked-resets)) A **Resets** line for an account whose provider
+    reported bankable resets, never a meter: `3 banked` (Codex), `1 available` or
+    `next: 18:00` (Claude), with the as-of age, `stale`, and `unconfirmed` for the Claude
+    mapping (U). The view model's card field `bankableResets` (`{count, nextAvailableAtMs,
+window, label, confirmed, stale, age, source}`, or `null` when the provider or account has
+    no such feature) is the one the AL-WEBUI-DENSE table's "Bankable resets" column renders,
+    by its `label`; it is read from the banked-reset row so that a `window_updated` moves it.
     A rolled-over window shows "reset — not observed since" with a dashed
     presumed-0 bar.
   - **Credential expiry**: access, refresh, issued-token and session expiry,
@@ -3801,6 +3961,24 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
       recording path, and a mis-attributed observation would re-enable a
       refused credential for selection.
 
+14. **Open (AL27): the Claude limit-reset members on the wire.** The Claude Code 2.1.300 bundle
+    reads `juniper_tide` and `cedar_ember` from the body it requests as
+    `/api/oauth/usage?at_wall=1&skip_spend=1` (or `?cedar_ember=1&skip_spend=1`); its
+    `ineligible_reason` values include `not_at_wall`, which suggests the members are filled only
+    once the account is at a limit. Unknown: whether a plain `/api/oauth/usage` (the provider-API
+    collector's request) carries them, which member a given account gets, and whether
+    `available` / `usable_now` distinguish "usable now" from "next available at" on an account
+    that is not limited ([Banked resets](#banked-resets), mapping U).
+    - Option A (proposed, current): read them passively wherever they appear (the proxy sees
+      Claude Code's own `at_wall` calls); the collector's request is unchanged; the NEEDS-LIVE
+      step of AL27 confirms the mapping.
+    - Option B: the collector adds `at_wall=1&skip_spend=1` to its request. That is a new request
+      shape, gated like any new read by AL-AREQ11 and CRED-SEL OD-1, and is not taken before the
+      live step shows it spends nothing and changes nothing.
+15. **Open (AL27): Codex's `rate_limit_upsell`.** The parser notes its presence; nothing stores it.
+    Storing it would need a column (it is no window value), and Codex shows it only for the
+    signed-in account. Proposed: leave it unstored until a surface needs it.
+
 ## Planned Changes
 
 All of this document is planned work. Milestones AL1-AL26 in
@@ -3864,6 +4042,13 @@ When the milestones complete, the following follow-ups apply:
 - The stale `x-codex-*-reset-after-seconds` wording in that spec and in the
   `limit_reset.rs` module documentation is updated to `-reset-at`, which
   Codex sends today.
+
+Bankable resets (milestone AL27):
+
+- ⚠ **Read and display (AL27).** Implemented (2026-10-26); the live step is pending. Follow-ups:
+  the agent-screen collector's Codex TUI route must stop sending the reserve opt-in (open issue,
+  `collection_mode.rs`); the Claude mapping is confirmed or corrected after the live step (Open
+  Question 14); the per-credit list (OD-33) and the claim are account selection's.
 
 Opt-in breakage telemetry (milestone AL22):
 

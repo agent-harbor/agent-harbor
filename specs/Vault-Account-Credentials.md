@@ -2,8 +2,16 @@
 
 # Vault Accounts and Their Credentials
 
-> **Status:** ☐ Proposed, 2026-10-26, awaiting the operator's approval. Nothing
-> here is implemented. It revises the approved
+> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2), with every item of
+> [§ For the operator's approval](#for-the-operators-approval). Phase 1 of 3
+> is implemented: the two-level data model and object layout (Q81,
+> Q83), identity (Q82), status objects (Q87), the merge rules (Q71, Q88), the
+> local view (Q67) and the listing (Q90). Phase 2 is implemented (2026-10-27):
+> claims, handover and adoption on credentials with their journals and the
+> claim's compare-and-set (Q92, Q72), minting in an existing account (Q85,
+> without the daemon's unattended trigger), retire and remove at both levels
+> (Q89) and `merge` (Q82 rule 5); limits per account (Q86) and the rest of the
+> migration (Q91) are phase 3. It revises the approved
 > [Vault-Account-Registry.md](Vault-Account-Registry.md) (approved 2026-10-26,
 > commit `bd53ba150`) with the operator's refinement that an **account** and
 > the **credentials minted in it** are different things. Decisions Q81-Q92
@@ -25,6 +33,8 @@
 
 ## For the operator's approval
 
+✓ Approved 2026-10-27, every item below (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2).
+
 **What changed against `bd53ba150`.** The approved registry kept one record
 per login and called it an account. This revision splits it in two: the
 account (listed once, with its plan, limits and selection) and the
@@ -38,7 +48,7 @@ lists every change. Nothing approved is reworded silently.
 ([Credentials-Management.md § Vault Account Registry](Credentials-Management.md#vault-account-registry)):
 
 - VAR-AREQ1, one phrase. Approved: "and for each one which device holds its
-  secret"; proposed: "and for each one its credentials and which device
+  secret"; approved 2026-10-27: "and for each one its credentials and which device
   holds each one's secret". The outcome is unchanged.
 - VAR-AREQ2, new: "One account can be used on several devices at once",
   with the operator's means (a credential minted per device) recorded as a
@@ -503,6 +513,28 @@ not a conflict.
 account of the same name is not retired and not attached; the pull names
 both.
 
+**Two creations of one name** (✓ implemented in phase 1, 2026-10-27). Two
+devices that record the same name before either has seen the other's
+account entry write two live entries with different `account.created`.
+That is not a new generation (a generation follows a removal, a deletion
+tombstone), so the merge, on a push conflict and on a pull alike, keeps
+one account with the earlier `created`, and the credential entries recorded
+under the later creation are listed under it with `conflict =
+"concurrent_creation"` on every device. No credential of either creation
+stops being listed (VAR-AREQ1), and no device reads its own login as a copy
+of its own credential. When the two creations' identities differ, the
+later one's credentials are listed `account_identity_mismatch`, for the
+operator to remove or re-add under another name (Phase 2's `remove` of a
+credential).
+
+**Writes of older releases** (✓ implemented in phase 1). An envelope without
+`entry` is merged as if it carried the recorded revision and never lowers
+the lifecycle. A copy of a single-holder login sealed for every device (only
+a release from before Q59 writes one) never enters an entry of this model:
+whatever its revision or `created`, the merge keeps the entry, and the
+device that pulled the copy seals the entry over it, so no merge re-seals a
+refresh token for every device over a held, retired or removed entry.
+
 ## Custody operations act on credentials (Q92)
 
 Serves: VAR-AREQ1, VAR-AREQ2, CRED-AREQ6.
@@ -542,15 +574,16 @@ holds per **credential entry**, reading "held by this device" as "the
 credential entry's holder is this device". These rows are added or
 changed:
 
-| Vault                                                                              | Secret on this device                                                 | Outcome                                                                                                                                                                            |
-| ---------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Account retired or removed; credential entry active                                | Present                                                               | As a retired or removed credential: not used; the key file and journal are deleted under the lock.                                                                                 |
-| Credential held by this device                                                     | Present, identity differs from the account's                          | Not used; listed `account_identity_mismatch` on every device; the operator removes the credential. Never re-attached automatically.                                                |
-| Account entry with the same identity; no credential entry for this login           | Present, non-reusable, refresh-token hash not recorded in the account | This device claims it as a new credential of that account (Q92), unless it is a copy this device materialized from a sealed copy before Q59, which stays `unclaimed` (Q91 step 7). |
-| Account entry with the same identity; no credential entry for this login           | Present, refresh-token hash recorded by another credential            | A copy of that credential: retired (renamed, never deleted), and reported.                                                                                                         |
-| Account entry of the same name, different identity                                 | Present                                                               | `account_name_taken`, as approved: neither retired nor attached.                                                                                                                   |
-| No account entry under the name; an active account elsewhere has the same identity | Present                                                               | Recorded as an account of its own under its name, reported `identity_shared_with` that account; the operator merges them (Q82 rule 5).                                             |
-| Account merged (`merged_into`)                                                     | Present, recorded under the old name                                  | Re-recorded under the absorbing account with its credential id; the key file stays where it is.                                                                                    |
+| Vault                                                                                               | Secret on this device                                                 | Outcome                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| --------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Account retired or removed; credential entry active                                                 | Present                                                               | As a retired or removed credential: not used; the key file and journal are deleted under the lock.                                                                                                                                                                                                                                                                                                                                                     |
+| Credential held by this device                                                                      | Present, identity differs from the account's                          | Not used; listed `account_identity_mismatch` on every device; the operator removes the credential. Never re-attached automatically.                                                                                                                                                                                                                                                                                                                    |
+| Account entry with the same identity; no credential entry for this login                            | Present, non-reusable, refresh-token hash not recorded in the account | This device claims it as a new credential of that account (Q92), unless it is a copy this device materialized from a sealed copy before Q59, which stays `unclaimed` (Q91 step 7).                                                                                                                                                                                                                                                                     |
+| Account entry with the same identity; no credential entry for this login                            | Present, refresh-token hash recorded by another credential            | A copy of that credential: retired (renamed, never deleted), and reported.                                                                                                                                                                                                                                                                                                                                                                             |
+| Account entry of the same name, different identity                                                  | Present                                                               | `account_name_taken`, as approved: neither retired nor attached.                                                                                                                                                                                                                                                                                                                                                                                       |
+| Account entry of the same name, identity unknown on either side; no credential entry for this login | Present, non-reusable, refresh-token hash not recorded                | Retired as a copy only when this device's sync ledger records a copy sealed for every device before Q59 it may have come from (Q91 step 7). Otherwise this device's own sign-in, perhaps its only login of the account (a Claude login's identity is unknown until a token response names it): kept, used as before, listed `not yet in the vault`, reported `identity_assertion_required`; never attached or retired without the operator. ✓ Phase 1. |
+| No account entry under the name; an active account elsewhere has the same identity                  | Present                                                               | Recorded as an account of its own under its name, reported `identity_shared_with` that account; the operator merges them (Q82 rule 5).                                                                                                                                                                                                                                                                                                                 |
+| Account merged (`merged_into`)                                                                      | Present, recorded under the old name                                  | Re-recorded under the absorbing account with its credential id; the key file stays where it is.                                                                                                                                                                                                                                                                                                                                                        |
 
 ## What changes in Q67-Q79
 
@@ -577,7 +610,7 @@ stands.
 
 ## Decisions
 
-Proposed with this revision; the index is in
+Approved 2026-10-27 with this revision (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2); the index is in
 [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions). Q85, Q86,
 Q89 and Q90 are specified in
 [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md),
@@ -628,6 +661,80 @@ Q91 in [Vault-Account-Credentials-Migration.md](Vault-Account-Credentials-Migrat
 
 ## Open Questions
 
-None. The approved design's seven questions are resolved
+The approved design's seven questions are resolved
 ([Vault-Account-Registry.md § Open Questions](Vault-Account-Registry.md#open-questions)),
-and this revision assumes their resolutions.
+and this revision assumes their resolutions. Phase 1's implementation
+raised these for the operator (2026-10-27); nothing below is decided:
+
+1. **A grok login's identity is always unknown.** The table of § Account
+   identity reads the `id_token`'s `iss` and `sub`, but the login `grok
+login` stores (`~/.grok/auth.json`, one `https://auth.x.ai::<client>`
+   entry with `key`, `refresh_token`, `auth_mode`) carries no `id_token`,
+   so every grok account is recorded `identity.source = "unknown"`, and
+   attaching a second grok credential always needs the operator's
+   assertion. Options: (A) keep it so; (B) read `iss` and `sub` from the
+   access token (`key`) when it is a JWT, decoded and not verified, as the
+   `id_token` would be; (C) record the identity from the userinfo response
+   at the holder's first refresh, as for a Google login without an
+   `id_token`.
+2. **A Claude login has no refresh-token hash.** `family_sha256` and the
+   status objects' recent hashes are computed for the held login shapes
+   (Codex ChatGPT, grok OIDC); a Claude `claudeAiOauth` login gets none, so
+   Q84's copy check cannot tell a copy of a Claude credential on another
+   device, and with its identity unknown such a login is kept and reported
+   `identity_assertion_required` (§ When the vault and the secrets
+   disagree) unless the ledger traces it to a sealed copy. Whether to hash
+   `claudeAiOauth.refreshToken` the same way is for Phase 2, with claims.
+
+   Phase 2 finding (2026-10-27): the hash is computed for every held login
+   shape, `claudeAiOauth` included (a login with an access token, a refresh
+   token and valid scopes), so a stored Claude login does get
+   `family_sha256` and recent hashes; only a login whose refresh token
+   Agent Harbor does not read gets none. Such a login degrades safely: its
+   empty hash never matches a recorded one (it is never retired as a copy
+   on a hash), its import into an account that has a credential always
+   needs the operator's confirmation on a terminal (Q84), and its claim gets
+   a random credential id (no compare-and-set by family). The question
+   stays open for the operator.
+
+## Implementation notes (phase 2)
+
+Recorded for review, 2026-10-27; each is an interpretation of the approved
+text, not a new decision:
+
+1. **The key file of a minted credential.** A credential minted on a device
+   that holds no credential of the account is written to the account's own
+   key path (`keys/<name>/<agent>.json`), not `keys/<name>/<agent>.<id>.json`:
+   every launch, refresh and proxy path reads that path, and this release
+   mints into an account only on a device that holds none of it (`add` and
+   `import` of an account held here are refused, naming `reauth`; `mint`
+   re-mints the credential held here in place, with the identity and copy
+   checks). Its local table records `key_path`, and its journals keep the
+   approved names for a credential at the legacy key path. A device holding
+   two credentials of one account (Q84, the migration) is left to phase 3.
+   Until then, a mint into an existing account on a device with a key file
+   at the account's key path that the device is not recorded as holding
+   (a retired copy not yet deleted, a file the registry does not list) is
+   refused before any sign-in, so no key file is ever overwritten.
+2. **A claim's credential id** is derived from the token family it claims
+   (`c-` and 12 hex digits of a SHA-256 over the account, its generation and
+   `family_sha256`), so two devices claiming one family write one object and
+   the relay's `409` orders them (Q69's compare-and-set): a device's first
+   claim refused with `409` against another device's claim yields to it,
+   whatever `since` the two clocks stamped (review fix, 2026-10-27). Q71's
+   `since` order still decides two independent creations of one name whose
+   credential entries record one family under different ids, and a
+   re-assertion of custody recorded earlier; there a clock skew larger than
+   the gap between the two claims can make the device that claimed later
+   the holder, and the other retires its copy at its next sync. A sign-in, a
+   device-code mint and an import keep random ids.
+3. **Status objects of removed credentials** are tombstoned with
+   `holder_state.state = "removed"` at the next sequence, keeping the recent
+   hashes that tell a copy of the removed credential.
+4. **Reusable credentials** (an API key, a setup token, a Google login) are
+   not minted into an existing account in this phase; `add`, `mint` and
+   `import` of one under an existing account's name are refused, as before.
+5. **A merged account on a holder.** The absorbed account's registry entry
+   stays on a device that holds one of its credentials (its key file is not
+   moved, Q82 rule 5), is listed under the target, and keeps launching under
+   the old name; the target's alias is added on every other device.

@@ -1,4 +1,4 @@
-<!-- cspell:words unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW -->
+<!-- cspell:words unscannable renameat2 renamex RENAME_EXCHANGE RENAME_SWAP LockFileEx ReplaceFileW keepassxc -->
 
 ## AH Configuration
 
@@ -396,6 +396,10 @@ Configuration keys are therefore split into two classes:
     only add accounts to `exclude-accounts`, and its values of the other three
     are ignored (see
     [`[credentials.account-limits]`](#credentialsaccount-limits-section)).
+  - `[screen-activity] paused` and `[screen-activity.exclusions] deny-apps`
+    and `deny-urls` — a repository or workspace layer may pause screen
+    capture and add deny-list entries, never resume capture or remove an
+    entry (see [`[screen-activity]`](#screen-activity-section)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -942,6 +946,38 @@ key-storage = "os-store"   # default; or "file"
 
 Typed as `ah_config_types::history::HistoryConfig`. The daemon reads it at
 startup and the `ah chat-history` commands on each run.
+
+### `[screen-activity]` Section
+
+What the screen capture building blocks never capture
+([Screen-Activity-Archive.md § Capture building blocks as implemented (SDS15)](Screen-Activity-Archive.md#capture-building-blocks-as-implemented-sds15)),
+read by `ah desktop snapshot` and `ah desktop detect-windows` on each run.
+
+```toml
+[screen-activity]
+paused = false                       # default; true: no building block reads the screen
+
+[screen-activity.exclusions]
+deny-apps = ["org.example.Vault", "keepassxc"]
+deny-urls = ["bank.example", "https://mail.example.com/private"]
+```
+
+- `deny-apps`: an application id, bundle id or application name (X11
+  `WM_CLASS`), compared case-insensitively; `*` matches any run of
+  characters.
+- `deny-urls`: `host`, `host:port`, `host/path-prefix` or
+  `scheme://host[:port][/path-prefix]`. A host covers its subdomains and is
+  compared after IDNA mapping (a leading `www.` is dropped, since browsers
+  hide it); a path prefix matches at a segment boundary,
+  case-insensitively and after percent-decoding.
+
+Secure text fields, private and incognito browser windows and
+capture-protected windows are always excluded and have no key. All three
+keys are security-critical: the repository and workspace layers may only
+pause capture and add entries. A malformed entry, or a configuration that
+does not load, refuses the capture. Typed as
+`ah_config_types::screen_activity::ScreenActivityConfig`, folded by
+`CaptureExclusionConfig::from_layers`.
 
 ### `[milestones]` Section
 
@@ -1797,13 +1833,14 @@ lite-prompt = "ah-lib://roles/planning/lite-prompt.md"
 `prompts.lite-prompt` and `prompts.full-prompt` are **role-prompt** fallbacks,
 resolved per tier as `prompts.roles.<role>.<tier>-prompt`, then
 `prompts.<tier>-prompt`, then the built-in role prompt
-(`crates/ah-cli/src/role_prompt.rs::resolve_role`). They are not the Agent
-Harbor base prompt: setting one replaces the role prompt of every role that
-does not override it, so pointing it at `AH-lite-system-prompt.md` would
-replace every role prompt with the base text. No launch path loads
-`AH-lite-system-prompt.md` or `AH-full-system-prompt.md` today; the base-prompt
-keys that will are planned in
-[Planned Changes: Enabled Practices](#planned-changes-enabled-practices).
+(`ah_prompt_assembly::role::resolve_role` in `crates/ah-prompt-assembly`). They
+are not the Agent Harbor base prompt: setting one replaces the role prompt of
+every role that does not override it, so pointing it at
+`AH-lite-system-prompt.md` would replace every role prompt with the base text.
+The base prompt has keys of its own, `prompts.base-lite-prompt` and
+`prompts.base-full-prompt` (see
+[Planned Changes: Enabled Practices](#planned-changes-enabled-practices)), and
+every assembled prompt starts with it.
 
 #### Shared Fragments In Role Prompts
 
@@ -1816,7 +1853,7 @@ A role prompt may pull in a **shared fragment** with an HTML-comment marker:
 The path is resolved through the same `ah-lib` overlay → base → embedded chain
 as the prompt itself (so a project replaces a fragment by dropping its own copy
 into an overlay), and the marker is expanded by
-`crates/ah-cli/src/role_prompt.rs::expand_includes` at load time — the one place
+`ah_prompt_assembly::includes::expand_includes` at load time — the one place
 role prompts are read, so one expansion covers all twelve documents.
 
 **Why there is a mechanism at all.** Six roles times two tiers is twelve
@@ -3337,7 +3374,7 @@ their `enabled` key, the [built-in defaults](#configuration-layers-and-precedenc
 layer. A session's resolution selects its repository's DB repo layer
 (Enabled-Practices EP1).
 
-☐ Add the mandatory **base-prompt** layer as two keys of their own,
+✓ Implemented (EP2): the mandatory **base-prompt** layer as two keys of their own,
 `prompts.base-lite-prompt` (default `ah-lib://AH-lite-system-prompt.md`) and
 `prompts.base-full-prompt` (default `ah-lib://AH-full-system-prompt.md`). They
 are file-reference values with no per-role form: every role's assembled prompt

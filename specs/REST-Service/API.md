@@ -5424,7 +5424,12 @@ types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
   `signed_in`, `availability {state, available_at_ms, reason, stale}`,
   `windows [...]`, `credentials [...]` (one per device), `collectors [...]` and
   `no_limit_source` (the provider exposes no limits, for example a Gemini API
-  key). Freshness (`held`, `rolled_over`, `fresh`, `stale`) and availability
+  key). From milestone AL27 an account whose provider reported bankable
+  resets also carries `reset_credits {available_count, next_available_at_ms,
+window, observed_at_ms, freshness, source, device_id, confirmed}` (omitted
+  otherwise; 0 is served): Codex's banked count, or Claude's usable-now
+  count and next availability (`confirmed: false`), derived from the
+  account's `credits` / `reset_credits` window, which stays in `windows`. Freshness (`held`, `rolled_over`, `fresh`, `stale`) and availability
   are computed at `now_ms`; a `rolled_over` window is served as surfaces show
   it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
   (the default) is the spec's four-group order. `changed_since` keeps the

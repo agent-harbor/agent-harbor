@@ -59,7 +59,7 @@ use ah_rest_api_contract::{
     AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
     AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits, AccountLimitsList,
     AccountLimitsQuery, AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished,
-    AccountLimitsRefreshRefused, AccountLimitsSort,
+    AccountLimitsRefreshRefused, AccountLimitsSort, AccountResetCredits,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
@@ -1116,6 +1116,8 @@ fn apply_window_update(list: &mut AccountLimitsList, update: &AccountLimitWindow
         Some(window) => *window = update.window.clone(),
         None => account.windows.push(update.window.clone()),
     }
+    // The banked resets follow their row (milestone AL27).
+    account.reset_credits = AccountResetCredits::of(&account.limit_provider, &account.windows);
     list.now_ms = update.now_ms;
     true
 }
@@ -1687,7 +1689,24 @@ impl HeldCells {
             return Self::default();
         };
         let mut cells = std::collections::BTreeMap::new();
+        let this_device = ah_credentials::held::this_host_device_id(credentials);
         for account in &registry.accounts {
+            // An account listed from the vault, or one with several
+            // credentials, is summarized over its credentials (decision Q90).
+            if account.is_metadata_entry() || account.credentials.len() > 1 {
+                let entries = ah_credentials::vault_account::credential_list_entries(
+                    account,
+                    this_device.as_deref(),
+                    false,
+                );
+                if let Some(summary) = credentials_summary(&entries) {
+                    cells.insert(
+                        format!("{}:{}", account.agent.cli_arg(), account.name),
+                        HeldCell::Label(summary),
+                    );
+                    continue;
+                }
+            }
             let Some(label) = ah_credentials::held::custody_label(account) else {
                 continue;
             };
@@ -1723,6 +1742,53 @@ impl HeldCells {
             HeldCell::Access(None) => "held".to_string(),
         })
     }
+}
+
+/// The CREDENTIAL cell of an account summarized over its credentials
+/// (`specs/Vault-Account-Credentials-Operations.md` § CLI presentation): the
+/// worst state first (`desk: needs login`), else `2 credentials · 1 here ·
+/// ok`. `None` for an account with no credential listed.
+pub fn credentials_summary(
+    entries: &[ah_credentials::vault_account::CredentialListEntry],
+) -> Option<String> {
+    use ah_credentials::vault_account::EntryState;
+    let active: Vec<_> = entries.iter().filter(|entry| entry.state == EntryState::Active).collect();
+    if active.is_empty() {
+        return entries.first().map(|entry| entry.state.as_str().to_string());
+    }
+    let failing = active.iter().find(|entry| {
+        entry.holder_state.as_ref().is_some_and(|state| {
+            matches!(
+                state.state.as_str(),
+                "needs_login"
+                    | "reuse_detected"
+                    | "refresh_unavailable"
+                    | "secret_missing"
+                    | "expired"
+                    | "error"
+            )
+        })
+    });
+    if let Some(entry) = failing {
+        let state = entry
+            .holder_state
+            .as_ref()
+            .map(|state| state.state.replace('_', " "))
+            .unwrap_or_default();
+        let label = if entry.label.is_empty() {
+            "-"
+        } else {
+            entry.label.as_str()
+        };
+        return Some(format!("{label}: {state}"));
+    }
+    let here = active.iter().filter(|entry| entry.secret_here).count();
+    let noun = if active.len() == 1 {
+        "credential"
+    } else {
+        "credentials"
+    };
+    Some(format!("{} {noun} · {here} here · ok", active.len()))
 }
 
 /// The placeholder of a window, AVAILABLE-adjacent or AGE cell of an account
@@ -1993,6 +2059,9 @@ fn account_cell(account: &AccountLimits) -> String {
 /// A window as `72% ↺1h12m`, or `reset 14:05 (not observed since)` when it
 /// rolled over.
 fn window_cell(window: &AccountLimitWindow, now_ms: i64) -> String {
+    if is_reset_credits_row(window) {
+        return banked_count_cell(window);
+    }
     if window.freshness == "rolled_over" {
         return match window.reset_at_ms {
             Some(reset) => format!("reset {} (not observed since)", local_clock(reset, now_ms)),
@@ -2016,7 +2085,9 @@ fn window_cell(window: &AccountLimitWindow, now_ms: i64) -> String {
     cell
 }
 
-/// The windows other than the account-wide 5-hour and weekly ones.
+/// The windows other than the account-wide 5-hour and weekly ones, then the
+/// banked resets (`resets: 3 banked`, milestone AL27) when the provider
+/// reported any.
 fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
     if account.no_limit_source {
         return "no limit source".to_string();
@@ -2024,9 +2095,12 @@ fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
     if awaits_first_observation(account) {
         return NO_DATA_CELL.to_string();
     }
-    let others: Vec<&AccountLimitWindow> =
-        account.windows.iter().filter(|window| !is_common_window(window)).collect();
-    match others.as_slice() {
+    let others: Vec<&AccountLimitWindow> = account
+        .windows
+        .iter()
+        .filter(|window| !is_common_window(window) && !is_reset_credits_row(window))
+        .collect();
+    let base = match others.as_slice() {
         [] => "-".to_string(),
         [window] => {
             if window.window_kind == "credits" || extra_usage_unavailable(window) {
@@ -2051,6 +2125,12 @@ fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
                 None => format!("{} windows", several.len()),
             }
         }
+    };
+    // Milestone AL27: the banked resets beside the other windows.
+    match (banked_resets_cell(account, now_ms), base.as_str()) {
+        (Some(banked), "-") => banked,
+        (Some(banked), _) => format!("{base} · {banked}"),
+        (None, _) => base,
     }
 }
 
@@ -2100,6 +2180,76 @@ fn credits_cell(window: &AccountLimitWindow) -> String {
         None if window.label.as_deref() == Some("unlimited") => "credits unlimited".to_string(),
         None => "credits ?".to_string(),
     }
+}
+
+/// Whether `window` is the account's banked-reset row (milestone AL27,
+/// `ah_rest_api_contract::RESET_CREDITS_SCOPE`): a count of resets, shown as
+/// such and never as a credits balance or among the OTHER windows.
+fn is_reset_credits_row(window: &AccountLimitWindow) -> bool {
+    window.window_kind == "credits" && window.scope == ah_rest_api_contract::RESET_CREDITS_SCOPE
+}
+
+/// The banked-reset row alone, when no account is at hand: `3 resets`.
+fn banked_count_cell(window: &AccountLimitWindow) -> String {
+    match AccountResetCredits::of("", std::slice::from_ref(window)) {
+        Some(banked) => format!("{} resets", banked.available_count),
+        None => "? resets".to_string(),
+    }
+}
+
+/// The account's bankable resets (milestone AL27): the server's, or (from a
+/// server that predates the field, and after a `window_updated` event) the
+/// same rule applied to the windows here.
+fn banked_resets(account: &AccountLimits) -> Option<AccountResetCredits> {
+    account
+        .reset_credits
+        .clone()
+        .or_else(|| AccountResetCredits::of(&account.limit_provider, &account.windows))
+}
+
+/// The bankable resets in words, by the provider's model (spec § "Banked
+/// resets"): Codex banks a count (`3 banked`, `0 banked`); Claude has a
+/// reset usable now (`1 available`) or the time the next one becomes
+/// available (`next: 18:00`, or `next: 18:00 (passed; not observed since)`
+/// once that time has gone by unobserved); `0 available` when it names none.
+fn reset_phrase(banked: &AccountResetCredits, limit_provider: &str, now_ms: i64) -> String {
+    let noun = if limit_provider == "openai-chatgpt" {
+        "banked"
+    } else {
+        "available"
+    };
+    match banked.next_available_at_ms {
+        Some(next) if banked.available_count == 0 => {
+            if banked.freshness == "rolled_over" || next <= now_ms {
+                format!(
+                    "next: {} (passed; not observed since)",
+                    local_clock(next, now_ms)
+                )
+            } else {
+                format!("next: {}", local_clock(next, now_ms))
+            }
+        }
+        _ => format!("{} {noun}", banked.available_count),
+    }
+}
+
+/// The OTHER column's note of the bankable resets: `resets: 3 banked`,
+/// `resets: 1 available`, `resets: next: 18:00`, with `(stale)` when it was
+/// not read within its freshness budget; `None` for an account without the
+/// feature (no banked-reset row), so the note appears only for accounts whose
+/// provider reported one. 0 is shown.
+fn banked_resets_cell(account: &AccountLimits, now_ms: i64) -> Option<String> {
+    banked_resets(account).map(|banked| {
+        let stale = if banked.freshness == "stale" {
+            " (stale)"
+        } else {
+            ""
+        };
+        format!(
+            "resets: {}{stale}",
+            reset_phrase(&banked, &account.limit_provider, now_ms)
+        )
+    })
 }
 
 fn availability_cell(account: &AccountLimits, now_ms: i64) -> String {
@@ -2550,19 +2700,31 @@ fn render_account_details(
                 "rolling_5h" => "5h",
                 other => other,
             };
-            let name = if window.scope.is_empty() {
+            // The bankable resets in the provider's words (AL27), noting an
+            // unconfirmed (U) field mapping.
+            let banked = is_reset_credits_row(window).then(|| banked_resets(account)).flatten();
+            let cell = match &banked {
+                Some(banked) => reset_phrase(banked, &account.limit_provider, now_ms),
+                None => window_cell(window, now_ms),
+            };
+            let name = if is_reset_credits_row(window) {
+                "banked resets".to_string()
+            } else if window.scope.is_empty() {
                 window.label.clone().unwrap_or_else(|| kind.to_string())
             } else {
                 format!("{kind} {}", window.scope)
             };
             let mut value = format!(
                 "{}  ({}, {} ago",
-                window_cell(window, now_ms),
+                cell,
                 source_name(&window.source),
                 short_duration(now_ms.saturating_sub(window.observed_at_ms))
             );
             if window.freshness == "stale" {
                 value.push_str(", stale");
+            }
+            if banked.as_ref().is_some_and(|banked| !banked.confirmed) {
+                value.push_str(", unconfirmed");
             }
             value.push(')');
             detail_line(text, 4, &name, &value);
@@ -2748,6 +2910,8 @@ mod tests {
             refreshing: None,
             last_refresh: None,
             last_fallback: None,
+            reset_credits: None,
+            vault_credentials: Vec::new(),
         }
     }
 
@@ -3180,6 +3344,145 @@ mod tests {
         let mut none = account(Vec::new());
         none.no_limit_source = true;
         assert_eq!(other_cell(&none, NOW), "no limit source");
+    }
+
+    /// AL27: a Codex account's banked resets read `resets: 3 banked` in the
+    /// OTHER column, beside its credits balance and never counted as one of
+    /// its windows; 0 is shown, a stale count says so, and an account with
+    /// no banked-reset row has no note. The details name the row "banked
+    /// resets", the served `reset_credits` is kept in `--json`, and a
+    /// `window_updated` of the row moves the field with it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_al27_banked_resets_show_in_other_and_the_details() {
+        let banked = |count: f64, freshness: &str| {
+            let mut row = window(
+                "credits",
+                ah_rest_api_contract::RESET_CREDITS_SCOPE,
+                freshness,
+            );
+            row.used_percent = None;
+            row.reset_at_ms = None;
+            row.limit_value = Some(count);
+            row.unit = Some("resets".into());
+            row.source = "proxy_body".into();
+            row
+        };
+        let mut credits = window("credits", "", "fresh");
+        credits.used_percent = None;
+        credits.reset_at_ms = None;
+        credits.limit_value = Some(12.5);
+        credits.unit = Some("credits".into());
+        let codex = |windows: Vec<AccountLimitWindow>| {
+            let mut account = account(windows);
+            account.account_id = "codex:work-b".into();
+            account.agent = "codex".into();
+            account.limit_provider = "openai-chatgpt".into();
+            account.reset_credits =
+                AccountResetCredits::of(&account.limit_provider, &account.windows);
+            account
+        };
+
+        let both = codex(vec![
+            window("rolling_5h", "", "fresh"),
+            credits.clone(),
+            banked(3.0, "fresh"),
+        ]);
+        assert_eq!(other_cell(&both, NOW), "credits 12.50 · resets: 3 banked");
+        assert_eq!(
+            other_cell(&codex(vec![banked(0.0, "fresh")]), NOW),
+            "resets: 0 banked"
+        );
+        assert_eq!(
+            other_cell(&codex(vec![banked(2.0, "stale")]), NOW),
+            "resets: 2 banked (stale)"
+        );
+        // From a server that predates the field, the rule runs here.
+        let mut old_server = codex(vec![banked(1.0, "fresh")]);
+        old_server.reset_credits = None;
+        assert_eq!(other_cell(&old_server, NOW), "resets: 1 banked");
+        // Claude, the same field in its own words (U: unconfirmed mapping).
+        let claude = |row: AccountLimitWindow| {
+            let mut account = account(vec![window("rolling_5h", "", "fresh"), row]);
+            account.reset_credits =
+                AccountResetCredits::of(&account.limit_provider, &account.windows);
+            account
+        };
+        let mut usable = banked(1.0, "fresh");
+        usable.label = Some("five_hour".into());
+        assert_eq!(
+            other_cell(&claude(usable.clone()), NOW),
+            "resets: 1 available"
+        );
+        let mut later = banked(0.0, "fresh");
+        later.reset_at_ms = Some(NOW + 2 * HOUR);
+        let later_cell = other_cell(&claude(later.clone()), NOW);
+        assert!(later_cell.starts_with("resets: next: "), "{later_cell}");
+        assert!(!later_cell.contains("passed"), "{later_cell}");
+        later.reset_at_ms = Some(NOW - MINUTE);
+        later.freshness = "rolled_over".into();
+        assert!(
+            other_cell(&claude(later), NOW).ends_with("(passed; not observed since)"),
+            "a passed next-available time is presumed, not shown as ahead"
+        );
+        let details = render_details(
+            &AccountLimitsList {
+                now_ms: NOW,
+                accounts: vec![claude(usable)],
+                sync_status: None,
+            },
+            &HeldCells::default(),
+        );
+        assert!(
+            details.contains("1 available  (proxy") && details.contains(", unconfirmed)"),
+            "{details}"
+        );
+
+        // Negative control: no banked-reset row, no note.
+        let plain = codex(vec![credits.clone()]);
+        assert_eq!(other_cell(&plain, NOW), "credits 12.50");
+        assert!(
+            !render_table(
+                &AccountLimitsList {
+                    now_ms: NOW,
+                    accounts: vec![plain],
+                    sync_status: None,
+                },
+                false
+            )
+            .contains("resets:")
+        );
+
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![both.clone()],
+            sync_status: None,
+        };
+        assert!(render_table(&list, false).contains("resets: 3 banked"));
+        let details = render_details(&list, &HeldCells::default());
+        assert!(
+            details.contains("banked resets") && details.contains("3 banked  (proxy"),
+            "{details}"
+        );
+        let json = serde_json::to_value(&list).expect("json");
+        assert_eq!(json["accounts"][0]["reset_credits"]["available_count"], 3);
+
+        let mut watched = list;
+        let update = AccountLimitWindowUpdated {
+            account_id: "codex:work-b".into(),
+            window: banked(2.0, "fresh"),
+            availability: both.availability.clone(),
+            now_ms: NOW + MINUTE,
+        };
+        assert!(apply_window_update(&mut watched, &update));
+        assert_eq!(
+            watched.accounts[0].reset_credits.as_ref().map(|banked| banked.available_count),
+            Some(2)
+        );
+        assert_eq!(
+            other_cell(&watched.accounts[0], NOW),
+            "credits 12.50 · resets: 2 banked"
+        );
     }
 
     /// The badge names the agent credential's kind and phrases its expiry

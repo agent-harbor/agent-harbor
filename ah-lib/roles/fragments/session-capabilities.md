@@ -4,15 +4,16 @@ SPDX-License-Identifier: AGPL-3.0-only
 
 The ONE copy of what being an Agent Harbor session makes possible, included by
 every working role prompt through an `ah-lib:include` marker (the literal
-marker syntax is spelled out in `role_prompt.rs`, deliberately not here: a
-fragment that contained one would be a nested include, which expansion refuses).
+marker syntax is spelled out in `crates/ah-prompt-assembly/src/includes.rs`,
+deliberately not here: a fragment that contained one would be a nested include,
+which expansion refuses).
 
 Six roles times two tiers is twelve prompts, and this text belongs in all of
 them. Written out twelve times it would drift: the campaign that added it added
 it to `roles/implementation/` first, by hand, and two of the three commands it
 named were already wrong there by the time the other five roles were reached.
-`crates/ah-cli/src/role_prompt.rs::expand_includes` is the single reader, so
-this file is the single writer.
+`crates/ah-prompt-assembly/src/includes.rs::expand_includes` is the single
+reader, so this file is the single writer.
 
 Keep it TRUE rather than complete. Every command named here has been run from
 inside a real session; a line that cannot be run from an agent's own shell says

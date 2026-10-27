@@ -1,0 +1,21 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Enabled-Practices EP2 fixture: a prompt program that echoes the JSON input it
+# receives, so the assembled text shows exactly what the runner passed.
+name = "computed-guidance"
+version = "1.0.0"
+description = "Fixture practice whose role fragment is a prompt program."
+categories = ["practice"]
+provides = ["build-tool"]
+
+[[options]]
+key = "build-command"
+type = "string"
+default = "just build"
+
+[[prompt_fragments]]
+id = "computed"
+target = "role"
+order = 50
+program = "prompts/computed.sh"

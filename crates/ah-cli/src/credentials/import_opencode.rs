@@ -308,6 +308,7 @@ pub async fn import_opencode(
             &device,
             &[],
             vault_passphrase.clone(),
+            ah_credentials::vault_account::MintedBy::Import,
         )
         .await?;
         report.retired = std::mem::take(&mut retired);

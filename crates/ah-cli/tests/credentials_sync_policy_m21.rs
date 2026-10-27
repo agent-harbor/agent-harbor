@@ -494,6 +494,25 @@ fn assert_blind(relay: &Relay, values: &[&str], log: &TestLog) {
     }
 }
 
+/// Whether `host`'s vault object `id` (what its push uploads under that id)
+/// carries no login: absent, or the held entry the vault account registry
+/// records for a single-holder login (VAR-AREQ1,
+/// `specs/Vault-Account-Credentials.md` § The account entry: the
+/// holder-tombstone shape, `credential` null), never the login itself.
+fn carries_no_login(host: &Host, id: &str) -> bool {
+    let mut vault = ah_vault::Vault::open(host.credentials_dir());
+    vault.unlock(PASSPHRASE).expect("unlock vault");
+    match vault.read_sealed_object(id).expect("read") {
+        None => true,
+        Some(object) => {
+            let plaintext: Value =
+                serde_json::from_slice(&vault.open_sealed_object(&object).expect("open"))
+                    .expect("json");
+            plaintext["tombstone"] == true && plaintext["credential"].is_null()
+        }
+    }
+}
+
 fn vault_object_ids(host: &Host) -> BTreeSet<String> {
     let mut vault = ah_vault::Vault::open(host.credentials_dir());
     vault.unlock(PASSPHRASE).expect("unlock vault");
@@ -1014,14 +1033,15 @@ async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
         "{skipped}"
     );
     assert!(
-        !uploaded.contains(&rotating_import_object),
-        "an imported rotating login is not bulk-pushed"
+        !uploaded.contains(&rotating_import_object)
+            || carries_no_login(&source, &rotating_import_object),
+        "an imported rotating login is not bulk-pushed (only its held entry is)"
     );
     // Decision Q59: minting on a vault-enrolled device is no longer an opt-in
     // into sync (it sealed the login for every device before); the minted
     // rotating login stays on this device like the imported one.
     assert!(
-        !uploaded.contains(&minted_object),
+        !uploaded.contains(&minted_object) || carries_no_login(&source, &minted_object),
         "a rotating login minted on a vault-enrolled device is never bulk-pushed"
     );
     assert_eq!(
@@ -1046,7 +1066,8 @@ async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
     );
     let uploaded = relay.listed_ids().await;
     assert!(
-        !uploaded.contains(&rotating_import_object),
+        !uploaded.contains(&rotating_import_object)
+            || carries_no_login(&source, &rotating_import_object),
         "--include-rotating never uploads a rotating login without a custodian"
     );
     let refused = outcome(&report, "codex-login/codex");
@@ -1122,10 +1143,25 @@ async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
     // imported or minted, reached another device (decision Q59: before it, the
     // minted one was sealed at mint and materialized here).
     assert!(target.profiles_dir().join(&claude_profile).join("metadata.json").is_file());
-    for label in ["codex-minted/codex", "codex-login/codex"] {
+    // The target lists them from the vault (the vault is the account
+    // registry, VAR-AREQ1), as metadata entries with no key file.
+    let target_registry = ah_credentials::storage::load_registry(&target.credentials_config())
+        .await
+        .expect("target registry");
+    for (name, label) in [
+        ("codex-minted", "codex-minted/codex"),
+        ("codex-login", "codex-login/codex"),
+    ] {
         assert!(
-            !pulled["registry"]["outcomes"].to_string().contains(label),
+            !pulled["registry"]["materialized"].to_string().contains(label),
             "the rotating login {label} never reaches another device: {pulled}"
+        );
+        assert!(
+            target_registry
+                .find_account_by_name_and_agent(name, &ah_credentials::AgentSoftware::Codex)
+                .is_none_or(|account| account.is_metadata_entry())
+                && !target.credentials_dir().join("keys").join(name).join("codex.json").exists(),
+            "the target holds no copy of {label}"
         );
     }
     assert_blind(

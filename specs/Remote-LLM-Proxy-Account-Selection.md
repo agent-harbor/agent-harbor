@@ -61,7 +61,7 @@ the explanation only when nothing but known-not-entitled accounts remain. A host
 
 Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
 
-> ☐ **Proposed** (2026-10-26, Q86 of
+> ☐ **Approved 2026-10-27, not yet implemented** (Q86 of
 > [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#selection-and-limits-per-account-q86)):
 > when an account has credentials on several devices, the limit book also
 > reads the merged limits of the other devices (the custodian's sync writes

@@ -20,8 +20,6 @@
 //! **keyframe**, never chained, so reading any state needs one keyframe and
 //! at most one diff.
 
-use std::io::Cursor;
-
 use serde::{Deserialize, Serialize};
 
 /// Block edge in pixels for diffs: small enough that a changed line of text
@@ -34,89 +32,10 @@ const ATLAS_COLUMNS: usize = 32;
 const DIFF_MAGIC: &[u8; 4] = b"AHSD";
 const DIFF_VERSION: u8 = 1;
 
-#[derive(Debug, thiserror::Error)]
-pub enum FrameError {
-    #[error("PNG decode: {0}")]
-    Decode(#[from] png::DecodingError),
-    #[error("PNG encode: {0}")]
-    Encode(#[from] png::EncodingError),
-    #[error("unsupported PNG layout: {0}")]
-    Unsupported(String),
-    #[error("frames differ in size: {0}x{1} vs {2}x{3}")]
-    SizeMismatch(u32, u32, u32, u32),
-    #[error("malformed diff: {0}")]
-    MalformedDiff(String),
-}
-
-/// An 8-bit RGBA image.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RgbaFrame {
-    pub width: u32,
-    pub height: u32,
-    /// Row-major, 4 bytes per pixel.
-    pub pixels: Vec<u8>,
-}
-
-impl RgbaFrame {
-    pub fn new(width: u32, height: u32) -> Self {
-        Self {
-            width,
-            height,
-            pixels: vec![0; width as usize * height as usize * 4],
-        }
-    }
-
-    fn offset(&self, x: u32, y: u32) -> usize {
-        (y as usize * self.width as usize + x as usize) * 4
-    }
-
-    /// Decode a PNG (8-bit gray, RGB or RGBA, any palette) into RGBA.
-    pub fn decode_png(bytes: &[u8]) -> Result<Self, FrameError> {
-        let mut decoder = png::Decoder::new(Cursor::new(bytes));
-        decoder.set_transformations(png::Transformations::normalize_to_color8());
-        let mut reader = decoder.read_info()?;
-        let size = reader
-            .output_buffer_size()
-            .ok_or_else(|| FrameError::Unsupported("image too large".into()))?;
-        let mut buf = vec![0; size];
-        let info = reader.next_frame(&mut buf)?;
-        buf.truncate(info.buffer_size());
-        let (w, h) = (info.width, info.height);
-        let pixels = match info.color_type {
-            png::ColorType::Rgba => buf,
-            png::ColorType::Rgb => {
-                buf.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect()
-            }
-            png::ColorType::Grayscale => buf.iter().flat_map(|&g| [g, g, g, 255]).collect(),
-            png::ColorType::GrayscaleAlpha => {
-                buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
-            }
-            other => return Err(FrameError::Unsupported(format!("{other:?}"))),
-        };
-        if pixels.len() != w as usize * h as usize * 4 {
-            return Err(FrameError::Unsupported("unexpected row layout".into()));
-        }
-        Ok(Self {
-            width: w,
-            height: h,
-            pixels,
-        })
-    }
-
-    /// Encode as RGBA PNG.
-    pub fn encode_png(&self) -> Result<Vec<u8>, FrameError> {
-        let mut out = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            encoder.set_compression(png::Compression::Balanced);
-            let mut writer = encoder.write_header()?;
-            writer.write_image_data(&self.pixels)?;
-        }
-        Ok(out)
-    }
-}
+/// Frames and their errors are the capture building blocks' own
+/// (`ah_screen_activity::frame`), so the benchmark measures the code SDS15
+/// redacts with.
+pub use ah_screen_activity::frame::{FrameError, RgbaFrame};
 
 /// The blocks (`[column, row]`, row-major order) whose pixels differ between
 /// `reference` and `frame`.

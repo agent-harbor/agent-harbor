@@ -156,6 +156,15 @@ pub struct SchemaRoot {
     #[serde(default, rename = "step-up")]
     pub step_up: Option<ah_config_types::data_sources::StepUpConfig>,
 
+    /// `[screen-activity]`: whether screen capture is paused and what it never
+    /// captures (`exclusions.deny-apps`, `exclusions.deny-urls`). See
+    /// `specs/Screen-Activity-Archive.md` § "Capture building blocks as
+    /// implemented (SDS15)"; resolved, with repository and workspace layers
+    /// only narrowing, by
+    /// `ah_config_types::screen_activity::CaptureExclusionConfig::from_layers`.
+    #[serde(default, rename = "screen-activity")]
+    pub screen_activity: Option<ah_config_types::screen_activity::ScreenActivityConfig>,
+
     /// `[llm-proxy]`: the remote LLM API proxy agent launches route through
     /// (`url`), the Agent Harbor server that vouches for it (`server`) and an
     /// optional CA fingerprint pin (`ca-sha256`). See

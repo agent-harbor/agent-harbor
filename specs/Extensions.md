@@ -1429,9 +1429,9 @@ install time. Every field is optional, so existing manifests remain valid.
 ✓ Implemented by Enabled-Practices EP1: `categories`, `provides` and the slot
 registry, `depends_on`, `conflicts`, the final enablement-resolution step, the
 `duration` option type, per-scope `ah extensions enable|disable`, and built-in
-Extensions with their default enablement (`default_enabled`). ☐ Still planned:
-`[[prompt_fragments]]` (EP2), `[[schedules]]` (EP5), `[[landing_branch_rules]]`
-(EP6) and `[[persistent_agents]]` (EP11).
+Extensions with their default enablement (`default_enabled`). ✓ Implemented
+by EP2: `[[prompt_fragments]]`. ☐ Still planned: `[[schedules]]` (EP5),
+`[[landing_branch_rules]]` (EP6) and `[[persistent_agents]]` (EP11).
 
 ```toml
 # extension.toml
@@ -1560,6 +1560,24 @@ specified in
 [CLI → Extensions → Planned Changes: Enabled Practices](CLI/extensions.md#planned-changes-enabled-practices).
 
 ### `[[prompt_fragments]]`
+
+✓ Implemented (EP2): `ExtraManifest::prompt_fragments`
+(`crates/ah-extensions/src/schema.rs`). `id` is unique within the Extension;
+`order` defaults to `0`; `roles` and `tiers` (`full`, `lite`) default to all;
+exactly one of `path` and `program` is set. A plain `path` and a `program` are
+payload files, captured with the Extension's content address and checked at
+install (a fragment file must be UTF-8 and carry no include marker); `ah-lib://`
+and `ah-db://` paths are resolved at assembly. The REST server's spawn paths
+read an `ah-db://` fragment from the virtual-files store at the session's
+scope, and the session's snapshot records the content it read. Not yet
+implemented: reading an `ah-db://` fragment on a local CLI launch, which has no
+organization context to read one with; until then it refuses the launch naming
+the server route (`--server`) (see
+[Enabled Practices → Prompt assembly](Enabled-Practices.md#prompt-assembly)). A missing virtual
+file fails assembly.
+`${options.<key>}` interpolates into fragment file text, and an option a
+fragment needs that has no value fails assembly. A `program`-form fragment makes
+the Extension privileged.
 
 A fragment contributes instruction text to sessions whose resolved Extension set
 contains the Extension, filtered by `target`, `roles` and `tiers`. `path` is a

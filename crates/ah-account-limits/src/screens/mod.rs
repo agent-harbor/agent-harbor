@@ -55,8 +55,9 @@ use crate::model::{
 use crate::variants::{Variant, VariantError, read_variant};
 
 pub use allow_list::{
-    AllowedRequest, CLAUDE_CODE_ALLOW_LIST, CODEX_ALLOW_LIST, GEMINI_CLI_ALLOW_LIST,
-    collection_allow_list, collection_allows, request_path_template,
+    AllowedRequest, CLAUDE_CODE_ALLOW_LIST, CODEX_ALLOW_LIST, CODEX_LUNA_RESERVE_HEADER,
+    GEMINI_CLI_ALLOW_LIST, PASSIVE_READ_OPT_IN_HEADERS, collection_allow_list, collection_allows,
+    is_passive_read_opt_in, request_path_template,
 };
 
 /// The largest used share a screen may state. Above it the reading is taken
