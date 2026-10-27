@@ -5535,7 +5535,7 @@
       status: passing
     - test_name: test_al27_no_collector_or_proxy_path_claims_lists_or_reserves_a_reset
       file: crates/ah-account-limits/tests/passive_reset_reads.rs
-      description: A source guard over the request-making code (=ah-account-limits/src=, the proxy's recorder and MITM, the scheduler, the CLI's browser and agent-screen collectors): no code line names =reset_rate_limits=, =rate-limit-reset-credits=, =/consume= or the opt-in outside its one defining constant.
+      description: A source guard over the request-making code: the whole =ah-account-limits= library and proxy, the server's account-limits modules and handler, the daemon (=ah-cli/src/daemon=), =ah credentials status=, the selection snapshot (=ah-credentials= account_limits) and the browser usage runtime. No code line outside a =#[cfg(test)]= module names a claim, list or opt-in fragment (=reset_rate_limit=, =reset-credits=, =/consume=, =luna-reserve=, =luna_reserve=, =LunaReserve=) except the opt-in's one defining constant and the remote proxy's refusal list (each refusal line exactly once). The runtime never clicks, types, submits or dispatches events (review fix 2 widened all of this).
       status: passing
       negative_control: The scan sees the defining line exactly once (it read the sources).
       falsifying_mutation: M9, a constant naming Claude's claim path added to =api_collectors.rs= (red).
@@ -5556,6 +5556,11 @@
       negative_control: The same requests through a MITM without collection mode (an ordinary session) reach the provider with the header.
       falsifying_mutation: R1, the strip in =forwarded_request_headers= disabled (red: =[Some(true), Some(true)]=).
       allowed_mocks: ah-cred-test-server (the file's header).
+    - test_name: test_al27_the_source_guard_reads_past_test_items_and_modules
+      file: crates/ah-account-limits/tests/passive_reset_reads.rs
+      description: (Review fix 2.) The guard's scanner, on invented text. A claim literal after an early =#[cfg(test)]= item, and fragments after a test module, are reported, including a path split across two literals (=concat!=). The test module itself is skipped. An unterminated test module is an error, not a silent skip to the end of the file. The page-control check applies to the browser usage runtime only, and a refusal-list line only in its own file. The earlier scanner stopped at a file's first =#[cfg(test)]=, so it left most of =api_collectors.rs= (every collector after line 859) and of =mitm.rs= unread. It also did not read =ah-credentials= account_limits, the rest of the proxy and daemon, or the browser usage runtime.
+      status: passing
+      falsifying_mutation: R2a, the earlier truncating scanner restored (red: =left: []=); R2b, =document.body.click()= added to =browser_usage_runtime.js= (red in the workspace scan).
     - test_name: cargo nextest run (the AL27 regression set)
       description: The crates this change touches.
       status: passing (2026-10-26) with only known failures: ah-account-limits and ah-rest-api-contract --all-features 464 of 464; ah-rest-server account-limits binaries and lib 102 of 105 (three executor-report *_on_postgres tests that need DATABASE_URL, which pass through scripts/with-ephemeral-postgres.sh with the PostgreSQL leg: ah-local-db account_limits_store, account_limit_changes, migration_policy and lib account_limits plus those three, 31 of 31); llm-api-proxy --all-features account-limits binaries and lib 34 of 34; ah-cli with account-limits-test-support (credentials_status and account_limits_* binaries, lib credentials::status) 70 of 70; ah-credentials account_limits 22 of 22; clippy --all-targets --all-features -D warnings clean for ah-account-limits, ah-rest-api-contract, ah-rest-server, llm-api-proxy, ah-cli, ah-local-db, ah-credentials and ah-cred-test-server; rustfmt and prettier clean on the changed files.
