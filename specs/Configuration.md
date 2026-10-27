@@ -3508,6 +3508,14 @@ restrictions must be handled by configuring an available model, not by silently
 falling back to a cheaper model. Browser service model selectors and agents that
 do not expose model selection remain provider-owned.
 
+One model in the same module is not a launch default: `ANTHROPIC_PROBE`
+(`claude-haiku-4-5`), the smallest current Claude model. Agent Harbor asks for it
+only in the one-token requests it sends to learn something about a Claude
+credential: the account-limits quota probe of a setup-token account and the
+organization probe of a minted token. A probe spends the account's quota and
+discards the answer, so it uses the cheapest model and has no override. It is
+declared there so that every model ID the product chooses has one source.
+
 Verified on 2026-10-12: the host's `claude --help` advertises `fable`, `opus`, and
 `sonnet` aliases; its Codex config selects `gpt-6-astra`. Provider documentation
 identifies [GPT-6 Astra](https://developers.openai.com/api/docs/models/gpt-6-astra)
