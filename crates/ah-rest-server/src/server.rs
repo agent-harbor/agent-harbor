@@ -38,27 +38,73 @@ use tracing::{info, warn};
 /// Dropping this guard is the lifecycle boundary: a never-bound `Server`, a
 /// dropped `BoundServer`, and a cancelled/completed serving future all cancel
 /// the executor/recording/BYO tasks they own.
+///
+/// Each handle carries the name of the task it aborts (see [`task_names`]),
+/// so the tests that check which tasks a server owns name the tasks they
+/// expect instead of only counting them: a task added to the server without
+/// a test update fails with its name in the message.
 #[derive(Default)]
 struct DependencyTaskGuard {
-    handles: Vec<tokio::task::AbortHandle>,
+    handles: Vec<(&'static str, tokio::task::AbortHandle)>,
 }
 
 impl DependencyTaskGuard {
     fn new(handles: Vec<tokio::task::AbortHandle>) -> Self {
-        Self { handles }
+        Self {
+            handles: handles
+                .into_iter()
+                .map(|handle| (task_names::DEPENDENCY_CONSTRUCTION, handle))
+                .collect(),
+        }
     }
 
-    fn push(&mut self, handle: tokio::task::AbortHandle) {
-        self.handles.push(handle);
+    fn push(&mut self, name: &'static str, handle: tokio::task::AbortHandle) {
+        self.handles.push((name, handle));
+    }
+
+    /// The names of the owned tasks, sorted, for the ownership tests.
+    #[cfg(test)]
+    fn names(&self) -> Vec<&'static str> {
+        let mut names: Vec<_> = self.handles.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// The owned abort handles, for the tests that watch them finish.
+    #[cfg(test)]
+    fn abort_handles(&self) -> Vec<tokio::task::AbortHandle> {
+        self.handles.iter().map(|(_, handle)| handle.clone()).collect()
     }
 }
 
 impl Drop for DependencyTaskGuard {
     fn drop(&mut self) {
-        for handle in &self.handles {
+        for (_, handle) in &self.handles {
             handle.abort();
         }
     }
+}
+
+/// The names [`DependencyTaskGuard`] records for the tasks a server owns.
+mod task_names {
+    /// the tasks dependency construction spawned (`DefaultServerDependencies::into_state_with_abort_handles`), which reach the server unnamed
+    pub(super) const DEPENDENCY_CONSTRUCTION: &str = "dependency construction";
+    pub(super) const GITHUB_PAUSE_SWEEPER: &str = "GitHub pause sweeper";
+    pub(super) const WHATSAPP_RATE_LIMIT_SWEEPER: &str = "WhatsApp rate-limit sweeper";
+    pub(super) const OPERATION_ORPHAN_SWEEPER: &str = "operation orphan sweeper";
+    pub(super) const WORKSPACE_FEED_COMMIT_SWEEP: &str = "workspace feed commit sweep";
+    pub(super) const OPERATION_PROGRESS_DRIVER: &str = "operation progress driver";
+    pub(super) const SUGGESTION_AUTO_APPROVAL_REAPER: &str = "suggestion auto-approval reaper";
+    pub(super) const LOGIN_SURFACE_IDLE_REAPER: &str = "login-surface idle reaper";
+    pub(super) const LOGIN_REQUEST_EXPIRY_SWEEPER: &str = "login-request expiry sweeper";
+    pub(super) const INBOUND_EMAIL_DISPATCHER: &str = "inbound email dispatcher";
+    pub(super) const IMAP_INBOUND_SOURCE: &str = "IMAP inbound source";
+    pub(super) const SCHEDULED_TASKS_RUNNER: &str = "scheduled tasks runner";
+    pub(super) const RATE_LIMIT_WAKE_WORKER: &str = "rate-limit wake worker";
+    pub(super) const CREDENTIAL_FACTS_DERIVER: &str = "account limits credential facts deriver";
+    pub(super) const HISTORY_RETENTION: &str = "account limits history retention";
+    pub(super) const BRANCH_MAINTENANCE: &str = "branch maintenance worker";
+    pub(super) const FEEDBACK_DELIVERY_RECOVERY: &str = "feedback delivery recovery";
 }
 
 /// Prefix used when announcing the server's listening port.
@@ -284,7 +330,7 @@ impl Server {
         let start_unported_global_supervisors = should_start_unported_global_supervisors(&config);
         if start_unported_global_supervisors {
             let sweeper = crate::github_inbound::spawn_pause_sweeper(state.clone());
-            dependency_tasks.push(sweeper.abort_handle());
+            dependency_tasks.push(task_names::GITHUB_PAUSE_SWEEPER, sweeper.abort_handle());
         }
 
         // WhatsApp-Channel M3: spawn the rate-limit sweeper task.  Same
@@ -295,7 +341,10 @@ impl Server {
         // [`crate::whatsapp_inbound::sweep_rate_limit_once`].
         if start_unported_global_supervisors {
             let sweeper = crate::whatsapp_inbound::spawn_rate_limit_sweeper(state.clone());
-            dependency_tasks.push(sweeper.abort_handle());
+            dependency_tasks.push(
+                task_names::WHATSAPP_RATE_LIMIT_SWEEPER,
+                sweeper.abort_handle(),
+            );
         }
 
         // Graph-Workflows GW1: the operation orphan sweep. Every replica runs
@@ -308,7 +357,7 @@ impl Server {
         // settled-operations policy ah-migrate converges and the real-hosted
         // boot verifies (`validate_real_hosted_task_operations_posture`).
         let sweeper = crate::handlers::operations::spawn_orphan_sweeper(state.clone());
-        dependency_tasks.push(sweeper.abort_handle());
+        dependency_tasks.push(task_names::OPERATION_ORPHAN_SWEEPER, sweeper.abort_handle());
 
         // Enabled-Practices EP17: the workspace feed's commit sweep. A startup
         // pass, then one per `workspace_feed_sweep_interval`: the tracked
@@ -321,7 +370,10 @@ impl Server {
         // without a project materializer directory has nothing it could plan
         // and does not start it.
         if let Some(sweep) = crate::workspace_feed_sweep::start_commit_sweep(&state) {
-            dependency_tasks.push(sweep.abort_handle());
+            dependency_tasks.push(
+                task_names::WORKSPACE_FEED_COMMIT_SWEEP,
+                sweep.abort_handle(),
+            );
         }
 
         // Graph-Workflows GW2: the operation progress driver. Every replica
@@ -338,7 +390,7 @@ impl Server {
         // then makes runs on the request login, signed for the operation's
         // own organization, exactly as that organization's request would.
         let driver = crate::handlers::operations::spawn_progress_driver(state.clone());
-        dependency_tasks.push(driver.abort_handle());
+        dependency_tasks.push(task_names::OPERATION_PROGRESS_DRIVER, driver.abort_handle());
 
         // Session-Sharing M9 (item A11): spawn the auto-approval-after-delay
         // reaper.  It ticks every ~10 s and auto-approves any pending
@@ -348,7 +400,10 @@ impl Server {
         // `handlers::suggestions::run_auto_approval_sweep_at`.
         if start_unported_global_supervisors {
             let reaper = crate::handlers::suggestions::spawn_auto_approval_reaper(state.clone());
-            dependency_tasks.push(reaper.abort_handle());
+            dependency_tasks.push(
+                task_names::SUGGESTION_AUTO_APPROVAL_REAPER,
+                reaper.abort_handle(),
+            );
         }
 
         // Login-Surface-Lifecycle: spawn the idle-surface reaper. It ticks every
@@ -359,7 +414,10 @@ impl Server {
         // tests drive a single tick via `handlers::login::run_login_surface_reap_sweep`.
         if start_unported_global_supervisors {
             let surface_reaper = crate::handlers::login::spawn_login_surface_reaper();
-            dependency_tasks.push(surface_reaper.abort_handle());
+            dependency_tasks.push(
+                task_names::LOGIN_SURFACE_IDLE_REAPER,
+                surface_reaper.abort_handle(),
+            );
         }
 
         // Credential-Automation M24: spawn the login-request expiry sweeper. It
@@ -370,7 +428,10 @@ impl Server {
         if start_unported_global_supervisors {
             let expiry_sweeper =
                 crate::handlers::login::spawn_login_request_expiry_sweeper(state.clone());
-            dependency_tasks.push(expiry_sweeper.abort_handle());
+            dependency_tasks.push(
+                task_names::LOGIN_REQUEST_EXPIRY_SWEEPER,
+                expiry_sweeper.abort_handle(),
+            );
         }
 
         // Inbound Email M3: purpose dispatch consumes the inbound message
@@ -381,14 +442,17 @@ impl Server {
             let dispatcher = std::sync::Arc::new(
                 crate::inbound_email::handlers::production_dispatcher(&state),
             );
-            dependency_tasks.push(dispatcher.spawn(receiver).abort_handle());
+            dependency_tasks.push(
+                task_names::INBOUND_EMAIL_DISPATCHER,
+                dispatcher.spawn(receiver).abort_handle(),
+            );
         }
 
         // Inbound Email M8: a self-hosted deployment's IMAP catch-all
         // mailbox, polled into the same ingestion and purpose dispatch. A
         // misconfigured `[inbound-email.imap]` table refuses startup.
         if let Some(task) = start_imap_inbound_source(&config, &state)? {
-            dependency_tasks.push(task);
+            dependency_tasks.push(task_names::IMAP_INBOUND_SOURCE, task);
         }
 
         // Email-Channel M3: when an email dispatcher + per-row
@@ -563,7 +627,10 @@ impl Server {
                     tracing::error!(error = %e, "Scheduled Tasks Runner exited with error");
                 }
             });
-            dependency_tasks.push(runner_task.abort_handle());
+            dependency_tasks.push(
+                task_names::SCHEDULED_TASKS_RUNNER,
+                runner_task.abort_handle(),
+            );
             (handle.wakeup_tx, handle.shutdown_tx)
         };
         // RAR5: sessions the LLM API proxy parked `Dormant` until their
@@ -575,7 +642,10 @@ impl Server {
                 state.session_store.clone(),
                 state.task_controller.clone(),
             );
-            dependency_tasks.push(tokio::spawn(worker.run()).abort_handle());
+            dependency_tasks.push(
+                task_names::RATE_LIMIT_WAKE_WORKER,
+                tokio::spawn(worker.run()).abort_handle(),
+            );
         }
         // Account limits (AL6): keep this device's credential expiry facts
         // current from the registry's local metadata. Only the open server
@@ -591,7 +661,7 @@ impl Server {
                     device_id,
                     ah_local_db::DEFAULT_TENANT_ID.to_string(),
                 );
-                dependency_tasks.push(deriver.abort_handle());
+                dependency_tasks.push(task_names::CREDENTIAL_FACTS_DERIVER, deriver.abort_handle());
             }
             // Account limits (AL18): prune the history to the retention
             // tiers, on a daemon and on a server alike, holding back this
@@ -601,13 +671,13 @@ impl Server {
                 config.account_limits_device_id.clone(),
                 config.account_limits_sync.clone(),
             );
-            dependency_tasks.push(retention.abort_handle());
+            dependency_tasks.push(task_names::HISTORY_RETENTION, retention.abort_handle());
         }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
         if let Some(handle) = start_branch_maintenance_worker_from_state(&mut state) {
-            dependency_tasks.push(handle);
+            dependency_tasks.push(task_names::BRANCH_MAINTENANCE, handle);
         }
         // Session-Sharing M11 (WS15): on the real-hosted boot path the cell carries
         // the commercial share backends (concurrency metering + enforced-SSO gate)
@@ -3181,7 +3251,10 @@ impl Server {
                 ),
                 self.pending_state.background_db.pool().clone(),
             );
-            self.dependency_tasks.push(recovery.abort_handle());
+            self.dependency_tasks.push(
+                task_names::FEEDBACK_DELIVERY_RECOVERY,
+                recovery.abort_handle(),
+            );
         }
 
         let scheduled_tasks_shutdown_tx = self.pending_state.scheduled_tasks_shutdown_tx.clone();
@@ -4705,6 +4778,19 @@ mod tests {
         );
     }
 
+    /// The sorted names a local server's dependency tasks should carry:
+    /// `names`, plus the workspace feed's commit sweep when this host has the
+    /// `ah` executable that serves the built-in materializer (without it the
+    /// server does not start the sweep).
+    fn expected_dependency_task_names(names: &[&'static str]) -> Vec<&'static str> {
+        let mut expected = names.to_vec();
+        if crate::handlers::execution_profiles::builtin_plain_git().is_some() {
+            expected.push(task_names::WORKSPACE_FEED_COMMIT_SWEEP);
+        }
+        expected.sort_unstable();
+        expected
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn server_new_owns_and_aborts_dependency_tasks_on_drop() {
@@ -4718,15 +4804,28 @@ mod tests {
         };
         config.execution.project_materializer_dir = Some(materializer_dir.path().to_path_buf());
         let server = Server::new(config).await.expect("construct production dependencies");
-        // The sweep also needs the `ah` executable that serves the built-in
-        // materializer; without it the server does not start the sweep.
-        let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
+        // Dependency construction spawns two: the executor and the
+        // durable-delivery recovery.
         assert_eq!(
-            server.dependency_tasks.handles.len(),
-            12 + sweep,
-            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the operation progress driver, the inbound email dispatcher, the scheduled runner, the rate-limit wake worker, and the workspace feed's commit sweep"
+            server.dependency_tasks.names(),
+            expected_dependency_task_names(&[
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::DEPENDENCY_CONSTRUCTION,
+                task_names::GITHUB_PAUSE_SWEEPER,
+                task_names::WHATSAPP_RATE_LIMIT_SWEEPER,
+                task_names::SUGGESTION_AUTO_APPROVAL_REAPER,
+                task_names::LOGIN_SURFACE_IDLE_REAPER,
+                task_names::LOGIN_REQUEST_EXPIRY_SWEEPER,
+                task_names::OPERATION_ORPHAN_SWEEPER,
+                task_names::OPERATION_PROGRESS_DRIVER,
+                task_names::INBOUND_EMAIL_DISPATCHER,
+                task_names::SCHEDULED_TASKS_RUNNER,
+                task_names::RATE_LIMIT_WAKE_WORKER,
+                task_names::HISTORY_RETENTION,
+            ]),
+            "local Server::new must own exactly these dependency tasks"
         );
-        let handles = server.dependency_tasks.handles.clone();
+        let handles = server.dependency_tasks.abort_handles();
         assert!(
             handles.iter().any(|handle| !handle.is_finished()),
             "the retained dependency task must be live before Server drops"
@@ -4868,14 +4967,31 @@ mod tests {
             1
         );
 
-        let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
         assert_eq!(
-            server.dependency_tasks.handles.len(),
-            10 + sweep,
-            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the operation progress driver, the scheduled runner, the rate-limit wake worker, branch maintenance, and the workspace feed's commit sweep"
+            server.dependency_tasks.names(),
+            expected_dependency_task_names(&[
+                task_names::GITHUB_PAUSE_SWEEPER,
+                task_names::WHATSAPP_RATE_LIMIT_SWEEPER,
+                task_names::SUGGESTION_AUTO_APPROVAL_REAPER,
+                task_names::LOGIN_SURFACE_IDLE_REAPER,
+                task_names::LOGIN_REQUEST_EXPIRY_SWEEPER,
+                task_names::OPERATION_ORPHAN_SWEEPER,
+                task_names::OPERATION_PROGRESS_DRIVER,
+                task_names::SCHEDULED_TASKS_RUNNER,
+                task_names::RATE_LIMIT_WAKE_WORKER,
+                task_names::HISTORY_RETENTION,
+                task_names::BRANCH_MAINTENANCE,
+            ]),
+            "injected local state must own exactly these dependency tasks"
         );
-        let handles = server.dependency_tasks.handles.clone();
-        let branch_handle = handles.last().expect("branch handle is registered last").clone();
+        let handles = server.dependency_tasks.abort_handles();
+        let branch_handle = server
+            .dependency_tasks
+            .handles
+            .iter()
+            .find(|(name, _)| *name == task_names::BRANCH_MAINTENANCE)
+            .map(|(_, handle)| handle.clone())
+            .expect("the branch maintenance worker is owned");
         assert!(
             !branch_handle.is_finished(),
             "branch worker must be live before drop"
