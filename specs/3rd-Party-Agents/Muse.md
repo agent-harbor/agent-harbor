@@ -896,7 +896,7 @@ Environment variables found in the binary [inferred unless noted]:
 once `ah muse` exists (M4), `supports_acp` false, `supports_resume` true,
 `proxy_agent_type` `muse`, `supports_credentials` true once M10 lands.
 
-**Deviation (M3, accepted by the campaign manager).** Until M4 ships the `ah muse`
+**Deviation (M3, proposed by the campaign manager, pending operator approval).** Until M4 ships the `ah muse`
 subcommand, `has_direct_launcher()` is `false` for Muse: the task executor
 and the REST server launch a direct-launcher agent as `ah <cli_arg>`, so
 listing it earlier would turn every Muse task into an unknown-command

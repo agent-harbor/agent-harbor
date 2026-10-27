@@ -5,7 +5,7 @@
   :next_steps: Resume M2 (scenario mock) and M4 (ah muse, EnvironmentComplete credential transport for Muse); the only early operator step is the M9 live capture, which blocks nothing before M9
   :last_updated: 2026-10-27
   :current_milestone: M2
-  :executive_summary: M0, M1 done (reviewed); M3 done (AgentSoftware::Muse, adapter, synthetic HOME; real-binary echo tests pass; reviewed); has_direct_launcher stays false until M4 (deviation accepted); M2 resumes
+  :executive_summary: M0, M1 done (reviewed); M3 done (AgentSoftware::Muse, adapter, synthetic HOME; real-binary echo tests pass; reviewed); has_direct_launcher stays false until M4 (deviation pending operator approval); M2 resumes
   :END:
 
 * Introduction
@@ -348,7 +348,7 @@
      honoured, key withheld from a non-loopback =--base-url=); the catalog
      deviation below.
 
-   *Deviation (accepted by the campaign manager).* =has_direct_launcher()= stays
+   *Deviation (proposed by the campaign manager, pending operator approval).* =has_direct_launcher()= stays
    =false= for Muse until M4 ships =ah muse=: the task executor and REST
    server launch a direct-launcher agent as =ah <cli_arg>=, so listing it
    now would make every Muse task fail as an unknown subcommand. Recorded in
@@ -384,7 +384,7 @@
    - =ah-cli --lib -E 'test(/agent_launchers|sub_session_reporting|session_feature|review::invocation|parallel_query|vault_bridge|session_file_cmd|session_cmd|agent::start::tests|common_agent_flags/)'=: 532 passed
    - =prek run --files <changed files>= including the workspace-wide clippy hook (=-D warnings=): all hooks passed
    - =ah lint milestones/Muse-Build-Integration.milestones.org=: no issues; with =--check-tests= the only errors are the not-yet-created test files of M5, M6, M7, M11, M12, M14 and M15 (none in M3)
-   - Deviation =has_direct_launcher() == false= until M4 accepted; M4 now also carries the move from the compatibility argv credential transport to =EnvironmentComplete= and the "works or is refused clearly" rule for =--agent muse=
+   - Deviation =has_direct_launcher() == false= until M4 is pending operator approval; M4 now also carries the move from the compatibility argv credential transport to =EnvironmentComplete= and the "works or is refused clearly" rule for =--agent muse=
 
    *Goal.* =AgentSoftware::Muse= with every helper arm, and an =AgentExecutor=
    that launches TUI, =exec=, =resume= and =serve= in an isolated synthetic
