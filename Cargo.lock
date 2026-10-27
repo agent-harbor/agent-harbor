@@ -1314,6 +1314,7 @@ dependencies = [
  "ah-notification-routing",
  "ah-passthrough-protocol",
  "ah-platform-api",
+ "ah-plugin-host",
  "ah-private-desktop",
  "ah-proc-contain",
  "ah-proc-inspect",

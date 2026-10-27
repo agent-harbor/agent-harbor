@@ -54,8 +54,8 @@
 //!   It is the child's parent, the owner-death watchdog and the *only*
 //!   process that signals the tree, through a [guard](walk) that refuses
 //!   anything not proven to descend from the reaper (never `init`, the owner
-//!   or the owner's ancestors). Its memory is its own few hundred KiB, not a
-//!   copy-on-write image of the owner. The child leads its own process group.
+//!   or the owner's ancestors). Its memory is its own (what loading its
+//!   executable costs), not a copy-on-write image of the owner. The child leads its own process group.
 //!   Termination stops (`SIGSTOP`) every descendant of the reaper pass by
 //!   pass, so nothing forks past the walk, then kills them, every member
 //!   remembered before a graceful shutdown request, and the child's process
