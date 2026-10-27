@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Resume M2 (scenario mock) and M4 (ah muse, EnvironmentComplete credential transport for Muse); the only early operator step is the M9 live capture, which blocks nothing before M9
+  :next_steps: M4 (ah muse, EnvironmentComplete credential transport for Muse); the only early operator step is the M9 live capture, which blocks nothing before M9
   :last_updated: 2026-10-27
-  :current_milestone: M2
-  :executive_summary: M0, M1 done (reviewed); M3 done (AgentSoftware::Muse, adapter, synthetic HOME; real-binary echo tests pass; reviewed); has_direct_launcher stays false until M4 (deviation pending operator approval); M2 resumes
+  :current_milestone: M4
+  :executive_summary: M0, M1 done (reviewed); M3 done (AgentSoftware::Muse, adapter, synthetic HOME; real-binary echo tests pass; reviewed); has_direct_launcher stays false until M4 (deviation pending operator approval); M2 done (scenario mock serves real muse exec and serve; all M2 verification tests pass; reviewed)
   :END:
 
 * Introduction
@@ -237,41 +237,9 @@
 
 ** M2: Scenario LLM Mock Speaks Muse's Provider Dialect
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M1
    :END:
-
-   *Implementation note (2026-10-23, BLOCKED: disk).* Work stopped when the
-   m1 host's free space fell to ~0.1 GB during a workspace =cargo check=;
-   nothing was deleted. Uncommitted, untested state in the =muse= worktree:
-   - Settled against the real 1.4.8 binary (scratch harness, not yet in the
-     spec): a Responses =function_call= dispatches with the bare child name,
-     the bare name plus =namespace: "muse"= (what the existing Responses path
-     adds from the declaration) or the dotted =muse.<name>=; =muse__<name>= is
-     an unknown tool. Muse replays calls in history as =muse.<name>=. Reminder
-     children (=serve=) each declare only =submit_reminder_decision= and settle
-     after one call with =decision: "none"=; any other reply is retried. No
-     =/muse-code/config= or telemetry request was made by =exec= or =serve=,
-     with or without =TBH_DISABLE_TELEMETRY=1=, and nothing reached a tripwire
-     proxy set in =HTTPS_PROXY=/=HTTP_PROXY=/=ALL_PROXY= (Muse honours them).
-   - Prerequisite found: =ToolProfiles= is keyed by =AgentSoftware=, which has
-     no =Muse= variant (an M3 deliverable). A conservative =AgentSoftware::Muse=
-     (not in =all()=, hidden from clap, every capability "not supported") was
-     added with arms in ah-domain-types, ah-account-limits, ah-credentials,
-     ah-core, ah-agents, ah-rest-server, loop-driver-poc; ah-cli
-     (=agent/start.rs=, =review/invocation.rs=, =session_feature.rs=) still
-     fails to compile. Moving the variant from M3 to M2 needs approval.
-   - Written: =tests/scenarios/e2e/muse-simple-message.yaml=. Drafted but not
-     applied: =map_muse_tool_call= / =valid_tools=, reminder answering in the
-     scenario player, the =/muse-code/{models,config,telemetry/*}= routes, and
-     the three verification tests.
-   - *Update (2026-10-27).* M3 is executed before M2 (M2's tool profiles are
-     keyed by =AgentSoftware= and need =AgentSoftware::Muse=), so the variant
-     now comes from M3 in its final form — in =all()=, a visible clap value
-     with the =muse-code= alias — superseding the conservative variant above,
-     and ah-cli compiles. The probe findings above are now in the spec
-     (§"Provider wire shape", "No other traffic"). Resume M2 once M3 is
-     committed.
 
    *Goal.* The scenario LLM mock serves Muse end to end through
    =--base-url http://127.0.0.1:<port>/v1= (TUI, =exec=) and
@@ -280,28 +248,97 @@
    accepted response dialect from M1, and stubs for =/muse-code/config= and
    telemetry so no request leaves the host.
 
+   *Implementation note (2026-10-27).* The scenario test server
+   (=llm-api-proxy test-server --agent-type muse=) serves
+   =GET /muse-code/models= from the scenario's =acp.models= (first entry is
+   the default: the only row with a =release_date=; no =acp.models= serves the
+   M1 fixture id =muse-test=), stubs =GET /muse-code/config= (={}=) and
+   =POST /muse-code/telemetry/{signal}= (OTLP empty success), and answers
+   inference on the existing =/v1/responses= route with the existing Responses
+   converter: no Muse-specific converter was needed, since the converter
+   already places a call in the =muse= namespace from the declaration. The
+   config and telemetry stubs are unverified against the binary, because 1.4.8
+   never requested either in =exec= or =serve= (the tests fail on any
+   request the mock does not route, and on any request that reaches a
+   tripwire set as every proxy variable). =map_muse_tool_call= maps
+   =readFile=, =writeFile=/=agentEdits=, =editFile= (=find=/=replace=),
+   =runCmd= (=bash= with its required =description=), =grep= (=search= with
+   =paths=/=glob= arrays) and =request_user_input=; there is no native
+   directory-listing tool. The scenario player answers a Muse reminder child
+   (recognized by its tool surface: exactly one callable tool,
+   =submit_reminder_decision=) with =decision: "none"= before it touches the
+   session's declared tools or the scripted timeline. Live-only facts (Meta's
+   real stream, whether the TUI fetches config or telemetry) remain with M9.
+   Whole crate (=just test-rust-package-focused llm-api-proxy=, m1, macOS):
+   1045 passed, 23 failed, 1 skipped; the 23 (=account_limits_recording= x2,
+   =codex_overload_absorption= x20, =t_m20_data_handling::t_third_party_sentinel_sweep=)
+   go through the raw MITM launch, which M2 does not touch, and four of them
+   re-run with the M2 changes stashed fail the same way at =aded9d7ed=, so
+   they are pre-existing on this host.
+
+   *Review (2026-10-27, m1, macOS, real muse 1.4.8 via =AH_MUSE_BINARY=).*
+   - =just test-rust-package-focused llm-api-proxy -E 'test(/muse/)'=: 8 run,
+     8 passed (the six M2 tests above plus the M1 tests
+     =test_muse_capture_harness_records_first_inference_request= and
+     =test_muse_agent_request_fixtures_are_redacted=); no
+     =.ci-skipped-tests= entry, so nothing skipped. The M1 runner was split
+     into shared helpers (=apply_muse_isolation=, =run_muse_to_completion=)
+     with the same isolation, arguments and assertions; the M1 test bodies
+     and =capability_registry_fixtures.rs= are unchanged.
+   - Other agents and the Responses converter:
+     =-E 'test(/tool_profile|scenario::|responses|scenario_tests/)'=: 236
+     run, 236 passed; =-E 'binary(scenario_tests) | binary(capability_registry_fixtures)'=:
+     62 run, 62 passed.
+   - Mutation: with the reminder-child answer disabled,
+     =test_muse_serve_turn_completes_against_mock= fails ("expected exactly
+     one tool call, got []").
+   - Pre-existing failures: =binary(account_limits_recording) |
+     binary(codex_overload_absorption) | test(t_third_party_sentinel_sweep)=
+     gives 38 run, 15 passed, 23 failed both with the M2 changes and with
+     them stashed (=aded9d7ed=), the same 23 tests panicking at the same
+     source lines (e.g. "the launch exited (exit status: 1) before its agent
+     answered"; "the sweep read 2 files"). The M2 diff touches none of their
+     code: it adds the =/muse-code/*= routes, =first_scenario_models=, and
+     branches gated on =AgentSoftware::Muse=.
+   - =cargo clippy --locked --all-targets --no-deps -p llm-api-proxy -- -D warnings=: clean.
+   - Not run: the whole crate (a run of the subsets above covers every
+     changed path; the remaining failures are the pre-existing 23) and the
+     live =api.meta.ai= stream (M9, operator capture).
+
 *** Deliverables
-    - [ ] Test-server routes for =/muse-code/models= (catalog built from the scenario's model id) and the M1 inference path in =crates/llm-api-proxy/src/main.rs=
-    - [ ] Dialect conversion reused from the existing Responses/Chat converters where the capture shows compatibility; a Muse-specific converter only for real differences
-    - [ ] =map_muse_tool_call= + =valid_tools= in =crates/llm-api-proxy/src/scenario/tool_profiles.rs= from the captured tool list
-    - [ ] Scenario =tests/scenarios/e2e/muse-simple-message.yaml= (invented content)
+    - [X] Test-server routes for =/muse-code/models= (catalog built from the scenario's model id) and the M1 inference path in =crates/llm-api-proxy/src/main.rs=
+    - [X] Dialect conversion reused from the existing Responses/Chat converters where the capture shows compatibility; a Muse-specific converter only for real differences
+    - [X] =map_muse_tool_call= + =valid_tools= in =crates/llm-api-proxy/src/scenario/tool_profiles.rs= from the captured tool list
+    - [X] Scenario =tests/scenarios/e2e/muse-simple-message.yaml= (invented content)
 
 *** Verification
     - test_name: test_muse_model_catalog_route_serves_scenario_model
       description: The test server answers GET /muse-code/models with a catalog the real muse 1.4.8 accepts (a real `muse exec` run gets past catalog resolution)
-      status: pending
+      status: passing 2026-10-27 (real muse 1.4.8; just test-rust-package-focused llm-api-proxy -E 'test(/muse/)': 8 passed; asserts run.model.configured names the scenario model and Muse's own catalog cache holds it as the visible default row)
       file: crates/llm-api-proxy/tests/scenario_tests.rs
       allowed_mocks: LLM only; the real muse binary runs
     - test_name: test_muse_exec_completes_scripted_turn_against_mock
       description: Real `muse exec --json --disable-reminders` in a synthetic HOME completes a scripted two-step scenario (one tool call, one reply) and the final run.terminal record carries the scripted text
-      status: pending
+      status: passing 2026-10-27 (real muse 1.4.8; the scripted read_file runs for real on the invented file, run.terminal.completed carries the scripted reply, no unrouted request, tripwire proxy untouched)
       file: crates/llm-api-proxy/tests/scenario_tests.rs
       allowed_mocks: LLM only
     - test_name: test_muse_serve_turn_completes_against_mock
       description: Real `muse serve` with -c endpoint_transport.base_url pointing at the mock completes one scripted turn (turn/completed terminal "completed"), proving the MSP path reaches the mock
-      status: pending
+      status: passing 2026-10-27 (real muse 1.4.8; reminder children answered by the mock, every reminderChild item completes, exactly one read_file tool call and the scripted agent message; mutation with the reminder answer disabled fails it: "expected exactly one tool call, got []")
       file: crates/llm-api-proxy/tests/scenario_tests.rs
       allowed_mocks: LLM only
+    - test_name: test_muse_tool_profile_matches_captured_tools
+      description: Muse's valid_tools equal the muse-namespace children of agent-requests/muse/1.4.8/tools.json plus submit_reminder_decision, and each mapped scenario tool event lands on a declared child with all its required arguments and only declared ones
+      status: passing 2026-10-27
+      file: crates/llm-api-proxy/tests/scenario_tests.rs
+    - test_name: test_muse_reminder_child_is_answered_with_none_decision
+      description: A request whose only tool is submit_reminder_decision gets decision "none", a reason and null for the other required members; the main agent's tool set is not a reminder child
+      status: passing 2026-10-27
+      file: crates/llm-api-proxy/tests/scenario_tests.rs
+    - test_name: test_muse_model_catalog_body_shape
+      description: The catalog body is the OpenAI-style list Muse accepts, release_date only on the default row, M1 fixture id when the scenario declares no models
+      status: passing 2026-10-27
+      file: crates/llm-api-proxy/tests/scenario_tests.rs
 
 ** M3: AgentSoftware Variant, Adapter, and Synthetic HOME
    :PROPERTIES:

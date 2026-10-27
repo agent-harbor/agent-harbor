@@ -4641,6 +4641,7 @@ async fn run_test_server(
         cursor_state,
     );
     let app = add_antigravity_routes(app, proxy.clone(), notification_event_tx.clone());
+    let app = add_muse_routes(app, proxy.clone());
 
     // Mount the amp RivetKit / thread-actor backend so that an amp-cli pointed
     // at AMP_URL=<this proxy> reaches its native "Approval Required" flow. The
@@ -5653,6 +5654,53 @@ fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
         "/aiserver.v1.BidiService/BidiAppend",
         post(move |body: Bytes| handle_cursor_bidi_append(append_state.clone(), body)),
     )
+}
+
+/// Muse Code's non-inference routes on the scenario test server.
+///
+/// Muse derives these from the same base URL as inference: with
+/// `--base-url http://127.0.0.1:<port>/v1` (or `-c endpoint_transport.base_url=…`
+/// under `serve`) it drops the `/v1` and requests `<origin>/muse-code/…`
+/// (specs/3rd-Party-Agents/Muse.md, "API endpoints"). Inference itself is the
+/// shared `/v1/responses` route: the capture showed a standard Responses
+/// request and stream, so the existing converter serves it unchanged.
+///
+/// - `GET /muse-code/models` — the catalog, built from the scenario's models
+///   (fatal in `exec` when missing or malformed).
+/// - `GET /muse-code/config` — remote feature configuration. Muse 1.4.8 did
+///   not request it in any offline `exec` or `serve` run (M2), so the stub's
+///   `{}` is unverified against the binary; it exists so that a build that
+///   does fetch it is answered here, and logged, rather than falling through
+///   to a 404.
+/// - `POST /muse-code/telemetry/{traces,logs}` — OTLP/HTTP export, accepted
+///   and dropped with the empty success body the OTLP specification defines
+///   (<https://opentelemetry.io/docs/specs/otlp/#otlphttp-response>). Not
+///   requested offline either, with or without `TBH_DISABLE_TELEMETRY=1`.
+fn add_muse_routes(app: Router, proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>) -> Router {
+    app.route(
+        "/muse-code/models",
+        get(move || handle_muse_model_catalog(proxy.clone())),
+    )
+    .route("/muse-code/config", get(handle_muse_remote_config))
+    .route("/muse-code/telemetry/{signal}", post(handle_muse_telemetry))
+}
+
+async fn handle_muse_model_catalog(
+    proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
+) -> axum::Json<serde_json::Value> {
+    let models = proxy.read().await.first_scenario_models().await;
+    tracing::info!(?models, "Serving the Muse model catalog");
+    axum::Json(llm_api_proxy::scenario::muse_model_catalog(&models))
+}
+
+async fn handle_muse_remote_config() -> axum::Json<serde_json::Value> {
+    tracing::info!("Serving the Muse remote config stub");
+    axum::Json(serde_json::json!({}))
+}
+
+async fn handle_muse_telemetry(Path(signal): Path<String>) -> axum::Json<serde_json::Value> {
+    tracing::info!(%signal, "Dropping Muse telemetry export");
+    axum::Json(serde_json::json!({}))
 }
 
 async fn handle_cursor_empty_proto() -> Response {

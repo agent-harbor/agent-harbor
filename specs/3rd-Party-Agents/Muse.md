@@ -783,8 +783,10 @@ is an unknown tool. Muse replays earlier calls in history as `muse.<name>`
 one user turn produced the main request plus reminder-child requests
 (`x-tbh-agent-role: reminder:skill-reminder`, `reminder:goal-reminder`,
 `reminder:verify-reminder`), each retried while the mock's reply was not a
-valid reminder decision. The M2 mock must answer them (or the session config
-must turn reminders off) for `serve` scenarios to be deterministic. Each
+valid reminder decision. The scenario mock answers them itself, without
+consuming a scripted step, so `serve` scenarios stay deterministic (M2,
+`muse_reminder_decision_args` in `crates/llm-api-proxy/src/scenario/mod.rs`).
+Each
 reminder child's request declares exactly one tool,
 `submit_reminder_decision`; the child settles after one call of it with
 `{"decision": "none"}`, and any other reply is retried [verified offline, M2
@@ -868,6 +870,22 @@ Environment variables found in the binary [inferred unless noted]:
   mocked. Byte-for-byte fidelity of the mock to Meta's real stream is not
   required for these tests; the MITM parser (M9) is tested against the live
   capture instead.
+- **Scenario mock for Muse (M2).** The test server
+  (`llm-api-proxy test-server --agent-type muse`) serves
+  `GET /muse-code/models` from the scenario's `acp.models` (the first entry
+  is the default; none declared serves `muse-test`), answers inference on the
+  shared `/v1/responses` route with the standard Responses converter, and
+  stubs `GET /muse-code/config` and
+  `POST /muse-code/telemetry/{traces,logs}` (never requested by 1.4.8 `exec`
+  or `serve`, so those stubs are unverified against the binary). Scenario
+  tool events map onto the `muse` namespace children (`map_muse_tool_call`):
+  `readFile` to `read_file`, `writeFile` to `write_file`, `editFile` to
+  `edit_file` (`find`, `replace`), `runCmd` to `bash` (`command`,
+  `description`), `grep` to `search` (`pattern`, `paths[]`, `glob[]`); Muse
+  has no directory-listing tool. Reminder children are answered with
+  `decision: "none"`. Tests: `test_muse_*` in
+  `crates/llm-api-proxy/tests/scenario_tests.rs`, scenario
+  `tests/scenarios/e2e/muse-simple-message.yaml`.
 - **Schema drift guard**: a test regenerates `muse schema generate-json-schema`
   for each installed version and compares the fingerprint and the method set
   that AH's MSP client uses against a vendored copy.
