@@ -327,6 +327,21 @@ pub struct AccountLimits {
     /// predates it. A count of 0 is served as 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<AccountResetCredits>,
+    /// The account's pacing (milestone AL28, AL-WEBUI-SORT;
+    /// `specs/Account-Limits-Dashboard.md` § "Pacing and the underutilization
+    /// score"): the 5-hour underutilization score the dashboard sorts by
+    /// default, its inputs and the nearest reset, computed by
+    /// `ah_account_limits::pacing` over `windows` at the response's `now_ms`.
+    /// Omitted only by a server that predates it; a client then evaluates the
+    /// same rule over `windows`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pacing: Option<AccountPacing>,
+    /// When the account was added to the credential registry (Unix
+    /// milliseconds; milestone AL28, the dashboard's "account age" order).
+    /// Omitted for an account the server knows only from stored observations,
+    /// and by a server that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
     /// The credentials minted in the account, as the vault records them and
     /// as `ah credentials list --json` shows them under `credentials`
     /// (`specs/Vault-Account-Credentials-Operations.md` § CLI presentation,
@@ -418,6 +433,57 @@ impl AccountResetCredits {
             confirmed: CONFIRMED_RESET_PROVIDERS.contains(&limit_provider),
         })
     }
+}
+
+/// The `state` of [`AccountPacing`] (milestone AL28).
+pub mod pacing_state {
+    /// A finite score.
+    pub const PACED: &str = "paced";
+    /// No usable 5-hour reading: ordered after every finite score.
+    pub const UNKNOWN: &str = "unknown";
+    /// The 5-hour or weekly account-wide window is depleted: the +infinity
+    /// of the order, last.
+    pub const DEPLETED: &str = "depleted";
+}
+
+/// An account's pacing as of the response (milestone AL28, AL-WEBUI-SORT;
+/// `specs/Account-Limits-Dashboard.md` § "Pacing and the underutilization
+/// score"): how its use of the rolling 5-hour limit compares with linear
+/// pacing, the order the dashboard lists accounts in by default (most
+/// underutilized first). Computed by `ah_account_limits::pacing` from the
+/// account's `windows` as served. Account selection is pointed at the same
+/// rule for its 5-hour pacing input; nothing here changes selection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountPacing {
+    /// `paced`, `unknown` or `depleted` ([`pacing_state`]). Order: `paced`
+    /// by `score` ascending, then `unknown`, then `depleted`; ties by
+    /// `account_id`.
+    pub state: String,
+    /// The underutilization score `used_fraction / expected_fraction`, 0 when
+    /// nothing is used; `null` unless `state` is `paced`. Below 1 the
+    /// account is used more slowly than linear pacing, above 1 faster. A
+    /// depleted account's score is +infinity, which JSON cannot carry, so it
+    /// is `state: depleted` with no score.
+    #[serde(default)]
+    pub score: Option<f64>,
+    /// The account-wide `rolling_5h` window's used share, 0-1 (above 1 only
+    /// when depleted); `null` without one.
+    #[serde(default)]
+    pub used_fraction: Option<f64>,
+    /// The share of the 5-hour window elapsed, as the score divides by it:
+    /// floored at one minute and clamped to 1; `null` without a reset time.
+    #[serde(default)]
+    pub expected_fraction: Option<f64>,
+    /// For a depleted account, the window that is (`rolling_5h`, else
+    /// `weekly`); `null` otherwise.
+    #[serde(default)]
+    pub depleted_window: Option<String>,
+    /// The earliest reset still ahead among the account's windows (the
+    /// banked-reset row excluded), Unix milliseconds: the "time to nearest
+    /// reset" order. `null` when none is ahead.
+    #[serde(default)]
+    pub nearest_reset_at_ms: Option<i64>,
 }
 
 /// One credential minted in an account (decision Q90): never a secret, only
@@ -1320,6 +1386,81 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<AccountResetCredits>(encoded).expect("decode"),
             banked
+        );
+    }
+
+    /// The account as a server that predates AL28 sends it: no `pacing`, no
+    /// `created_at_ms`.
+    fn pre_al28_account() -> serde_json::Value {
+        serde_json::json!({
+            "account_id": "claude:invented-a",
+            "agent": "claude",
+            "name": "invented-a",
+            "limit_provider": "anthropic",
+            "plan_tier": null,
+            "signed_in": "signed_in",
+            "availability": { "state": "now", "available_at_ms": null, "reason": null, "stale": false },
+            "windows": [],
+            "credentials": [],
+            "collectors": [],
+            "no_limit_source": false
+        })
+    }
+
+    #[test]
+    fn test_al28_the_account_carries_its_pacing_and_age_and_reads_without_them() {
+        // From an older server: both absent, and the account still decodes.
+        let older: AccountLimits =
+            serde_json::from_value(pre_al28_account()).expect("an older server's account");
+        assert_eq!(older.pacing, None);
+        assert_eq!(older.created_at_ms, None);
+        // Absent fields stay off the wire rather than reading `null`.
+        let encoded = serde_json::to_value(&older).expect("encode");
+        assert!(encoded.get("pacing").is_none() && encoded.get("created_at_ms").is_none());
+
+        // A paced account: every input of the score is carried.
+        let mut account = older.clone();
+        account.created_at_ms = Some(1_790_000_000_000);
+        account.pacing = Some(AccountPacing {
+            state: pacing_state::PACED.into(),
+            score: Some(0.4),
+            used_fraction: Some(0.2),
+            expected_fraction: Some(0.5),
+            depleted_window: None,
+            nearest_reset_at_ms: Some(1_792_593_000_000),
+        });
+        let encoded = serde_json::to_value(&account).expect("encode");
+        assert_eq!(encoded["pacing"]["state"], "paced");
+        assert_eq!(encoded["pacing"]["score"], 0.4);
+        assert_eq!(encoded["pacing"]["used_fraction"], 0.2);
+        assert_eq!(encoded["pacing"]["expected_fraction"], 0.5);
+        assert_eq!(
+            encoded["pacing"]["nearest_reset_at_ms"],
+            1_792_593_000_000_i64
+        );
+        assert_eq!(encoded["created_at_ms"], 1_790_000_000_000_i64);
+        assert_eq!(
+            serde_json::from_value::<AccountLimits>(encoded).expect("decode"),
+            account
+        );
+
+        // A depleted account is the +infinity of the order: no score (JSON has
+        // no infinity), the state and the window that is depleted.
+        account.pacing = Some(AccountPacing {
+            state: pacing_state::DEPLETED.into(),
+            score: None,
+            used_fraction: Some(0.1),
+            expected_fraction: Some(0.8),
+            depleted_window: Some("weekly".into()),
+            nearest_reset_at_ms: None,
+        });
+        let encoded = serde_json::to_value(&account).expect("encode");
+        assert_eq!(encoded["pacing"]["state"], "depleted");
+        assert!(encoded["pacing"]["score"].is_null());
+        assert_eq!(encoded["pacing"]["depleted_window"], "weekly");
+        assert_eq!(
+            serde_json::from_value::<AccountLimits>(encoded).expect("decode"),
+            account
         );
     }
 

@@ -13,6 +13,9 @@
  * Every account name and device id is an invented fixture.
  */
 
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 import type {
   AccountCredentialFacts,
@@ -41,10 +44,15 @@ import {
   compareByAvailability,
   COUNTDOWN_HORIZON_MS,
   DEFAULT_FILTERS,
+  DEFAULT_SORT,
   filterAccounts,
   formatAge,
   formatBalance,
   formatClockTime,
+  formatCompactDuration,
+  nearestResetAtMs,
+  pacingOf,
+  parseSortPreference,
   formatResetCountdown,
   peakUsedPercentAt,
   REFRESH_RESULT_TIMEOUT_MS,
@@ -56,6 +64,9 @@ import {
   RESET_CREDITS_SCOPE,
   type RefreshStates,
   serverNowMs,
+  SORT_OPTIONS,
+  SORT_STORAGE_KEY,
+  sortAccounts,
   sortByAvailability,
   stateFromList,
   toAccountCardModel,
@@ -2036,5 +2047,254 @@ describe('account-limits view model shows bankable resets apart from the meters 
       NOW,
     );
     expect(toAccountCardModel(result.state.accounts[0]!, NOW).bankableResets?.count).toBe(2);
+  });
+});
+
+// =============================================================================
+// AL28 (AL-WEBUI-SORT, AL-WEBUI-DENSE): pacing, the sort keys and the dense row
+// =============================================================================
+
+describe('account-limits view model sorts by 5h underutilization and draws the ideal burn (AL28)', () => {
+  /**
+   * The vectors `ah_account_limits::pacing` is tested against too
+   * (`crates/ah-account-limits/src/pacing.rs`): the view model's fallback for
+   * a server without `pacing`, and its live evaluation, must agree with them.
+   */
+  interface SharedVector {
+    name: string;
+    windows: Array<Partial<AccountLimitWindow>>;
+    expected: {
+      state: string;
+      score: number | null;
+      used_fraction: number | null;
+      expected_fraction: number | null;
+      depleted_window: string | null;
+      nearest_reset_at_ms: number | null;
+    };
+  }
+  const vectorsFile = resolve(
+    process.cwd(),
+    '../../crates/ah-account-limits/tests/fixtures/pacing/vectors.json',
+  );
+  const shared = JSON.parse(readFileSync(vectorsFile, 'utf8')) as {
+    now_ms: number;
+    vectors: SharedVector[];
+  };
+
+  const near = (actual: number | null, expected: number | null, label: string) => {
+    if (expected === null) {
+      expect(actual, label).toBeNull();
+    } else {
+      expect(actual, label).not.toBeNull();
+      expect(Math.abs((actual ?? NaN) - expected), label).toBeLessThan(1e-9);
+    }
+  };
+
+  /** A 5-hour window `elapsed` into its 5 hours at NOW, `used` % used. */
+  const fiveHour = (used: number | null, elapsedMs: number, overrides = {}) =>
+    window({
+      used_percent: used,
+      reset_at_ms: NOW + 5 * HOUR - elapsedMs,
+      window_seconds: 18_000,
+      ...overrides,
+    });
+  const weekly = (used: number, overrides: Partial<AccountLimitWindow> = {}) =>
+    window({
+      window_kind: 'weekly',
+      used_percent: used,
+      reset_at_ms: NOW + 3 * DAY,
+      window_seconds: 604_800,
+      ...overrides,
+    });
+
+  it('agrees with the server rule on every shared vector', () => {
+    expect(shared.vectors.length).toBeGreaterThanOrEqual(10);
+    for (const vector of shared.vectors) {
+      const windows = vector.windows.map(fields => window({ label: null, ...fields }));
+      const read = pacingOf(windows, shared.now_ms);
+      expect(read.state, vector.name).toBe(vector.expected.state);
+      near(read.score, vector.expected.score, `${vector.name}: score`);
+      near(read.usedFraction, vector.expected.used_fraction, `${vector.name}: used`);
+      near(read.expectedFraction, vector.expected.expected_fraction, `${vector.name}: expected`);
+      expect(read.depletedWindow, vector.name).toBe(vector.expected.depleted_window);
+      expect(read.nearestResetAtMs, vector.name).toBe(vector.expected.nearest_reset_at_ms);
+    }
+  });
+
+  it('scores the midpoint, nothing used, a just-started window and a passed reset', () => {
+    expect(pacingOf([fiveHour(50, 150 * MINUTE)], NOW).score).toBeCloseTo(1, 12);
+    expect(pacingOf([fiveHour(20, 150 * MINUTE)], NOW).score).toBeCloseTo(0.4, 12);
+    expect(pacingOf([fiveHour(0, 0)], NOW)).toMatchObject({ state: 'paced', score: 0 });
+    expect(pacingOf([fiveHour(0, 0, { reset_at_ms: null })], NOW).score).toBe(0);
+    // One percent in the first second is floored at one minute: 3, not +infinity.
+    expect(pacingOf([fiveHour(1, SECOND)], NOW).score).toBeCloseTo(3, 9);
+    // A reset observed as passed (no rollover presumed) counts the whole window.
+    const passed = fiveHour(70, 5 * HOUR + 30 * MINUTE, { observed_at_ms: NOW - 10 * MINUTE });
+    expect(pacingOf([passed], NOW).score).toBeCloseTo(0.7, 12);
+  });
+
+  it('orders finite scores, then unknown, then depleted, ties by account id', () => {
+    const accounts = [
+      account('claude:depleted-5h', {}, [fiveHour(100, HOUR, { status: 'limited' })]),
+      account('claude:no-data', {}, []),
+      account('codex:fast', {}, [fiveHour(90, HOUR)]),
+      account('claude:weekly-out', {}, [fiveHour(5, HOUR), weekly(100, { status: 'limited' })]),
+      account('codex:idle', {}, [fiveHour(0, HOUR)]),
+      account('claude:slow-b', {}, [fiveHour(10, 150 * MINUTE)]),
+      account('claude:slow-a', {}, [fiveHour(10, 150 * MINUTE)]),
+      account('codex:no-reset', {}, [fiveHour(30, 0, { reset_at_ms: null })]),
+    ];
+    const order = sortAccounts(accounts, 'underutilization', NOW).map(a => a.account_id);
+    expect(order).toEqual([
+      'codex:idle',
+      'claude:slow-a',
+      'claude:slow-b',
+      'codex:fast',
+      'claude:no-data',
+      'codex:no-reset',
+      'claude:depleted-5h',
+      'claude:weekly-out',
+    ]);
+    // The default, and the dashboard's single group in that order.
+    expect(DEFAULT_SORT).toBe('underutilization');
+    const model = toDashboardModel(accounts, DEFAULT_SORT, DEFAULT_FILTERS, NOW, UTC);
+    expect(model.groups).toHaveLength(1);
+    expect(model.groups[0]!.cards.map(card => card.accountId)).toEqual(order);
+    expect(model.groups[0]!.cards[0]!.pacing.state).toBe('paced');
+    expect(model.groups[0]!.cards[7]!.pacingLabel).toBe('depleted (weekly)');
+  });
+
+  it('re-sorts as time passes and as a window_updated arrives, from windows alone', () => {
+    // Equal use, different window starts: the older window is further along,
+    // so the same 30 % is the slower pace there.
+    const early = account('claude:early', {}, [fiveHour(30, HOUR)]);
+    const late = account('claude:late', {}, [fiveHour(30, 4 * HOUR)]);
+    const ids = (accounts: AccountLimits[], at: number) =>
+      sortAccounts(accounts, 'underutilization', at).map(a => a.account_id);
+    expect(ids([early, late], NOW)).toEqual(['claude:late', 'claude:early']);
+    // A served `pacing` from the list does not freeze the order: an update of
+    // claude:late's window (it hit its limit) moves it last.
+    const served = {
+      ...late,
+      pacing: {
+        state: 'paced',
+        score: 0.375,
+        used_fraction: 0.3,
+        expected_fraction: 0.8,
+        depleted_window: null,
+        nearest_reset_at_ms: NOW + HOUR,
+      },
+    };
+    const state = stateFromList({ now_ms: NOW, accounts: [early, served] }, NOW);
+    const updated = applyWindowUpdated(
+      state,
+      {
+        account_id: 'claude:late',
+        window: fiveHour(100, 4 * HOUR, { status: 'limited', observed_at_ms: NOW }),
+        availability: { state: 'at', available_at_ms: NOW + HOUR, reason: null, stale: false },
+        now_ms: NOW + SECOND,
+      },
+      NOW,
+    );
+    expect(updated.applied).toBe(true);
+    expect(ids(updated.state.accounts, NOW + SECOND)).toEqual(['claude:early', 'claude:late']);
+  });
+
+  it('sorts by nearest reset, alphabetically and by account age, unknowns last', () => {
+    const accounts = [
+      account('codex:b', { created_at_ms: NOW - 10 * DAY }, [fiveHour(10, 4 * HOUR)]),
+      account('claude:z', { created_at_ms: NOW - 40 * DAY }, [fiveHour(10, HOUR)]),
+      account('claude:a', {}, []),
+      // The banked-reset row's time is no limit reset.
+      account('codex:a', { created_at_ms: NOW - 40 * DAY }, [
+        weekly(20),
+        window({
+          window_kind: 'credits',
+          scope: RESET_CREDITS_SCOPE,
+          limit_value: 1,
+          reset_at_ms: NOW + MINUTE,
+          used_percent: null,
+        }),
+      ]),
+    ];
+    const ids = (sort: Parameters<typeof sortAccounts>[1]) =>
+      sortAccounts(accounts, sort, NOW).map(a => a.account_id);
+    expect(ids('nearest_reset')).toEqual(['codex:b', 'claude:z', 'codex:a', 'claude:a']);
+    expect(ids('alphabetical')).toEqual(['claude:a', 'claude:z', 'codex:a', 'codex:b']);
+    expect(ids('account_age')).toEqual(['claude:z', 'codex:a', 'codex:b', 'claude:a']);
+    expect(nearestResetAtMs(accounts[3]!.windows, NOW)).toBe(NOW + 3 * DAY);
+    // Every key is offered, the default first.
+    expect(SORT_OPTIONS.map(option => option.value)).toEqual([
+      'underutilization',
+      'nearest_reset',
+      'alphabetical',
+      'account_age',
+      'availability',
+      'provider',
+    ]);
+  });
+
+  it('reads a saved sort back, and falls back to the default for anything else', () => {
+    expect(SORT_STORAGE_KEY).toBe('agent-harbor.account-limits.sort');
+    for (const option of SORT_OPTIONS) {
+      expect(parseSortPreference(option.value)).toBe(option.value);
+    }
+    for (const stored of [null, undefined, '', 'by-color', 'UNDERUTILIZATION']) {
+      expect(parseSortPreference(stored)).toBe('underutilization');
+    }
+  });
+
+  it('puts the ideal-burn marker at the elapsed share and colors under, over and depleted', () => {
+    const card = (windows: AccountLimitWindow[]) =>
+      toAccountCardModel(account('claude:work-a', {}, windows), NOW, UTC);
+    // Midpoint of the 5-hour window, two days into the weekly one.
+    const under = card([fiveHour(20, 150 * MINUTE), weekly(40, { reset_at_ms: NOW + 5 * DAY })]);
+    expect(under.fiveHour).toMatchObject({
+      key: 'rolling_5h',
+      percent: 20,
+      percentLabel: '20%',
+      expectedPercent: 50,
+      pace: 'under',
+      resetIn: '2h30m',
+      resetAt: '14:30',
+    });
+    expect(under.weekly!.expectedPercent).toBeCloseTo((2 / 7) * 100, 9);
+    expect(under.weekly!.pace).toBe('over');
+    expect(under.weekly!.resetIn).toBe('5d0h');
+    expect(under.fiveHour!.description).toBe(
+      '5h limit 20% used, ideal burn 50% by now (under ideal burn)',
+    );
+    // At the marker is not over it.
+    expect(card([fiveHour(50, 150 * MINUTE)]).fiveHour!.pace).toBe('under');
+    expect(card([fiveHour(51, 150 * MINUTE)]).fiveHour!.pace).toBe('over');
+    // Depleted: a full bar, whatever the share says.
+    const depleted = card([fiveHour(97, HOUR, { status: 'limited', freshness: 'held' })]);
+    expect(depleted.fiveHour).toMatchObject({ percent: 100, pace: 'depleted' });
+    // No reset time: no marker, pace unknown; no window: no bar.
+    const noReset = card([fiveHour(30, 0, { reset_at_ms: null })]);
+    expect(noReset.fiveHour).toMatchObject({
+      expectedPercent: null,
+      pace: 'unknown',
+      resetIn: null,
+    });
+    expect(noReset.weekly).toBeNull();
+    // A rolled-over window: presumed 0, and no marker (the next window's start is unknown).
+    const rolled = card([fiveHour(80, 5 * HOUR + MINUTE, { observed_at_ms: NOW - HOUR })]);
+    expect(rolled.fiveHour).toMatchObject({
+      percent: 0,
+      percentLabel: '0% (presumed)',
+      expectedPercent: null,
+    });
+    // A scoped window is the detail's, not the row's.
+    expect(card([fiveHour(10, HOUR, { scope: 'opus' })]).fiveHour).toBeNull();
+  });
+
+  it('formats the compact reset times', () => {
+    expect(formatCompactDuration(45 * SECOND)).toBe('45s');
+    expect(formatCompactDuration(12 * MINUTE + 5 * SECOND)).toBe('12m');
+    expect(formatCompactDuration(2 * HOUR + 14 * MINUTE)).toBe('2h14m');
+    expect(formatCompactDuration(2 * HOUR + 5 * MINUTE)).toBe('2h05m');
+    expect(formatCompactDuration(3 * DAY + 6 * HOUR + 59 * MINUTE)).toBe('3d6h');
+    expect(formatCompactDuration(-5)).toBe('0s');
   });
 });

@@ -517,11 +517,289 @@ export function peakUsedPercentAt(account: AccountLimits, nowMs: number): number
 }
 
 // =============================================================================
+// Pacing and the 5-hour underutilization score (AL28, AL-WEBUI-SORT)
+// =============================================================================
+//
+// The arithmetic of `ah_account_limits::pacing` (spec § "Pacing and the
+// underutilization score"), evaluated here over the windows at the render
+// time. The server serves the same figures as `pacing`, computed at the
+// list's `now_ms`; the page evaluates the rule itself so that the order
+// follows time (the expected share grows every second) and `window_updated`
+// events (which carry windows, not the pacing), and so that it works against a
+// server that predates the field. The shared vectors
+// (`crates/ah-account-limits/tests/fixtures/pacing/vectors.json`) are checked
+// against both implementations.
+
+/**
+ * The floor of the elapsed time the score divides by: one minute
+ * (`ah_account_limits::MIN_PACING_ELAPSED_MS`), so a request in the first
+ * seconds of a window does not score near +infinity.
+ */
+export const MIN_PACING_ELAPSED_MS = MINUTE_MS;
+
+/** How an account's 5-hour pace reads: a finite score, unknown, or depleted (+infinity). */
+export type PacingState = 'paced' | 'unknown' | 'depleted';
+
+/** An account's pacing at one moment (the served `AccountPacing`, evaluated here). */
+export interface PacingModel {
+  state: PacingState;
+  /** `usedFraction / expectedFraction`, 0 when nothing is used; `null` unless `paced`. */
+  score: number | null;
+  /** The account-wide 5-hour window's used share, 0-1; `null` without one. */
+  usedFraction: number | null;
+  /** The elapsed share of the 5-hour window the score divides by (floored, clamped to 1). */
+  expectedFraction: number | null;
+  /** `rolling_5h` or `weekly` for a depleted account. */
+  depletedWindow: 'rolling_5h' | 'weekly' | null;
+  /** The earliest reset still ahead (banked-reset row excluded), Unix ms. */
+  nearestResetAtMs: number | null;
+}
+
+const FIVE_HOURS_SECONDS = 18_000;
+const SEVEN_DAYS_SECONDS = 604_800;
+const ONE_DAY_SECONDS = 86_400;
+
+/**
+ * A window's length in ms: its stated `window_seconds` (when above 0), else
+ * the kind's period (`rolling_5h` 5 h, `weekly` 7 d, `daily` 1 d); `null` for a
+ * kind with no fixed period and no stated length.
+ */
+export function windowLengthMs(kind: string, windowSeconds: number | null): number | null {
+  let seconds: number | null = windowSeconds !== null && windowSeconds > 0 ? windowSeconds : null;
+  if (seconds === null) {
+    if (kind === 'rolling_5h') seconds = FIVE_HOURS_SECONDS;
+    else if (kind === 'weekly') seconds = SEVEN_DAYS_SECONDS;
+    else if (kind === 'daily') seconds = ONE_DAY_SECONDS;
+  }
+  return seconds === null ? null : seconds * SECOND_MS;
+}
+
+/** `now - (reset - length)`: how much of the window has elapsed, in ms. */
+function elapsedInWindowMs(resetAtMs: number, lengthMs: number, nowMs: number): number {
+  return nowMs - (resetAtMs - lengthMs);
+}
+
+/**
+ * Where the ideal-burn marker of `window` sits at `nowMs`, 0-1: the elapsed
+ * share of the window (`expected_pct = elapsed / length × 100`). Unfloored,
+ * unlike the score's divisor. `null` without a reset time or a known length,
+ * and once the window has rolled over (the next window's start is not known).
+ */
+export function expectedFractionAt(window: AccountLimitWindow, nowMs: number): number | null {
+  if (window.reset_at_ms === null || windowFreshnessAt(window, nowMs) === 'rolled_over') {
+    return null;
+  }
+  const lengthMs = windowLengthMs(window.window_kind, window.window_seconds);
+  if (lengthMs === null) return null;
+  const share = elapsedInWindowMs(window.reset_at_ms, lengthMs, nowMs) / lengthMs;
+  return Math.min(1, Math.max(0, share));
+}
+
+/** Whether `window` is depleted at `nowMs`: `limited`, or at least 100 % used. */
+export function isWindowDepletedAt(window: AccountLimitWindow, nowMs: number): boolean {
+  const used = windowUsedPercentAt(window, nowMs);
+  return (
+    windowStatusAt(window, nowMs) === 'limited' ||
+    (used !== null && Number.isFinite(used) && used >= 100)
+  );
+}
+
+/**
+ * The earliest reset after `nowMs` among `windows`, leaving out the
+ * banked-reset row (its time is a claimable reset's, not a limit's); `null`
+ * when none is ahead.
+ */
+export function nearestResetAtMs(windows: AccountLimitWindow[], nowMs: number): number | null {
+  let nearest: number | null = null;
+  for (const window of windows) {
+    if (isResetCreditsWindow(window)) continue;
+    const reset = window.reset_at_ms;
+    if (reset !== null && reset > nowMs && (nearest === null || reset < nearest)) nearest = reset;
+  }
+  return nearest;
+}
+
+/** The account-wide window of `kind` (scope `""`), if the account has one. */
+function accountWideWindow(
+  windows: AccountLimitWindow[],
+  kind: 'rolling_5h' | 'weekly',
+): AccountLimitWindow | undefined {
+  return windows.find(window => window.window_kind === kind && window.scope === '');
+}
+
+/**
+ * The account's pacing at `nowMs` (spec § "Pacing and the underutilization
+ * score"): `u / e` over its account-wide 5-hour window, with `e` the elapsed
+ * share floored at one minute and clamped to 1; 0 when nothing is used;
+ * `depleted` when the 5-hour or weekly account-wide window is; `unknown`
+ * without a 5-hour reading. The arithmetic of `ah_account_limits::pacing`.
+ */
+export function pacingOf(windows: AccountLimitWindow[], nowMs: number): PacingModel {
+  const nearestResetAt = nearestResetAtMs(windows, nowMs);
+  const fiveHour = accountWideWindow(windows, 'rolling_5h');
+  const weekly = accountWideWindow(windows, 'weekly');
+  const used = fiveHour ? windowUsedPercentAt(fiveHour, nowMs) : null;
+  const usedFraction = used !== null && Number.isFinite(used) ? Math.max(0, used) / 100 : null;
+
+  let depletedWindow: PacingModel['depletedWindow'] = null;
+  if (fiveHour && isWindowDepletedAt(fiveHour, nowMs)) depletedWindow = 'rolling_5h';
+  else if (weekly && isWindowDepletedAt(weekly, nowMs)) depletedWindow = 'weekly';
+
+  let expectedFraction: number | null = null;
+  if (fiveHour && fiveHour.reset_at_ms !== null) {
+    const lengthMs = windowLengthMs(fiveHour.window_kind, fiveHour.window_seconds);
+    if (lengthMs !== null) {
+      const elapsed = Math.max(
+        elapsedInWindowMs(fiveHour.reset_at_ms, lengthMs, nowMs),
+        MIN_PACING_ELAPSED_MS,
+      );
+      expectedFraction = Math.min(elapsed / lengthMs, 1);
+    }
+  }
+
+  let state: PacingState;
+  let score: number | null = null;
+  if (depletedWindow !== null) {
+    state = 'depleted';
+  } else if (usedFraction === 0) {
+    state = 'paced';
+    score = 0;
+  } else if (usedFraction !== null && expectedFraction !== null) {
+    state = 'paced';
+    score = usedFraction / expectedFraction;
+  } else {
+    state = 'unknown';
+  }
+  return {
+    state,
+    score,
+    usedFraction,
+    expectedFraction,
+    depletedWindow,
+    nearestResetAtMs: nearestResetAt,
+  };
+}
+
+const PACING_RANK: Record<PacingState, number> = { paced: 0, unknown: 1, depleted: 2 };
+
+/**
+ * The underutilization order (`ah_account_limits::pacing_order`): finite
+ * scores ascending, then unknown, then depleted. Equal elements compare
+ * equal; callers break ties by account id.
+ */
+export function comparePacing(a: PacingModel, b: PacingModel): number {
+  const rank = PACING_RANK[a.state] - PACING_RANK[b.state];
+  if (rank !== 0) return rank;
+  return a.score !== null && b.score !== null ? a.score - b.score : 0;
+}
+
+// =============================================================================
 // Sorting, filtering and grouping
 // =============================================================================
 
-/** How the page orders accounts. */
-export type AccountLimitsSortMode = 'provider' | 'availability';
+/**
+ * How the page orders accounts (AL28 adds the first four; the set is open:
+ * a new key needs a comparator in {@link compareAccounts}, an entry in
+ * {@link SORT_OPTIONS}, and nothing else):
+ * - `underutilization` (the default): the 5-hour underutilization score,
+ *   most underutilized first; unknown, then depleted, last;
+ * - `nearest_reset`: the soonest reset of any window first; none last;
+ * - `alphabetical`: by account id;
+ * - `account_age`: the oldest registry account first; unknown age last;
+ * - `availability`: soonest available (AL5);
+ * - `provider`: grouped by limit provider, accounts by id (AL5).
+ */
+export type AccountLimitsSortMode =
+  | 'underutilization'
+  | 'nearest_reset'
+  | 'alphabetical'
+  | 'account_age'
+  | 'availability'
+  | 'provider';
+
+/** The order the page opens in when no choice was saved. */
+export const DEFAULT_SORT: AccountLimitsSortMode = 'underutilization';
+
+/** The sort choices, in the order the control lists them. */
+export const SORT_OPTIONS: ReadonlyArray<{ value: AccountLimitsSortMode; label: string }> = [
+  { value: 'underutilization', label: '5h underutilization' },
+  { value: 'nearest_reset', label: 'Nearest reset' },
+  { value: 'alphabetical', label: 'Alphabetical' },
+  { value: 'account_age', label: 'Account age (oldest first)' },
+  { value: 'availability', label: 'Soonest available' },
+  { value: 'provider', label: 'By provider' },
+];
+
+/**
+ * The browser-storage key of the chosen sort: the WebUI keeps its
+ * preferences in `localStorage` (as the theme does, `ThemeContext.tsx`).
+ */
+export const SORT_STORAGE_KEY = 'agent-harbor.account-limits.sort';
+
+/**
+ * The sort a stored preference names; the default for nothing stored, or for
+ * a value this page does not know (a later page's key, or an edited one).
+ */
+export function parseSortPreference(stored: string | null | undefined): AccountLimitsSortMode {
+  const known = SORT_OPTIONS.find(option => option.value === stored);
+  return known ? known.value : DEFAULT_SORT;
+}
+
+/** A total order of account ids: code-unit order, as the server's `Ord` of strings. */
+function compareIds(a: AccountLimits, b: AccountLimits): number {
+  return a.account_id < b.account_id ? -1 : a.account_id > b.account_id ? 1 : 0;
+}
+
+/** Ascending by a key, a missing key last. */
+function compareOptional(a: number | null | undefined, b: number | null | undefined): number {
+  const aKnown = a !== null && a !== undefined;
+  const bKnown = b !== null && b !== undefined;
+  if (aKnown && bKnown) return a - b;
+  return aKnown === bKnown ? 0 : aKnown ? -1 : 1;
+}
+
+/**
+ * Compare two accounts in `sort` at `nowMs`; ties fall to the account id, so
+ * every order is total and deterministic. `provider` compares as
+ * `alphabetical` here; the grouping is {@link toDashboardModel}'s.
+ */
+export function compareAccounts(
+  sort: AccountLimitsSortMode,
+  a: AccountLimits,
+  b: AccountLimits,
+  nowMs: number,
+): number {
+  let order = 0;
+  switch (sort) {
+    case 'underutilization':
+      order = comparePacing(pacingOf(a.windows, nowMs), pacingOf(b.windows, nowMs));
+      break;
+    case 'nearest_reset':
+      order = compareOptional(
+        nearestResetAtMs(a.windows, nowMs),
+        nearestResetAtMs(b.windows, nowMs),
+      );
+      break;
+    case 'account_age':
+      order = compareOptional(a.created_at_ms, b.created_at_ms);
+      break;
+    case 'availability':
+      return compareByAvailability(a, b, nowMs);
+    case 'alphabetical':
+    case 'provider':
+      break;
+  }
+  return order !== 0 ? order : compareIds(a, b);
+}
+
+/** `accounts` in `sort` at `nowMs`, as a new array. */
+export function sortAccounts(
+  accounts: AccountLimits[],
+  sort: AccountLimitsSortMode,
+  nowMs: number,
+): AccountLimits[] {
+  return accounts.slice().sort((a, b) => compareAccounts(sort, a, b, nowMs));
+}
 
 /**
  * The availability sort group (spec § Availability, "Sort by soonest
@@ -668,6 +946,23 @@ export function formatResetCountdown(ms: number): string {
     return `${days}d ${String(hours).padStart(2, '0')}h`;
   }
   return formatCountdown(whole / SECOND_MS);
+}
+
+/**
+ * A compact time to a reset for the dense table (AL28): `45s`, `12m`,
+ * `2h14m`, `3d6h`. The hours-and-minutes form pads the minutes (`2h05m`).
+ */
+export function formatCompactDuration(ms: number): string {
+  const whole = Math.max(0, ms);
+  if (whole < MINUTE_MS) return `${Math.floor(whole / SECOND_MS)}s`;
+  if (whole < HOUR_MS) return `${Math.floor(whole / MINUTE_MS)}m`;
+  if (whole < DAY_MS) {
+    const hours = Math.floor(whole / HOUR_MS);
+    const minutes = Math.floor((whole % HOUR_MS) / MINUTE_MS);
+    return `${hours}h${String(minutes).padStart(2, '0')}m`;
+  }
+  const days = Math.floor(whole / DAY_MS);
+  return `${days}d${Math.floor((whole % DAY_MS) / HOUR_MS)}h`;
 }
 
 /** An age as its largest unit: `just now`, `12s ago`, `3m ago`, `2h ago`, `4d ago`. */
@@ -886,6 +1181,14 @@ export interface AccountCardModel {
    * `null` when the provider or the account has no such feature.
    */
   bankableResets: BankedResetsModel | null;
+  /** The dense row's 5-hour bar (AL28), from the account-wide window; `null` without one. */
+  fiveHour: LimitBarModel | null;
+  /** The dense row's weekly bar (AL28), from the account-wide window; `null` without one. */
+  weekly: LimitBarModel | null;
+  /** The 5-hour underutilization score and its inputs (AL28), at the render time. */
+  pacing: PacingModel;
+  /** {@link pacingLabel} of `pacing`. */
+  pacingLabel: string;
   provenance: ProvenanceModel | null;
   /** The newest device's facts, shown expanded. */
   credential: CredentialDeviceModel | null;
@@ -931,7 +1234,7 @@ export interface ProviderGroupModel {
 
 /** The whole page. */
 export interface DashboardModel {
-  /** One group per provider in `provider` mode; one unnamed group in `availability` mode. */
+  /** One group per provider in `provider` mode; one unnamed group (`all`) in every other order. */
   groups: ProviderGroupModel[];
   /** Accounts before filtering, for the "N of M" line and the empty states. */
   totalAccounts: number;
@@ -1040,6 +1343,103 @@ export function toWindowMeterModel(
     resetLabel: balance ? null : resetLabel,
     resetClock: balance ? null : resetClock,
   };
+}
+
+/**
+ * How a window's use compares with its ideal burn (AL28): `under` when the
+ * used share is at or left of the marker, `over` right of it, `depleted` for
+ * a depleted window (drawn full), `unknown` without a share or a marker.
+ */
+export type PaceTone = 'under' | 'over' | 'depleted' | 'unknown';
+
+/**
+ * One limit bar of the dense table's row (AL28, AL-WEBUI-DENSE): the used
+ * share with the ideal-burn marker at the elapsed share of the window, and
+ * the compact time to its reset.
+ */
+export interface LimitBarModel {
+  /** `rolling_5h` or `weekly`. */
+  key: 'rolling_5h' | 'weekly';
+  /** `5h`, `Weekly`. */
+  label: string;
+  /** Bar width 0-100 (clamped); 100 for a depleted window; `null` with no share. */
+  percent: number | null;
+  /** `42%`, `0% (presumed)`, `—`. */
+  percentLabel: string;
+  /** The ideal-burn marker's position, 0-100: `elapsed / length × 100`; `null` when unknown. */
+  expectedPercent: number | null;
+  pace: PaceTone;
+  /** The window's status tone, as the detail's meter shows it. */
+  tone: LimitTone;
+  /** Compact time to the reset (`2h14m`), when one is ahead. */
+  resetIn: string | null;
+  /** The reset as a clock time (`14:05`, `Oct 23, 09:00`), for the hover text. */
+  resetAt: string | null;
+  /** The bar in words, for assistive technology and the hover text. */
+  description: string;
+}
+
+const PACE_WORDS: Record<PaceTone, string> = {
+  under: 'under ideal burn',
+  over: 'over ideal burn',
+  depleted: 'depleted',
+  unknown: 'pace unknown',
+};
+
+/** Build the dense row's bar of the account-wide window of `kind` at `nowMs`, or `null`. */
+export function toLimitBarModel(
+  windows: AccountLimitWindow[],
+  kind: 'rolling_5h' | 'weekly',
+  nowMs: number,
+  options: RenderOptions = {},
+): LimitBarModel | null {
+  const window = accountWideWindow(windows, kind);
+  if (!window) return null;
+  const label = kind === 'rolling_5h' ? '5h' : 'Weekly';
+  const rolledOver = windowFreshnessAt(window, nowMs) === 'rolled_over';
+  const used = windowUsedPercentAt(window, nowMs);
+  const depleted = isWindowDepletedAt(window, nowMs);
+  const expected = expectedFractionAt(window, nowMs);
+  const expectedPercent = expected === null ? null : expected * 100;
+  let pace: PaceTone = 'unknown';
+  if (depleted) pace = 'depleted';
+  else if (used !== null && expectedPercent !== null) {
+    pace = used <= expectedPercent ? 'under' : 'over';
+  }
+  const percent = depleted ? 100 : used === null ? null : Math.min(100, Math.max(0, used));
+  let percentLabel = '—';
+  if (rolledOver) percentLabel = '0% (presumed)';
+  else if (used !== null) percentLabel = `${Math.round(used)}%`;
+  else if (depleted) percentLabel = 'limited';
+  const reset = window.reset_at_ms;
+  const resetAhead = reset !== null && reset > nowMs;
+  const resetAt = reset === null ? null : formatClockTime(reset, nowMs, options.clock);
+  const ideal =
+    expectedPercent === null ? '' : `, ideal burn ${Math.round(expectedPercent)}% by now`;
+  return {
+    key: kind,
+    label,
+    percent,
+    percentLabel,
+    expectedPercent,
+    pace,
+    tone: statusTone(windowStatusAt(window, nowMs)),
+    resetIn: resetAhead ? formatCompactDuration(reset - nowMs) : null,
+    resetAt,
+    description: `${label} limit ${percentLabel} used${ideal} (${PACE_WORDS[pace]})`,
+  };
+}
+
+/** The pacing in words for the row's detail: `0.40× ideal pace`, `depleted (weekly)`. */
+export function pacingLabel(pacing: PacingModel): string {
+  switch (pacing.state) {
+    case 'paced':
+      return `${(pacing.score ?? 0).toFixed(2)}× ideal pace`;
+    case 'depleted':
+      return `depleted (${pacing.depletedWindow === 'weekly' ? 'weekly' : '5h'})`;
+    default:
+      return 'unknown (no 5h reading)';
+  }
 }
 
 const FRESHNESS_LABELS: Record<WindowFreshness, string> = {
@@ -1397,6 +1797,7 @@ export function toAccountCardModel(
   // The banked-reset row is shown as a count of its own (AL27).
   const windows = orderWindows(account.windows.filter(window => !isResetCreditsWindow(window)));
   const bankableResets = bankedResetsOf(account, nowMs, options.clock);
+  const pacing = pacingOf(account.windows, nowMs);
   const newest = account.windows.reduce<AccountLimitWindow | null>(
     (best, window) =>
       best === null || window.observed_at_ms > best.observed_at_ms ? window : best,
@@ -1432,6 +1833,10 @@ export function toAccountCardModel(
     credentialSummary: summary === null ? null : toCredentialSummaryModel(summary, nowMs),
     meters: windows.map(window => toWindowMeterModel(window, nowMs, options)),
     bankableResets,
+    fiveHour: toLimitBarModel(account.windows, 'rolling_5h', nowMs, options),
+    weekly: toLimitBarModel(account.windows, 'weekly', nowMs, options),
+    pacing,
+    pacingLabel: pacingLabel(pacing),
     provenance:
       newest === null
         ? null
@@ -1475,7 +1880,7 @@ export function toAccountCardModel(
 /**
  * Build the page at `nowMs` (the server's time; see {@link serverNowMs}):
  * filter, then either group by provider (accounts by id within a group) or
- * list flat in the availability order.
+ * list flat in the chosen order ({@link compareAccounts}; AL28).
  */
 export function toDashboardModel(
   accounts: AccountLimits[],
@@ -1487,9 +1892,9 @@ export function toDashboardModel(
   const shown = filterAccounts(accounts, filters, nowMs);
   const card = (account: AccountLimits) => toAccountCardModel(account, nowMs, options);
   let groups: ProviderGroupModel[];
-  if (sort === 'availability') {
+  if (sort !== 'provider') {
     groups = [
-      { provider: 'all', label: 'All accounts', cards: sortByAvailability(shown, nowMs).map(card) },
+      { provider: 'all', label: 'All accounts', cards: sortAccounts(shown, sort, nowMs).map(card) },
     ];
   } else {
     const byProvider = new Map<string, AccountLimits[]>();

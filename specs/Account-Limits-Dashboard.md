@@ -1,8 +1,8 @@
-<!-- cspell:ignore wham cloudcode cloudaicompanion cloudaicompanionProject duetProject retrieveUserQuota loadCodeAssist remainingFraction resetTime modelId tokenType copilot_internal openrouter deepseek moonshot zai ULID upsert upserts skew jitter YYYYMMDDNNNNNN chatwidget Workos Awork gho ericc githubcopilot unregistrable CodexBar moonshotai zhipuai bigmodel currentValue nextResetTime usageDetails -->
+<!-- cspell:ignore wham cloudcode cloudaicompanion cloudaicompanionProject duetProject retrieveUserQuota loadCodeAssist remainingFraction resetTime modelId tokenType copilot_internal openrouter deepseek moonshot zai ULID upsert upserts skew jitter YYYYMMDDNNNNNN chatwidget Workos Awork gho ericc githubcopilot unregistrable CodexBar moonshotai zhipuai bigmodel currentValue nextResetTime usageDetails underutilization underutilized -->
 
 # Account Limits Dashboard
 
-> **Status:** ☐ Planned. Milestones AL1-AL27 in
+> **Status:** ☐ Planned. Milestones AL1-AL28 in
 > [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The
 > current state of the code is described in [Current state](#current-state),
@@ -94,6 +94,7 @@ wait-out, which today read the merged snapshot.
 | Staleness-triggered refresh and the setup-token probe   | ⚠     | AL25 (AL-AUTO-REFRESH) implemented: a stale window triggers a refresh through the account's quota-free path with no flag (`auto-refresh`); `anthropic.unified_probe` reads a Claude setup-token account's unified headers from one bounded probe, unattended only where `[credentials.account-limits.probe]` allows it and on `--refresh` always, throttled per account; `refreshing` in REST, the CLI and the WebUI card. The live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Fallback chain, refresh record and live WebUI refresh   | ⚠     | AL26 (AL-FALLBACK-TELEMETRY) implemented: an active refresh (a stale turn or an operator's) passes a failed path (transport, throttle, drift) on to the next, in the order usage API, browser page, agent screen, probe (`active_paths`), under every path's own standing, pacing, per-host cap and the probe's bounds; each turn that called a path is recorded in memory as the account's `last_refresh` and `last_fallback` (REST, the SSE `snapshot` and `refresh_recorded`, the view model and the card's line); a fallback the primary's failure caused is handed to `SchedulerBreakage::observe_fallback_taken`, which builds nothing while `REPORT_FALLBACK_TAKEN` is off (no report class); the WebUI marks every refresh live from `refresh_started` and `refresh_finished` and never POSTs one on its own; the long-running proxy's prepared sessions report breakage over the outbox route. The just-recipe leg and the NEEDS-LIVE step remain.                                                                                                                                                          |
 | Banked resets (Codex count, Claude availability)        | ⚠     | AL27 (AL-RESET-CREDITS) implemented: the bankable resets of an account, read passively from the usage bodies the proxy and the provider-API collectors already see (Codex `rate_limit_reset_credits.available_count`; Claude `juniper_tide` / `cedar_ember`, unconfirmed U), stored as the `credits` / `reset_credits` row, served as `reset_credits` (REST, SSE), the CLI OTHER note and the WebUI card and view-model field `bankableResets`. No request is added; no claim, list or reserve opt-in is ever sent. See [Banked resets](#banked-resets).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Dense table and the 5h underutilization sort            | ⚠     | AL28 (AL-WEBUI-SORT with AL-WEBUI-DENSE) implemented: `ah_account_limits::pacing` (the score, the ideal-burn marker, the nearest reset; shared vectors with the view model), `pacing` and `created_at_ms` on every REST account (OpenAPI regenerated), the WebUI sort control (default 5h underutilization; nearest reset, alphabetical, account age, availability, provider; kept in `localStorage`) and the dense one-row-per-account table with bars, markers, compact resets, the bankable column, liveness and a single-open accordion; its unit, component and REST tests pass. The `just` recipe leg and the visual check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Goals `[status:proposed]`
@@ -949,6 +950,87 @@ its budget.
 2. accounts available now but stale, in the same order;
 3. accounts with a known `available_at`, earliest first;
 4. accounts whose availability is `unknown`, last.
+
+#### Pacing and the underutilization score
+
+Milestone AL28 (AL-WEBUI-SORT, operator request 2026-10-26). The dashboard's default order lists
+the accounts whose rolling 5-hour limit is used most slowly, compared with linear pacing, first:
+those are the ones with the most headroom left to spend before their window resets. This section
+is the one definition of that **5-hour underutilization score**. It is computed by
+`ah_account_limits::pacing` (`crates/ah-account-limits/src/pacing.rs`), served with each account
+on REST (`pacing`, [REST API](#rest-api)), and evaluated by the same arithmetic in the WebUI view
+model (`pacingOf` in `account-limits-vm.ts`). A shared set of vectors,
+`crates/ah-account-limits/tests/fixtures/pacing/vectors.json`, is checked by the tests of both, so
+the two cannot drift apart.
+
+Inputs are the account's windows as served at the reader's clock `now`, after the presumed reset
+of [Staleness and presumed resets](#staleness-and-presumed-resets): a rolled-over window reads a
+presumed 0 % with status `unknown`. Only the **account-wide** windows count (scope `""`): the
+`rolling_5h` window `F` and the `weekly` window `W`. A scoped (per-model) window is not the
+account's limit.
+
+```text
+u     = F.used_percent / 100                 (a negative reading counts as 0)
+L     = F.window_seconds × 1000              (else 5 h when not stated, or stated as 0 or less)
+start = F.reset_at - L
+e     = min( max(now - start, 60 000 ms) / L , 1 )
+score = u / e                                (0 when u = 0)
+```
+
+- **Depleted override.** A window is depleted when its status is `limited` or its
+  `used_percent` is at least 100. When `F` or `W` is depleted, the account's `state` is
+  `depleted`, with no score: it is the +infinity of the order and is listed last.
+  `depleted_window` names `rolling_5h` when both are.
+- **The floor.** `e` divides by the elapsed time floored at one minute. Without the floor, a
+  request in the first seconds of a window would score near +infinity, so a freshly opened window
+  would rank as the most over-used account of all. With it, 1 % used in the first minute scores
+  3.0, a finite "faster than pace".
+- **Nothing used.** `u = 0` scores 0, the most underutilized an account can be, whether or not a
+  reset time is known.
+- **A reset already passed.** A reading observed after its own reset time, not presumed rolled
+  over, counts the whole window as elapsed (`e = 1`): the score is then `u` itself.
+- **Unknown.** No `F`, an `F` without `used_percent`, or an `F` with a used share but no
+  `reset_at` gives `state: unknown`, with no score. Unknown accounts are ordered after every
+  finite score and before the depleted accounts. They have no reading to rank. Leaving them last
+  would put an account that may be idle below one that cannot be used at all.
+- **Served form.** `pacing = {state: paced | unknown | depleted, score, used_fraction (u),
+expected_fraction (e, as the score divides by it, so score = u / e exactly), depleted_window,
+nearest_reset_at_ms}`. JSON has no infinity, so a depleted account's score is `null` and its
+  `state` says why.
+
+**Order.** `paced` by score ascending, then `unknown`, then `depleted`, each tie broken by
+`account_id` in byte order (`pacing_order`, then the id). The order is total and deterministic on
+every surface.
+
+**The ideal-burn marker.** The dense table draws, on the 5-hour and the weekly bar, a line at
+`expected_pct = elapsed / L × 100` (`expected_fraction` without the one-minute floor, clamped to
+0-100; a `weekly` window with no stated length is 7 days long). A fill at or left of the line is
+_under_ ideal burn, right of it _over_. A rolled-over window has no marker, because the next
+window's start is not known.
+
+**The other orders** the WebUI offers. The set is open: a new key needs a comparator and a label.
+
+- **Time to nearest reset**: `nearest_reset_at_ms`, the earliest `reset_at` after `now` among the
+  account's windows, soonest first. The banked-reset row is left out, since its time is when a
+  reset becomes claimable ([Banked resets](#banked-resets)), not when a limit resets. An account
+  with none ahead goes last.
+- **Alphabetical**: by `account_id`.
+- **Account age**: by the registry account's creation time (`created_at_ms`, from `accounts.toml`
+  `created`), oldest first. An account the server knows only from stored observations has no age
+  and goes last.
+- **Soonest available** (AL5, [Availability](#availability)) and **by provider** (grouped, then by
+  account id), as before.
+
+Ties fall to `account_id` in every order. The chosen order is a per-browser preference, kept in
+`localStorage` under `agent-harbor.account-limits.sort` like the WebUI's theme. A value the page
+does not know reads as the default.
+
+**Cross-reference: account selection.** Credential selection uses the same pacing metric:
+[Credentials-Management.md § Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy),
+the 5-hour admission stage of `MAS-INV1` / `MAS-INV2` and the reserve planner's 5-hour inputs.
+CRED-SEL / MAS should read `ah_account_limits::pacing` rather than define a second one. This
+milestone changes no selection behavior ([AL-AREQ8](#al-areq8-non-goal-changing-the-selection-policy-or-spending-resets)):
+the score orders the dashboard only.
 
 #### What happens to the `accounts.toml` snapshot
 
@@ -3104,6 +3186,18 @@ The row itself stays in `windows` (`credits` / `reset_credits`), so `window_upda
 change of it and a client recomputes the field; a client of an earlier build sees one more
 `credits` window.
 
+From AL28 ([Pacing and the underutilization score](#pacing-and-the-underutilization-score)) every
+account carries `pacing: {state, score, used_fraction, expected_fraction, depleted_window,
+nearest_reset_at_ms}` (`ah_account_limits::pacing` over its windows as served, at the response's
+`now_ms`), and a registry account `created_at_ms` (when it was added to the registry), in the list,
+the one-account route and the SSE `snapshot`. `score` is `null` unless `state` is `paced`; a
+depleted account's +infinity is `state: depleted`, since JSON has no infinity. Both fields are
+optional on the wire: a server that predates AL28 omits them, and a client then evaluates the same
+rule over `windows`. The served `pacing` is a snapshot at `now_ms`; a client that keeps the list
+open (the WebUI) evaluates the rule at its own render time, since the expected share grows with
+the clock and `window_updated` carries windows only. The `sort` query parameter is unchanged; the
+underutilization order is the WebUI's, and a client orders by `pacing` itself.
+
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
 
 **Change detection for SSE.** The proxy writes observations straight into
@@ -3507,11 +3601,47 @@ billing usage. Its parts:
 
 The page shows:
 
-- **Grouping and sorting.** Accounts are grouped by limit provider, then
-  listed by account. A toggle sorts all accounts flat by soonest
-  availability (see [Availability](#availability)). There are filters by
+- **Sorting (AL28).** A "Sort" control orders the accounts. The default is **5h
+  underutilization**, most underutilized first, with unknown and then depleted accounts last.
+  The other orders are nearest reset, alphabetical, account age (oldest first), soonest available
+  and by provider; [Pacing and the underutilization score](#pacing-and-the-underutilization-score)
+  defines each. The column headers "Account", "5h limit" and "Resets in" select their orders too
+  (`aria-sort`). Only "by provider" groups the accounts, one table per limit provider; every other
+  order is one flat table. The choice is kept in the browser (`localStorage`). There are filters by
   provider and by state (available, limited, signed out, stale).
-- **One card per account**, containing:
+- **Dense table (AL28, AL-WEBUI-DENSE, operator requirement 2026-10-26).** One compact row per
+  account, information first. The row's columns, most important first:
+  1. **Account**: the name, the agent as a badge, then the provider label and the plan when
+     known.
+  2. **5h limit**: a bar of the account-wide `rolling_5h` window's used share, the numeric
+     percentage, and the **ideal-burn marker**, a vertical line at `expected_pct = elapsed /
+length × 100`. The fill is green at or left of the marker (under ideal burn) and amber right
+     of it (over). A depleted window is drawn full and red.
+  3. **Weekly limit**: the same, for the account-wide `weekly` window.
+  4. **Resets in**: the compact time to the 5-hour and the weekly reset (`2h14m`, `3d6h`), with
+     the clock time on hover.
+  5. **Bankable**: the card field `bankableResets` (AL27) by its `label` (`3 banked`, `0 banked`,
+     `1 available`, `next: 18:00`). An unconfirmed mapping (Claude, U) is marked `?`, and a stale
+     reading `stale`. A provider or account without the feature shows a greyed dash.
+  6. **Data**: freshness, age and source of the newest reading (`fresh · 3m ago · proxy`), or
+     "Refreshing…" with a pulsing dot while a refresh is in flight (AL25/AL26, from the stream).
+
+  The row's colors always come with words: each bar is a `role="meter"` whose value text says
+  "5h limit 42% used, ideal burn 50% by now (under ideal burn)". **Responsive collapse**, least
+  important first: below `lg` the Data column drops its source, below `md` the Data column goes
+  and its dot moves into the Account cell, and below `sm` the provider and plan line goes. The
+  bars, the reset times and the bankable count stay. On the narrowest screens the table scrolls
+  sideways inside its frame.
+
+- **Row detail (accordion; AL28).** The account's name is a button (`aria-expanded`,
+  `aria-controls`). Enter, Space or a click opens the row's detail and closes any other: one
+  detail is open at a time. A link to `#<account_id>` opens that row. The detail holds everything
+  the AL5 card showed: every window's meter with its status flag and its absolute reset time, the raw numbers
+  (`36 / 50 messages`), the 5-hour pace (`0.40× ideal pace`), the availability, the banked-reset
+  details with their as-of time, the provenance, the refresh record and last fallback (AL26), the
+  collector notes, the per-account Refresh button, and the credential expiry. The accordion
+  replaced the card grid, so the **"One card per account"** items below now describe the row
+  detail:
   - A **meter per window**, with label, percent bar and used/limit when
     known. A live countdown to `reset_at` ticks client-side every second
     and is re-based on each SSE update. The meter is colored by status.
@@ -3981,7 +4111,7 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
 
 ## Planned Changes
 
-All of this document is planned work. Milestones AL1-AL26 in
+All of this document is planned work. Milestones AL1-AL28 in
 [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
 implement it in dependency order. A read-only dashboard lands first, and
 the collectors follow:
@@ -4049,6 +4179,16 @@ Bankable resets (milestone AL27):
   the agent-screen collector's Codex TUI route must stop sending the reserve opt-in (open issue,
   `collection_mode.rs`); the Claude mapping is confirmed or corrected after the live step (Open
   Question 14); the per-credit list (OD-33) and the claim are account selection's.
+
+The dashboard's order and density (milestone AL28):
+
+- ⚠ **Dense table and the 5h underutilization sort (AL28, AL-WEBUI-SORT with AL-WEBUI-DENSE).**
+  Implemented (2026-10-27); the visual check on the operator's dashboard is pending. Follow-up for
+  account selection (CRED-SEL / MAS, the credential-acquisition campaign): read the 5-hour pacing
+  from `ah_account_limits::pacing` rather than defining a second metric
+  ([Pacing and the underutilization score](#pacing-and-the-underutilization-score)). `ah
+credentials status` keeps its own `--sort` (availability, provider); ordering it by the score
+  is not part of AL28.
 
 Opt-in breakage telemetry (milestone AL22):
 

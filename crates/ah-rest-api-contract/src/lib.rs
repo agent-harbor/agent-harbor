@@ -641,7 +641,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountVaultCredentialHolder,
             account_limits::AccountVaultCredentialState,
             account_limits::AccountLimitsRefreshRecorded,
-            account_limits::AccountResetCredits
+            account_limits::AccountResetCredits,
+            account_limits::AccountPacing
         ))
     )]
     struct ApiDoc;

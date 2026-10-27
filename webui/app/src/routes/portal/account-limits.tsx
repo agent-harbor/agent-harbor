@@ -40,6 +40,9 @@
  *   `refresh_recorded` updates the card's last refresh and last fallback. The
  *   page never POSTs a refresh on its own: a POST is an operator's refresh,
  *   outside the trigger's bounds.
+ * - Order (AL28): the page opens in the saved sort, or the 5h
+ *   underutilization order when none is saved, and saves a new choice in
+ *   `localStorage` (`SORT_STORAGE_KEY`), as the theme is kept.
  */
 
 import { Title } from '@solidjs/meta';
@@ -54,6 +57,7 @@ import {
   COUNTDOWN_TICK_MS,
   DEFAULT_FILTERS,
   POLL_FALLBACK_INTERVAL_MS,
+  SORT_STORAGE_KEY,
   accountIdFromHash,
   applyCredentialsUpdated,
   applyRefreshActivityFinished,
@@ -62,6 +66,7 @@ import {
   applyRefreshRecorded,
   applyRefreshStarted,
   applySyncStatus,
+  parseSortPreference,
   applyWindowUpdated,
   refreshAccepted,
   refreshFailed,
@@ -81,12 +86,35 @@ import {
 
 type LoadStatus = 'loading' | 'ready' | 'sign-in' | 'error';
 
+/** The saved sort, or the default when none is saved or storage cannot be read. */
+function readSortPreference(): AccountLimitsSortMode {
+  try {
+    return parseSortPreference(
+      typeof window === 'undefined' ? null : window.localStorage.getItem(SORT_STORAGE_KEY),
+    );
+  } catch {
+    return parseSortPreference(null);
+  }
+}
+
 export default function PortalAccountLimitsPage() {
   const [data, setData] = createSignal<AccountLimitsState | null>(null);
   const [status, setStatus] = createSignal<LoadStatus>('loading');
   const [error, setError] = createSignal<string | undefined>(undefined);
   const [live, setLive] = createSignal<LiveMode>('connecting');
-  const [sort, setSort] = createSignal<AccountLimitsSortMode>('provider');
+  // The chosen order is a per-browser preference (AL28), kept in
+  // `localStorage` as the theme is; the default is the 5-hour
+  // underutilization order. Storage may be unavailable (a private window, a
+  // policy), which leaves the default and is never an error.
+  const [sort, setSortSignal] = createSignal<AccountLimitsSortMode>(readSortPreference());
+  const setSort = (next: AccountLimitsSortMode) => {
+    setSortSignal(next);
+    try {
+      window.localStorage.setItem(SORT_STORAGE_KEY, next);
+    } catch {
+      // Not saved; the choice still applies to this page.
+    }
+  };
   const [filters, setFilters] = createSignal<AccountLimitsFilters>(DEFAULT_FILTERS);
   const [localNow, setLocalNow] = createSignal(Date.now());
   const [refreshStates, setRefreshStates] = createSignal<RefreshStates>({});

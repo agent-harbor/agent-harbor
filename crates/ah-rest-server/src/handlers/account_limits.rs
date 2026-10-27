@@ -55,9 +55,9 @@ use std::time::Duration;
 
 use ah_account_limits::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, CollectorOutcome,
-    CredentialFacts, Freshness, LimitProvider, SignedInState, WindowValues, availability,
-    availability_order, limit_provider_for, peak_used_percent, signed_in_given_evidence,
-    view_window,
+    CredentialFacts, Freshness, LimitProvider, PacingWindow, SignedInState, WindowKind,
+    WindowStatus, WindowValues, availability, availability_order, limit_provider_for,
+    peak_used_percent, signed_in_given_evidence, view_window,
 };
 use ah_local_db::{
     AccountLimitChange, AccountLimitStore, CollectorStateRow, LatestWindowRow, TenantContext,
@@ -70,7 +70,7 @@ use ah_rest_api_contract::{
     AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
     AccountLimitCollector, AccountLimitRefusedRequest, AccountLimitWindow,
     AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
-    AccountLimitsSort, AccountResetCredits,
+    AccountLimitsSort, AccountPacing, AccountResetCredits,
 };
 use axum::{
     Extension, Json,
@@ -116,6 +116,10 @@ struct AccountRows {
     /// The credentials minted in the account, from the registry's view of
     /// the vault (decision Q90).
     vault_credentials: Vec<ah_rest_api_contract::AccountVaultCredential>,
+    /// When the registry account was created (Unix milliseconds; AL28, the
+    /// dashboard's "account age" order); `None` for an account known only
+    /// from stored rows.
+    created_at_ms: Option<i64>,
 }
 
 /// `(agent, name)` of an `<agent>:<name>` id with no registry entry.
@@ -154,6 +158,7 @@ async fn registry_accounts(
                     ah_credentials::account_limits::registry_shape(account),
                 )),
                 vault_credentials: vault_credentials_of(config, account, this_device.as_deref()),
+                created_at_ms: Some(account.created.timestamp_millis()),
                 ..AccountRows::default()
             },
         );
@@ -483,6 +488,37 @@ fn credential_summary(rows: &AccountRows) -> AccountCredentialSummary {
     AccountCredentialSummary::of(&rows.agent, &facts)
 }
 
+/// The account's pacing (milestone AL28; spec § "Pacing and the
+/// underutilization score"), by `ah_account_limits::pacing` over the windows
+/// as served, so that it agrees with what a client computes from the same
+/// list (the WebUI evaluates the same rule). The windows were rendered from
+/// typed rows, so every kind and status parses; one that did not would be
+/// left out rather than guessed.
+fn pacing_view(windows: &[AccountLimitWindow], now_ms: i64) -> AccountPacing {
+    let inputs: Vec<PacingWindow<'_>> = windows
+        .iter()
+        .filter_map(|window| {
+            Some(PacingWindow {
+                kind: WindowKind::parse(&window.window_kind).ok()?,
+                scope: &window.scope,
+                used_percent: window.used_percent,
+                status: WindowStatus::parse(&window.status).ok()?,
+                reset_at_ms: window.reset_at_ms,
+                window_seconds: window.window_seconds,
+            })
+        })
+        .collect();
+    let read = ah_account_limits::pacing(&inputs, now_ms);
+    AccountPacing {
+        state: read.state.as_str().to_string(),
+        score: read.score,
+        used_fraction: read.used_fraction,
+        expected_fraction: read.expected_fraction,
+        depleted_window: read.depleted_window.map(|kind| kind.as_str().to_string()),
+        nearest_reset_at_ms: read.nearest_reset_at_ms,
+    }
+}
+
 fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLimits {
     let expected = rows.expected_interval_ms();
     let limit_provider = rows.limit_provider();
@@ -502,6 +538,10 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
         // Milestone AL27: the banked resets, by the contract's one rule over
         // the windows as served.
         reset_credits: AccountResetCredits::of(limit_provider.as_str(), &windows),
+        // Milestone AL28: the 5-hour underutilization score and its inputs, by
+        // the one rule over the windows as served.
+        pacing: Some(pacing_view(&windows, now_ms)),
+        created_at_ms: rows.created_at_ms,
         windows,
         credentials: rows.facts.iter().map(facts_view).collect(),
         collectors: rows.collectors.iter().map(collector_view).collect(),
@@ -1314,6 +1354,7 @@ mod tests {
             facts: vec![facts],
             collectors: Vec::new(),
             vault_credentials: Vec::new(),
+            created_at_ms: None,
         };
         let before = facts_version(&stored);
         assert_eq!(stored.signed_in(), SignedInState::Invalid, "as stored");

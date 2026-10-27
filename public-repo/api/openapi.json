@@ -1125,6 +1125,14 @@
             },
             "description": "Collector bookkeeping (empty until the refresh scheduler runs)."
           },
+          "created_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the account was added to the credential registry (Unix\nmilliseconds; milestone AL28, the dashboard's \"account age\" order).\nOmitted for an account the server knows only from stored observations,\nand by a server that predates it."
+          },
           "credential_summary": {
             "oneOf": [
               {
@@ -1176,6 +1184,17 @@
           "no_limit_source": {
             "type": "boolean",
             "description": "The provider exposes no limits at all (for example a Gemini API key);\nshown as \"no limit source\", which is not an error."
+          },
+          "pacing": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountPacing",
+                "description": "The account's pacing (milestone AL28, AL-WEBUI-SORT;\n`specs/Account-Limits-Dashboard.md` § \"Pacing and the underutilization\nscore\"): the 5-hour underutilization score the dashboard sorts by\ndefault, its inputs and the nearest reset, computed by\n`ah_account_limits::pacing` over `windows` at the response's `now_ms`.\nOmitted only by a server that predates it; a client then evaluates the\nsame rule over `windows`."
+              }
+            ]
           },
           "plan_tier": {
             "type": [
@@ -1632,6 +1651,58 @@
             ],
             "format": "int64",
             "description": "Only rows written after this time (the server's Unix milliseconds;\na pulling device sends the previous answer's `now_ms` less an\noverlap). All rows when omitted."
+          }
+        }
+      },
+      "AccountPacing": {
+        "type": "object",
+        "description": "An account's pacing as of the response (milestone AL28, AL-WEBUI-SORT;\n`specs/Account-Limits-Dashboard.md` § \"Pacing and the underutilization\nscore\"): how its use of the rolling 5-hour limit compares with linear\npacing, the order the dashboard lists accounts in by default (most\nunderutilized first). Computed by `ah_account_limits::pacing` from the\naccount's `windows` as served. Account selection is pointed at the same\nrule for its 5-hour pacing input; nothing here changes selection.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "depleted_window": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For a depleted account, the window that is (`rolling_5h`, else\n`weekly`); `null` otherwise."
+          },
+          "expected_fraction": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The share of the 5-hour window elapsed, as the score divides by it:\nfloored at one minute and clamped to 1; `null` without a reset time."
+          },
+          "nearest_reset_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The earliest reset still ahead among the account's windows (the\nbanked-reset row excluded), Unix milliseconds: the \"time to nearest\nreset\" order. `null` when none is ahead."
+          },
+          "score": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The underutilization score `used_fraction / expected_fraction`, 0 when\nnothing is used; `null` unless `state` is `paced`. Below 1 the\naccount is used more slowly than linear pacing, above 1 faster. A\ndepleted account's score is +infinity, which JSON cannot carry, so it\nis `state: depleted` with no score."
+          },
+          "state": {
+            "type": "string",
+            "description": "`paced`, `unknown` or `depleted` ([`pacing_state`]). Order: `paced`\nby `score` ascending, then `unknown`, then `depleted`; ties by\n`account_id`."
+          },
+          "used_fraction": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The account-wide `rolling_5h` window's used share, 0-1 (above 1 only\nwhen depleted); `null` without one."
           }
         }
       },

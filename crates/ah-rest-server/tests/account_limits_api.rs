@@ -1012,6 +1012,105 @@ async fn e2e_account_limits_list_and_account_over_rest() {
 /// `collectors[]` of the list and of the one-account route carry
 /// `last_variant`, `null` for a collector that never parsed an answer, and
 /// the TypeScript client's type declares the field.
+/// The served windows of `account` as the pacing rule's inputs.
+fn pacing_inputs(account: &Value) -> Vec<ah_account_limits::PacingWindow<'_>> {
+    account["windows"]
+        .as_array()
+        .expect("windows")
+        .iter()
+        .map(|window| ah_account_limits::PacingWindow {
+            kind: WindowKind::parse(window["window_kind"].as_str().expect("kind")).expect("kind"),
+            scope: window["scope"].as_str().expect("scope"),
+            used_percent: window["used_percent"].as_f64(),
+            status: WindowStatus::parse(window["status"].as_str().expect("status"))
+                .expect("status"),
+            reset_at_ms: window["reset_at_ms"].as_i64(),
+            window_seconds: window["window_seconds"].as_i64(),
+        })
+        .collect()
+}
+
+/// Milestone AL28 (AL-WEBUI-SORT): every listed account carries its pacing,
+/// the 5-hour underutilization score with its inputs and the nearest reset,
+/// computed at the list's `now_ms` by the one rule over the windows as
+/// served, and the registry account's creation time (the "account age"
+/// order). One account of each class: paced, depleted (a held weekly
+/// window), unknown (no reset time; no window at all).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_al28_the_list_carries_each_accounts_pacing_and_age() {
+    let started_ms = now_ms();
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "al28_pacing_and_age");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+    let list = get_json(&http, &server.url(""), &auth).await;
+    log.record(format_args!("list: {list:#}"));
+    let now = list["now_ms"].as_i64().expect("now_ms");
+    let seeded = server.seeded_at_ms;
+
+    // codex:work-b: 17 % of a 5-hour window that resets 4 h after seeding,
+    // so about one hour of it has elapsed: well over pace, finite.
+    let work_b = find(&list, "codex:work-b");
+    let pacing = &work_b["pacing"];
+    assert_eq!(pacing["state"], "paced", "{work_b}");
+    let elapsed = (now - (seeded + 4 * HOUR_MS - 5 * HOUR_MS)) as f64 / (5 * HOUR_MS) as f64;
+    let expected_score = 0.17 / elapsed;
+    let close = |value: &Value, expected: f64| {
+        let value = value.as_f64().unwrap_or_else(|| panic!("a number: {value}"));
+        assert!((value - expected).abs() < 1e-9, "{value} != {expected}");
+    };
+    close(&pacing["used_fraction"], 0.17);
+    close(&pacing["expected_fraction"], elapsed);
+    close(&pacing["score"], expected_score);
+    assert!(pacing["depleted_window"].is_null());
+    assert_eq!(pacing["nearest_reset_at_ms"], seeded + 4 * HOUR_MS);
+
+    // claude:work-a: a light 5-hour window, but its weekly window is held at
+    // its limit: depleted, no score (the +infinity of the order).
+    let work_a = find(&list, "claude:work-a");
+    assert_eq!(work_a["pacing"]["state"], "depleted", "{work_a}");
+    assert!(work_a["pacing"]["score"].is_null());
+    assert_eq!(work_a["pacing"]["depleted_window"], "weekly");
+    close(&work_a["pacing"]["used_fraction"], 0.425);
+    assert_eq!(
+        work_a["pacing"]["nearest_reset_at_ms"],
+        seeded + 3 * HOUR_MS,
+        "the 5-hour reset comes before the weekly one"
+    );
+
+    // codex:quiet has a share but no reset time; claude:idle no window.
+    for unknown in ["codex:quiet", "claude:idle", "gemini:api-key"] {
+        let account = find(&list, unknown);
+        assert_eq!(account["pacing"]["state"], "unknown", "{account}");
+        assert!(account["pacing"]["score"].is_null());
+    }
+    close(&find(&list, "codex:quiet")["pacing"]["used_fraction"], 0.05);
+
+    // The served value is the crate's rule over the served windows at the
+    // list's clock, for every account.
+    for account in list["accounts"].as_array().expect("accounts") {
+        let read = ah_account_limits::pacing(&pacing_inputs(account), now);
+        assert_eq!(account["pacing"]["state"], read.state.as_str(), "{account}");
+        assert_eq!(account["pacing"]["score"].as_f64(), read.score, "{account}");
+        assert_eq!(
+            account["pacing"]["nearest_reset_at_ms"].as_i64(),
+            read.nearest_reset_at_ms,
+            "{account}"
+        );
+        // The registry's creation time, written when the fixture registry was.
+        let created = account["created_at_ms"].as_i64().expect("created_at_ms");
+        assert!(
+            (started_ms - 1_000..=now).contains(&created),
+            "{created} within the test: {account}"
+        );
+    }
+
+    // The single-account route carries the same.
+    let one = get_json(&http, &server.url("/codex%3Awork-b"), &auth).await;
+    assert_eq!(one["pacing"]["state"], "paced", "{one}");
+    assert!(one["created_at_ms"].is_i64());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_account_limits_rest_lists_last_variant() {
     let server = start_server(None).await;
