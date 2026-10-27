@@ -569,6 +569,12 @@ its session's capture session.
   [crates/llm-api-proxy/src/mitm.rs](../crates/llm-api-proxy/src/mitm.rs),
   decided by `ConnectionInjection` (injection.rs); a detour is
   `ReplayDecision::Detour`.
+- How a switched session's new account reaches its agent (ACS-AREQ1): the
+  switch coordinator
+  ([crates/llm-api-proxy/src/remote/switch_coordinator.rs](../crates/llm-api-proxy/src/remote/switch_coordinator.rs)),
+  consulted by `ConnectionInjection` after every fault-path switch; with no
+  credential shim attached to the session it substitutes, as above
+  ([3rd-Party-Agents/Credential-Switching-Shim.md](3rd-Party-Agents/Credential-Switching-Shim.md)).
 - Account health (Q95): the rules, the record, the health file and the
   second-channel trait in
   [crates/ah-credentials/src/account_health.rs](../crates/ah-credentials/src/account_health.rs);

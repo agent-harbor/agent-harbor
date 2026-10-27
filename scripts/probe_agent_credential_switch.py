@@ -3894,9 +3894,150 @@ def missing_records(
     return missing
 
 
+# The selected strategy per agent and version range
+# (Credential-Switching.md § Selected strategy), the table the switch
+# coordinator reads (`ah_credentials::switch_strategy` embeds it).
+STRATEGY_FILE = RESULTS_DIR / "strategy.toml"
+STRATEGY_SCHEMA = "ah-agent-credential-switching-strategy/v1"
+SWITCHED_OUTCOMES = ("switched-on-first-retry", "switched-on-later-retry")
+
+
+def strategy_version(version: str) -> tuple[int, ...] | None:
+    """A version as the strategy table compares it: the numeric
+    dot-separated components before the first `-` (a commit or build
+    suffix is ignored), trailing zeros dropped so `1.19` equals `1.19.0`.
+    `None` when it is not numeric. The same rule as
+    `ah_credentials::switch_strategy::AgentVersion`."""
+    core = version.strip().removeprefix("v").split("-", 1)[0]
+    if not core or not all(part.isdigit() for part in core.split(".")):
+        return None
+    parts = [int(part) for part in core.split(".")]
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def load_strategy(path: Path) -> list[dict[str, Any]]:
+    """The rows of the strategy table at `path`; raises `ValueError` for
+    another schema."""
+    import tomllib
+
+    data = tomllib.loads(path.read_text())
+    if data.get("schema") != STRATEGY_SCHEMA:
+        raise ValueError(f"{path}: schema {data.get('schema')!r}, expected {STRATEGY_SCHEMA}")
+    return list(data.get("row", []))
+
+
+def strategy_rows_for(rows: list[dict[str, Any]], agent: str, version: str) -> list[dict[str, Any]]:
+    """The rows of `agent` whose inclusive range covers `version`."""
+    key = strategy_version(version)
+    if key is None:
+        return []
+    covering = []
+    for row in rows:
+        if row.get("agent") != agent:
+            continue
+        first, last = strategy_version(str(row.get("first", ""))), strategy_version(str(row.get("last", "")))
+        if first is not None and last is not None and first <= key <= last:
+            covering.append(row)
+    return covering
+
+
+def _switched_safely(record: dict[str, Any] | None) -> bool:
+    """The run showed the new account on a retry (or the next turn) without a
+    refresh grant for the old account or a revocation (decision rules 1-3)."""
+    if record is None or record.get("outcome") not in SWITCHED_OUTCOMES:
+        return False
+    effects = [str(effect) for effect in record.get("side_effects") or []]
+    return not any("revocation" in effect or effect == "refresh grant for account A" for effect in effects)
+
+
+def derived_strategy(records: dict[str, dict[str, Any]]) -> tuple[str | None, str | None]:
+    """The (pending turn, next turn) methods the decision rules of
+    Credential-Switching.md derive from one version's native-file records,
+    keyed by fault. `None` where a record the rule needs is missing."""
+    retryable, credential, next_turn = records.get("retryable"), records.get("401"), records.get("next-turn")
+    if _switched_safely(retryable):
+        pending = "M1"
+    elif _switched_safely(credential):
+        pending = "M1'"
+    elif _switched_safely(next_turn):
+        pending = "M2"
+    elif retryable is None or credential is None:
+        return None, None
+    else:
+        pending = "M6"
+    if next_turn is None:
+        return pending, None
+    adopted = _switched_safely(next_turn)
+    following = {
+        "M1": "M1" if adopted else "M6",
+        "M1'": "M2" if adopted else "M1'",
+        "M2": "M2",
+        "M6": "M6",
+    }[pending]
+    return pending, following
+
+
+def strategy_problems(
+    results_dir: Path,
+    strategy_path: Path,
+    agents_versions: dict[str, list[str]] | None = None,
+) -> list[str]:
+    """What keeps the strategy table from matching the measurements: a
+    pinned or recorded version no row (or more than one) covers, a row whose
+    methods differ from what the decision rules derive from a covered
+    version's records, a row of an agent the probe does not measure."""
+    if agents_versions is None:
+        text = AGENT_VERSIONS_NIX.read_text()
+        agents_versions = {agent: pinned_versions(slug, text) for agent, (slug, _, _) in NIX_AGENTS.items()}
+    try:
+        rows = load_strategy(strategy_path)
+    except (OSError, ValueError) as error:
+        return [f"strategy table: {error}"]
+    problems = [
+        f"strategy table: row of unknown agent {row.get('agent')!r}" for row in rows if row.get("agent") not in NIX_AGENTS
+    ]
+    for agent, pinned in agents_versions.items():
+        by_version: dict[str, dict[str, dict[str, Any]]] = {}
+        for record in load_records(results_dir / f"{agent}.jsonl"):
+            if record.get("method") == "native-file":
+                by_version.setdefault(record["version"], {})[record["fault"]] = record
+        for version in sorted(set(pinned) | set(by_version), key=natural_key):
+            covering = strategy_rows_for(rows, agent, version)
+            if not covering:
+                problems.append(f"{agent} {version}: no row of {strategy_path.name} covers this version")
+                continue
+            if len(covering) > 1:
+                problems.append(f"{agent} {version}: more than one row of {strategy_path.name} covers it")
+                continue
+            row = covering[0]
+            pending, following = derived_strategy(by_version.get(version, {}))
+            if pending is not None and pending != row.get("pending_turn"):
+                problems.append(
+                    f"{agent} {version}: the records select {pending} for the pending turn, "
+                    f"the row {row.get('first')}..{row.get('last')} says {row.get('pending_turn')}"
+                )
+            if following is not None and following != row.get("next_turn"):
+                problems.append(
+                    f"{agent} {version}: the records select {following} for the next turn, "
+                    f"the row {row.get('first')}..{row.get('last')} says {row.get('next_turn')}"
+                )
+            # The status M1 answers with is the one the agent was measured
+            # retrying: a row may not name another.
+            measured_status = (by_version.get(version, {}).get("retryable") or {}).get("fault_status")
+            if measured_status and measured_status != row.get("retryable_status"):
+                problems.append(
+                    f"{agent} {version}: the records were faulted with retryable status {measured_status}, "
+                    f"the row {row.get('first')}..{row.get('last')} says {row.get('retryable_status')}"
+                )
+    return problems
+
+
 def check_coverage(args: argparse.Namespace) -> int:
     missing = missing_records(Path(args.results_dir))
-    if not missing:
+    problems = strategy_problems(Path(args.results_dir), Path(args.strategy))
+    if not missing and not problems:
         print("ok")
         return 0
     for agent, versions in missing.items():
@@ -3905,6 +4046,15 @@ def check_coverage(args: argparse.Namespace) -> int:
         print(
             f"  remedy: just probe-agent-credential-switch-versions {agent} {','.join(versions)}"
             " (then commit agent-credential-switching/ and update the agent's spec section)"
+        )
+    for problem in problems:
+        print(problem)
+    if problems:
+        print(
+            "  remedy: measure the version (just probe-agent-credential-switch-versions <agent> <versions>),"
+            " then extend or add the agent's row in agent-credential-switching/strategy.toml to the"
+            " selection the decision rules give, and update the agent's spec section and"
+            " Credential-Switching.md § Selected strategy"
         )
     return 1
 
@@ -3994,6 +4144,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Fail when a pinned agent version has no credential-switch measurement.",
     )
     coverage_parser.add_argument("--results-dir", default=str(RESULTS_DIR))
+    coverage_parser.add_argument("--strategy", default=str(STRATEGY_FILE))
 
     sub.add_parser("list", help="List agents and the switch methods the probe implements.")
     return parser.parse_args(argv)

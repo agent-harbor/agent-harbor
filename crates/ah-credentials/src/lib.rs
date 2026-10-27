@@ -61,6 +61,8 @@ pub mod routing;
 pub mod secret_patterns;
 pub mod selection;
 pub mod storage;
+pub mod switch_shim;
+pub mod switch_strategy;
 pub mod two_factor;
 pub mod types;
 pub mod validation;

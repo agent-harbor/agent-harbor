@@ -132,8 +132,8 @@ use super::selection::{
 };
 use crate::account_cache::ACCOUNT_BOUND_HEADERS;
 use crate::mitm::{
-    MitmCapture, ReplayDecision, ReplayHistory, UpstreamAttempt, UpstreamHeaders, UpstreamRefusal,
-    UpstreamRequestHooks,
+    LocalAnswer, MitmCapture, ReplayDecision, ReplayHistory, UpstreamAttempt, UpstreamHeaders,
+    UpstreamRefusal, UpstreamRequestHooks,
 };
 use crate::rate_limit_wait::RateLimitWaitPolicy;
 use crate::subscription_mode::ANTHROPIC_OAUTH_BETA_FEATURE;
@@ -2280,6 +2280,11 @@ pub(crate) struct RemoteAccounts {
     /// so the next selection counts it in the live load (the per-account cap
     /// under concurrent openings).
     pub(crate) selection_turn: tokio::sync::Mutex<()>,
+    /// How a switched session's new account reaches its agent: through the
+    /// agent's own login where its measured strategy allows (a shim writes
+    /// it), else by substitution (ACS-AREQ1,
+    /// `specs/3rd-Party-Agents/Credential-Switching-Shim.md`).
+    pub(crate) coordinator: super::switch_coordinator::SwitchCoordinator,
 }
 
 impl RemoteAccounts {
@@ -2689,6 +2694,81 @@ impl ConnectionInjection {
         self.session.record_event(&line);
     }
 
+    /// The session was just switched to `to`'s account by a fault to a
+    /// pending request: ask the switch coordinator how the agent gets the
+    /// new account (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`
+    /// § Sequence). `Some` is M1's answer for the request (the shim wrote the
+    /// new login); `None` serves the request by substitution. A session
+    /// without a shim is substituted without asking anything.
+    async fn coordinate_switch(&self, to: &UpstreamCredential) -> Option<LocalAnswer> {
+        use super::switch_coordinator::SwitchAnswer;
+        let coordinator = &self.accounts.coordinator;
+        if !coordinator.has_shim(self.session.id()) {
+            return None;
+        }
+        // A held login's placeholder is known once its current credential
+        // was looked up.
+        let placeholder = match to.placeholder() {
+            Some(placeholder) => Some(placeholder.clone()),
+            None => to
+                .for_request()
+                .await
+                .ok()
+                .and_then(|(current, _)| current.placeholder().cloned()),
+        };
+        let account = to.account_name().to_string();
+        match coordinator
+            .on_switch(
+                self.session.id(),
+                self.session.agent(),
+                &account,
+                placeholder.as_ref(),
+                chrono::Utc::now(),
+            )
+            .await
+        {
+            SwitchAnswer::Retryable(answer) => {
+                self.session
+                    .record_event(&self.event("switch_ordered", &account, "native_file"));
+                Some(LocalAnswer {
+                    status: answer.status,
+                    content_type: answer.content_type,
+                    body: answer.body,
+                })
+            }
+            SwitchAnswer::Substitute(reason) => {
+                self.session.record_event(&self.event(
+                    "switch_substituted",
+                    &account,
+                    reason.as_str(),
+                ));
+                None
+            }
+        }
+    }
+
+    /// Step 4 of the shim's sequence: the first request after an ordered
+    /// switch that carries the account identity tells whether the agent
+    /// adopted the new login (`switch_adopted`) or kept the old one
+    /// (`switch_not_adopted`, with the agent version, which is substituted
+    /// from then on). Either way the request is sent with the session's
+    /// current credential, so a request that kept the old identity is
+    /// served by substitution.
+    fn observe_switch_adoption(&self, headers: &[(String, String)]) {
+        use super::switch_coordinator::Adoption;
+        match self.accounts.coordinator.observe_request(self.session.id(), headers) {
+            Some(Adoption::Adopted { account }) => {
+                self.session
+                    .record_event(&self.event("switch_adopted", &account, "native_file"));
+            }
+            Some(Adoption::NotAdopted { account, version }) => {
+                let reason = format!("agent_version {version}");
+                self.session.record_event(&self.event("switch_not_adopted", &account, &reason));
+            }
+            None => {}
+        }
+    }
+
     /// Decision Q94: `current` is an account the limit book holds as limited
     /// (a request of this or another session met its limit) and the decision
     /// rule would switch away from it rather than wait it out: switch to a
@@ -2967,6 +3047,7 @@ impl ConnectionInjection {
                 let Some(alternate) = alternate else {
                     return self.pass_on(status, headers, body, now_ms).await;
                 };
+                let to = alternate.credential.clone();
                 self.switch_to(
                     alternate.credential,
                     &account,
@@ -2980,6 +3061,13 @@ impl ConnectionInjection {
                         _ => "rate_limit",
                     },
                 );
+                // ACS-AREQ1: the coordinator decides how the new account
+                // reaches the agent. M1 answers this request itself, after
+                // the session's shim wrote the new account's native login;
+                // anything else replays it with the new credential.
+                if let Some(answer) = self.coordinate_switch(&to).await {
+                    return ReplayDecision::Answer(answer);
+                }
                 ReplayDecision::Replay {
                     after: std::time::Duration::ZERO,
                 }
@@ -3089,6 +3177,7 @@ impl UpstreamRequestHooks for ConnectionInjection {
                 body: serde_json::json!({ "error": error.code(), "message": error.to_string() })
                     .to_string(),
             })?;
+            self.observe_switch_adoption(headers);
             let current = self.current_credential().await.map_err(|error| self.refusal(&error))?;
             let current = self.skip_known_limited(current).await;
             self.headers_with(&current, origin_host, headers).await
@@ -3837,5 +3926,136 @@ mod tests {
             credential.apply(&headers(&[("authorization", "Bearer x")])),
             headers(&[("x-api-key", "fake-a")])
         );
+    }
+
+    /// ACS-AREQ1 (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`
+    /// § Sequence): a switched OpenCode session with a shim is answered by
+    /// M1 (the shim wrote the new account's placeholder login, the request
+    /// gets the measured `503`), and the next request's identity is logged as
+    /// adopted. Without a shim the request is substituted and nothing is
+    /// recorded.
+    #[tokio::test]
+    async fn a_switched_session_with_a_shim_is_answered_by_m1_and_its_adoption_logged() {
+        use super::super::switch_coordinator::SwitchCoordinator;
+        use crate::remote::auth::{AuthenticatedDevice, DeviceIdentity};
+        use ah_credentials::held_placeholder::PlaceholderDescriptor;
+        use ah_credentials::switch_shim::{
+            ConfigRoot, LineShimChannel, NativeLoginWriter, ShimEndpoint, ShimKey,
+            serve_shim_channel,
+        };
+
+        let state = tempfile::tempdir().expect("state");
+        let sessions = Arc::new(
+            CaptureSessions::open(
+                state.path(),
+                super::super::capture::CaptureSessionLimits::default(),
+            )
+            .expect("sessions"),
+        );
+        let device = AuthenticatedDevice {
+            identity: DeviceIdentity {
+                device_id: "device-a".to_string(),
+            },
+            token_sha256: "aa".to_string(),
+            capture_session_id: None,
+        };
+        let request = CaptureSessions::parse_request(
+            serde_json::json!({"ah_session_id": "01J-acs", "agent": "opencode"})
+                .to_string()
+                .as_bytes(),
+        )
+        .expect("request");
+        let session = sessions
+            .issue(&device, &request, "account-a", SelectionReason::Named)
+            .expect("session");
+        let accounts = Arc::new(RemoteAccounts {
+            source: Arc::new(RegistryCredentialSource::new(None, None)),
+            book: Arc::default(),
+            sessions: sessions.clone(),
+            selection_turn: tokio::sync::Mutex::new(()),
+            coordinator: SwitchCoordinator::default(),
+        });
+        let credential = |name: &str, account_id: &str| {
+            let mut credential = UpstreamCredential::new(
+                name,
+                AgentSoftware::Opencode,
+                ProviderKind::OpenAi,
+                &CredentialInfo::api_key("fake-upstream-key"),
+            )
+            .expect("credential");
+            credential.placeholder = Some(PlaceholderDescriptor::CodexChatgpt {
+                account_id: Some(account_id.to_string()),
+                plan_type: None,
+            });
+            credential
+        };
+        let injection = ConnectionInjection::new(
+            credential("account-a", "acct-a"),
+            session.clone(),
+            accounts.clone(),
+        );
+        let events = state
+            .path()
+            .join(super::super::capture::CAPTURE_SESSIONS_DIR)
+            .join(session.id())
+            .join("events.jsonl");
+        let events_text = || std::fs::read_to_string(&events).unwrap_or_default();
+
+        assert_eq!(
+            injection.coordinate_switch(&credential("account-b", "acct-b")).await,
+            None
+        );
+        assert!(!events_text().contains("switch_"), "{}", events_text());
+
+        let home = tempfile::tempdir().expect("home");
+        let key = ShimKey::generate();
+        let (proxy_side, shim_side) = tokio::net::UnixStream::pair().expect("pair");
+        let (root, shim_key, shim_session) = (
+            home.path().to_path_buf(),
+            key.clone(),
+            session.id().to_string(),
+        );
+        let _shim = tokio::spawn(async move {
+            let mut writer = NativeLoginWriter::new(&root, shim_session, shim_key)?;
+            let (reader, output) = shim_side.into_split();
+            serve_shim_channel(reader, output, &mut writer).await
+        });
+        let (reader, writer) = proxy_side.into_split();
+        assert!(!accounts.coordinator.attach(Arc::new(LineShimChannel::new(
+            ShimEndpoint {
+                session: session.id().to_string(),
+                key,
+                agent: AgentSoftware::Opencode,
+                version: Some("1.19.0".to_string()),
+                root: ConfigRoot::Home,
+            },
+            reader,
+            writer,
+        ))));
+
+        let answer = injection
+            .coordinate_switch(&credential("account-b", "acct-b"))
+            .await
+            .expect("M1 answers the request");
+        assert_eq!(answer.status, 503);
+        assert_eq!(answer.content_type, "application/json");
+        let auth: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(home.path().join(".local/share/opencode/auth.json")).expect("auth"),
+        )
+        .expect("json");
+        assert_eq!(auth["openai"]["accountId"], "acct-b");
+        assert!(
+            events_text().contains("\"switch_ordered\""),
+            "{}",
+            events_text()
+        );
+
+        injection.observe_switch_adoption(&headers(&[("ChatGPT-Account-Id", "acct-b")]));
+        assert!(
+            events_text().contains("\"switch_adopted\""),
+            "{}",
+            events_text()
+        );
+        assert!(!events_text().contains("fake-upstream-key"));
     }
 }

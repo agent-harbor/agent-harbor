@@ -1,10 +1,20 @@
 # Credential Switching Shim
 
-> **Status:** ☐ Proposed 2026-10-26 — a design only, awaiting the operator's
-> approval; nothing of it is implemented. _Serves:_
+> **Status:** ◐ Partially implemented — proposed 2026-10-26; implementation
+> started 2026-10-27 on the operator's instruction to implement the shim
+> "following the measured per-agent strategy" (M1′ excluded, Amp out of
+> scope). ✓ Phase 1: the strategy table as data, the protocol, the shim's
+> native-login writer, both ends of the channel over a byte stream, and the
+> switch coordinator in the remote proxy's runtime switching with M1 for
+> OpenCode and Goose. ☐ Phase 2: the shim process and its socket in
+> `ah agent start`, the device relay carrying the channel, the launch
+> changes M1 needs, and the real-agent verification
+> ([§ Implementation](#implementation)). Until phase 2 no session has a
+> shim, so every switch is still substituted (M6). _Serves:_
 > [ACS-AREQ1](Credential-Switching.md#acs-areq1-rotation-does-not-depend-on-impersonating-a-closed-source-agent-where-its-measured-behaviour-allows).
 > Strategy per agent and version:
-> [Credential-Switching.md § Selected strategy](Credential-Switching.md#selected-strategy).
+> [Credential-Switching.md § Selected strategy](Credential-Switching.md#selected-strategy),
+> as data in `agent-credential-switching/strategy.toml`.
 
 ## Purpose
 
@@ -52,14 +62,16 @@ One JSON object per line. The proxy sends:
 {
   "type": "switch",
   "session": "<capture session id>",
+  "key": "<the session's shim key>",
   "generation": 7,
   "account": "<account id>",
   "method": "native-file",
   "files": [
     {
-      "path": ".claude/.credentials.json",
+      "path": ".local/share/opencode/auth.json",
       "mode": "0600",
-      "document": { "claudeAiOauth": { "...": "..." } }
+      "merge": "entries",
+      "document": { "openai": { "...": "..." } }
     }
   ],
   "deadline_ms": 2000
@@ -69,11 +81,28 @@ One JSON object per line. The proxy sends:
 and the shim answers with `{"type": "switched", "session", "generation",
 "written": [{"path", "sha256"}]}` once every file is in place, or
 `{"type": "failed", "session", "generation", "reason"}`. `generation`
-increases with every order of the session; the shim ignores an order older
-than the newest it applied, so a delayed order never undoes a newer switch.
-`path` is relative to the agent's configuration root the launch chose (the
-session home, `CODEX_HOME`, `GROK_HOME`); the shim refuses an absolute path
-or one that leaves that root.
+increases with every order of the session; the shim refuses an order that is
+not newer than the newest it applied (`stale_generation`), so a delayed order
+never undoes a newer switch. `path` is relative to the agent's configuration
+root the launch chose (the session home, `CODEX_HOME`, `GROK_HOME`,
+`GOOSE_PATH_ROOT`); the shim refuses an absolute path, a `.` or `..`
+component, and a path with a symbolic link among its existing directories
+(`path_escapes_root`, wherever the link points: the agent can re-point a
+link in its own home at any time). Every step is relative to a handle on the
+root and opens each directory without following a link, and the path is
+walked that way again when the file is written, so a link swapped in after
+the check fails the write instead of redirecting it. The root is never the
+user's real home (the passwd entry's, which a redirected `HOME` does not
+change) or a directory containing it: the shim refuses to start on one.
+`mode` applies to a file that does not exist yet; an existing file keeps its
+own. `merge` is `replace` (the default: the document is the whole file) or
+`entries` (the document's top-level entries replace the file's entries of
+those names, and the others are kept). `reason` starts with a stable code
+(`wrong_session`, `bad_key`, `stale_generation`, `unsupported_method`,
+`no_files`, `invalid_path`, `path_escapes_root`, `not_a_regular_file`,
+`invalid_mode`, `not_an_object`, `io`, `bad_message`) and names paths only.
+Every check runs before any file is written or any directory created, so a
+refused order changes nothing.
 
 ## Sequence
 
@@ -164,8 +193,9 @@ account for the whole session.
 
 ## Verification
 
-When it is implemented, each of these is an automated test with the real agent
-binary, in the probe's hermetic setup
+When phase 2 is implemented, each of these is an automated test with the
+real agent binary (item 3 is already a unit test of the shim's writer,
+`refused_orders_change_no_file`), in the probe's hermetic setup
 ([Credential-Switching-Measurement.md](Credential-Switching-Measurement.md)):
 
 1. For each agent and version whose strategy is M1, M1′ or M2, a session
@@ -178,10 +208,123 @@ binary, in the probe's hermetic setup
    with a stale generation is refused and changes no file.
 4. In remote mode no real credential is written on the device.
 
+## Implementation
+
+### Phase 1 (implemented 2026-10-27)
+
+- **The strategy as data.** `agent-credential-switching/strategy.toml` is
+  [Credential-Switching.md § Selected strategy](Credential-Switching.md#selected-strategy)
+  as rows of agent, inclusive version range and the measured methods of the
+  pending and the next turn. `ah_credentials::switch_strategy` embeds it;
+  `StrategyTable::lookup(agent, version)` plans:
+  - a measured M1 row: write the login, answer with the row's retryable
+    status (OpenCode and Goose: `503`);
+  - a measured M1′ row (Claude Code, grok): never the `401`, because
+    [Credential-Switching.md Q1](Credential-Switching.md#open-questions) is
+    open. The next decision rule applies: M2 with the pending request
+    substituted where the next turn adopts the login (Claude Code), M6
+    otherwise (grok). The plan type has no variant that sends a `401`;
+  - M6 rows (Codex, Gemini CLI, agy, Cursor Agent, Amp), and any agent or
+    version no row covers (or an unknown version): substitution.
+- **The shim's writer and protocol** (`ah_credentials::switch_shim`):
+  `NativeLoginWriter` applies orders as [§ Protocol](#protocol) and
+  [§ Writing a native login](#writing-a-native-login) say (atomic replace
+  with the target's mode, entries merge, session, key and generation checks,
+  root containment); `serve_shim_channel` is the shim's end of the channel
+  over any byte stream, `LineShimChannel` the proxy side's.
+  `placeholder_switch_files` builds the files of an order from the account's
+  placeholder, with the writers of
+  [Remote-LLM-Proxy-Placeholder-Logins.md](../Remote-LLM-Proxy-Placeholder-Logins.md):
+  OpenCode's `openai` entry of `.local/share/opencode/auth.json` (merged by
+  entry) and Goose's `chatgpt_codex/tokens.json` under `.config/goose` or
+  `GOOSE_PATH_ROOT/config` (replaced). Only these logins' native-file switch
+  was measured; every other login has no order.
+- **The coordinator** (`llm_api_proxy::remote::switch_coordinator`), called
+  by the remote proxy's `ConnectionInjection` after each switch on the fault
+  path ([Remote-LLM-Proxy-Account-Selection.md § Runtime switching and wait-out](../Remote-LLM-Proxy-Account-Selection.md#runtime-switching-and-wait-out);
+  Q95 decides when, the coordinator how). With a shim attached to the
+  session (`RemoteProxyServer::attach_credential_shim`) and an M1 plan, it
+  orders the shim, waits up to 2 s, and answers the request with the
+  measured retryable error and no `Retry-After` (`ReplayDecision::Answer`,
+  event `switch_ordered`). The first later request of the session that
+  carries `ChatGPT-Account-Id` is the adoption check: the new account's id
+  logs `switch_adopted`; another logs `switch_not_adopted` with the agent
+  version, which is substituted until the proxy restarts. Every other case
+  substitutes and logs `switch_substituted` with its reason (`no_shim` is
+  not logged): `strategy_substitution`, `switch_not_adopted_before`,
+  `no_native_login`, `no_distinct_identity` (a placeholder without its own
+  account id names every account alike, so adoption could not be seen),
+  `next_turn` (M2), `shim_failed`, `shim_deadline`, `shim_channel_failed`,
+  `shim_agent_mismatch`.
+- **The merge gate.** `just check-agent-credential-switch-coverage` also
+  fails when a pinned or recorded version lies in no row of the table, and
+  when a row's methods differ from what the decision rules of
+  [Credential-Switching.md § Decision rules](Credential-Switching.md#decision-rules)
+  derive from that version's records, or its `retryable_status` from the
+  status the version was faulted with. The embedded table itself refuses a
+  `retryable_status` that is not `429` or `5xx`, so no row can make M1's
+  answer a `401`.
+
+Tests: `ah-credentials` `switch_strategy` and `switch_shim` (fake OpenCode
+and Goose login stores in temporary homes: the atomic rewrite, the kept
+mode, the kept entries, every refusal changing nothing (no directory
+created either), a link anywhere in the path refused, a link swapped in
+between the check and the write not followed, the real home never a root,
+no secret in a log line, a `Debug` or an answer, the channel over a socket
+pair);
+`llm-api-proxy` `switch_coordinator` (M1 with a real shim over a socket
+pair, adoption and non-adoption, Claude Code and grok never answered with
+a `401` or a retryable error, the substitution cases), injection.rs
+`a_switched_session_with_a_shim_is_answered_by_m1_and_its_adoption_logged`,
+mitm.rs `a_local_answer_is_passed_on_as_built`; the probe's
+`scripts/test_probe_agent_credential_switch.py` for the gate.
+
+### Phase 2 (not implemented)
+
+- **The shim process and its channel in `ah agent start`**: the private
+  runtime directory's socket, the per-session key handed to both ends (never
+  to the agent's environment), the shim started before the agent with the
+  agent's version and configuration root.
+- **Remote mode transport**: the device relay accepting the shim's socket
+  and carrying orders and answers on its connection to the proxy host, which
+  attaches the channel to the capture session and detaches it when the
+  channel closes.
+- **Local mode.** The device's own LLM API proxy (`proxy.rs`) serves an
+  agent through a base URL and presents the account's headers itself; the
+  agent's own login never reaches it, so it has no pending request a native
+  login could change. A local launch whose agent presents its own login
+  (`HTTPS_PROXY` routing) needs the coordinator in that path first.
+- **OpenCode's login delivery.** A remote-mode OpenCode launch hands the
+  placeholder in `OPENCODE_AUTH_CONTENT`, which OpenCode 1.19 reads in place
+  of `auth.json`, so a rewritten `auth.json` is not read: such a session's
+  M1 would be `switch_not_adopted`. M1 for OpenCode needs the launch to
+  write the placeholder to `auth.json` instead (Q4).
+- **Claude Code's M2**: its order needs the files that carry the account's
+  identity besides `.credentials.json` (`oauthAccount` in `~/.claude.json`,
+  from which `metadata.user_id` is built); until it has them Claude Code's
+  M2 plan substitutes (`no_native_login`).
+- **Switches without a pending request.** A session moved before a request
+  is sent (`known_limited`, or an account Q95 holds unhealthy) has no faulted
+  request to answer with the retryable error; it is substituted (Q5).
+- **[§ Verification](#verification) 1-4**, with the real agent binaries.
+
 ## Open questions
 
 - **Q1 (for the operator):** approve this design before implementation.
+  _Answered 2026-10-27_: the operator asked for the shim to be implemented
+  following the measured per-agent strategy, without M1′ (Credential-Switching.md
+  Q1 stays open) and without Amp.
 - **Q2:** where the shim runs inside the sandbox profiles that make the
   agent's home read-only to anything but the agent (the session home is
   writable by the agent's user today, so the shim as the same user can write
   it).
+- **Q3:** how long a `switch_not_adopted` version stays substituted. Phase 1
+  keeps it for the proxy process's lifetime (in memory); a persisted mark
+  until the version is measured again would survive restarts.
+- **Q4:** OpenCode's placeholder in `auth.json` rather than
+  `OPENCODE_AUTH_CONTENT` for remote-mode launches that have a shim
+  (Phase 2), or OpenCode stays M6 in remote mode.
+- **Q5:** whether a switch made before a request is sent (Q94's
+  `known_limited`, Q95's unhealthy account) should order the shim too and
+  answer that request with the retryable error, as on the fault path, or
+  substitute it and leave the login to the next fault.

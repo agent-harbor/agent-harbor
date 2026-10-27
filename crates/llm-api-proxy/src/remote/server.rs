@@ -618,6 +618,7 @@ impl RemoteProxyServer {
             book: Arc::default(),
             sessions: capture_sessions.clone(),
             selection_turn: tokio::sync::Mutex::new(()),
+            coordinator: super::switch_coordinator::SwitchCoordinator::default(),
         });
         // Account health (decision Q95) is kept in the store's health file,
         // restored here so an unhealthy mark survives a restart, and read by
@@ -680,6 +681,27 @@ impl RemoteProxyServer {
         check: Arc<dyn ah_credentials::account_health::SecondChannelCheck>,
     ) -> bool {
         self.shared.accounts.book.health().set_second_channel(check)
+    }
+
+    /// Attach the credential shim of the capture session its endpoint names
+    /// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`): from then on
+    /// a switch of that session reaches its agent through the agent's own
+    /// login where the agent's measured strategy allows (M1), and by
+    /// substitution otherwise. The transport that carries the channel (the
+    /// device relay) attaches it once the shim connected and detaches it
+    /// when the channel closes. Returns whether an earlier channel of the
+    /// session was replaced.
+    pub fn attach_credential_shim(
+        &self,
+        channel: ah_credentials::switch_shim::SharedShimChannel,
+    ) -> bool {
+        self.shared.accounts.coordinator.attach(channel)
+    }
+
+    /// Detach the credential shim of `capture_session_id`; its switches are
+    /// substituted again. Returns whether one was attached.
+    pub fn detach_credential_shim(&self, capture_session_id: &str) -> bool {
+        self.shared.accounts.coordinator.detach(capture_session_id)
     }
 
     /// Hand every CA the listener serves to `sink`: the current one now, and

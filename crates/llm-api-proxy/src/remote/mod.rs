@@ -44,6 +44,7 @@ pub mod selection;
 pub mod server;
 pub mod server_verifier;
 pub mod state;
+pub(crate) mod switch_coordinator;
 
 pub use auth::{
     AuthenticatedDevice, DeviceIdentity, DeviceToken, DeviceTokenVerifier, StaticTokenVerifier,
