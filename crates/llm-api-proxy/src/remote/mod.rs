@@ -53,9 +53,9 @@ pub use capture::{
 };
 pub use custody::{CustodyTracker, RegistrationCustody, mark_store};
 pub use injection::{
-    AccountSelection, CredentialAudience, InjectionError, ROTATING_CREDENTIAL_UNSUPPORTED,
-    RegistryCredentialSource, SelectedCredential, SelectionRequest, UpstreamCredential,
-    UpstreamCredentialSource,
+    AccountSelection, CredentialAudience, HELD_CREDENTIAL_MISSING, InjectionError,
+    ROTATING_CREDENTIAL_UNSUPPORTED, RegistryCredentialSource, SelectedCredential,
+    SelectionRequest, UpstreamCredential, UpstreamCredentialSource,
 };
 pub use selection::{LimitBook, SelectionReason, SelectionSettings};
 pub use server::{RemoteProxyConfig, RemoteProxyError, RemoteProxyServer, RouteOverride};

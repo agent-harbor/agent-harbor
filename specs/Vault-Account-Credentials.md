@@ -10,8 +10,12 @@
 > claims, handover and adoption on credentials with their journals and the
 > claim's compare-and-set (Q92, Q72), minting in an existing account (Q85,
 > without the daemon's unattended trigger), retire and remove at both levels
-> (Q89) and `merge` (Q82 rule 5); limits per account (Q86) and the rest of the
-> migration (Q91) are phase 3. It revises the approved
+> (Q89) and `merge` (Q82 rule 5). Phase 3 is implemented (2026-10-27): limits
+> and selection per account (Q86, with the limit view of the custodian's
+> unattended sync, Q75), the rest of the migration (Q91, verified end to end),
+> the holder's rows of Q76 (`secret_missing`, the proxy's refusals), and the
+> phase 2 leftovers listed in
+> [§ Implementation notes (phase 3)](#implementation-notes-phase-3). It revises the approved
 > [Vault-Account-Registry.md](Vault-Account-Registry.md) (approved 2026-10-26,
 > commit `bd53ba150`) with the operator's refinement that an **account** and
 > the **credentials minted in it** are different things. Decisions Q81-Q92
@@ -738,3 +742,62 @@ text, not a new decision:
    stays on a device that holds one of its credentials (its key file is not
    moved, Q82 rule 5), is listed under the target, and keeps launching under
    the old name; the target's alias is added on every other device.
+
+## Implementation notes (phase 3)
+
+Recorded for review, 2026-10-27; each is an interpretation of the approved
+text, not a new decision:
+
+1. **Two credentials of one account on one device** stay unsupported in this
+   release (implementation note 1 of phase 2 stands): a key file is at the
+   account's key path, one per account and device. The refusals are clean:
+   a handover of a credential to a device that holds another credential of
+   the account is not taken (the handover object stays, nothing is
+   overwritten, and the pull names `remove` of one of the two; it was
+   discarded as stale before, which lost the handover), and a device does
+   not hand its own credential over to a custodian it knows to hold one of
+   the account (`push --include-rotating` notes it). Per-credential key paths
+   (`keys/<name>/<agent>.<id>.json`) remain to be done.
+2. **The push side of custody reads the vault first.** Before this phase a
+   live login of an account the proxy's registration lists as held failed
+   every push (`credential_held_by_llm_proxy`), which made a workstation's
+   own credential of such an account (VAR-AREQ2) impossible to record and a
+   copy impossible to retire through the push. Now a login the vault's
+   account of its name records as a copy of another device's credential is
+   retired by the push's publish, and a login that is this device's own
+   credential (recorded, or a sign-in of the account's claimed identity whose
+   refresh token the account does not record) is recorded; neither fails
+   the push, and neither is handed over. A login the vault does not decide
+   on keeps the refusal.
+3. **Migration step 7** (`ah credentials pull`, or the daemon's background
+   sync): a pull retires the copies and keeps the workstation's own sign-in,
+   which the next push or sync records as a further credential of the
+   account (a pull never uploads). The end-to-end test runs `pull` and then
+   `sync` on each workstation.
+4. **`secret_missing`** is the holder's status of a credential the vault
+   records as held there whose key file is gone, written by its next push or
+   sync (also the custodian's unattended sync), unless a handover or intake
+   journal explains the missing file. A holder record lost with a restored
+   backup of the registry is rewritten from the vault entry on the custodian
+   when the vault records the credential as held and served there (Q76's
+   last row), with a warning. A re-publish keeps what a credential serves.
+5. **The proxy reads the view of the vault at every connection** (Q76): it
+   serves a login only when the store's view records its credential as held
+   here, held (not handed over), active, of the account's identity and
+   `serves = "llm-proxy"`; otherwise it refuses with
+   `remote_proxy_rotating_credential_unsupported` (held elsewhere, handed
+   over, `serves = "device"`) or `remote_proxy_account_inactive` (retired,
+   removed, `account_identity_mismatch`, a handover journal explaining a
+   missing key file), and with `remote_proxy_held_credential_missing` when
+   the login is held here and its key file is gone. An account merged into
+   another is served under its old name. The registration reports held only
+   the logins the view lets it serve.
+6. **Re-authentication** (`reauth`, or `mint` of the credential held here)
+   records the new token family: the registry's credential table carries the
+   new `family_sha256`, `minted_at` and identity until the next publish
+   writes them into the credential entry; the merge keeps the holder's later
+   `minted_at` with its family (an exception to "fixed when recorded" that
+   Q85's "Re-authentication" requires). `minted_by` is kept.
+7. **A handover handed back** to its originator, or on to another device,
+   before the originator saw the target hold it, ends the originator's
+   handover journal (it waited for ever and kept the retired copy).

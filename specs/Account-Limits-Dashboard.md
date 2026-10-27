@@ -404,7 +404,12 @@ What exists today, verified on `agents` @ `c7326da697`:
   can have several credentials, one per device that uses it; observations
   through any of them are recorded under the account's `account_id`, and a
   device and the proxy also report their live sessions per account as a `load`
-  observation, so selection counts the account's load on every device.
+  observation, so selection counts the account's load on every device. ✓ The
+  proxy's reports are implemented (2026-10-27) as window rows of kind `other`
+  and scope `load/<reporter>`, which no surface renders as a window and no
+  limit rule reads
+  ([Vault-Account-Credentials-Operations.md § Implementation (phase 3)](Vault-Account-Credentials-Operations.md#implementation-phase-3));
+  a workstation's own reports are not yet.
 - **Limit provider**: whoever enforces the limit, derived from the agent and
   the credential shape. Examples: `anthropic` (Claude subscription),
   `anthropic-api`, `openai-chatgpt`, `openai-api`, `google-code-assist`,

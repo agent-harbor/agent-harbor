@@ -21,7 +21,7 @@ use ah_credentials::held::{
     NEEDS_LOGIN, REFRESH_UNAVAILABLE, REUSE_DETECTED, is_held_by, this_host_device_id,
 };
 use ah_credentials::{AccountStatus, CredentialsConfig};
-use ah_rest_api_contract::{LlmProxyHeldAccount, LlmProxyHeldState};
+use ah_rest_api_contract::{LlmProxyCustodianHealth, LlmProxyHeldAccount, LlmProxyHeldState};
 use chrono::{DateTime, Utc};
 
 /// The custody fields of a registration (`vault_device`,
@@ -34,6 +34,9 @@ pub struct RegistrationCustody {
     pub vault_fingerprint: Option<String>,
     /// The rotating logins held here, sorted by agent and account.
     pub held_accounts: Vec<LlmProxyHeldAccount>,
+    /// The health of the custodian's unattended sync and of the limit view
+    /// (decisions Q75, Q86), from the store's files.
+    pub custodian: Option<LlmProxyCustodianHealth>,
 }
 
 /// Mark the store `config` names as served by this proxy, when it belongs to
@@ -59,6 +62,26 @@ pub async fn mark_store(config: &CredentialsConfig) -> Option<String> {
             );
             None
         }
+    }
+}
+
+/// What the store `dir` says about the custodian's unattended sync and the
+/// limit view at `now` (decisions Q75 and Q86): the files the sync leaves,
+/// read and never written here.
+pub fn custodian_health(dir: &std::path::Path, now: DateTime<Utc>) -> LlmProxyCustodianHealth {
+    use ah_credentials::account_limits::view::LimitViewState;
+    let health = ah_credentials::account_limits::view::custodian_health(dir, now);
+    LlmProxyCustodianHealth {
+        limit_view: match health.limit_view {
+            LimitViewState::Fresh => "fresh",
+            LimitViewState::Stale => "stale",
+            LimitViewState::Missing => "missing",
+        }
+        .to_string(),
+        limit_view_written_at: health.limit_view_written_at,
+        limit_view_note: health.limit_view_note,
+        custodian_sync: health.custodian_sync,
+        custodian_sync_succeeded_at: health.custodian_sync_succeeded_at,
     }
 }
 
@@ -115,6 +138,11 @@ impl CustodyTracker {
             if account.status == AccountStatus::Retired || !is_held_by(account, Some(&device)) {
                 continue;
             }
+            // A login the store's view of the vault keeps this host from
+            // serving (Q76) is not reported as held here.
+            if super::injection::vault_view_refusal(account, Some(&device)).is_some() {
+                continue;
+            }
             let Some(holder) = &account.holder else {
                 continue;
             };
@@ -144,6 +172,7 @@ impl CustodyTracker {
             vault_device: Some(device),
             vault_fingerprint,
             held_accounts,
+            custodian: config.storage_dir().ok().map(|dir| custodian_health(&dir, now)),
         }
     }
 }

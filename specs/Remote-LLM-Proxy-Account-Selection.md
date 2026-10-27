@@ -61,13 +61,18 @@ the explanation only when nothing but known-not-entitled accounts remain. A host
 
 Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
 
-> ☐ **Approved 2026-10-27, not yet implemented** (Q86 of
-> [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#selection-and-limits-per-account-q86)):
-> when an account has credentials on several devices, the limit book also
-> reads the merged limits of the other devices (the custodian's sync writes
-> them for the proxy), live load counts the sessions every device reports for
-> the account, and switching and wait-out never treat another credential of
-> the same account as an alternate. Affinity stays to the account.
+> ✓ **Approved and implemented 2026-10-27** (Q86 of
+> [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#selection-and-limits-per-account-q86),
+> [§ Implementation (phase 3)](Vault-Account-Credentials-Operations.md#implementation-phase-3)):
+> when an account has credentials on several devices, selection also reads
+> the merged limits of the other devices (the limit view the custodian's sync
+> writes for the proxy: a limited window with a future reset excludes the
+> account in selection, in the switch's alternates and in the wait-out's
+> earliest release), live load counts the sessions every device reports for
+> the account (while the view is fresh), and switching and wait-out never
+> treat another credential of the same account as an alternate: the
+> candidates are accounts. Affinity stays to the account. Not yet: a
+> workstation's own `load` reports.
 
 In order; the first that applies wins:
 

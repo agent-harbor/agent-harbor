@@ -12480,6 +12480,11 @@ impl AgentStartArgs {
     ) -> anyhow::Result<()> {
         self.launch_affinity.live_session_counts =
             launch_affinity.live_session_counts(session_record).await;
+        // Decision Q86: the per-account cap and the live load count the
+        // account's sessions on every device.
+        launch_affinity
+            .add_other_devices_load(&mut self.launch_affinity.live_session_counts, self.agent)
+            .await;
         self.launch_affinity.limit_snapshots =
             std::sync::Arc::new(launch_affinity.limit_snapshots().await);
         let Some(record) = session_record else {

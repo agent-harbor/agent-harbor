@@ -1410,3 +1410,212 @@ async fn concurrent_requests_do_not_hammer_limited_accounts() {
         "the switch before sending is logged",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Limits and load shared across devices (decision Q86)
+// ---------------------------------------------------------------------------
+
+/// Write the limit view the custodian's sync leaves in the store: written
+/// `written_ago` before now, with `windows` and `load`.
+fn write_view(
+    setup: &ProxySetup,
+    written_ago: chrono::Duration,
+    windows: Vec<serde_json::Value>,
+    load: Vec<serde_json::Value>,
+) {
+    let view = serde_json::json!({
+        "format": "ah-account-limits-view/v1",
+        "written_at": (chrono::Utc::now() - written_ago).to_rfc3339(),
+        "windows": windows,
+        "load": load,
+    });
+    std::fs::write(
+        setup.credentials_dir.join("account-limits-view.json"),
+        serde_json::to_vec_pretty(&view).expect("view"),
+    )
+    .expect("write the limit view");
+}
+
+/// A `load` report of `sessions` live sessions of `account` by `reporter`,
+/// reported `ago` before now.
+fn load_report(
+    account: &str,
+    reporter: &str,
+    sessions: u32,
+    ago: chrono::Duration,
+) -> serde_json::Value {
+    serde_json::json!({
+        "account_id": format!("claude:{account}"),
+        "reporter": reporter,
+        "device_id": reporter,
+        "sessions": sessions,
+        "reported_at_ms": (chrono::Utc::now() - ago).timestamp_millis(),
+    })
+}
+
+/// A window of `account` the view shows limited until `reset_in` from now.
+fn limited_window(account: &str, reset_in: chrono::Duration) -> serde_json::Value {
+    let now = chrono::Utc::now();
+    serde_json::json!({
+        "account_id": format!("claude:{account}"),
+        "window_kind": "rolling_5h",
+        "scope": "",
+        "status": "limited",
+        "used_percent": 100.0,
+        "reset_at_ms": (now + reset_in).timestamp_millis(),
+        "observed_at_ms": (now - chrono::Duration::minutes(1)).timestamp_millis(),
+        "device_id": "laptop-a",
+    })
+}
+
+/// Decision Q86 on the custodian's proxy, which reads the limit view the
+/// custodian's sync writes (and never opens the vault):
+///
+/// - **load counts every device**: two sessions laptop A runs on `alpha`
+///   with its own credential count against `max-concurrent-per-account = 2`,
+///   so new sessions go to `beta`; the proxy's own reports in the view are
+///   ignored in favour of its live count;
+/// - **a report older than 30 minutes counts zero**;
+/// - **a stale view** (older than 15 minutes) contributes no load;
+/// - **a limit any device met excludes the account** while its reset is to
+///   come, however old the view is, for new sessions and for the runtime
+///   switch, which never moves to it (the switch's alternates are ranked by
+///   the same selection; `account_limited_until` is unit-tested); once the
+///   reset passed, it is selected again;
+/// - no view: the proxy selects on its own book and load.
+#[tokio::test]
+async fn the_limit_view_shares_limits_and_load_across_devices() {
+    let mut log = TestLog::new("the_limit_view_shares_limits_and_load_across_devices");
+    let work = tempfile::tempdir().expect("tempdir");
+    let provider = ProviderSim::start(work.path()).await;
+    let setup = setup_with(
+        work.path(),
+        &provider,
+        &["alpha", "beta"],
+        "[credentials.selection]\nmax-concurrent-per-account = 2\n",
+    )
+    .await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let mut counter = 0;
+    let mut next = |log: &mut TestLog| {
+        counter += 1;
+        let id = format!("view-{counter}");
+        log.line(format!("open {id}"));
+        id
+    };
+    let minutes = chrono::Duration::minutes;
+
+    // A fresh view: laptop A runs two sessions on alpha; the proxy's own
+    // (stale, in the view) report of five sessions on beta is ignored.
+    write_view(
+        &setup,
+        minutes(1),
+        Vec::new(),
+        vec![
+            load_report("alpha", "laptop-a", 2, minutes(2)),
+            load_report("beta", "proxy", 5, minutes(2)),
+        ],
+    );
+    let mut chosen = Vec::new();
+    for _ in 0..2 {
+        let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+        log.line(format!(
+            "{} {} {}",
+            answer.status,
+            answer.account(),
+            answer.reason()
+        ));
+        chosen.push((answer.account(), answer.reason()));
+    }
+    log.check(
+        chosen.iter().all(|(account, reason)| account == "beta" && reason == "policy"),
+        format!("alpha is at the cap with A's two sessions; beta takes both: {chosen:?}"),
+    );
+
+    // A's report is 31 minutes old: it counts zero, and alpha (no live
+    // session here) is chosen over beta (two live sessions here).
+    write_view(
+        &setup,
+        minutes(1),
+        Vec::new(),
+        vec![load_report("alpha", "laptop-a", 2, minutes(31))],
+    );
+    let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+    log.check(
+        answer.account() == "alpha",
+        format!(
+            "an expired report counts zero: {} {}",
+            answer.account(),
+            answer.reason()
+        ),
+    );
+
+    // A stale view (20 minutes old) contributes no load: A's fresh report of
+    // eight sessions on beta does not move the choice to alpha's side.
+    write_view(
+        &setup,
+        minutes(20),
+        Vec::new(),
+        vec![load_report("beta", "laptop-a", 8, minutes(1))],
+    );
+    let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+    log.check(
+        answer.account() == "alpha" && answer.reason() == "policy",
+        format!(
+            "alpha (one live session) and beta (two) are ranked on the proxy's own load: {} {}",
+            answer.account(),
+            answer.reason()
+        ),
+    );
+
+    // A limit laptop A met on alpha, in a week-old view: alpha is excluded
+    // while its reset is to come, whatever its load.
+    write_view(
+        &setup,
+        chrono::Duration::days(7),
+        vec![limited_window("alpha", minutes(30))],
+        Vec::new(),
+    );
+    for _ in 0..3 {
+        let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+        log.check(
+            answer.account() == "beta",
+            format!(
+                "a limited account is not selected: {} {}",
+                answer.account(),
+                answer.reason()
+            ),
+        );
+    }
+
+    // Its reset passed: alpha is selected again.
+    write_view(
+        &setup,
+        chrono::Duration::days(7),
+        vec![limited_window("alpha", minutes(-1))],
+        Vec::new(),
+    );
+    let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+    log.check(
+        answer.account() == "alpha",
+        format!(
+            "after the reset alpha is selected again: {} {}",
+            answer.account(),
+            answer.reason()
+        ),
+    );
+
+    // No view: the proxy's own book and load decide (alpha has fewer live
+    // sessions than beta; both are at the cap).
+    std::fs::remove_file(setup.credentials_dir.join("account-limits-view.json")).expect("remove");
+    let answer = open(&proxy, &ca_pem, session(&next(&mut log))).await;
+    log.check(
+        answer.status == 201 && answer.account() == "alpha",
+        format!(
+            "without a view, the proxy's own load: {} {}",
+            answer.account(),
+            answer.reason()
+        ),
+    );
+}

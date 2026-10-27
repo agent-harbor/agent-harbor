@@ -146,6 +146,61 @@ impl LaunchAccountAffinity {
         counts
     }
 
+    /// Add to `counts` (this device's live sessions per account name of
+    /// `agent`) the sessions other devices report for the same accounts
+    /// (`specs/Vault-Account-Credentials-Operations.md` § Selection and limits
+    /// per account, decision Q86): the latest current `load` report of each
+    /// other reporter in the account limits store, which the AL16 sync keeps
+    /// (the remote proxy reports its capture sessions there). This device's
+    /// own reports are left out: its count is live. Nothing is added without
+    /// a database, or when the read fails (logged); load never refuses.
+    pub async fn add_other_devices_load(
+        &self,
+        counts: &mut LiveSessionCounts,
+        agent: AgentSoftware,
+    ) {
+        let Some(db) = self.db.as_ref() else {
+            return;
+        };
+        let store = ah_local_db::AccountLimitStore::new(db.pool());
+        let rows = match store.latest_windows(ah_local_db::DEFAULT_TENANT_ID, None).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                warn!("Could not read other devices' load for account selection: {error}");
+                return;
+            }
+        };
+        let own = crate::daemon::account_limits_import::daemon_device_id().ok();
+        let reports: Vec<ah_account_limits::LoadReport> = rows
+            .iter()
+            .filter_map(|row| {
+                ah_account_limits::LoadReport::of_row(
+                    &row.values.account_id,
+                    row.values.window_kind.as_str(),
+                    &row.values.scope,
+                    row.values.used,
+                    row.values.observed_at_ms,
+                    &row.values.device_id,
+                )
+            })
+            .collect();
+        let load = ah_account_limits::other_devices_load(
+            &reports,
+            |report| own.as_deref().is_some_and(|own| report.reporter == own),
+            chrono::Utc::now().timestamp_millis(),
+        );
+        let prefix = format!("{}:", agent.cli_arg());
+        for (account_id, sessions) in load {
+            if let Some(name) = account_id.strip_prefix(&prefix) {
+                *counts.entry(name.to_string()).or_insert(0) += sessions;
+            }
+        }
+        debug!(
+            ?counts,
+            "Live per-account session counts with other devices' load"
+        );
+    }
+
     /// The accounts' usage windows: the latest rows of the account limits
     /// store in the daemon database (`specs/Account-Limits-Dashboard.md`,
     /// milestone AL9), which launch-time selection scores. Empty without a
