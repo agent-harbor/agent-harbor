@@ -1,0 +1,51 @@
+#+TITLE: GuiAssert writes its capture tools' output, window titles included, under the state directory
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor, SDS15 review (the capture building blocks, =crates/ah-screen-activity=; GuiAssert 0.1.0 as pinned by =flake.lock=, contract =guiassert-desktop/1=)
+  :area: GuiAssert's Linux capture backends (=runTool= in =backends/capture/linux_common.nim=); consumed through =crates/ah-desktop-guiassert= and =ah_screen_activity::guiassert_source=
+  :owner: GuiAssert; this record is the consumer's, until it is filed in GuiAssert's own ledger
+  :END:
+
+* Observed
+
+  An =strace -f= of the SDS15 exclusion tests (=test_exclusions_remove_password_and_private_window=,
+  =test_change_and_window_detection_see_only_redacted_frames=) shows every
+  file the run creates. The raw frames are where Agent Harbor puts them:
+  =screenshot --out= writes its partial file beside the output path, and
+  Tesseract's and ffmpeg's scratch follow =TMPDIR=, so both stay in the
+  memory-backed staging directory (=/dev/shm/ah-capture-*= in the test).
+  But every helper a Linux capture backend runs (=x11_probe list=,
+  =x11_probe grab=; =swaymsg -t get_tree= and =grim= on wlroots) has its
+  standard output and error collected in files under
+  =<state-dir>/<backend>/run-<pid>-<ms>/{stdout,stderr}= (109 such runs in
+  the two tests), removed when the helper exits. =x11_probe list= is the
+  window list: every window's id, class, title and bounds, including the
+  titles of private browser windows and deny-listed applications that the
+  building blocks exclude.
+
+  The state directory is GuiAssert's session registry, and is wherever its
+  user puts it: Agent Harbor's default is
+  =$TMPDIR/ah-desktop-session-metadata/guiassert=, which on this host is on
+  ZFS. So excluded windows' titles are written to disk (mode 0600, in a 0700
+  directory, for the lifetime of one helper run) before Agent Harbor sees
+  them. No pixel is written there: the grab itself goes to =--out=.
+
+* Expected
+
+  [[file:../specs/Screen-Activity-Archive.md][Screen-Activity-Archive.md]] § "Capture building blocks as implemented
+  (SDS15)" and SAA-AREQ5: excluded content never leaves the building block,
+  which includes being written to disk on its way in. A consumer that
+  stages everything GuiAssert writes in memory (=TMPDIR=, the =--out= path)
+  should not also need its long-lived state directory on tmpfs.
+
+* Proposed
+
+  Collect helper output through pipes (as =stdout= and =stderr= of the child,
+  read by the parent) instead of files, or create the per-run directory under
+  =TMPDIR= rather than the state directory. Until then Agent Harbor documents
+  the exposure (spec § above, "Residual risks") and a host that must not
+  write window titles to disk can point =AH_GUIASSERT_STATE_DIR= at a
+  directory on tmpfs.
