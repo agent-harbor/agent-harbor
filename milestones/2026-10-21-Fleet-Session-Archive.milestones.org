@@ -3976,7 +3976,7 @@ not pick an option, so this choice awaits operator confirmation):
 
 ** FSA5: Server: full-content session index and session search
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA3 FSA4
 :complexity: large
 :END:
