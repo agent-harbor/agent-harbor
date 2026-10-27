@@ -1668,7 +1668,10 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
         ));
     }
     for role in launch_credential_roles(agent.cli_arg()) {
-        for var in role.vars {
+        // Claude Code's goes to `ANTHROPIC_AUTH_TOKEN`, so an interactive
+        // launch does not stop at "Do you want to use this API key?"
+        // (`CredentialRole::placeholder_vars`).
+        for var in role.placeholder_vars() {
             overrides.push((var, Some(PROXY_PLACEHOLDER_API_KEY)));
         }
     }
@@ -2016,15 +2019,17 @@ mod tests {
                 "{name} is removed from the agent environment"
             );
         }
-        // The last word on ANTHROPIC_API_KEY is the placeholder.
+        // The last word on ANTHROPIC_AUTH_TOKEN is the placeholder: in
+        // ANTHROPIC_API_KEY an interactive Claude Code would stop at "Do you
+        // want to use this API key?" (FC4 UXFIX, HL15).
         let last = overrides
             .iter()
             .rev()
-            .find(|(name, _)| *name == "ANTHROPIC_API_KEY")
-            .expect("ANTHROPIC_API_KEY");
+            .find(|(name, _)| *name == "ANTHROPIC_AUTH_TOKEN")
+            .expect("ANTHROPIC_AUTH_TOKEN");
         assert_eq!(last.1, Some(PROXY_PLACEHOLDER_API_KEY));
         // Claude's other credential forms stay removed.
-        for name in ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] {
+        for name in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
             let last = overrides.iter().rev().find(|(n, _)| *n == name).expect(name);
             assert_eq!(last.1, None, "{name} stays removed");
         }

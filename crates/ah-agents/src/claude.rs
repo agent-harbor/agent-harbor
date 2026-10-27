@@ -212,6 +212,19 @@ async fn materialize_macos_keychain_credentials(session_home: &Path) -> AgentRes
     Ok(true)
 }
 
+/// How Claude Code records an approved `ANTHROPIC_API_KEY` in
+/// `customApiKeyResponses.approved`: the trimmed key's last 20 characters
+/// (`e.trim().slice(-20)`, Claude Code 2.1.300). An approval holding the whole
+/// key matches only keys of at most 20 characters. `None` for a blank key.
+fn claude_api_key_approval(key: &str) -> Option<String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let skip = key.chars().count().saturating_sub(20);
+    Some(key.chars().skip(skip).collect())
+}
+
 fn launch_env_value(config: &AgentLaunchConfig, key: &str) -> Option<String> {
     config
         .env_vars
@@ -654,7 +667,12 @@ impl ClaudeAgent {
     /// Set up Claude Code configuration to skip onboarding screens
     /// This creates a comprehensive .claude.json configuration file based on
     /// scripts/manual-test-agent-start.py _create_claude_config function
-    async fn setup_onboarding_skip(&self, home_dir: &Path, repo_dir: &Path) -> AgentResult<()> {
+    async fn setup_onboarding_skip(
+        &self,
+        home_dir: &Path,
+        repo_dir: &Path,
+        api_key: Option<&str>,
+    ) -> AgentResult<()> {
         use std::time::SystemTime;
 
         debug!("Setting up Claude onboarding skip configuration");
@@ -689,13 +707,12 @@ impl ClaudeAgent {
         // dialog still appears. See `claude_project_key`.
         let project_key = claude_project_key(repo_dir);
 
-        // Include the actual API key in the approved list so Claude Code
-        // doesn't show the "Do you want to use this API key?" dialog.
-        let config_api_key_approved: Vec<String> = std::env::var("ANTHROPIC_API_KEY")
-            .ok()
-            .filter(|k| !k.is_empty())
-            .map(|k| vec![k])
-            .unwrap_or_default();
+        // Approve the launch's API key so Claude Code doesn't show the "Do you
+        // want to use this API key?" dialog. This home is AH-owned (isolated
+        // launches only), and the approval is recorded the way Claude Code
+        // records it itself (`claude_api_key_approval`).
+        let config_api_key_approved: Vec<String> =
+            api_key.and_then(claude_api_key_approval).into_iter().collect();
 
         // Create comprehensive configuration matching manual-test-agent-start.py
         let config = serde_json::json!({
@@ -962,7 +979,16 @@ impl AgentExecutor for ClaudeAgent {
                 "Creating Claude configuration to skip onboarding in {:?}",
                 config.home_dir
             );
-            self.setup_onboarding_skip(&config.home_dir, &config.working_dir).await?;
+            // The key the launch hands Claude Code as `ANTHROPIC_API_KEY`: a
+            // configured one (applied at the command boundary below), else
+            // one in the launch or inherited environment. A placeholder goes
+            // to `ANTHROPIC_AUTH_TOKEN` instead, which needs no approval.
+            let api_key = match config.credential() {
+                crate::llm_credentials::AgentCredential::Configured(key) => Some(key),
+                _ => launch_env_value(&config, "ANTHROPIC_API_KEY"),
+            };
+            self.setup_onboarding_skip(&config.home_dir, &config.working_dir, api_key.as_deref())
+                .await?;
         }
 
         // If a snapshot hook is requested, give Claude a PostToolUse hook that
@@ -2775,7 +2801,6 @@ mod tests {
             .prepare_launch(
                 AgentLaunchConfig::new(temp_home.path())
                     .working_dir(temp_work.path())
-                    .api_key("test-key")
                     .copy_credentials(false)
                     .interactive(false)
                     .prompt("test"),
@@ -2784,15 +2809,60 @@ mod tests {
             .unwrap();
 
         let config = tokio::fs::read_to_string(&config_path).await.unwrap();
-        assert!(
-            config.contains("sk-ant-api03-review-secret-from-env"),
-            "test must exercise the API key persistence path"
+        let parsed: serde_json::Value = serde_json::from_str(&config).unwrap();
+        assert_eq!(
+            parsed["customApiKeyResponses"]["approved"],
+            serde_json::json!(["view-secret-from-env"]),
+            "test must exercise the API key persistence path: the approval is the \
+             key's last 20 characters, as Claude Code records it"
         );
         assert_eq!(
             mode_bits(&config_path),
             0o600,
             ".claude.json can contain ANTHROPIC_API_KEY and must be owner-only"
         );
+    }
+
+    /// FC4 UXFIX (HL15): an isolated launch's AH-owned `.claude.json`
+    /// approves the configured `ANTHROPIC_API_KEY` the way Claude Code records
+    /// an approval (the last 20 characters), or the interactive TUI stops at
+    /// "Do you want to use this API key?" for any key longer than 20.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn isolated_launch_approves_the_configured_api_key_as_claude_records_it() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let _api_key_guard = EnvVarGuard::remove("ANTHROPIC_API_KEY");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let key = "sk-ant-api03-uxfix-configured-key-0123456789";
+        agent
+            .prepare_launch(
+                AgentLaunchConfig::new(temp_home.path())
+                    .working_dir(temp_work.path())
+                    .api_key(key)
+                    .copy_credentials(false)
+                    .interactive(true),
+            )
+            .await
+            .unwrap();
+        let config: serde_json::Value = serde_json::from_str(
+            &tokio::fs::read_to_string(temp_home.path().join(".claude.json")).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            config["customApiKeyResponses"]["approved"],
+            serde_json::json!([&key[key.len() - 20..]])
+        );
+        assert_eq!(
+            claude_api_key_approval("  short-key \n").as_deref(),
+            Some("short-key")
+        );
+        assert_eq!(claude_api_key_approval("   "), None);
     }
 
     /// Regression: the stdin wrapper should delete the temporary prompt file

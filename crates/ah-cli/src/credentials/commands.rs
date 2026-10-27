@@ -4059,8 +4059,9 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
                     }
                 );
                 let legacy = legacy_key_present(config, acct);
+                let on_disk = with_secrets_on_disk(config, acct);
                 for credential in ah_credentials::vault_account::credential_list_entries(
-                    acct,
+                    &on_disk,
                     this_device.as_deref(),
                     legacy,
                 ) {
@@ -4072,6 +4073,30 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
     }
 
     Ok(())
+}
+
+/// `account` as listed: a credential whose secret file is no longer in the
+/// store (deleted by hand, lost with a restored backup) has no secret here,
+/// whatever its recorded `key_path` says (Q76: `secret missing`).
+fn with_secrets_on_disk(
+    config: &CredentialsConfig,
+    account: &ah_credentials::Account,
+) -> ah_credentials::Account {
+    let mut listed = account.clone();
+    let Ok(dir) = config.storage_dir() else {
+        return listed;
+    };
+    for credential in &mut listed.credentials {
+        let gone = credential.key_path.as_deref().is_some_and(|path| {
+            let path = std::path::Path::new(path);
+            let encrypted = path.with_extension("enc");
+            !dir.join(path).is_file() && !dir.join(encrypted).is_file()
+        });
+        if gone {
+            credential.key_path = None;
+        }
+    }
+    listed
 }
 
 /// Whether the login a registry entry stores before the vault recorded it
@@ -4095,7 +4120,7 @@ fn list_account_json(
     let mut value = serde_json::to_value(account)?;
     let fields = ah_credentials::vault_account::AccountListFields::of(account);
     let credentials = ah_credentials::vault_account::credential_list_entries(
-        account,
+        &with_secrets_on_disk(config, account),
         this_device,
         legacy_key_present(config, account),
     );
@@ -4318,6 +4343,76 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
     Ok(())
 }
 
+/// The registry account `reauth` or `verify` (`verb`) acts on for
+/// `identifier`: an account name or alias, `<agent>:<name>`, or a credential
+/// selector `[<agent>:]<name>/<credential>` (decision Q89 of
+/// `specs/Vault-Account-Credentials-Operations.md`; the label or id of one
+/// credential of the account). Both act on a credential on its holder: a
+/// credential whose secret is not on this device is refused, naming its
+/// holder.
+pub(crate) async fn account_for_credential_command(
+    config: &CredentialsConfig,
+    registry: &AccountRegistry,
+    identifier: &str,
+    verb: &str,
+) -> Result<ah_credentials::Account> {
+    use ah_credentials::vault_account::Selector;
+    let not_found = || anyhow::anyhow!("Account '{}' not found", identifier);
+    let Ok(selector) = Selector::parse(identifier) else {
+        return registry.find_account(identifier).await.ok_or_else(not_found);
+    };
+    if selector.agent.is_none() && selector.credential.is_none() {
+        return registry.find_account(identifier).await.ok_or_else(not_found);
+    }
+    let accounts: Vec<ah_credentials::Account> = registry
+        .all_accounts()
+        .await
+        .into_iter()
+        .filter(|account| selector.matches_account(account))
+        .collect();
+    let Some(wanted) = selector.credential.as_deref() else {
+        return match accounts.as_slice() {
+            [account] => Ok(account.clone()),
+            [] => Err(not_found()),
+            _ => anyhow::bail!(
+                "`{identifier}` names {} accounts; name the agent (`<agent>:<name>`)",
+                accounts.len()
+            ),
+        };
+    };
+    let this_device = ah_credentials::held::this_host_device_id(config);
+    let mut held_elsewhere = Vec::new();
+    for account in &accounts {
+        for credential in account
+            .credentials
+            .iter()
+            .filter(|credential| credential.label == wanted || credential.id == wanted)
+        {
+            if credential.secret_here() {
+                return Ok(account.clone());
+            }
+            if let Some(holder) = credential
+                .holder
+                .as_ref()
+                .filter(|holder| Some(holder.device.as_str()) != this_device.as_deref())
+            {
+                held_elsewhere.push(holder.device_name.clone().unwrap_or(holder.device.clone()));
+            }
+        }
+    }
+    if !held_elsewhere.is_empty() {
+        anyhow::bail!(
+            "`ah credentials {verb} {identifier}` acts on a credential on its holder, and that \
+             credential is held by {}: run it there",
+            held_elsewhere.join(", ")
+        );
+    }
+    anyhow::bail!(
+        "no credential of this device matches `{identifier}` (`ah credentials list` shows each \
+         account's credentials by label)"
+    )
+}
+
 async fn verify_account(
     config: &CredentialsConfig,
     identifier: &str,
@@ -4330,10 +4425,8 @@ async fn verify_account(
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
 
-    let mut account = registry
-        .find_account(identifier)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
+    let mut account =
+        account_for_credential_command(config, &registry, identifier, "verify").await?;
 
     if method == ReauthMethod::Web {
         crate::credentials::web_reauth::build_web_acquisition_options(
@@ -4421,10 +4514,7 @@ async fn reauth_account(
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
 
-    let existing = registry
-        .find_account(identifier)
-        .await
-        .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
+    let existing = account_for_credential_command(config, &registry, identifier, "reauth").await?;
 
     let web_options = match method {
         ReauthMethod::Native => None,
@@ -4543,6 +4633,17 @@ async fn reauth_account(
         .await?;
     registry.add_account(updated.clone()).await?;
     registry.save().await?;
+    // The credential keeps its id and label; its new token family is recorded
+    // by the next publish (Q85, "Re-authentication").
+    if let Ok(payload) = read_account_credentials(config, &updated, passphrase).await {
+        crate::credentials::vault_accounts::record_new_family_here(
+            config,
+            &updated.name,
+            updated.agent,
+            &payload,
+        )
+        .await?;
+    }
 
     if json {
         println!(
@@ -5145,6 +5246,7 @@ mod tests {
     /// spend quota), so verify succeeds, the registry records `success` and
     /// status `active`, and `ah credentials list` no longer shows `[error]`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn verify_of_a_setup_token_succeeds_without_a_request_and_clears_error() -> Result<()> {
         let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
         let config = test_credentials_config(&temp_dir);
@@ -5206,6 +5308,7 @@ mod tests {
     /// success line says "not probed (setup token)" rather than claiming the
     /// provider verified it; a provider-verified account keeps the old line.
     #[test]
+    #[serial_test::parallel(env)]
     fn verify_success_line_says_a_setup_token_was_not_probed() {
         let mut account = Account::new("invented-setup".to_string(), AgentSoftware::Claude);
         account.credential_kind = Some(ah_credentials::CredentialKind::LongLivedIssuedToken);

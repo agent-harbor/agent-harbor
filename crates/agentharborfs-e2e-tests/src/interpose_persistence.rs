@@ -678,3 +678,220 @@ fn interpose_persistent_store_reclaims_a_closed_sessions_content() {
     );
     drop(daemon);
 }
+
+/// One extent of a file as `FS_IOC_FIEMAP` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Extent {
+    logical: u64,
+    physical: u64,
+    length: u64,
+    shared: bool,
+}
+
+/// The extents of `path` (`FS_IOC_FIEMAP`, flushed first), or the error the
+/// filesystem gave.
+fn file_extents(path: &Path) -> std::io::Result<Vec<Extent>> {
+    use std::os::fd::AsRawFd as _;
+    // `struct fiemap` and `struct fiemap_extent`, linux/fiemap.h.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FiemapExtent {
+        fe_logical: u64,
+        fe_physical: u64,
+        fe_length: u64,
+        fe_reserved64: [u64; 2],
+        fe_flags: u32,
+        fe_reserved: [u32; 3],
+    }
+    const MAX_EXTENTS: usize = 64;
+    #[repr(C)]
+    struct Fiemap {
+        fm_start: u64,
+        fm_length: u64,
+        fm_flags: u32,
+        fm_mapped_extents: u32,
+        fm_extent_count: u32,
+        fm_reserved: u32,
+        fm_extents: [FiemapExtent; MAX_EXTENTS],
+    }
+    // _IOWR('f', 11, struct fiemap)
+    const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
+    const FIEMAP_FLAG_SYNC: u32 = 0x1;
+    const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
+
+    let file = fs::File::open(path)?;
+    let mut map = Fiemap {
+        fm_start: 0,
+        fm_length: u64::MAX,
+        fm_flags: FIEMAP_FLAG_SYNC,
+        fm_mapped_extents: 0,
+        fm_extent_count: MAX_EXTENTS as u32,
+        fm_reserved: 0,
+        fm_extents: [FiemapExtent {
+            fe_logical: 0,
+            fe_physical: 0,
+            fe_length: 0,
+            fe_reserved64: [0; 2],
+            fe_flags: 0,
+            fe_reserved: [0; 3],
+        }; MAX_EXTENTS],
+    };
+    let rc = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            FS_IOC_FIEMAP as _,
+            &mut map as *mut Fiemap,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(map.fm_extents[..map.fm_mapped_extents as usize]
+        .iter()
+        .map(|e| Extent {
+            logical: e.fe_logical,
+            physical: e.fe_physical,
+            length: e.fe_length,
+            shared: e.fe_flags & FIEMAP_EXTENT_SHARED != 0,
+        })
+        .collect())
+}
+
+/// Where the reflink copy-up test runs: `AGENTHARBORFS_REFLINK_TEST_DIR`
+/// when set (a Btrfs or XFS mount, say, on a host whose temporary directory
+/// cannot clone), else the temporary directory; the reason to skip when
+/// that cannot clone a file or map its extents.
+fn reflink_test_dir() -> Result<tempfile::TempDir, String> {
+    let dir = match std::env::var_os("AGENTHARBORFS_REFLINK_TEST_DIR") {
+        Some(base) => tempfile::tempdir_in(base),
+        None => tempfile::tempdir(),
+    }
+    .map_err(|e| format!("cannot make the test directory: {e}"))?;
+    let src = dir.path().join("probe-src");
+    let dst = dir.path().join("probe-dst");
+    fs::write(&src, vec![7u8; 64 * 1024]).unwrap();
+    let cloned = agentharborfs_core::reflink::try_reflink(&src, &dst);
+    let mapped = file_extents(&src);
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&dst);
+    match (cloned, mapped) {
+        (Ok(()), Ok(_)) => Ok(dir),
+        (Err(e), _) => Err(format!(
+            "{} cannot reflink ({e:?}); set AGENTHARBORFS_REFLINK_TEST_DIR to a Btrfs or XFS directory",
+            dir.path().display()
+        )),
+        (_, Err(e)) => Err(format!(
+            "{} has no FIEMAP ({e}); set AGENTHARBORFS_REFLINK_TEST_DIR to a Btrfs or XFS directory",
+            dir.path().display()
+        )),
+    }
+}
+
+/// An interposed open of a lower-only file copies it up into the store by
+/// cloning it (`FsCore::copy_up_from_lower`'s reflink fast path) when the
+/// store and the workspace share a filesystem that clones. The blob the
+/// copy-up made has exactly the workspace file's physical extents, each
+/// marked shared: no byte was copied.
+///
+/// Regression: the clone's source used to be the interposed path (a host
+/// path) joined onto the workspace root, a file that does not exist, so
+/// every interposed copy-up silently fell back to the byte copy.
+#[test]
+fn interpose_copy_up_of_a_lower_file_reflinks_it_into_the_store() {
+    const TEST: &str = "interpose_copy_up_of_a_lower_file_reflinks_it_into_the_store";
+    let _lock = guard();
+    if fuse_unavailable(TEST) {
+        return;
+    }
+    let dir = match reflink_test_dir() {
+        Ok(dir) => dir,
+        Err(reason) => {
+            ci_skip_tracker::record_skipped_test(TEST, &reason);
+            return;
+        }
+    };
+    let workspace = dir.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    // Several MiB of content no two blocks of which agree, so a byte copy
+    // can never come out sharing the source's extents.
+    let content: Vec<u8> = (0..4u32 * 1024 * 1024 / 4)
+        .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+        .collect();
+    let lower = workspace.join("lower.bin");
+    fs::write(&lower, &content).unwrap();
+    fs::File::open(&lower).unwrap().sync_all().unwrap();
+    let lower_extents = file_extents(&lower).unwrap();
+    assert!(
+        !lower_extents.is_empty(),
+        "the workspace file has no extents"
+    );
+    assert!(
+        lower_extents.iter().all(|e| !e.shared),
+        "the workspace file shares extents before any copy-up: {lower_extents:?}"
+    );
+    let store = dir.path().join("store");
+
+    let daemon = StoreDaemon::start(dir.path(), "reflink", &workspace, &store);
+    let blob_files = |store: &Path| -> BTreeSet<PathBuf> {
+        fn walk(dir: &Path, out: &mut BTreeSet<PathBuf>) {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    walk(&entry.path(), out);
+                } else {
+                    out.insert(entry.path());
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(&store.join("blobs"), &mut out);
+        out
+    };
+    let before = blob_files(&store);
+    // A read: in a persistent store every interposed open of a workspace
+    // file is served from the branch, so the lower-only file is copied up.
+    daemon.run_bound(
+        &workspace,
+        DEFAULT_BRANCH,
+        "cmp lower.bin lower.bin; wc -c < lower.bin",
+    );
+    let new: Vec<PathBuf> = blob_files(&store).difference(&before).cloned().collect();
+    let copies: Vec<&PathBuf> = new
+        .iter()
+        .filter(|blob| fs::read(blob).map(|b| b == content).unwrap_or(false))
+        .collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "the copy-up did not leave exactly one blob holding the file: new blobs {}; daemon log: {}",
+        new.iter()
+            .map(|blob| format!(
+                "{}: {:?} bytes",
+                blob.display(),
+                fs::metadata(blob).map(|m| m.len())
+            ))
+            .collect::<Vec<_>>()
+            .join("; "),
+        daemon.log_text()
+    );
+    let blob_extents = file_extents(copies[0]).unwrap();
+    let lower_extents = file_extents(&lower).unwrap();
+    let physical = |extents: &[Extent]| -> Vec<(u64, u64, u64)> {
+        extents.iter().map(|e| (e.logical, e.physical, e.length)).collect()
+    };
+    assert_eq!(
+        physical(&blob_extents),
+        physical(&lower_extents),
+        "the copied-up blob does not share the workspace file's extents: the copy-up \
+         copied the bytes instead of cloning them"
+    );
+    assert!(
+        blob_extents.iter().chain(&lower_extents).all(|e| e.shared),
+        "the extents are not marked shared: blob {blob_extents:?}, workspace {lower_extents:?}"
+    );
+    assert_eq!(
+        fs::read(&lower).unwrap(),
+        content,
+        "the copy-up changed the workspace file"
+    );
+    drop(daemon);
+}

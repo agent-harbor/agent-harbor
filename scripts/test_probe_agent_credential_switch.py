@@ -194,6 +194,180 @@ class VersionTests(unittest.TestCase):
                 probe.store_records(results / "codex.jsonl", [dict(record, fault=fault)])
             self.assertNotIn("0.1.0", probe.missing_records(results, {"codex": ["0.1.0"]}).get("codex", {}))
 
+    STRATEGY = """schema = "ah-agent-credential-switching-strategy/v1"
+measured = "2026-10-26"
+
+[[row]]
+agent = "opencode"
+first = "1.0.0"
+last = "1.2.0"
+pending_turn = "M1"
+next_turn = "M1"
+retryable_status = 503
+spec = "x"
+
+[[row]]
+agent = "claude"
+first = "2.1.1"
+last = "2.1.3"
+pending_turn = "M1'"
+next_turn = "M2"
+retryable_status = 529
+spec = "x"
+"""
+
+    @staticmethod
+    def native(agent: str, version: str, fault: str, outcome: str, **extra: object) -> dict[str, object]:
+        record: dict[str, object] = {
+            "agent": agent,
+            "version": version,
+            "method": "native-file",
+            "fault": fault,
+            "outcome": outcome,
+        }
+        record.update(extra)
+        return record
+
+    def test_strategy_versions_compare_like_the_rust_lookup(self) -> None:
+        version = probe.strategy_version
+        self.assertEqual(version("1.19"), version("1.19.0"))
+        self.assertEqual(version("2026.09.10-fd3934a"), (2026, 9, 10))
+        self.assertLess(version("1.18.12"), version("1.19.0"))
+        self.assertLess(version("1.19.0"), version("1.19.1"))
+        self.assertLess(version("0.0.1782120930-g64087b"), version("0.0.1792022479-ge66e24"))
+        self.assertIsNone(version("nightly"))
+        self.assertIsNone(version(""))
+
+    def test_the_decision_rules_derive_each_method(self) -> None:
+        native = self.native
+        switched, kept, lost = "switched-on-first-retry", "kept-old-credential", "no-retry"
+        self.assertEqual(
+            probe.derived_strategy(
+                {
+                    "retryable": native("opencode", "1", "retryable", switched),
+                    "401": native("opencode", "1", "401", lost),
+                    "next-turn": native("opencode", "1", "next-turn", switched),
+                }
+            ),
+            ("M1", "M1"),
+        )
+        self.assertEqual(
+            probe.derived_strategy(
+                {
+                    "retryable": native("claude", "1", "retryable", kept),
+                    "401": native("claude", "1", "401", switched),
+                    "next-turn": native("claude", "1", "next-turn", switched),
+                }
+            ),
+            ("M1'", "M2"),
+        )
+        self.assertEqual(
+            probe.derived_strategy(
+                {"retryable": native("grok", "1", "retryable", kept), "401": native("grok", "1", "401", switched)}
+            ),
+            ("M1'", None),
+        )
+        self.assertEqual(
+            probe.derived_strategy(
+                {
+                    "retryable": native("x", "1", "retryable", kept),
+                    "401": native("x", "1", "401", lost),
+                    "next-turn": native("x", "1", "next-turn", switched),
+                }
+            ),
+            ("M2", "M2"),
+        )
+        self.assertEqual(
+            probe.derived_strategy(
+                {
+                    "retryable": native("codex", "1", "retryable", kept),
+                    "401": native("codex", "1", "401", lost),
+                    "next-turn": native("codex", "1", "next-turn", kept),
+                }
+            ),
+            ("M6", "M6"),
+        )
+        # A switch that refreshed the old login or revoked one is not M1.
+        for effect in ("refresh grant for account A", "revocation auth.openai.com/oauth/revoke (A)"):
+            self.assertEqual(
+                probe.derived_strategy(
+                    {
+                        "retryable": native("x", "1", "retryable", switched, side_effects=[effect]),
+                        "401": native("x", "1", "401", lost),
+                        "next-turn": native("x", "1", "next-turn", kept),
+                    }
+                ),
+                ("M6", "M6"),
+            )
+        self.assertEqual(probe.derived_strategy({}), (None, None))
+
+    def test_the_gate_fails_for_a_version_without_a_matching_row(self) -> None:
+        native = self.native
+        switched, kept, lost = "switched-on-first-retry", "kept-old-credential", "no-retry"
+        with tempfile.TemporaryDirectory() as directory:
+            results = Path(directory)
+            strategy = results / "strategy.toml"
+            strategy.write_text(self.STRATEGY)
+            for version in ("1.0.0", "1.1.0"):
+                probe.store_records(
+                    results / "opencode.jsonl",
+                    [
+                        native("opencode", version, "retryable", switched),
+                        native("opencode", version, "401", lost),
+                        native("opencode", version, "next-turn", switched),
+                    ],
+                )
+            probe.store_records(
+                results / "claude.jsonl",
+                [
+                    native("claude", "2.1.2", "retryable", kept),
+                    native("claude", "2.1.2", "401", switched),
+                    native("claude", "2.1.2", "next-turn", switched),
+                ],
+            )
+            consistent = {"opencode": ["1.0.0", "1.1.0"], "claude": ["2.1.2"]}
+            self.assertEqual(probe.strategy_problems(results, strategy, consistent), [])
+
+            # A pinned (installed) version no row covers fails the gate.
+            problems = probe.strategy_problems(results, strategy, {"opencode": ["1.3.0"], "claude": []})
+            self.assertTrue(any(p.startswith("opencode 1.3.0: no row") for p in problems), problems)
+
+            # A recorded version whose records select another method fails.
+            probe.store_records(
+                results / "opencode.jsonl",
+                [
+                    native("opencode", "1.2.0", "retryable", kept),
+                    native("opencode", "1.2.0", "401", lost),
+                    native("opencode", "1.2.0", "next-turn", kept),
+                ],
+            )
+            problems = probe.strategy_problems(results, strategy, consistent)
+            self.assertTrue(
+                any("opencode 1.2.0: the records select M6 for the pending turn" in p for p in problems), problems
+            )
+
+            # A row whose retryable status is not the one the agent was
+            # measured retrying fails.
+            probe.store_records(
+                results / "opencode.jsonl",
+                [native("opencode", "1.1.0", "retryable", switched, fault_status=429)],
+            )
+            problems = probe.strategy_problems(results, strategy, consistent)
+            self.assertTrue(
+                any("opencode 1.1.0: the records were faulted with retryable status 429" in p for p in problems),
+                problems,
+            )
+
+            # A row of an unmeasured agent and an unreadable table fail too.
+            strategy.write_text(self.STRATEGY + self.STRATEGY.split("\n\n", 1)[1].replace('"claude"', '"qwen"'))
+            problems = probe.strategy_problems(results, strategy, {"opencode": [], "claude": []})
+            self.assertIn("strategy table: row of unknown agent 'qwen'", problems)
+            strategy.write_text('schema = "other/v1"\n')
+            self.assertTrue(probe.strategy_problems(results, strategy, {})[0].startswith("strategy table:"))
+
+    def test_the_committed_strategy_table_matches_the_committed_records(self) -> None:
+        self.assertEqual(probe.strategy_problems(probe.RESULTS_DIR, probe.STRATEGY_FILE), [])
+
     def test_store_records_replaces_by_key(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "grok.jsonl"

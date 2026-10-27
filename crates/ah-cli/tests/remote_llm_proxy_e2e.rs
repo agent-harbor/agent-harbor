@@ -1176,8 +1176,10 @@ async fn e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated(
     let token = device.cached_token().expect("ah cached a device token");
     let env = report["env"].as_object().cloned().unwrap_or_default();
     log.check(
-        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER),
-        "ANTHROPIC_API_KEY is the placeholder",
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
+            && env.get("ANTHROPIC_API_KEY").is_none(),
+        "ANTHROPIC_AUTH_TOKEN is the placeholder (no ANTHROPIC_API_KEY, whose approval \
+         prompt would stop an interactive Claude Code)",
     );
     for name in ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS {
         if let Some(value) = env.get(*name) {
@@ -1808,8 +1810,10 @@ async fn e2e_remote_proxy_works_under_default_linux_sandbox() -> anyhow::Result<
     let token = device.cached_token().expect("ah cached a device token");
     let env = report["env"].as_object().cloned().unwrap_or_default();
     log.check(
-        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER),
-        "ANTHROPIC_API_KEY is the placeholder",
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
+            && env.get("ANTHROPIC_API_KEY").is_none(),
+        "ANTHROPIC_AUTH_TOKEN is the placeholder (no ANTHROPIC_API_KEY, whose approval \
+         prompt would stop an interactive Claude Code)",
     );
     for name in ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS {
         if let Some(value) = env.get(*name) {
@@ -2128,7 +2132,7 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
     );
     let env = run.report()["env"].as_object().cloned().unwrap_or_default();
     log.check(
-        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER)
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
             && env.values().all(|value| {
                 let value = value.as_str().unwrap_or_default();
                 !value.contains(HOST_TEAM_KEY) && !value.contains(HOST_CLAUDE_KEY)
@@ -2299,7 +2303,7 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
     for launched in [&named, &continued] {
         let env = launched.report()["env"].as_object().cloned().unwrap_or_default();
         log.check(
-            env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER)
+            env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
                 && env
                     .values()
                     .all(|value| !value.as_str().unwrap_or_default().contains(DEVICE_TEAM_KEY)),
@@ -2655,7 +2659,7 @@ async fn e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents(
     log.check(
         served.status.success()
             && served.report()["request"]["status"] == 200
-            && served.report()["env"]["ANTHROPIC_API_KEY"] == PLACEHOLDER,
+            && served.report()["env"]["ANTHROPIC_AUTH_TOKEN"] == PLACEHOLDER,
         format!(
             "a servable agent goes through the proxy: {}",
             served.describe()
@@ -3674,8 +3678,8 @@ fn assert_guest_served(
     // ---- the guest has the placeholder and the public CA only ----
     let env = guest.report["env"].as_object().cloned().unwrap_or_default();
     log.check(
-        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER),
-        "the guest's ANTHROPIC_API_KEY is the placeholder",
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER),
+        "the guest's ANTHROPIC_AUTH_TOKEN is the placeholder",
     );
     let ca_path = env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str).unwrap_or_default();
     let ca_relative = ca_path.strip_prefix(&format!("{GUEST_HOME}/")).unwrap_or_default();

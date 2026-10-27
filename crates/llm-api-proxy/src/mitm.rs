@@ -1316,27 +1316,45 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
         headers: &'a [(String, String)],
     ) -> futures::future::BoxFuture<'a, std::result::Result<UpstreamHeaders, UpstreamRefusal>>;
 
+    /// The headers for one replay of a request on the account `detour`
+    /// instead of the connection's own, after
+    /// [`UpstreamRequestHooks::replay_decision`] answered
+    /// [`ReplayDecision::Detour`]. Only hooks that answer `Detour` need it;
+    /// the default looks the connection's headers up as usual.
+    fn rewrite_upstream_headers_on_detour<'a>(
+        &'a self,
+        origin_host: &'a str,
+        headers: &'a [(String, String)],
+        _detour: &'a str,
+    ) -> futures::future::BoxFuture<'a, std::result::Result<UpstreamHeaders, UpstreamRefusal>> {
+        self.rewrite_upstream_headers(origin_host, headers)
+    }
+
     /// Observe the status of the upstream answer to a request whose headers
-    /// came from [`UpstreamRequestHooks::rewrite_upstream_headers`]
-    /// (`credential_generation` as it returned). Awaited before the answer
+    /// came from [`UpstreamRequestHooks::rewrite_upstream_headers`] (or, on
+    /// a detour, [`UpstreamRequestHooks::rewrite_upstream_headers_on_detour`]);
+    /// `attempt` says which credential version and account it carried and
+    /// whether the answer can still be replayed. Awaited before the answer
     /// is passed on, so work it does (a held login's refresh after a `401`)
     /// is finished before the agent can retry. The answer itself is passed
-    /// on unchanged; the request is never replayed.
+    /// on unchanged.
     fn observe_upstream_status<'a>(
         &'a self,
         origin_host: &'a str,
         status: u16,
-        credential_generation: Option<u64>,
+        attempt: UpstreamAttempt<'a>,
     ) -> futures::future::BoxFuture<'a, ()>;
 
     /// Observe the status and headers of every upstream answer, a replayed
     /// one's included (the remote proxy's limit book reads the limit
-    /// headers here). Must not block.
+    /// headers here). `detour` is the account a detoured attempt was sent
+    /// on. Must not block.
     fn observe_upstream_response(
         &self,
         _origin_host: &str,
         _status: u16,
         _headers: &[(String, String)],
+        _detour: Option<&str>,
     ) {
     }
 
@@ -1367,8 +1385,10 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
         Box::pin(async { ReplayDecision::PassOn })
     }
 
-    /// Observe one finished exchange (for per-capture-session logs).
-    fn record_exchange(&self, capture: &MitmCapture);
+    /// Observe one finished exchange (for per-capture-session logs). `detour`
+    /// is the account its last attempt was sent on when that was a detour
+    /// ([`ReplayDecision::Detour`]), not the connection's own account.
+    fn record_exchange(&self, capture: &MitmCapture, detour: Option<&str>);
 }
 
 /// What one request's attempts so far did, for
@@ -1384,6 +1404,24 @@ pub(crate) struct ReplayHistory {
     /// remote proxy notes the account each fault came from, so that one
     /// request tries every account at most once (decision Q94).
     pub(crate) tried: Vec<String>,
+    /// The account the latest attempt was sent on when it was a detour
+    /// ([`ReplayDecision::Detour`]), not the connection's own; `None` for the
+    /// connection's account.
+    pub(crate) detour: Option<String>,
+}
+
+/// What an upstream attempt carried, for
+/// [`UpstreamRequestHooks::observe_upstream_status`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct UpstreamAttempt<'a> {
+    /// Which version of a refreshed credential the headers carried.
+    pub(crate) credential_generation: Option<u64>,
+    /// The account of a detoured attempt ([`ReplayHistory::detour`]).
+    pub(crate) detour: Option<&'a str>,
+    /// Whether a fault answer to it goes to
+    /// [`UpstreamRequestHooks::replay_decision`] (an HTTP request), or is
+    /// final (a WebSocket upgrade).
+    pub(crate) replayable: bool,
 }
 
 impl ReplayHistory {
@@ -1410,6 +1448,84 @@ pub(crate) enum ReplayDecision {
         /// How long to wait first.
         after: std::time::Duration,
     },
+    /// Send the request again at once on another account, for this request
+    /// only: the connection's (and its session's) account is unchanged. The
+    /// remote proxy detours a request whose account answered a `401` but is
+    /// not (yet) unhealthy (decision Q95).
+    Detour {
+        /// The account to send it on.
+        account: String,
+    },
+    /// Answer the agent with this instead of the upstream answer, which is
+    /// dropped: the credential-switch coordinator's M1 answer, a retryable
+    /// error after the agent's native login was rewritten
+    /// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` § Sequence).
+    Answer(LocalAnswer),
+}
+
+/// A complete answer [`ReplayDecision::Answer`] gives the agent: its status,
+/// `content-type` and body, and no other header (so no `Retry-After`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalAnswer {
+    /// The HTTP status.
+    pub(crate) status: u16,
+    /// The `content-type`.
+    pub(crate) content_type: &'static str,
+    /// The body.
+    pub(crate) body: Vec<u8>,
+}
+
+impl LocalAnswer {
+    /// The answer as a response to pass on.
+    fn into_response(self) -> Result<reqwest::Response> {
+        let mut built = http::Response::new(reqwest::Body::from(self.body));
+        *built.status_mut() = http::StatusCode::from_u16(self.status)
+            .with_context(|| format!("local answer status {}", self.status))?;
+        built.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(self.content_type),
+        );
+        Ok(reqwest::Response::from(built))
+    }
+}
+
+#[cfg(test)]
+mod local_answer_tests {
+    use super::*;
+
+    /// The M1 answer reaches the agent exactly: its status, its body and a
+    /// JSON content type, and no `Retry-After` (the agent's own back-off
+    /// decides when it retries).
+    #[tokio::test]
+    async fn a_local_answer_is_passed_on_as_built() {
+        let response = LocalAnswer {
+            status: 503,
+            content_type: "application/json",
+            body: br#"{"error":{"code":"server_unavailable"}}"#.to_vec(),
+        }
+        .into_response()
+        .expect("response");
+        assert_eq!(response.status().as_u16(), 503);
+        assert_eq!(
+            response.headers().get(http::header::CONTENT_TYPE).map(HeaderValue::as_bytes),
+            Some(&b"application/json"[..])
+        );
+        assert!(response.headers().get(http::header::RETRY_AFTER).is_none());
+        assert_eq!(response.headers().len(), 1);
+        assert_eq!(
+            response.text().await.expect("body"),
+            r#"{"error":{"code":"server_unavailable"}}"#
+        );
+        assert!(
+            LocalAnswer {
+                status: 42,
+                content_type: "application/json",
+                body: Vec::new(),
+            }
+            .into_response()
+            .is_err()
+        );
+    }
 }
 
 /// The changes [`ReplayDecision::PassOnRewritten`] makes to an upstream
@@ -1452,6 +1568,10 @@ enum UpstreamSend {
         response: reqwest::Response,
         forwarded_headers: Vec<(String, String)>,
         active_credential: Option<ActiveAccountCredential>,
+        /// The account a detoured last attempt was sent on
+        /// ([`ReplayDecision::Detour`]), not the connection's own: the
+        /// exchange is logged against it.
+        detour: Option<String>,
     },
     /// A replay's header rewrite refused the request.
     Refused(UpstreamRefusal),
@@ -1488,23 +1608,40 @@ async fn send_upstream_with_replays(
         }
         let response = builder.send().await.context(what)?;
         let status = response.status().as_u16();
-        observe_upstream_status(context, origin_host, status, credential_generation).await;
+        observe_upstream_status(
+            context,
+            origin_host,
+            status,
+            UpstreamAttempt {
+                credential_generation,
+                detour: history.detour.as_deref(),
+                replayable: true,
+            },
+        )
+        .await;
         let Some(hooks) = &context.upstream_hooks else {
             return Ok(UpstreamSend::Response {
                 response,
                 forwarded_headers,
                 active_credential,
+                detour: history.detour.clone(),
             });
         };
         let answer_headers: Vec<(String, String)> = header_pairs(response.headers())
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
-        hooks.observe_upstream_response(origin_host, status, &answer_headers);
+        hooks.observe_upstream_response(
+            origin_host,
+            status,
+            &answer_headers,
+            history.detour.as_deref(),
+        );
         if !hooks.replays_on(status) {
             return Ok(UpstreamSend::Response {
                 response,
                 forwarded_headers,
                 active_credential,
+                detour: history.detour.clone(),
             });
         }
         // The whole fault body is read before the decision, so nothing of an
@@ -1519,13 +1656,15 @@ async fn send_upstream_with_replays(
             }
             None => ReplayDecision::PassOn,
         };
-        let after = match decision {
-            ReplayDecision::Replay { after } => after,
+        let (after, detour) = match decision {
+            ReplayDecision::Replay { after } => (after, None),
+            ReplayDecision::Detour { account } => (std::time::Duration::ZERO, Some(account)),
             ReplayDecision::PassOn => {
                 return Ok(UpstreamSend::Response {
                     response,
                     forwarded_headers,
                     active_credential,
+                    detour: history.detour.clone(),
                 });
             }
             ReplayDecision::PassOnRewritten(rewrite) => {
@@ -1534,6 +1673,16 @@ async fn send_upstream_with_replays(
                     response,
                     forwarded_headers,
                     active_credential,
+                    detour: history.detour.clone(),
+                });
+            }
+            ReplayDecision::Answer(answer) => {
+                drop(response);
+                return Ok(UpstreamSend::Response {
+                    response: answer.into_response()?,
+                    forwarded_headers,
+                    active_credential,
+                    detour: history.detour.clone(),
                 });
             }
         };
@@ -1541,7 +1690,15 @@ async fn send_upstream_with_replays(
         tokio::time::sleep(after).await;
         history.held = history.held.saturating_add(after);
         history.replays = history.replays.saturating_add(1);
-        current = match forwarded_request_headers(context, origin_host, agent_headers).await {
+        history.detour = detour;
+        current = match forwarded_request_headers_on(
+            context,
+            origin_host,
+            agent_headers,
+            history.detour.as_deref(),
+        )
+        .await
+        {
             Ok(rewritten) => rewritten,
             Err(refusal) => return Ok(UpstreamSend::Refused(refusal)),
         };
@@ -1685,6 +1842,7 @@ async fn send_upstream_absorbing_overload(
             response,
             forwarded_headers,
             active_credential,
+            detour,
         } = sent
         else {
             return Ok((sent, outcome));
@@ -1703,6 +1861,7 @@ async fn send_upstream_absorbing_overload(
                         response,
                         forwarded_headers,
                         active_credential,
+                        detour,
                     },
                     outcome,
                 ));
@@ -1714,6 +1873,7 @@ async fn send_upstream_absorbing_overload(
                         response,
                         forwarded_headers,
                         active_credential,
+                        detour,
                     },
                     outcome,
                 ));
@@ -2100,6 +2260,18 @@ async fn forwarded_request_headers(
     origin_host: &str,
     headers: &[(String, String)],
 ) -> std::result::Result<(RewrittenHeaders, Option<u64>), UpstreamRefusal> {
+    forwarded_request_headers_on(context, origin_host, headers, None).await
+}
+
+/// [`forwarded_request_headers`] for an attempt sent on the account
+/// `detour` instead of the connection's own ([`ReplayDecision::Detour`]),
+/// when given.
+async fn forwarded_request_headers_on(
+    context: &MitmProxyContext,
+    origin_host: &str,
+    headers: &[(String, String)],
+    detour: Option<&str>,
+) -> std::result::Result<(RewrittenHeaders, Option<u64>), UpstreamRefusal> {
     // Collection mode (AL19) runs an agent only so that Agent Harbor can read
     // its usage screen: a passive read, which must never opt the account in
     // to a provider feature. The Codex TUI's `/status` asks with Luna
@@ -2120,10 +2292,14 @@ async fn forwarded_request_headers(
         headers
     };
     match &context.upstream_hooks {
-        Some(hooks) => hooks
-            .rewrite_upstream_headers(origin_host, headers)
-            .await
-            .map(|rewritten| ((rewritten.headers, None), rewritten.credential_generation)),
+        Some(hooks) => match detour {
+            Some(account) => {
+                hooks.rewrite_upstream_headers_on_detour(origin_host, headers, account)
+            }
+            None => hooks.rewrite_upstream_headers(origin_host, headers),
+        }
+        .await
+        .map(|rewritten| ((rewritten.headers, None), rewritten.credential_generation)),
         None => context
             .account_cache
             .rewrite(headers)
@@ -2138,21 +2314,22 @@ async fn observe_upstream_status(
     context: &MitmProxyContext,
     origin_host: &str,
     status: u16,
-    credential_generation: Option<u64>,
+    attempt: UpstreamAttempt<'_>,
 ) {
     if let Some(hooks) = &context.upstream_hooks {
-        hooks.observe_upstream_status(origin_host, status, credential_generation).await;
+        hooks.observe_upstream_status(origin_host, status, attempt).await;
     }
 }
 
 /// Hand a finished exchange to the capture channel and to the connection's
-/// upstream hooks.
-fn publish_capture(context: &MitmProxyContext, capture: &MitmCapture) {
+/// upstream hooks; `detour` is the account a detoured last attempt was
+/// sent on ([`ReplayDecision::Detour`]), which the hooks log it against.
+fn publish_capture(context: &MitmProxyContext, capture: &MitmCapture, detour: Option<&str>) {
     if let Some(tx) = &context.capture_tx {
         let _ = tx.send(capture.clone());
     }
     if let Some(hooks) = &context.upstream_hooks {
-        hooks.record_exchange(capture);
+        hooks.record_exchange(capture, detour);
     }
 }
 
@@ -2415,12 +2592,13 @@ where
     if let Some(deferred_tool_results) = deferred_tool_results {
         deferred_tool_results.emit();
     }
-    let (response, forwarded_headers, active_credential) = match sent {
+    let (response, forwarded_headers, active_credential, detour) = match sent {
         UpstreamSend::Response {
             response,
             forwarded_headers,
             active_credential,
-        } => (response, forwarded_headers, active_credential),
+            detour,
+        } => (response, forwarded_headers, active_credential, detour),
         UpstreamSend::Refused(refusal) => {
             refusal.write_http11(stream).await?;
             return Ok(());
@@ -2490,7 +2668,7 @@ where
         &headers,
         &response_summary,
     );
-    publish_capture(&context, &capture);
+    publish_capture(&context, &capture, detour.as_deref());
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
             tx,
@@ -2754,12 +2932,13 @@ async fn handle_h2_request(
     if let Some(deferred_tool_results) = deferred_tool_results {
         deferred_tool_results.emit();
     }
-    let (response, forwarded_headers, active_credential) = match sent {
+    let (response, forwarded_headers, active_credential, detour) = match sent {
         UpstreamSend::Response {
             response,
             forwarded_headers,
             active_credential,
-        } => (response, forwarded_headers, active_credential),
+            detour,
+        } => (response, forwarded_headers, active_credential, detour),
         UpstreamSend::Refused(refusal) => {
             refusal.send_h2(&mut respond)?;
             return Ok(());
@@ -2834,7 +3013,7 @@ async fn handle_h2_request(
         &headers,
         &response_summary,
     );
-    publish_capture(&context, &capture);
+    publish_capture(&context, &capture, detour.as_deref());
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
             tx,
@@ -2969,7 +3148,11 @@ where
                     &context,
                     &origin_host,
                     response.status().as_u16(),
-                    credential_generation,
+                    UpstreamAttempt {
+                        credential_generation,
+                        detour: None,
+                        replayable: false,
+                    },
                 )
                 .await;
             }
@@ -2980,7 +3163,11 @@ where
         &context,
         &origin_host,
         upstream_response.status().as_u16(),
-        credential_generation,
+        UpstreamAttempt {
+            credential_generation,
+            detour: None,
+            replayable: false,
+        },
     )
     .await;
     // Account Limits Dashboard AL2: a provider that answers over a WebSocket
@@ -3331,7 +3518,7 @@ where
         // window, so timing defaults to zero.
         timing: RequestTiming::default(),
     };
-    publish_capture(&context, &capture);
+    publish_capture(&context, &capture, None);
     Ok(())
 }
 

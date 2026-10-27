@@ -128,6 +128,11 @@ async fn enroll_executor(
                 "AH_EXECUTOR_FEATURES_MANIFEST",
                 manifest_path.into_os_string(),
             ),
+            // The operator's served roots (Executor-Enrollment.md §6.9): the
+            // placed session's working directory is under the test's root,
+            // not under the executor's home (its default served root), and
+            // an executor refuses a cwd it does not serve.
+            ("AH_EXECUTOR_WORKSPACE_ROOTS", root.as_os_str().to_owned()),
         ],
     )?;
     oss_hub_harness::wait_for_connection(&hub.db_path, &executor_id, None, 0, log).await?;

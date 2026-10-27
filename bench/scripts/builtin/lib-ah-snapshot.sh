@@ -8,7 +8,7 @@
 #
 # The helpers split the benchmark into named phases, emit machine-parseable
 # AH_BENCH_PHASE_* markers on stdout for the harness, and (when running
-# inside an `ah agent sandbox --fs-snapshots agentharborfs` session with
+# inside an `ah sandbox --fs-snapshots agentharborfs` session with
 # AH_BENCH_TAKE_SNAPSHOTS=1) take an AgentHarborFS snapshot at the end of each
 # phase. Outside a sandbox the snapshot call is a silent no-op so the
 # same script runs vanilla too.

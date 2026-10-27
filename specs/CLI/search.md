@@ -22,15 +22,28 @@ OPTIONS
   --docs                     Limit search to dependency documentation
   --code                     Limit search to code documentation
   --memory                   Limit search to agent memory files
-  --sessions                 Search across agent sessions (federated across local, servers, executors; works offline)
+  --sessions                 Search the sessions a server holds instead of documentation
   --agent <AGENT>            Filter sessions by agent type (e.g. claude-code, codex, opencode)
-  --server <NAME|all|none>   Target specific upstream server, all, or none for local-only (default: all)
-  --executor <NAME|all>      Target specific executor or all (default: all)
-  --include-native <BOOL>    Include external agent-native sessions (default: true)
+  --server <NAME|URL>        The server a --sessions search asks (default: this machine's daemon)
+  --executor <NAME|all>      Target specific executor or all (default: all) — planned
+  --include-native <BOOL>    Include external agent-native sessions (default: true) — planned
   --mode <hybrid|keyword|grep>  Search mode (default: hybrid)
   --limit <N>                Maximum results (default: 10)
-  --format <text|json>       Output format (default: text)
+  --format <text|table|json> Output format (default: text; for --sessions, text and table print one row per hit)
 ```
+
+`--sessions` is built for one server (FSA5,
+[Fleet-Session-Archive.md](../Fleet-Session-Archive.md) §4): it calls that
+server's `GET /api/v1/search/sessions`, which searches every session it
+recorded or imported, in full, and ranks a session that created a pull
+request ahead of sessions that only listed it. The table has one row per hit
+(score, session, agent, kind, origin, update time, title), then where the match was
+and the snippet; `--format json` prints the server's response, with
+`origin_server` naming the server asked. `--server` takes the
+authentication flags every REST command takes (`--api-key`,
+`--bearer-token`, `--team`, `--remote-server`). `--server all|none`,
+`--executor` and `--include-native` need the federated fan-out and are
+planned ([Federated-Session-Search.md](../Federated-Session-Search.md) §8.1).
 
 EXAMPLES:
 
@@ -50,8 +63,8 @@ ah search --memory "authentication decisions"
 # Federated search across all agent sessions (AH and native)
 ah search --sessions "database migration retry"
 
-# Search sessions locally only (discovers local Agent Harbor and local Claude/Codex sessions offline)
-ah search --sessions --server none "database migration retry"
+# Search the sessions of one server, as a table
+ah search --sessions --server work --format table "jittered backoff after a lease conflict"
 
 # Search sessions filtered to Claude Code on a specific server
 ah search --sessions --agent claude-code --server work "refactor auth middleware"

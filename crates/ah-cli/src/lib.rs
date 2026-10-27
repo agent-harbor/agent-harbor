@@ -65,6 +65,8 @@ pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
 pub mod implement;
+/// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
+pub mod leak_sweeper;
 /// The serving half shared by the capability endpoints handed into sandboxes.
 pub mod line_endpoint;
 pub mod lint;
@@ -127,6 +129,7 @@ pub mod session_priority;
 pub mod session_progress;
 pub mod session_report;
 pub mod session_resume_archived;
+pub mod session_search_cmd;
 pub mod session_settle;
 pub mod session_watch;
 pub mod show_execution;
@@ -183,6 +186,22 @@ pub mod workspace_migrate;
 pub fn on_ah_main_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     ah_core::async_entrypoint::run_on_entrypoint_stack("ah-cli-test", f)
         .expect("spawn the thread a test runs the ah command tree on")
+}
+
+/// [`Cli::try_parse_from`] on [`on_ah_main_stack`]: the one-call form for a
+/// test that only needs the parsed [`Cli`] (or Clap's error) back.
+///
+/// The arguments are copied into owned `OsString`s first, so a test can pass
+/// borrowed argv (paths of its temporary directories, `format!`ed values)
+/// across to the parse thread.
+pub fn try_parse_on_ah_main_stack<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    use clap::Parser as _;
+    let argv: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    on_ah_main_stack(move || Cli::try_parse_from(argv))
 }
 
 pub trait SubcommandOverrides {

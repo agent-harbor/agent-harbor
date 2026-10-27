@@ -1,7 +1,9 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah search` — Unified semantic search over project documentation.
+//! `ah search` — Unified semantic search over project documentation, and
+//! with `--sessions` over the sessions a server holds
+//! ([`crate::session_search_cmd`]).
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
@@ -11,6 +13,10 @@ use ah_semantic_index::{
 };
 use clap::{Args, Subcommand, ValueEnum};
 use std::path::{Path, PathBuf};
+
+use crate::config::Config;
+use crate::rest_cli::RestTargetArgs;
+use crate::session_search_cmd::{SessionOutput, run_session_search};
 
 #[derive(Args)]
 pub struct SearchArgs {
@@ -36,6 +42,21 @@ pub struct SearchArgs {
     /// Search only agent memory files
     #[arg(long)]
     pub memory: bool,
+
+    /// Search the sessions a server holds (recorded and imported), instead
+    /// of documentation: the server `--server` names, else this machine's
+    /// daemon (Federated-Session-Search.md §8.1).
+    #[arg(long)]
+    pub sessions: bool,
+
+    /// With `--sessions`: only sessions of this agent (`claude-code`,
+    /// `codex`, …).
+    #[arg(long, value_name = "AGENT", requires = "sessions")]
+    pub agent: Option<String>,
+
+    /// The server a `--sessions` search asks.
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
 
     /// Search mode
     #[arg(long, value_enum, default_value = "keyword")]
@@ -75,7 +96,10 @@ pub enum SearchModeArg {
 
 #[derive(Clone, ValueEnum)]
 pub enum OutputFormat {
+    /// Human-readable; for `--sessions` the same table as `table`.
     Text,
+    /// One row per hit (`--sessions`); for documents the same as `text`.
+    Table,
     Json,
 }
 
@@ -85,7 +109,25 @@ fn index_db_path(repo_root: &Path) -> PathBuf {
 }
 
 /// Execute the search command.
-pub async fn run(args: &SearchArgs, repo_root: &Path) -> anyhow::Result<()> {
+pub async fn run(args: &SearchArgs, repo_root: &Path, config: &Config) -> anyhow::Result<()> {
+    if args.sessions {
+        if args.command.is_some() || args.query.is_empty() {
+            anyhow::bail!("Usage: ah search --sessions [--server <NAME>] <QUERY>");
+        }
+        let output = match args.format {
+            OutputFormat::Json => SessionOutput::Json,
+            OutputFormat::Text | OutputFormat::Table => SessionOutput::Table,
+        };
+        return run_session_search(
+            &args.rest,
+            config,
+            &args.query.join(" "),
+            args.limit,
+            args.agent.as_deref(),
+            output,
+        )
+        .await;
+    }
     match &args.command {
         Some(SearchCommands::Reindex { stats }) => run_reindex(repo_root, *stats).await,
         Some(SearchCommands::Refs { .. }) => {
@@ -196,7 +238,7 @@ async fn run_search(args: &SearchArgs, query: &str, repo_root: &Path) -> anyhow:
     let results = index.query(query, &options).await?;
 
     match args.format {
-        OutputFormat::Text => print_text_results(&results, query),
+        OutputFormat::Text | OutputFormat::Table => print_text_results(&results, query),
         OutputFormat::Json => print_json_results(&results)?,
     }
 

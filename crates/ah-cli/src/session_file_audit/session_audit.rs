@@ -52,9 +52,9 @@ use ah_agents::cursor_session::CursorSourceKind;
 use ah_agents::session_pollution::{PollutionFacts, PollutionRoots, TestPollution};
 use ah_agents::session_watchers::store_layout::GROK_SUMMARY_FILE;
 use ah_agents::session_watchers::{
-    CodexNoEventReason, CopilotChatSessionWatcher, CursorSessionWatcher, SessionEntryType,
-    SessionFileEvent, SessionWatcherError, ZedSessionWatcher, is_legacy_session_document,
-    legacy_session_document_records,
+    CodexNoEventReason, CopilotChatSessionWatcher, CursorSessionWatcher, IgnoredRecordReason,
+    SessionEntryType, SessionFileEvent, SessionWatcherError, ZedSessionWatcher,
+    is_legacy_session_document, legacy_session_document_records,
 };
 use ah_recorder::AhrEvent;
 use serde::{Deserialize, Serialize};
@@ -781,10 +781,17 @@ pub(crate) fn account_records(
                         // that no converted prompt came before (`paired=no`):
                         // the copy is fine, but it says that a prompt was
                         // lost, so it stays `no-event`.
-                        if let Some(reason) = line
-                            .ignored_reason
-                            .filter(|_| matches!(kind, RecordKind::NoEvent | RecordKind::Unknown))
-                        {
+                        //
+                        // A record the agent wrote again whole
+                        // (`duplicate-record`) is `ignored` whatever its line
+                        // maps to: events are matched to lines by the line's
+                        // hash, and an identical copy shares its first copy's
+                        // hash, so it would otherwise inherit the first
+                        // copy's `converted`.
+                        if let Some(reason) = line.ignored_reason.filter(|reason| {
+                            matches!(kind, RecordKind::NoEvent | RecordKind::Unknown)
+                                || *reason == IgnoredRecordReason::DuplicateRecord.as_str()
+                        }) {
                             context.push_str(" reason=");
                             context.push_str(reason);
                             let mut unpaired = false;

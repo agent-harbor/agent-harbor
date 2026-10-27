@@ -109,8 +109,13 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// sequence). Imported sessions are registered, read and given new
 /// native-file values by the import route and read by the recording routes
 /// (no DELETE: only their session's deletion cascades to them; no sequence).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 16] = [
+/// The session index's entries are written, read and deleted (a re-import)
+/// and their blind-index tokens inserted, read and deleted, never updated
+/// (Fleet-Session-Archive.md §4; no sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
+    ("chat_blind_index", "DELETE,INSERT,SELECT", ""),
+    ("chat_sessions", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -4673,6 +4678,7 @@ impl DefaultServerDependencies {
             background_db,
             config,
             chat_history_keys,
+            session_index: Default::default(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             credentials,
             session_store: session_store_trait,

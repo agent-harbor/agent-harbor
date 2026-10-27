@@ -31,10 +31,9 @@ use crate::state::AppState;
 use ah_local_db::TenantContext;
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
-    ChatTurn, CodingSessionIndexInput, DecryptedChatSession, EncryptedChatHistoryStore,
-    SessionKind, SessionKindFilter,
+    DecryptedChatSession, EncryptedChatHistoryStore, SessionKind, SessionKindFilter,
 };
-use ah_rest_api_contract::{FilterQuery, SessionEvent};
+
 use axum::{
     Extension, Json,
     extract::{Path, Query, State},
@@ -176,6 +175,21 @@ pub(crate) fn map_chat_history_err(err: ChatHistoryError) -> ServerError {
 pub(crate) async fn open_store_for_state(
     state: &AppState,
 ) -> ServerResult<EncryptedChatHistoryStore> {
+    // The personal history (backfilled chats, `ah ask`, the daemon's coding
+    // sessions) belongs to the one user of a single-user server. A
+    // multi-tenant server does not serve it: its sessions are searched per
+    // tenant through `GET /api/v1/search/sessions`
+    // (`specs/Fleet-Session-Archive.md` §4, "Tenancy and dialect").
+    if matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::MultiTenant
+    ) {
+        return Err(ServerError::NotImplemented(
+            "the chat history is served only by a single-user server; search sessions with \
+             GET /api/v1/search/sessions"
+                .to_string(),
+        ));
+    }
     let pool = state.db.pool().clone();
     EncryptedChatHistoryStore::open_with_key_source(pool, state.chat_history_keys.clone())
         .await
@@ -187,100 +201,22 @@ pub(crate) async fn open_store_for_state(
         })
 }
 
-/// Synchronize active/recent coding sessions from `state.session_store` into
-/// the unified [`EncryptedChatHistoryStore`] so that coding tasks created via
-/// REST/CLI are immediately searchable alongside chat sessions.
-pub(crate) async fn sync_live_coding_sessions(
-    state: &AppState,
-    store: &EncryptedChatHistoryStore,
-) -> ServerResult<()> {
-    let Ok(live_sessions) = state.session_store.list_sessions(&FilterQuery::default()).await else {
-        return Ok(());
-    };
-
-    for session in live_sessions.into_iter().take(100) {
-        if let Ok(Some(_existing)) = store.get_session(&session.id).await {
-            continue;
-        }
-        let events = state.session_store.get_session_events(&session.id).await.unwrap_or_default();
-        let mut turns = Vec::new();
-        if !session.task.prompt.trim().is_empty() {
-            turns.push(ChatTurn {
-                turn_index: 0,
-                role: ChatRole::User,
-                content: session.task.prompt.clone(),
-                created_at: Some(session.created_at.to_rfc3339()),
-                model: None,
-                citations: Vec::new(),
-            });
-        }
-        for event in events.iter().take(64) {
-            match event {
-                SessionEvent::Thought(thought) => {
-                    let text = String::from_utf8_lossy(&thought.thought);
-                    if !text.trim().is_empty() {
-                        turns.push(ChatTurn {
-                            turn_index: turns.len() as u32,
-                            role: ChatRole::Assistant,
-                            content: text.into_owned(),
-                            created_at: Some(thought.timestamp.to_string()),
-                            model: None,
-                            citations: Vec::new(),
-                        });
-                    }
-                }
-                SessionEvent::UserInput(input) => {
-                    let text = String::from_utf8_lossy(&input.content);
-                    if !text.trim().is_empty() {
-                        turns.push(ChatTurn {
-                            turn_index: turns.len() as u32,
-                            role: ChatRole::User,
-                            content: text.into_owned(),
-                            created_at: Some(input.timestamp.to_string()),
-                            model: None,
-                            citations: Vec::new(),
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-        if turns.is_empty() {
-            turns.push(ChatTurn {
-                turn_index: 0,
-                role: ChatRole::User,
-                content: session.task.prompt.clone(),
-                created_at: Some(session.created_at.to_rfc3339()),
-                model: None,
-                citations: Vec::new(),
-            });
-        }
-
-        let title = session
-            .task
-            .prompt
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .unwrap_or("Coding Session")
-            .to_string();
-
-        let _ = store
-            .index_coding_session(&CodingSessionIndexInput {
-                session_id: session.id.clone(),
-                task_id: Some(session.id.clone()),
-                agent_name: session.agent.agent.software.to_string(),
-                model: None,
-                title,
-                working_dir: None,
-                ahr_path: None,
-                created_at: session.created_at.to_rfc3339(),
-                updated_at: session.updated_at.to_rfc3339(),
-                turns,
-            })
-            .await;
-    }
-
-    Ok(())
+/// Bring the coding sessions of the history up to date: index every
+/// recorded session whose entry is missing or older than its recording
+/// (`crate::session_index::catch_up`, `specs/Fleet-Session-Archive.md` §4).
+///
+/// This replaced a sync that looked at the first 100 sessions the store
+/// listed, indexed only those never indexed, from the task prompt and at most
+/// 64 events of user input and thoughts, and never refreshed one. A
+/// single-user server's sessions are all of tenant zero.
+pub(crate) async fn index_recorded_sessions(state: &AppState) -> ServerResult<()> {
+    crate::session_index::catch_up(
+        state,
+        TenantContext::default().org_id().as_str(),
+        crate::session_index::CATCH_UP_BUDGET,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 fn item_from_decrypted(session: DecryptedChatSession) -> ChatHistorySessionItem {
@@ -387,7 +323,7 @@ pub async fn get_status(
     State(state): State<AppState>,
 ) -> ServerResult<Json<ChatHistoryStatusResponse>> {
     let store = open_store_for_state(&state).await?;
-    let _ = sync_live_coding_sessions(&state, &store).await;
+    let _ = index_recorded_sessions(&state).await;
 
     let all_sessions = store
         .list_sessions(SessionKindFilter::All, ChatOriginFilter::All, None, 1000)
@@ -507,7 +443,7 @@ pub async fn list_or_search_sessions(
         .await?;
     let store = open_store_for_state(&state).await?;
     if request.may_include_coding() {
-        let _ = sync_live_coding_sessions(&state, &store).await;
+        let _ = index_recorded_sessions(&state).await;
     }
     let mut response = sessions_response(&store, &request, &store).await?;
     let mut masked = 0usize;
@@ -578,7 +514,7 @@ async fn find_session_detail(
     id: &str,
 ) -> ServerResult<ChatHistorySessionDetailResponse> {
     let store = open_store_for_state(state).await?;
-    let _ = sync_live_coding_sessions(state, &store).await;
+    let _ = index_recorded_sessions(state).await;
 
     if let Some(session) = store.get_session(id).await.map_err(map_chat_history_err)? {
         return Ok(detail_from_decrypted(session));
@@ -612,8 +548,8 @@ mod tests {
     use super::*;
     use ah_local_db::{
         ChatAeadCipher, ChatConversationPayload, ChatHistoryKeySource, ChatHistoryResult,
-        ChatSearchQuery, ChatSessionAccount, ChatSurface, Database, SymmetricKey,
-        UpsertChatSessionRequest,
+        ChatSearchQuery, ChatSessionAccount, ChatSurface, ChatTurn, CodingSessionIndexInput,
+        Database, SymmetricKey, UpsertChatSessionRequest,
     };
 
     /// The account of the invented ChatGPT sessions (HBR8,
@@ -715,14 +651,25 @@ mod tests {
         (status, json)
     }
 
+    /// Whether the history store was ever opened on the state's database. The
+    /// migrations create the session index's tables
+    /// (`20261028000100_chat_history_session_index`), so their presence says
+    /// nothing; an open creates the store's salt and its daemon-only tables
+    /// (`chat_backfill_cursors`).
     async fn history_tables_exist(state: &AppState) -> bool {
-        sqlx::query(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_history_meta'",
+        let salt = sqlx::query("SELECT key FROM chat_history_meta WHERE key = 'db_salt'")
+            .fetch_optional(state.db.pool())
+            .await
+            .expect("query chat_history_meta")
+            .is_some();
+        let opened = sqlx::query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_backfill_cursors'",
         )
         .fetch_optional(state.db.pool())
         .await
         .expect("query sqlite_master")
-        .is_some()
+        .is_some();
+        salt || opened
     }
 
     /// SDS1 verification: when the key loader fails, every history endpoint

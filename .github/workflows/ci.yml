@@ -873,7 +873,7 @@ jobs:
   # isolation test ran in blocking CI on any OS. This job runs the isolation
   # invariants — process enumeration, signal/kill, same-port TCP+UDP,
   # filesystem default-deny (agent-harbor#589, #595) and no residue — through
-  # sandbox-core directly and through `ah agent sandbox`, and it is folded into
+  # sandbox-core directly and through `ah sandbox`, and it is folded into
   # the required `Rust tests` gate below.
   #
   # Runner: `[self-hosted, linux, x64, ephemeral]`. The suites need

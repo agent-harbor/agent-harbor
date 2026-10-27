@@ -84,7 +84,7 @@ PRECOMMIT_CONFIG := ""
 # Per-platform AgentHarborFS provider list passed to `bench/ah_bench.py --fs`.
 # The CLI flag accepts both the canonical `agentharborfs-fuse` cross-platform
 # name and the `agentharborfs-winfsp` Windows-friendly alias (see
-# `ah agent sandbox --help` and `crates/ah-cli/src/sandbox.rs` for the
+# `ah sandbox --help` and `crates/ah-cli/src/sandbox.rs` for the
 # decoder).  We emit the Windows alias on Windows so bench reports
 # name the transport users actually see (WinFSP), and the canonical
 # kernel-mount name everywhere else.
@@ -3249,7 +3249,7 @@ build-rust-unit-test-binaries:
     {{ if os_family() == "windows" { "echo 'Skipping FUSE host build on Windows (test is linux/macos-gated)'" } else { CARGO_DEBUG_ENV + " cargo build " + CARGO_BUILD_JOBS + " -p agentharborfs-fuse-host --bin agentharborfs-fuse-host" } }}
 
 # Build the real production CLI plus the bounded pressure/evidence binaries.
-# The cgroup E2E must never substitute sbx-helper for `ah agent sandbox`.
+# The cgroup E2E must never substitute sbx-helper for `ah sandbox`.
 build-cgroup-tests:
     cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
     cargo build {{CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS}} --bins
@@ -3301,7 +3301,7 @@ mutants-sandbox-isolation *args:
 
 # Linux sandbox isolation suites (AH4 gate `t_ah_sandbox_isolation_confirmed`):
 # process enumeration, signal/kill, same-port TCP+UDP, filesystem default-deny
-# and no residue, via sandbox-core directly and via `ah agent sandbox`. These
+# and no residue, via sandbox-core directly and via `ah sandbox`. These
 # suites fail -- they never skip -- when a prerequisite (user namespaces,
 # cgroup delegation, a helper binary) is missing. See
 # docs/Sandbox-Isolation-Testing.md.

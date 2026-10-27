@@ -42,7 +42,7 @@
   ah-cli run_sessions::tests::test_the_review_registrar_delegates_to_the_shared_spawn_path
   ah-credential-broker isolation::tests::a_process_can_read_its_own_proc_environ
   ah-credential-broker isolation::tests::current_uid_agrees_with_proc_self_status
-  ah-domain-types model_defaults::tests::default_model_ids_have_one_source_of_truth
+  ah-domain-types model_defaults::tests::default_model_ids_have_one_source_of_truth  (fixed 2026-10-26; see the last section)
   ah-native-root measurement::tests::a_writable_store_root_is_not_a_measurement_source
   ah-native-root policy::tests::an_externally_owned_policy_path_passes_the_location_check
   ah-native-root policy::tests::the_resistance_predicate_classifies_all_three_real_cases
@@ -269,3 +269,20 @@
   allowed for five others); the rest are model defaults that belong in
   =model_defaults.rs=. Either way the test fails until each is moved or
   listed as a non-model literal.
+
+  *Fixed (2026-10-26).* The test passes on Linux again (verified on
+  Linux only; it reads source files and has no platform-specific part, so
+  its darwin entry should clear too, unconfirmed on macOS). The probe model
+  (=claude-haiku-4-5=) is now =model_defaults::ANTHROPIC_PROBE=, which
+  =ah-account-limits= (=probe.rs=) and =ah-credentials= (=cdp_mint.rs=)
+  reference (=specs/Configuration.md=, Model defaults); the Claude window
+  scopes =opus= and =sonnet= in =ah-account-limits= reference
+  =model_defaults::identifiers=. The audit itself now recognises test code
+  kept in a file of its own (=#[cfg(test)] #[path = "x_tests.rs"] mod
+  tests;=, as =ah-llm-cost= and =cache_warmth_tests.rs= do; only a =cfg= that
+  holds only under =test=, so neither =not(test)= nor a =test-support=
+  feature, inline or out of line), and lists as non-model literals, each
+  for its one file, the held-placeholder shapes =gemini-google= and
+  =qwen-key=, the =claude-login-= directory prefix, and the fixture crates
+  =ah-cred-test-server= and =mock-agent-usage=. The remaining 22 tests of
+  this issue are unaffected.

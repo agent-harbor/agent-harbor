@@ -12,7 +12,6 @@ use ah_cli::editor::{
     EmacsMelpaChannel, VimPluginManager, VscodeMarketplace, build_emacs_install_plan,
     build_vim_install_plan, build_vscode_install_plan, install_emacs, install_vim,
 };
-use clap::Parser;
 #[cfg(unix)]
 use serial_test::serial;
 use url::Url;
@@ -47,7 +46,7 @@ fn editor_install_vscode_builds_marketplace_plan() {
 
 #[test]
 fn editor_install_vscode_cli_parses_fixture_url() {
-    let cli = ah_cli::Cli::parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "editor",
         "install",
@@ -60,7 +59,8 @@ fn editor_install_vscode_cli_parses_fixture_url() {
         "/tmp/agent-harbor-vscode-download",
         "--no-launch",
         "--dry-run",
-    ]);
+    ])
+    .expect("ah parses the editor command line");
 
     let Some(ah_cli::Commands::Editor(editor_args)) = cli.command else {
         panic!("expected editor command");
@@ -173,7 +173,7 @@ fn editor_install_emacs_builds_direct_clone_plan() {
 
 #[test]
 fn editor_install_emacs_cli_parses_modes() {
-    let cli = ah_cli::Cli::parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "editor",
         "install",
@@ -183,7 +183,8 @@ fn editor_install_emacs_cli_parses_modes() {
         "--doom-dir",
         "/tmp/doom",
         "--dry-run",
-    ]);
+    ])
+    .expect("ah parses the editor command line");
 
     let Some(ah_cli::Commands::Editor(editor_args)) = cli.command else {
         panic!("expected editor command");
@@ -425,7 +426,7 @@ require("lazy").setup({})
 
 #[test]
 fn editor_install_vim_cli_parses_manager_config_plugin_dir() {
-    let cli = ah_cli::Cli::parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "editor",
         "install",
@@ -438,7 +439,8 @@ fn editor_install_vim_cli_parses_manager_config_plugin_dir() {
         "/repo/ide-plugins/nvim",
         "--force",
         "--dry-run",
-    ]);
+    ])
+    .expect("ah parses the editor command line");
 
     let Some(ah_cli::Commands::Editor(editor_args)) = cli.command else {
         panic!("expected editor command");

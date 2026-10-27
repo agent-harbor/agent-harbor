@@ -991,6 +991,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
     }
 
+    // The leak GC (`specs/Task-Resource-Management.md` § "Owner death and the
+    // leak GC"): periodically end this user's orphaned sandboxes and destroy
+    // the Agent Harbor ZFS objects its owner registry attributes to a dead
+    // owner past the retention bounds. It covers what the ledger reconciler
+    // above cannot: objects whose ledger was a deleted test database, and
+    // retained snapshots, which the reconciler never reaps. Detached; the
+    // first pass runs one interval after startup. `AH_LEAK_GC_ENABLED=0`
+    // turns it off.
+    #[cfg(unix)]
+    let _leak_gc = crate::leak_sweeper::spawn_periodic();
+
     // Federated-Remote-Daemon M1: one persistent, authenticated upstream
     // connection per enabled `[servers.<name>]` entry (`specs/Remote-Mode.md`
     // §3.1). Built here so the REST stack can attach the tray aggregator to it
@@ -1165,6 +1176,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             recordings_dir: recordings_dir
                 .clone()
                 .or_else(|| Some(ah_server::recorder::default_recordings_dir())),
+            // Index recordings as they are uploaded (Fleet-Session-Archive.md
+            // §4), under the history key this server configures below.
+            index_recordings_on_upload: true,
             database_path,
             token_encryption_key_path,
             public_base_url,

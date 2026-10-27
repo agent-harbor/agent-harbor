@@ -618,7 +618,14 @@ impl RemoteProxyServer {
             book: Arc::default(),
             sessions: capture_sessions.clone(),
             selection_turn: tokio::sync::Mutex::new(()),
+            coordinator: super::switch_coordinator::SwitchCoordinator::default(),
         });
+        // Account health (decision Q95) is kept in the store's health file,
+        // restored here so an unhealthy mark survives a restart, and read by
+        // `ah credentials status` on this host.
+        if let Some(dir) = config.credentials.health_store() {
+            accounts.book.health().attach_store(dir);
+        }
         let generation = Generation::build(ca, &settings).map_err(RemoteProxyError::Tls)?;
         let listener = TcpListener::bind(config.listen_addr).await.map_err(|source| {
             RemoteProxyError::Bind {
@@ -665,6 +672,38 @@ impl RemoteProxyServer {
         self.shared.accounts.book.set_reporter(reporter)
     }
 
+    /// Check accounts that answered a `401` through `check`
+    /// (Credential-Automation's account page; decision Q95, § The second
+    /// channel). Without one, the persistence rule alone marks an account
+    /// unhealthy. Set once; a second call is ignored and returns `false`.
+    pub fn set_second_channel_check(
+        &self,
+        check: Arc<dyn ah_credentials::account_health::SecondChannelCheck>,
+    ) -> bool {
+        self.shared.accounts.book.health().set_second_channel(check)
+    }
+
+    /// Attach the credential shim of the capture session its endpoint names
+    /// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`): from then on
+    /// a switch of that session reaches its agent through the agent's own
+    /// login where the agent's measured strategy allows (M1), and by
+    /// substitution otherwise. The transport that carries the channel (the
+    /// device relay) attaches it once the shim connected and detaches it
+    /// when the channel closes. Returns whether an earlier channel of the
+    /// session was replaced.
+    pub fn attach_credential_shim(
+        &self,
+        channel: ah_credentials::switch_shim::SharedShimChannel,
+    ) -> bool {
+        self.shared.accounts.coordinator.attach(channel)
+    }
+
+    /// Detach the credential shim of `capture_session_id`; its switches are
+    /// substituted again. Returns whether one was attached.
+    pub fn detach_credential_shim(&self, capture_session_id: &str) -> bool {
+        self.shared.accounts.coordinator.detach(capture_session_id)
+    }
+
     /// Hand every CA the listener serves to `sink`: the current one now, and
     /// each one a rotation reload switches to. Set once; a second call is
     /// ignored and returns `false`.
@@ -708,6 +747,21 @@ impl RemoteProxyServer {
                 }
             }))
         });
+        // Decision Q86: this proxy's live sessions per account reach every
+        // other device (through the limit reporter, the server's ingest) as
+        // `load` reports, checked every minute.
+        let _load_reports = {
+            let accounts = self.shared.accounts.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                let mut schedule = ah_account_limits::LoadReportSchedule::new();
+                let mut ticks = tokio::time::interval(Duration::from_secs(60));
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    accounts.report_load(&mut schedule).await;
+                }
+            }))
+        };
         loop {
             let (stream, peer) = match self.listener.accept().await {
                 Ok(accepted) => accepted,

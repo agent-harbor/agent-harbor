@@ -23,6 +23,7 @@ pub mod org;
 pub mod recording;
 pub mod redaction;
 pub mod sandbox_jobs;
+pub mod session_search;
 pub mod sharing;
 pub mod speculation;
 pub mod sudo;
@@ -57,6 +58,7 @@ pub use login_mailboxes::{
     login_mailbox_problem,
 };
 pub use recording::*;
+pub use session_search::*;
 pub use speculation::*;
 pub use sudo::*;
 pub use switch_os::{
@@ -600,6 +602,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             llm_proxy::LlmProxyRegistration,
             llm_proxy::LlmProxyHeldAccount,
             llm_proxy::LlmProxyHeldState,
+            llm_proxy::LlmProxyCustodianHealth,
             // Account limits dashboard (specs/Account-Limits-Dashboard.md) — /api/v1/account-limits/*
             account_limits::AccountLimitsSort,
             account_limits::AccountLimitsQuery,

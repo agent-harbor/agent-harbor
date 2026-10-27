@@ -1971,6 +1971,77 @@ them identically:
 
   `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
 
+- `GET /api/v1/search/sessions?q=<query>&limit=<n>&agent=<agent>&stream=<bool>`
+
+  Search the server's session index (every recorded session, live or imported, indexed in full: messages, tool calls and inputs, bounded tool output, metadata and URLs) for the caller's tenant, and rank what matched; the index, its ranking and its bounds are [Fleet-Session-Archive.md §4](../Fleet-Session-Archive.md#4-index), the hit schema [Federated-Session-Search.md §5](../Federated-Session-Search.md#5-hit-classification--data-schema). `q` is required (`400` without it); `limit` is 1 to 100 (default 20); `agent` keeps one agent's sessions. A hit names only a session the caller may address (its tenant, and its team where teams scope sessions).
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "query": "jittered backoff after a lease conflict",
+    "hits": [
+      {
+        "session_kind": "agent_harbor",
+        "session_id": "6c1e…",
+        "task_id": null,
+        "title": "Open a pull request for the ledger flush retry.",
+        "origin_node": "byo-…",
+        "origin_server": null,
+        "agent_type": "claude-code",
+        "created_at": "2026-10-01T10:00:00Z",
+        "updated_at": "2026-10-01T10:00:03Z",
+        "matched_snippet": "…The ledger flush now retries with jittered backoff after a lease conflict…",
+        "score": 0.96,
+        "has_filesystem_snapshots": false,
+        "imported": true,
+        "native_session_id": "c3c3…",
+        "native_file_path": "/home/u/.claude/projects/-work-ledger/c3c3….jsonl",
+        "node_hostname": "build-03",
+        "working_directory": "/work/ledger",
+        "matched_in": "pull_request_call"
+      }
+    ],
+    "total_hits": 1,
+    "truncated": false,
+    "elapsed_ms": 12
+  }
+  ```
+
+  With `stream=true` the hits arrive as `hit` events, then the server's `progress` and a `done` event ([Federated-Session-Search.md §3.1](../Federated-Session-Search.md#31-asynchronous-streaming-architecture)): Server-Sent Events when the request accepts `text/event-stream`, newline-delimited `{"event": …, "data": …}` objects otherwise. Before searching, the server indexes the tenant's sessions whose entry is missing or older than their recording. `503 history-unavailable` when the server has no chat history master key.
+
+- `GET /api/v1/sessions/{id}/excerpt?around=<query>&context=<n>&max=<n>`
+
+  The turns of session `{id}`'s index entry around the first `max` (default 3, at most 20) turns that match `around`, with `context` turns (default 2, at most 10) on each side (`ah session show {id} --around`). A session route: the session team scope applies, and another tenant's session is `404`.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "session_id": "6c1e…",
+    "query": "jittered backoff",
+    "title": "Open a pull request for the ledger flush retry.",
+    "agent_type": "claude-code",
+    "total_matches": 1,
+    "windows": [
+      {
+        "matched_turn_index": 5,
+        "tier": "created",
+        "phrase": true,
+        "turns": [
+          { "turn_index": 4, "kind": "assistant_message", "text": "Running it.", "matched": false },
+          {
+            "turn_index": 5,
+            "kind": "pull_request_call",
+            "text": "Bash command: gh pr create …",
+            "matched": true
+          }
+        ]
+      }
+    ]
+  }
+  ```
+
 - `POST /api/v1/sessions/{id}/continuations`
 
   Register the continuation of session `{id}`: a run of an agent that resumed `{id}`'s archived recording on an executor (`ah session resume {id} --agent …`, [Fleet-Session-Archive.md §5](../Fleet-Session-Archive.md#5-resume)). The continuation is a new session whose `continuesFrom` is `{id}`, with the run's terminal status and no placement (no executor claims it); its recording then uploads through `recording/append` and `recording/finalize` above. Registered after the run; the caller's ordinary credentials, in both deployment modes, within the request's tenant.
@@ -5391,6 +5462,15 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
   rotating logins to `vault_device` and compares `held_accounts` names with
   its own accounts only when `vault_fingerprint` is its own vault's
   ([Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins](../Remote-LLM-Proxy-Held-Login-Custody.md#sync-of-held-logins)).
+  Optional too, `custodian`: `{ "limit_view": "fresh"|"stale"|"missing",
+"limit_view_written_at"?, "limit_view_note"?:
+"written"|"no_sync_server"|"sync_server_unreachable", "custodian_sync":
+"ok"|"stale"|"failing"|"never", "custodian_sync_succeeded_at"? }`, the
+  health of the custodian's unattended sync and of the limit view the proxy
+  reads (decisions Q75 and Q86 of
+  [Vault-Account-Registry.md](../Vault-Account-Registry.md#the-custodian-syncs-unattended-the-proxy-reads-the-view-q75)),
+  stored with the other custody fields; a value outside these lists is
+  refused (`400`). States and times only.
 - `GET /api/v1/llm-proxy/registration` (user session) → `200`
   `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no
   proxy registered. This is the authenticated fingerprint report a device

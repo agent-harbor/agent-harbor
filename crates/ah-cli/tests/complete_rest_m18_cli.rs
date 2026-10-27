@@ -1125,7 +1125,16 @@ fn assert_implemented_cli_examples_parse(rows: &[ParityRow]) -> Result<()> {
         }
 
         let argv = example_cli_argv(&row.command);
-        if let Err(err) = ah_cli::Cli::command().try_get_matches_from(argv.clone()) {
+        // Built and matched on the stack `ah` runs Clap on: the whole command
+        // tree takes about 1.5 MiB of stack in a debug build, at the edge of
+        // a test thread's 2 MiB (`ah_cli::on_ah_main_stack`).
+        let matched = {
+            let argv = argv.clone();
+            ah_cli::on_ah_main_stack(move || {
+                ah_cli::Cli::command().try_get_matches_from(argv).map(|_| ())
+            })
+        };
+        if let Err(err) = matched {
             bail!(
                 "implemented CLI mapping `{}` -> `{}` does not parse through clap\nargv: {:?}\n{}",
                 row.command,

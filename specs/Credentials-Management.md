@@ -508,6 +508,34 @@ the agent's own base-URL variable) keeps that endpoint and is not wrapped
 unless capture is required
 ([LLM Request Capture § When capture runs](LLM-Request-Capture.md#when-capture-runs-the-default-and-the-opt-outs)).
 
+#### Placeholder credentials and interactive Claude Code
+
+An interactive Claude Code stops at "Detected a custom API key in your
+environment … Do you want to use this API key?" (default "No") whenever
+`ANTHROPIC_API_KEY` holds a key whose last 20 characters are not in
+`customApiKeyResponses.approved` of the global configuration it reads
+(`~/.claude.json`, or `$CLAUDE_CONFIG_DIR/.claude.json`; Claude Code 2.1.300).
+It asks about no other credential form. A launch with the caller's own HOME
+(`--home-isolation host`, the fleet's `ai --ah-lite`) reads the user's own
+`~/.claude.json`, which Agent Harbor never writes, so approving the key there is
+not an option, and relocating `CLAUDE_CONFIG_DIR` would take the user's
+settings, history and projects away from the session. Therefore:
+
+- **A placeholder** (remote LLM proxy mode's `ah-proxy-managed`, the custom
+  `--llm-api` placeholder) reaches Claude Code as `ANTHROPIC_AUTH_TOKEN`, never
+  as `ANTHROPIC_API_KEY` (`CredentialRole::placeholder_vars`). Claude Code sends
+  it as `Authorization: Bearer` in the same API-billing mode and does not ask.
+  The remote proxy drops every account-bound header (`authorization` and
+  `x-api-key` alike) before it adds the account's, so what the provider sees is
+  unchanged. This holds for host-home and isolated launches, with request
+  capture on or off.
+- **A configured key** (`--llm-api-key`, a preset key, an API-key account) is a
+  real Anthropic API key and stays in `ANTHROPIC_API_KEY`. In an isolated launch
+  the AH-owned session `.claude.json` approves it the way Claude Code records an
+  approval itself (the key's last 20 characters). With the caller's own HOME it
+  asks once, exactly as Claude Code does for a key the user exports.
+- **An operator-exported credential** is untouched (precedence 2 above).
+
 ### Stored accounts with the host HOME
 
 `--home-isolation host` runs the agent against the caller's real HOME. That HOME
@@ -1125,9 +1153,13 @@ tests in [`crates/ah-cli/tests/agent_launch_developer_caches.rs`](../crates/ah-c
 adoption (Q80). The design, decisions Q67-Q79, the migration of the current
 deployment and the resolved open questions are in
 [Vault-Account-Registry.md](Vault-Account-Registry.md). ☐ Revision approved
-2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2), being implemented: accounts and the credentials minted in
-them are separate records, so one account can be used on several devices at
-once ([Vault-Account-Credentials.md](Vault-Account-Credentials.md), decisions
+2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2), implemented in three phases (2026-10-27; what
+remains is listed in
+[Vault-Account-Credentials.md § Implementation notes (phase 3)](Vault-Account-Credentials.md#implementation-notes-phase-3)
+and [Operations § Implementation (phase 3)](Vault-Account-Credentials-Operations.md#implementation-phase-3)):
+accounts and the credentials minted in them are separate records, so one
+account can be used on several devices at once
+([Vault-Account-Credentials.md](Vault-Account-Credentials.md), decisions
 Q81-Q92, `VAR-AREQ2`).
 
 ### Authoritative Requirements (`VAR-AREQ1`, `VAR-AREQ2`)
@@ -5316,7 +5348,14 @@ As of 2026-05-22, credential selection has four runtime layers:
    configuration, and the proposed in-agent shim that switches a session through the agent's own
    login handling is specified, in
    [3rd-Party-Agents/Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md)
-   (ACS-AREQ1).
+   (ACS-AREQ1). The measured selection per agent and version range is data
+   (`agent-credential-switching/strategy.toml`, read through
+   `ah_credentials::switch_strategy` by the remote proxy's switch
+   coordinator). ☐ `AgentSoftware::credential_switching_capability()` below
+   predates those measurements and has not been reconciled with them: it
+   still classifies Claude Code as a re-reading agent
+   (`DynamicCredentialHelper`, the withdrawn `apiKeyHelper` path), which the
+   2026-10-26 records contradict for a retryable error.
 
 As of 2026-05-21, account-backed proxy sessions also carry a dynamic credential source pointing at
 the resolved Agent Harbor credentials storage directory. The proxy still seeds the session with the
@@ -5813,26 +5852,30 @@ Credential storage configuration follows Agent Harbor's standard [configuration 
 
 ```toml
 [credentials]
-# Storage location (relative to config directory)
+# Registry directory, relative to the configuration directory (see the note
+# below). Unset: $AH_HOME/credentials, else <config dir>/agent-harbor/credentials.
 storage-path = "credentials"
 
-# Global encryption defaults (optional)
-encryption-enabled = false  # Default encryption for new accounts
-encryption-cipher = "xchacha20-poly1305"  # Default committing AEAD (aes-256-gcm supported where AES-NI is guaranteed)
-# Argon2id KDF cost parameters
-argon2-memory-kib = 65536   # 64 MiB
-argon2-iterations = 3
-argon2-parallelism = 1
+# Global encryption defaults (specified, not implemented; see below)
+# encryption-enabled = false  # Default encryption for new accounts
+# encryption-cipher = "xchacha20-poly1305"  # Default committing AEAD (aes-256-gcm supported where AES-NI is guaranteed)
 
-# Auto-verification settings
-auto-verify-interval = "24h"  # Check credential validity periodically
-auto-verify-on-start = true  # Verify credentials when Agent Harbor starts
+# Default account selection: the account used for an agent when none is named.
+default-accounts = { codex = "work", claude = "personal" }
 
-# Default account selection
-default-accounts = [
-  { agent = "codex", account = "work" },
-  { agent = "claude", account = "personal" },
-]
+# default | round-robin | highest-limit | auto
+selection-strategy = "default"
+
+[credentials.crypto]
+# Argon2id KDF cost parameters of an encrypted account's key
+memory-kib = 65536   # 64 MiB
+iterations = 3
+parallelism = 1
+cache-ttl-secs = 900  # how long an unlocked key stays cached
+
+[credentials.auto-verify]
+on-start = true      # Verify credentials when Agent Harbor starts
+interval = 86400     # Seconds between background checks (unset: none)
 
 [credentials.selection]
 # Hard cap on the live sessions one account serves (SelectionStrategy::Auto).
@@ -5868,7 +5911,24 @@ allowed-providers = ["anthropic", "openai"]
 allowed-accounts = ["blocksense"]
 ```
 
-**Note**: Individual accounts can override the global `encryption-enabled` setting with their own `encrypted` field in `accounts.toml`.
+The keys and their shapes are specified in
+[Configuration.md § `[credentials]` Section](Configuration.md#credentials-section),
+and the configuration schema rejects any other key in `[credentials]`, failing the
+whole file.
+
+**Global encryption defaults are specified but not implemented.**
+`encryption-enabled` (default `false`) chooses whether a new account is
+encrypted, and `encryption-cipher` its AEAD; an account overrides them with its
+own `encrypted` field in `accounts.toml`. The configuration schema does not
+accept either key yet, so a file that sets one fails to load. Until they are
+implemented, whether an account is encrypted is only its `encrypted` field, set
+by `ah credentials encrypt` / `decrypt`.
+
+**A relative `storage-path` is not yet resolved against the configuration
+directory.** `ah_credentials::config::CredentialsConfig::storage_dir` uses the
+value as given, so a relative path resolves against the process's working
+directory. Write an absolute path until the reader conforms
+(`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
 
 ### TUI Settings
 

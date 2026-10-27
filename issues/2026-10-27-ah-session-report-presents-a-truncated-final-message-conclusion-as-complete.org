@@ -1,0 +1,120 @@
+#+TITLE: =ah session report --detail= presents a truncated final-message conclusion as complete, because the final-message fallback hardcodes =conclusion_truncated: false= instead of flagging the 200-line / 16-KiB cut the spec gives it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: surfaced live by a sandboxed `ah claude` investigation session (ceacdfac, build `ah-fixed-9a1e7945673`); source read at `origin/agents` f5e2273c8c2 (worktree FF'd to it; the three files below are byte-identical between 72caa6f10f1 and f5e2273c8c2)
+  :area: `crates/ah-cli/src/detach.rs` (`settle_detached_run` / `parse_final_message` / `finish_detached_report`), `crates/ah-cli/src/session_settle.rs` (report-file truncation, for contrast), `crates/ah-cli/src/session_report.rs` (the `(truncated)` render), specs/Sub-Session-Reporting.md
+  :END:
+
+* Observed
+
+  When a managed session settles with **no** =$AH_SESSION_REPORT_FILE= (the
+  common case — an interactive TUI, =codex exec --json= and ACP launches write
+  no report file, and a plain =claude --print= launch need not), =ah session
+  report= recovers the agent's conclusion from the *final-message fallback*:
+  it parses the agent's last message out of the detached-run log tail. That
+  fallback is **bounded** — it keeps only the last =FINAL_MESSAGE_LINES= (200)
+  lines and last =FINAL_MESSAGE_BYTES= (16 KiB) of the message
+  (=detach.rs:1690,1702,1716,1720-1724=). When the agent's final message is
+  longer than that, the conclusion shown under =--detail= is silently cut to
+  its tail, and **no =(truncated)= marker is shown**, so a reader believes they
+  have seen the whole conclusion when they have not.
+
+  By contrast, when the agent *did* write a report file, the identical 200-line
+  / 16-KiB bound is applied and the truncation **is** flagged and rendered
+  (=(truncated)= appears). So two sessions that produced the same over-long
+  conclusion report differently: the report-file one is marked truncated, the
+  fallback one is presented as complete.
+
+* Root cause
+
+  =finish_detached_report= computes the report's =conclusion_truncated= in a
+  =match= with two branches (=detach.rs:1511-1528=):
+
+  - the **report-file** branch reads =ReportFile::Written { text, truncated }=
+    and propagates the real =*truncated= (=detach.rs:1512-1516=); that flag is
+    genuinely computed in =session_settle.rs:166-176= (=bytes.len() >
+    REPORT_BYTES= and =lines.len() > REPORT_LINES=).
+  - the **final-message fallback** branch hardcodes =false=
+    (=detach.rs:1517-1518=):
+
+    #+begin_example
+    Some(message) => (Some(message), Some(ConclusionSource::FinalMessage), false),
+    #+end_example
+
+  The fallback's producer loses the information: =settle_detached_run= returns
+  =SettledRun.conclusion: Option<String>= (=detach.rs:1350,1405-1410=) and
+  =parse_final_message= returns =Option<String>= (=detach.rs:1676,1724=) — both
+  with no truncation signal — even though =parse_final_message= is exactly where
+  the cut happens (last =FINAL_MESSAGE_LINES= via
+  =message[message.len().saturating_sub(FINAL_MESSAGE_LINES)..]= at =:1690/1702/1716=,
+  then last =FINAL_MESSAGE_BYTES= via the =cut= at =:1720-1724=). So the =false=
+  at =:1518= is not "we checked and it was not truncated" — it is a placeholder
+  for a value nothing computes.
+
+  The render then gates the marker on that flag: =session_report.rs:1249=
+  (=if report.conclusion_truncated { … }=), reached through
+  =finish_report_with_progress= (=session_report.rs:1159=,
+  =conclusion_truncated: progress.conclusion.is_some() && progress.conclusion_truncated=).
+  With the flag stuck at =false=, the marker is unreachable for the fallback.
+
+* Expected
+
+  [[file:../specs/Sub-Session-Reporting.md][Sub-Session-Reporting.md]] §"How
+  the result reaches the parent" treats the report-file capture and the
+  final-message fallback as **parallel, deliberately-bounded** captures of the
+  same thing: the settlement "keeps its *first* 200 lines / 16 KiB (the
+  =outcome:= line leads; the final-message fallback keeps its *last* ones
+  instead)" (lines 113-114, 142-143). The report file's bound is surfaced to the
+  reader as truncation; by this parity the fallback's identical bound must be
+  surfaced too. A conclusion the substrate cut to meet its own bound must be
+  marked truncated regardless of which branch recovered it, so the reader of
+  =ah session report --detail= is never shown a silently cut-off conclusion as
+  if it were complete — the whole point of the concise/detail model
+  ([[file:../specs/CLI/session.md][CLI/session.md]] §"ah session report":
+  =--detail= carries "the agent's own FINAL MESSAGE, copied from the detached
+  log when the run settles", lines 455-462) is that the reader can trust the
+  surfaced orientation when deciding how much more to pull.
+
+* Evidence (code)
+
+  - Fallback hardcodes the flag: =detach.rs:1517-1518=.
+  - Report-file branch propagates the real flag: =detach.rs:1512-1516=; the flag
+    is computed in =session_settle.rs:166-176=; constants
+    =REPORT_LINES=/=REPORT_BYTES= there mirror =FINAL_MESSAGE_LINES=200=,
+    =FINAL_MESSAGE_BYTES=16*1024= (=detach.rs:1660,1663=).
+  - The cut with no signal: =parse_final_message= =detach.rs:1676-1724=
+    (truncating slices at =:1690,1702,1716,1720-1724=); =SettledRun.conclusion=
+    =detach.rs:1350=; =settle_detached_run= =detach.rs:1364-1411=.
+  - Unreachable render: =session_report.rs:1249=, fed by
+    =session_report.rs:1159=.
+  - Spec parity: =specs/Sub-Session-Reporting.md:113-114,142-143=.
+
+* Suggested direction
+
+  Thread the truncation flag through the fallback, matching the report-file
+  path:
+
+  1. Have =parse_final_message= report whether it cut the message — return a
+     small ={ text, truncated }= (or =(String, bool)=), setting =truncated= when
+     either the line-slice or the byte-slice at =:1690/1702/1716/1720-1724=
+     actually drops content.
+  2. Carry it on =SettledRun= (a =conclusion_truncated: bool= beside
+     =conclusion=), set in =settle_detached_run= (=:1378-1381,1405-1410=).
+  3. At =detach.rs:1518= use that value instead of the literal =false=.
+
+  A unit test parameterised over a final message just over 200 lines and one
+  just over 16 KiB should assert the resulting report's =conclusion_truncated=
+  is =true= and the =(truncated)= marker renders — mirroring the existing
+  report-file truncation test (=session_settle.rs:1071-1074=).
+
+* Related
+
+  - [[file:2026-10-26-a-sandboxed-agent-cannot-tunnel-through-ahs-llm-proxy.org][2026-10-26-…llm-proxy]]
+    (resolved) — the same investigation stream.
+  - The warning-bleed in the same =parse_final_message= region (AH's own
+    no-output notice reaching the =[external]= final message) is a distinct
+    fidelity defect in the same function; see the field-test impressions and the
+    =fix/ah-report-warning-bleed= work.

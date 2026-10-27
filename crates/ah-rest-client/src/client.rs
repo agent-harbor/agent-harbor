@@ -1686,6 +1686,56 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
+    /// Search the sessions of the caller's tenant
+    /// (`GET /api/v1/search/sessions`, `specs/Federated-Session-Search.md`
+    /// §3.3): `limit` hits at most, of `agent` only when given.
+    pub async fn search_sessions(
+        &self,
+        query: &str,
+        limit: Option<usize>,
+        agent: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::SessionSearchResponse> {
+        let mut url = self.base_url.join("/api/v1/search/sessions")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", query);
+            if let Some(limit) = limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+            if let Some(agent) = agent {
+                pairs.append_pair("agent", agent);
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
+    /// The turns of a session around the turns that match `around`
+    /// (`GET /api/v1/sessions/{id}/excerpt`), with `context` turns on each
+    /// side, for at most `max` matches.
+    pub async fn session_excerpt(
+        &self,
+        session_id: &str,
+        around: &str,
+        context: Option<usize>,
+        max: Option<usize>,
+    ) -> RestClientResult<ah_rest_api_contract::SessionExcerptResponse> {
+        let mut url = self.base_url.join(&format!(
+            "/api/v1/sessions/{}/excerpt",
+            encode_path_segment(session_id)
+        ))?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("around", around);
+            if let Some(context) = context {
+                pairs.append_pair("context", &context.to_string());
+            }
+            if let Some(max) = max {
+                pairs.append_pair("max", &max.to_string());
+            }
+        }
+        self.get(url.as_ref()).await
+    }
+
     /// List a task's feedback requests (`GET /api/v1/tasks/{id}/feedback`).
     pub async fn list_task_feedback(
         &self,

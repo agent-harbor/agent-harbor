@@ -476,6 +476,12 @@ pub async fn reconcile_registry_into_vault_selected(
     select: &(dyn Fn(&Account) -> bool + Sync),
 ) -> Result<BridgeReport> {
     let mut report = BridgeReport::default();
+    // The retires (and removals of one credential) recorded while the vault
+    // was locked (Q73), before the registry is read: they delete this
+    // device's own secrets of what they retire.
+    report
+        .warnings
+        .extend(crate::credentials::vault_accounts::apply_pending_lifecycle(vault, config).await?);
     let registry = load_registry(config).await.context("load the credential registry")?;
     // Removals made while the vault was locked become tombstones now.
     for label in apply_pending_removals(vault, config).await? {
@@ -1168,7 +1174,13 @@ pub async fn sync_removal(config: &CredentialsConfig, account: &Account) -> Resu
         ));
     }
     let outcome = seal_deletion_tombstone(&mut vault, account, deleted_at)?;
+    // The registry stays a view of the vault (decision Q67, VAR-AREQ1): an
+    // account the vault still lists (its credentials held by other devices,
+    // as after removing a retired copy) is listed again at once, as a
+    // metadata entry, not only after the next pull.
+    let view = crate::credentials::vault_accounts::refresh_view(&mut vault, config).await;
     vault.lock();
+    view.context("list the vault's accounts in the registry")?;
     Ok(outcome)
 }
 

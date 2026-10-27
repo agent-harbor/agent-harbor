@@ -286,7 +286,7 @@ def extract_script_phases(
 
 
 def extract_phases_from_log(stderr: str) -> dict[str, float]:
-    """Extract sandbox phase durations from ``ah agent sandbox`` stderr.
+    """Extract sandbox phase durations from ``ah sandbox`` stderr.
 
     Parses structured ``tracing::info!`` lines with target
     ``ah::sandbox::phases`` and ``elapsed_ms`` fields.  Returns a dict

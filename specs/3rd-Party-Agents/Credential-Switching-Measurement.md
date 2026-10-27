@@ -115,6 +115,14 @@ diagnosis (the record then says it is not vanilla). The probe's own tests:
   and Goose without its `native-file` records (`retryable`, `401`, and `next-turn`
   where the probe drives the agent's TUI), and names the remedy:
   `just probe-agent-credential-switch-versions <agent> <versions>`.
+  The same gate fails for a pinned or recorded version that no row of
+  `agent-credential-switching/strategy.toml` covers, and for a row whose
+  methods differ from what the decision rules of
+  [Credential-Switching.md § Decision rules](Credential-Switching.md#decision-rules)
+  derive from that version's records or whose `retryable_status` is not the
+  status that version was faulted with; the remedy is to measure the version
+  and extend or add the agent's row. A running agent whose version no row
+  covers is substituted (M6) by the switch coordinator.
 - The pull request the `update-agent-versions` workflow opens lists that
   command for each added version in its merge checklist. The workflow's own
   commit skips the prek hook (it cannot run the agents), so the pull request
@@ -192,6 +200,10 @@ Not measured:
   classification, retry-versus-side-request detection, version parsing, the
   gate.
 - `agent-credential-switching/<agent>.jsonl`: the records.
+- `agent-credential-switching/strategy.toml`: the selected strategy per
+  agent and version range, which the gate checks against the records and
+  `ah_credentials::switch_strategy` embeds
+  ([Credential-Switching-Shim.md § Implementation](Credential-Switching-Shim.md#implementation)).
 - The older `scripts/probe_agent_credential_reload.py`
   ([Fault-Injection-and-Credential-Switching.md § Dynamic Credential Reread Experiments](Fault-Injection-and-Credential-Switching.md#dynamic-credential-reread-experiments))
   routes through `LD_PRELOAD` and projects Agent Harbor's own credential

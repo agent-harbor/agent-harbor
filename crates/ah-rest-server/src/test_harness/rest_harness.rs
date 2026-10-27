@@ -245,6 +245,7 @@ impl RestHarness {
             background_db: Arc::clone(&db),
             config: config.clone(),
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
+            session_index: Default::default(),
             session_store: session_store.clone(),
             background_session_store: session_store.clone(),
             agentharborfs_snapshots: Arc::new(

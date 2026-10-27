@@ -125,6 +125,10 @@ impl StoreLimitSnapshots {
     pub fn from_windows(windows: impl IntoIterator<Item = WindowValues>) -> Self {
         let mut by_account: HashMap<String, Vec<WindowValues>> = HashMap::new();
         for window in windows {
+            // A `load` report (decision Q86) is no window of the account.
+            if ah_account_limits::is_load_window(window.window_kind, &window.scope) {
+                continue;
+            }
             by_account.entry(window.account_id.clone()).or_default().push(window);
         }
         Self { by_account }

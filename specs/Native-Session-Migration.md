@@ -214,6 +214,7 @@ kind shows up there until it is decided. The decisions, by format:
 | Claude Code  | `attachment` of kinds `file`, `compact_file_reference`, `edited_text_file`, `hook_*`, `task_status`, `task_reminder`, `goal_status`, `read_truncation_notice`, `plan_file_reference`, `diagnostics`                                                                                                                                                  | `injected-context`                                                                          | Context injected for the model next to a turn                                                                                                                                                                                                                                   |
 | Claude Code  | `attachment` of kinds `date`, `date_change`, `environment`, `session_context`, `model`, `auto_mode`, `credential_org`, `remote_session_change`, reminders, `thinking_drop`, `thinking_stripped` (2.1.263), `prompt_snapshot`, `ultrathink_effort`, `plan_mode`, `plan_mode_exit`                                                                     | `runtime-state`                                                                             | Model and runtime state                                                                                                                                                                                                                                                         |
 | Claude Code  | a `user` record of image blocks only; a `queued_command` without text                                                                                                                                                                                                                                                                                | `empty-content`                                                                             | No text to convert                                                                                                                                                                                                                                                              |
+| Claude Code  | a record with a `uuid` whose line is identical to an earlier line of the same file                                                                                                                                                                                                                                                                   | `duplicate-record`                                                                          | Claude Code wrote the record again, whole; it keys messages by `uuid`, so the copy is the same message, converted at its first place ("A record written again" below)                                                                                                           |
 | Codex        | the records in "Records that convert to no event"                                                                                                                                                                                                                                                                                                    | as listed there                                                                             | See the Codex research doc                                                                                                                                                                                                                                                      |
 | Codex        | `event_msg/task_complete`, a `<turn_aborted>` fragment                                                                                                                                                                                                                                                                                               | `turn-boundary`                                                                             | The end of a turn; kept as `Unknown`                                                                                                                                                                                                                                            |
 | Codex        | `event_msg/thread_rolled_back`                                                                                                                                                                                                                                                                                                                       | `rollback`                                                                                  | No AHR event represents a rollback; kept as `Unknown`                                                                                                                                                                                                                           |
@@ -359,10 +360,30 @@ is kept at its own place in the same shape as below, but named after the
 call's tool, and it is not an orphan: its call converted. Codex's code mode
 (0.156 on) writes each later output of a running `exec` cell, its
 `notify`, as one more `custom_tool_call_output` with the cell's call ID;
-Claude Code 2.1 re-appends a result record it already wrote (the same
-`uuid`), and writes a second result for a call whose first result was an
+Claude Code 2.1 writes a second result for a call whose first result was an
 error. Only AntiGravity's positional IDs are left out, since a repeated ID
-there is a different call.
+there is a different call. A result record Claude Code writes again whole
+(the same `uuid`) is not a further output: it converts once (next
+paragraph).
+
+**A record written again.** Claude Code 2.1 (2.1.220 and 2.1.280 seen)
+sometimes appends a transcript record a second time, whole: the same `uuid`
+and `parentUuid`, often thousands of lines after the first copy. Claude
+Code keys a transcript's messages by `uuid` when it loads one, so the copy
+is the same message. A Claude Code record that carries a `uuid` and whose
+line is identical to an earlier line of the same file converts once, at its
+first place: the reader hands the copy on as one `Unknown` event that keeps
+its raw line, and the import audit counts it as `ignored` under
+`duplicate-record`. Only an identical line is a copy. The fleet's copies
+were identified by `uuid` and `parentUuid` alone, and nothing shows that a
+record reusing an earlier `uuid` with other content is the same message, so
+such a record converts as written: treating it as a copy would drop its
+content, while converting it at worst holds a message twice. A watch that starts
+after a prefix of the file (from its end, or from a byte offset, as when a
+resumed transcript is followed from its length) treats the prefix's records
+as converted, since they converted before it. The copy is not a link of the
+`parentUuid` chain (its first copy is), so the causal gate passes it in file
+order.
 
 A result whose ID no call of the read has is kept, not dropped. It becomes
 a tool result without its call, at the result's own place: a

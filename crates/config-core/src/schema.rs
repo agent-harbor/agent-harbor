@@ -73,7 +73,12 @@ pub struct SchemaRoot {
     /// The section exists because this root is `deny_unknown_fields`: a key with no
     /// schema makes the whole file fail to load, so an invariant over keys nobody can
     /// write is an invariant over nothing.
+    ///
+    /// The schema is the section's own rather than `anyOf [section, null]`, for
+    /// the reason given on `sandbox`: a misspelled key inside `[credentials]` is
+    /// then reported by name instead of as "matches none of the permitted shapes".
     #[serde(default)]
+    #[schemars(with = "ah_config_types::credential_storage::CredentialsConfig")]
     pub credentials: Option<ah_config_types::credential_storage::CredentialsConfig>,
 
     /// `[manager_agent]`: only `[manager_agent.llm-policy]` is typed here (RAR2,

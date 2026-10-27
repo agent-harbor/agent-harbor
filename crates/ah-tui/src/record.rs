@@ -3559,7 +3559,8 @@ fn compute_display_area_for_pty(outer_cols: u16, outer_rows: u16, gutter_width: 
 enum EscAction {
     DismissTaskEntryOverlay,
     ExitSearch,
-    InterruptAgent,
+    /// Write ESC to the agent's PTY and arm the exit confirmation.
+    ForwardToAgent,
     ExitRecorder,
 }
 
@@ -3654,19 +3655,18 @@ impl DirectChildTracker {
     }
 }
 
-/// If the child has produced output recently, treat ESC as an interrupt first.
-/// Otherwise (quiet/idle), allow immediate exit+refocus on first ESC.
-const ESC_INTERRUPT_RECENT_OUTPUT_WINDOW_MS: u64 = 1200;
+/// How long after an ESC that reached the agent a second ESC closes the
+/// recorder (`specs/ah-agent-record.md` § "Key interactions": double-press to
+/// exit).
+const ESC_EXIT_CONFIRMATION_WINDOW: std::time::Duration = std::time::Duration::from_millis(1000);
 
-/// Returns true only when PTY output was observed recently enough to consider
-/// the pane active for ESC interrupt-first behavior.
-///
-/// `None` means no PTY output has been observed yet in this recorder session.
-/// In that startup state, ESC should behave as idle and exit/refocus immediately.
-fn has_recent_pty_output(last_pty_output_at: Option<std::time::Instant>) -> bool {
-    last_pty_output_at.is_some_and(|instant| {
-        instant.elapsed() <= std::time::Duration::from_millis(ESC_INTERRUPT_RECENT_OUTPUT_WINDOW_MS)
-    })
+/// Whether an ESC forwarded at `armed_at` still arms the exit confirmation at
+/// `now`.
+fn esc_exit_confirmation_armed(
+    armed_at: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    armed_at.is_some_and(|at| now.saturating_duration_since(at) <= ESC_EXIT_CONFIRMATION_WINDOW)
 }
 
 /// Determine how an ESC keypress should be handled in the live recorder viewer.
@@ -3674,26 +3674,26 @@ fn has_recent_pty_output(last_pty_output_at: Option<std::time::Instant>) -> bool
 /// The order matters:
 /// 1. Dismiss instruction overlay first.
 /// 2. Exit search mode second.
-/// 3. Exit recorder only when previously armed by ESC (after Ctrl+C) or when
-///    the child has already exited, or when the pane is currently idle
-///    (no recent PTY output).
-/// 4. Otherwise (agent actively producing output), treat ESC as an interrupt
-///    request (Ctrl+C).
+/// 3. Exit recorder when the child has already exited, or when the previous
+///    ESC reached the agent within [`ESC_EXIT_CONFIRMATION_WINDOW`] (the
+///    double press).
+/// 4. Otherwise the ESC is the agent's: it is written to the PTY, so the
+///    agent's own ESC behaviour (cancel a dialog, interrupt a turn) applies,
+///    busy or idle. A single ESC never kills the agent.
 fn resolve_esc_action(
     task_entry_visible: bool,
     search_active: bool,
     exit_confirmation_armed: bool,
     exited: bool,
-    has_recent_output: bool,
 ) -> EscAction {
     if task_entry_visible {
         EscAction::DismissTaskEntryOverlay
     } else if search_active {
         EscAction::ExitSearch
-    } else if exit_confirmation_armed || exited || !has_recent_output {
+    } else if exit_confirmation_armed || exited {
         EscAction::ExitRecorder
     } else {
-        EscAction::InterruptAgent
+        EscAction::ForwardToAgent
     }
 }
 
@@ -9053,10 +9053,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Main event loop - process events sequentially through unified pipeline
     let mut exited = false;
     let mut process_exit_code: Option<u32> = None;
-    // Tracks whether the agent was interrupted by a previous ESC (Ctrl+C sent).
-    // Next ESC while armed (or after agent exited) kills + exits + switches to dashboard.
-    // Reset on any non-ESC key so the user can interact normally after one interrupt.
+    // Tracks whether a previous ESC reached the agent. Next ESC within
+    // ESC_EXIT_CONFIRMATION_WINDOW (or after the agent exited) kills + exits +
+    // switches to dashboard. Reset on any non-ESC key so the user can interact
+    // normally after one ESC.
     let mut exit_confirmation_armed = false;
+    let mut exit_confirmation_armed_at: Option<std::time::Instant> = None;
     // Set when the user explicitly ESC-exits. Skips the post-recording activity UI
     // and frame scrollback dump since the user wants to leave immediately.
     let mut esc_exit_requested = false;
@@ -9233,6 +9235,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 // two-press sequence resets when the user interacts normally.
                                 if !matches!(key.code, crossterm::event::KeyCode::Esc) {
                                     exit_confirmation_armed = false;
+                                    exit_confirmation_armed_at = None;
                                     view_model.exit_confirmation_armed = false;
                                     view_model.status_bar.exit_confirmation_message = None;
                                 }
@@ -9243,21 +9246,26 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 let mut call_view_model_update = true;
 
                                 if key.code == crossterm::event::KeyCode::Esc {
-                                    // ESC behaviour (mirrors native claude/codex):
+                                    // ESC behaviour (HL7 of the Host-Home Launch
+                                    // Composition milestones):
                                     //   1. Dismiss overlay / exit search (if active)
-                                    //   2. Agent running → Ctrl+C to interrupt, stay in pane
-                                    //   3. Agent not running (interrupted or exited) →
-                                    //      switch to dashboard + kill + exit
+                                    //   2. Agent exited, or a second ESC within the
+                                    //      confirmation window → switch to dashboard,
+                                    //      kill + exit
+                                    //   3. Otherwise the ESC is written to the agent
+                                    //      (cancel a dialog, interrupt a turn), idle or
+                                    //      busy, and arms the confirmation.
                                     forward_to_pty = false;
                                     call_view_model_update = false;
-                                    let has_recent_output =
-                                        has_recent_pty_output(last_pty_output_at);
+                                    exit_confirmation_armed = esc_exit_confirmation_armed(
+                                        exit_confirmation_armed_at,
+                                        std::time::Instant::now(),
+                                    );
                                     match resolve_esc_action(
                                         view_model.task_entry_visible,
                                         view_model.search_state.is_some(),
                                         exit_confirmation_armed,
                                         exited,
-                                        has_recent_output,
                                     ) {
                                         EscAction::DismissTaskEntryOverlay => {
                                             view_model.cancel_instruction_overlay();
@@ -9266,7 +9274,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                             view_model.exit_search();
                                         }
                                         EscAction::ExitRecorder => {
-                                            // Agent is not running (was interrupted or already exited).
+                                            // Second ESC within the confirmation window, or the agent already exited.
                                             // Return focus to dashboard first, then terminate this recorder pane.
                                             info!(
                                                 "ESC pressed, switching focus to dashboard and exiting recorder"
@@ -9281,11 +9289,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                             exited = true;
                                             break;
                                         }
-                                        EscAction::InterruptAgent => {
-                                            // Agent is running — interrupt with Ctrl+C, stay in pane.
-                                            info!("ESC pressed, sending Ctrl+C to agent");
-                                            write_operator_input(&mut session, &mut tui_injection, &[0x03]);
+                                        EscAction::ForwardToAgent => {
+                                            // The agent's own ESC handling applies; stay in pane.
+                                            debug!("ESC pressed, forwarding ESC to agent");
+                                            view_model.refocus_on_agent_input();
+                                            write_operator_input(&mut session, &mut tui_injection, &[0x1b]);
                                             exit_confirmation_armed = true;
+                                            exit_confirmation_armed_at = Some(std::time::Instant::now());
                                             view_model.exit_confirmation_armed = true;
                                             view_model.status_bar.exit_confirmation_message = Some(
                                                 "Press ESC again to close and return to dashboard"
@@ -12220,7 +12230,7 @@ mod runner_manifest_tests {
 #[cfg(test)]
 mod esc_action_tests {
     use super::{
-        ESC_INTERRUPT_RECENT_OUTPUT_WINDOW_MS, EscAction, has_recent_pty_output, resolve_esc_action,
+        ESC_EXIT_CONFIRMATION_WINDOW, EscAction, esc_exit_confirmation_armed, resolve_esc_action,
     };
     use std::io::Write;
     use std::time::{Duration, Instant, SystemTime};
@@ -12268,229 +12278,96 @@ mod esc_action_tests {
     #[test]
     fn esc_prioritizes_dismissing_task_overlay() {
         let mut log = TestLog::new("esc_prioritizes_dismissing_task_overlay");
-        let action = resolve_esc_action(true, true, true, true, true);
+        let action = resolve_esc_action(true, true, true, true);
         let _ = writeln!(log.file, "action={action:?}");
         assert_eq!(action, EscAction::DismissTaskEntryOverlay);
     }
 
     #[test]
-    fn esc_exits_search_before_interrupt_or_exit() {
-        let mut log = TestLog::new("esc_exits_search_before_interrupt_or_exit");
-        let action = resolve_esc_action(false, true, true, false, true);
+    fn esc_exits_search_before_forwarding_or_exit() {
+        let mut log = TestLog::new("esc_exits_search_before_forwarding_or_exit");
+        let action = resolve_esc_action(false, true, true, false);
         let _ = writeln!(log.file, "action={action:?}");
         assert_eq!(action, EscAction::ExitSearch);
     }
 
+    /// An already-exited agent: ESC closes the recorder (nothing to forward to).
     #[test]
-    fn esc_exits_recorder_when_confirmation_is_armed() {
-        let mut log = TestLog::new("esc_exits_recorder_when_confirmation_is_armed");
-        let action = resolve_esc_action(false, false, true, false, true);
+    fn esc_exits_recorder_when_agent_already_exited() {
+        let mut log = TestLog::new("esc_exits_recorder_when_agent_already_exited");
+        let action = resolve_esc_action(false, false, false, true);
         let _ = writeln!(log.file, "action={action:?}");
         assert_eq!(action, EscAction::ExitRecorder);
     }
 
+    /// HL7 of the Host-Home Launch Composition milestones: a single ESC is
+    /// written to the agent PTY, whether the agent is idle or busy (the
+    /// decision no longer depends on recent output, so an idle agent is
+    /// never killed by one ESC); a second ESC within
+    /// `ESC_EXIT_CONFIRMATION_WINDOW` exits the recorder, one after it is
+    /// forwarded again. The real-PTY half (the byte reaches the agent's
+    /// terminal) is `recorder_delivers_keys_to_the_agent_pty` in
+    /// `crates/ah-cli/tests/recorder_terminal_input_e2e.rs`.
     #[test]
-    fn esc_interrupts_agent_on_first_press() {
-        let mut log = TestLog::new("esc_interrupts_agent_on_first_press");
-        let action = resolve_esc_action(false, false, false, false, true);
-        let _ = writeln!(log.file, "action={action:?}");
-        assert_eq!(action, EscAction::InterruptAgent);
+    fn esc_is_forwarded_to_agent_and_double_esc_exits() {
+        let mut log = TestLog::new("esc_is_forwarded_to_agent_and_double_esc_exits");
+        let start = Instant::now();
+
+        // First press: nothing armed yet.
+        let armed = esc_exit_confirmation_armed(None, start);
+        let first = resolve_esc_action(false, false, armed, false);
+        let _ = writeln!(log.file, "first armed={armed} -> {first:?}");
+        assert!(!armed);
+        assert_eq!(first, EscAction::ForwardToAgent);
+
+        // Second press inside the window: exit.
+        let inside = start + ESC_EXIT_CONFIRMATION_WINDOW / 2;
+        let armed = esc_exit_confirmation_armed(Some(start), inside);
+        let second = resolve_esc_action(false, false, armed, false);
+        let _ = writeln!(log.file, "second (inside) armed={armed} -> {second:?}");
+        assert!(armed);
+        assert_eq!(second, EscAction::ExitRecorder);
+
+        // Second press after the window: forwarded again, never an exit.
+        let outside = start + ESC_EXIT_CONFIRMATION_WINDOW + Duration::from_millis(1);
+        let armed = esc_exit_confirmation_armed(Some(start), outside);
+        let late = resolve_esc_action(false, false, armed, false);
+        let _ = writeln!(log.file, "second (late) armed={armed} -> {late:?}");
+        assert!(!armed);
+        assert_eq!(late, EscAction::ForwardToAgent);
     }
 
-    #[test]
-    fn esc_exits_directly_when_agent_is_idle() {
-        let mut log = TestLog::new("esc_exits_directly_when_agent_is_idle");
-        let action = resolve_esc_action(false, false, false, false, false);
-        let _ = writeln!(log.file, "action={action:?}");
-        assert_eq!(action, EscAction::ExitRecorder);
-    }
-
-    /// Regression: before the first PTY data event arrives, ESC should treat
-    /// the pane as idle (no recent output), not active.
-    #[test]
-    fn recent_output_is_false_before_first_pty_event() {
-        let mut log = TestLog::new("recent_output_is_false_before_first_pty_event");
-        let recent = has_recent_pty_output(None);
-        let _ = writeln!(log.file, "recent={recent}");
-        assert!(
-            !recent,
-            "no PTY output observed yet must be treated as not recent"
-        );
-    }
-
-    #[test]
-    fn recent_output_respects_time_window_boundaries() {
-        let mut log = TestLog::new("recent_output_respects_time_window_boundaries");
-        let fresh = Some(Instant::now());
-        let stale = Instant::now()
-            .checked_sub(Duration::from_millis(
-                ESC_INTERRUPT_RECENT_OUTPUT_WINDOW_MS + 50,
-            ))
-            .expect("checked_sub for stale instant");
-        let stale = Some(stale);
-
-        let fresh_recent = has_recent_pty_output(fresh);
-        let stale_recent = has_recent_pty_output(stale);
-        let _ = writeln!(
-            log.file,
-            "fresh_recent={fresh_recent}, stale_recent={stale_recent}"
-        );
-
-        assert!(fresh_recent, "fresh PTY output should be recent");
-        assert!(!stale_recent, "stale PTY output should not be recent");
-    }
-
-    /// Regression: startup ESC path should exit/refocus immediately when no PTY
-    /// output has been observed yet.
-    #[test]
-    fn esc_startup_path_exits_when_no_pty_output_observed() {
-        let mut log = TestLog::new("esc_startup_path_exits_when_no_pty_output_observed");
-        let has_recent_output = has_recent_pty_output(None);
-        let action = resolve_esc_action(false, false, false, false, has_recent_output);
-        let _ = writeln!(
-            log.file,
-            "has_recent_output={has_recent_output}, action={action:?}"
-        );
-        assert_eq!(
-            action,
-            EscAction::ExitRecorder,
-            "startup ESC with no PTY output must exit/refocus immediately"
-        );
-    }
-
-    /// Verifies that an already-exited process always maps to `ExitRecorder`,
-    /// regardless of whether recent output was observed (the PTY can still
-    /// have buffered output after exit).
-    #[test]
-    fn esc_exits_recorder_when_agent_already_exited_with_recent_output() {
-        let mut log =
-            TestLog::new("esc_exits_recorder_when_agent_already_exited_with_recent_output");
-        let action = resolve_esc_action(false, false, false, true, true);
-        let _ = writeln!(log.file, "action={action:?}");
-        assert_eq!(action, EscAction::ExitRecorder);
-    }
-
-    /// Simulates the full two-press ESC sequence on an actively running agent:
-    ///
-    /// 1. First ESC while agent is active → `InterruptAgent` (sends Ctrl+C).
-    /// 2. After the interrupt, `exit_confirmation_armed` is set.
-    /// 3. Second ESC with armed=true → `ExitRecorder` (refocus to dashboard).
-    ///
-    /// This is the primary user-facing ESC-to-dashboard flow.
-    #[test]
-    fn esc_two_press_sequence_on_active_agent() {
-        let mut log = TestLog::new("esc_two_press_sequence_on_active_agent");
-
-        // Press 1: agent actively producing output → interrupt
-        let first = resolve_esc_action(false, false, false, false, true);
-        let _ = writeln!(log.file, "first_press={first:?}");
-        assert_eq!(
-            first,
-            EscAction::InterruptAgent,
-            "first ESC on active agent must send interrupt"
-        );
-
-        // After first press, the event loop sets exit_confirmation_armed = true.
-        // The agent may still produce output during interrupt handling.
-        // Press 2: armed + active output → exit
-        let second = resolve_esc_action(false, false, true, false, true);
-        let _ = writeln!(log.file, "second_press={second:?}");
-        assert_eq!(
-            second,
-            EscAction::ExitRecorder,
-            "second ESC with armed confirmation must exit (refocus to dashboard)"
-        );
-    }
-
-    /// Verifies that task entry overlay always has highest priority, even when
-    /// search is active, exit is armed, and agent has exited.
-    #[test]
-    fn esc_overlay_has_absolute_priority() {
-        let mut log = TestLog::new("esc_overlay_has_absolute_priority");
-
-        // All other flags set to their "would trigger" values
-        let combinations = [
-            (true, true, true, true),
-            (true, false, true, true),
-            (true, true, false, false),
-            (true, false, false, true),
-        ];
-        for (search, armed, exited, recent) in combinations {
-            let action = resolve_esc_action(true, search, armed, exited, recent);
-            let _ = writeln!(
-                log.file,
-                "search={search}, armed={armed}, exited={exited}, recent={recent} → {action:?}"
-            );
-            assert_eq!(
-                action,
-                EscAction::DismissTaskEntryOverlay,
-                "overlay must win over search={search}, armed={armed}, \
-                 exited={exited}, recent={recent}"
-            );
-        }
-    }
-
-    /// Verifies that search mode always has second priority, regardless of
-    /// armed/exited/recent_output state.
-    #[test]
-    fn esc_search_has_second_priority() {
-        let mut log = TestLog::new("esc_search_has_second_priority");
-
-        let combinations = [
-            (true, true, true),
-            (true, false, true),
-            (false, true, false),
-            (false, false, false),
-        ];
-        for (armed, exited, recent) in combinations {
-            let action = resolve_esc_action(false, true, armed, exited, recent);
-            let _ = writeln!(
-                log.file,
-                "armed={armed}, exited={exited}, recent={recent} → {action:?}"
-            );
-            assert_eq!(
-                action,
-                EscAction::ExitSearch,
-                "search must win over armed={armed}, exited={exited}, recent={recent}"
-            );
-        }
-    }
-
-    /// Exhaustive test: all 32 combinations of 5 boolean inputs.
-    ///
-    /// Documents the complete truth table of `resolve_esc_action`, ensuring
-    /// no state combination produces an unexpected result.
+    /// Exhaustive test: all 16 combinations of the 4 boolean inputs.
     #[test]
     fn esc_action_exhaustive_truth_table() {
         let mut log = TestLog::new("esc_action_exhaustive_truth_table");
 
-        for bits in 0u8..32 {
-            let overlay = bits & 0b10000 != 0;
-            let search = bits & 0b01000 != 0;
-            let armed = bits & 0b00100 != 0;
-            let exited = bits & 0b00010 != 0;
-            let recent = bits & 0b00001 != 0;
+        for bits in 0u8..16 {
+            let overlay = bits & 0b1000 != 0;
+            let search = bits & 0b0100 != 0;
+            let armed = bits & 0b0010 != 0;
+            let exited = bits & 0b0001 != 0;
 
-            let action = resolve_esc_action(overlay, search, armed, exited, recent);
+            let action = resolve_esc_action(overlay, search, armed, exited);
             let expected = if overlay {
                 EscAction::DismissTaskEntryOverlay
             } else if search {
                 EscAction::ExitSearch
-            } else if armed || exited || !recent {
+            } else if armed || exited {
                 EscAction::ExitRecorder
             } else {
-                EscAction::InterruptAgent
+                EscAction::ForwardToAgent
             };
 
             let _ = writeln!(
                 log.file,
                 "overlay={overlay}, search={search}, armed={armed}, \
-                 exited={exited}, recent={recent} → {action:?} (expected {expected:?})"
+                 exited={exited} → {action:?} (expected {expected:?})"
             );
             assert_eq!(
                 action, expected,
-                "mismatch at bits={bits:05b}: overlay={overlay}, search={search}, \
-                 armed={armed}, exited={exited}, recent={recent}"
+                "mismatch at bits={bits:04b}: overlay={overlay}, search={search}, \
+                 armed={armed}, exited={exited}"
             );
         }
     }

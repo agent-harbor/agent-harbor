@@ -132,6 +132,7 @@
 //! to the limits themselves.
 
 use ah_breakage_report::{ChangedField, Expected, FieldPath, Observed};
+use ah_domain_types::model_defaults::identifiers;
 use serde_json::{Map, Value};
 
 use crate::ObservedAccount;
@@ -894,13 +895,13 @@ const ANTHROPIC_WINDOWS: &[(&str, WindowKind, &str, Option<i64>)] = &[
     (
         "seven_day_opus",
         WindowKind::Weekly,
-        "opus",
+        identifiers::OPUS,
         Some(SEVEN_DAYS_SECONDS),
     ),
     (
         "seven_day_sonnet",
         WindowKind::Weekly,
-        "sonnet",
+        identifiers::SONNET,
         Some(SEVEN_DAYS_SECONDS),
     ),
 ];

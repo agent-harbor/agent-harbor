@@ -609,3 +609,51 @@ fn an_empty_user_layer_resolves_like_a_missing_one() {
         );
     }
 }
+
+/// A misspelled key inside `[credentials]` is reported **by name**, and the
+/// registry keys `ah_credentials` reads load.
+///
+/// `credentials` is typed with its own schema (not `anyOf [section, null]`),
+/// so the fault names the unexpected key; under the `anyOf` it was only "the
+/// value matches none of the permitted shapes" at `credentials`, which tells
+/// the operator nothing about which of the section's keys to fix.
+///
+/// @tag config-core
+/// @tag unit
+#[test]
+fn a_misspelled_credentials_key_is_named() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // PREMISE: the documented registry keys load as a layer.
+    let good = write(
+        tmp.path(),
+        "[credentials]\nstorage-path = \"/srv/credentials\"\n\
+         default-accounts = { codex = \"work\" }\n\
+         [credentials.auto-verify]\non-start = true\n",
+    );
+    let resolved = load_all(&user_scope_only(&good), None).expect("resolve a valid layer");
+    assert!(
+        resolved.layer_errors.is_empty(),
+        "the documented [credentials] keys must load, got {:?}",
+        resolved.layer_errors
+    );
+    assert_eq!(
+        resolved.json.pointer("/credentials/default-accounts/codex"),
+        Some(&serde_json::json!("work"))
+    );
+
+    let misspelled = write(
+        tmp.path(),
+        "[credentials]\nstorage-pth = \"/srv/credentials\"\n",
+    );
+    let resolved = load_all(&user_scope_only(&misspelled), None).expect("lenient policy resolves");
+    let error = resolved.layer_errors.first().expect("the dropped layer is recorded");
+    assert!(
+        error.faults.iter().any(|fault| matches!(
+            fault,
+            LayerFault::Key { key, problem } if key == "credentials" && problem.contains("storage-pth")
+        )),
+        "the fault must name the misspelled key, got {:?}",
+        error.faults
+    );
+}

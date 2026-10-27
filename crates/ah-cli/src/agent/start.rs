@@ -9468,7 +9468,12 @@ impl AgentStartArgs {
                     delegated_cgroup_root,
                     self.sandbox_mode.into(),
                     agent_harbor_daemon_dir.as_deref(),
-                )?;
+                )?
+                // The agent's sandbox never outlives this launcher, even when
+                // it is `SIGKILL`ed: the setup helper and the PID-namespace
+                // init die with it, and the init's death kills the whole
+                // namespace. Signals stay this launcher's own to handle.
+                .dying_with_launcher();
 
                 tracing::debug!("Linux sandbox: sandbox configuration created successfully");
 
@@ -12484,6 +12489,11 @@ impl AgentStartArgs {
     ) -> anyhow::Result<()> {
         self.launch_affinity.live_session_counts =
             launch_affinity.live_session_counts(session_record).await;
+        // Decision Q86: the per-account cap and the live load count the
+        // account's sessions on every device.
+        launch_affinity
+            .add_other_devices_load(&mut self.launch_affinity.live_session_counts, self.agent)
+            .await;
         self.launch_affinity.limit_snapshots =
             std::sync::Arc::new(launch_affinity.limit_snapshots().await);
         let Some(record) = session_record else {

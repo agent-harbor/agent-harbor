@@ -59,6 +59,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         enable_cors: args.cors,
         config_file: args.config.clone(),
         event_storage_policy: args.event_storage_policy,
+        // The standalone server indexes recordings as they are uploaded
+        // (Fleet-Session-Archive.md §4).
+        index_recordings_on_upload: true,
         ..Default::default()
     };
 
