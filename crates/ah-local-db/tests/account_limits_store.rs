@@ -847,6 +847,87 @@ async fn test_al27_a_changed_banked_reset_count_reaches_history_on_both_backends
     exercise_banked_resets(&mut log, &postgres).await;
 }
 
+/// AL27 review: the banked-reset row through the synchronization as it
+/// stands (AL15-AL17), with no code of its own. A device's two history rows
+/// (3, then 2) are its pending upload; the server stores the batch; the
+/// server's latest row is what a pull serves; and a second device merging
+/// that pull holds the row with its count, unit, scope and next
+/// availability. The organizations stand in for the three databases.
+async fn exercise_banked_reset_sync(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let (device_org, server_org, peer_org) = (
+        fresh("org-al27-dev"),
+        fresh("org-al27-srv"),
+        fresh("org-al27-peer"),
+    );
+    let device = "a27000000000000000000000000000d1";
+    let next_available = NOW + 3 * HOUR_MS;
+    for (count, at) in [(3.0, NOW), (2.0, NOW + MINUTE_MS)] {
+        let mut reading = banked_resets(count, at);
+        reading.values.device_id = device.to_string();
+        reading.values.reset_at_ms = Some(next_available);
+        reading.values.label = Some("five_hour".into());
+        store
+            .record_observation(&device_org, &reading, None, at)
+            .await
+            .expect("the device records the row");
+    }
+    let pending = store
+        .pending_uploads(&device_org, device, 0, 100)
+        .await
+        .expect("the pending upload");
+    let pushed: Vec<Option<f64>> =
+        pending.iter().map(|row| row.observation.values.limit_value).collect();
+    log.record(format!("banked-reset upload: {pushed:?}"));
+    assert_eq!(pushed, [Some(3.0), Some(2.0)], "both counts are pushed");
+    assert!(pending.iter().all(|row| row.observation.values.scope == "reset_credits"));
+
+    let batch: Vec<(WindowObservation, Option<i64>)> = pending
+        .iter()
+        .map(|row| (row.observation.clone(), Some(row.local_seq)))
+        .collect();
+    store
+        .record_batch(&server_org, &batch, None, NOW + 2 * MINUTE_MS)
+        .await
+        .expect("the server stores the batch");
+    let pulled = store.pulled_windows(&server_org, None).await.expect("the pull");
+    assert_eq!(pulled.len(), 1, "{pulled:#?}");
+    let served = &pulled[0].row.values;
+    assert_eq!(
+        (
+            served.window_kind,
+            served.scope.as_str(),
+            served.limit_value
+        ),
+        (WindowKind::Credits, "reset_credits", Some(2.0))
+    );
+
+    store
+        .record_pulled_window(&peer_org, served, pulled[0].local_seq, NOW + 3 * MINUTE_MS)
+        .await
+        .expect("the peer merges the pull");
+    let peer = store.latest_windows(&peer_org, Some("codex:work-b")).await.expect("latest");
+    assert_eq!(peer.len(), 1, "{peer:#?}");
+    let row = &peer[0].values;
+    assert_eq!(row.limit_value, Some(2.0));
+    assert_eq!(row.unit.as_deref(), Some("resets"));
+    assert_eq!(row.reset_at_ms, Some(next_available));
+    assert_eq!(row.label.as_deref(), Some("five_hour"));
+    assert_eq!(row.device_id, device, "the observing device is kept");
+}
+
+/// AL27 review, older clients and servers: the banked-reset row is carried
+/// by the existing push, ingest and pull on both backends, unchanged.
+#[tokio::test]
+async fn test_al27_the_banked_reset_row_synchronizes_on_both_backends() {
+    let mut log = TestLog::new("account-limits-banked-reset-sync");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_banked_reset_sync(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_banked_reset_sync(&mut log, &postgres).await;
+}
+
 #[tokio::test]
 async fn test_store_newer_limited_observation_without_reset_replaces_older_ok_row() {
     let mut log = TestLog::new("account-limits-limited-no-reset");
