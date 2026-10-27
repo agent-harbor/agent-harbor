@@ -999,12 +999,11 @@ fn e2e_practices_cli_enable_disable_scopes() {
     );
     assert!(!ok, "a pinned key is refused");
     assert!(
-        stderr.contains(&format!(
-            "refusing to write extensions.fb-practice.enabled at the repo-user scope ({}): it is \
-             pinned by the user scope ({})",
-            fixture.repo_user_config().display(),
-            fixture.user_config().display()
-        )),
+        stderr.contains(
+            "Cannot set 'extensions.fb-practice.enabled' in repo-user scope: it is enforced by \
+             the user scope's pin on 'extensions.fb-practice.enabled', which a repo-user value \
+             cannot override"
+        ),
         "{stderr}"
     );
     assert_eq!(read(&fixture.repo_config()), repo_before);
@@ -1021,6 +1020,79 @@ fn e2e_practices_cli_enable_disable_scopes() {
     assert!(
         stderr.contains("'nowhere' is not installed and is not a built-in"),
         "{stderr}"
+    );
+}
+
+/// Plugin Framework X10 (`specs/Configuration.md` §"Admin-enforced values"):
+/// `ah extensions enable|disable` refuse a key a pin below the target scope
+/// covers through a TABLE — `[extensions]` or `[extensions.<NAME>]` — not only
+/// a pin on the exact `extensions.<NAME>.enabled` key, with the refusal every
+/// configuration writer reports, and so does `--clear` (`delete`). Each refusal
+/// leaves the scope file unchanged; with the pin gone the same command writes.
+/// Before, only an exact-key pin was refused, so these writes were made and
+/// reported done although the merge discarded them.
+#[test]
+fn e2e_practices_enable_disable_refuse_a_table_pin_below_the_scope() {
+    let mut log = TestLog::new("enable-disable-table-pin");
+    let fixture = Fixture::new();
+    install_branching_pair(&fixture);
+    fixture.write_repo("[extensions.fb-practice]\nenabled = false\n");
+
+    for pinned in ["extensions", "extensions.fb-practice"] {
+        fixture.write_user(&format!("enforced = [\"{pinned}\"]\n"));
+        let repo_before = read(&fixture.repo_config());
+        for (args, verb) in [
+            (
+                vec!["extensions", "enable", "fb-practice", "--scope", "repo"],
+                "set",
+            ),
+            (
+                vec!["extensions", "disable", "fb-practice", "--scope", "repo"],
+                "set",
+            ),
+            (
+                vec![
+                    "extensions",
+                    "disable",
+                    "fb-practice",
+                    "--scope",
+                    "repo",
+                    "--clear",
+                ],
+                "delete",
+            ),
+        ] {
+            let (ok, _, stderr) = fixture.ah(&mut log, &args);
+            assert!(
+                !ok,
+                "{args:?} under the pin on {pinned} is refused: {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!(
+                    "Cannot {verb} 'extensions.fb-practice.enabled' in repo scope: it is \
+                     enforced by the user scope's pin on '{pinned}', which a repo value cannot \
+                     override"
+                )),
+                "{args:?} under the pin on {pinned}: {stderr}"
+            );
+            assert_eq!(
+                read(&fixture.repo_config()),
+                repo_before,
+                "{args:?}: the refused write changes nothing"
+            );
+        }
+    }
+
+    // Without the pin the same command writes.
+    fixture.write_user("");
+    let (ok, _, stderr) = fixture.ah(
+        &mut log,
+        &["extensions", "enable", "fb-practice", "--scope", "repo"],
+    );
+    assert!(ok, "{stderr}");
+    assert!(
+        read(&fixture.repo_config()).unwrap().contains("enabled = true"),
+        "the unpinned write is made"
     );
 }
 

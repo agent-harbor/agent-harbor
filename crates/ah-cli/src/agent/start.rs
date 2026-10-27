@@ -7455,27 +7455,44 @@ impl AgentStartArgs {
     /// The directory whose `.agents/config.toml` the policy floor must read.
     ///
     /// Starts at `--cwd` (or the process working directory) and walks up to the
-    /// nearest ancestor holding an `.agents` directory, falling back to the
+    /// nearest version-control root ([`config_core::paths::discover_repo_root`],
+    /// the rule every repository-configuration consumer shares —
+    /// `specs/Configuration.md` §"Repository discovery"), falling back to the
     /// starting directory. The walk is bounded by the filesystem root, so it
-    /// terminates on any path; it touches only directory metadata, so it is cheap
-    /// enough to run before every launch.
-    /// TPWI **M18** moved the walk itself into
-    /// [`config_core::paths::discover_repo_root`], because M18 discharges M17
-    /// residual 2 by giving `ah config --explain-security` the same discovery — and
-    /// two independent copies of "which repository is this" is how the gate and the
-    /// report stop describing the same one.
+    /// terminates on any path; it touches only metadata, so it is cheap enough to
+    /// run before every launch.
+    /// TPWI **M18** moved the walk itself into config-core, because M18 discharges
+    /// M17 residual 2 by giving `ah config --explain-security` the same discovery —
+    /// and two independent copies of "which repository is this" is how the gate and
+    /// the report stop describing the same one.
     ///
     /// The fallback to `start` is kept here and deliberately *not* in the shared
-    /// function: for the gate, `Some(<a directory with no .agents>)` and `None` are
-    /// equivalent (`load_config` finds no layer either way), whereas the report needs
-    /// them distinguished so that "outside any repository" can print
-    /// `(no scope set it)` rather than a scope it invented.
+    /// function: for the gate, `Some(<a directory outside any repository>)` and
+    /// `None` differ only in that the former reads that directory's `.agents` (as
+    /// a launch there always has), whereas the report needs them distinguished so
+    /// that "outside any repository" can print `(no scope set it)` rather than a
+    /// scope it invented.
     fn policy_floor_repo_root(cwd: Option<&Path>) -> Option<PathBuf> {
         let start = match cwd {
             Some(path) => path.to_path_buf(),
             None => std::env::current_dir().ok()?,
         };
         config_core::paths::discover_repo_root(&start).or(Some(start))
+    }
+
+    /// The repository every configuration resolution of this launch reads, as
+    /// the text `load_config` takes: [`Self::policy_floor_repo_root`] of
+    /// `--cwd`.
+    ///
+    /// The policy-floor gate and the session must read the **same** repository
+    /// layers. The session's own resolutions (Extras, role Extras, credential
+    /// projection, the role prompt) used to take `--cwd` literally while the gate
+    /// walked up from it, so a launch from a subdirectory was gated on one
+    /// repository's `.agents/config.toml` and configured by another's (or by
+    /// none).
+    pub(crate) fn session_repo_root(&self) -> Option<String> {
+        Self::policy_floor_repo_root(self.cwd.as_deref())
+            .map(|root| root.to_string_lossy().into_owned())
     }
 
     /// TPWI **M17**: the third-party-grant policy floor, evaluated over the
@@ -7532,9 +7549,9 @@ impl AgentStartArgs {
         // would read no repo layer at all — and the hostile `.agents/config.toml`
         // this milestone exists to contain would never reach it. Resolve from
         // `--cwd`, else the process working directory, walking up to the nearest
-        // ancestor that has an `.agents` directory.
-        let repo = Self::policy_floor_repo_root(self.cwd.as_deref())
-            .map(|p| p.to_string_lossy().into_owned());
+        // version-control root — the repository the session itself is configured
+        // from (`Self::session_repo_root`).
+        let repo = self.session_repo_root();
 
         let mut credential_storage =
             ah_config_types::credential_storage::CredentialStorageRequest::default();
@@ -10978,13 +10995,12 @@ impl AgentStartArgs {
         if self.direct_remote_base_url().is_none() {
             self.resolve_prompt_snapshot()?;
         } else if let Some(role) = self.role.as_deref() {
-            let merged = crate::config::load_config(
-                self.cwd.as_ref().and_then(|cwd| cwd.to_str()),
-                None,
-                None,
-            )
-            .map(|resolved| resolved.resolved_json)
-            .unwrap_or(serde_json::Value::Null);
+            // The role is resolved against the session's repository, as the
+            // local assembly does (`session_repo_root`).
+            let merged =
+                crate::config::load_config(self.session_repo_root().as_deref(), None, None)
+                    .map(|resolved| resolved.resolved_json)
+                    .unwrap_or(serde_json::Value::Null);
             ah_prompt_assembly::role::resolve_role(role, &merged)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
         }
@@ -11255,7 +11271,7 @@ impl AgentStartArgs {
         // resolver reads; the per-scope `[extensions] default` array history feeds the
         // file→key-model bridge under the monotonic floor. A config-load hiccup
         // must not break a launch that uses no Extras.
-        let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+        let repo_path = self.session_repo_root();
         let config_result = match crate::config::load_config(repo_path.as_deref(), None, None) {
             Ok(result) => result,
             Err(error) => {
@@ -11604,7 +11620,7 @@ impl AgentStartArgs {
         // no CLI role flags is a strict no-op.
         let mut loaded_config = None;
         let (session_loop_roles, review_agents) = {
-            let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+            let repo_path = self.session_repo_root();
             match crate::config::load_config(repo_path.as_deref(), None, None) {
                 Ok(result) => {
                     let roles = (
@@ -12169,7 +12185,7 @@ impl AgentStartArgs {
         // (`enforce_third_party_policy_floor`) has already run and is the place that
         // refuses an unreadable layer under a grant.
         {
-            let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+            let repo_path = self.session_repo_root();
             if let Ok(result) = crate::config::load_config(repo_path.as_deref(), None, None) {
                 // `permits(true)`: the consumer's own documented default when the floor has
                 // no opinion is "project, unless an LLM proxy is supplying the credential",

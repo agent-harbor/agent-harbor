@@ -631,6 +631,7 @@ async fn run() -> Result<()> {
                     delete,
                     show_origin,
                     user,
+                    cli.repo.as_deref(),
                     cli.config.as_deref(),
                 )
                 .await

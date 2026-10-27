@@ -154,6 +154,8 @@ pub(crate) mod tmux_binary;
 pub(crate) mod tool_probe;
 pub mod transport;
 pub mod tui;
+#[cfg(test)]
+pub(crate) mod unit_test_log;
 pub mod use_cmd;
 pub mod vm;
 pub mod voice;

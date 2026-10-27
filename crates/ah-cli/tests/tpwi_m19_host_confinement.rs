@@ -68,6 +68,10 @@ impl Workspace {
         let repo = root.path().join("repo");
         let ah_home = root.path().join("ah-home");
         std::fs::create_dir_all(repo.join("src").join("deep")).expect("mkdir nested");
+        // A repository is a version-control root: the launch walks up from the nested
+        // working directory to the nearest one (`specs/Configuration.md`
+        // §"Repository discovery") and reads its `.agents/config.toml`.
+        std::fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
         std::fs::create_dir_all(repo.join(".agents")).expect("mkdir .agents");
         std::fs::create_dir_all(&ah_home).expect("mkdir ah-home");
         if let Some(contents) = repo_config {
