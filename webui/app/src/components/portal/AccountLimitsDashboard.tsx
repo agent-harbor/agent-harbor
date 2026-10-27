@@ -269,25 +269,41 @@ function LimitBar(props: { bar: LimitBarModel | null; testId: string }) {
   );
 }
 
-/** The compact times to the 5-hour and weekly resets, the clock time on hover. */
-function ResetTimes(props: { card: AccountCardModel; testId: string }) {
-  const entry = (bar: LimitBarModel | null, short: string, key: string) => (
-    <Show when={bar?.resetIn}>
-      {resetIn => (
-        <span
-          class="whitespace-nowrap"
-          title={bar?.resetAt ? `${bar.label} resets at ${bar.resetAt}` : undefined}
-          data-testid={`${props.testId}-${key}`}
-        >
-          <span class="text-muted">{short}</span> {resetIn()}
-        </span>
-      )}
+/**
+ * One compact time to a reset, the clock time on hover. The bar is read
+ * through an accessor, inside a non-keyed `Show`, so the one-second rebuild
+ * updates the same element's text and title in place: an element replaced
+ * every second would drop the hover tooltip it carries.
+ */
+function ResetEntry(props: { bar: () => LimitBarModel | null; short: string; testId: string }) {
+  return (
+    <Show when={props.bar()?.resetIn}>
+      {resetIn => {
+        const resetAt = () => props.bar()?.resetAt;
+        return (
+          <span
+            class="whitespace-nowrap"
+            title={resetAt() ? `${props.bar()?.label} resets at ${resetAt()}` : undefined}
+            data-testid={props.testId}
+          >
+            <span class="text-muted">{props.short}</span> {resetIn()}
+          </span>
+        );
+      }}
     </Show>
   );
+}
+
+/** The compact times to the 5-hour and weekly resets, the clock time on hover. */
+function ResetTimes(props: { card: AccountCardModel; testId: string }) {
   return (
     <div class="flex flex-col font-mono text-[11px] text-primary tabular-nums">
-      {entry(props.card.fiveHour, '5h', 'rolling_5h')}
-      {entry(props.card.weekly, 'wk', 'weekly')}
+      <ResetEntry
+        bar={() => props.card.fiveHour}
+        short="5h"
+        testId={`${props.testId}-rolling_5h`}
+      />
+      <ResetEntry bar={() => props.card.weekly} short="wk" testId={`${props.testId}-weekly`} />
       <Show when={!props.card.fiveHour?.resetIn && !props.card.weekly?.resetIn}>
         <span class="text-muted">—</span>
       </Show>

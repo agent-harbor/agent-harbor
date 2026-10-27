@@ -5770,6 +5770,11 @@
       description: Six tests. One row per account in score order. The 5-hour marker at =left: 50%= over a 20 % green fill. The weekly bar is amber over its marker, the over-pace 5-hour bar amber, and the depleted bar full and red. A missing weekly window is a dash. The compact resets show the clock on hover. Enter, Space and a click open one detail at a time (=aria-expanded=, =aria-controls=, =hidden=), and focus stays on the toggle. The bankable column: =3 banked= (Codex), =0 banked=, Claude =1 available? (unconfirmed)=, and a greyed dash for Copilot. A live =window_updated= re-sorts the rows, keeps the same element and its open detail, and updates the bar. A link opens its row. A refresh in flight shows in the row. The sort control and the headers select orders (=aria-sort=).
       status: passing (component file 14 of 14, with the 8 existing; three of them updated to open the row first)
       falsifying_mutation: M6, the marker drawn at the used share (red); M7, the accordion not single-open (red).
+    - test_name: keeps the bar and reset-time elements across the one-second rebuild, so the hover text stays
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: (Review fix R1.) The "Resets in" cell built each entry from a plain value inside a reactive expression, so the one-second model rebuild replaced its elements and the browser's hover tooltip (the absolute reset time) vanished within a second. The entries now read the bar through an accessor in a non-keyed =Show=. The test rebuilds the model a minute later and asserts the same reset and bar elements, the new countdown (=5h 2h29m=) and the hover title.
+      status: passing
+      falsifying_mutation: the pre-fix =ResetTimes= (red: the element is replaced and the stale node still reads =5h 2h30m=).
     - test_name: opens in the 5h underutilization order and keeps the chosen order across visits (AL28)
       file: webui/app/src/__tests__/account-limits-page.test.tsx
       description: The real route over a faked =fetch= and =EventSource= (the file's mock justification). The page opens in =underutilization=, with the slower account first. Choosing =alphabetical= re-sorts and writes =localStorage=. A new mount opens in the saved order, and an unknown stored value opens in the default.

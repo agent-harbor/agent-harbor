@@ -492,6 +492,29 @@ describe('AccountLimitsDashboard dense table (AL28)', () => {
     );
   });
 
+  it('keeps the bar and reset-time elements across the one-second rebuild, so the hover text stays', () => {
+    // The route rebuilds the model every second. A cell element replaced on
+    // each rebuild drops the browser's hover tooltip (the absolute reset
+    // time) within a second of it appearing, so the cells must be updated in
+    // place: the same elements, with the new countdown.
+    const accounts = [account('claude:work-a', {}, [fiveHour(20, 150 * MINUTE), weekly(40)])];
+    const setModel = renderDashboard(
+      toDashboardModel(accounts, 'underutilization', DEFAULT_FILTERS, NOW, UTC),
+      'underutilization',
+    );
+    const reset = screen.getByTestId('account-limits-reset-claude-work-a-rolling_5h');
+    const weeklyReset = screen.getByTestId('account-limits-reset-claude-work-a-weekly');
+    const bar = screen.getByTestId('account-limits-5h-claude-work-a');
+    expect(reset.textContent).toBe('5h 2h30m');
+
+    setModel(toDashboardModel(accounts, 'underutilization', DEFAULT_FILTERS, NOW + MINUTE, UTC));
+    expect(screen.getByTestId('account-limits-reset-claude-work-a-rolling_5h')).toBe(reset);
+    expect(screen.getByTestId('account-limits-reset-claude-work-a-weekly')).toBe(weeklyReset);
+    expect(screen.getByTestId('account-limits-5h-claude-work-a')).toBe(bar);
+    expect(reset.textContent).toBe('5h 2h29m');
+    expect(reset.getAttribute('title')).toBe('5h resets at 14:30');
+  });
+
   it('opens one row at a time with Enter or Space, and closes it again', () => {
     const accounts = [account('claude:work-a'), account('claude:work-b')];
     renderDashboard(toDashboardModel(accounts, 'alphabetical', DEFAULT_FILTERS, NOW, UTC));
