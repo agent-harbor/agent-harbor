@@ -183,6 +183,206 @@ fn limactl_failure(args: &[&str], output: &Output) -> VmError {
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Diagnosing a failed `limactl start`
+// ---------------------------------------------------------------------------
+//
+// `limactl start` (Lima 2.1.1) waits for the host agent's "running" event for
+// at most `--timeout`, 10 minutes by default
+// (<https://github.com/lima-vm/lima/blob/v2.1.1/pkg/instance/start.go#L41>,
+// `watchHostAgentEvents` at L304-L388). The host agent emits that event only
+// after the guest's SSH port has opened and every boot requirement has been
+// met or has failed: with the vz driver, `AdditionalSetupForSSH` blocks on
+// the guest's port 22 for up to 600 s before the first requirement is even
+// tried (pkg/driver/vz/vm_darwin.go L107-L149,
+// pkg/networks/usernet/client.go L133-L154), and each requirement is retried
+// for up to 200 x 3 s (pkg/hostagent/requirements.go L20-L48). A guest that
+// stalls anywhere in its boot therefore surfaces as
+// `did not receive an event with the "running" status`, and `limactl` prints
+// only the host agent's info-level lines, which say nothing about the guest.
+// What the guest was doing is in the instance directory: the host agent's own
+// log (`ha.stderr.log`) and the guest console (`serial*.log`; vz writes
+// `serialv.log`, QEMU `serial.log`, `serialp.log` and `serialv.log`, see
+// pkg/limatype/filenames/filenames.go). Both are recreated by each start
+// (pkg/instance/start.go L196-L207; vz opens its console log without append,
+// pkg/driver/vz/vm_darwin.go L376-L378), so a file not modified since this
+// start began is left over from an earlier boot and is not reported.
+
+/// The instance-directory log files whose tails a start failure reports, in
+/// report order. `serial*.log` files are appended after these, sorted.
+const START_FAILURE_LOGS: &[&str] = &["ha.stderr.log"];
+
+/// At most this many trailing lines of each log are reported.
+const START_FAILURE_LOG_TAIL_LINES: usize = 40;
+
+/// At most this many trailing bytes of each log are read: the guest console
+/// can be megabytes long, and only its end shows where the boot stopped.
+const START_FAILURE_LOG_TAIL_BYTES: u64 = 16 * 1024;
+
+/// Allowance for the file system's modification-time granularity when
+/// deciding whether a log was written by the start that failed.
+const START_FAILURE_LOG_MTIME_SLACK: Duration = Duration::from_secs(2);
+
+/// The last `max_lines` lines of the final `max_bytes` bytes of `path`, with
+/// terminal control sequences removed, or `None` when it cannot be read.
+fn log_tail(path: &Path, max_bytes: u64, max_lines: usize) -> Option<String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    // `take`: a console that is still being written must not extend the read.
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<&str> = text.lines().collect();
+    // A read that began mid-file starts with a partial line.
+    if start > 0 && !lines.is_empty() {
+        lines.remove(0);
+    }
+    let skip = lines.len().saturating_sub(max_lines);
+    let tail: Vec<String> =
+        lines[skip..].iter().map(|line| strip_terminal_controls(line)).collect();
+    Some(tail.join("\n"))
+}
+
+/// Remove ANSI escape sequences (`ESC [ ... final-byte` and other `ESC x`
+/// pairs) and other control characters except tab from a guest console line,
+/// which a boot log is full of (<https://ecma-international.org/publications-and-standards/standards/ecma-48/>,
+/// §5.4 for the control-sequence syntax).
+fn strip_terminal_controls(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                // Parameter and intermediate bytes, then one final byte in
+                // 0x40..=0x7e.
+                for next in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&next) {
+                        break;
+                    }
+                }
+            } else {
+                chars.next();
+            }
+        } else if c == '\t' || !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The tails of the host agent log and guest console logs in `instance_dir`
+/// that were written at or after `since`, formatted for an error message;
+/// empty when there are none.
+fn start_failure_diagnostics(instance_dir: &Path, since: std::time::SystemTime) -> String {
+    let mut logs: Vec<PathBuf> =
+        START_FAILURE_LOGS.iter().map(|name| instance_dir.join(name)).collect();
+    let mut serial: Vec<PathBuf> = std::fs::read_dir(instance_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("serial") && name.ends_with(".log"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    serial.sort();
+    logs.extend(serial);
+
+    let threshold = since.checked_sub(START_FAILURE_LOG_MTIME_SLACK).unwrap_or(since);
+    let mut report = String::new();
+    for path in logs {
+        let fresh = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified >= threshold);
+        if !fresh {
+            continue;
+        }
+        let Some(tail) = log_tail(
+            &path,
+            START_FAILURE_LOG_TAIL_BYTES,
+            START_FAILURE_LOG_TAIL_LINES,
+        ) else {
+            continue;
+        };
+        // An empty guest console is itself a finding: a guest that never
+        // wrote to it did not get as far as starting a getty on it.
+        let tail = if tail.trim().is_empty() {
+            "(empty)".to_string()
+        } else {
+            tail
+        };
+        report.push_str(&format!(
+            "\n--- last {START_FAILURE_LOG_TAIL_LINES} lines of {} ---\n{}",
+            path.display(),
+            tail
+        ));
+    }
+    report
+}
+
+/// A failed `limactl start`, classified.
+#[derive(Debug)]
+struct StartFailure {
+    /// The error, with the start's log tails appended.
+    error: VmError,
+    /// Whether the failure is the vz firmware stall (see
+    /// [`is_vz_firmware_stall`]), which a fresh boot recovers from.
+    firmware_stall: bool,
+}
+
+/// Whether a failed `limactl start` is the vz boot stall in which the guest
+/// never left its firmware.
+///
+/// Observed with Lima 2.1.1's vz driver on macOS 26 (Apple silicon) in a few
+/// percent of the boots of `tests/lima_integration.rs`, which boots three
+/// VMs at once (the cause inside Virtualization.framework or the guest
+/// firmware is unknown): the VM reaches
+/// `VirtualMachineStateRunning`, after which its first vCPU executes guest
+/// code at 100% CPU while the second is never brought up, the VM touches
+/// about 150 MB of its memory (a booted guest: about 2 GB), never writes to
+/// its disk (the disk's modification time stays at its creation) and never
+/// writes to its console (`serialv.log`, where a booted Ubuntu prints its
+/// login prompt within seconds). The host agent meanwhile waits for the
+/// guest's SSH port (`AdditionalSetupForSSH`, up to 600 s) -- the DHCP lease
+/// it resolves first is the one Lima pre-assigns, not one the guest took
+/// (pkg/driver/vz/vm_darwin.go L200-L202 at v2.1.1) -- so `limactl start`
+/// times out after 10 minutes having printed no boot requirement at all.
+///
+/// The signature is therefore, all of: `limactl` timed out waiting for the
+/// "running" event; the vz VM had started; the host agent never got as far
+/// as its first boot requirement; and the guest console this start created
+/// is still empty. A guest that boots but fails later (cloud-init, mounts,
+/// SSH) prints the requirements or writes its console, and is not matched.
+/// Because the stalled guest wrote nothing to its disk, force-stopping it
+/// and booting it again is safe.
+fn is_vz_firmware_stall(
+    limactl_error: &str,
+    instance_dir: &Path,
+    since: std::time::SystemTime,
+) -> bool {
+    const TIMED_OUT: &str = r#"did not receive an event with the \"running\" status"#;
+    const VZ_STARTED: &str = "[VZ] - vm state change: running";
+    const REACHED_REQUIREMENTS: &str = "Waiting for the essential requirement";
+    if !limactl_error.contains(TIMED_OUT)
+        || !limactl_error.contains(VZ_STARTED)
+        || limactl_error.contains(REACHED_REQUIREMENTS)
+    {
+        return false;
+    }
+    let threshold = since.checked_sub(START_FAILURE_LOG_MTIME_SLACK).unwrap_or(since);
+    std::fs::metadata(instance_dir.join("serialv.log")).is_ok_and(|console| {
+        console.len() == 0 && console.modified().is_ok_and(|modified| modified >= threshold)
+    })
+}
+
 /// Parse the NDJSON output of `limactl list --json`, one entry per line.
 ///
 /// Empty lines are skipped; a line that is not a valid entry is an error.
@@ -663,18 +863,36 @@ impl VmOrchestrator for LimaOrchestrator {
         }
 
         // `limactl start` boots the VM and waits until SSH is available.
-        // Disable TTY for non-interactive use. Lima <= 2.1 runs its network
-        // reconcile *before* launching the VM, so a failure caused by another
-        // instance's concurrent create/delete left this VM untouched and the
-        // start is simply retried (`limactl start` on a VM that is already
-        // running exits 0).
-        self.retry_through_instance_churn(
-            INSTANCE_CHURN_RETRY,
-            &["start", "--tty=false", vm],
-            Some(vm),
-            |_| Ok(()),
-            || self.settled_in_state(vm, VmState::Running),
-        )
+        // A guest that stalled in its firmware (see `is_vz_firmware_stall`)
+        // never touched its disk, so it is force-stopped and booted once
+        // more; any other failure, and a second stall, is reported.
+        let first = match self.start_attempt(vm) {
+            Ok(()) => return Ok(()),
+            Err(StartFailure {
+                error,
+                firmware_stall: false,
+            }) => return Err(error),
+            Err(StartFailure {
+                error,
+                firmware_stall: true,
+            }) => error,
+        };
+        tracing::warn!(
+            vm = %vm,
+            error = %first,
+            "Lima VM stalled in its firmware before the guest started; force-stopping it and booting it once more"
+        );
+        self.stop_vm(vm, true).map_err(|stop_error| {
+            VmError::OperationFailed(format!(
+                "{first}\n--- force-stopping the stalled VM failed: {stop_error}"
+            ))
+        })?;
+        self.start_attempt(vm).map_err(|StartFailure { error, .. }| match error {
+            VmError::OperationFailed(second) => VmError::OperationFailed(format!(
+                "{second}\n--- this was the second boot; the first matched the vz firmware-stall signature (empty guest console, SSH port never opened) and was force-stopped:\n{first}"
+            )),
+            other => other,
+        })
     }
 
     fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
@@ -986,6 +1204,56 @@ impl LimaOrchestrator {
             }
         }
         None
+    }
+
+    /// Run `limactl start` for `vm` once, retrying only through other
+    /// instances' concurrent create/delete (Lima <= 2.1 runs its network
+    /// reconcile *before* launching the VM, so such a failure left this VM
+    /// untouched; `limactl start` of a running VM exits 0).
+    fn start_attempt(&self, vm: &VmId) -> Result<(), StartFailure> {
+        let began = std::time::SystemTime::now();
+        self.retry_through_instance_churn(
+            INSTANCE_CHURN_RETRY,
+            &["start", "--tty=false", vm],
+            Some(vm),
+            |_| Ok(()),
+            || self.settled_in_state(vm, VmState::Running),
+        )
+        .map_err(|error| self.start_failure(vm, began, error))
+    }
+
+    /// Classify a failed `limactl start` of `vm` that began at `began`, and
+    /// append to its error the tails of the logs that start wrote in the
+    /// instance directory (see [`start_failure_diagnostics`]): without them
+    /// a guest that never came up is undiagnosable, because the instance is
+    /// usually deleted by the caller's cleanup right after. Only
+    /// [`VmError::OperationFailed`] (a `limactl` exit) is extended; the
+    /// lookup is best-effort and never replaces the original error.
+    fn start_failure(
+        &self,
+        vm: &str,
+        began: std::time::SystemTime,
+        error: VmError,
+    ) -> StartFailure {
+        let VmError::OperationFailed(message) = error else {
+            return StartFailure {
+                error,
+                firmware_stall: false,
+            };
+        };
+        let Some(dir) = self.find_lima_dir(vm).map(PathBuf::from) else {
+            return StartFailure {
+                error: VmError::OperationFailed(message),
+                firmware_stall: false,
+            };
+        };
+        StartFailure {
+            firmware_stall: is_vz_firmware_stall(&message, &dir, began),
+            error: VmError::OperationFailed(format!(
+                "{message}{}",
+                start_failure_diagnostics(&dir, began)
+            )),
+        }
     }
 
     /// Best-effort lookup of the per-instance lima dir on disk.
@@ -2415,5 +2683,386 @@ exit 19
             elapsed < INSTANCE_CHURN_RETRY.initial_delay * 20,
             "a non-churn failure must not be retried; took {elapsed:?}"
         );
+    }
+
+    /// Set `path`'s modification time to `when`.
+    fn set_mtime(path: &Path, when: std::time::SystemTime) {
+        File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(when))
+            .expect("set log modification time");
+    }
+
+    /// A start failure reports the tails of the host agent log and of every
+    /// guest console log the failed start wrote -- bounded in lines and
+    /// bytes, with terminal control sequences removed -- and leaves out a log
+    /// left over from an earlier boot.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn start_failure_diagnostics_report_fresh_log_tails_only() {
+        let dir = tempfile::tempdir().expect("create instance directory");
+        let since = std::time::SystemTime::now();
+
+        std::fs::write(
+            dir.path().join("ha.stderr.log"),
+            "{\"level\":\"info\",\"msg\":\"Waiting for the essential requirement 1 of 2: \\\"ssh\\\"\"}\n",
+        )
+        .expect("write ha.stderr.log");
+
+        // A console log larger than the byte bound, with more lines than the
+        // line bound, ending in ANSI-coloured systemd output.
+        let mut console = String::new();
+        for index in 0..2000 {
+            console.push_str(&format!("[    {index}.000000] early boot line {index}\r\n"));
+        }
+        console.push_str(
+            "[\u{1b}[0;32m  OK  \u{1b}[0m] Started cloud-init-local.service\r\n\
+             \u{1b}[0;1;31mA start job is running for cloud-init (9min 58s / no limit)\u{1b}[0m\n",
+        );
+        std::fs::write(dir.path().join("serialv.log"), &console).expect("write serialv.log");
+
+        // Left over from the previous boot of the instance.
+        let stale = dir.path().join("serial.log");
+        std::fs::write(&stale, "stale console line from an earlier boot\n")
+            .expect("write serial.log");
+        set_mtime(&stale, since - Duration::from_secs(3600));
+
+        // A console the guest never wrote to, as in the issue's failures.
+        std::fs::write(dir.path().join("serialp.log"), "").expect("write serialp.log");
+
+        // Not a log Lima writes.
+        std::fs::write(dir.path().join("lima.yaml"), "images: []\n").expect("write lima.yaml");
+
+        let report = start_failure_diagnostics(dir.path(), since);
+
+        assert!(report.contains("ha.stderr.log ---"), "{report}");
+        assert!(
+            report.contains("Waiting for the essential requirement 1 of 2"),
+            "{report}"
+        );
+        assert!(report.contains("serialv.log ---"), "{report}");
+        assert!(
+            report.contains("serialp.log ---\n(empty)"),
+            "an empty console is reported as such: {report}"
+        );
+        assert!(
+            report.contains(
+                "[  OK  ] Started cloud-init-local.service\nA start job is running for cloud-init (9min 58s / no limit)"
+            ),
+            "control sequences must be stripped: {report}"
+        );
+        assert!(
+            !report.contains('\u{1b}') && !report.contains('\r'),
+            "{report:?}"
+        );
+        assert!(!report.contains("stale console line"), "{report}");
+        assert!(!report.contains("images: []"), "{report}");
+        // The last 40 lines: boot lines 1962..=1999 and the two systemd lines.
+        assert!(
+            !report.contains("early boot line 1961\n"),
+            "only the last {START_FAILURE_LOG_TAIL_LINES} console lines are kept: {report}"
+        );
+        assert!(report.contains("early boot line 1962\n"), "{report}");
+        assert!(
+            report.len() < 2 * START_FAILURE_LOG_TAIL_BYTES as usize,
+            "the report is bounded; got {} bytes",
+            report.len()
+        );
+
+        // Nothing to report for a directory without fresh logs, or none at all.
+        let empty = tempfile::tempdir().expect("create empty instance directory");
+        assert_eq!(start_failure_diagnostics(empty.path(), since), "");
+        assert_eq!(
+            start_failure_diagnostics(&empty.path().join("missing"), since),
+            ""
+        );
+    }
+
+    /// `log_tail` drops the partial first line of a read that starts mid-file
+    /// and keeps a short file whole.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn log_tail_drops_partial_first_line() {
+        let dir = tempfile::tempdir().expect("create directory");
+        let path = dir.path().join("serialv.log");
+        std::fs::write(&path, "first-line-is-long\nsecond\nthird\n").expect("write log");
+        // The last 15 bytes are "g\nsecond\nthird\n"; the "g" ends a line
+        // that began before the read.
+        assert_eq!(log_tail(&path, 15, 10).as_deref(), Some("second\nthird"));
+        assert_eq!(
+            log_tail(&path, 1024, 10).as_deref(),
+            Some("first-line-is-long\nsecond\nthird")
+        );
+        assert_eq!(log_tail(&path, 1024, 1).as_deref(), Some("third"));
+        assert_eq!(log_tail(&dir.path().join("absent.log"), 1024, 10), None);
+    }
+
+    /// The real `limactl` reports the instance directory through `list`, and
+    /// a failed start's error carries the logs found there. Driven through
+    /// [`LimaOrchestrator::start_failure`] with the private home's
+    /// never-booted fixture instance, so no VM is started; `start_vm` itself
+    /// is exercised end to end by `tests/lima_integration.rs`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn lima_start_failure_error_carries_the_instance_logs() {
+        let Some(home) = PrivateLimaHome::new() else {
+            println!("SKIP: limactl not found in PATH");
+            return;
+        };
+        let name = "ah-start-fails";
+        home.add_stopped_instance(name);
+        let since = std::time::SystemTime::now();
+        let dir = home.instance_dir(name);
+        std::fs::write(dir.join("ha.stderr.log"), "host agent line\n").expect("write ha log");
+        std::fs::write(dir.join("serialv.log"), "guest console line\n").expect("write console log");
+
+        let failure = home.orch.start_failure(
+            name,
+            since,
+            VmError::OperationFailed("limactl start exited with exit status: 1: boom".into()),
+        );
+        assert!(!failure.firmware_stall, "{failure:?}");
+        let VmError::OperationFailed(message) = failure.error else {
+            panic!("the error kind must be kept: {:?}", failure.error);
+        };
+        assert!(
+            message.starts_with("limactl start exited with exit status: 1: boom\n"),
+            "{message}"
+        );
+        assert!(message.contains("host agent line"), "{message}");
+        assert!(message.contains("guest console line"), "{message}");
+
+        // Other error kinds are passed through untouched.
+        let not_found =
+            home.orch.start_failure(name, since, VmError::NotFound(name.to_string())).error;
+        assert!(
+            matches!(not_found, VmError::NotFound(ref vm) if vm == name),
+            "{not_found:?}"
+        );
+
+        // An instance `limactl` does not list contributes nothing.
+        let unknown = home
+            .orch
+            .start_failure(
+                "ah-not-listed",
+                since,
+                VmError::OperationFailed("failed".into()),
+            )
+            .error;
+        assert!(
+            matches!(unknown, VmError::OperationFailed(ref m) if m == "failed"),
+            "{unknown:?}"
+        );
+    }
+
+    /// The `limactl start` stderr of the stall, verbatim from the failure in
+    /// `tests/lima_integration.rs` on 2026-10-27 (Lima 2.1.1, vz): the host
+    /// agent never printed a boot requirement.
+    const FIRMWARE_STALL_STDERR: &str = r#"time="2026-10-27T01:36:49+02:00" level=info msg="Using the existing instance \"ah-test-xfer-82934-1793057804372\""
+time="2026-10-27T01:36:49+02:00" level=info msg="Starting the instance \"ah-test-xfer-82934-1793057804372\" with internal VM driver \"vz\""
+time="2026-10-27T01:36:51+02:00" level=info msg="[hostagent] hostagent socket created at /Users/zahary/.lima/ah-test-xfer-82934-1793057804372/ha.sock"
+time="2026-10-27T01:36:51+02:00" level=info msg="[hostagent] Starting VZ (hint: to watch the boot progress, see \"/Users/zahary/.lima/ah-test-xfer-82934-1793057804372/serial*.log\")"
+time="2026-10-27T01:36:51+02:00" level=info msg="[hostagent] [VZ] - vm state change: running"
+time="2026-10-27T01:46:50+02:00" level=fatal msg="did not receive an event with the \"running\" status""#;
+
+    /// The stall is matched only with every part of its signature: a guest
+    /// that got further (a boot requirement was reached, or the console was
+    /// written), another failure, another driver, or a console left over
+    /// from an earlier boot is not a firmware stall.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn vz_firmware_stall_signature_is_specific() {
+        let dir = tempfile::tempdir().expect("create instance directory");
+        let since = std::time::SystemTime::now();
+        let console = dir.path().join("serialv.log");
+        let message = format!("limactl start exited with exit status: 1: {FIRMWARE_STALL_STDERR}");
+
+        // No console at all: the VM did not even get that far, or this is
+        // not the vz driver.
+        assert!(!is_vz_firmware_stall(&message, dir.path(), since));
+
+        std::fs::write(&console, "").expect("create empty console");
+        assert!(is_vz_firmware_stall(&message, dir.path(), since));
+
+        // The host agent reached its boot requirements: the guest booted.
+        let booted = message.replace(
+            "level=fatal",
+            "level=info msg=\"[hostagent] Waiting for the essential requirement 1 of 3: \\\"ssh\\\"\"\ntime=\"x\" level=fatal",
+        );
+        assert!(!is_vz_firmware_stall(&booted, dir.path(), since));
+
+        // Not the "running" timeout.
+        let other = message.replace(
+            r#"did not receive an event with the \"running\" status"#,
+            "exiting, status={Running:false Degraded:false Exiting:true}",
+        );
+        assert!(!is_vz_firmware_stall(&other, dir.path(), since));
+
+        // Not a vz VM that started.
+        let no_vz = message.replace("[VZ] - vm state change: running", "Starting QEMU");
+        assert!(!is_vz_firmware_stall(&no_vz, dir.path(), since));
+
+        // The guest wrote its console.
+        std::fs::write(&console, "Ubuntu 25.10 lima-x hvc0\n").expect("write console");
+        assert!(!is_vz_firmware_stall(&message, dir.path(), since));
+
+        // An empty console from an earlier boot.
+        std::fs::write(&console, "").expect("empty console");
+        set_mtime(&console, since - Duration::from_secs(3600));
+        assert!(!is_vz_firmware_stall(&message, dir.path(), since));
+    }
+
+    /// A scripted stand-in for `limactl` driving `start_vm` through the
+    /// firmware stall.
+    ///
+    /// Mock justification: the stall cannot be produced on demand (it hit a
+    /// few percent of real boots), and reproducing it is what
+    /// `tests/lima_integration.rs` and its loops do. What this checks is the
+    /// orchestration around it -- which `limactl` commands `start_vm` runs,
+    /// in what order and how often -- which a recording stand-in shows
+    /// exactly. The stand-in emits the verbatim stderr of a real stall and
+    /// lays out the instance directory as Lima does; the classification
+    /// itself is covered against real files above.
+    #[cfg(unix)]
+    struct ScriptedLimactl {
+        dir: tempfile::TempDir,
+        orch: LimaOrchestrator,
+    }
+
+    #[cfg(unix)]
+    impl ScriptedLimactl {
+        /// `start` stalls on its first `stalls` runs; a stall leaves an
+        /// empty guest console when `empty_console`, else a written one.
+        fn new(stalls: u32, empty_console: bool) -> Self {
+            let dir = tempfile::Builder::new()
+                .prefix("ah-lima-scripted-")
+                .tempdir()
+                .expect("create scripted limactl directory");
+            let root = dir.path();
+            let instance = root.join("ah-stall");
+            std::fs::create_dir_all(&instance).expect("create instance directory");
+            std::fs::write(root.join("state"), "Stopped").expect("write state");
+            std::fs::write(root.join("stderr"), FIRMWARE_STALL_STDERR).expect("write stderr");
+            let console = if empty_console {
+                ""
+            } else {
+                "Ubuntu 25.10 lima-x hvc0"
+            };
+            let script = format!(
+                r#"#!/bin/sh
+root='{root}'
+echo "$*" >> "$root/calls"
+case "$1" in
+list)
+  printf '{{"name":"ah-stall","status":"%s","dir":"%s"}}\n' "$(cat "$root/state")" "$root/ah-stall" ;;
+start)
+  n=$(grep -c '^start' "$root/calls")
+  echo Running > "$root/state"
+  if [ "$n" -le {stalls} ]; then
+    printf '%s' '{console}' > "$root/ah-stall/serialv.log"
+    cat "$root/stderr" >&2
+    exit 1
+  fi ;;
+stop)
+  echo Stopped > "$root/state" ;;
+*)
+  exit 2 ;;
+esac
+"#,
+                root = root.display(),
+            );
+            let path = root.join("limactl");
+            std::fs::write(&path, script).expect("write scripted limactl");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .expect("make scripted limactl executable");
+            }
+            let orch = LimaOrchestrator {
+                limactl_path: path.to_string_lossy().into_owned(),
+            };
+            Self { dir, orch }
+        }
+
+        /// The `start` and `stop` commands run, in order.
+        fn lifecycle_calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("calls"))
+                .unwrap_or_default()
+                .lines()
+                .filter(|call| !call.starts_with("list"))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    /// One stall: the VM is force-stopped and booted once more, and the
+    /// start succeeds.
+    #[test]
+    #[serial_test::parallel(env)]
+    #[cfg(unix)]
+    fn lima_start_recovers_from_one_firmware_stall() {
+        let limactl = ScriptedLimactl::new(1, true);
+        limactl
+            .orch
+            .start_vm(&"ah-stall".to_string())
+            .expect("the second boot succeeds");
+        assert_eq!(
+            limactl.lifecycle_calls(),
+            [
+                "start --tty=false ah-stall",
+                "stop --force ah-stall",
+                "start --tty=false ah-stall"
+            ]
+        );
+    }
+
+    /// Two stalls: the VM is booted at most twice, and the error carries
+    /// both attempts.
+    #[test]
+    #[serial_test::parallel(env)]
+    #[cfg(unix)]
+    fn lima_start_reports_a_second_firmware_stall() {
+        let limactl = ScriptedLimactl::new(2, true);
+        let error = limactl
+            .orch
+            .start_vm(&"ah-stall".to_string())
+            .expect_err("a second stall is an error");
+        let message = error.to_string();
+        assert!(message.contains("this was the second boot"), "{message}");
+        assert_eq!(
+            message
+                .matches(r#"did not receive an event with the \"running\" status"#)
+                .count(),
+            2,
+            "{message}"
+        );
+        assert!(message.contains("serialv.log ---\n(empty)"), "{message}");
+        assert_eq!(
+            limactl.lifecycle_calls(),
+            [
+                "start --tty=false ah-stall",
+                "stop --force ah-stall",
+                "start --tty=false ah-stall"
+            ]
+        );
+    }
+
+    /// A guest that wrote its console booted: its timeout is not the
+    /// firmware stall, and it is reported without a second boot.
+    #[test]
+    #[serial_test::parallel(env)]
+    #[cfg(unix)]
+    fn lima_start_does_not_reboot_a_guest_that_booted() {
+        let limactl = ScriptedLimactl::new(1, false);
+        let error = limactl
+            .orch
+            .start_vm(&"ah-stall".to_string())
+            .expect_err("the timeout is reported");
+        assert!(
+            error.to_string().contains("Ubuntu 25.10 lima-x hvc0"),
+            "the console tail is reported: {error}"
+        );
+        assert_eq!(limactl.lifecycle_calls(), ["start --tty=false ah-stall"]);
     }
 }
