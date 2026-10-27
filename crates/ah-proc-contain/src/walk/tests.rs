@@ -1417,6 +1417,12 @@ fn the_children_sweep_kills_own_children_only_and_wraps() {
             status.is_some_and(|status| status.success()),
             "the sweeper failed: {status:?}"
         );
+        let judged = crate::test_log::ran_exactly_once(&output, module_path!(), name);
+        ensure!(
+            log,
+            judged.is_ok(),
+            "the re-run did not run exactly `{name}` once: {judged:?}"
+        );
         Ok(())
     });
 }
