@@ -665,8 +665,10 @@ mod tests {
         };
         let confined = base().allow_loopback_tcp_ports([allowed_port]).build();
         let offline = base().build();
-        // `(success, stderr)` of `nc -z -n` to `host:port`, under `profile`
-        // when one is given.
+        // `(success, stderr)` of `nc -z -n -v` to `host:port`, under
+        // `profile` when one is given. `-v` is required: without it BSD `nc`
+        // reports a failed connect only through its exit status and never
+        // writes the "Operation not permitted" text the refusal check reads.
         let probe = |profile: Option<&str>, host: &str, port: u16| {
             let mut command = match profile {
                 Some(profile) => {
@@ -677,7 +679,7 @@ mod tests {
                 None => std::process::Command::new("/usr/bin/nc"),
             };
             let output = command
-                .args(["-z", "-n", "-G", "3", host])
+                .args(["-z", "-n", "-v", "-G", "3", host])
                 .arg(port.to_string())
                 .stdin(std::process::Stdio::null())
                 .output()
@@ -687,23 +689,38 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr).into_owned(),
             )
         };
-        let refused_by_sandbox =
-            |(ok, stderr): (bool, String)| !ok && stderr.contains("Operation not permitted");
+        // Asserts that the sandbox refused the probe; otherwise reports what
+        // `nc` printed and the profile it ran under.
+        let assert_refused = |profile: &str, host: &str, port: u16, what: &str| {
+            let (ok, stderr) = probe(Some(profile), host, port);
+            assert!(
+                !ok && stderr.contains("Operation not permitted"),
+                "{what} (nc succeeded: {ok}; stderr: {stderr:?}; profile:\n{profile})"
+            );
+        };
 
         let (ok, stderr) = probe(Some(&confined), "127.0.0.1", allowed_port);
-        assert!(ok, "the allowed loopback port must be reachable: {stderr}");
         assert!(
-            refused_by_sandbox(probe(Some(&confined), "127.0.0.1", other_port)),
-            "another loopback port must be refused by the sandbox"
+            ok,
+            "the allowed loopback port must be reachable: {stderr}; profile:\n{confined}"
         );
-        assert!(
-            refused_by_sandbox(probe(Some(&confined), "192.0.2.1", 443)),
-            "a non-loopback address must be refused by the sandbox"
+        assert_refused(
+            &confined,
+            "127.0.0.1",
+            other_port,
+            "another loopback port must be refused by the sandbox",
         );
-
-        assert!(
-            refused_by_sandbox(probe(Some(&offline), "127.0.0.1", allowed_port)),
-            "control: without the allowance the port is refused too"
+        assert_refused(
+            &confined,
+            "192.0.2.1",
+            443,
+            "a non-loopback address must be refused by the sandbox",
+        );
+        assert_refused(
+            &offline,
+            "127.0.0.1",
+            allowed_port,
+            "control: without the allowance the port is refused too",
         );
         let (ok, stderr) = probe(None, "127.0.0.1", other_port);
         assert!(
