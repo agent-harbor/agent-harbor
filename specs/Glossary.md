@@ -280,6 +280,18 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Definition**: The process of extracting durable facts, decisions, and procedures from old episode files and merging them into the top-level memory files. Agents perform this as part of regular task execution when the episodes directory grows large.
 - **Notes**: Driven by prompt engineering, not a scheduled job. After consolidation, the original episode files are deleted.
 
+**Workspace Index**
+
+- **Definition**: The file (`workspace-index-path`, default `.ah/workspace-index.md` in the workspace root repository) in the Manager Agent's cached prefix that combines a concise overview of each repository in the workspace with the dense 1-line-per-spec discovery index, kept current in-context via `ah agent monitor` diff hunks (`FM-AREQ22`, `FM-AREQ23`).
+- **Code**: Planned; maintained by `ah spec index-summary` and delivered into `@fleet-manager` / `@campaign-manager:<name>` via `ah agent monitor`.
+- **Notes**: See [Manager-Agent.md](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) and [Spec-Index-Agent.md](Spec-Index-Agent.md). Forms Group 1 of the Manager's three-part context alongside **Manager Behavior Files** (Group 2) and the **Manager Journal** (Group 3).
+
+**Manager Journal**
+
+- **Definition**: The configurable directory (`manager-journal-dir`, default `.ah/manager-journal` in the workspace root repository, which follows the `-pm` / `spec` always-latest `mainline = "latest"` branch model) containing a scalable year/month hierarchy of short (2–6 line), timestamped, pointer-rich Org-mode entry files (`<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus `<manager-journal-dir>/standing-state.org`) where Manager forks record significant decisions, progress transitions, and cross-campaign interventions with concrete artifact coordinates (`:REFS:` in the `:PROPERTIES:` drawer naming `repo`, branch, commit SHA, `specs/<Doc>.md#AREQ`, issue/PR ID). Validated by `ah lint`, streamed into the canonical Manager session via `ah agent monitor` (`manager_journal.entry`), and trimmed by age on zero-compaction rolling restarts (`FM-AREQ22`..`FM-AREQ26`).
+- **Code**: Planned; Git-tracked `.org` files under `<manager-journal-dir>/<YYYY>/<MM>/` linted by `ah lint` and watched by `ah agent monitor`.
+- **Notes**: See [Manager-Agent.md](Manager-Agent.md#fork-from-main-manager-execution-manager-journal-discipline-and-stale-resumption). Not to be confused with `ah session logs` (raw terminal/process output) or the **Workspace Feed** (`workspace_feed_events`, the substrate's raw event stream).
+
 ## Communication
 
 **Communication Channel**

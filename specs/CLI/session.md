@@ -1349,6 +1349,35 @@ agent-written sections of `ah session report`.
   --managers             Only manager sessions (fleet and campaign managers)
 ```
 
+<a id="ah-session-rewind"></a>
+
+#### ah session rewind (`FM-AREQ31`)
+
+```text
+ah session rewind <SESSION_ID> --to <COMMIT|CHECKPOINT_ID> [--prompt <TEXT>] [OPTIONS]
+
+DESCRIPTION
+  Rewind a session's conversation history and working tree snapshot to a clean
+  earlier checkpoint or commit, discarding subsequent turns and uncommitted or
+  superseded branch work, and optionally deliver an updated premise prompt so
+  the session resumes from the clean state.
+
+  Used by the Manager Agent when an upstream spec/AREQ change, operator
+  distillation, or sibling campaign invalidates the premise an in-flight worker
+  was building on, avoiding sunk-cost continuation on an obsolete trajectory.
+
+OPTIONS
+  --to <COMMIT|CHECKPOINT_ID>
+                         Target git commit SHA or Agent Harbor filesystem/turn
+                         checkpoint ID to restore.
+  --prompt <TEXT>        Prompt delivered immediately after rewind (e.g. citing
+                         the updated spec or AREQ and instructing the agent how
+                         to proceed from the restored state).
+  --keep-branch-backup   Preserve the pre-rewind git ref under
+                         refs/ah-rewound/<session-id>/<timestamp> (default: true).
+  --json                 Machine-readable output.
+```
+
 ---
 
 [← Back to CLI Overview](README.md)

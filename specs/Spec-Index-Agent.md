@@ -5,7 +5,11 @@ last_updated: 2026-10-11
 
 # The Spec Index Agent — which specs matter for a task
 
-> **Status:** ☐ Proposed; not implemented.
+> **Status:** ☐ Proposed; not implemented. Under [`FM-AREQ22`](Manager-Agent.md#fm-areq22-unified-three-part-manager-context-workspace-index-manager-behavior-files-manager-journal),
+> the Spec Index artifact is unified into the **Workspace Index (`.ah/workspace-index.md`)** and
+> held directly inside the [Manager Agent's cached prefix](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)
+> (kept live via `ah agent monitor` diff hunks), eliminating the need for a separate `@spec-index`
+> oracle session for Manager decisions while preserving the maintainer and index artifact below.
 
 ## Summary
 

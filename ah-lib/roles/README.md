@@ -28,16 +28,16 @@ these files are the prompts.
 
 ## Roles
 
-| Role                 | Job                                                                                         | Prompt                                                                                            |
-| -------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `manager` (fleet)    | The operator's point of contact; initiatives, fleet operations, conflicts between campaigns | [`agents/Manager-Agent.md`](../agents/Manager-Agent.md) + [`agents/manager/`](../agents/manager/) |
-| `manager` (campaign) | Drive one milestones campaign to completion across the fleet                                | [`agents/Manager-Agent.md`](../agents/Manager-Agent.md) + [`agents/manager/`](../agents/manager/) |
-| `planning`           | Turn approved specs into a milestones plan                                                  | [`planning/`](planning/)                                                                          |
-| `research`           | Feature discovery and investigation                                                         | [`research/`](research/)                                                                          |
-| `implementation`     | Make one milestone's deliverables and verification true; keep its review record             | [`implementation/`](implementation/)                                                              |
-| `auditor`            | Check deliverables against evidence and select reviewers                                    | [`auditor/`](auditor/)                                                                            |
-| `reviewer`           | Review one lens of the work, fix what it confirms, report the rest                          | [`reviewer/`](reviewer/)                                                                          |
-| `supervisor`         | Read the reviews and decide continue / review again / complete                              | [`supervisor/`](supervisor/)                                                                      |
+| Role                 | Job                                                                                         | Prompt                                                                                                                                           |
+| -------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `manager` (fleet)    | The operator's point of contact; initiatives, fleet operations, conflicts between campaigns | [`agents/Manager-Agent.md`](../agents/Manager-Agent.md) + [`agents/manager/`](../agents/manager/) + [`default-autonomy.md`](default-autonomy.md) |
+| `manager` (campaign) | Drive one milestones campaign to completion across the fleet                                | [`agents/Manager-Agent.md`](../agents/Manager-Agent.md) + [`agents/manager/`](../agents/manager/) + [`default-autonomy.md`](default-autonomy.md) |
+| `planning`           | Turn approved specs into a milestones plan                                                  | [`planning/`](planning/)                                                                                                                         |
+| `research`           | Feature discovery and investigation                                                         | [`research/`](research/)                                                                                                                         |
+| `implementation`     | Make one milestone's deliverables and verification true; keep its review record             | [`implementation/`](implementation/)                                                                                                             |
+| `auditor`            | Check deliverables against evidence and select reviewers                                    | [`auditor/`](auditor/)                                                                                                                           |
+| `reviewer`           | Review one lens of the work, fix what it confirms, report the rest                          | [`reviewer/`](reviewer/)                                                                                                                         |
+| `supervisor`         | Read the reviews and decide continue / review again / complete                              | [`supervisor/`](supervisor/)                                                                                                                     |
 
 Shared fragments every role includes are in [`fragments/`](fragments/): what a session
 can do (`session-capabilities*.md`) and how a sub-session reports

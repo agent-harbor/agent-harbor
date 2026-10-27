@@ -1242,6 +1242,47 @@ verifies it, and add `--until-event` with the same proxy re-arm as the fallback
 for agents whose record names a notifying background-command facility but no
 stream watcher.
 
+<a id="manager-context-file-group-deltas-and-scoped-manager-journal-routing"></a>
+
+#### ☐ Manager Context File-Group Deltas and Scoped Manager Journal Routing (`FM-AREQ23`)
+
+Proposed (2026-10-27). For a canonical [Manager session](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover)
+(`@fleet-manager` or `@<plan-slug>`), `ah agent monitor` also delivers live **context
+file-group deltas** so the Manager's cached prefix stays synchronized with the three
+file groups on disk without restarting or compacting:
+
+1. **Manager Journal entries (`manager_journal.entry`)**:
+   - Whenever a Manager fork or substrate producer creates a timestamped Org-mode entry
+     file under the configured `manager-journal-dir` (default `.ah/manager-journal` in
+     the workspace root repository, which follows the `-pm` / `spec` `latest` branch
+     model) at `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (or
+     updates `<manager-journal-dir>/standing-state.org`), `ah lint` validates its
+     `:PROPERTIES:` drawer (`:SCOPE:`, `:CAMPAIGN:`, `:REPOS:`, `:REFS:`) and 2–6 line
+     body bound, and the monitor delivers the new entry's content framed as
+     `[MANAGER-JOURNAL-ENTRY path="<relative-path>" scope="<scope>"]`.
+2. **Workspace Index deltas (`workspace_index.delta`)**:
+   - Whenever the background index maintainer updates the configured
+     `workspace-index-path` (default `.ah/workspace-index.md` in the workspace root
+     repository), the monitor delivers the compact unified diff hunk framed as
+     `[WORKSPACE-INDEX-DELTA rev="<n>"]`.
+3. **Manager Behavior File deltas (`manager_behavior.delta`)**:
+   - Whenever any file in `manager-behavior-paths` or `autonomy-doc-path` (`AGENTS.md`,
+     `.ah/manager/*.md`, `.ah/autonomy.md` in the workspace root repository) changes
+     (whether edited directly by the operator or updated by a post-message
+     `Fork-to-Distill` turn, `FM-AREQ28`), the monitor delivers the unified diff hunk
+     framed as `[MANAGER-BEHAVIOR-DELTA path="<relative-path>"]`, generalizing the
+     `manager-guide-watch` pattern.
+4. **Scoped routing for focused managers (`--scope <FILTER>`)**:
+   - `ah agent monitor --scope <list>` filters `manager_journal.entry` events by the
+     entry's Org `:PROPERTIES:` drawer (`:SCOPE: fleet | campaign | repo`,
+     `:CAMPAIGN: <plan-slug>`, `:REPOS: <repo-list>`):
+     - `@fleet-manager` runs with `--scope all` and receives every Manager Journal entry
+       across the workspace.
+     - A campaign manager `@<plan-slug>` runs with
+       `--scope campaign:<plan-slug>,repo:<governed-repos>,fleet` and receives only
+       Manager Journal entries matching its campaign or repositories plus workspace-wide
+       `fleet` entries, preventing a firehose of unrelated campaign updates.
+
 ### Whose queue a producer publishes to
 
 The queue is session-scoped, so a producer has to name a recipient session, and
@@ -1904,14 +1945,6 @@ the same agent, so they share positions in `agent_session_reader_cursors`:
   the one that commits second sees the other: a claim that won is skipped by the
   monitor, and a record that won makes the claim lose. This holds however long
   either side stalls; it does not depend on the heartbeat being fresh;
-- a record the monitor cannot confirm (the endpoint failed or refused, the
-  write lock stayed held past the busy timeout) writes **nothing**: the monitor
-  keeps its position and records again at its next poll, and gives up on those
-  events, with an error, only once the session has ended and 30 seconds of
-  retries failed; until a record succeeds the note may still deliver them.
-  Only a monitor no route can ever record for — no endpoint, and a database
-  that refuses its every write — streams on the note's position read on its
-  own, and such a session gets no note (below);
 - the session's own monitor, started without `--since`, starts after the note's
   position, read the same way.
 
@@ -2191,11 +2224,7 @@ resolved tier, the note's and the monitor's endpoints (`info`), a failed bind
 nothing (`warn`) under `component = "ah-cli"`, `operation = "proxy_note"`. The
 monitor logs that it records through its endpoint (`info`), an unreachable one
 (`debug`, then the database) and a failed exchange (`warn` once) under
-`operation = "agent_monitor"`. A delivery record it cannot confirm withholds
-every event the session queues meanwhile, so a run of them is `warn` at its
-first record and at most once a minute while it lasts, with the events withheld,
-how long, and the attempts since the previous warning; every other retry is
-`debug`, and a record confirmed again after such a warning is `info`; the endpoint logs each recorded delivery
+`operation = "agent_monitor"`; the endpoint logs each recorded delivery
 (`debug`) under `operation = "notification_drain"`. Event text is never logged.
 
 ### TUI injection (`inject-next-turn`, `inject-mid-turn`)

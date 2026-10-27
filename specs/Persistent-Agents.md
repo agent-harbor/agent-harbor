@@ -30,10 +30,24 @@ fleet manager, which the server maintains under `[fleet_manager]`, and
 
 ## Two Ways to Hold Context
 
-| Kind             | Context is                                                   | Kept current by                           | Bounded by                                         | Instance                                            |
-| ---------------- | ------------------------------------------------------------ | ----------------------------------------- | -------------------------------------------------- | --------------------------------------------------- |
-| **Accumulating** | the history of a feed the agent consumed                     | delivering new events as ordinary turns   | compaction at a token budget                       | [Fleet manager](Manager-Agent.md#the-fleet-manager) |
-| **Materialized** | a synthetic session that read one artifact, plus an edit log | appending synthetic edits of the artifact | a size budget on the artifact and periodic rebuild | [Spec Index](Spec-Index-Agent.md)                   |
+| Kind                    | Context is                                                                            | Kept current by                                            | Bounded by                                                                                   | Instance                                                                                                                       |
+| ----------------------- | ------------------------------------------------------------------------------------- | ---------------------------------------------------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Three-Group Rolling** | three external file groups (Workspace Index, Manager Behavior Files, Manager Journal) | `ah agent monitor` delivering file-group deltas in-context | **zero-compaction rolling restart** trimming older Manager Journal entry files (`FM-AREQ24`) | [Fleet & campaign managers](Manager-Agent.md#the-managers-three-part-context-live-monitor-deltas-and-zero-compaction-rollover) |
+| **Accumulating**        | the history of a feed the agent consumed                                              | delivering new events as ordinary turns                    | compaction at a token budget                                                                 | Ad-hoc feed-consuming oracles                                                                                                  |
+| **Materialized**        | a synthetic session that read one artifact, plus an edit log                          | appending synthetic edits of the artifact                  | a size budget on the artifact and periodic rebuild                                           | Ad-hoc artifact oracles ([Spec Index](Spec-Index-Agent.md) when standalone)                                                    |
+
+A **Three-Group Rolling** manager session combines the best of both worlds (`FM-AREQ22`..`FM-AREQ25`):
+all durable state lives on disk in the workspace root repository (which follows the
+`-pm` / `spec` always-latest branch model, `mainline = "latest"`) across the Workspace
+Index (`workspace-index-path`, default `.ah/workspace-index.md`), Manager Behavior Files
+(`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`), and timestamped Org-mode Manager
+Journal files under the configurable `manager-journal-dir` (default `.ah/manager-journal`
+at `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus
+`<manager-journal-dir>/standing-state.org`). While running, `ah agent monitor`
+delivers delta updates for all three file groups in-context; when `context-token-budget` is
+reached, the server never runs lossy LLM `/compact` — it simply starts a fresh session loaded
+with the latest Workspace Index, Manager Behavior Files, and the trimmed tail of the Manager
+Journal, atomically re-pointing the manager's alias.
 
 An accumulating agent's knowledge exists only in its context, so losing context
 loses knowledge. A materialized agent's knowledge is a file, so its session can be

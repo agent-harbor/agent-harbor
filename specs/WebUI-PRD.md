@@ -849,22 +849,35 @@ Clicking on any task card navigates to a task-specific details page (route-linke
 
 ##### Review Sidebar
 
-☐ Proposed (2026-10-21). A reviewer of agent work cares about its parts in a fixed
-order of importance: spec changes always, the tests and their state almost always,
-the architecture often, the code rarely. The right column is therefore four tabs in
-that order, opening on the first that has content:
+☐ Proposed (2026-10-21; extended 2026-10-27 per `FM-AREQ10` and `FM-AREQ29`). A reviewer of
+agent work cares about its parts in a fixed order of importance: authoritative requirements
+(`AREQ`s) and wide-blast-radius governance/behavior changes first, general spec changes next,
+the tests and their state almost always, the architecture often, the code rarely. The right
+column is therefore four tabs in that order, opening on the first that has content:
 
-| Tab                        | Content                                                                                                                                                                                                                                                                            | Source                                               |
-| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
-| **Spec Changes**           | One card per changed spec: path, sections, the summary, approval state (pending is amber, with an **Approve** action when a feedback request for it is open), commits. A **Summary ⇄ Diff** switch per card, and for the whole tab, shows the actual diff of the spec file instead | `*** Spec Changes` entries; the spec diff            |
-| **Tests**                  | The milestones' Verification entries grouped by milestone: name, description, status (passing / failing / pending), file link; failing first                                                                                                                                       | `*** Verification`                                   |
-| **Implementation Details** | The milestones' Implementation Details, rendered as written, with Key Source Files as links                                                                                                                                                                                        | `*** Implementation Details`, `*** Key Source Files` |
-| **Code**                   | The diff viewer below, with the Key Source Files listed first                                                                                                                                                                                                                      | the session diff                                     |
+| Tab                        | Content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Source                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| **Spec Changes**           | Structured into three priority tiers at a glance:<br>1. **Authoritative Requirements (`AREQ` Changes — Pinned Top)**: One card per added, modified, or removed `### <NS>-AREQ<n>` requirement (`Authoritative-Requirements.md` or `:origin: developer` blocks in `specs/*.md`), with inline diff, origin badge (`operator-distilled` vs `branch-commit`), and 1-click **Undo / Revert** and **Request Changes** buttons.<br>2. **Wide-Blast-Radius Governance & Behavior Changes (Pinned Second)**: Cards for any edits touching `AGENTS.md`, `CLAUDE.md`, Manager behavior files (`.ah/manager/**`), `.ah/autonomy.md`, or workspace role/workflow definitions, with the same 1-click **Undo / Revert** and **Request Changes** affordances.<br>3. **Specification Document Changes**: One card per changed spec: path, sections, the summary, approval state (pending is amber, with an **Approve** action when a feedback request for it is open), commits, plus **Summary ⇄ Diff** toggle and post-hoc **Undo / Request Changes**. | `AREQ` & governance diff extractor; `*** Spec Changes` entries; the spec diff |
+| **Tests**                  | The milestones' Verification entries grouped by milestone: name, description, status (passing / failing / pending), file link; failing first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `*** Verification`                                                            |
+| **Implementation Details** | The milestones' Implementation Details, rendered as written, with Key Source Files as links                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `*** Implementation Details`, `*** Key Source Files`                          |
+| **Code**                   | The diff viewer below, with the Key Source Files listed first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | the session diff                                                              |
 
+- **Post-hoc Undo & Refinement vs. Optional Pre-Approval (`FM-AREQ29`).** Most users prefer
+  seeing distilled or agent-authored `AREQ`, `AGENTS.md`, and spec changes land immediately and
+  having a frictionless way to undo or refine them after the fact:
+  - Clicking **Undo / Revert** on an `AREQ`, behavior-file, or spec card cleanly reverts that
+    specific hunk/commit in Git, records a Manager Journal entry noting the operator revert, and
+    delivers the delta to the Manager via `ah agent monitor`.
+  - Clicking **Request Changes** opens an inline feedback input anchored to that card and forks
+    the Manager session to revise the wording or scope.
+  - When a workspace sets `[manager_agent.distillation] approval = "require-approval"`,
+    distilled updates appear in the same top sections as staged amber cards with a 1-click
+    **Approve & Apply** button alongside **Discard** and **Request Changes**.
 - **Scope.** The milestones the task worked on: for an `ah implement` task, the
   milestones of its plan that were in progress or completed during the task; a
   selector narrows to one milestone. A task with no plan shows only **Code**, plus
-  **Spec Changes** built from the diff's changed spec files without summaries.
+  **Spec Changes** (including extracted **AREQ** and **Wide-Blast-Radius** cards) built
+  from the diff's changed files without milestone summaries.
 - **Served** by `GET /api/v1/tasks/{id}/review-record`, which parses the plan at the
   task's current revision with the shared milestone parser and joins the session
   diff for the spec diffs and the Code tab. The same record feeds the inbox item
@@ -1753,66 +1766,6 @@ principal, metadata-only on every path):
 - `GET/POST /api/v1/credentials/:id/browser-session` — captured browser session
 - `POST /api/v1/credentials/:id/reset` — clear a provider-side usage meter
   (refused with `400` when the provider has no reset)
-
-### Account Limits Page (`/portal/account-limits`)
-
-> **Full specification**: [Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)
-> § WebUI dashboard. Implemented by the `AccountLimitsDashboard` component over
-> the framework-free view model
-> [account-limits-vm.ts](../webui/shared/src/viewmodel/account-limits-vm.ts)
-> (Account-Limits-Dashboard AL5). Nav label: **Account limits**.
-
-One card per account of the credential registry, with every usage-limit window
-the account's provider enforces and the account's credential expiry. It is not
-a tab of the Credentials page, and it is unrelated to `/portal/usage` (Agent
-Harbor's own billing usage). The page is read-only until AL11 adds a
-**Refresh** button.
-
-- **Order and filters.** Accounts are grouped by limit provider and listed by
-  account id. A **Soonest available** toggle lists every account flat in the
-  four-group availability order (available now and fresh, lowest peak usage
-  first; available now but stale; available at a known time, earliest first;
-  unknown). Filters by provider and by state (available, limited, signed out,
-  stale).
-- **Meters.** One per window (5-hour, weekly, scoped windows such as
-  `Weekly · opus`, …): label, percent bar (`role="meter"`), used/limit when the
-  provider gives counts, and a reset countdown that ticks every second against
-  the server's clock, re-based on every list and SSE event. The bar is colored by
-  status (ok, warning, limited, unknown) and the percentage is always written
-  beside it. A **held** window reads "limited until 14:05 (in 22m)". A
-  **rolled-over** window shows "reset 14:05 — not observed since" with a dashed,
-  empty bar and "0% (presumed)"; the page applies that transition itself when a
-  reset passes while it is open. A **credits** window shows its balance
-  (`50.00 credits`, `12.50 USD`, `unlimited`), never a percentage.
-- **Availability badge.** "Available now", "Available now (stale)",
-  "Available in 22m", or "Unknown (signed out / no observations yet / …)".
-- **Provenance.** The newest observation's source (proxy, provider API,
-  browser, agent output, legacy import), its age, a fresh/stale badge and the
-  observing device. Collector problems show as notes ("Backoff until 14:20
-  (provider throttled)", "Collector needs update (drift)").
-- **Credential.** The newest device's signed-in state, credential kind, plan
-  tier, last verification, and expiry rows (access token, refresh token — "not
-  stated" for a rotating token without one — issued token, browser session),
-  each with the Credentials page's `expirySeverity`. Enrolled factors (kind and
-  label only). Other devices collapse behind "N more devices". Until AL6
-  derives credential facts, most accounts show "Credential expiry not recorded
-  yet".
-- **States.** "No limit source" for a provider that exposes no limits (a state,
-  not an error); "No limit observed yet" for an account nothing has observed.
-- **Live updates.** The page reads `GET /api/v1/account-limits`, then
-  subscribes to `GET /api/v1/account-limits/events` and applies
-  `window_updated` / `credentials_updated` in place (an event for an account the
-  list does not hold re-reads the list). While the stream is unavailable it
-  re-reads the list every 60 s. A header indicator reads "Live" or "Updating
-  every 60 s".
-- **Sign-in notice.** The endpoint is an SDS5 data endpoint: a WebUI that has
-  not signed in (`401 data-auth-required`) shows "Sign in to see your account
-  limits" naming `ah webui --open`, never an empty list. The Electron app's GUI
-  window sends its `AhUiToken` to `/api/v1/account-limits*`
-  (`electron-app/src/main/daemon-ui-token.ts`).
-- **Never a secret.** The cards render only the view model's whitelist
-  projection (`toAccountCardModel`), so a token, cookie or seed field on a
-  response cannot reach the DOM.
 
 ### Browser Profile Manager
 
