@@ -512,6 +512,10 @@ pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::A
         AgentSoftware::Grok => AgentType::Grok,
         AgentSoftware::Copilot => AgentType::Copilot,
         AgentSoftware::AntiGravity => AgentType::AntiGravity,
+        // No capability row verifies Muse yet (its question and stream
+        // tiers are campaign M8/M9 work), so every lookup degrades to
+        // "unverified"; the arm keys those lookups by the agent's own name.
+        AgentSoftware::Muse => AgentType::Muse,
         _ => return None,
     })
 }
@@ -14498,6 +14502,22 @@ impl AgentStartArgs {
                 PathBuf::from(".gemini/antigravity-cli/brain"),
                 PathBuf::from(".gemini/antigravity-cli/history.jsonl"),
             ],
+            AgentSoftware::Muse => {
+                // Muse's session logs and the SQLite index that lists them
+                // (`session/list`, the picker, `resume --last`) go together,
+                // so no index row is left naming a pruned session; Muse
+                // recreates the index on its next start (verified with
+                // 1.4.8, campaign M5). The rewind bookkeeping names sessions
+                // too. The MSP view cache lives inside `sessions/`.
+                let data = PathBuf::from(".local/share/muse");
+                vec![
+                    data.join("sessions"),
+                    data.join("session-index.db"),
+                    data.join("session-index.db-wal"),
+                    data.join("session-index.db-shm"),
+                    data.join("rewind-progress-v2"),
+                ]
+            }
             _ => Vec::new(),
         }
     }

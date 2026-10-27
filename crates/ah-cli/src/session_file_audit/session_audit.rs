@@ -1691,4 +1691,58 @@ mod tests {
         assert_eq!(error_class(&error), "io:PermissionDenied");
         assert_eq!(error_class(&anyhow::anyhow!("SECRET")), "other");
     }
+
+    /// Muse campaign M5: the dry-run import of the real-binary Muse fixtures
+    /// (`crates/ah-agents/tests/fixtures/muse/1.4.8/`, invented content)
+    /// converts every session without a failure: the version comes from the
+    /// log, the session id and working directory from its header, every
+    /// line (transaction frames included) is converted or ignored for a
+    /// documented reason, none is unknown or lost, and the AHR read back
+    /// holds every event the timeline should yield.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn muse_fixture_sessions_audit_clean() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../ah-agents/tests/fixtures/muse/1.4.8");
+        let roots = PollutionRoots::with_extra_temporary_roots(Vec::new());
+        for name in ["echo", "tools"] {
+            let job = job(
+                SessionFileAgent::Muse,
+                &fixtures.join(name).join("session.jsonl"),
+            );
+            let scanned = scan_session(&job).expect("scan the Muse fixture");
+            assert_eq!(scanned.version.as_deref(), Some("1.4.8"), "{name}");
+            let scratch = tempfile::tempdir().expect("scratch");
+            let audit = audit_session(&job, &scanned, &roots, scratch.path()).await;
+            assert!(
+                matches!(
+                    audit.outcome,
+                    SessionOutcome::Converted { ahr_expected, ahr_events, .. }
+                        if ahr_expected == ahr_events && ahr_events > 0
+                ),
+                "{name}: {:?}",
+                audit.outcome
+            );
+            assert!(
+                audit.phase_failures.is_empty(),
+                "{name}: {:?}",
+                audit.phase_failures
+            );
+            let provenance = audit.provenance.expect("provenance");
+            assert!(provenance.native_session_id && provenance.cwd && provenance.agent_version);
+            for kind in [
+                RecordKind::Unknown,
+                RecordKind::NoEvent,
+                RecordKind::OrphanToolResult,
+            ] {
+                assert_eq!(
+                    audit.record_counts.get(&kind).copied().unwrap_or(0),
+                    0,
+                    "{name}: {kind:?} records: {:?}",
+                    audit.record_counts
+                );
+            }
+            assert!(audit.record_counts.get(&RecordKind::Converted).copied().unwrap_or(0) > 0);
+        }
+    }
 }

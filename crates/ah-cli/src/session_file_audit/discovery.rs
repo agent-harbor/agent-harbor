@@ -177,6 +177,14 @@ impl StoreLocations {
                 };
                 zed_session::store_dirs(home, &env)
             }
+            // Muse keeps its data under `$XDG_DATA_HOME/muse` on macOS as
+            // on Linux (`specs/3rd-Party-Agents/Muse.md`, "Where are chat
+            // sessions stored?").
+            SessionFileAgent::Muse => {
+                let data =
+                    env_dir("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local").join("share"));
+                vec![data.join("muse").join("sessions")]
+            }
         }
     }
 

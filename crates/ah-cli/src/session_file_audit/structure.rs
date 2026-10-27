@@ -34,8 +34,8 @@ use ah_agents::session_watchers::{
     AntiGravityNoEventReason, AntiGravitySessionWatcher, ClaudeCodeSessionWatcher,
     CodexNoEventReason, CodexSessionWatcher, CopilotChatSessionWatcher, CopilotSessionWatcher,
     CursorSessionWatcher, GeminiNoEventReason, GeminiRecordReader, GeminiSessionWatcher,
-    GrokSessionWatcher, IgnoredRecordReason, QwenSessionWatcher, ZedSessionWatcher,
-    jsonl_record_text,
+    GrokSessionWatcher, IgnoredRecordReason, MuseSessionWatcher, QwenSessionWatcher,
+    ZedSessionWatcher, jsonl_record_text,
 };
 use serde_json::Value;
 
@@ -248,6 +248,8 @@ fn version_pointers(agent: SessionFileAgent) -> &'static [&'static str] {
         SessionFileAgent::Copilot => &["/data/copilotVersion"],
         // The session JSON's `version`.
         SessionFileAgent::Opencode => &["/version"],
+        // `runtime.session.metadata`'s `record.build.semver`.
+        SessionFileAgent::Muse => &["/payload/record/build/semver"],
         // Gemini CLI, Grok, Goose and AntiGravity transcripts record no
         // agent version.
         // Cursor's stores and transcripts record no agent version either,
@@ -448,6 +450,9 @@ pub(crate) fn ignored_reason(agent: SessionFileAgent, record: &Value) -> Option<
         }
         SessionFileAgent::Qwen => {
             QwenSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
+        }
+        SessionFileAgent::Muse => {
+            MuseSessionWatcher::no_event_reason(record).map(IgnoredRecordReason::as_str)
         }
         _ => None,
     }

@@ -1037,6 +1037,9 @@ fn source_layout(agent: SessionFileAgent, path: &Path) -> SourceLayout {
         | SessionFileAgent::CopilotChat
         | SessionFileAgent::Windsurf
         | SessionFileAgent::Zed => SourceLayout::Watcher,
+        // A line may be a transaction frame of several records; the reader
+        // unwraps it ([`ah_agents::session_watchers::muse`]).
+        SessionFileAgent::Muse => SourceLayout::Watcher,
     }
 }
 
