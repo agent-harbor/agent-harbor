@@ -185,6 +185,22 @@ pub fn on_ah_main_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'stati
         .expect("spawn the thread a test runs the ah command tree on")
 }
 
+/// [`Cli::try_parse_from`] on [`on_ah_main_stack`]: the one-call form for a
+/// test that only needs the parsed [`Cli`] (or Clap's error) back.
+///
+/// The arguments are copied into owned `OsString`s first, so a test can pass
+/// borrowed argv (paths of its temporary directories, `format!`ed values)
+/// across to the parse thread.
+pub fn try_parse_on_ah_main_stack<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    use clap::Parser as _;
+    let argv: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    on_ah_main_stack(move || Cli::try_parse_from(argv))
+}
+
 pub trait SubcommandOverrides {
     fn config_path(&self) -> &'static str;
     fn to_config_json(&self) -> serde_json::Value;

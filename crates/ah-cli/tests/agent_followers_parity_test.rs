@@ -75,8 +75,16 @@ fn test_parity_basic_command() {
     let fleetctl_args = extract_exec_args(fleetctl_cli);
 
     // ah agent followers run -- cargo test
-    let cli =
-        Cli::try_parse_from(["ah", "agent", "followers", "run", "--", "cargo", "test"]).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack([
+        "ah",
+        "agent",
+        "followers",
+        "run",
+        "--",
+        "cargo",
+        "test",
+    ])
+    .unwrap();
     let run_args = extract_run_args(cli);
 
     // Both should parse the command identically
@@ -102,7 +110,7 @@ fn test_parity_complex_command() {
     let fleetctl_args = extract_exec_args(fleetctl_cli);
 
     // ah agent followers run -- npm run test --verbose
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -147,7 +155,7 @@ fn test_parity_host_selector() {
     let fleetctl_args = extract_exec_args(fleetctl_cli);
 
     // ah agent followers run --host linux-vm --host macos-vm -- make build
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -187,7 +195,7 @@ fn test_parity_tag_selector() {
     let fleetctl_args = extract_exec_args(fleetctl_cli);
 
     // ah agent followers run --tag os=linux --tag env=prod -- cargo test
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -231,7 +239,7 @@ fn test_parity_all_selector() {
     let fleetctl_args = extract_exec_args(fleetctl_cli);
 
     // ah agent followers run --all -- echo hello
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -266,7 +274,7 @@ fn test_parity_transport_preference() {
     let fleetctl_args = extract_exec_args(fleetctl_cli);
 
     // ah agent followers run --transport connect --transport relay -- ls
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -313,7 +321,7 @@ fn test_parity_combined_selectors() {
     let fleetctl_args = extract_exec_args(fleetctl_cli);
 
     // ah agent followers run --host node-1 --tag os=linux --transport direct -- make
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -354,7 +362,7 @@ fn test_parity_fence_flag() {
     let fleetctl_args = extract_exec_args(fleetctl_cli);
 
     // ah agent followers run --fence -- npm test
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -380,8 +388,16 @@ fn test_parity_fence_default_false() {
     let fleetctl_args = extract_exec_args(fleetctl_cli);
 
     // ah agent followers run -- echo test
-    let cli =
-        Cli::try_parse_from(["ah", "agent", "followers", "run", "--", "echo", "test"]).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack([
+        "ah",
+        "agent",
+        "followers",
+        "run",
+        "--",
+        "echo",
+        "test",
+    ])
+    .unwrap();
     let run_args = extract_run_args(cli);
 
     assert!(!fleetctl_args.fence);
@@ -400,7 +416,7 @@ fn test_parity_fence_default_false() {
 #[test]
 fn test_followers_run_json_flag() {
     // ah agent followers run --json -- cargo test
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -416,8 +432,16 @@ fn test_followers_run_json_flag() {
     assert!(run_args.json);
 
     // Without --json flag
-    let cli =
-        Cli::try_parse_from(["ah", "agent", "followers", "run", "--", "cargo", "test"]).unwrap();
+    let cli = ah_cli::try_parse_on_ah_main_stack([
+        "ah",
+        "agent",
+        "followers",
+        "run",
+        "--",
+        "cargo",
+        "test",
+    ])
+    .unwrap();
     let run_args = extract_run_args(cli);
 
     assert!(!run_args.json);
@@ -448,7 +472,7 @@ fn test_parity_command_required() {
     // ah agent followers run (missing command): parses fine at clap level
     // (sharded mode also accepts a bare `run`) but the runtime path bails
     // out before contacting any host.
-    let cli_result = Cli::try_parse_from(["ah", "agent", "followers", "run"]);
+    let cli_result = ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "followers", "run"]);
     assert!(
         cli_result.is_ok(),
         "followers run with no command must parse (sharded mode); runtime guard enforces non-empty work"
@@ -473,7 +497,7 @@ fn test_parity_malformed_tag_rejected() {
     );
 
     // ah agent followers run --tag invalid -- echo
-    let cli_result = Cli::try_parse_from([
+    let cli_result = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -507,7 +531,7 @@ fn test_parity_invalid_transport_rejected() {
     );
 
     // ah agent followers run --transport invalid -- echo
-    let cli_result = Cli::try_parse_from([
+    let cli_result = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -536,7 +560,7 @@ fn test_parity_fleet_config() {
             .unwrap();
 
     // ah agent followers run --fleet my-fleet -- echo
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -568,7 +592,7 @@ fn test_parity_config_file() {
     .unwrap();
 
     // ah agent followers run --config /path/to/config.toml -- echo
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -599,7 +623,7 @@ fn test_parity_real_exec_flag() {
         FleetctlCli::try_parse_from(["ah-fleetctl", "--real-exec", "exec", "--", "echo"]).unwrap();
 
     // ah agent followers run --real-exec -- echo
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "followers",
@@ -751,19 +775,26 @@ fn test_selector_args_to_target_selector() {
 #[test]
 fn test_followers_subcommands_available() {
     // run subcommand
-    let cli = Cli::try_parse_from(["ah", "agent", "followers", "run", "--", "echo"]);
+    let cli = ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "followers", "run", "--", "echo"]);
     assert!(cli.is_ok(), "run subcommand should be available");
 
     // sync-fence subcommand
-    let cli = Cli::try_parse_from(["ah", "agent", "followers", "sync-fence"]);
+    let cli = ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "followers", "sync-fence"]);
     assert!(cli.is_ok(), "sync-fence subcommand should be available");
 
     // list subcommand
-    let cli = Cli::try_parse_from(["ah", "agent", "followers", "list"]);
+    let cli = ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "followers", "list"]);
     assert!(cli.is_ok(), "list subcommand should be available");
 
     // slurp subcommand (requires --path)
-    let cli = Cli::try_parse_from(["ah", "agent", "followers", "slurp", "--path", "/tmp/test"]);
+    let cli = ah_cli::try_parse_on_ah_main_stack([
+        "ah",
+        "agent",
+        "followers",
+        "slurp",
+        "--path",
+        "/tmp/test",
+    ]);
     assert!(cli.is_ok(), "slurp subcommand should be available");
 }
 
