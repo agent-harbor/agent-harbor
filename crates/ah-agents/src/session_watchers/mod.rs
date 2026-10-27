@@ -115,7 +115,7 @@ use tracing::warn;
 
 // Re-exports for convenience
 pub use agy::{AntiGravityNoEventReason, AntiGravitySessionWatcher};
-pub use claude_code::ClaudeCodeSessionWatcher;
+pub use claude_code::{ClaudeCodeSessionWatcher, ClaudeRecordsSeen};
 pub use codex::{CodexNoEventReason, CodexSessionWatcher};
 pub use copilot::CopilotSessionWatcher;
 pub use copilot_chat::CopilotChatSessionWatcher;
