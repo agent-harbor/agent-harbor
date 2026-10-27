@@ -2175,6 +2175,31 @@ fn upload(
     }
 }
 
+/// [`upload`] of a later reading of `account_id`'s seeded 5-hour window, in a
+/// fixture seeded at `seeded_at_ms`: it carries the seeded reset time, so it
+/// is the same window instance as the seeded row and replaces it on
+/// observation time alone (see [`scan_write_spec`]). A reset recomputed as
+/// three hours after a reading observed up to a second before the seed would
+/// fall in an earlier 5-hour bucket than the seeded `seeded_at + 3 h` when a
+/// bucket boundary lies between the two, and the reading would never become
+/// the latest row. An account seeded without a 5-hour window keeps
+/// [`upload`]'s reset.
+fn upload_to_seeded_window(
+    account_id: &str,
+    local_seq: i64,
+    observed_at_raw_ms: i64,
+    used_percent: f64,
+    seeded_at_ms: i64,
+) -> ah_rest_api_contract::AccountLimitObservationUpload {
+    let mut reading = upload(account_id, local_seq, observed_at_raw_ms, used_percent);
+    if let Some(seeded_reset) =
+        seeded_rolling_5h(account_id, seeded_at_ms).and_then(|seeded| seeded.reset_at_ms)
+    {
+        reading.reset_at_ms = Some(seeded_reset);
+    }
+    reading
+}
+
 fn batch(
     sent_at_ms: i64,
     observations: Vec<ah_rest_api_contract::AccountLimitObservationUpload>,
@@ -2610,7 +2635,16 @@ async fn e2e_a_named_key_binds_its_device_and_no_other_client_posts_as_it() {
         async move { read(request.send().await.expect("post a batch")).await }
     };
 
-    let first = batch(now, vec![upload("claude:work-a", 1, now - 1_000, 11.0)]);
+    let first = batch(
+        now,
+        vec![upload_to_seeded_window(
+            "claude:work-a",
+            1,
+            now - 1_000,
+            11.0,
+            server.seeded_at_ms,
+        )],
+    );
     let (status, body, _) = post(format!("ApiKey {KEY_A}"), Some(DEVICE), first).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(ack(&body).acked_through_seq, 1);
@@ -2709,6 +2743,7 @@ async fn e2e_a_named_key_binds_one_device_and_its_session_is_the_same_client() {
         }
     };
     let now = now_ms();
+    let seeded_at_ms = server.seeded_at_ms;
     let post = |authorization: String, device: &'static str, used: f64, seq: i64| {
         let request = client()
             .post(server.url("/observations:batch"))
@@ -2719,7 +2754,13 @@ async fn e2e_a_named_key_binds_one_device_and_its_session_is_the_same_client() {
             )
             .json(&batch(
                 now,
-                vec![upload("claude:work-a", seq, now - 1_000 + seq * 100, used)],
+                vec![upload_to_seeded_window(
+                    "claude:work-a",
+                    seq,
+                    now - 1_000 + seq * 100,
+                    used,
+                    seeded_at_ms,
+                )],
             ));
         async move { read(request.send().await.expect("post a batch")).await }
     };
