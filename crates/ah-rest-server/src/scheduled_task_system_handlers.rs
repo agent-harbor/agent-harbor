@@ -188,6 +188,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn audit_log_reaper_idempotent_on_restart() {
         let (pool, _td) = setup_pool().await;
         let inserted_first = ensure_audit_log_reap_seeded(&pool, 90).await.expect("seed1");
@@ -219,6 +220,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn audit_log_reaper_handler_recognises_sentinel_payload() {
         let (pool, _td) = setup_pool().await;
         let handler = AuditLogReapHandler::new(pool.clone());
@@ -283,6 +285,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn audit_log_reaper_handler_passes_through_non_sentinel_payload() {
         let (pool, _td) = setup_pool().await;
         let handler = AuditLogReapHandler::new(pool.clone());

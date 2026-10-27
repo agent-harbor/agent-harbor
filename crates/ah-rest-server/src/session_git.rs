@@ -1244,6 +1244,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_host_stat_cache_detects_restored_mtime() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1278,6 +1279,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_batches_large_repository_capture() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1310,6 +1312,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_agent_refs_and_replacements_cannot_rewrite_diff() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1345,6 +1348,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_agent_objects_cannot_rewrite_diff() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1366,6 +1370,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_conditional_publication_preserves_first_capture() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1386,6 +1391,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_agent_manifest_cannot_erase_terminal_diff() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1416,6 +1422,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn session_git_agent_lock_cannot_delay_finish() {
         use std::io::{BufRead, Read};
         use std::process::Stdio;
@@ -1478,6 +1485,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_removed_member_reports_failure_and_preserves_other_captures() {
         let f = Fixture::new().await;
         let removed = f.repo("removed");
@@ -1515,6 +1523,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_missing_member_metadata_does_not_capture_parent() {
         let f = Fixture::new().await;
         let root = f.repo("");
@@ -1541,6 +1550,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_bad_member_does_not_block_start() {
         let f = Fixture::new().await;
         let kept = f.repo("kept");
@@ -1554,6 +1564,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_new_nested_repository_is_all_added() {
         let f = Fixture::new().await;
         f.repo("parent");
@@ -1577,6 +1588,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_overlapping_in_place_sessions_share_attribution() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1607,6 +1619,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_live_cache_and_state_cleanup() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1631,6 +1644,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_rejects_repository_filter_execution() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1662,6 +1676,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_terminal_requires_finalized_manifest() {
         let f = Fixture::new().await;
         f.repo("repo");
@@ -1673,6 +1688,7 @@ mod tests {
         );
     }
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_lfs_is_native_and_never_stores_full_content() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1725,6 +1741,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_index_flags_and_split_index_cannot_hide_edits() {
         for flag in ["--assume-unchanged", "--skip-worktree"] {
             let f = Fixture::new().await;
@@ -1741,6 +1758,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_workspace_scopes_reused_session_ids() {
         let first = Fixture::new().await;
         let mut second = Fixture::new().await;
@@ -1764,6 +1782,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_cross_home_processes_share_manifest() {
         if let Ok(action) = std::env::var("AH_SESSION_GIT_TEST_ACTION") {
             let workspace =
@@ -1819,6 +1838,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_state_survives_status_writes_and_dies_with_row() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1834,6 +1854,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn session_git_live_capture_lock_is_scoped_to_session() {
         let first = Fixture::new().await;
         first.repo("repo");
@@ -1863,6 +1884,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_database_deletion_removes_refs_without_rest_store() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1884,6 +1906,7 @@ mod tests {
         assert!(text(&repo, &["for-each-ref", "refs/ah/session-git"]).unwrap().is_empty());
     }
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_retains_index_modes_when_filemode_is_disabled() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");
@@ -1898,6 +1921,7 @@ mod tests {
         );
     }
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_git_nested_workspace_metadata_is_not_a_user_change() {
         let f = Fixture::new().await;
         let repo = f.repo("repo");

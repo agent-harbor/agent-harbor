@@ -1125,6 +1125,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn script_file_names_cannot_escape_the_run_directory() {
         assert_eq!(script_file_name("scripts/verify.mjs"), "verify.mjs");
         assert_eq!(script_file_name("a/..hidden"), "hidden");
@@ -1133,6 +1134,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_environment_is_built_from_nothing_and_carries_no_credentials() {
         let dir = tempfile::tempdir().unwrap();
         let command = build_command(
@@ -1184,6 +1186,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sandboxed_run_goes_through_ah_sandbox_with_its_flags() {
         let dir = tempfile::tempdir().unwrap();
         let wrap = SandboxWrap {
@@ -1210,6 +1213,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn outcomes_distinguish_not_started_timeout_failure_and_results() {
         let dir = tempfile::tempdir().unwrap();
         let files = files(dir.path());
@@ -1280,6 +1284,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_oversized_result_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("output.json");
@@ -1291,6 +1296,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_files_live_in_a_private_directory() {
         let base = tempfile::tempdir().unwrap();
         let files = prepare_run_files(base.path(), &plan()).unwrap();

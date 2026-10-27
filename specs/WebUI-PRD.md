@@ -1762,7 +1762,14 @@ Harbor's own billing usage).
   `window_updated` / `credentials_updated` in place (an event for an account the
   list does not hold re-reads the list). While the stream is unavailable it
   re-reads the list every 60 s. A header indicator reads "Live" or "Updating
-  every 60 s".
+  every 60 s". From AL26 every refresh (the daemon's staleness-triggered
+  ones included) marks its card "Refreshing… (started 4s ago)" from
+  `refresh_started` to `refresh_finished`, and `refresh_recorded` updates the
+  card's line naming the path that served the last refresh and, when it fell
+  back, what the paths before it answered ("Last refresh 2m ago via browser,
+  after provider API: error (status_5xx)"). The page never asks for a refresh
+  on its own (Account-Limits-Dashboard.md § "The fallback chain of an active
+  refresh", "The WebUI refreshes live").
 - **Sign-in notice.** The endpoint is an SDS5 data endpoint: a WebUI that has
   not signed in (`401 data-auth-required`) shows "Sign in to see your account
   limits" naming `ah webui --open`, never an empty list. The Electron app's GUI

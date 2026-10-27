@@ -29,10 +29,13 @@
 //! code that implements it by this module's tests: every built `provider_api`
 //! source against the collector's own `supports`, every `proxy_body` source
 //! against [`UsageEndpoint`], every `browser_page` source against
-//! [`BrowserService`], every `agent_screen` source against [`ScreenSurface`]
+//! [`BrowserService`], every `agent_screen` source against [`ScreenSurface`],
+//! every `agent_output` source against [`MessageSurface`] (AL19b)
 //! and every `proxy_header` source against [`HeaderFamily::for_provider`], so
 //! the table cannot claim a source the code does not have, nor omit one it
 //! has.
+//!
+//! [`MessageSurface`]: crate::text::MessageSurface
 
 use ah_domain_types::AgentSoftware;
 
@@ -56,6 +59,9 @@ pub enum CoverageSource {
     AgentScreen,
     /// Rank 4: the provider's page in the account's browser profile (AL13).
     BrowserPage,
+    /// Rank 5: the setup-token probe, one minimal inference request whose
+    /// limit headers are read (AL25). The only source that spends quota.
+    QuotaProbe,
 }
 
 impl CoverageSource {
@@ -68,6 +74,7 @@ impl CoverageSource {
             CoverageSource::AgentOutput => "agent_output",
             CoverageSource::AgentScreen => "agent_screen",
             CoverageSource::BrowserPage => "browser_page",
+            CoverageSource::QuotaProbe => "quota_probe",
         }
     }
 }
@@ -79,7 +86,7 @@ pub enum SourceState {
     Built,
     /// Not implemented yet; the milestone that brings it.
     Planned {
-        /// The milestone id (`AL20`).
+        /// The milestone id (`AL20` was the last one with planned sources).
         milestone: &'static str,
     },
 }
@@ -141,6 +148,15 @@ pub enum Requirement {
     BrowserProfile,
     /// `credentials.account-limits.browser-enabled`.
     BrowserOptIn,
+    /// The account is not in `credentials.account-limits.probe.exclude-accounts`
+    /// and, for an unattended probe, `probe.enabled` resolves true; every
+    /// probe within its bounds (AL25).
+    ProbeAllowed,
+    /// The agent runs in a session of the device daemon, whose ledger binds
+    /// the account (`ah <agent>` through the daemon; a direct launch that
+    /// registers only its recording has no ledger), and prints its limit
+    /// message when it is refused (AL19b).
+    DaemonSession,
 }
 
 /// One source of one limit provider's windows.
@@ -228,11 +244,10 @@ pub enum NoSourceReason {
     /// this agent and credential (Antigravity, Qwen).
     NoSourceForThisAccount,
     /// The registry cannot hold the agent's accounts
-    /// (`AgentSoftware::supports_credentials` is false: the Copilot CLI,
-    /// whose PAT is a vault object only, Goose, Qwen, Amp, ACP, the
-    /// Antigravity launcher and the cloud agents), so no account of it is
-    /// listed or collected. Its provider's sources serve the agents the
-    /// registry does hold (OpenCode's Copilot login and OpenRouter key).
+    /// (`AgentSoftware::supports_credentials` is false: ACP, the Antigravity
+    /// launcher and the cloud agents), so no account of it is listed or
+    /// collected. Copilot CLI, Goose and Qwen Code accounts are registry
+    /// accounts since G9 (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`).
     NotARegistryAccount,
 }
 
@@ -301,12 +316,15 @@ const fn for_kinds(mut decision: SourceDecision, kinds: KindRule) -> SourceDecis
     decision
 }
 
-const fn planned(mut decision: SourceDecision, milestone: &'static str) -> SourceDecision {
-    decision.state = SourceState::Planned { milestone };
-    decision
-}
+// No source is planned since AL20 built the last planned collectors; a
+// future one sets `state: SourceState::Planned { milestone }` on its entry.
 
-use CoverageSource::{AgentScreen, BrowserPage, ProviderApi, ProxyBody, ProxyHeader};
+/// The requirements of every agent-output source (AL19b).
+const AGENT_OUTPUT: &[Requirement] = &[Requirement::DaemonSession];
+
+use CoverageSource::{
+    AgentOutput, AgentScreen, BrowserPage, ProviderApi, ProxyBody, ProxyHeader, QuotaProbe,
+};
 use Requirement::{AccountTraffic, AgentOwnUsageCall};
 
 /// Every limit provider's sources (spec § Provider sources).
@@ -333,6 +351,18 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
                 ),
                 KindRule::Only(&[CredentialKindFact::RotatingToken]),
             ),
+            // Claude Code prints its limit message for every subscription
+            // credential, a setup token included; the wording is **U** on
+            // the wire until AL19b's live step.
+            for_agents(
+                source(
+                    AgentOutput,
+                    "anthropic.claude_code_limit_message",
+                    U,
+                    AGENT_OUTPUT,
+                ),
+                &[AgentSoftware::Claude],
+            ),
             for_kinds(
                 for_agents(
                     source(
@@ -351,6 +381,18 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
                 NOT_A_SETUP_TOKEN,
             ),
             source(BrowserPage, "anthropic.claude_ai_usage_page", U, BROWSER),
+            // The setup-token probe (AL25): a setup token only. Its request
+            // is the minting probe's; whether the API asks it for Claude
+            // Code's client headers is unconfirmed until the live step.
+            for_kinds(
+                source(
+                    QuotaProbe,
+                    "anthropic.unified_probe",
+                    U,
+                    &[Requirement::ProbeAllowed],
+                ),
+                KindRule::Only(&[CredentialKindFact::LongLivedIssuedToken]),
+            ),
         ],
     },
     ProviderCoverage {
@@ -377,6 +419,15 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
                 "openai_chatgpt.wham_usage",
                 C,
                 &[Requirement::ChatgptAccountId],
+            ),
+            for_agents(
+                source(
+                    AgentOutput,
+                    "openai_chatgpt.codex_limit_message",
+                    C,
+                    AGENT_OUTPUT,
+                ),
+                &[AgentSoftware::Codex],
             ),
             for_agents(
                 source(AgentScreen, "openai_chatgpt.codex_status", C, AGENT_SCREEN),
@@ -410,6 +461,15 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
                     "google_code_assist.retrieve_user_quota",
                     C,
                     &[Requirement::CodeAssistSetup],
+                ),
+                &[AgentSoftware::Gemini],
+            ),
+            for_agents(
+                source(
+                    AgentOutput,
+                    "google_code_assist.gemini_cli_limit_message",
+                    C,
+                    AGENT_OUTPUT,
                 ),
                 &[AgentSoftware::Gemini],
             ),
@@ -475,26 +535,33 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
             source(ProviderApi, "openrouter.key", C, &[]),
         ],
     },
+    // Milestone AL20. Each provider's accounts are OpenCode's (its
+    // `deepseek`, `moonshotai` and `zai-coding-plan` keys). No agent here is
+    // known to call these endpoints itself, and the proxy attributes no
+    // OpenCode body to a provider (`SourceDecision::serves`), so each
+    // `proxy_body` source serves no account today (as OpenRouter's). The
+    // balance endpoints are documented; Z.ai's quota endpoint is the
+    // community's reading until AL20's live step.
     ProviderCoverage {
         provider: LimitProvider::DeepSeek,
-        sources: &[planned(
+        sources: &[
+            source(ProxyBody, "deepseek.balance", U, &[AgentOwnUsageCall]),
             source(ProviderApi, "deepseek.balance", C, &[]),
-            "AL20",
-        )],
+        ],
     },
     ProviderCoverage {
         provider: LimitProvider::Moonshot,
-        sources: &[planned(
+        sources: &[
+            source(ProxyBody, "moonshot.balance", U, &[AgentOwnUsageCall]),
             source(ProviderApi, "moonshot.balance", C, &[]),
-            "AL20",
-        )],
+        ],
     },
     ProviderCoverage {
         provider: LimitProvider::Zai,
-        sources: &[planned(
+        sources: &[
+            source(ProxyBody, "zai.quota_limit", U, &[AgentOwnUsageCall]),
             source(ProviderApi, "zai.quota_limit", U, &[]),
-            "AL20",
-        )],
+        ],
     },
     ProviderCoverage {
         provider: LimitProvider::Qwen,
@@ -533,6 +600,10 @@ pub const AGENTS: &[AgentCoverage] = &[
         providers: &[
             LimitProvider::OpenRouter,
             LimitProvider::GithubCopilot,
+            // Milestone AL20: its DeepSeek, Kimi and Z.ai provider keys.
+            LimitProvider::DeepSeek,
+            LimitProvider::Moonshot,
+            LimitProvider::Zai,
             LimitProvider::AnthropicApi,
             LimitProvider::OpenAiApi,
             LimitProvider::GoogleApi,
@@ -651,8 +722,9 @@ mod tests {
 
     use super::*;
     use crate::api_collectors::{
-        AnthropicOauthUsageCollector, ChatgptWhamUsageCollector, GithubCopilotUserCollector,
-        GoogleCodeAssistQuotaCollector, OpenRouterKeyCollector,
+        AnthropicOauthUsageCollector, ChatgptWhamUsageCollector, DeepSeekBalanceCollector,
+        GithubCopilotUserCollector, GoogleCodeAssistQuotaCollector, MoonshotBalanceCollector,
+        OpenRouterKeyCollector, ZaiQuotaLimitCollector,
     };
     use crate::bodies::UsageEndpoint;
     use crate::browser_pages::BrowserService;
@@ -660,6 +732,7 @@ mod tests {
     use crate::headers::HeaderFamily;
     use crate::model::{CredentialAuth, CredentialFamily};
     use crate::screens::ScreenSurface;
+    use crate::text::MessageSurface;
 
     /// Forces a decision for a new agent variant at compile time: adding a
     /// variant to `AgentSoftware` breaks this match until someone reads this
@@ -762,7 +835,8 @@ mod tests {
 
     /// The decisions the operator reads in the spec's coverage table,
     /// pinned: the Claude setup-token gap, Grok's browser candidate, the
-    /// AL20 providers as planned, Copilot and OpenRouter as built.
+    /// AL20 providers as built through OpenCode (none left planned),
+    /// Copilot and OpenRouter as built.
     #[test]
     fn the_coverage_table_states_the_known_gaps() {
         let sources = |agent, shape, kind| -> Vec<(CoverageSource, &'static str, SourceState)> {
@@ -774,7 +848,9 @@ mod tests {
                 LimitSourceDecision::NoLimitSource(_) => Vec::new(),
             }
         };
-        // A Claude setup token: only the proxy's headers and the browser page.
+        // A Claude setup token: the proxy's headers, the agent's own limit
+        // messages (AL19b), the browser page and, since AL25, the bounded
+        // probe; never the free usage API.
         assert_eq!(
             sources(
                 AgentSoftware::Claude,
@@ -783,7 +859,9 @@ mod tests {
             ),
             vec![
                 (ProxyHeader, "anthropic-ratelimit-unified", BUILT),
+                (AgentOutput, "anthropic.claude_code_limit_message", BUILT),
                 (BrowserPage, "anthropic.claude_ai_usage_page", BUILT),
+                (QuotaProbe, "anthropic.unified_probe", BUILT),
             ]
         );
         // Grok: the AL13 browser candidate, nothing else.
@@ -823,21 +901,37 @@ mod tests {
             "anthropic.oauth_usage",
             BUILT
         )));
-        // The registry holds no Copilot CLI or Goose account (their
-        // credentials are not registry credentials), whatever the shape.
+        // Copilot CLI, Goose and Qwen Code accounts are registry accounts
+        // since G9 (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`): a
+        // Copilot account's GitHub token has Copilot's sources, a Goose
+        // OpenRouter key OpenRouter's.
         let reason = |agent, shape, kind| decide(agent, shape, kind).expect("decided").decision;
-        for (agent, shape) in [
-            (AgentSoftware::Copilot, None),
-            (AgentSoftware::Goose, openrouter),
-            (AgentSoftware::Qwen, None),
-            (AgentSoftware::CloudCopilot, None),
-        ] {
-            assert_eq!(
-                reason(agent, shape, None),
-                LimitSourceDecision::NoLimitSource(NoSourceReason::NotARegistryAccount),
-                "{agent:?}"
-            );
-        }
+        assert!(sources(AgentSoftware::Copilot, None, None).contains(&(
+            ProviderApi,
+            "github_copilot.copilot_internal_user",
+            BUILT
+        )));
+        assert!(sources(AgentSoftware::Goose, openrouter, None).contains(&(
+            ProviderApi,
+            "openrouter.key",
+            BUILT
+        )));
+        // An unrecognized Goose credential has no known provider; a Qwen Code
+        // key's provider reports its quota only as a 429, which no source
+        // records.
+        assert_eq!(
+            reason(AgentSoftware::Goose, None, None),
+            LimitSourceDecision::NoLimitSource(NoSourceReason::ProviderReportsNone),
+        );
+        assert_eq!(
+            reason(AgentSoftware::Qwen, None, None),
+            LimitSourceDecision::NoLimitSource(NoSourceReason::NoSourceForThisAccount),
+        );
+        // The registry holds no cloud Copilot account, whatever the shape.
+        assert_eq!(
+            reason(AgentSoftware::CloudCopilot, None, None),
+            LimitSourceDecision::NoLimitSource(NoSourceReason::NotARegistryAccount),
+        );
         assert_eq!(
             reason(
                 AgentSoftware::Gemini,
@@ -853,21 +947,56 @@ mod tests {
             reason(AgentSoftware::AntiGravity, None, None),
             LimitSourceDecision::NoLimitSource(NoSourceReason::NoSourceForThisAccount)
         );
-        for provider in [
-            LimitProvider::DeepSeek,
-            LimitProvider::Moonshot,
-            LimitProvider::Zai,
+        // Milestone AL20: DeepSeek, Kimi and Z.ai are built, not planned, and
+        // reach the registry through OpenCode's provider keys: the provider
+        // API only (the proxy attributes no OpenCode body). No source of any
+        // provider is still planned.
+        for (family, provider, surface) in [
+            (
+                CredentialFamily::DeepSeek,
+                LimitProvider::DeepSeek,
+                "deepseek.balance",
+            ),
+            (
+                CredentialFamily::Moonshot,
+                LimitProvider::Moonshot,
+                "moonshot.balance",
+            ),
+            (CredentialFamily::Zai, LimitProvider::Zai, "zai.quota_limit"),
         ] {
             let entry = provider_coverage(provider).expect("listed");
             assert!(!entry.sources.is_empty());
             assert!(
-                entry
-                    .sources
-                    .iter()
-                    .all(|source| source.state == SourceState::Planned { milestone: "AL20" }),
+                entry.sources.iter().all(SourceDecision::is_built),
+                "{provider}"
+            );
+            let key = Some(CredentialShape {
+                family,
+                auth: CredentialAuth::ApiKey,
+            });
+            assert_eq!(
+                sources(
+                    AgentSoftware::Opencode,
+                    key,
+                    Some(CredentialKindFact::StaticKey)
+                ),
+                vec![(ProviderApi, surface, BUILT)],
+                "{provider}"
+            );
+            // Another agent's credential of the family names no provider.
+            assert_eq!(
+                reason(AgentSoftware::Goose, key, None),
+                LimitSourceDecision::NoLimitSource(NoSourceReason::ProviderReportsNone),
                 "{provider}"
             );
         }
+        assert!(
+            PROVIDERS
+                .iter()
+                .flat_map(|entry| entry.sources.iter())
+                .all(SourceDecision::is_built),
+            "no planned source is left"
+        );
         // Antigravity, a Gemini API key, Qwen and the cloud agents have none.
         for (agent, shape) in [
             (AgentSoftware::AntiGravity, None),
@@ -936,7 +1065,12 @@ mod tests {
             Box::new(GoogleCodeAssistQuotaCollector::new()),
             Box::new(GithubCopilotUserCollector::new()),
             Box::new(OpenRouterKeyCollector::new()),
+            Box::new(DeepSeekBalanceCollector::new()),
+            Box::new(MoonshotBalanceCollector::new()),
+            Box::new(ZaiQuotaLimitCollector::new()),
         ];
+        // The setup-token probe (AL25) is its own rank.
+        let probe = crate::probe::AnthropicUnifiedProbeCollector::new();
         for entry in AGENTS {
             for provider in entry.providers {
                 for kind in kinds() {
@@ -961,6 +1095,9 @@ mod tests {
                         .map(|collector| collector.id().as_str())
                         .collect();
                     assert_eq!(listed(ProviderApi), supported, "provider_api: {what}");
+                    let probed: BTreeSet<&'static str> =
+                        probe.supports(&account).then(|| probe.id().as_str()).into_iter().collect();
+                    assert_eq!(listed(QuotaProbe), probed, "quota_probe: {what}");
 
                     let bodies: BTreeSet<&'static str> = UsageEndpoint::ALL
                         .iter()
@@ -990,6 +1127,15 @@ mod tests {
                         .into_iter()
                         .collect();
                     assert_eq!(listed(AgentScreen), screen, "agent_screen: {what}");
+
+                    // The agent-output observer records a message surface's
+                    // windows for its provider (AL19b).
+                    let messages: BTreeSet<&'static str> = MessageSurface::for_agent(entry.agent)
+                        .filter(|surface| surface.limit_provider() == *provider)
+                        .map(MessageSurface::id)
+                        .into_iter()
+                        .collect();
+                    assert_eq!(listed(AgentOutput), messages, "agent_output: {what}");
 
                     let families: BTreeSet<&'static str> = HeaderFamily::for_provider(*provider)
                         .iter()

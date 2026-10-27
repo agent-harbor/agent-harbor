@@ -41,18 +41,25 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
 
+use super::sync::{
+    is_archived_account_key, is_sync_provider, is_valid_account_key, sync_conversation_id,
+};
 use super::{
-    ChatAeadCipher, ChatConversationPayload, ChatHistoryError, ChatOrigin, ChatSourceCapture,
-    EncryptedChatHistoryStore, SessionKind, SymmetricKey, UpsertChatSessionRequest,
-    compress_and_encrypt_bytes, decrypt_and_decompress_bytes, hmac_sha256,
-    normalize_chat_timestamp, parse_chat_timestamp,
+    ChatAeadCipher, ChatConversationPayload, ChatHistoryError, ChatOrigin, ChatSessionAccount,
+    ChatSourceCapture, EncryptedChatHistoryStore, SessionKind, SymmetricKey,
+    UpsertChatSessionRequest, compress_and_encrypt_bytes, decrypt_and_decompress_bytes,
+    hmac_sha256, normalize_chat_timestamp, parse_chat_timestamp,
 };
 
 /// The bundle magic, the first four bytes of every `.ahh` file.
 pub const BUNDLE_MAGIC: &[u8; 4] = b"AHH1";
 
-/// The only format version this code reads and writes.
-pub const BUNDLE_FORMAT_VERSION: u8 = 1;
+/// The only format version this code reads and writes: 2, whose entries carry
+/// their account (`specs/Encrypted-Chat-History-Database.md` § "Moving
+/// history between devices", format version 2). A version 1 bundle carries
+/// no account key and is refused (`unsupported-version`): there is no
+/// compatibility path (`specs/Chat-History-Sync-State.md` §4.1.4).
+pub const BUNDLE_FORMAT_VERSION: u8 = 2;
 
 /// Largest bundle export writes and import reads (2 GiB). Import refuses a
 /// larger file before reading it.
@@ -97,6 +104,16 @@ pub struct BundleEntry {
     pub updated_at: String,
     pub payload: ChatConversationPayload,
     pub source: Option<ChatSourceCapture>,
+    /// The session's account (format 2; `specs/Chat-History-Sync-State.md`
+    /// §4.1): `id:<provider account id>`, or `archived:<n>` for an archive
+    /// account (§4.1.4). Required for a chat session of a backfill provider,
+    /// absent for any other.
+    pub account_key: Option<String>,
+    /// The account's label on the exporting device (§4.1.3), or null. The
+    /// importing store records it only for an account it has no row for.
+    pub account_email: Option<String>,
+    /// Whether the account is an archive account; agrees with the key's form.
+    pub account_archived: bool,
 }
 
 impl BundleEntry {
@@ -113,6 +130,10 @@ impl BundleEntry {
             updated_at: self.updated_at,
             payload: self.payload,
             source: self.source,
+            account: self.account_key.map(|account_key| ChatSessionAccount {
+                account_key,
+                label: self.account_email,
+            }),
         }
     }
 
@@ -158,7 +179,52 @@ impl BundleEntry {
                 return Err("the source capture names another provider".to_string());
             }
         }
+        // Format 2: a backfill provider's session carries its account key, of
+        // its provider's shape (`specs/Chat-History-Sync-State.md` §4.1.2),
+        // and `accountArchived` agrees with the key's form.
+        match (&self.account_key, is_sync_provider(&self.provider)) {
+            (None, true) => return Err("accountKey is missing".to_string()),
+            (Some(key), true) => {
+                if !is_valid_account_key(&self.provider, key) {
+                    return Err(format!(
+                        "accountKey is not an account key of {}",
+                        self.provider
+                    ));
+                }
+                if self.account_archived != is_archived_account_key(key) {
+                    return Err("accountArchived does not agree with accountKey".to_string());
+                }
+            }
+            (Some(_), false) => {
+                return Err("only a backfill provider's session carries an accountKey".to_string());
+            }
+            (None, false) if self.account_archived => {
+                return Err("accountArchived is set without an accountKey".to_string());
+            }
+            (None, false) => {}
+        }
         Ok(())
+    }
+
+    /// The conversation an entry is about, for the duplicate check: the
+    /// provider, the account key and the bare conversation id of a backfill
+    /// provider's session (two accounts' sessions of one id are two
+    /// conversations, whatever the profile); the profile and the id as stored
+    /// for any other session.
+    fn conversation_key(&self) -> Option<(String, String, String)> {
+        let conversation = self.provider_conversation_id.as_deref()?;
+        Some(match &self.account_key {
+            Some(key) if is_sync_provider(&self.provider) => (
+                self.provider.clone(),
+                key.clone(),
+                sync_conversation_id(&self.provider, conversation),
+            ),
+            _ => (
+                self.provider.clone(),
+                format!("profile:{}", self.profile_name),
+                conversation.to_string(),
+            ),
+        })
     }
 }
 
@@ -664,12 +730,8 @@ impl<'a> ParsedBundle<'a> {
             if !session_ids.insert(entry.session_id.clone()) {
                 return Err(duplicate("session id"));
             }
-            if let Some(conversation) = &entry.provider_conversation_id {
-                if !conversations.insert((
-                    entry.provider.clone(),
-                    entry.profile_name.clone(),
-                    conversation.clone(),
-                )) {
+            if let Some(conversation) = entry.conversation_key() {
+                if !conversations.insert(conversation) {
                     return Err(duplicate("provider conversation"));
                 }
             }
@@ -778,11 +840,10 @@ pub enum SkipReason {
     /// The stored session was captured through the provider's endpoint and
     /// the entry is a page-scraped copy without a source capture.
     KeptCaptured,
-    /// No stored session matches (the email rule of
+    /// No stored session matches (the account rule of
     /// `specs/Chat-History-Sync-State.md` §6.4 refused every candidate), but
-    /// a stored session of another account holds the entry's session id or
-    /// its provider, profile and conversation id. Inserting would overwrite
-    /// that session or break the unique index, so neither is touched.
+    /// a stored session of another account holds the entry's session id.
+    /// Inserting would overwrite that session, so it is not touched.
     AccountConflict,
 }
 
@@ -898,7 +959,11 @@ impl EncryptedChatHistoryStore {
             return Ok(None);
         };
         let source = self.get_session_source(session_id).await?;
+        let account_archived = session.account_key.as_deref().is_some_and(is_archived_account_key);
         Ok(Some(BundleEntry {
+            account_key: session.account_key,
+            account_email: session.account_label,
+            account_archived,
             session_id: session.session_id,
             provider: session.provider,
             profile_name: session.profile_name,
@@ -953,13 +1018,12 @@ impl EncryptedChatHistoryStore {
 
     /// Decide what importing `entry` does, without writing. The stored
     /// session is found as `upsert_session` finds it (an alias resolved, then
-    /// the same provider and conversation id under the account-email rule of
+    /// the same provider, account key and conversation id of
     /// `specs/Chat-History-Sync-State.md` §6.4, ignoring the profile). Rules, in order
     /// (`specs/Encrypted-Chat-History-Database.md` § "Import"):
     ///
     /// 1. nothing stored: insert, unless a session of another account holds
-    ///    the entry's session id or its provider, profile and conversation
-    ///    id: then keep that session and skip the entry (`account-conflict`;
+    ///    the entry's session id: then keep that session and skip the entry (`account-conflict`;
     ///    `specs/Chat-History-Sync-State.md` §6.4), the same check
     ///    `upsert_session` refuses such a write with;
     /// 2. the stored session has a source capture and the entry has none (a
@@ -976,15 +1040,8 @@ impl EncryptedChatHistoryStore {
         // The stored session is found exactly as the write will find it
         // (`specs/Chat-History-Sync-State.md` §6.4): an alias resolves to its
         // target, and a chat session of a backfill provider matches by
-        // provider and conversation id under the email rule, ignoring the
-        // profile.
+        // provider, account key and conversation id, ignoring the profile.
         let mut conn = self.pool.acquire().await.map_err(ChatHistoryError::from)?;
-        let entry_email = entry
-            .payload
-            .extra_metadata
-            .get("account_email")
-            .map(String::as_str)
-            .filter(|s| !s.is_empty());
         let identity = super::sync::WriteIdentity {
             session_id: &entry.session_id,
             provider: &entry.provider,
@@ -992,7 +1049,7 @@ impl EncryptedChatHistoryStore {
             provider_conversation_id: entry.provider_conversation_id.as_deref(),
             // `validate` admits chat sessions only.
             is_chat: true,
-            account_email: entry_email,
+            account_key: entry.account_key.as_deref(),
         };
         let target = super::sync::resolve_write_target(&mut conn, &identity).await?;
         let Some(target) = target else {
@@ -1146,6 +1203,10 @@ mod tests {
         }
     }
 
+    /// The account of the invented entries (`specs/Chat-History-Sync-State.md`
+    /// §4.1: a ChatGPT `user.id`).
+    const ACCOUNT_KEY: &str = "id:user-Ex4mpleAcc0untId00000001";
+
     fn entry(id: &str, updated_at: &str, body: &str, captured: bool) -> BundleEntry {
         let mut extra_metadata = BTreeMap::new();
         extra_metadata.insert("session_kind".to_string(), "chat".to_string());
@@ -1186,6 +1247,9 @@ mod tests {
                 captured_at: "2026-10-01T09:00:00.000Z".to_string(),
                 body: format!("{{\"body\":\"{body}\"}}"),
             }),
+            account_key: Some(ACCOUNT_KEY.to_string()),
+            account_email: Some("alice.example@example.test".to_string()),
+            account_archived: false,
         }
     }
 
@@ -1616,12 +1680,13 @@ mod tests {
         assert_eq!((again.inserted, again.updated), (0, 0));
     }
 
-    /// `entry` with the account email the backfill records in the payload.
-    fn entry_of(email: Option<&str>, e: BundleEntry) -> BundleEntry {
+    /// `entry` of the account `key` with the label `email`, which the backfill
+    /// also records in the payload.
+    fn entry_of(key: &str, email: &str, e: BundleEntry) -> BundleEntry {
         let mut e = e;
-        if let Some(email) = email {
-            e.payload.extra_metadata.insert("account_email".to_string(), email.to_string());
-        }
+        e.payload.extra_metadata.insert("account_email".to_string(), email.to_string());
+        e.account_key = Some(key.to_string());
+        e.account_email = Some(email.to_string());
         e
     }
 
@@ -1631,14 +1696,15 @@ mod tests {
         let rows = sqlx::query(
             "SELECT session_id, profile_name, provider_conversation_id, account_email, \
              updated_at, last_synced_at, content_hash, encrypted_summary_blob, \
-             encrypted_payload_blob, encrypted_source_blob FROM chat_sessions ORDER BY session_id",
+             encrypted_payload_blob, encrypted_source_blob, account_key FROM chat_sessions \
+             ORDER BY session_id",
         )
         .fetch_all(&store.pool)
         .await
         .unwrap();
         rows.iter()
             .map(|r| {
-                (0..10)
+                (0..11)
                     .map(|i| {
                         r.try_get::<Option<Vec<u8>>, _>(i)
                             .or_else(|_| {
@@ -1651,67 +1717,72 @@ mod tests {
             .collect()
     }
 
-    /// Spec `Chat-History-Sync-State.md` §6.4: an entry the email rule matches
-    /// to no row, while a row of another account holds its session id or its
-    /// (provider, profile, conversation), is skipped as `account-conflict` by
-    /// the dry run and the real import alike; the import completes, writes
-    /// the other entries, and leaves the other account's rows byte-identical.
+    /// Spec `Chat-History-Sync-State.md` §6.4 (HBR8): an entry the account
+    /// rule matches to no row, while a row of another account holds its
+    /// session id, is skipped as `account-conflict` by the dry run and the
+    /// real import alike; the import completes, writes the other entries, and
+    /// leaves the other account's rows byte-identical. Another account's
+    /// session of the same conversation id under another session id is no
+    /// conflict: two accounts' sessions of one id are two conversations.
     #[tokio::test]
     async fn import_skips_entries_another_accounts_session_holds() {
-        const BEA: &str = "bea.example@example.test";
-        const CAL: &str = "cal.example@example.test";
+        const BEA: (&str, &str) = (
+            "id:user-Ex4mpleAcc0untId0000000b",
+            "bea.example@example.test",
+        );
+        const CAL: (&str, &str) = (
+            "id:user-Ex4mpleAcc0untId0000000c",
+            "cal.example@example.test",
+        );
         let identity = Identity::new();
         let local = store(11).await;
         let seed = |e: BundleEntry| {
             let local = &local;
             async move { local.upsert_session(&e.into_upsert_request()).await.unwrap() }
         };
-        // Same session id, another email.
+        // Same session id, another account.
         seed(entry_of(
-            Some(BEA),
+            BEA.0,
+            BEA.1,
             entry("same-id", "2026-10-02T00:00:00.000Z", "bea same-id", true),
         ))
         .await;
-        // Same provider, profile and conversation under another session id.
+        // The same conversation id under another session id.
         seed(entry_of(
-            Some(BEA),
-            entry("same-key", "2026-10-02T00:00:00.000Z", "bea same-key", true),
+            BEA.0,
+            BEA.1,
+            entry(
+                "same-conversation",
+                "2026-10-02T00:00:00.000Z",
+                "bea same",
+                true,
+            ),
         ))
         .await;
-        // A conversation stored for two emails under two profiles, and no
-        // row without an email: an entry without an email matches neither.
-        seed(entry_of(
-            Some(BEA),
-            entry("two-emails", "2026-10-02T00:00:00.000Z", "bea two", true),
-        ))
-        .await;
-        let mut cal_copy = entry_of(
-            Some(CAL),
-            entry("two-emails", "2026-10-02T00:00:00.000Z", "cal two", true),
-        );
-        cal_copy.session_id = "chatgpt:cal-profile:two-emails".to_string();
-        cal_copy.profile_name = "cal-profile".to_string();
-        seed(cal_copy).await;
         let before = rows(&local).await;
-        assert_eq!(before.len(), 4);
+        assert_eq!(before.len(), 2);
 
-        let mut same_key = entry_of(
-            Some(CAL),
-            entry("same-key", "2026-10-09T00:00:00.000Z", "cal same-key", true),
+        let mut same_conversation = entry_of(
+            CAL.0,
+            CAL.1,
+            entry(
+                "same-conversation",
+                "2026-10-09T00:00:00.000Z",
+                "cal same",
+                true,
+            ),
         );
-        same_key.session_id = "chatgpt:imported-elsewhere:same-key".to_string();
+        same_conversation.session_id = format!("chatgpt:{}:same-conversation", CAL.0);
         let incoming = vec![
             entry_of(
-                Some(CAL),
+                CAL.0,
+                CAL.1,
                 entry("same-id", "2026-10-09T00:00:00.000Z", "cal same-id", true),
             ),
-            same_key,
+            same_conversation,
             entry_of(
-                None,
-                entry("two-emails", "2026-10-09T00:00:00.000Z", "nobody two", true),
-            ),
-            entry_of(
-                Some(CAL),
+                CAL.0,
+                CAL.1,
                 entry("fresh", "2026-10-09T00:00:00.000Z", "cal fresh", true),
             ),
         ];
@@ -1723,40 +1794,36 @@ mod tests {
         let dry = local.import_bundle(&verified, true).await.unwrap();
         assert_eq!(
             dry.sessions.iter().map(|s| s.action).collect::<Vec<_>>(),
-            vec![
-                Skipped(SkipReason::AccountConflict),
-                Skipped(SkipReason::AccountConflict),
-                Skipped(SkipReason::AccountConflict),
-                Inserted,
-            ]
+            vec![Skipped(SkipReason::AccountConflict), Inserted, Inserted]
         );
-        assert_eq!((dry.inserted, dry.account_conflict), (1, 3));
+        assert_eq!((dry.inserted, dry.account_conflict), (2, 1));
         assert_eq!(rows(&local).await, before, "a dry run writes nothing");
 
         let real = local.import_bundle(&verified, false).await.unwrap();
         assert_eq!(real.sessions, dry.sessions);
-        assert_eq!((real.inserted, real.account_conflict), (1, 3));
+        assert_eq!((real.inserted, real.account_conflict), (2, 1));
         let after = rows(&local).await;
-        let fresh_id = b"chatgpt:alice.example@example.test:fresh".to_vec();
         let kept: Vec<_> = after
             .iter()
-            .filter(|r| r[0].as_deref() != Some(&fresh_id[..]))
+            .filter(|r| r[10].as_deref() == Some(BEA.0.as_bytes()))
             .cloned()
             .collect();
         assert_eq!(kept, before, "the other account's rows are unchanged");
-        assert_eq!(after.len(), 5);
+        assert_eq!(after.len(), 4);
         let fresh = local
             .get_session("chatgpt:alice.example@example.test:fresh")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(fresh.payload.turns[0].content, "cal fresh");
+        assert_eq!(fresh.account_key.as_deref(), Some(CAL.0));
+        assert_eq!(fresh.account_email(), Some(CAL.1));
 
         // The same decisions again; nothing more is written.
         let again = local.import_bundle(&verified, false).await.unwrap();
         assert_eq!(
             (again.inserted, again.updated, again.account_conflict),
-            (0, 0, 3)
+            (0, 0, 1)
         );
         assert_eq!(rows(&local).await, after);
     }

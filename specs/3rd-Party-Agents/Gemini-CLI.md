@@ -285,6 +285,65 @@ without `--include-rotating`
 (`GEMINI_API_KEY` / Vertex are the static-key exceptions.) Cross-agent comparison:
 [Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
 
+**Where the login lives and how it refreshes** (read from the open-source tree at
+0.65.0-nightly, `packages/core/src/code_assist/oauth2.ts`, and the installed 0.64.0 and
+0.40.1; observed with both binaries). The login is `$GEMINI_CLI_HOME/.gemini/oauth_creds.json`
+(`GEMINI_CLI_HOME` defaults to `HOME`): `google-auth-library`'s `Credentials`
+(`access_token`, `refresh_token`, `expiry_date` in milliseconds, `scope`, `token_type`,
+`id_token`), written `0600`. No OS keyring is used for it unless
+`GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=true` selects an encrypted file instead; the cached
+account e-mail is `.gemini/google_accounts.json`. At start Gemini CLI checks the stored
+access token with `POST https://oauth2.googleapis.com/tokeninfo` (a failure discards the
+login and starts the interactive sign-in), refreshes five minutes before `expiry_date`
+with a form-encoded `refresh_token` grant to `https://oauth2.googleapis.com/token` carrying
+its public installed-app client id (`681255809395-…`) and the client secret its source
+embeds, and looks up `GET https://www.googleapis.com/oauth2/v2/userinfo` when it has no
+cached account. Its model traffic on this login is Code Assist,
+`https://cloudcode-pa.googleapis.com/v1internal:<method>` (`loadCodeAssist`,
+`onboardUser`, `listExperiments`, `retrieveUserQuota`, `streamGenerateContent?alt=sse`,
+…; `CODE_ASSIST_ENDPOINT` / `CODE_ASSIST_API_VERSION` override it). The auth type is
+`security.auth.selectedType` of `settings.json` (`oauth-personal`, `gemini-api-key`,
+`vertex-ai`, …), else the environment (`GOOGLE_GENAI_USE_GCA`, `GOOGLE_GENAI_USE_VERTEXAI`,
+`GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, `CLOUD_SHELL` / `GEMINI_CLI_USE_COMPUTE_ADC`).
+The API key goes to `generativelanguage.googleapis.com` in `x-goog-api-key`. Gemini CLI is a
+Node program: it honours `HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS`.
+
+**Through the remote LLM proxy** (decision Q48): both an API key and the Google login are
+served; the device's Gemini CLI runs with a placeholder `oauth_creds.json` in a
+session-scoped home, and the proxy refreshes the real login itself
+([Remote-LLM-Proxy-Google-Logins.md § Gemini CLI](../Remote-LLM-Proxy-Google-Logins.md#gemini-cli)).
+
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.gemini/oauth_creds.json` and `google_accounts.json` (the Google login); first-run state `settings.json` `security.auth.selectedType: oauth-personal`, which Gemini CLI's own sign-in writes. **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS`; Code Assist answered by `llm-api-proxy test-server`. **Sessions:** `gemini --skip-trust -p` (headless runs refuse an untrusted folder; the flag trusts it for that session only) and the TUI (its folder-trust screen answered).
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/gemini.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions        | native-file, 503                | native-file, 401       | native-file, next turn |
+| --------------- | ------------------------------- | ---------------------- | ---------------------- |
+| 0.40.1          | kept A (4 retries)              | no retry (turn failed) | kept A                 |
+| 0.54.0 – 0.64.0 | kept A (2 retries), turn failed | no retry (turn failed) | kept A                 |
+
+| Versions | ui-login, 503      | ui-login, 401          |
+| -------- | ------------------ | ---------------------- |
+| 0.40.1   | kept A (4 retries) | no retry (turn failed) |
+| 0.59.0   | kept A (4 retries) | no retry (turn failed) |
+| 0.64.0   | kept A (4 retries) | no retry (turn failed) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- Gemini CLI memoizes its OAuth client (`getOauthClient`): no version re-reads the file for a retry, after a `401` (the turn fails), or for the next turn. Its back-off between retries of a `503` is long: from 0.54.0 the 150 s run ends after two retries, before the turn would ("turn failed" in the table).
+- **UI login** (`/auth` while the turn is pending): no dialog opens over the pending turn.
+- **Second-session login:** none outside the TUI. **Programmatic:** only ACP `authenticate`; not measured.
+
+**Selected strategy:** Every measured version: **M6** (proxy-side substitution).
+
+**Needs a real test account:** The Google sign-in of `/auth`.
+
 ### Agent Harbor Output Options Mapping
 
 Gemini CLI has partial support for different output modes with known issues.

@@ -153,6 +153,21 @@ pub async fn run_share(
     let value = read_account_credentials(credentials_config, &acct, passphrase.as_deref())
         .await
         .with_context(|| format!("read credentials for account '{}'", acct.name))?;
+    // A single-holder (rotating) login is never shared (decision Q61 of
+    // `specs/Remote-LLM-Proxy.md`): every member decrypts a shared object and
+    // the agent each member runs refreshes the login itself, so the first two
+    // refreshes invalidate each other, whoever the authorized refresher is.
+    // Refused before the vault is opened, so nothing is sealed.
+    if ah_credentials::held::is_single_holder_login(acct.agent, acct.credential_kind, &value) {
+        anyhow::bail!(
+            "{}: {} is a rotating login, which is never shared with a team: every member \
+             would hold the same refresh token, and the first refresh by one invalidates the \
+             others. Share a long-lived token or an API key instead (for Claude, `ah \
+             credentials mint claude`); nothing was shared",
+            crate::credentials::vault_bridge::SINGLE_HOLDER_LOGIN_NOT_DISTRIBUTED,
+            crate::credentials::vault_bridge::account_label(&acct.name, &acct.agent),
+        );
+    }
     let plaintext = serde_json::to_vec(&value).context("serialize credential payload")?;
 
     let agent = acct.agent.cli_arg();

@@ -178,7 +178,7 @@ impl Harness {
             _ => "2.1.272 (Claude Code)",
         };
         let path = self.bin.join(name);
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &path,
             format!(
                 "#!/bin/sh\n\
@@ -191,7 +191,6 @@ impl Harness {
             ),
         )
         .expect("write the stand-in agent");
-        set_executable(&path);
         path
     }
 
@@ -228,8 +227,7 @@ for line in sys.stdin:
         let mut paths = Vec::new();
         for name in ["claude", "claude-code-acp", "claude-agent-acp"] {
             let path = self.bin.join(name);
-            std::fs::write(&path, &script).expect("write the ACP stand-in");
-            set_executable(&path);
+            ah_test_process_tree::write_executable(&path, &script).expect("write the ACP stand-in");
             paths.push(path);
         }
         paths.swap_remove(0)

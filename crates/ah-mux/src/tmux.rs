@@ -41,7 +41,17 @@ pub const DEFAULT_TMUX_SOCKET: &str = "agent-harbor";
 ///    kill live agent panes on the production socket.
 /// 3. `AH_TMUX_SOCKET` — user/launcher override (e.g. `ah-dev` for dev dashboards).
 /// 4. [`DEFAULT_TMUX_SOCKET`] (`"agent-harbor"`) — the production default.
+///
+/// In this crate's own unit tests two more rules apply: a socket a test chose
+/// for its own thread ([`test_socket::Scope`]) comes first, and when none of
+/// the test rules (1, 2) matches, a per-process test socket is used instead
+/// of 3 and 4, so a plain `cargo test` never reaches the production socket or
+/// one `AH_TMUX_SOCKET` leaked from a dashboard.
 pub fn resolve_tmux_socket() -> String {
+    #[cfg(test)]
+    if let Some(socket) = test_socket::current() {
+        return socket;
+    }
     if let Ok(socket) = std::env::var("TMUX_TEST_SOCKET") {
         #[cfg(test)]
         if std::env::var("NEXTEST").is_ok()
@@ -73,10 +83,78 @@ pub fn resolve_tmux_socket() -> String {
             return "ah-test-guard".to_string();
         }
     }
+    // A plain `cargo test` sets neither `TMUX_TEST_SOCKET` nor `NEXTEST`. The
+    // unit tests start and kill tmux servers, so they must not fall through
+    // to the production socket (or to an `AH_TMUX_SOCKET` inherited from the
+    // dashboard the tests were started from) and stop a live dashboard.
+    if cfg!(test) {
+        return format!("ah-test-guard-p{}", std::process::id());
+    }
     if let Ok(socket) = std::env::var("AH_TMUX_SOCKET") {
         return socket;
     }
     DEFAULT_TMUX_SOCKET.to_string()
+}
+
+/// Test-only: a tmux socket per test, chosen without touching the process
+/// environment.
+///
+/// The unit tests of this module run as threads of one process under a plain
+/// `cargo test`. Each test that runs a real tmux server enters a [`Scope`]
+/// with a socket name unique in the process ([`unique`]) for as long as it
+/// runs; [`resolve_tmux_socket`] answers that socket on the test's thread, so
+/// every [`TmuxMultiplexer`] and [`tmux_command`] the test creates reaches its
+/// own server, and the test can stop that server without stopping another
+/// test's. Choosing the socket through `TMUX_TEST_SOCKET` instead would be a
+/// process-wide change that every concurrently running test would see.
+#[cfg(test)]
+pub(crate) mod test_socket {
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    thread_local! {
+        static CURRENT: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    /// The socket the current thread's test chose, if any.
+    pub(crate) fn current() -> Option<String> {
+        CURRENT.with(|current| current.borrow().clone())
+    }
+
+    /// A socket name no other test of this process uses: the `ah-test-`
+    /// prefix marks it as a test socket, the process id keeps it apart from
+    /// other test processes, and the counter from other tests of this one.
+    /// It is kept short because tmux binds it under `$TMUX_TMPDIR/tmux-<uid>/`
+    /// and Unix socket paths are limited to about 104 bytes.
+    pub(crate) fn unique() -> String {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        format!(
+            "ah-test-p{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        )
+    }
+
+    /// The current thread uses `socket` until the scope is dropped, when the
+    /// previous choice (usually none) is restored.
+    #[must_use = "the socket is in effect only while the scope is alive"]
+    pub(crate) struct Scope {
+        previous: Option<String>,
+    }
+
+    impl Scope {
+        pub(crate) fn enter(socket: String) -> Self {
+            let previous = CURRENT.with(|current| current.replace(Some(socket)));
+            Self { previous }
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            let previous = self.previous.take();
+            CURRENT.with(|current| *current.borrow_mut() = previous);
+        }
+    }
 }
 
 /// Check whether the current tmux session belongs to Agent Harbor.
@@ -1126,13 +1204,9 @@ impl Multiplexer for TmuxMultiplexer {
 
     #[instrument(skip(self), fields(component = "ah_mux", operation = "is_available"))]
     fn is_available(&self) -> bool {
-        let available = new_tmux_command()
-            .arg("-V")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let mut probe = new_tmux_command();
+        probe.arg("-V");
+        let available = crate::utils::probe_succeeds(probe);
 
         debug!(available = %available, "tmux availability check completed");
         available
@@ -1141,7 +1215,9 @@ impl Multiplexer for TmuxMultiplexer {
     fn version(&self) -> Option<String> {
         // Run tmux -V to get version
         // Output is like "tmux 3.5a" or "tmux 3.4"
-        new_tmux_command().arg("-V").output().ok().and_then(|output| {
+        let mut probe = new_tmux_command();
+        probe.arg("-V");
+        crate::utils::probe_output(probe).and_then(|output| {
             if output.status.success() {
                 let version_str = String::from_utf8_lossy(&output.stdout);
                 // Extract version number after "tmux "
@@ -1703,7 +1779,11 @@ impl TestMultiplexer for TmuxMultiplexer {
         };
 
         #[cfg(windows)]
-        let version_check = new_tmux_command().arg("-V").output().ok()?;
+        let version_check = {
+            let mut probe = new_tmux_command();
+            probe.arg("-V");
+            crate::utils::probe_output(probe)?
+        };
 
         if !version_check.status.success() {
             return None;
@@ -1950,37 +2030,50 @@ mod tests {
         }
     }
 
-    /// Reaps the tmux *server* on a given socket when dropped.
+    /// Gives the test a tmux server of its own and reaps it when dropped.
     ///
-    /// tmux tests create sessions on an isolated per-process socket (see
-    /// [`resolve_tmux_socket`]). Killing a session does not necessarily kill
-    /// the server: under heavy parallel load tmux can keep the server process
-    /// alive (e.g. a detached/best-effort-attached session lingers, or another
-    /// test on the same per-process socket still has a session). A surviving
-    /// tmux server is a leaked child process — nextest flags it as a LEAK.
+    /// [`TmuxServerGuard::new`] picks a socket no other test of this process
+    /// uses ([`test_socket::unique`]) and makes it the current thread's
+    /// socket ([`test_socket::Scope`]), so every [`TmuxMultiplexer`] and
+    /// [`tmux_command`] the test creates afterwards reaches a server only this
+    /// test uses. Under a plain `cargo test` the tests are threads of one
+    /// process; with a server shared between them, one test's cleanup stopped
+    /// the server under another that was still running.
     ///
-    /// Constructing this guard at the top of a tmux test and letting it drop
-    /// at the end of the test guarantees `tmux -L <socket> kill-server` runs
-    /// regardless of how the test exits (success, assertion panic, early
-    /// return). `kill-server` is idempotent: it is a no-op (non-zero exit,
-    /// ignored) when no server is running on the socket.
+    /// Killing a session does not necessarily kill the server: tmux can keep
+    /// the server process alive (e.g. a detached/best-effort-attached session
+    /// lingers). A surviving tmux server is a leaked child process — nextest
+    /// flags it as a LEAK — so dropping the guard runs
+    /// `tmux -L <socket> kill-server` regardless of how the test exits
+    /// (success, assertion panic, early return). `kill-server` is idempotent:
+    /// it is a no-op (non-zero exit, ignored) when no server is running on the
+    /// socket. Only this test's own socket is ever stopped.
+    ///
+    /// A thread the test spawns does not inherit the choice; it enters
+    /// `Scope::enter(guard.socket.clone())` itself.
     struct TmuxServerGuard {
         socket: String,
+        _scope: test_socket::Scope,
     }
 
     impl TmuxServerGuard {
-        /// Capture the socket that the current test process will use and arm
-        /// the guard. Must be called before any tmux session is created so the
-        /// socket recorded here matches the one the test operates on.
+        /// Choose this test's socket and arm the guard. Must be called before
+        /// any tmux session is created, so every session the test creates is
+        /// on this socket.
         fn new() -> Self {
+            let socket = test_socket::unique();
+            let scope = test_socket::Scope::enter(socket.clone());
             Self {
-                socket: resolve_tmux_socket(),
+                socket,
+                _scope: scope,
             }
         }
     }
 
     impl Drop for TmuxServerGuard {
         fn drop(&mut self) {
+            // The scope field is dropped after this body, so the thread keeps
+            // resolving to this socket until the server is gone.
             reap_tmux_server(&self.socket);
         }
     }
@@ -2149,7 +2242,9 @@ mod tests {
     /// `split-window` fails with "no space for new pane" — so a review that
     /// wants one pane per reviewer cannot start with more than four reviewers.
     #[test]
+    #[serial_test::serial(env)]
     fn detached_sessions_are_created_with_an_explicit_geometry() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = EnvVarGuard::unset(TMUX_DETACHED_SIZE_ENV_VAR);
         let args = build_new_session_args("some-session", None, None);
 
@@ -2174,7 +2269,9 @@ mod tests {
     /// have to patch the crate.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn the_detached_geometry_can_be_overridden() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = EnvVarGuard::set(TMUX_DETACHED_SIZE_ENV_VAR, "123x456");
         assert_eq!(detached_session_size(), (123, 456));
     }
@@ -2183,7 +2280,9 @@ mod tests {
     /// an unusable geometry (or a zero, which tmux rejects outright).
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn a_malformed_detached_geometry_falls_back_to_the_default() {
+        let _env = crate::test_env::EnvSnapshot::take();
         for bad in ["", "nonsense", "80", "0x24", "80x0", "x24", "80x", "-5x10"] {
             let _guard = EnvVarGuard::set(TMUX_DETACHED_SIZE_ENV_VAR, bad);
             assert_eq!(
@@ -2197,6 +2296,7 @@ mod tests {
     /// Geometry parsing accepts both separators and tolerates surrounding
     /// whitespace.
     #[test]
+    #[serial_test::parallel(env)]
     fn detached_geometry_parsing_accepts_both_separators() {
         assert_eq!(parse_detached_session_size("200x120"), Some((200, 120)));
         assert_eq!(parse_detached_session_size("200X120"), Some((200, 120)));
@@ -2218,7 +2318,9 @@ mod tests {
     /// rebalance silently stopped happening.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn nine_panes_fit_when_split_is_followed_by_a_rebalance() {
+        let _env = crate::test_env::EnvSnapshot::take();
         skip_tmux_runtime_tests_on_windows!();
         let _guard = EnvVarGuard::unset(TMUX_DETACHED_SIZE_ENV_VAR);
 
@@ -2330,7 +2432,9 @@ mod tests {
     /// running a start→stop cycle and checking that all tmux commands
     /// target an isolated test socket (never the bare default socket).
     #[test]
+    #[serial_test::serial(env)]
     fn test_multiplexer_never_contacts_default_server() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let mut log = TestLog::new("test_multiplexer_never_contacts_default_server");
 
         let test_name = "ds156-isolation-test";
@@ -2409,6 +2513,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn redact_tmux_args_redacts_env_values() {
         let mut log = TestLog::new("redact_tmux_args_redacts_env_values");
         let args = [
@@ -2433,6 +2538,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_new_session_args_includes_cwd_and_env_vars() {
         let mut log = TestLog::new("build_new_session_args_includes_cwd_and_env_vars");
         let env_vars = [("PATH", "/tmp/bin:/usr/bin"), ("HOME", "/tmp/home")];
@@ -2460,6 +2566,7 @@ mod tests {
     /// must NOT include `-e` flags and instead produce a launcher script
     /// reference (last arg starts with `sh <temp_dir>/ah-env-`).
     #[test]
+    #[serial_test::parallel(env)]
     fn build_new_session_args_uses_launcher_script_for_large_env() {
         let mut log = TestLog::new("build_new_session_args_uses_launcher_script_for_large_env");
 
@@ -2519,6 +2626,7 @@ mod tests {
 
     /// When env vars are small, `build_new_session_args` passes them inline.
     #[test]
+    #[serial_test::parallel(env)]
     fn build_new_session_args_uses_inline_for_small_env() {
         let mut log = TestLog::new("build_new_session_args_uses_inline_for_small_env");
 
@@ -2544,6 +2652,7 @@ mod tests {
 
     /// The launcher script properly escapes single quotes in values.
     #[test]
+    #[serial_test::parallel(env)]
     fn env_launcher_script_escapes_single_quotes() {
         let mut log = TestLog::new("env_launcher_script_escapes_single_quotes");
 
@@ -2565,6 +2674,7 @@ mod tests {
     /// Large-env pane/window scripts should run the requested command through
     /// the shell instead of only opening an interactive shell.
     #[test]
+    #[serial_test::parallel(env)]
     fn env_launcher_script_runs_initial_command_with_remain_on_exit() {
         let mut log = TestLog::new("env_launcher_script_runs_initial_command_with_remain_on_exit");
 
@@ -2600,7 +2710,9 @@ mod tests {
     /// those platforms.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    #[serial_test::serial(env)]
     fn open_window_uses_launcher_script_for_large_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let mut log = TestLog::new("open_window_uses_launcher_script_for_large_env");
 
         let temp_root = std::env::temp_dir().join(format!(
@@ -2615,7 +2727,9 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).expect("create fake tmux bin dir");
         let fake_tmux_log = temp_root.join("tmux-args.log");
         let fake_tmux = bin_dir.join("tmux");
-        std::fs::write(
+        // Written in a forked child so no descriptor open for writing can be
+        // inherited by a process another test thread spawns (ETXTBSY).
+        ah_test_process_tree::write_executable(
             &fake_tmux,
             format!(
                 r#"#!/usr/bin/env bash
@@ -2643,15 +2757,6 @@ esac
             ),
         )
         .expect("write fake tmux");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms =
-                std::fs::metadata(&fake_tmux).expect("fake tmux metadata").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_tmux, perms).expect("chmod fake tmux");
-        }
-
         let existing_path = std::env::var_os("PATH").unwrap_or_default();
         let mut path_entries = vec![bin_dir.clone()];
         path_entries.extend(std::env::split_paths(&existing_path));
@@ -2705,6 +2810,7 @@ esac
 
     /// Verifies that version() returns a valid version string when tmux is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_returns_value() {
         // Test that version() returns Some value when tmux is available
         // This is a simple sanity check that the function works
@@ -2732,6 +2838,7 @@ esac
 
     /// Verifies TmuxMultiplexer can be created with default session name.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tmux_multiplexer_creation() {
         let tmux = TmuxMultiplexer::new().unwrap();
         assert_eq!(tmux.id(), "tmux");
@@ -2740,6 +2847,7 @@ esac
 
     /// Verifies TmuxMultiplexer can be created with custom session name.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tmux_with_custom_session() {
         let tmux = TmuxMultiplexer::with_session_name("custom-session".to_string());
         assert_eq!(tmux.session_name, "custom-session");
@@ -2747,6 +2855,7 @@ esac
 
     /// Verifies is_available() reports tmux availability correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tmux_availability() {
         let tmux = TmuxMultiplexer::new().unwrap();
         let _available = tmux.is_available();
@@ -2754,6 +2863,7 @@ esac
 
     /// Verifies ensure_session creates a new tmux session when none exists.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_ensure_creates_session() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -2784,6 +2894,7 @@ esac
 
     /// Verifies ensure_session is idempotent and does not create duplicates.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_ensure_idempotent() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -2813,6 +2924,7 @@ esac
 
     /// Verifies window creation with custom title and working directory.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_open_window_with_title_and_cwd() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -2859,6 +2971,7 @@ esac
     /// sessions (`register_external_session`'s `window_ref` / `pane_ref`) went
     /// on pointing at index 1, which now belonged to a *different* agent.
     #[test]
+    #[serial_test::parallel(env)]
     fn open_window_ids_are_distinct_and_stable_across_launches() {
         skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
@@ -2911,6 +3024,7 @@ esac
 
     /// Verifies window can be opened with focus enabled.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_open_window_focus() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -2947,6 +3061,7 @@ esac
 
     /// Verifies horizontal pane splitting creates two side-by-side panes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_split_pane_horizontal() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -3058,6 +3173,7 @@ esac
 
     /// Verifies vertical pane splitting creates two stacked panes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_split_pane_vertical() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -3121,6 +3237,7 @@ esac
 
     /// Verifies pane splitting with an initial command execution.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_split_pane_with_initial_command() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -3171,6 +3288,7 @@ esac
 
     /// Verifies command execution and text sending to panes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_run_command_and_send_text() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -3247,6 +3365,7 @@ esac
 
     /// Verifies window and pane focus switching operations.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_focus_window_and_pane() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -3317,6 +3436,7 @@ esac
 
     /// Verifies window listing with optional title filtering.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_list_windows_filtering() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -3384,6 +3504,7 @@ esac
 
     /// Verifies error handling for operations on non-existent sessions.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_handling_invalid_session() {
         skip_tmux_runtime_tests_on_windows!();
         let tmux = TmuxMultiplexer::with_session_name("nonexistent-session".to_string());
@@ -3397,6 +3518,7 @@ esac
 
     /// Verifies graceful error handling for operations on invalid panes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_handling_invalid_pane() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -3445,6 +3567,7 @@ esac
 
     /// Verifies creation of a complex 3-pane layout (editor, agent, logs).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_complex_layout_creation() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -3595,6 +3718,7 @@ esac
 
     /// Verifies that different sessions are properly isolated.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_isolation() {
         skip_tmux_runtime_tests_on_windows!();
         // Skip tmux tests in CI environments where tmux is not available
@@ -3653,6 +3777,7 @@ esac
 
     /// Verifies correct error behavior when tmux is not available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tmux_not_available() {
         // Test behavior when tmux is not available
         let tmux = TmuxMultiplexer::with_session_name("test-no-tmux".to_string());
@@ -3679,7 +3804,9 @@ esac
     /// `attach-session`) and polls for the session to appear.  Once
     /// confirmed, the session is killed to unblock the thread.
     #[test]
+    #[serial_test::serial(env)]
     fn test_start_session_creates_new_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
 
@@ -3689,7 +3816,7 @@ esac
             return;
         }
 
-        // Reap the tmux server on this process's socket when the test ends.
+        // Run on a tmux server of this test's own, reaped when the test ends.
         let _server_guard = TmuxServerGuard::new();
         let _tmux_env_guard = EnvVarGuard::unset("TMUX");
 
@@ -3702,8 +3829,8 @@ esac
         let _ = writeln!(log.file, "session_name={session_name}");
         let _ = writeln!(log.file, "socket={}", session_guard.socket);
 
-        // Ensure clean slate — use tmux_command() to target the correct
-        // isolated socket (ah-test-guard under nextest).
+        // Ensure clean slate on the test's own socket (see
+        // `TmuxServerGuard`).
         session_guard.kill();
 
         let tmux = TmuxMultiplexer::with_session_name(session_name.clone());
@@ -3743,6 +3870,7 @@ esac
     /// Verifies that `start_session` does NOT create a duplicate when the
     /// session already exists.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_start_session_no_duplicate_for_existing_session() {
         skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
@@ -3752,8 +3880,8 @@ esac
             return;
         }
 
-        // Reap the tmux server on this process's socket when the test ends.
-        let _server_guard = TmuxServerGuard::new();
+        // Run on a tmux server of this test's own, reaped when the test ends.
+        let server_guard = TmuxServerGuard::new();
 
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3788,7 +3916,10 @@ esac
         // Run start_session — it should detect the existing session and skip
         // creation.
         let name_for_thread = session_name.clone();
+        let socket_for_thread = server_guard.socket.clone();
         let handle = thread::spawn(move || {
+            // The test's socket choice is per thread; this one makes it too.
+            let _socket = test_socket::Scope::enter(socket_for_thread);
             let tmux = TmuxMultiplexer::with_session_name(name_for_thread.clone());
             let opts = WindowOptions::default();
             tmux.start_session(&name_for_thread, Some("echo should-not-run"), &opts)
@@ -3822,7 +3953,9 @@ esac
     /// Verifies that the initial command is sent to the session when creating
     /// a new one.  We check the pane content for a marker string.
     #[test]
+    #[serial_test::serial(env)]
     fn test_start_session_sends_initial_command() {
+        let _env = crate::test_env::EnvSnapshot::take();
         skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
 
@@ -3832,7 +3965,7 @@ esac
             return;
         }
 
-        // Reap the tmux server on this process's socket when the test ends,
+        // Run on a tmux server of this test's own, reaped when the test ends
         // regardless of how it exits, so no server is leaked into nextest.
         let _server_guard = TmuxServerGuard::new();
         let _tmux_env_guard = EnvVarGuard::unset("TMUX");
@@ -3885,12 +4018,12 @@ esac
     /// stale/dead. Start-up should clean it and proceed instead of failing.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn test_start_session_recovers_from_stale_socket_file() {
-        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
+        let _env = crate::test_env::EnvSnapshot::take();
 
         let mut log = TestLog::new("test_start_session_recovers_from_stale_socket_file");
-        let _lock = ENV_MUTEX.lock().expect("ENV mutex poisoned");
 
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3979,11 +4112,9 @@ case "$cmd" in
     ;;
 esac
 "#;
-        std::fs::write(&fake_tmux, script).expect("write fake tmux script");
-        let mut perms =
-            std::fs::metadata(&fake_tmux).expect("read fake tmux metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_tmux, perms).expect("chmod fake tmux script");
+        // Written in a forked child so no descriptor open for writing can be
+        // inherited by a process another test thread spawns (ETXTBSY).
+        ah_test_process_tree::write_executable(&fake_tmux, script).expect("write fake tmux script");
 
         let path_os = std::env::var_os("PATH").unwrap_or_default();
         let mut path_entries: Vec<std::path::PathBuf> = vec![bin_dir.clone()];
@@ -4042,11 +4173,11 @@ esac
     /// harness — no real tmux server required, no CI gate.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn balance_panes_emits_select_layout_tiled() {
-        use std::os::unix::fs::PermissionsExt;
+        let _env = crate::test_env::EnvSnapshot::take();
 
         let mut log = TestLog::new("balance_panes_emits_select_layout_tiled");
-        let _lock = ENV_MUTEX.lock().expect("ENV mutex poisoned");
 
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4076,11 +4207,9 @@ case "${args[0]:-}" in
 esac
 exit 0
 "#;
-        std::fs::write(&fake_tmux, script).expect("write fake tmux script");
-        let mut perms =
-            std::fs::metadata(&fake_tmux).expect("read fake tmux metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_tmux, perms).expect("chmod fake tmux script");
+        // Written in a forked child so no descriptor open for writing can be
+        // inherited by a process another test thread spawns (ETXTBSY).
+        ah_test_process_tree::write_executable(&fake_tmux, script).expect("write fake tmux script");
 
         let path_os = std::env::var_os("PATH").unwrap_or_default();
         let mut path_entries: Vec<std::path::PathBuf> = vec![bin_dir.clone()];
@@ -4141,12 +4270,12 @@ exit 0
     /// previous run left a dead socket behind.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn test_open_window_recovers_from_stale_socket_file() {
-        use std::os::unix::fs::PermissionsExt;
         use std::os::unix::net::UnixListener;
+        let _env = crate::test_env::EnvSnapshot::take();
 
         let mut log = TestLog::new("test_open_window_recovers_from_stale_socket_file");
-        let _lock = ENV_MUTEX.lock().expect("ENV mutex poisoned");
 
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4256,11 +4385,9 @@ case "$cmd" in
     ;;
 esac
 "#;
-        std::fs::write(&fake_tmux, script).expect("write fake tmux script");
-        let mut perms =
-            std::fs::metadata(&fake_tmux).expect("read fake tmux metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_tmux, perms).expect("chmod fake tmux script");
+        // Written in a forked child so no descriptor open for writing can be
+        // inherited by a process another test thread spawns (ETXTBSY).
+        ah_test_process_tree::write_executable(&fake_tmux, script).expect("write fake tmux script");
 
         let path_os = std::env::var_os("PATH").unwrap_or_default();
         let mut path_entries: Vec<std::path::PathBuf> = vec![bin_dir.clone()];
@@ -4320,7 +4447,9 @@ esac
     /// verifies that the method returns immediately and sends the command
     /// to the current session, regardless of the session name.
     #[test]
+    #[serial_test::serial(env)]
     fn test_start_session_already_inside_target_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
 
@@ -4329,7 +4458,7 @@ esac
             return;
         }
 
-        // Reap the tmux server on this process's socket when the test ends.
+        // Run on a tmux server of this test's own, reaped when the test ends.
         let _server_guard = TmuxServerGuard::new();
 
         let ts = std::time::SystemTime::now()
@@ -4418,7 +4547,9 @@ esac
     /// Verifies that `start_session` returns immediately when inside ANY
     /// tmux session, regardless of the session name.
     #[test]
+    #[serial_test::serial(env)]
     fn test_start_session_inside_different_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         skip_tmux_runtime_tests_on_windows!();
         skip_in_ci!("tmux not available in CI environment");
 
@@ -4427,7 +4558,7 @@ esac
             return;
         }
 
-        // Reap the tmux server on this process's socket when the test ends.
+        // Run on a tmux server of this test's own, reaped when the test ends.
         let _server_guard = TmuxServerGuard::new();
 
         let ts = std::time::SystemTime::now()
@@ -4503,6 +4634,7 @@ esac
     /// Verifies that `is_session_attached` returns false for a socket that
     /// doesn't exist (no tmux server is running on it).
     #[test]
+    #[serial_test::parallel(env)]
     fn is_session_attached_returns_false_for_nonexistent_socket() {
         let mut log = TestLog::new("is_session_attached_returns_false_for_nonexistent_socket");
         let socket = format!("ah-test-no-exist-{}", std::process::id());
@@ -4517,6 +4649,7 @@ esac
     /// Verifies that `has_session_on_socket` returns false for a socket that
     /// doesn't exist (no tmux server is running on it).
     #[test]
+    #[serial_test::parallel(env)]
     fn has_session_on_socket_returns_false_for_nonexistent_socket() {
         let mut log = TestLog::new("has_session_on_socket_returns_false_for_nonexistent_socket");
         let socket = format!("ah-test-no-exist-{}", std::process::id());
@@ -4532,6 +4665,7 @@ esac
     /// at least one session, and that `is_session_attached` returns false for a
     /// detached session (created with `new-session -d`).
     #[test]
+    #[serial_test::parallel(env)]
     fn session_detection_on_live_detached_session() {
         skip_in_ci!("tmux not available in CI environment");
         let mut log = TestLog::new("session_detection_on_live_detached_session");
@@ -4580,14 +4714,12 @@ esac
         reap_tmux_server(&socket);
     }
 
-    /// Guard for tests that mutate environment variables.
-    static ENV_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// `is_in_ah_tmux()` returns true when `$TMUX` points to the AH socket.
     #[test]
+    #[serial_test::serial(env)]
     fn is_in_ah_tmux_returns_true_for_ah_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let mut log = TestLog::new("is_in_ah_tmux_returns_true_for_ah_socket");
-        let _lock = ENV_MUTEX.lock().unwrap();
 
         let original_tmux = std::env::var("TMUX").ok();
 
@@ -4616,9 +4748,10 @@ esac
 
     /// `is_in_ah_tmux()` returns false when `$TMUX` points to the user's default socket.
     #[test]
+    #[serial_test::serial(env)]
     fn is_in_ah_tmux_returns_false_for_user_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let mut log = TestLog::new("is_in_ah_tmux_returns_false_for_user_socket");
-        let _lock = ENV_MUTEX.lock().unwrap();
 
         let original_tmux = std::env::var("TMUX").ok();
 
@@ -4645,9 +4778,10 @@ esac
 
     /// `is_in_ah_tmux()` returns false when `$TMUX` is not set.
     #[test]
+    #[serial_test::serial(env)]
     fn is_in_ah_tmux_returns_false_when_tmux_unset() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let mut log = TestLog::new("is_in_ah_tmux_returns_false_when_tmux_unset");
-        let _lock = ENV_MUTEX.lock().unwrap();
 
         let original_tmux = std::env::var("TMUX").ok();
 
@@ -4672,9 +4806,10 @@ esac
 
     /// `is_in_ah_tmux()` handles TMUX values without commas (edge case).
     #[test]
+    #[serial_test::serial(env)]
     fn is_in_ah_tmux_handles_no_comma_format() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let mut log = TestLog::new("is_in_ah_tmux_handles_no_comma_format");
-        let _lock = ENV_MUTEX.lock().unwrap();
 
         let original_tmux = std::env::var("TMUX").ok();
 
@@ -4704,7 +4839,7 @@ esac
 /// Strategic snapshot testing utilities for tmux integration tests
 #[cfg(test)]
 mod snapshot_testing {
-    use super::new_tmux_command;
+    use super::{new_tmux_command, resolve_tmux_socket};
     use expectrl::session::Session;
     use std::time::Duration;
     use vt100::Parser;
@@ -4714,19 +4849,15 @@ mod snapshot_testing {
         static CONTINUOUS_SESSION: std::cell::RefCell<Option<(Option<Session>, Parser, std::path::PathBuf)>> = const { std::cell::RefCell::new(None) };
     }
 
-    /// Derive a unique tmux socket name for test isolation.
-    /// Using a dedicated socket (`-L`) prevents test sessions from sharing
-    /// a tmux server with production dashboard sessions on the default socket.
-    /// This avoids accidental interference — a test killing its session cannot
-    /// affect agent windows belonging to a live dashboard.
-    fn test_socket_name(session_name: &str) -> String {
-        format!("ah_snap_test_{session_name}")
-    }
-
     /// Start a continuous attached tmux session for testing.
     ///
-    /// Uses an isolated tmux socket (`-L ah_snap_test_<name>`) so that test
-    /// sessions never share a server with the production dashboard.
+    /// The session is created on the test's own socket (the one
+    /// [`resolve_tmux_socket`] answers on this thread, chosen by the test's
+    /// `TmuxServerGuard`), so the [`super::TmuxMultiplexer`] the test creates
+    /// next reaches it without any environment variable, it never shares a
+    /// server with the production dashboard or another test, and the guard
+    /// stops its server even when the test fails before
+    /// [`stop_continuous_session_by_name`].
     pub fn start_continuous_session(session_name: &str) -> anyhow::Result<()> {
         CONTINUOUS_SESSION.with(|session_cell| {
             let mut session = session_cell.borrow_mut();
@@ -4734,7 +4865,7 @@ mod snapshot_testing {
                 return Ok(());
             }
 
-            let socket = test_socket_name(session_name);
+            let socket = resolve_tmux_socket();
 
             // Kill any existing session first (on the isolated test socket)
             let _ = new_tmux_command()
@@ -4815,10 +4946,6 @@ set-environment -g ZDOTDIR ""
                 anyhow::bail!("failed to create tmux session {}", session_name);
             }
 
-            // Expose the socket name so that `TmuxMultiplexer::with_existing_session`
-            // (which reads `TMUX_TEST_SOCKET`) connects to the same isolated server.
-            std::env::set_var("TMUX_TEST_SOCKET", &socket);
-
             // Create vt100 parser for 80x24 terminal.
             // Snapshot capture is best-effort: if the attached ConPTY/PTY session
             // cannot be created under a given test runner, the tmux server still
@@ -4881,34 +5008,29 @@ set-environment -g ZDOTDIR ""
 
                 // Clean up temporary config file
                 let _ = std::fs::remove_file(&config_path);
-
-                // Remove the test socket env var so subsequent operations
-                // don't accidentally target a dead server.
-                std::env::remove_var("TMUX_TEST_SOCKET");
             }
             Ok(())
         })
     }
 
     /// Stop the continuous tmux session and kill it by name if provided.
-    /// Uses the same isolated socket as `start_continuous_session`.
+    /// Uses the same socket as `start_continuous_session`: the test's own.
     pub fn stop_continuous_session_by_name(session_name: &str) -> anyhow::Result<()> {
         // First try the normal cleanup
         stop_continuous_session()?;
 
-        let socket = test_socket_name(session_name);
+        let socket = resolve_tmux_socket();
 
         // Then kill any remaining session by name (on the isolated test socket)
         let _ = new_tmux_command()
             .args(["-L", &socket, "kill-session", "-t", session_name])
             .output();
 
-        // Finally reap the tmux *server* on the isolated snapshot socket.
+        // Finally reap the tmux *server* on the test's socket.
         // `start_continuous_session` starts a server (`new-session -d`) and an
         // optional best-effort attach; killing only the named session can
         // leave the server process alive (the attach may have failed leaving a
-        // detached session, or another snapshot test reused the socket). A
-        // surviving server is a leaked child process that nextest flags as a
+        // detached session). A surviving server is a leaked child process that nextest flags as a
         // LEAK, so explicitly `kill-server` here. It is idempotent — a no-op
         // when no server is running on the socket.
         let _ = new_tmux_command()
@@ -5038,6 +5160,7 @@ mod pane_marker_tests {
     /// screen by `remain-on-exit`, an untagged pane and a pane tagged for
     /// another value are not.
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_tagged_panes_keeps_only_live_matches() {
         let output = "0\tmain:1\t%3\tsess-a\n\
                       1\tmain:2\t%4\tsess-a\n\
@@ -5063,6 +5186,7 @@ mod pane_marker_tests {
 
     /// A value containing a tab survives the field split.
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_tagged_panes_keeps_tabs_inside_the_value() {
         let output = "0\tmain:1\t%3\ta\tb\n";
         assert_eq!(parse_tagged_panes(output, "a\tb").len(), 1);
@@ -5072,6 +5196,7 @@ mod pane_marker_tests {
     /// Keys reach a tmux format string, so anything that could change what
     /// tmux evaluates is refused instead of interpolated.
     #[test]
+    #[serial_test::parallel(env)]
     fn marker_keys_are_validated() {
         assert_eq!(
             tmux_user_option("ah_attach_session").expect("valid"),
@@ -5083,6 +5208,7 @@ mod pane_marker_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn socket_name_is_the_last_component_of_the_tmux_socket_path() {
         assert_eq!(
             socket_name_from_tmux_env("/tmp/tmux-1000/default,1234,0").as_deref(),

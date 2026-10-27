@@ -505,6 +505,7 @@ mod tests {
     /// is not. Fails if a 5xx, a flood-control 429 or a transport error is
     /// classified as final, or a 400/403 as worth retrying.
     #[test]
+    #[serial_test::parallel(env)]
     fn telegram_outages_are_transient_and_refusals_are_not() {
         let bot_api = |status| TelegramApiError::BotApi {
             status,
@@ -533,6 +534,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_message_formatting_with_title() {
         let channel = telegram("12345");
 
@@ -556,6 +558,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_message_formatting_no_title() {
         let channel = telegram("12345");
 
@@ -576,6 +579,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_urgency_emoji_mapping() {
         assert!(TelegramChannel::urgency_emoji(Urgency::Critical).contains("\u{1f534}"));
         assert!(TelegramChannel::urgency_emoji(Urgency::High).contains("\u{26a0}"));
@@ -584,6 +588,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_from_config_valid() {
         let mut config = std::collections::HashMap::new();
         config.insert("bot_token".to_string(), "123:ABC".to_string());
@@ -594,6 +599,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_from_config_missing_token() {
         let mut config = std::collections::HashMap::new();
         config.insert("chat_id".to_string(), "456".to_string());
@@ -604,6 +610,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_from_config_missing_chat_id() {
         let mut config = std::collections::HashMap::new();
         config.insert("bot_token".to_string(), "123:ABC".to_string());
@@ -614,12 +621,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_status_valid_config() {
         let channel = TelegramChannel::new("123:ABC".to_string(), "456".to_string());
         assert_eq!(channel.status(), ChannelStatus::Connected);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_status_empty_chat_id_is_connected_post_m2() {
         // Post-M2 the platform bot has no static chat_id (it routes by
         // binding lookup), so an empty chat_id is now legitimate.  The
@@ -638,6 +647,7 @@ mod tests {
     /// channel reports `Connected` because the only invariant left is a
     /// non-empty chat_id.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_status_mock_default_is_connected() {
         let channel =
             TelegramChannel::from_api(Arc::new(MockTelegramApiClient::new()), "1".to_string());
@@ -645,6 +655,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_updates_single_message() {
         let json: serde_json::Value = serde_json::json!({
             "ok": true,
@@ -679,6 +690,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_updates_multiple_messages() {
         let json: serde_json::Value = serde_json::json!({
             "ok": true,
@@ -715,6 +727,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_updates_empty_result() {
         let json: serde_json::Value = serde_json::json!({
             "ok": true,
@@ -726,6 +739,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_updates_missing_result() {
         let json: serde_json::Value = serde_json::json!({ "ok": false });
         let msgs = TelegramChannel::parse_updates(&json);
@@ -733,6 +747,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_updates_skips_empty_text() {
         let json: serde_json::Value = serde_json::json!({
             "ok": true,
@@ -755,6 +770,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_updates_skips_non_text_update() {
         // An update that has a "message" but no "text" field (e.g. a photo)
         let json: serde_json::Value = serde_json::json!({
@@ -778,6 +794,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_updates_missing_username_defaults() {
         let json: serde_json::Value = serde_json::json!({
             "ok": true,
@@ -806,6 +823,7 @@ mod tests {
     /// the resolved user-id (text_mention entities) against the bot's
     /// configured identity.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_updates_surfaces_mention_entity() {
         let json: serde_json::Value = serde_json::json!({
             "ok": true,
@@ -842,6 +860,7 @@ mod tests {
     /// M7 Slice 2: `parse_update` surfaces `text_mention` entities with
     /// the resolved user's numeric id (stringified) in the mentions list.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_updates_surfaces_text_mention_user_id() {
         let json: serde_json::Value = serde_json::json!({
             "ok": true,
@@ -873,6 +892,7 @@ mod tests {
     /// M7 Slice 2: `parse_update` surfaces `reply_to_message` as a
     /// `MessageReplyContext { platform_user_id, message_id }`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_updates_surfaces_reply_to() {
         let json: serde_json::Value = serde_json::json!({
             "ok": true,
@@ -905,6 +925,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_reply_to_message_id_propagation() {
         let channel = telegram("12345");
 
@@ -928,6 +949,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_no_reply_without_context() {
         let channel = telegram("12345");
 
@@ -945,6 +967,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_telegram_no_reply_with_non_numeric_thread_id() {
         let channel = telegram("12345");
 
@@ -970,6 +993,7 @@ mod tests {
     /// M2: TelegramChannel built on top of a `MockTelegramApiClient`
     /// captures outbound sends without touching the network.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn test_telegram_send_via_mock_api_client() {
         let mock = Arc::new(MockTelegramApiClient::new());
         let channel = TelegramChannel::from_api(mock.clone(), "42".to_string());
@@ -1005,6 +1029,7 @@ mod e2e_tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn test_telegram_send_e2e_wiremock() {
         let server = MockServer::start().await;
 
@@ -1045,6 +1070,7 @@ mod e2e_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn test_telegram_send_with_reply_e2e() {
         let server = MockServer::start().await;
 

@@ -715,6 +715,31 @@ pub(crate) fn automation_rpc_error(error: &anyhow::Error) -> Option<&AutomationR
 /// `specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons").
 pub(crate) const RPC_BROWSER_UNAVAILABLE: i32 = -32006;
 
+/// JSON-RPC `AccountIdUnavailable`: the provider session gave no valid account
+/// id (`JsonRpcErrorCode.AccountIdUnavailable` in
+/// `electron-app/src/main/automation-rpc.ts`, with `data.check` naming the
+/// failed check; `specs/Chat-History-Sync-State.md` §4.1.1, §4.1.2).
+pub(crate) const RPC_ACCOUNT_ID_UNAVAILABLE: i32 = -32007;
+
+/// The `data.check` of a [`RPC_ACCOUNT_ID_UNAVAILABLE`] answer whose request
+/// for the account id the provider refused by rate limiting
+/// (`specs/Chat-History-Sync-State.md` §4.1.1).
+pub(crate) const ACCOUNT_ID_REQUEST_THROTTLED: &str = "account-id-request-throttled";
+
+/// The throttle stop of a host answer that the request for the account id was
+/// throttled: [`RPC_ACCOUNT_ID_UNAVAILABLE`] with `data.check`
+/// [`ACCOUNT_ID_REQUEST_THROTTLED`] and `data.throttleStop`. Such an answer is
+/// a throttle stop like any other (§4.1.1), not a missing id. `None` for any
+/// other error, and for one whose `throttleStop` does not parse.
+pub(crate) fn throttled_account_id_request(error: &anyhow::Error) -> Option<BackfillThrottleStop> {
+    let rpc = automation_rpc_error(error)?;
+    let data = rpc.data.as_ref().filter(|_| rpc.code == RPC_ACCOUNT_ID_UNAVAILABLE)?;
+    if data.get("check")?.as_str()? != ACCOUNT_ID_REQUEST_THROTTLED {
+        return None;
+    }
+    serde_json::from_value(data.get("throttleStop")?.clone()).ok()
+}
+
 /// JSON-RPC `InternalError`, which the host answers a failed listing with.
 pub(crate) const RPC_INTERNAL_ERROR: i32 = -32603;
 
@@ -1288,12 +1313,10 @@ mod electron_rpc_timeout_tests {
     #[test]
     #[serial_test::parallel(env)]
     fn dropping_client_kills_the_automation_process_group() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let script = dir.path().join("fake-electron.sh");
         let pid_file = dir.path().join("helper.pid");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &script,
             "#!/bin/sh\n\
              sleep 300 &\n\
@@ -1302,8 +1325,6 @@ mod electron_rpc_timeout_tests {
              exec sleep 300\n",
         )
         .expect("write fake electron");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake electron");
 
         let config = ElectronLaunchConfig {
             binary_path: script,
@@ -1526,7 +1547,7 @@ pub(crate) struct GetThreadResponse {
     pub(crate) content: String,
 }
 
-/// One extracted turn from the `backfillThreads` RPC.
+/// One extracted turn of a `fetchConversations` result.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackfillExtractedTurn {
@@ -1558,7 +1579,7 @@ impl BackfillExtractedTurn {
     }
 }
 
-/// One extracted thread from the `backfillThreads` RPC.
+/// One extracted thread of a `fetchConversations` result.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackfillExtractedThread {
@@ -1571,12 +1592,6 @@ pub(crate) struct BackfillExtractedThread {
     /// The provider's last-activity time for the conversation (ISO 8601).
     #[serde(default)]
     pub(crate) updated_at: Option<String>,
-    /// Where `created_at`/`updated_at` came from: absent or `"provider"` for
-    /// times reported by the provider, `"sidebar_rank"` for approximate times
-    /// synthesized from the provider sidebar's recency order when the
-    /// provider exposed none.
-    #[serde(default)]
-    pub(crate) timestamp_source: Option<String>,
     #[serde(default)]
     pub(crate) url: Option<String>,
     #[serde(default)]
@@ -1615,7 +1630,7 @@ impl BackfillFailure {
     }
 }
 
-/// Why a `backfillThreads` call stopped reading the account (§6.6).
+/// Why a sync request stopped reading the account (§6.6).
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackfillThrottleStop {
@@ -1626,7 +1641,7 @@ pub(crate) struct BackfillThrottleStop {
     pub(crate) retry_after_secs: Option<u64>,
 }
 
-/// How one `backfillThreads` call paces its requests (§6.6).
+/// How one sync request paces its requests (§6.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BackfillPacing {
     /// Least time between the starts of two requests to the provider.
@@ -1662,11 +1677,15 @@ pub(crate) struct EnvelopeItem {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EnvelopePageResponse {
+    /// The email label the provider session reported, if any
+    /// (`specs/Chat-History-Sync-State.md` §4.1.3).
     #[serde(default)]
     pub(crate) account_email: Option<String>,
-    /// ChatGPT `user.id` / Claude `account.uuid`, when the session gives one.
+    /// The provider's stable per-person account id (spec §4.1.2), present
+    /// in every successful result; the CLI records nothing of a result
+    /// without it (§4.1.1).
     #[serde(default)]
-    pub(crate) provider_user_id: Option<String>,
+    pub(crate) provider_account_id: Option<String>,
     /// The ordered account contexts to list (first call only).
     #[serde(default)]
     pub(crate) contexts: Option<Vec<String>>,
@@ -1733,6 +1752,13 @@ pub(crate) struct FetchEmpty {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FetchConversationsResponse {
+    /// The provider account id of the host session (spec §5.7), as in
+    /// [`EnvelopePageResponse::provider_account_id`].
+    #[serde(default)]
+    pub(crate) provider_account_id: Option<String>,
+    /// The email label the session reported, if any.
+    #[serde(default)]
+    pub(crate) account_email: Option<String>,
     #[serde(default)]
     pub(crate) threads: Vec<BackfillExtractedThread>,
     #[serde(default)]

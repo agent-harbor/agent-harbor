@@ -24,6 +24,7 @@ pub mod chat_tools;
 pub mod chat_webhook;
 pub mod config_reload;
 pub mod context_files;
+pub mod history;
 // Credential-Automation M12: the local credentials REST API (health/metadata,
 // never plaintext; Refresh-now via M2+M5).
 pub mod credentials;
@@ -70,10 +71,12 @@ pub mod recording;
 pub mod recording_rpc;
 pub mod remote_view;
 pub mod repositories;
+pub mod session_continuation;
 pub mod session_import;
 // SC32 — RemoteRunningAgent REST endpoints (input/model/permissions).
 // `/sessions/{id}/stop` already exists; this module only adds the new ones.
 pub mod domain_approvals;
+pub mod endpoint_approvals;
 pub mod llm_proxy;
 pub mod operations;
 pub mod running_agent;

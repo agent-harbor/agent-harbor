@@ -194,6 +194,7 @@ mod tests {
     /// parent.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_prompt_wrapper_runs_the_agent_marked_as_launched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let prompt_file = dir.path().join("task.prompt");
@@ -248,6 +249,7 @@ mod tests {
     /// not be stopped.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_sigterm_to_the_wrapper_reaches_the_backgrounded_agent() {
         let dir = tempfile::tempdir().expect("tempdir");
         let prompt_file = dir.path().join("task.prompt");
@@ -319,6 +321,7 @@ mod tests {
     /// that is the only part of a `Command`'s stdio-relevant state a re-wrapping
     /// launcher can actually read back.
     #[test]
+    #[serial_test::parallel(env)]
     fn redirect_is_recorded_in_the_command_environment() {
         let dir = tempfile::tempdir().expect("tempdir");
         let prompt_file = dir.path().join("task.prompt");
@@ -340,6 +343,7 @@ mod tests {
     /// a NEW command and copies only program/args/cwd/env. Without this hand-off
     /// the prompt redirect is dropped and the agent starts with empty stdin.
     #[test]
+    #[serial_test::parallel(env)]
     fn wrapper_recovers_the_redirect_from_the_copied_environment() {
         let dir = tempfile::tempdir().expect("tempdir");
         let prompt_file = dir.path().join("task.prompt");
@@ -363,6 +367,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wrapper_is_a_noop_without_the_marker() {
         let mut wrapper = Command::new("llm-api-proxy");
         let applied = inherit_prompt_stdin_redirect(&mut wrapper, std::iter::empty());
@@ -370,6 +375,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_prompt_file_does_not_record_a_dangling_redirect() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("absent.prompt");

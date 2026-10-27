@@ -242,7 +242,10 @@ CARGO_BUILD_STUCK_BINARIES := "-p stuck-binaries"
 # The remote-session daemon bin is deployed+launched by the SSH-remote loopback
 # tests (ah-remote-session, ah-cli), so it must be freshly built for them.
 CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
-CARGO_BUILD_AH_CLI := "-p ah-cli"
+# `account-limits-test-support` (crates/ah-cli/Cargo.toml): the test `ah` is
+# built as `cargo test -p ah-cli` builds it, so its daemon account limits
+# collectors never call a real provider (Account Limits AL25).
+CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support"
 # The standalone plain Git project materializer and its fault-injecting
 # fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
 # conformance runner of ah-project-materializer by the ah-git-materializer ones.
@@ -698,10 +701,13 @@ generate-completions shell:
 verify-homebrew-formula:
     ./scripts/verify-homebrew-formula.sh
 
+# Install the git hooks: prek's shims, wrapped so that a commit or push made
+# outside the dev shell enters it first (scripts/install-git-hooks.sh). The
+# dev shell also runs the installer on entry.
 reinstall-pre-commit-hooks:
     git config --unset-all --local core.hooksPath || true
     git config --unset-all --global core.hooksPath || true
-    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} install -f --hook-type pre-commit
+    ./scripts/install-git-hooks.sh {{PRECOMMIT_CONFIG}} -f --hook-type pre-commit --hook-type pre-push
 
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
 # This enables automatic merging of dictionary files by unioning words from both branches
@@ -1114,6 +1120,21 @@ test-fleet-connect-e2e *args:
     just test-rust-package-focused ah-cli \
       --test fleet_connect_acceptance_walk_m13 --run-ignored ignored-only
 
+# DBISO-M7, exact embedding (specs/Database-Promotion-Gates.md § Rules, rule 4):
+# copy the tree to a scratch directory, build ah-local-db's
+# `embedded_migration_sets` example with a scratch CARGO_TARGET_DIR, then add,
+# edit and delete migration files (both roots) without touching a Rust source,
+# rebuild incrementally each time and check that the head version and set
+# digest the binary reports follow the files on disk. The real tree and the
+# shared target are never written; the scratch copy is removed afterwards.
+# `--falsify` makes the build script watch only itself (the pre-fix
+# behaviour) and passes only if the test then reports a stale embedding.
+# Other flags: `--jobs N`, `--keep`, `--source DIR`.
+[doc('Prove that adding/editing/deleting a migration file changes the embedded set on an incremental rebuild')]
+[positional-arguments]
+test-incremental-migration-embedding *args:
+    python3 "{{root-dir}}/scripts/test-incremental-migration-embedding.py" "$@"
+
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
 # binaries from target/debug; use test-rust-package when in doubt.
@@ -1187,6 +1208,24 @@ bench-sqlite-engines *args:
     cargo run --release --locked -p ah-sqlite-engine-bench -- "$@"
     cargo run --release --locked -p ah-sqlite-engine-bench --features sqlcipher -- "$@"
 
+# Sensitive Data Sources SDS14: CPU, GPU, memory, battery and bytes per hour of
+# the three screen-activity capture pipelines (accessibility snapshots on
+# change, SSIM-gated keyframes plus diffs, continuous video in software and
+# hardware), each replaying the same scripted hour of desktop activity in a
+# fresh private GuiAssert headless session, plus a GuiAssert CLI-versus-serve
+# transport probe. Writes `report-<os>-<arch>.json` and `.md` under
+# `$CARGO_TARGET_DIR/screen-capture-bench` (`--out-dir` to change it) and
+# removes its scratch (videos, archives) unless `--keep-artifacts`. The full
+# hour per pipeline is the default; `--duration 5m` runs a shortened replay
+# with the same mix, extrapolated linearly in the report (approximate: it
+# underestimates content-dependent costs, so use it for tests). Linux is measured;
+# other platforms report every pipeline as pending. Needs no AgentHarborFS,
+# snapshot or database; never touches the operator's display. Results are
+# recorded in specs/Screen-Activity-Archive.md.
+[positional-arguments]
+bench-screen-capture *args:
+    cargo run --release --locked -p ah-screen-capture-bench -- "$@"
+
 # The ah-cli integration suites that need only the `ah` binary nextest builds,
 # python3 and the ephemeral Postgres the wrapper provides -- no namespaces, no
 # cgroup delegation, no ZFS -- so they run on the generic Linux shard (ci.yml
@@ -1244,7 +1283,10 @@ test-gosti-binding *args: clean-ci-skipped-tests
 # contract tests against the Nix-pinned `guiassert-fixture` (CLI and
 # `guiassert serve`; on Linux also the X11 scroll test against the real
 # `guiassert` on a private Xvfb), the `ah-screen-activity` building blocks over
-# the vision verbs, then `ah-cli`'s substrate-selection test
+# the vision verbs, the SDS14 `ah-screen-capture-bench` (its unit tests and a
+# 6-second `bench-screen-capture` smoke run in private GuiAssert headless
+# sessions on Linux; the pending-platform report elsewhere), then `ah-cli`'s
+# substrate-selection test
 # (`e2e_linux_desktop_substrate_default_is_guiassert`). AH_REQUIRE_GUIASSERT_FIXTURE=1
 # turns a missing `guiassert-fixture` (or, on Linux, `guiassert` / `Xvfb`) into a
 # failure instead of a recorded skip.
@@ -1259,7 +1301,7 @@ test-gosti-binding *args: clean-ci-skipped-tests
 # renamed test cannot turn the gate into a run of nothing.
 [positional-arguments]
 test-guiassert-binding *args: clean-ci-skipped-tests
-    AH_REQUIRE_GUIASSERT_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-desktop-guiassert -p ah-screen-activity --profile single --no-tests=fail "$@" && CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-cli --profile single --no-tests=fail --test desktop_substrate_selection "$@"' bash "$@"
+    AH_REQUIRE_GUIASSERT_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-desktop-guiassert -p ah-screen-activity -p ah-screen-capture-bench --profile single --no-tests=fail "$@" && CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-cli --profile single --no-tests=fail --test desktop_substrate_selection "$@"' bash "$@"
 
 # Active Proxy M0 mutation gate. Run every generated semantic mutant in the
 # M0 architecture contract, cost harness, fixture, and report CLI. The
@@ -4495,6 +4537,35 @@ test-private-submodule-checkout-contract:
 test-publish-release-workflow-contract:
     @bash "{{root-dir}}/tests/publish-release-workflow-contract-test"
 
+# DBISO-M1: validate that release.yml builds with AH_BUILD_CHANNEL=release only
+# after its ancestry check against release-refs.toml and a clean checkout
+# (release_workflow_checks_ancestry_against_release_refs).
+test-release-channel-ancestry-contract:
+    @bash "{{root-dir}}/tests/release-channel-ancestry-contract-test"
+
+# DBISO-M5: the migration gates of specs/Database-Promotion-Gates.md in
+# synthetic repositories: the range check of the promotion gate (renumber,
+# edit, deletion, back-dated addition, collisions, recomputed manifest lines,
+# merges, the statement allow-list, flatten registration, the stable check,
+# SKIP ignored), the commit hook, and the release-tag warning of the push hook
+# (also driven through prek). One log per test under
+# .result/test-logs/migration-hooks/.
+test-migration-range-check:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_migrations_append_only
+
+# The installed git hooks enter the dev shell when run outside it
+# (scripts/install-git-hooks.sh): re-entry happens once, not inside the shell,
+# and a shell that cannot be entered is reported as such. Stub prek and stub
+# nix-env.sh; one log per test under .result/test-logs/git-hook-install/.
+test-git-hook-install:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_install_git_hooks
+
+# DBISO-M5: validate that migration-promotion-gate.yml runs the range check on
+# pull requests into dev and stable and in the merge queue, directly (no SKIP),
+# with full history; executes the step and rejects its regressions.
+test-migration-promotion-gate-contract:
+    @bash "{{root-dir}}/tests/migration-promotion-gate-contract-test"
+
 # Prove the stray-test-binary reaper cannot shoot a live test run.
 #
 # The property is asymmetric: a missed stray costs some disk until the next
@@ -4514,6 +4585,13 @@ test-sweep-cargo-target:
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
     @"{{root-dir}}/tests/nix-flake-output-contract-test"
+
+# DBISO-M1: from a committed snapshot of the working tree, the default `ah`
+# package reports `channel dev` with a checkout id derived from the flake
+# revision and `ah-release` reports `channel release`; from a dirty tree
+# `ah-release` fails to evaluate. Builds the CLI twice with Nix.
+test-nix-package-channel:
+    @"{{root-dir}}/tests/nix-package-channel-test"
 
 # Keep ah-cli's compile-time macOS launchd unit inside the filtered Nix
 # workspace source without admitting the whole packaging tree.
@@ -5652,6 +5730,57 @@ probe-agent-credential-reload agent timeout="90" *args:
 probe-agent-credential-reload-list:
     ./scripts/probe_agent_credential_reload.py --list
 
+# specs/3rd-Party-Agents/Credential-Switching-Measurement.md: the agent's own
+# default configuration and native login file, HTTPS_PROXY routing to a
+# fault-injecting backend, fake accounts, a temporary HOME, and a network
+# namespace with only loopback.
+# Usage: just probe-agent-credential-switch claude
+#        just probe-agent-credential-switch claude --fault-status 401
+#        just probe-agent-credential-switch codex --method programmatic --session app-server
+#        just probe-agent-credential-switch grok --session interactive --fault-status 0
+# Measure how one vanilla agent reacts to a credential switch mid-session.
+probe-agent-credential-switch agent *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py run "{{agent}}" {{args}}
+
+# `versions` is `pinned` (the whole rolling window in nix/agent-versions.nix)
+# or a comma-separated list; the native-file switch with the required
+# faults, skipping versions already recorded; the records go to
+# agent-credential-switching/<agent>.jsonl. Run it for every version an
+# agent upgrade adds; `check-agent-credential-switch-coverage` names the
+# ones still missing.
+# Usage: just probe-agent-credential-switch-versions claude 2.1.290,2.1.291
+# Measure and record pinned versions of one agent.
+probe-agent-credential-switch-versions agent versions="pinned" *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py matrix --agents "{{agent}}" --versions "{{versions}}" --only-missing {{args}}
+
+# The re-run after an agent-version bump: every measurement the pinned
+# versions lack, for every agent.
+# Measure what the pinned versions of every agent still lack.
+probe-agent-credential-switch-changed *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py matrix --only-missing {{args}}
+
+# Second-session login, programmatic login and the agent's own UI, for the
+# default pinned version of each agent (or of one).
+# Usage: just probe-agent-credential-switch-methods claude
+# Measure the switch methods other than the native-file rewrite.
+probe-agent-credential-switch-methods agent="" *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py matrix {{ if agent != "" { "--agents " + agent } else { "" } }} --versions default --methods second-session-login,programmatic,ui-login {{args}}
+
+# The tables are the source of each agent spec's credential-switching section.
+# Print the stored measurements as per-version-range tables.
+probe-agent-credential-switch-render agent="":
+    ./scripts/probe_agent_credential_switch.py render {{ if agent != "" { "--agents " + agent } else { "" } }}
+
+# Offline; parses nix/agent-versions.nix and agent-credential-switching/.
+# Failing names the recipe that fixes it.
+# Merge gate: every pinned agent version has its credential-switch measurements.
+check-agent-credential-switch-coverage:
+    python3 "{{root-dir}}/scripts/probe_agent_credential_switch.py" check-coverage
+
 # Run all currently active credential reload probes.
 probe-agent-credential-reload-all timeout="90" *args:
     for agent in codex claude qwen gemini opencode goose cursor copilot grok; do echo "==> ${agent}"; ./scripts/probe_agent_credential_reload.py "${agent}" --timeout "{{timeout}}" {{args}}; done
@@ -6375,9 +6504,19 @@ build-loop-driver:
 test-loop-driver:
     yarn workspace @agent-harbor/loop-driver run test:run
 
-# Run the workflow SDK tests (arg parsing, prompt templates, refinement ledger)
+# Run the workflow SDK tests (arg parsing, prompt templates, refinement ledger,
+# graph constructors).
+#
+# Two runners, for the reason `test-sdk` has two: vitest checks runtime
+# behaviour, and `tsc -p tsconfig.eslint.json` type-checks the tests, which is
+# where the graph builder's compile-time claims live (`tests/graph.test.ts`
+# asserts with `@ts-expect-error` that a path its output schema does not declare,
+# or a closure in an expression slot, fails to compile). The package imports
+# `@agent-harbor/sdk` through its `dist/`, so run `just build-loop-driver` first
+# on a clean checkout (`test-typescript` and CI do).
 test-workflow-sdk:
     yarn workspace @agent-harbor/workflow-sdk run test:run
+    cd packages/workflow-sdk && node ../../node_modules/typescript/bin/tsc --noEmit -p tsconfig.eslint.json
 
 # Run the TaskOrchestrationSDK client tests.
 #

@@ -55,6 +55,7 @@ use anyhow::Context as _;
 use crate::llm_proxy_client::{CaptureSessionParams, RemoteProxyClient};
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
 
+pub mod guest;
 mod held_placeholder;
 
 /// A launch in remote mode: the proxy and its trust anchors, and the layered
@@ -82,6 +83,13 @@ pub struct RemoteLlmProxyLaunch {
     /// The account the proxy bound the capture session this launch opened
     /// to, with why (`selection_reason`).
     selected: Option<(String, Option<String>)>,
+    /// The route to the proxy from inside the Linux namespace sandbox,
+    /// resolved once, on this host, when the relay command is prepared
+    /// ([`RemoteLlmProxyLaunch::resolve_linux_sandbox_route`]), so the relay's
+    /// `--remote-proxy-dial` and the sandbox's allowlist name the same
+    /// address.
+    #[cfg(target_os = "linux")]
+    linux_sandbox_route: std::sync::OnceLock<LinuxSandboxRoute>,
 }
 
 impl RemoteLlmProxyLaunch {
@@ -164,11 +172,27 @@ fn announce_direct_launch(note: &str) {
 /// nothing else of the agent's LLM traffic, and a proxy on this host's
 /// loopback is reached the way the sandbox reaches any host-loopback LLM
 /// endpoint, at the slirp gateway for that one port.
+///
+/// A proxy named by a host name is dialled at the address **this host**
+/// resolves the name to (decision Q93). The sandbox resolves names only
+/// through its filtering resolver and slirp's DNS forwarder, which see
+/// neither what this host's name service resolves by other means (mDNS
+/// `.local` names, `/etc/hosts` through `nscd`) nor admit an address the
+/// relay learns any other way: the relay's connection was dropped or never
+/// made, and it answered every agent request `502 Bad Gateway`.
+///
+/// The address is admitted for the proxy's port only
+/// ([`LinuxSandboxRoute::egress_port_restrictions`]): the proxy host's other
+/// services stay out of the sandbox's reach. The sandbox's slirp uplink
+/// carries IPv4 only, so a proxy reachable only over IPv6 has no route.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinuxSandboxRoute {
     /// The hosts (or IP literals) the deny-by-default egress allowlist must
-    /// admit for the agent's LLM traffic: the proxy only.
+    /// admit for the agent's LLM traffic: the proxy only. For a proxy named
+    /// by a host name, the address the relay dials and the name itself; the
+    /// name keeps the sandbox on its filtering resolver, so admitting the
+    /// proxy does not open the sandbox's DNS to every name.
     pub egress_hosts: Vec<String>,
     /// The host-loopback ports the sandbox may reach at
     /// [`sandbox_core::SLIRP_HOST_ADDR`]: the proxy's, when it listens on
@@ -178,42 +202,164 @@ pub struct LinuxSandboxRoute {
     /// (`--remote-proxy-dial`); the TLS handshake still verifies the URL's
     /// host.
     pub dial: Option<std::net::SocketAddr>,
+    /// The proxy's address and port, when it is reached through the egress
+    /// allowlist: the allowlist admits an address whole, and the sandbox
+    /// narrows this one to the proxy's port
+    /// (`sandbox_core::Sandbox::with_egress_port_restrictions`).
+    pub egress_port_restrictions: Vec<std::net::SocketAddr>,
 }
 
 impl RemoteLlmProxyLaunch {
-    /// The route to the proxy from inside the Linux namespace sandbox
-    /// ([`LinuxSandboxRoute`]).
+    /// Resolve the route to the proxy from inside the Linux namespace
+    /// sandbox ([`LinuxSandboxRoute`]), once per launch: a proxy named by a
+    /// host name is looked up here, on this host, with this host's name
+    /// service (decision Q93). Fails when the name does not resolve.
     #[cfg(target_os = "linux")]
-    pub fn linux_sandbox_route(&self) -> LinuxSandboxRoute {
-        linux_sandbox_route_for(&self.proxy.url)
+    pub async fn resolve_linux_sandbox_route(&self) -> anyhow::Result<LinuxSandboxRoute> {
+        if let Some(route) = self.linux_sandbox_route.get() {
+            return Ok(route.clone());
+        }
+        let url = &self.proxy.url;
+        let addresses: Vec<std::net::IpAddr> = if names_a_host(url) {
+            tokio::net::lookup_host((url.bare_host(), url.port()))
+                .await
+                .with_context(|| {
+                    format!(
+                        "resolve the remote LLM proxy's host {} on this host, to route the \
+                         sandboxed relay to it",
+                        url.bare_host()
+                    )
+                })?
+                .map(|address| address.ip())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let route = linux_sandbox_route_for(url, &addresses)?;
+        Ok(self.linux_sandbox_route.get_or_init(|| route).clone())
+    }
+
+    /// The route [`RemoteLlmProxyLaunch::resolve_linux_sandbox_route`]
+    /// resolved. A proxy named by an address needs no resolution; one named
+    /// by a host name and not resolved first is an error, never a route the
+    /// sandboxed relay could not use.
+    #[cfg(target_os = "linux")]
+    pub fn linux_sandbox_route(&self) -> anyhow::Result<LinuxSandboxRoute> {
+        match self.linux_sandbox_route.get() {
+            Some(route) => Ok(route.clone()),
+            None => linux_sandbox_route_for(&self.proxy.url, &[]),
+        }
     }
 }
 
-/// [`RemoteLlmProxyLaunch::linux_sandbox_route`] for the proxy at `url`.
-///
-/// A URL naming this host's loopback (`localhost` or a loopback address,
-/// which the sandbox's network namespace has its own copy of) is reached at
-/// the slirp gateway for its one port; any other host through the egress
-/// allowlist, by its own name.
+/// Whether `url` names its host by a name that must be resolved (neither
+/// `localhost` nor an IP literal).
 #[cfg(target_os = "linux")]
-fn linux_sandbox_route_for(url: &ah_config_types::llm_proxy::LlmProxyUrl) -> LinuxSandboxRoute {
+fn names_a_host(url: &ah_config_types::llm_proxy::LlmProxyUrl) -> bool {
     let host = url.bare_host();
-    let on_host_loopback = host.eq_ignore_ascii_case("localhost")
-        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
-    if on_host_loopback {
+    !host.eq_ignore_ascii_case("localhost") && host.parse::<std::net::IpAddr>().is_err()
+}
+
+/// [`RemoteLlmProxyLaunch::resolve_linux_sandbox_route`] for the proxy at
+/// `url`, whose host name this host resolved to `resolved`.
+///
+/// A proxy on this host's loopback (`localhost`, a loopback address, or a
+/// name resolving to one; the sandbox's network namespace has a loopback of
+/// its own) is reached at the slirp gateway for its one port. A proxy named
+/// by an address is reached through the egress allowlist at that address. A
+/// proxy named by a host name is dialled at an IPv4 address it resolved to
+/// (the first the resolver listed), which the allowlist admits together with
+/// the name. Either address is admitted for the proxy's port only. The
+/// sandbox's slirp uplink carries IPv4 only: a proxy at an IPv6 address, or
+/// named by a host name that resolved to IPv6 addresses only, has no route,
+/// and the launch fails saying so rather than with the relay's `502`.
+#[cfg(target_os = "linux")]
+fn linux_sandbox_route_for(
+    url: &ah_config_types::llm_proxy::LlmProxyUrl,
+    resolved: &[std::net::IpAddr],
+) -> anyhow::Result<LinuxSandboxRoute> {
+    let host = url.bare_host();
+    let gateway_route = || {
         let gateway = sandbox_core::SLIRP_HOST_ADDR;
         LinuxSandboxRoute {
             egress_hosts: vec![gateway.to_string()],
             host_loopback_ports: vec![url.port()],
             dial: Some(std::net::SocketAddr::new(gateway.into(), url.port())),
+            egress_port_restrictions: Vec::new(),
         }
-    } else {
-        LinuxSandboxRoute {
+    };
+    let no_ipv6_route = |what: String| {
+        anyhow::anyhow!(
+            "{what}, and the Linux sandbox's network uplink (slirp4netns) carries IPv4 only, \
+             so the sandboxed relay cannot reach the remote LLM proxy; name the proxy by an \
+             IPv4 address or a name with one in `[llm-proxy] url`, or launch with --no-sandbox"
+        )
+    };
+    if !names_a_host(url) {
+        let on_host_loopback = host.eq_ignore_ascii_case("localhost")
+            || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if on_host_loopback {
+            return Ok(gateway_route());
+        }
+        let address: std::net::IpAddr = host.parse()?;
+        if address.is_ipv6() {
+            return Err(no_ipv6_route(format!(
+                "the remote LLM proxy is at the IPv6 address {address}"
+            )));
+        }
+        return Ok(LinuxSandboxRoute {
             egress_hosts: vec![host.to_string()],
             host_loopback_ports: Vec::new(),
             dial: None,
-        }
+            egress_port_restrictions: vec![std::net::SocketAddr::new(address, url.port())],
+        });
     }
+    if resolved.is_empty() {
+        anyhow::bail!(
+            "the remote LLM proxy's host {host} was not resolved on this host; the sandboxed \
+             relay cannot be routed to it"
+        );
+    }
+    // The first IPv4 address the resolver listed: the one a `--no-sandbox`
+    // launch's IPv4 connection would use. A loopback one (or, without any
+    // IPv4 address, `::1`) is this host's loopback: the gateway route.
+    let Some(address) = resolved.iter().copied().find(std::net::IpAddr::is_ipv4) else {
+        if resolved.iter().any(std::net::IpAddr::is_loopback) {
+            return Ok(gateway_route());
+        }
+        return Err(no_ipv6_route(format!(
+            "the remote LLM proxy's host {host} resolved on this host to IPv6 addresses only"
+        )));
+    };
+    if address.is_loopback() {
+        return Ok(gateway_route());
+    }
+    let dial = std::net::SocketAddr::new(address, url.port());
+    Ok(LinuxSandboxRoute {
+        egress_hosts: vec![address.to_string(), host.to_string()],
+        host_loopback_ports: Vec::new(),
+        dial: Some(dial),
+        egress_port_restrictions: vec![dial],
+    })
+}
+
+/// Why a remote-mode launch cannot run in the macOS Seatbelt sandbox, if it
+/// cannot (decision Q93, macOS): without `--allow-network` the profile
+/// denies all network, `(deny network*)`, the loopback included, so the
+/// relay can neither listen for the agent nor reach the proxy, and Seatbelt
+/// has no per-destination egress allowlist to admit the proxy alone with.
+/// Refusing up front replaces the agent's `502` or tunnel error with what to
+/// do. Platform-independent so it is tested everywhere; only the macOS
+/// launch calls it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn macos_seatbelt_refusal(sandboxed: bool, allow_network: bool) -> Option<String> {
+    (sandboxed && !allow_network).then(|| {
+        "remote mode cannot run in the default macOS sandbox: its Seatbelt profile denies all \
+         network without --allow-network, the loopback the device relay listens on included, \
+         and has no egress allowlist that could admit the remote LLM proxy alone. Launch with \
+         --allow-network (the sandbox then allows all network) or with --no-sandbox"
+            .to_string()
+    })
 }
 
 impl std::fmt::Debug for RemoteLlmProxyLaunch {
@@ -259,6 +405,16 @@ fn unsupported_agent_reason(agent: AgentSoftware) -> Option<&'static str> {
             "the Cursor GUI opens its window in the running Cursor application, whose network, \
              trust and login are not the launch's to route (use `cursor-cli`, or list \
              `cursor-gui` in `llm-proxy.direct-agents`)",
+        ),
+        // Decision Q56: the Antigravity GUI launcher attaches to the running
+        // Antigravity application (`open -a` only when none runs) and hands
+        // back a poller of that application's language server, so the relay
+        // would wrap the poller while the application's own language server
+        // (its login, network and trust) serves the window.
+        AgentSoftware::Antigravity => Some(
+            "the Antigravity GUI attaches to the running Antigravity application, whose language \
+             server holds its own login, network and trust, not the launch's to route (use \
+             `agy`, or list `antigravity` in `llm-proxy.direct-agents`)",
         ),
         _ => None,
     }
@@ -333,11 +489,16 @@ pub(crate) fn require_system_trust(
 /// (`Ok(None)`); with `announce` the launch prints why on stderr (the
 /// recorded launcher passes `false`, so the launch it records prints the
 /// line once).
+///
+/// `guest` is the network of the devcontainer or VM guest the agent runs in,
+/// `None` for an agent on this host. A guest is served by a guest relay on
+/// this host (RLP-AREQ5, decisions Q63-Q66, [`guest`]); a guest that cannot
+/// reach it, or an agent the guest cannot yet be given, is refused here.
 pub fn resolve_for_launch(
     cwd: Option<&Path>,
     llm_api_proxy_url: Option<&str>,
     agent: AgentSoftware,
-    runs_in_guest: bool,
+    guest: Option<&guest::GuestNetwork>,
     announce: bool,
 ) -> anyhow::Result<Option<RemoteLlmProxyLaunch>> {
     let config = match load_config(cwd) {
@@ -381,14 +542,14 @@ pub fn resolve_for_launch(
         }
         return Ok(None);
     };
-    if runs_in_guest {
-        anyhow::bail!(
-            "remote LLM proxy mode ([llm-proxy] url {}) cannot serve an agent that runs in a \
-             devcontainer or VM guest: the guest starts the agent outside this device's relay. The \
-             launch is refused rather than sent to the provider directly; use the host or the \
-             local sandbox, or remove [llm-proxy] url.",
-            proxy.url
-        );
+    if let Some(network) = guest {
+        let url = proxy.url.origin().to_string();
+        network.require_reachable(&url)?;
+        guest::require_local_guest_executor(
+            std::env::var("AH_VM_SESSION_LAUNCH_URL").ok().as_deref(),
+            &url,
+        )?;
+        guest::require_guest_agent(agent, &url)?;
     }
     let unserved = section.map(|section| section.unserved_agents).unwrap_or_default();
     Ok(Some(RemoteLlmProxyLaunch {
@@ -399,6 +560,8 @@ pub fn resolve_for_launch(
         llm_policy: None,
         associated_account: None,
         selected: None,
+        #[cfg(target_os = "linux")]
+        linux_sandbox_route: std::sync::OnceLock::new(),
     }))
 }
 
@@ -726,14 +889,13 @@ pub async fn prepare_recorded_launch(
     cwd: Option<&Path>,
     llm_api_proxy_url: Option<&str>,
     agent: AgentSoftware,
-    runs_in_guest: bool,
+    guest: Option<&guest::GuestNetwork>,
     session_id: &str,
     account: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     // The launch the recorder runs makes the same decisions and prints the
     // Q31 lines, so they are not printed here.
-    let Some(launch) = resolve_for_launch(cwd, llm_api_proxy_url, agent, runs_in_guest, false)?
-    else {
+    let Some(launch) = resolve_for_launch(cwd, llm_api_proxy_url, agent, guest, false)? else {
         return Ok(None);
     };
     // The session's repository LLM policy goes with the capture session the
@@ -783,8 +945,10 @@ pub async fn prepare_recorded_launch(
 /// the relay drains and unlinks it.
 ///
 /// `in_linux_namespace_sandbox` says the relay will run inside the Linux
-/// namespace sandbox with the agent; a proxy on this host's loopback is then
-/// dialled at the sandbox's gateway ([`LinuxSandboxRoute::dial`]).
+/// namespace sandbox with the agent; the relay then dials the proxy where
+/// `RemoteLlmProxyLaunch::resolve_linux_sandbox_route` says: a proxy on this
+/// host's loopback at the sandbox's gateway, one named by a host name at the
+/// address this host resolves it to (`LinuxSandboxRoute::dial`).
 pub async fn prepare_agent_command(
     launch: &RemoteLlmProxyLaunch,
     agent: &dyn AgentExecutor,
@@ -837,11 +1001,12 @@ pub async fn prepare_agent_command(
     let login_placeholder = relay
         .placeholder
         .as_ref()
-        .filter(|descriptor| !matches!(descriptor, PlaceholderDescriptor::Amp { .. }));
-    let mut config = match login_placeholder {
+        .filter(|descriptor| writes_login_placeholder(descriptor));
+    let config = match login_placeholder {
         Some(_) => held_placeholder::held_login_config(config),
         None => config,
     };
+    let mut config = descriptor_config(agent_software, config, relay.placeholder.as_ref());
     let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
     // Claude Code's placeholder lives in a directory of its own (its
     // secure-storage directory), which needs nothing from the prepared
@@ -900,8 +1065,13 @@ pub async fn prepare_agent_command(
         } else {
             Vec::new()
         };
+    // Resolved now, on this host, and kept for the sandbox's allowlist
+    // (decision Q93).
     #[cfg(target_os = "linux")]
-    let dial = in_linux_namespace_sandbox.then(|| launch.linux_sandbox_route().dial).flatten();
+    let dial = match in_linux_namespace_sandbox {
+        true => launch.resolve_linux_sandbox_route().await?.dial,
+        false => None,
+    };
     #[cfg(not(target_os = "linux"))]
     let dial = {
         let _ = in_linux_namespace_sandbox;
@@ -920,6 +1090,76 @@ pub async fn prepare_agent_command(
             agent_env: &agent_env,
         },
     )
+}
+
+/// Whether the agent of a session with `descriptor` runs with a placeholder
+/// **login** (a file or `OPENCODE_AUTH_CONTENT` written from it). Amp, and
+/// the endpoint-bound keys of Goose, Qwen Code and Copilot (G9), run with
+/// the remote-mode placeholder key in the environment instead; their
+/// descriptor names the provider, endpoint or session-scoped host only.
+fn writes_login_placeholder(descriptor: &PlaceholderDescriptor) -> bool {
+    !matches!(
+        descriptor,
+        PlaceholderDescriptor::Amp { .. }
+            | PlaceholderDescriptor::GooseKey { .. }
+            | PlaceholderDescriptor::QwenKey { .. }
+            | PlaceholderDescriptor::Copilot {}
+    )
+}
+
+/// G9 (decisions Q53, Q54 and Q57): point the adapter at the account's
+/// provider or endpoint before the agent is prepared, so its own arguments
+/// (`--provider`, `--model`, `--openai-base-url`) follow the account rather
+/// than the device's configuration.
+///
+/// - **Goose on a key:** `GOOSE_PROVIDER` is the account's provider; without
+///   a `--model` the account's recorded model, else Agent Harbor's default
+///   for that provider (the device's own `GOOSE_MODEL` may belong to another
+///   provider).
+/// - **Goose on a held ChatGPT or SuperGrok login:** Goose's `chatgpt_codex`
+///   or `xai_oauth` provider; without a `--model` Agent Harbor's default for
+///   OpenAI or xAI.
+/// - **Qwen Code:** the account's base URL (the adapter then runs Qwen Code in
+///   its `openai` auth type against it); without a `--model` the account's
+///   recorded model.
+fn descriptor_config(
+    agent: AgentSoftware,
+    config: AgentLaunchConfig,
+    descriptor: Option<&PlaceholderDescriptor>,
+) -> AgentLaunchConfig {
+    let chosen = config.model.clone().filter(|model| !model.trim().is_empty());
+    let goose = |config: AgentLaunchConfig, provider: &str, model: String| {
+        config
+            .env("GOOSE_PROVIDER", provider.to_string())
+            .model(chosen.clone().unwrap_or(model))
+    };
+    match (agent, descriptor) {
+        (AgentSoftware::Goose, Some(PlaceholderDescriptor::GooseKey { provider, model })) => {
+            let model = model
+                .clone()
+                .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model(provider));
+            goose(config, provider, model)
+        }
+        (AgentSoftware::Goose, Some(PlaceholderDescriptor::CodexChatgpt { .. })) => goose(
+            config,
+            ah_credentials::goose_login::CHATGPT_PROVIDER,
+            ah_domain_types::model_defaults::provider_model("openai"),
+        ),
+        (AgentSoftware::Goose, Some(PlaceholderDescriptor::GrokOidc { .. })) => goose(
+            config,
+            ah_credentials::goose_login::XAI_PROVIDER,
+            ah_domain_types::model_defaults::provider_model("xai"),
+        ),
+        (AgentSoftware::Qwen, Some(PlaceholderDescriptor::QwenKey { base_url, model })) => {
+            let mut config = config;
+            config.api_server = Some(base_url.clone());
+            match (chosen, model) {
+                (None, Some(model)) => config.model(model.clone()),
+                _ => config,
+            }
+        }
+        _ => config,
+    }
 }
 
 /// How the agent of a session with a placeholder login is given it: a
@@ -1022,6 +1262,98 @@ const CURSOR_REMOTE_ROUTING_REMOVALS: &[&str] = &[
     "CURSOR_API_ENDPOINT",
     "CURSOR_WEBSITE_URL",
 ];
+
+/// The variables every remote-mode Gemini CLI launch removes besides the
+/// credential variables (decision Q48, read from Gemini CLI 0.64's
+/// `contentGenerator.ts`, `code_assist/oauth2.ts`, `code_assist/server.ts`
+/// and `utils/paths.ts`): each takes its requests to another endpoint or
+/// authenticates them with something other than the session's account.
+///
+/// - Another endpoint: `GOOGLE_GEMINI_BASE_URL` (the Gemini API, or a
+///   gateway auth type), `CODE_ASSIST_ENDPOINT` and `CODE_ASSIST_API_VERSION`
+///   (Code Assist).
+/// - Another auth type or credential: `GOOGLE_GENAI_USE_VERTEXAI` (Vertex
+///   AI), `GOOGLE_GENAI_USE_GCA` with `GOOGLE_CLOUD_ACCESS_TOKEN` (an access
+///   token used in place of the stored login), `GOOGLE_APPLICATION_CREDENTIALS`
+///   (an Application Default Credentials file Gemini CLI also tries),
+///   `GEMINI_CLI_USE_COMPUTE_ADC` and `CLOUD_SHELL` (the metadata server's
+///   credentials), `GEMINI_FORCE_ENCRYPTED_FILE_STORAGE` (a login store other
+///   than `oauth_creds.json`).
+/// - Another home: `GEMINI_CLI_HOME`, which Gemini CLI reads its settings
+///   and login from instead of `HOME`; a Google-login session sets it again
+///   to its session-scoped home.
+const GEMINI_REMOTE_ROUTING_REMOVALS: &[&str] = &[
+    "GOOGLE_GEMINI_BASE_URL",
+    "CODE_ASSIST_ENDPOINT",
+    "CODE_ASSIST_API_VERSION",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_GENAI_USE_GCA",
+    "GOOGLE_CLOUD_ACCESS_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GEMINI_CLI_USE_COMPUTE_ADC",
+    "CLOUD_SHELL",
+    "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE",
+    "GEMINI_CLI_HOME",
+];
+
+/// The variables every remote-mode Goose launch removes besides the
+/// credential variables (decision Q53, read from Goose 1.50.1): OpenAI's
+/// alternative base URL and path, which outrank `OPENAI_HOST` in the
+/// adapter, and the root that relocates Goose's configuration (the adapter
+/// removes it too).
+const GOOSE_REMOTE_ROUTING_REMOVALS: &[&str] = &[
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "OPENAI_BASE_PATH",
+    "GOOSE_PATH_ROOT",
+];
+
+/// Goose's switch that keeps its secrets in `secrets.yaml` rather than the OS
+/// keyring (Goose 1.50.1 `config/base.rs`).
+const GOOSE_DISABLE_KEYRING_ENV: &str = "GOOSE_DISABLE_KEYRING";
+
+/// Goose's extra root CA variable (`GOOSE_CA_CERT_PATH`, Goose 1.50.1
+/// `config/tls.rs`): added to its provider client's roots on every platform,
+/// so Goose trusts the proxy's CA per process on macOS too, where its
+/// platform verifier ignores `SSL_CERT_FILE`.
+pub(crate) const GOOSE_CA_CERT_PATH_ENV: &str = "GOOSE_CA_CERT_PATH";
+
+/// The variables every remote-mode Qwen Code launch removes (decision Q54,
+/// read from Qwen Code 0.23.4): `QWEN_OAUTH` selects the discontinued Qwen
+/// OAuth and `DASHSCOPE_PROXY_BASE_URL` names another DashScope endpoint.
+const QWEN_REMOTE_ROUTING_REMOVALS: &[&str] = &["QWEN_OAUTH", "DASHSCOPE_PROXY_BASE_URL"];
+
+/// The variables every remote-mode Copilot CLI launch removes (decision
+/// Q55, read from Copilot CLI 1.0.40): its other GitHub token sources (an
+/// askpass helper, HMAC and Copilot API tokens), its GitHub and API host
+/// overrides, the GitHub MCP server override, and its bring-your-own-key
+/// provider (which would take the session to another endpoint and is not
+/// served).
+const COPILOT_REMOTE_ROUTING_REMOVALS: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITHUB_COPILOT_TOKEN",
+    "GITHUB_ASKPASS",
+    "CAPI_HMAC_KEY",
+    "COPILOT_HMAC_KEY",
+    "GITHUB_COPILOT_API_TOKEN",
+    "COPILOT_API_URL",
+    "COPILOT_GH_HOST",
+    "GH_HOST",
+    "COPILOT_DEBUG_GITHUB_API_URL",
+    "GITHUB_MCP_URL_OVERRIDE",
+    "COPILOT_OFFLINE",
+    "COPILOT_PROVIDER_BASE_URL",
+    "COPILOT_PROVIDER_TYPE",
+    "COPILOT_PROVIDER_API_KEY",
+    "COPILOT_PROVIDER_BEARER_TOKEN",
+];
+
+/// The Copilot CLI flag a remote-mode launch adds: Copilot's built-in GitHub
+/// MCP server presents the account's token to `api.githubcopilot.com/mcp`,
+/// which acts on the account's repositories; the proxy refuses that path
+/// (decision Q42), and the flag keeps Copilot from trying.
+const COPILOT_DISABLE_BUILTIN_MCPS: &str = "--disable-builtin-mcps";
 
 /// cursor-agent's credential-store selector (`AGENT_CLI_CREDENTIAL_STORE`:
 /// `file`, `memory`, else the platform default, the macOS Keychain or
@@ -1237,6 +1569,9 @@ fn wrap_in_relay(
     args.push("--".into());
     args.push(std_prepared.get_program().to_os_string());
     args.extend(std_prepared.get_args().map(std::ffi::OsStr::to_os_string));
+    if agent == AgentSoftware::Copilot {
+        args.push(COPILOT_DISABLE_BUILTIN_MCPS.into());
+    }
 
     let mut relay_command = tokio::process::Command::new(proxy_bin);
     relay_command.args(args);
@@ -1262,6 +1597,12 @@ fn wrap_in_relay(
     // set to the CA, so a bundle the operator exported cannot take its place.
     if agent == AgentSoftware::Grok {
         relay_command.env(GROK_EXTRA_CA_BUNDLE_ENV, &ca_copy);
+    }
+    // Goose (decision Q53) adds `GOOSE_CA_CERT_PATH` to its provider
+    // client's roots on every platform; its platform verifier ignores
+    // `SSL_CERT_FILE` on macOS.
+    if agent == AgentSoftware::Goose {
+        relay_command.env(GOOSE_CA_CERT_PATH_ENV, &ca_copy);
     }
     // A held login: no credential variable at all (Codex would prefer an
     // API key over the placeholder login), and the agent reads its
@@ -1314,6 +1655,11 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
     // around the proxy, and its credential store is the in-memory one, so it
     // neither reads the device's own Cursor login (file or macOS Keychain)
     // nor writes the placeholder token the proxy answers its exchange with.
+    // Gemini CLI (decision Q48): its endpoint, auth-type and home variables
+    // would take the session around the proxy or off its account.
+    if agent == AgentSoftware::Gemini {
+        overrides.extend(GEMINI_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+    }
     if agent == AgentSoftware::CursorCli {
         overrides.extend(CURSOR_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
         overrides.push((
@@ -1325,6 +1671,41 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
         for var in role.vars {
             overrides.push((var, Some(PROXY_PLACEHOLDER_API_KEY)));
         }
+    }
+    match agent {
+        // Goose (decision Q53): every served provider's key variable holds
+        // the placeholder (the account's provider, `GOOSE_PROVIDER`, picks
+        // one), every provider host variable its default, so a host or key
+        // of the device's Goose configuration cannot take the session
+        // around the proxy, and Goose keeps its secrets out of the OS
+        // keyring, which holds the device's own keys.
+        AgentSoftware::Goose => {
+            for provider in ah_credentials::endpoint_keys::GooseProvider::ALL {
+                overrides.push((provider.key_env(), Some(PROXY_PLACEHOLDER_API_KEY)));
+                let (host_env, default) = provider.host_env();
+                overrides.push((host_env, Some(default)));
+            }
+            overrides.extend(GOOSE_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+            overrides.push((GOOSE_DISABLE_KEYRING_ENV, Some("1")));
+        }
+        // Qwen Code (decision Q54): its OAuth switch and DashScope proxy
+        // variable would take the session off the account's endpoint.
+        AgentSoftware::Qwen => {
+            overrides.extend(QWEN_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+        }
+        // Copilot CLI (decision Q55): only the placeholder token, which
+        // Copilot sends to `api.githubcopilot.com` without contacting
+        // `api.github.com`; its other token, host and provider variables
+        // are removed (they come after the role placeholders above, so they
+        // win).
+        AgentSoftware::Copilot => {
+            overrides.extend(COPILOT_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+            overrides.push((
+                ah_credentials::copilot_login::TOKEN_ENV,
+                Some(ah_credentials::copilot_login::PLACEHOLDER_TOKEN),
+            ));
+        }
+        _ => {}
     }
     overrides.push((RECORD_LLM_PROXY_ENV, None));
     overrides.push(("AH_REQUEST_CAPTURE_ACTIVE", Some("1")));
@@ -1405,6 +1786,17 @@ mod tests {
             resolve_with(Some(&config), None, AgentSoftware::CursorCli).expect("cursor-cli"),
             Resolution::Remote(_)
         ));
+        // Decision Q56: the Antigravity GUI is refused alike, naming why and
+        // what to use instead; agy (the CLI) is served.
+        let gui = resolve_with(Some(&config), None, AgentSoftware::Antigravity)
+            .expect_err("the Antigravity GUI is refused")
+            .to_string();
+        assert!(
+            gui.contains("running Antigravity application")
+                && gui.contains("`agy`")
+                && gui.contains("direct-agents"),
+            "{gui}"
+        );
     }
 
     /// Decision Q31: a listed agent is not routed, so even the agents remote
@@ -1548,6 +1940,27 @@ mod tests {
         }
     }
 
+    /// Decision Q48: a Gemini CLI launch removes its endpoint, auth-type and
+    /// home variables, and a Google-login placeholder routes the Google
+    /// hosts for its session like agy's.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn gemini_launches_drop_their_routing_variables_and_route_the_google_hosts() {
+        let overrides = agent_environment_overrides(AgentSoftware::Gemini);
+        for name in GEMINI_REMOTE_ROUTING_REMOVALS {
+            assert!(overrides.contains(&(*name, None)), "{name} is removed");
+        }
+        assert!(overrides.contains(&("GEMINI_API_KEY", Some(PROXY_PLACEHOLDER_API_KEY))));
+        assert!(
+            !agent_environment_overrides(AgentSoftware::Codex)
+                .iter()
+                .any(|(name, _)| *name == "GOOGLE_GEMINI_BASE_URL")
+        );
+        let mut hosts = session_scoped_hosts(Some(&PlaceholderDescriptor::gemini_google()));
+        hosts.sort_unstable();
+        assert_eq!(hosts, vec!["oauth2.googleapis.com", "www.googleapis.com"]);
+    }
+
     /// Decision Q32: only an agy Google placeholder makes the relay forward
     /// Google's token endpoint and identity host; every other session
     /// tunnels them from the device.
@@ -1676,6 +2089,166 @@ mod tests {
         );
     }
 
+    /// G9 (decisions Q53-Q55): a remote Goose launch carries the placeholder
+    /// in every served provider's key variable and the default host in
+    /// every host variable, keeps Goose off the OS keyring; a Qwen Code
+    /// launch drops its OAuth and DashScope overrides; a Copilot launch runs
+    /// on the `openshell:resolve:env:` placeholder only, every other token
+    /// and host variable removed after the role placeholders.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn g9_environment_overrides_point_each_agent_at_the_proxy() {
+        let last = |overrides: &[(&'static str, Option<&'static str>)], name: &str| {
+            overrides.iter().rev().find(|(n, _)| *n == name).map(|(_, v)| *v)
+        };
+        let goose = agent_environment_overrides(AgentSoftware::Goose);
+        for provider in ah_credentials::endpoint_keys::GooseProvider::ALL {
+            assert_eq!(
+                last(&goose, provider.key_env()),
+                Some(Some(PROXY_PLACEHOLDER_API_KEY)),
+                "{provider:?}"
+            );
+            let (host_env, default) = provider.host_env();
+            assert_eq!(last(&goose, host_env), Some(Some(default)), "{host_env}");
+        }
+        for name in ["OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_BASE_PATH"] {
+            assert_eq!(last(&goose, name), Some(None), "{name}");
+        }
+        assert_eq!(last(&goose, "GOOSE_DISABLE_KEYRING"), Some(Some("1")));
+        // Every other agent's credential is still removed.
+        assert_eq!(last(&goose, "GH_TOKEN"), Some(None));
+
+        let qwen = agent_environment_overrides(AgentSoftware::Qwen);
+        assert_eq!(last(&qwen, "QWEN_OAUTH"), Some(None));
+        assert_eq!(last(&qwen, "DASHSCOPE_PROXY_BASE_URL"), Some(None));
+        assert_eq!(
+            last(&qwen, "OPENAI_API_KEY"),
+            Some(Some(PROXY_PLACEHOLDER_API_KEY))
+        );
+
+        let copilot = agent_environment_overrides(AgentSoftware::Copilot);
+        assert_eq!(
+            last(&copilot, "COPILOT_GITHUB_TOKEN"),
+            Some(Some(ah_credentials::copilot_login::PLACEHOLDER_TOKEN))
+        );
+        for name in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "COPILOT_PROVIDER_API_KEY",
+            "COPILOT_PROVIDER_BASE_URL",
+            "COPILOT_API_URL",
+            "GH_HOST",
+            "COPILOT_GH_HOST",
+            "GITHUB_ASKPASS",
+            "GITHUB_MCP_URL_OVERRIDE",
+        ] {
+            assert_eq!(
+                last(&copilot, name),
+                Some(None),
+                "{name} is removed for Copilot"
+            );
+        }
+        // Only the agent's own launch carries its overrides.
+        assert!(
+            last(
+                &agent_environment_overrides(AgentSoftware::Codex),
+                "GOOSE_DISABLE_KEYRING"
+            )
+            .is_none()
+        );
+    }
+
+    /// G9 (decisions Q53, Q54): the descriptor points the adapter at the
+    /// account's provider or endpoint; an explicit `--model` wins over the
+    /// account's, which wins over Agent Harbor's default for the provider.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn endpoint_key_descriptors_configure_the_adapter() {
+        let base = || AgentLaunchConfig::new(std::env::temp_dir());
+        let goose = PlaceholderDescriptor::GooseKey {
+            provider: "anthropic".into(),
+            model: Some("claude-sonnet-4-5".into()),
+        };
+        let config = descriptor_config(AgentSoftware::Goose, base(), Some(&goose));
+        assert_eq!(config.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(
+            config
+                .env_vars
+                .iter()
+                .any(|(name, value)| name == "GOOSE_PROVIDER" && value == "anthropic")
+        );
+        let chosen = descriptor_config(
+            AgentSoftware::Goose,
+            base().model("claude-opus-4-1"),
+            Some(&goose),
+        );
+        assert_eq!(chosen.model.as_deref(), Some("claude-opus-4-1"));
+        let bare = PlaceholderDescriptor::GooseKey {
+            provider: "xai".into(),
+            model: None,
+        };
+        assert_eq!(
+            descriptor_config(AgentSoftware::Goose, base(), Some(&bare)).model,
+            Some(ah_domain_types::model_defaults::provider_model("xai"))
+        );
+
+        let qwen = PlaceholderDescriptor::QwenKey {
+            base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into(),
+            model: Some("qwen3-coder-plus".into()),
+        };
+        let config = descriptor_config(AgentSoftware::Qwen, base(), Some(&qwen));
+        assert_eq!(
+            config.api_server.as_deref(),
+            Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+        );
+        assert_eq!(config.model.as_deref(), Some("qwen3-coder-plus"));
+        // No descriptor, or a login's: unchanged.
+        let untouched = descriptor_config(
+            AgentSoftware::Copilot,
+            base(),
+            Some(&PlaceholderDescriptor::Copilot {}),
+        );
+        assert!(untouched.api_server.is_none() && untouched.model.is_none());
+        for descriptor in [&goose, &qwen, &PlaceholderDescriptor::Copilot {}] {
+            assert!(!writes_login_placeholder(descriptor));
+        }
+        assert!(writes_login_placeholder(
+            &PlaceholderDescriptor::gemini_google()
+        ));
+
+        // Decision Q57: a Goose session on a held ChatGPT or SuperGrok login
+        // runs Goose's `chatgpt_codex` or `xai_oauth` provider; the same
+        // descriptor leaves another agent's configuration alone.
+        let chatgpt = PlaceholderDescriptor::CodexChatgpt {
+            account_id: None,
+            plan_type: None,
+        };
+        let config = descriptor_config(AgentSoftware::Goose, base(), Some(&chatgpt));
+        assert!(
+            config
+                .env_vars
+                .iter()
+                .any(|(name, value)| name == "GOOSE_PROVIDER" && value == "chatgpt_codex")
+        );
+        assert_eq!(
+            config.model,
+            Some(ah_domain_types::model_defaults::provider_model("openai"))
+        );
+        let grok = PlaceholderDescriptor::GrokOidc {
+            issuer: "https://auth.x.ai".into(),
+            client_id: "client".into(),
+        };
+        assert!(
+            descriptor_config(AgentSoftware::Goose, base(), Some(&grok))
+                .env_vars
+                .iter()
+                .any(|(name, value)| name == "GOOSE_PROVIDER" && value == "xai_oauth")
+        );
+        let codex = descriptor_config(AgentSoftware::Codex, base(), Some(&chatgpt));
+        assert!(codex.env_vars.is_empty() && codex.model.is_none());
+        assert!(writes_login_placeholder(&chatgpt));
+    }
+
     /// Decision Q45: cursor-agent's session configuration directory forces
     /// the HTTP/1.1 agent transport over the agent's own configuration,
     /// keeps its other settings, links its other entries (never its file
@@ -1756,13 +2329,22 @@ mod tests {
     #[serial_test::parallel(env)]
     fn linux_sandbox_route_admits_only_the_proxy() {
         use ah_config_types::llm_proxy::LlmProxyUrl;
-        let remote = LlmProxyUrl::parse("https://proxy.example.com:18443").expect("url");
+        let gateway_route = LinuxSandboxRoute {
+            egress_hosts: vec!["10.0.2.2".to_string()],
+            host_loopback_ports: vec![18443],
+            dial: Some("10.0.2.2:18443".parse().expect("addr")),
+            egress_port_restrictions: Vec::new(),
+        };
+        // An address is reached at that address, for the proxy's port only;
+        // nothing is resolved.
+        let literal = LlmProxyUrl::parse("https://192.0.2.10:18443").expect("url");
         assert_eq!(
-            linux_sandbox_route_for(&remote),
+            linux_sandbox_route_for(&literal, &[]).expect("route"),
             LinuxSandboxRoute {
-                egress_hosts: vec!["proxy.example.com".to_string()],
+                egress_hosts: vec!["192.0.2.10".to_string()],
                 host_loopback_ports: Vec::new(),
                 dial: None,
+                egress_port_restrictions: vec!["192.0.2.10:18443".parse().expect("addr")],
             }
         );
         for local in [
@@ -1772,15 +2354,95 @@ mod tests {
         ] {
             let url = LlmProxyUrl::parse(local).expect("url");
             assert_eq!(
-                linux_sandbox_route_for(&url),
-                LinuxSandboxRoute {
-                    egress_hosts: vec!["10.0.2.2".to_string()],
-                    host_loopback_ports: vec![18443],
-                    dial: Some("10.0.2.2:18443".parse().expect("addr")),
-                },
+                linux_sandbox_route_for(&url, &[]).expect("route"),
+                gateway_route,
                 "{local}"
             );
         }
+        // The slirp uplink carries IPv4 only: an IPv6 proxy has no route, and
+        // the launch says so instead of the relay answering `502`.
+        let v6 = LlmProxyUrl::parse("https://[2001:db8::10]:18443").expect("url");
+        let error = linux_sandbox_route_for(&v6, &[]).expect_err("IPv6 has no route");
+        assert!(error.to_string().contains("IPv4 only"), "{error:#}");
+    }
+
+    /// Decision Q93: a proxy named by a host name is dialled at the address
+    /// this host resolved the name to, and the allowlist admits that address
+    /// for the proxy's port only (with the name, which keeps the sandbox on
+    /// its filtering resolver); before Q93 the route named only the host,
+    /// which the sandboxed relay had to resolve itself and could not reach
+    /// (FC8).
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn linux_sandbox_route_dials_the_address_this_host_resolved() {
+        use ah_config_types::llm_proxy::LlmProxyUrl;
+        use std::net::IpAddr;
+        let url = LlmProxyUrl::parse("https://proxy-host.test:18443").expect("url");
+        let v4: IpAddr = "192.0.2.10".parse().expect("ip");
+        let other_v4: IpAddr = "198.51.100.7".parse().expect("ip");
+        let v6: IpAddr = "2001:db8::10".parse().expect("ip");
+        let expected = LinuxSandboxRoute {
+            egress_hosts: vec!["192.0.2.10".to_string(), "proxy-host.test".to_string()],
+            host_loopback_ports: Vec::new(),
+            dial: Some("192.0.2.10:18443".parse().expect("addr")),
+            egress_port_restrictions: vec!["192.0.2.10:18443".parse().expect("addr")],
+        };
+        assert_eq!(
+            linux_sandbox_route_for(&url, &[v4]).expect("route"),
+            expected
+        );
+        // One address only, the first IPv4 one the resolver listed, wherever
+        // it listed it: the allowlist never widens to every address of the
+        // name.
+        assert_eq!(
+            linux_sandbox_route_for(&url, &[v6, v4, other_v4]).expect("route"),
+            expected
+        );
+        // IPv6 addresses only: no route through the IPv4-only uplink.
+        let error = linux_sandbox_route_for(&url, &[v6]).expect_err("IPv6 only");
+        assert!(
+            error.to_string().contains("proxy-host.test")
+                && error.to_string().contains("IPv4 only"),
+            "{error:#}"
+        );
+        // A name this host resolves to its own loopback is the gateway route.
+        let gateway_route = LinuxSandboxRoute {
+            egress_hosts: vec!["10.0.2.2".to_string()],
+            host_loopback_ports: vec![18443],
+            dial: Some("10.0.2.2:18443".parse().expect("addr")),
+            egress_port_restrictions: Vec::new(),
+        };
+        for loopback in [
+            vec!["127.0.0.1".parse().expect("ip")],
+            vec![v6, "127.0.0.1".parse().expect("ip")],
+            vec!["::1".parse().expect("ip")],
+        ] {
+            assert_eq!(
+                linux_sandbox_route_for(&url, &loopback).expect("route"),
+                gateway_route,
+                "{loopback:?}"
+            );
+        }
+        // An unresolved name has no route: never the bare name, which the
+        // sandboxed relay could not reach.
+        let error = linux_sandbox_route_for(&url, &[]).expect_err("unresolved");
+        assert!(error.to_string().contains("proxy-host.test"), "{error:#}");
+    }
+
+    /// Decision Q93, macOS: a sandboxed remote launch without
+    /// `--allow-network` is refused naming both ways out; with either, it is
+    /// not.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn macos_seatbelt_refuses_only_a_sandboxed_launch_without_network() {
+        let refusal = macos_seatbelt_refusal(true, false).expect("refused");
+        assert!(
+            refusal.contains("--allow-network") && refusal.contains("--no-sandbox"),
+            "{refusal}"
+        );
+        assert_eq!(macos_seatbelt_refusal(true, true), None);
+        assert_eq!(macos_seatbelt_refusal(false, false), None);
     }
 
     /// RLP-AREQ6 and decision Q34: the capture-session request carries the

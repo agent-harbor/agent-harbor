@@ -1154,7 +1154,7 @@ fn test_real_browser_backend_repairs_offscreen_and_refuses_headless() {
     // headless: refused after launch, the browser closed.
     let wrapper_dir = tempfile::tempdir().expect("wrapper dir");
     let wrapper = wrapper_dir.path().join("google-chrome");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &wrapper,
         format!(
             "#!/bin/sh\nexec '{}' \"$@\" --headless=new\n",
@@ -1162,11 +1162,6 @@ fn test_real_browser_backend_repairs_offscreen_and_refuses_headless() {
         ),
     )
     .expect("write the wrapper");
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod the wrapper");
-    }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut paths = vec![wrapper_dir.path().to_path_buf()];
     paths.extend(std::env::split_paths(&path));

@@ -20,6 +20,11 @@
 //!   (stores the new values and reopens a finalized recording) or `reimport`
 //!   (truncates the recording, see [`complete_reimport`]). A lower
 //!   `converter_version` is refused with `409` and changes nothing.
+//! * **Recording generation.** Every response names the recording
+//!   generation the upload must carry; a re-import raises it together with
+//!   the truncation, and an append together with the grown values, both
+//!   under the session's events lock, so the recording routes refuse a
+//!   superseded upload ([`crate::handlers::recording`]).
 //! * **Identity.** With a `session_import` token
 //!   ([`crate::recording_upload_auth`]) the origin node is the token's
 //!   executor and the owner its SVID's owner. On a single-user server an API
@@ -34,6 +39,7 @@
 //!   are resolved to `parent_session_ids` / `continues_from` whichever end
 //!   registers first ([`ah_local_db::ImportedSessions::resolve_links`]).
 
+use crate::ahr_events::SessionEventsGuard;
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
@@ -529,7 +535,16 @@ async fn reregister(
                 native_sha256: REIMPORT_PENDING_SHA256,
                 ..expected
             };
-            store_native_state(state, org_id, &row.session_id, expected, pending, None).await?;
+            store_native_state(
+                state,
+                org_id,
+                &row.session_id,
+                expected,
+                pending,
+                None,
+                AdvanceGeneration::No,
+            )
+            .await?;
             complete_reimport(
                 state,
                 org_id,
@@ -546,27 +561,40 @@ async fn reregister(
             // next registration appends again. The other order could leave
             // the new values with a recording still finalized, which no
             // later registration would reopen.
+            //
+            // Both run under the session's events lock, and the store
+            // raises the recording generation: a finalize of the earlier
+            // upload still in flight either completes before the reopen
+            // (which undoes it) or waits and is refused, instead of marking
+            // the reopened recording final again with the grown values
+            // already stored, which would refuse the new frames and leave no
+            // registration that reopens it (Fleet-Session-Archive.md §3,
+            // "Recording generation").
+            let events_guard = lock_session_events(state, &row.session_id).await?;
             RecordingsIndexStore::new(state.db.pool())
                 .reopen(&row.session_id)
                 .await
                 .map_err(internal)?;
-            store_native_state(
+            let stored = store_native_state(
                 state,
                 org_id,
                 &row.session_id,
                 expected,
                 new,
                 Some(provenance(request)),
+                AdvanceGeneration::Yes,
             )
-            .await?
+            .await?;
+            drop(events_guard);
+            stored
         }
     };
     response(state, &refreshed, action).await
 }
 
 /// The second half of a re-import claimed with [`REIMPORT_PENDING_SHA256`]:
-/// truncate the recording and store the new native-file values, in one
-/// signed tenant transaction.
+/// truncate the recording, move it to the next recording generation and store
+/// the new native-file values, in one signed tenant transaction.
 ///
 /// The transaction's first statement is the compare-and-set from the
 /// placeholder to the new values. It takes the row's write lock and proves
@@ -577,8 +605,17 @@ async fn reregister(
 /// a registration whose claim was superseded could empty a recording that the
 /// winner's client is already uploading. The recording is then emptied while
 /// the lock is held, so no registration stores values meanwhile. A crash
-/// before the commit rolls the values and the index reset back to the
-/// placeholder, and the next registration re-imports again.
+/// before the commit rolls the values, the generation and the index reset
+/// back to the placeholder, and the next registration re-imports again.
+///
+/// The session's events lock is taken before the transaction and released
+/// after its commit. The recording routes of an imported session hold the
+/// same lock from their generation check to their high-water-mark update
+/// (`handlers::recording`), so an append either completes before the
+/// truncation (and its frames are removed with the old recording) or starts
+/// after the commit and sees the new generation, which refuses it unless it
+/// names that generation. Both take the lock before any database lock, so
+/// the two cannot deadlock.
 async fn complete_reimport(
     state: &AppState,
     org_id: &str,
@@ -587,6 +624,7 @@ async fn complete_reimport(
     new: NativeFileState<'_>,
     provenance: ImportProvenanceFields<'_>,
 ) -> Result<ImportedSessionRecord, Response> {
+    let events_guard = lock_session_events(state, session_id).await?;
     let mut tx = state.db.begin_tenant_tx(org_id).await.map_err(internal)?;
     let claimed = ImportedSessions::update_native_state(
         tx.as_mut(),
@@ -605,7 +643,12 @@ async fn complete_reimport(
         )
         .into_response());
     }
-    remove_recording_events(state, session_id).map_err(IntoResponse::into_response)?;
+    ImportedSessions::advance_recording_generation(tx.as_mut(), org_id, session_id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| internal_message("the imported session vanished in its own transaction"))?;
+    remove_recording_events(state, events_guard.as_ref(), session_id)
+        .map_err(IntoResponse::into_response)?;
     RecordingsIndexStore::truncate_on(tx.as_mut(), session_id)
         .await
         .map_err(internal)?;
@@ -617,13 +660,44 @@ async fn complete_reimport(
         .await
         .map_err(internal)?;
     tx.commit().await.map_err(|e| internal(e.into()))?;
+    // Released only now: an append waiting for the lock sees the committed
+    // generation.
+    drop(events_guard);
     Ok(refreshed)
 }
 
+/// Take the session's events lock (`AhrEventWriterRegistry::lock_session`)
+/// for a registration step that must not interleave with the recording
+/// routes; `None` on a server without an event writer, which accepts no
+/// append, so nothing races the step there. Taken before any database lock.
+async fn lock_session_events(
+    state: &AppState,
+    session_id: &str,
+) -> Result<Option<SessionEventsGuard>, Response> {
+    let Some(registry) = state.ahr_event_writers.as_ref() else {
+        return Ok(None);
+    };
+    registry.lock_session(session_id).await.map(Some).map_err(|error| {
+        warn!(session_id = %session_id, error = %error, "registration: locking the recording failed");
+        ServerError::Internal(format!("locking the recording failed: {error}")).into_response()
+    })
+}
+
+/// Whether [`store_native_state`] also raises the recording generation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdvanceGeneration {
+    /// The re-import's claim: the generation moves with the truncation, in
+    /// [`complete_reimport`].
+    No,
+    /// An append: the earlier upload's requests are superseded.
+    Yes,
+}
+
 /// Compare-and-set the native-file values of an imported session, refreshing
-/// its provenance and resolving its links when `provenance` is given, and
-/// return the stored row. `409` when another registration changed the values
-/// first.
+/// its provenance and resolving its links when `provenance` is given, raising
+/// its recording generation in the same transaction when `advance` says so,
+/// and return the stored row. `409` when another registration changed the
+/// values first.
 async fn store_native_state(
     state: &AppState,
     org_id: &str,
@@ -631,6 +705,7 @@ async fn store_native_state(
     expected: NativeFileState<'_>,
     new: NativeFileState<'_>,
     provenance: Option<ImportProvenanceFields<'_>>,
+    advance: AdvanceGeneration,
 ) -> Result<ImportedSessionRecord, Response> {
     let mut tx = state.db.begin_tenant_tx(org_id).await.map_err(internal)?;
     let updated = ImportedSessions::update_native_state(
@@ -649,6 +724,14 @@ async fn store_native_state(
         )
         .into_response());
     }
+    if advance == AdvanceGeneration::Yes {
+        ImportedSessions::advance_recording_generation(tx.as_mut(), org_id, session_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| {
+                internal_message("the imported session vanished in its own transaction")
+            })?;
+    }
     let refreshed = ImportedSessions::get(tx.as_mut(), org_id, session_id)
         .await
         .map_err(internal)?
@@ -664,10 +747,16 @@ async fn store_native_state(
 
 /// Remove an imported session's `events.ahr` and drop its cached writer, for
 /// a full re-upload ([`complete_reimport`], which resets the index row in
-/// the same transaction). A missing file is not an error.
-fn remove_recording_events(state: &AppState, session_id: &str) -> Result<(), ServerError> {
-    match state.ahr_event_writers.as_ref() {
-        Some(registry) => registry.truncate_session(session_id),
+/// the same transaction), under the session's events lock `guard` when the
+/// server has an event writer. A server without one accepts no append, so
+/// nothing races the removal there. A missing file is not an error.
+fn remove_recording_events(
+    state: &AppState,
+    guard: Option<&SessionEventsGuard>,
+    session_id: &str,
+) -> Result<(), ServerError> {
+    match guard {
+        Some(guard) => guard.truncate(),
         None => match state.config.recordings_dir.as_ref() {
             Some(dir) => {
                 let path = crate::ahr_events::events_ahr_path(dir, session_id);
@@ -681,10 +770,12 @@ fn remove_recording_events(state: &AppState, session_id: &str) -> Result<(), Ser
             None => Ok(()),
         },
     }
-    .map_err(|error| {
-        warn!(session_id = %session_id, error = %error, "re-import: truncating the recording failed");
-        ServerError::Internal(format!("truncating the recording failed: {error}"))
-    })
+    .map_err(|error| truncation_failed(session_id, error))
+}
+
+fn truncation_failed(session_id: &str, error: anyhow::Error) -> ServerError {
+    warn!(session_id = %session_id, error = %error, "re-import: truncating the recording failed");
+    ServerError::Internal(format!("truncating the recording failed: {error}"))
 }
 
 async fn response(
@@ -706,6 +797,7 @@ async fn response(
         native_len: u64::try_from(row.native_len).unwrap_or_default(),
         native_sha256: row.native_sha256.clone(),
         origin_node: row.origin_node.clone(),
+        recording_generation: u64::try_from(row.recording_generation).unwrap_or_default(),
     })
 }
 
@@ -746,6 +838,7 @@ mod tests {
     /// Every row of Fleet-Session-Archive.md §3's action table, plus the
     /// converter-version and prefix-stability rules.
     #[test]
+    #[serial_test::parallel(env)]
     fn decide_follows_the_native_file_check_table() {
         let stored = Stored {
             converter_version: 2,
@@ -771,6 +864,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validation_refuses_malformed_registrations() {
         let ok = request(1, 10, None, true);
         assert!(validate_request(&ok).is_ok());

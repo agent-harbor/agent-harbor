@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Per-session prompt snapshots (`session_prompt_snapshots`, migration
-//! `20261025000100_session_prompt_snapshots`; `specs/Enabled-Practices.md`
+//! `20261027000100_session_prompt_snapshots`; `specs/Enabled-Practices.md`
 //! § "Prompt assembly").
 //!
 //! The store holds the JSON document the prompt assembly produced for a

@@ -1,0 +1,1626 @@
+[
+  {
+    "profile": "P11",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P12",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P13",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P14",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P16",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P17",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P17",
+    "probe": "gemini2",
+    "pass": 2,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/",
+      "wizKeys": 136,
+      "longDigitKeys": [
+        {
+          "k": "FdrFJe",
+          "cls": "digits18",
+          "h": "4b18bef292ad"
+        },
+        {
+          "k": "S06Grb",
+          "cls": "digits21",
+          "h": "54922769eb03"
+        },
+        {
+          "k": "W3Yyqf",
+          "cls": "digits21",
+          "h": "54922769eb03"
+        },
+        {
+          "k": "qDCSke",
+          "cls": "digits21",
+          "h": "54922769eb03"
+        }
+      ],
+      "S06Grb": {
+        "cls": "digits21",
+        "h": "54922769eb03"
+      },
+      "oPEP7c": {
+        "cls": "email:gmail",
+        "group": "EF"
+      },
+      "qDCSke": {
+        "cls": "digits21",
+        "h": "54922769eb03"
+      },
+      "loginLabelEmail": {
+        "cls": "email:gmail",
+        "group": "EF"
+      },
+      "hasSNlM0e": true
+    }
+  },
+  {
+    "profile": "P17",
+    "probe": "gemini",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/",
+      "wizKeys": 136,
+      "longDigitKeys": [
+        {
+          "k": "FdrFJe",
+          "cls": "digits19",
+          "h": "1fb567b20f31"
+        },
+        {
+          "k": "S06Grb",
+          "cls": "digits21",
+          "h": "58f6fdf5cdce"
+        },
+        {
+          "k": "W3Yyqf",
+          "cls": "digits21",
+          "h": "58f6fdf5cdce"
+        },
+        {
+          "k": "qDCSke",
+          "cls": "digits21",
+          "h": "58f6fdf5cdce"
+        }
+      ],
+      "S06Grb": {
+        "cls": "digits21",
+        "h": "58f6fdf5cdce"
+      },
+      "oPEP7c": {
+        "cls": "email:gmail",
+        "group": "EF"
+      },
+      "qDCSke": {
+        "cls": "digits21",
+        "h": "58f6fdf5cdce"
+      },
+      "loginLabelEmail": {
+        "cls": "email:gmail",
+        "group": "EF"
+      },
+      "hasSNlM0e": true
+    }
+  },
+  {
+    "profile": "P17",
+    "probe": "gemini-u1",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/u/0/",
+      "wizKeys": 136,
+      "longDigitKeys": [
+        {
+          "k": "FdrFJe",
+          "cls": "digits19",
+          "h": "72f0825dac6a"
+        },
+        {
+          "k": "S06Grb",
+          "cls": "digits21",
+          "h": "58f6fdf5cdce"
+        },
+        {
+          "k": "W3Yyqf",
+          "cls": "digits21",
+          "h": "58f6fdf5cdce"
+        },
+        {
+          "k": "qDCSke",
+          "cls": "digits21",
+          "h": "58f6fdf5cdce"
+        }
+      ],
+      "S06Grb": {
+        "cls": "digits21",
+        "h": "58f6fdf5cdce"
+      },
+      "oPEP7c": {
+        "cls": "email:gmail",
+        "group": "EF"
+      },
+      "qDCSke": {
+        "cls": "digits21",
+        "h": "58f6fdf5cdce"
+      },
+      "loginLabelEmail": {
+        "cls": "email:gmail",
+        "group": "EF"
+      },
+      "hasSNlM0e": true
+    }
+  },
+  {
+    "profile": "P18",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P19",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": [
+        "tagged_id",
+        "uuid",
+        "email_address",
+        "full_name",
+        "display_name",
+        "memberships",
+        "workspace_memberships",
+        "invites",
+        "completed_verification_at",
+        "accepted_clickwrap_versions",
+        "settings",
+        "created_at",
+        "updated_at",
+        "is_verified",
+        "age_is_verified",
+        "is_anonymous",
+        "verified_phone_number_last4",
+        "never_accepted_legal_document_types",
+        "grove_locked_by_claude_science",
+        "onboarding_complete"
+      ],
+      "accountUuid": {
+        "cls": "uuid",
+        "h": "6c974be07ca7"
+      },
+      "email": {
+        "cls": "email:public",
+        "group": "EG"
+      },
+      "memberships": [
+        {
+          "org": "4520a6ca4635",
+          "orgCls": "uuid",
+          "orgEqualsAccount": false,
+          "role": "admin",
+          "raven": null,
+          "billing": "none",
+          "caps": "chat"
+        }
+      ],
+      "orgsStatus": 200,
+      "orgs": [
+        {
+          "org": "4520a6ca4635",
+          "raven": null,
+          "billing": "none",
+          "caps": "chat",
+          "keys": 39
+        }
+      ],
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P1",
+    "probe": "chatgpt",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "chatgpt",
+      "sessionStatus": 200,
+      "sessionShape": {
+        "account": {
+          "id": "uuid",
+          "planType": "lit:pro",
+          "isDelinquent": "boolean",
+          "structure": "lit:personal",
+          "residencyRegion": "no-<10>",
+          "computeResidency": "no-<10>",
+          "K#27": "boolean",
+          "hasActiveNoPaymentTrial": "boolean",
+          "createdTime": "number",
+          "isUsageBasedSeatEnabled": "boolean",
+          "K#43": "boolean",
+          "hasFloraFeature": "boolean",
+          "K#25": "boolean"
+        },
+        "user": {
+          "id": "user-<24>",
+          "email": "email:gmail",
+          "idp": "str13",
+          "iat": "number",
+          "amr": [
+            "len4",
+            "str21"
+          ],
+          "acr": "str60",
+          "mfa": "boolean"
+        },
+        "error": "str23",
+        "topLevelKeys": [
+          "account",
+          "authProvider",
+          "error",
+          "expires",
+          "user"
+        ]
+      },
+      "userId": {
+        "cls": "user-<24>",
+        "h": "b5972b33af02"
+      },
+      "email": {
+        "cls": "email:gmail",
+        "group": "EA"
+      },
+      "sessionAccount": {
+        "id": "cefb6f4859e1",
+        "cls": "uuid",
+        "structure": "personal",
+        "plan": "pro"
+      },
+      "jwt": {
+        "claimKeys": [
+          "aud",
+          "client_id",
+          "https://api.openai.com/auth",
+          "https://api.openai.com/mfa",
+          "https://api.openai.com/profile",
+          "iss",
+          "pwd_auth_time",
+          "scp",
+          "session_id",
+          "sl",
+          "sub",
+          "iat",
+          "exp",
+          "jti",
+          "nbf"
+        ],
+        "authKeys": [
+          "amr",
+          "chatgpt_account_id",
+          "chatgpt_account_user_id",
+          "chatgpt_compute_residency",
+          "chatgpt_plan_type",
+          "chatgpt_user_id",
+          "user_id"
+        ],
+        "sub": {
+          "cls": "str35",
+          "h": "0848918c6b78"
+        },
+        "user_id": {
+          "cls": "user-<24>",
+          "h": "b5972b33af02"
+        },
+        "chatgpt_user_id": {
+          "cls": "user-<24>",
+          "h": "b5972b33af02"
+        },
+        "chatgpt_account_id": {
+          "cls": "uuid",
+          "h": "cefb6f4859e1"
+        },
+        "plan": "pro"
+      },
+      "meStatus": 401,
+      "checkStatus": 401,
+      "requests": 3,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P1",
+    "probe": "claude-diag",
+    "pass": 2,
+    "status": "ok",
+    "result": {
+      "provider": "claude-diag",
+      "bootKeys": [
+        "account",
+        "statsig",
+        "growthbook",
+        "intercom_account_hash",
+        "intercom_user_jwt",
+        "locale",
+        "system_prompts",
+        "feature_flags"
+      ],
+      "bootErr": "",
+      "bootAccount": false,
+      "orgsStatus": 403,
+      "orgsErr": "error/permission_error/account_session_invalid",
+      "cfMitigated": null,
+      "cookieNames": [
+        "anthropic-device-id",
+        "CH-prefers-color-scheme",
+        "__ssid",
+        "g_state",
+        "lastActiveOrg",
+        "__stripe_mid",
+        "artifact-app-viewer",
+        "sessionKeyLC",
+        "sessionKeyV3LC"
+      ]
+    }
+  },
+  {
+    "profile": "P1",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P1",
+    "probe": "gemini",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/app",
+      "wizKeys": 131,
+      "longDigitKeys": [],
+      "S06Grb": {
+        "cls": "str0",
+        "h": null
+      },
+      "oPEP7c": {
+        "cls": "undefined",
+        "group": null
+      },
+      "qDCSke": {
+        "cls": "undefined",
+        "h": null
+      },
+      "loginLabelEmail": {
+        "cls": "undefined",
+        "group": null
+      },
+      "hasSNlM0e": false
+    }
+  },
+  {
+    "profile": "P1",
+    "probe": "gemini-u1",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/app",
+      "wizKeys": 131,
+      "longDigitKeys": [],
+      "S06Grb": {
+        "cls": "str0",
+        "h": null
+      },
+      "oPEP7c": {
+        "cls": "undefined",
+        "group": null
+      },
+      "qDCSke": {
+        "cls": "undefined",
+        "h": null
+      },
+      "loginLabelEmail": {
+        "cls": "undefined",
+        "group": null
+      },
+      "hasSNlM0e": false
+    }
+  },
+  {
+    "profile": "P1",
+    "probe": "grok",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "grok",
+      "cookieXUserId": {
+        "cls": "uuid",
+        "h": "c083c6b77002"
+      },
+      "sessionStatus": 200,
+      "userId": {
+        "cls": "uuid",
+        "h": "c083c6b77002"
+      },
+      "email": {
+        "cls": "email:gmail",
+        "group": "EA"
+      },
+      "xUserId": {
+        "cls": "digits8",
+        "h": "4f7c3b28cf3b"
+      },
+      "googleEmailPresent": false,
+      "organizationId": {
+        "cls": "str0",
+        "h": null
+      },
+      "organizationKind": 0,
+      "organizationType": 0,
+      "signInMethod": 3,
+      "sessionIdDiffersFromUserId": true,
+      "cookieEqualsUserId": true,
+      "loginLabelHasEmail": null,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P21",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P22",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P24",
+    "probe": "chatgpt",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "chatgpt",
+      "sessionStatus": 200,
+      "sessionShape": {
+        "account": {
+          "id": "uuid",
+          "planType": "str6",
+          "isDelinquent": "boolean",
+          "structure": "lit:personal",
+          "residencyRegion": "no-<10>",
+          "computeResidency": "no-<10>",
+          "K#27": "boolean",
+          "hasActiveNoPaymentTrial": "boolean",
+          "createdTime": "number",
+          "isUsageBasedSeatEnabled": "boolean",
+          "K#43": "boolean",
+          "hasFloraFeature": "boolean",
+          "K#25": "boolean"
+        },
+        "user": {
+          "id": "user-<24>",
+          "email": "email:org",
+          "iat": "number",
+          "amr": [
+            "len3",
+            "str3"
+          ],
+          "acr": "str60",
+          "mfa": "boolean"
+        },
+        "error": null,
+        "topLevelKeys": [
+          "account",
+          "authProvider",
+          "expires",
+          "marketingEligibility",
+          "statsigContext",
+          "user"
+        ]
+      },
+      "userId": {
+        "cls": "user-<24>",
+        "h": "bd6a9557e18a"
+      },
+      "email": {
+        "cls": "email:org",
+        "group": "EB"
+      },
+      "sessionAccount": {
+        "id": "a8be9dd6c045",
+        "cls": "uuid",
+        "structure": "personal",
+        "plan": "promax"
+      },
+      "jwt": {
+        "claimKeys": [
+          "aud",
+          "client_id",
+          "https://api.openai.com/auth",
+          "https://api.openai.com/mfa",
+          "https://api.openai.com/profile",
+          "iss",
+          "pwd_auth_time",
+          "scp",
+          "session_id",
+          "sl",
+          "sub",
+          "iat",
+          "exp",
+          "jti",
+          "nbf"
+        ],
+        "authKeys": [
+          "amr",
+          "chatgpt_login_finalizer_auth_session_id",
+          "chatgpt_login_finalizer_invite_intent_bound",
+          "user_id",
+          "chatgpt_account_user_id",
+          "chatgpt_account_id",
+          "chatgpt_user_id",
+          "chatgpt_plan_type",
+          "chatgpt_data_residency",
+          "chatgpt_compute_residency"
+        ],
+        "sub": {
+          "cls": "str30",
+          "h": "6bbe18e64063"
+        },
+        "user_id": {
+          "cls": "user-<24>",
+          "h": "bd6a9557e18a"
+        },
+        "chatgpt_user_id": {
+          "cls": "user-<24>",
+          "h": "bd6a9557e18a"
+        },
+        "chatgpt_account_id": {
+          "cls": "uuid",
+          "h": "a8be9dd6c045"
+        },
+        "plan": "promax"
+      },
+      "meStatus": 200,
+      "me": {
+        "id": {
+          "cls": "user-<24>",
+          "h": "bd6a9557e18a"
+        },
+        "email": "EB",
+        "orgs": 0
+      },
+      "checkStatus": 200,
+      "accounts": [
+        {
+          "key": "a8be9dd6c045",
+          "accountId": "a8be9dd6c045",
+          "accountIdCls": "uuid",
+          "accountUserId": {
+            "cls": "str67",
+            "h": "82cff98001ad"
+          },
+          "structure": "personal",
+          "plan": "promax",
+          "role": "account-owner"
+        },
+        {
+          "key": "default",
+          "accountId": "a8be9dd6c045",
+          "accountIdCls": "uuid",
+          "accountUserId": {
+            "cls": "str67",
+            "h": "82cff98001ad"
+          },
+          "structure": "personal",
+          "plan": "promax",
+          "role": "account-owner"
+        }
+      ],
+      "accountOrdering": 1,
+      "requests": 3,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P24",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P24",
+    "probe": "gemini",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/app",
+      "wizKeys": 131,
+      "longDigitKeys": [
+        {
+          "k": "FdrFJe",
+          "cls": "digits19",
+          "h": "68462faec536"
+        }
+      ],
+      "S06Grb": {
+        "cls": "str0",
+        "h": null
+      },
+      "oPEP7c": {
+        "cls": "undefined",
+        "group": null
+      },
+      "qDCSke": {
+        "cls": "undefined",
+        "h": null
+      },
+      "loginLabelEmail": {
+        "cls": "undefined",
+        "group": null
+      },
+      "hasSNlM0e": false
+    }
+  },
+  {
+    "profile": "P24",
+    "probe": "gemini-u1",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/app",
+      "wizKeys": 131,
+      "longDigitKeys": [
+        {
+          "k": "FdrFJe",
+          "cls": "digits18",
+          "h": "66668c4f4d24"
+        }
+      ],
+      "S06Grb": {
+        "cls": "str0",
+        "h": null
+      },
+      "oPEP7c": {
+        "cls": "undefined",
+        "group": null
+      },
+      "qDCSke": {
+        "cls": "undefined",
+        "h": null
+      },
+      "loginLabelEmail": {
+        "cls": "undefined",
+        "group": null
+      },
+      "hasSNlM0e": false
+    }
+  },
+  {
+    "profile": "P2",
+    "probe": "chatgpt",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "chatgpt",
+      "sessionStatus": 200,
+      "sessionShape": {
+        "account": {
+          "id": "uuid",
+          "planType": "str6",
+          "isDelinquent": "boolean",
+          "structure": "lit:personal",
+          "residencyRegion": "no-<10>",
+          "computeResidency": "no-<10>",
+          "K#27": "boolean",
+          "hasActiveNoPaymentTrial": "boolean",
+          "createdTime": "number",
+          "isUsageBasedSeatEnabled": "boolean",
+          "K#43": "boolean",
+          "hasFloraFeature": "boolean",
+          "K#25": "boolean"
+        },
+        "user": {
+          "id": "user-<24>",
+          "email": "email:org",
+          "iat": "number",
+          "amr": [
+            "len3",
+            "str3"
+          ],
+          "acr": "str60",
+          "mfa": "boolean"
+        },
+        "error": null,
+        "topLevelKeys": [
+          "account",
+          "authProvider",
+          "expires",
+          "marketingEligibility",
+          "statsigContext",
+          "user"
+        ]
+      },
+      "userId": {
+        "cls": "user-<24>",
+        "h": "bd6a9557e18a"
+      },
+      "email": {
+        "cls": "email:org",
+        "group": "EB"
+      },
+      "sessionAccount": {
+        "id": "a8be9dd6c045",
+        "cls": "uuid",
+        "structure": "personal",
+        "plan": "promax"
+      },
+      "jwt": {
+        "claimKeys": [
+          "aud",
+          "client_id",
+          "https://api.openai.com/auth",
+          "https://api.openai.com/mfa",
+          "https://api.openai.com/profile",
+          "iss",
+          "pwd_auth_time",
+          "scp",
+          "session_id",
+          "sl",
+          "sub",
+          "iat",
+          "exp",
+          "jti",
+          "nbf"
+        ],
+        "authKeys": [
+          "amr",
+          "chatgpt_login_finalizer_auth_session_id",
+          "chatgpt_login_finalizer_invite_intent_bound",
+          "user_id",
+          "chatgpt_account_user_id",
+          "chatgpt_account_id",
+          "chatgpt_user_id",
+          "chatgpt_plan_type",
+          "chatgpt_data_residency",
+          "chatgpt_compute_residency"
+        ],
+        "sub": {
+          "cls": "str30",
+          "h": "6bbe18e64063"
+        },
+        "user_id": {
+          "cls": "user-<24>",
+          "h": "bd6a9557e18a"
+        },
+        "chatgpt_user_id": {
+          "cls": "user-<24>",
+          "h": "bd6a9557e18a"
+        },
+        "chatgpt_account_id": {
+          "cls": "uuid",
+          "h": "a8be9dd6c045"
+        },
+        "plan": "promax"
+      },
+      "meStatus": 200,
+      "me": {
+        "id": {
+          "cls": "user-<24>",
+          "h": "bd6a9557e18a"
+        },
+        "email": "EB",
+        "orgs": 0
+      },
+      "checkStatus": 200,
+      "accounts": [
+        {
+          "key": "a8be9dd6c045",
+          "accountId": "a8be9dd6c045",
+          "accountIdCls": "uuid",
+          "accountUserId": {
+            "cls": "str67",
+            "h": "82cff98001ad"
+          },
+          "structure": "personal",
+          "plan": "promax",
+          "role": "account-owner"
+        },
+        {
+          "key": "default",
+          "accountId": "a8be9dd6c045",
+          "accountIdCls": "uuid",
+          "accountUserId": {
+            "cls": "str67",
+            "h": "82cff98001ad"
+          },
+          "structure": "personal",
+          "plan": "promax",
+          "role": "account-owner"
+        }
+      ],
+      "accountOrdering": 1,
+      "requests": 4,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P2",
+    "probe": "claude-diag",
+    "pass": 2,
+    "status": "ok",
+    "result": {
+      "provider": "claude-diag",
+      "bootKeys": [
+        "account",
+        "statsig",
+        "growthbook",
+        "intercom_account_hash",
+        "intercom_user_jwt",
+        "locale",
+        "system_prompts",
+        "feature_flags"
+      ],
+      "bootErr": "",
+      "bootAccount": false,
+      "orgsStatus": 403,
+      "orgsErr": "error/permission_error/account_session_invalid",
+      "cfMitigated": null,
+      "cookieNames": [
+        "anthropic-device-id",
+        "CH-prefers-color-scheme",
+        "__ssid",
+        "g_state",
+        "lastActiveOrg",
+        "ajs_anonymous_id",
+        "artifact-app-viewer",
+        "__stripe_mid",
+        "sessionKeyLC",
+        "sessionKeyV3LC"
+      ]
+    }
+  },
+  {
+    "profile": "P2",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P2",
+    "probe": "gemini2",
+    "pass": 2,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/app",
+      "wizKeys": 131,
+      "longDigitKeys": [],
+      "S06Grb": {
+        "cls": "str0",
+        "h": null
+      },
+      "oPEP7c": {
+        "cls": "undefined",
+        "group": null
+      },
+      "qDCSke": {
+        "cls": "undefined",
+        "h": null
+      },
+      "loginLabelEmail": {
+        "cls": "undefined",
+        "group": null
+      },
+      "hasSNlM0e": false
+    }
+  },
+  {
+    "profile": "P3",
+    "probe": "chatgpt",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "chatgpt",
+      "sessionStatus": 200,
+      "sessionShape": {
+        "account": {
+          "id": "uuid",
+          "planType": "lit:team",
+          "isDelinquent": "boolean",
+          "structure": "lit:workspace",
+          "organizationId": "org-<24>",
+          "residencyRegion": "no-<10>",
+          "computeResidency": "no-<10>",
+          "K#27": "boolean",
+          "createdTime": "number",
+          "isUsageBasedSeatEnabled": "boolean",
+          "K#43": "boolean",
+          "hasFloraFeature": "boolean",
+          "K#25": "boolean"
+        },
+        "user": {
+          "id": "user-<24>",
+          "email": "email:org",
+          "iat": "number",
+          "amr": [
+            "len4",
+            "str21"
+          ],
+          "acr": "str60",
+          "mfa": "boolean"
+        },
+        "error": "str23",
+        "topLevelKeys": [
+          "account",
+          "authProvider",
+          "error",
+          "expires",
+          "user"
+        ]
+      },
+      "userId": {
+        "cls": "user-<24>",
+        "h": "7d2d1a0cf6cb"
+      },
+      "email": {
+        "cls": "email:org",
+        "group": "EC"
+      },
+      "sessionAccount": {
+        "id": "09fbdbf71935",
+        "cls": "uuid",
+        "structure": "workspace",
+        "plan": "team"
+      },
+      "jwt": {
+        "claimKeys": [
+          "aud",
+          "client_id",
+          "https://api.openai.com/auth",
+          "https://api.openai.com/mfa",
+          "https://api.openai.com/profile",
+          "iss",
+          "pwd_auth_time",
+          "scp",
+          "session_id",
+          "sl",
+          "sub",
+          "iat",
+          "exp",
+          "jti",
+          "nbf"
+        ],
+        "authKeys": [
+          "amr",
+          "chatgpt_login_finalizer_auth_session_id",
+          "chatgpt_login_finalizer_invite_intent_bound",
+          "user_id",
+          "chatgpt_account_user_id",
+          "chatgpt_account_id",
+          "chatgpt_user_id",
+          "chatgpt_plan_type",
+          "chatgpt_data_residency",
+          "chatgpt_compute_residency"
+        ],
+        "sub": {
+          "cls": "str35",
+          "h": "79ba0b17a361"
+        },
+        "user_id": {
+          "cls": "user-<24>",
+          "h": "7d2d1a0cf6cb"
+        },
+        "chatgpt_user_id": {
+          "cls": "user-<24>",
+          "h": "7d2d1a0cf6cb"
+        },
+        "chatgpt_account_id": {
+          "cls": "uuid",
+          "h": "09fbdbf71935"
+        },
+        "plan": "team"
+      },
+      "meStatus": 401,
+      "checkStatus": 403,
+      "requests": 3,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P3",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P3",
+    "probe": "gemini2",
+    "pass": 2,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/app",
+      "wizKeys": 131,
+      "longDigitKeys": [],
+      "S06Grb": {
+        "cls": "str0",
+        "h": null
+      },
+      "oPEP7c": {
+        "cls": "undefined",
+        "group": null
+      },
+      "qDCSke": {
+        "cls": "undefined",
+        "h": null
+      },
+      "loginLabelEmail": {
+        "cls": "undefined",
+        "group": null
+      },
+      "hasSNlM0e": false
+    }
+  },
+  {
+    "profile": "P3",
+    "probe": "grok",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "grok",
+      "cookieXUserId": {
+        "cls": "uuid",
+        "h": "cf1005d53c8d"
+      },
+      "sessionStatus": 200,
+      "userId": {
+        "cls": "uuid",
+        "h": "cf1005d53c8d"
+      },
+      "email": {
+        "cls": "email:org",
+        "group": "ED"
+      },
+      "xUserId": {
+        "cls": "digits19",
+        "h": "b1daa7c882ba"
+      },
+      "googleEmailPresent": false,
+      "organizationId": {
+        "cls": "str0",
+        "h": null
+      },
+      "organizationKind": 0,
+      "organizationType": 0,
+      "signInMethod": 3,
+      "sessionIdDiffersFromUserId": true,
+      "cookieEqualsUserId": true,
+      "loginLabelHasEmail": null,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P4",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P5",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P5",
+    "probe": "gemini2",
+    "pass": 2,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/app",
+      "wizKeys": 131,
+      "longDigitKeys": [],
+      "S06Grb": {
+        "cls": "str0",
+        "h": null
+      },
+      "oPEP7c": {
+        "cls": "undefined",
+        "group": null
+      },
+      "qDCSke": {
+        "cls": "undefined",
+        "h": null
+      },
+      "loginLabelEmail": {
+        "cls": "undefined",
+        "group": null
+      },
+      "hasSNlM0e": false
+    }
+  },
+  {
+    "profile": "P5",
+    "probe": "grok",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "grok",
+      "cookieXUserId": {
+        "cls": "uuid",
+        "h": "cf1005d53c8d"
+      },
+      "sessionStatus": 200,
+      "userId": {
+        "cls": "uuid",
+        "h": "cf1005d53c8d"
+      },
+      "email": {
+        "cls": "email:org",
+        "group": "ED"
+      },
+      "xUserId": {
+        "cls": "digits19",
+        "h": "b1daa7c882ba"
+      },
+      "googleEmailPresent": false,
+      "organizationId": {
+        "cls": "str0",
+        "h": null
+      },
+      "organizationKind": 0,
+      "organizationType": 0,
+      "signInMethod": 3,
+      "sessionIdDiffersFromUserId": true,
+      "cookieEqualsUserId": true,
+      "loginLabelHasEmail": null,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P6",
+    "probe": "chatgpt",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "chatgpt",
+      "sessionStatus": 200,
+      "sessionShape": {
+        "account": null,
+        "user": null,
+        "error": null,
+        "topLevelKeys": []
+      },
+      "userId": {
+        "cls": "undefined",
+        "h": null
+      },
+      "email": {
+        "cls": "undefined",
+        "group": null
+      },
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P6",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P6",
+    "probe": "gemini2",
+    "pass": 2,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/app",
+      "wizKeys": 131,
+      "longDigitKeys": [],
+      "S06Grb": {
+        "cls": "str0",
+        "h": null
+      },
+      "oPEP7c": {
+        "cls": "undefined",
+        "group": null
+      },
+      "qDCSke": {
+        "cls": "undefined",
+        "h": null
+      },
+      "loginLabelEmail": {
+        "cls": "undefined",
+        "group": null
+      },
+      "hasSNlM0e": false
+    }
+  },
+  {
+    "profile": "P7",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P9",
+    "probe": "chatgpt",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "chatgpt",
+      "sessionStatus": 200,
+      "sessionShape": {
+        "account": {
+          "id": "uuid",
+          "planType": "lit:team",
+          "isDelinquent": "boolean",
+          "structure": "lit:workspace",
+          "organizationId": "org-<24>",
+          "residencyRegion": "no-<10>",
+          "computeResidency": "no-<10>",
+          "K#27": "boolean",
+          "createdTime": "number",
+          "isUsageBasedSeatEnabled": "boolean",
+          "K#43": "boolean",
+          "hasFloraFeature": "boolean",
+          "K#25": "boolean"
+        },
+        "user": {
+          "id": "user-<24>",
+          "email": "email:custom",
+          "iat": "number",
+          "amr": [
+            "len4",
+            "str21"
+          ],
+          "acr": "str60",
+          "mfa": "boolean"
+        },
+        "error": null,
+        "topLevelKeys": [
+          "account",
+          "authProvider",
+          "expires",
+          "marketingEligibility",
+          "statsigContext",
+          "user"
+        ]
+      },
+      "userId": {
+        "cls": "user-<24>",
+        "h": "b2046718f8ea"
+      },
+      "email": {
+        "cls": "email:custom",
+        "group": "EE"
+      },
+      "sessionAccount": {
+        "id": "53ea754af010",
+        "cls": "uuid",
+        "structure": "workspace",
+        "plan": "team"
+      },
+      "jwt": {
+        "claimKeys": [
+          "aud",
+          "client_id",
+          "https://api.openai.com/auth",
+          "https://api.openai.com/mfa",
+          "https://api.openai.com/profile",
+          "iss",
+          "pwd_auth_time",
+          "scp",
+          "session_id",
+          "sl",
+          "sub",
+          "iat",
+          "exp",
+          "jti",
+          "nbf"
+        ],
+        "authKeys": [
+          "amr",
+          "chatgpt_login_finalizer_auth_session_id",
+          "chatgpt_login_finalizer_invite_intent_bound",
+          "user_id",
+          "chatgpt_account_user_id",
+          "chatgpt_account_id",
+          "chatgpt_user_id",
+          "chatgpt_plan_type",
+          "chatgpt_data_residency",
+          "chatgpt_compute_residency"
+        ],
+        "sub": {
+          "cls": "str35",
+          "h": "28cb8285268c"
+        },
+        "user_id": {
+          "cls": "user-<24>",
+          "h": "b2046718f8ea"
+        },
+        "chatgpt_user_id": {
+          "cls": "user-<24>",
+          "h": "b2046718f8ea"
+        },
+        "chatgpt_account_id": {
+          "cls": "uuid",
+          "h": "53ea754af010"
+        },
+        "plan": "team"
+      },
+      "meStatus": 402,
+      "me": {
+        "id": {
+          "cls": "undefined",
+          "h": null
+        },
+        "email": null,
+        "orgs": 0
+      },
+      "checkStatus": 200,
+      "accounts": [
+        {
+          "key": "53ea754af010",
+          "accountId": "53ea754af010",
+          "accountIdCls": "uuid",
+          "accountUserId": {
+            "cls": "str67",
+            "h": "264ee3788912"
+          },
+          "structure": "workspace",
+          "plan": "team",
+          "role": "account-owner"
+        },
+        {
+          "key": "default",
+          "accountId": "53ea754af010",
+          "accountIdCls": "uuid",
+          "accountUserId": {
+            "cls": "str67",
+            "h": "264ee3788912"
+          },
+          "structure": "workspace",
+          "plan": "team",
+          "role": "account-owner"
+        }
+      ],
+      "accountOrdering": 1,
+      "requests": 3,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P9",
+    "probe": "claude",
+    "pass": 1,
+    "status": "ok",
+    "result": {
+      "provider": "claude",
+      "docIsJson": true,
+      "accountShape": null,
+      "orgsStatus": 403,
+      "requests": 1,
+      "stop429": false
+    }
+  },
+  {
+    "profile": "P9",
+    "probe": "gemini2",
+    "pass": 2,
+    "status": "ok",
+    "result": {
+      "provider": "gemini",
+      "path": "/app",
+      "wizKeys": 131,
+      "longDigitKeys": [
+        {
+          "k": "FdrFJe",
+          "cls": "digits19",
+          "h": "923cb5a3e02e"
+        }
+      ],
+      "S06Grb": {
+        "cls": "str0",
+        "h": null
+      },
+      "oPEP7c": {
+        "cls": "undefined",
+        "group": null
+      },
+      "qDCSke": {
+        "cls": "undefined",
+        "h": null
+      },
+      "loginLabelEmail": {
+        "cls": "undefined",
+        "group": null
+      },
+      "hasSNlM0e": false
+    }
+  }
+]

@@ -181,6 +181,12 @@ jobs:
       - name: Verify release publisher least privilege
         run: just test-publish-release-workflow-contract
 
+      - name: Verify release builds check release-ref ancestry
+        run: just test-release-channel-ancestry-contract
+
+      - name: Verify the migration promotion gate
+        run: just test-migration-promotion-gate-contract
+
       - name: Verify executable Nix flake outputs
         id: flake_output_contract
         env:
@@ -468,8 +474,61 @@ jobs:
       #
       # 40, not 20: the guard needs 20 GiB free when a suite STARTS, and a
       # workspace build consumes tens of gibibytes while it runs.
+      #
+      # The incremental sweep alone cannot deliver that floor, and until this
+      # step started saying so, its failure to was invisible. Measured on the
+      # darwin leg of run 39466852231 (agent-harbor-001):
+      #
+      #   20:27:11  sweep: "28GiB free < 40GiB floor -- escalating"
+      #   20:27:15  reclaimed 4GiB over 239 paths -> 32GiB, floor NEVER met
+      #   20:28-44  Extras, SQLCipher, plugin-host, compilation: -13GiB
+      #   20:44:57  library-unit pre-flight: free=19GiB required=20GiB, exit 78
+      #
+      # The job spent 33 minutes and produced no test verdict, and because the
+      # floor was missed only in a log line swallowed by `|| true`, the leg
+      # read as "the darwin tests failed". It is the same shape as the `lint`
+      # timeout above: a required gate that never got to speak.
+      #
+      # `sweep-cargo-target` prunes ONLY `incremental/` -- deliberately, since
+      # staleness in `deps/` cannot be inferred from mtime -- and on a CI
+      # runner that is the small pool. `deps/` holds the bulk (a measured
+      # 239GB of a 289GB root) and only `sweep-cargo-deps` can reach it, via
+      # cargo-sweep's fingerprint graph rather than timestamps. Its default
+      # `--days 14` sits on the plateau its own header measures: the shortest
+      # window that still evicts nothing read in a fortnight.
+      #
+      # This step must not FAIL when the floor is still unmet. Between the
+      # suite's floor (20) and this one (40) a suite can still pass, so a hard
+      # failure here would turn a recoverable run red. It must not stay silent
+      # either -- that silence is the whole defect above.
       - name: Keep the Cargo target root above the suite's disk floor
-        run: just sweep-cargo-target --free-floor-gb=40 || true
+        run: |
+          floor=40
+          . scripts/lib/cargo-target-root.sh
+          root="$(ah_cargo_target_root "")"
+
+          # POSIX `df -P` field 4 is available 1K blocks, as the pre-flight in
+          # scripts/run-test-suite.sh reads it. Prints nothing when the root is
+          # absent or df cannot read it, which every caller below tolerates.
+          free_gib() {
+            df -Pk "$1" 2>/dev/null |
+              awk 'NR == 2 && $4 ~ /^[0-9]+$/ { printf "%d\n", $4 / 1048576 }'
+          }
+
+          just sweep-cargo-target --free-floor-gb="$floor" || true
+          free="$(free_gib "$root")"
+          echo "disk-floor-guard: ${free:-unknown}GiB free after the incremental sweep (floor ${floor}GiB)"
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "disk-floor-guard: below the floor -- escalating to the deps sweep"
+            just sweep-cargo-deps --apply || true
+            free="$(free_gib "$root")"
+            echo "disk-floor-guard: ${free:-unknown}GiB free after the deps sweep"
+          fi
+
+          if [ -n "$free" ] && [ "$free" -lt "$floor" ]; then
+            echo "::warning::Cargo target root is $free GiB free, still under the ${floor} GiB floor after both sweeps. A cargo-heavy suite in this job may refuse to start (AH_TEST_MIN_FREE_DISK_GB=20, exit 78); that reads as a test failure but is a full disk."
+          fi
 
       # Capability/update contracts are public-library integration tests, not
       # --lib tests. Run the complete hermetic package on both required Unix

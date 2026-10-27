@@ -554,6 +554,70 @@ test-group = 'production-nix-evaluation'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# The devshell tests that shell out to `nix eval`. Five of them were killed at
+# exactly 60s on the x86_64-linux leg of run 40068765958 -- four `ah-core`
+# members at consecutive scheduler indices (9673-9676, i.e. admitted together)
+# plus `ah-cli`'s `test_devshell_validation_with_flake` at 5576:
+#
+#   ah-core devshell::tests::test_devshell_names_empty_flake        60.052s
+#   ah-core devshell::tests::test_devshell_names_regex_parsing      60.014s
+#   ah-core devshell::tests::test_devshell_validation_success       60.043s
+#   ah-core devshell::tests::test_devshell_validation_failure       60.052s
+#   ah-cli  task::tests::test_devshell_validation_with_flake        60.017s
+#
+# The assertions are not what costs. On a 32-core x86_64 NixOS host inside the
+# dev shell the whole `ah-core` family runs in 1.177s, about 0.26s per test.
+# But that figure does NOT generalise to the runners, and it is a mistake to
+# size a budget from it: on the darwin leg of run 40068765958 the same two
+# tests took 39.892s and 52.680s and PASSED, inside the default 60s. So the
+# honest statement is narrower than "these tests are fast" -- it is "their
+# assertions are trivial, and their wall time is set by how long `nix` takes to
+# start on the host".
+#
+# What makes `nix` slow to start here: `devshell_names` asks `nix eval` twice
+# before falling back to the regex parse these tests assert on (their flakes
+# are ten lines and deliberately malformed, so both attempts must fail first),
+# and a `nix` process cannot start while the store's big garbage-collector lock
+# is held. CI sets min-free/max-free, so auto-GC runs during the suite.
+#
+# Deliberately NOT fixed by bounding the `nix eval` calls in `devshell_names`:
+# a timeout there would make a healthy-but-slow flake fall through to the regex
+# parse, which cannot see devshells defined through overlays or let-bindings.
+# That trades a visible timeout for a silently wrong answer in production.
+#
+# A `test-group = { max-threads = 1 }` was tried here and REMOVED. It was meant
+# to stop the suite stacking its own `nix` invocations, and it did the opposite
+# of helping: capping the group moved these tests from the middle of the run
+# (indices 9030 and 9357 on darwin, 9673-9676 on linux) to the very end
+# (17076-17080), where store pressure from the whole completed suite is at its
+# peak and auto-GC is most likely to be holding the lock. All four then spent
+# the full budget and were killed, turning two passing-but-slow tests into
+# failures and adding 21 minutes to the leg (666s -> 1919s). Do not re-add it
+# without a measurement that contradicts that one.
+#
+# 60s x 5 = 300s mirrors the production-flake entry above: long enough to
+# outlast a GC pause, short enough to still terminate a genuinely wedged `nix`.
+# Note that it did not rescue the darwin four at the end of the run, so this
+# budget is insurance against a slow start, NOT against a held GC lock.
+#
+# A caution for anyone reading a single run as evidence here: the same linux
+# suite took 2219s on run 40068765958 and 421s on run 40318704437. With
+# run-to-run variance of that size, one before/after pair cannot establish that
+# a timeout change fixed anything.
+#
+# The selector is a name pattern, not the five that happened to fail, so a
+# sixth devshell test inherits the budget instead of rediscovering it. It
+# selects nine tests, verified with `cargo nextest list -E` against this
+# filter: the five above plus `ah-core`'s `test_devshell_names_no_flake` and
+# `test_devshell_without_flake` and `ah-cli`'s `test_devshell_validation_no_flake`
+# and `test_devshell_only_for_new_branches`. Those four lose nothing by being
+# included -- each returns before any `nix` call (there is no flake to ask
+# about) and finishes in about 0.00s, so a budget they never approach is
+# invisible to them.
+filter = '(package(=ah-core) & test(/^devshell::tests::/)) | (package(=ah-cli) & test(/^task::tests::test_devshell_/))'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # The `ah-vm-recipe` LIB tests that capture an isolated Git snapshot.
 #
 # These read as pure hashing/carrier-contract unit tests, but each cache-key or
@@ -1956,7 +2020,7 @@ slow-timeout = { period = "120s", terminate-after = 6, grace-period = "30s" }
 
 [[profile.default.overrides]]
 filter = '''
-package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status)$/)
+package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|daemon_acp|daemon_reconnect|daemon_upstream|daemon_rest|daemon_metrics|daemon_footprint|daemon_rpc|daemon_workspace|daemon_hot_upgrade_m3|daemon_installed_version_activation|daemon_serves_on_every_platform|fleet_connect_m2_e2e|enrollment_pool_multiplexer|enrollment_daemon_reconnect|enrollment_daemon_control_socket|acp_record_smoke|acp_models_merge|m13c_tray_feed|show_execution_remote_via_daemon|ah_daemon_serve_alias_warns_and_redispatches|sandbox_jobs_rest|sandbox_jobs_cloud_vm|credentials_status|daemon_server_pool|account_limits_sync)$/)
 '''
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
@@ -2290,3 +2354,20 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # shortening it to fit the 30s default would mean mocking the thing under test.
 filter = 'package(ah-cli) & binary(session_forks_itself)'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# SDS14's `just bench-screen-capture` smoke run
+# (`crates/ah-screen-capture-bench/tests/bench_smoke.rs`): the real benchmark
+# binary over a 6-second replay, in five fresh GuiAssert headless sessions
+# (baseline, a11y, ssim, video, video-hw; each a private Xvfb, D-Bus and
+# AT-SPI bus plus the GTK fixture app) and eight transport-probe workers.
+# Measured on 2026-10-26 (32-core Linux host, debug build): 55 s, of which
+# 30 s is the five replays themselves and the rest session start-up and the
+# probes, so the default 60 s kill (30 s x 2) leaves no margin under load.
+# This allows 240 s (60 s x 4), about four times the measured run; `--profile
+# single`, which `just test-guiassert-binding` uses, already allows 600 s.
+# Halving the replay would save about 15 s and still leave little margin
+# under load (the 25 s of session start-up is fixed), and dropping
+# pipelines would remove the coverage the test exists for.
+filter = 'package(=ah-screen-capture-bench) & binary(=bench_smoke)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }

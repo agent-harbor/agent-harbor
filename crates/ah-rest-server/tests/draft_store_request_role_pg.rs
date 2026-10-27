@@ -3627,7 +3627,9 @@ fn import_body(
 /// * Create, verify, append (reopening a finalized recording), re-import on a
 ///   converter bump (claim, truncate, store in one signed transaction) and
 ///   the older converter's `409` all succeed with the request role's grants
-///   (`SELECT, INSERT, UPDATE` on `imported_sessions`), and a sub-agent links
+///   (`SELECT, INSERT, UPDATE` on `imported_sessions`; the append and the
+///   re-import also raise the recording generation, under the session's
+///   events lock), and a sub-agent links
 ///   to its parent (an UPDATE of the parent's `sessions` row in the tenant).
 /// * The key is unique within a tenant only: org B's executor with the same
 ///   key creates org B's own session.
@@ -3675,6 +3677,7 @@ async fn hosted_session_import_uses_signed_request_role_transactions() {
     log.record(format_args!("created: {status} {created}"));
     assert_eq!(status, StatusCode::OK, "{created}");
     assert_eq!(created["action"], "created");
+    assert_eq!(created["recording_generation"], 1);
     let parent = created["session_id"].as_str().expect("session id").to_string();
     let (row_org, owner_user, session_org, session_status, branch): (
         String,
@@ -3765,11 +3768,17 @@ async fn hosted_session_import_uses_signed_request_role_transactions() {
     .await;
     log.record(format_args!("grown: {status} {grown}"));
     assert_eq!(
-        (status, grown["action"].clone(), grown["native_len"].clone()),
+        (
+            status,
+            grown["action"].clone(),
+            grown["native_len"].clone(),
+            grown["recording_generation"].clone()
+        ),
         (
             StatusCode::OK,
             serde_json::json!("append"),
-            serde_json::json!(20)
+            serde_json::json!(20),
+            serde_json::json!(2)
         )
     );
     let row = index.get(&parent).await.expect("index").expect("row");
@@ -3794,13 +3803,15 @@ async fn hosted_session_import_uses_signed_request_role_transactions() {
             bumped["action"].clone(),
             bumped["acknowledged_seq"].clone(),
             bumped["converter_version"].clone(),
-            bumped["native_sha256"].clone()
+            bumped["native_sha256"].clone(),
+            bumped["recording_generation"].clone()
         ),
         (
             serde_json::json!("reimport"),
             serde_json::json!(0),
             serde_json::json!(2),
-            serde_json::json!(sha_v2)
+            serde_json::json!(sha_v2),
+            serde_json::json!(3)
         )
     );
     assert_eq!(

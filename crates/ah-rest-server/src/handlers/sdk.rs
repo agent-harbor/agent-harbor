@@ -3980,12 +3980,12 @@ fn default_runtime() -> RuntimeConfig {
 }
 
 pub(crate) fn validate_sub_session_role(role: &str) -> ServerResult<()> {
-    match role {
-        "implementation" | "coordinator" | "reviewer" | "supervisor" | "research" | "planning"
-        | "synthesizer" => Ok(()),
-        _ => Err(ServerError::BadRequest(format!(
+    if ah_rest_api_contract::workflow::SUB_SESSION_ROLES.contains(&role) {
+        Ok(())
+    } else {
+        Err(ServerError::BadRequest(format!(
             "unsupported SDK sub-session role '{role}'"
-        ))),
+        )))
     }
 }
 
@@ -4757,6 +4757,7 @@ mod tests {
     /// what left the field unused in practice, so every phase ran the default
     /// agent whatever the operator asked for.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sub_session_may_name_its_agent_by_name_or_by_full_choice() {
         let by_name: SubSessionAgent =
             serde_json::from_value(serde_json::json!("codex")).expect("a bare name deserializes");
@@ -4788,6 +4789,7 @@ mod tests {
     /// `{"agent": "gemini"}` inherited Claude's `sonnet` and launched Gemini
     /// against a model no Gemini deployment serves.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_deployment_default_agent_is_what_an_unnamed_sub_session_falls_back_to() {
         let execution = crate::config::ExecutionConfig {
             default_agent: Some("codex".to_string()),
@@ -4810,6 +4812,7 @@ mod tests {
     /// A configured name this build does not know does not take the server
     /// down with it: the documented fallback still answers.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_configured_default_agent_falls_back_rather_than_failing() {
         let execution = crate::config::ExecutionConfig {
             default_agent: Some("not-an-agent".to_string()),
@@ -4837,6 +4840,7 @@ mod tests {
     /// a configured name is honoured, an empty one is not a name, and an absent
     /// one is `None` so the request can be refused instead of guessed at.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_deployment_that_configured_no_default_agent_has_none_to_substitute() {
         let unconfigured = crate::config::ExecutionConfig::default();
         assert!(
@@ -4887,6 +4891,7 @@ mod tests {
     /// answered by something it did not ask for, and nothing in the response
     /// says so. `resolve` returns `None` so the handler can answer 400.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sub_session_naming_an_unknown_agent_does_not_fall_back_to_the_default() {
         let unknown = SubSessionAgent::Name("not-an-agent".to_string());
         assert!(
@@ -4896,6 +4901,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn memory_filename_defense_matches_sdk_spec() {
         assert!(is_valid_memory_filename("decisions.md"));
         assert!(is_valid_memory_filename("m19-notes.md"));
@@ -4907,6 +4913,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn snippet_is_bounded() {
         let snippet = snippet_around("alpha beta gamma delta", 6, 4);
         assert!(snippet.contains("beta"));
@@ -4914,6 +4921,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sdk_sub_session_preserves_task_team_and_rejects_cross_team_parent() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -5146,6 +5154,7 @@ mod tests {
     /// defines, because a future author adding a gate would most plausibly write
     /// an allowlist and this test must fail for that too.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn submit_result_is_not_role_gated() {
         let task_id = "sdk-structured-result-roles";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5194,6 +5203,7 @@ mod tests {
     /// What DOES bound `submitResult`: the session must belong to the token's
     /// own task. This is the check a role gate would have been a poor proxy for.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn submit_result_refuses_a_session_from_another_task() {
         let task_id = "sdk-structured-result-own-task";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5247,6 +5257,7 @@ mod tests {
     /// MANUFACTURE the verdict it is about to read — the same failure the
     /// milestone exists to close, arriving by a shorter route.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_spawner_cannot_pre_write_its_child_result() {
         let task_id = "sdk-structured-result-no-preseed";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5366,6 +5377,7 @@ mod tests {
     /// checkout starts on, and says the workspace is still being provisioned —
     /// the executor writes where it is once it exists.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_sub_session_can_ask_for_a_workspace_of_its_own() {
         let task_id = "sdk-sub-session-own-workspace";
         let (state, tenant, _root, repo) = workspace_fixture(task_id).await;
@@ -5413,6 +5425,7 @@ mod tests {
     /// `workspace` one with its cleanup token — so a request naming both is
     /// ambiguous about which lifecycle applies, and no session row is written.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn working_copy_and_workspace_are_mutually_exclusive() {
         let task_id = "sdk-sub-session-working-copy-and-workspace";
         let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
@@ -5437,6 +5450,7 @@ mod tests {
     /// task's own repository — and nothing else. A task-scoped token must not
     /// be able to start an agent anywhere on the host.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_named_workspace_must_be_a_worktree_of_the_tasks_repository() {
         let task_id = "sdk-sub-session-named-workspace";
         let (state, tenant, root, repo) = workspace_fixture(task_id).await;
@@ -5492,6 +5506,7 @@ mod tests {
     /// A continuation may work in a sibling's tree only once the sibling has
     /// one, and only a sibling of the same task.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_continuation_works_only_in_a_ready_sibling_tree() {
         let task_id = "sdk-sub-session-same-as";
         let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
@@ -5520,6 +5535,7 @@ mod tests {
     /// named session is looked up, so the field cannot be used to probe which
     /// session ids exist.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn same_as_does_not_reveal_whether_a_foreign_session_exists() {
         let task_id = "sdk-sub-session-same-as-oracle";
         let other_task = "sdk-sub-session-same-as-oracle-other";
@@ -5572,6 +5588,7 @@ mod tests {
     /// workspace label itself. A spawn that names no slot still gets every
     /// task-wide flag: the envelope applies to every sub-session of the task.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_flags_come_from_the_tasks_envelope_never_the_spawn() {
         let task_id = "sdk-sub-session-launch-envelope";
         let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
@@ -5687,6 +5704,7 @@ mod tests {
 
     /// A schema nobody can evaluate is refused where the CALLER declared it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_sub_session_cannot_declare_an_uncompilable_schema() {
         let task_id = "sdk-structured-result-bad-schema";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5746,6 +5764,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_sub_session_handler_persists_parentage_and_depth() {
         let task_id = "sdk-parentage-depth";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -5847,6 +5866,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Graph-Workflows.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_hosted_execution_session_must_name_an_operation_of_its_task() {
         let task_id = "sdk-hosted-execution-refused";
         let (mut state, tenant) = structured_result_fixture(task_id).await;
@@ -5937,6 +5957,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_continuation_inherits_its_predecessors_workspace_only_after_its_turn() {
         let task_id = "sdk-inherit-workspace";
         let (state, tenant) = structured_result_fixture(task_id).await;
@@ -6127,6 +6148,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_compaction_prompt_is_named_for_what_the_handler_does_with_it() {
         /// Long enough that a summarising or truncating implementation could
         /// not return it unchanged by accident.

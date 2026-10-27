@@ -20,7 +20,11 @@
 //! * the `session_import` scope of the recording-upload token reaches only
 //!   the import route and its executor's imported sessions, in both modes,
 //!   with the tenant of its organization;
-//! * sub-agent, fork and continuation links resolve in either order.
+//! * sub-agent, fork and continuation links resolve in either order;
+//! * a re-import supersedes the upload in flight (recording generations),
+//!   and the QUIC ingest path, which carries no generation, refuses an
+//!   imported session (driven through `ingest_recording_stream` on the
+//!   running server's database and writer registry).
 //!
 //! The last test runs the same store operations on PostgreSQL
 //! (`DATABASE_URL`, the ephemeral cluster `just test-rust-package-focused`
@@ -47,10 +51,10 @@ use ah_local_db::{
     TenantContext, TenantId,
 };
 use ah_recorder::format::{RecAgentEvent, Record};
-use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
+use ah_rest_api_contract::{RECORDING_GENERATION_HEADER, SessionEvent, SessionLogLevel};
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig,
-    ahr_events::{events_ahr_path, reconstruct_session_events},
+    ahr_events::{AhrEventWriterRegistry, events_ahr_path, reconstruct_session_events},
     dependencies::DefaultServerDependencies,
     recording_upload_auth::{
         RECORDING_UPLOAD_TOKEN_TTL, RecordingUploadRefusal, RecordingUploadTokens,
@@ -112,6 +116,9 @@ impl Drop for TestLog {
 struct Harness {
     base_url: String,
     db: Arc<Database>,
+    /// The server's AHR writer registry, for the lock hooks of the
+    /// interleaving tests.
+    writers: Arc<AhrEventWriterRegistry>,
     recordings_dir: PathBuf,
     handle: JoinHandle<()>,
     client: Client,
@@ -150,6 +157,7 @@ async fn spawn_server(mode: DeploymentMode) -> Harness {
         .expect("server deps");
     let (state, mut abort_handles) = deps.into_state_with_abort_handles();
     let db = state.db.clone();
+    let writers = state.ahr_event_writers.clone().expect("the server records AHR events");
     let server = Server::with_state(config, state).await.expect("server");
     let server = server.bind_with_listener(listener).await.expect("listener");
     let base_url = format!("http://{addr}");
@@ -177,6 +185,7 @@ async fn spawn_server(mode: DeploymentMode) -> Harness {
     Harness {
         base_url,
         db,
+        writers,
         recordings_dir,
         handle,
         client,
@@ -339,20 +348,40 @@ fn frames(label: &str, from: u32, to: u32) -> Vec<u8> {
     out
 }
 
+/// Upload frames `from..=to` naming `generation` (the recording generation a
+/// registration returned; a live session ignores it).
 async fn append(
     h: &Harness,
     auth: &Auth,
     session_id: &str,
+    generation: u64,
     label: &str,
     from: u32,
     to: u32,
 ) -> (StatusCode, Value) {
-    let response = auth
+    append_request(h, auth, session_id, Some(generation), label, from, to).await
+}
+
+/// [`append`], optionally without the recording-generation header.
+async fn append_request(
+    h: &Harness,
+    auth: &Auth,
+    session_id: &str,
+    generation: Option<u64>,
+    label: &str,
+    from: u32,
+    to: u32,
+) -> (StatusCode, Value) {
+    let mut request = auth
         .apply(h.client.post(format!(
             "{}/api/v1/sessions/{session_id}/recording/append",
             h.base_url
         )))
-        .header("Content-Type", AHR_FRAMES_CONTENT_TYPE)
+        .header("Content-Type", AHR_FRAMES_CONTENT_TYPE);
+    if let Some(generation) = generation {
+        request = request.header(RECORDING_GENERATION_HEADER, generation.to_string());
+    }
+    let response = request
         .header("X-AH-Last-Event-Seq", to.to_string())
         .header("X-AH-Frame-Count", (to - from + 1).to_string())
         .body(frames(label, from, to))
@@ -366,11 +395,18 @@ async fn append(
     )
 }
 
-async fn finalize(h: &Harness, auth: &Auth, session_id: &str, seq: u64) -> StatusCode {
+async fn finalize(
+    h: &Harness,
+    auth: &Auth,
+    session_id: &str,
+    generation: u64,
+    seq: u64,
+) -> StatusCode {
     auth.apply(h.client.post(format!(
         "{}/api/v1/sessions/{session_id}/recording/finalize",
         h.base_url
     )))
+    .header(RECORDING_GENERATION_HEADER, generation.to_string())
     .json(&json!({"final_event_seq": seq}))
     .send()
     .await
@@ -561,6 +597,7 @@ async fn lifecycle(h: &Harness, imp: &Importer, log: &mut TestLog) -> String {
     assert_eq!(created["converter_version"], 1);
     assert_eq!(created["native_len"], v1.bytes.len());
     assert_eq!(created["native_sha256"], sha256_hex(&v1.bytes));
+    assert_eq!(created["recording_generation"], 1);
     let session_id = str_of(&created, "session_id").to_string();
 
     // A session row without placement, terminal, with the VcsInfo, the
@@ -587,17 +624,20 @@ async fn lifecycle(h: &Harness, imp: &Importer, log: &mut TestLog) -> String {
     assert_eq!(stored.native_sha256, sha256_hex(&v1.bytes));
 
     // Upload, retransmit (dropped at or below the ack), finalize.
-    let (status, ack) = append(h, &imp.auth, &session_id, "v1", 1, 3).await;
+    let (status, ack) = append(h, &imp.auth, &session_id, 1, "v1", 1, 3).await;
     assert_eq!(
         (status, ack["acknowledged_seq"].clone()),
         (StatusCode::OK, json!(3))
     );
-    let (status, ack) = append(h, &imp.auth, &session_id, "v1", 2, 3).await;
+    let (status, ack) = append(h, &imp.auth, &session_id, 1, "v1", 2, 3).await;
     assert_eq!(
         (status, ack["acknowledged_seq"].clone()),
         (StatusCode::OK, json!(3))
     );
-    assert_eq!(finalize(h, &imp.auth, &session_id, 3).await, StatusCode::OK);
+    assert_eq!(
+        finalize(h, &imp.auth, &session_id, 1, 3).await,
+        StatusCode::OK
+    );
     assert_eq!(recorded(h, &session_id), messages("v1", 1, 3));
 
     // Re-register: same id; without a prefix the client is asked to verify,
@@ -620,7 +660,7 @@ async fn lifecycle(h: &Harness, imp: &Importer, log: &mut TestLog) -> String {
     );
 
     // The standard finalize: no append after it.
-    let (status, _) = append(h, &imp.auth, &session_id, "v1", 4, 4).await;
+    let (status, _) = append(h, &imp.auth, &session_id, 1, "v1", 4, 4).await;
     assert_eq!(
         status,
         StatusCode::CONFLICT,
@@ -641,17 +681,30 @@ async fn lifecycle(h: &Harness, imp: &Importer, log: &mut TestLog) -> String {
     assert_eq!(grown["acknowledged_seq"], 3);
     assert_eq!(grown["native_len"], v2.bytes.len());
     assert_eq!(grown["native_sha256"], sha256_hex(&v2.bytes));
+    assert_eq!(
+        grown["recording_generation"], 2,
+        "an append supersedes the earlier upload's requests"
+    );
+    let (status, refused) = append(h, &imp.auth, &session_id, 1, "v1", 4, 5).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "the earlier upload: {refused}"
+    );
     assert_eq!(finalized(h, &session_id).await, Some(false), "reopened");
     assert_eq!(
         imp.imported(h, &session_id).await.native_len,
         i64::try_from(v2.bytes.len()).unwrap()
     );
-    let (status, ack) = append(h, &imp.auth, &session_id, "v1", 1, 5).await;
+    let (status, ack) = append(h, &imp.auth, &session_id, 2, "v1", 1, 5).await;
     assert_eq!(
         (status, ack["acknowledged_seq"].clone()),
         (StatusCode::OK, json!(5))
     );
-    assert_eq!(finalize(h, &imp.auth, &session_id, 5).await, StatusCode::OK);
+    assert_eq!(
+        finalize(h, &imp.auth, &session_id, 2, 5).await,
+        StatusCode::OK
+    );
     assert_eq!(
         recorded(h, &session_id),
         messages("v1", 1, 5),
@@ -668,8 +721,11 @@ async fn converter_bump(h: &Harness, imp: &Importer, log: &mut TestLog) {
     let (status, created) = imp.register(h, native.body("bump", 1)).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let session_id = str_of(&created, "session_id").to_string();
-    append(h, &imp.auth, &session_id, "v1", 1, 4).await;
-    assert_eq!(finalize(h, &imp.auth, &session_id, 4).await, StatusCode::OK);
+    append(h, &imp.auth, &session_id, 1, "v1", 1, 4).await;
+    assert_eq!(
+        finalize(h, &imp.auth, &session_id, 1, 4).await,
+        StatusCode::OK
+    );
     assert_eq!(recorded(h, &session_id), messages("v1", 1, 4));
 
     let (status, bumped) = imp.register(h, native.body("bump", 2)).await;
@@ -684,6 +740,7 @@ async fn converter_bump(h: &Harness, imp: &Importer, log: &mut TestLog) {
     assert_eq!(bumped["acknowledged_seq"], 0);
     assert_eq!(bumped["converter_version"], 2);
     assert_eq!(bumped["native_sha256"], sha256_hex(&native.bytes));
+    assert_eq!(bumped["recording_generation"], 2, "a new upload");
     assert!(
         recorded(h, &session_id).is_empty(),
         "the recording was truncated"
@@ -697,12 +754,15 @@ async fn converter_bump(h: &Harness, imp: &Importer, log: &mut TestLog) {
     );
 
     // The full re-upload starts at frame 1 again.
-    let (status, ack) = append(h, &imp.auth, &session_id, "v2", 1, 2).await;
+    let (status, ack) = append(h, &imp.auth, &session_id, 2, "v2", 1, 2).await;
     assert_eq!(
         (status, ack["acknowledged_seq"].clone()),
         (StatusCode::OK, json!(2))
     );
-    assert_eq!(finalize(h, &imp.auth, &session_id, 2).await, StatusCode::OK);
+    assert_eq!(
+        finalize(h, &imp.auth, &session_id, 2, 2).await,
+        StatusCode::OK
+    );
     assert_eq!(recorded(h, &session_id), messages("v2", 1, 2));
 
     // An older converter cannot undo the re-import.
@@ -715,6 +775,7 @@ async fn converter_bump(h: &Harness, imp: &Importer, log: &mut TestLog) {
     assert_eq!(after["action"], "verify");
     assert_eq!(after["converter_version"], 2);
     assert_eq!(after["acknowledged_seq"], 2, "nothing changed");
+    assert_eq!(after["recording_generation"], 2);
     assert_eq!(finalized(h, &session_id).await, Some(true));
     assert_eq!(recorded(h, &session_id), messages("v2", 1, 2));
 }
@@ -730,7 +791,7 @@ async fn prefix_mismatch(h: &Harness, imp: &Importer, log: &mut TestLog) {
     assert_eq!(status, StatusCode::OK, "{created}");
     let session_id = str_of(&created, "session_id").to_string();
     let stored = created["native_len"].as_u64().unwrap();
-    append(h, &imp.auth, &session_id, "first", 1, 3).await;
+    append(h, &imp.auth, &session_id, 1, "first", 1, 3).await;
     assert_eq!(recorded(h, &session_id), messages("first", 1, 3));
 
     // Rewritten: same length, different bytes.
@@ -744,8 +805,9 @@ async fn prefix_mismatch(h: &Harness, imp: &Importer, log: &mut TestLog) {
     assert_eq!(response["session_id"], session_id.as_str());
     assert_eq!(response["acknowledged_seq"], 0);
     assert_eq!(response["native_sha256"], sha256_hex(&rewritten.bytes));
+    assert_eq!(response["recording_generation"], 2);
     assert!(recorded(h, &session_id).is_empty());
-    let (_, ack) = append(h, &imp.auth, &session_id, "second", 1, 2).await;
+    let (_, ack) = append(h, &imp.auth, &session_id, 2, "second", 1, 2).await;
     assert_eq!(ack["acknowledged_seq"], 2);
     assert_eq!(recorded(h, &session_id), messages("second", 1, 2));
 
@@ -759,11 +821,12 @@ async fn prefix_mismatch(h: &Harness, imp: &Importer, log: &mut TestLog) {
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(response["action"], "reimport");
     assert_eq!(response["acknowledged_seq"], 0);
+    assert_eq!(response["recording_generation"], 3);
     assert!(recorded(h, &session_id).is_empty());
 
     // The same growth of a prefix-stable session appends.
     let stored = response["native_len"].as_u64().unwrap();
-    append(h, &imp.auth, &session_id, "third", 1, 2).await;
+    append(h, &imp.auth, &session_id, 3, "third", 1, 2).await;
     let more = Native::lines(&[
         r#"{"type":"user","text":"b"}"#,
         r#"{"part":"x"}"#,
@@ -772,6 +835,7 @@ async fn prefix_mismatch(h: &Harness, imp: &Importer, log: &mut TestLog) {
     let (_, response) = imp.register(h, more.body_with_prefix("rewrite", 1, stored)).await;
     assert_eq!(response["action"], "append");
     assert_eq!(response["acknowledged_seq"], 2);
+    assert_eq!(response["recording_generation"], 4);
     assert_eq!(recorded(h, &session_id), messages("third", 1, 2));
 
     // Shrunk below the stored length: the prefix is the whole file now, and
@@ -779,6 +843,7 @@ async fn prefix_mismatch(h: &Harness, imp: &Importer, log: &mut TestLog) {
     let stored = response["native_len"].as_u64().unwrap();
     let (_, response) = imp.register(h, original.body_with_prefix("rewrite", 1, stored)).await;
     assert_eq!(response["action"], "reimport");
+    assert_eq!(response["recording_generation"], 5);
     assert!(recorded(h, &session_id).is_empty());
 }
 
@@ -832,7 +897,7 @@ async fn an_interrupted_reimport_is_repeated() {
     let native = Native::lines(&[r#"{"type":"user"}"#]);
     let (_, created) = imp.register(&h, native.body("interrupted", 1)).await;
     let session_id = str_of(&created, "session_id").to_string();
-    append(&h, &imp.auth, &session_id, "v1", 1, 3).await;
+    append(&h, &imp.auth, &session_id, 1, "v1", 1, 3).await;
 
     // The claim of a re-import that crashed before completing it.
     let sha = sha256_hex(&native.bytes);
@@ -881,6 +946,415 @@ async fn an_interrupted_reimport_is_repeated() {
 }
 
 // =============================================================================
+// Recording generations: a re-import supersedes the upload in flight
+// =============================================================================
+
+/// The recording's high-water mark, `None` without an index row.
+async fn acknowledged(h: &Harness, session_id: &str) -> Option<i64> {
+    RecordingsIndexStore::new(h.db.pool())
+        .get(session_id)
+        .await
+        .expect("index row")
+        .map(|row| row.acknowledged_seq)
+}
+
+/// Register a new imported session, upload `old` frames 1..=2 as
+/// generation 1, and return its id and native file.
+async fn uploaded_session(h: &Harness, imp: &Importer, native_id: &str) -> (String, Native) {
+    let native = Native::lines(&[r#"{"type":"user"}"#]);
+    let (status, created) = imp.register(h, native.body(native_id, 1)).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["recording_generation"], 1);
+    let session_id = str_of(&created, "session_id").to_string();
+    let (status, ack) = append(h, &imp.auth, &session_id, 1, "old", 1, 2).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(2))
+    );
+    (session_id, native)
+}
+
+/// After a re-import, the superseded upload's append and finalize name the
+/// old generation and are refused with 409 and the current one, leaving the
+/// truncated recording and its high-water mark untouched; an upload without
+/// the generation is 400. The new generation uploads, finalizes, and stays
+/// clean of a late frame of the old one.
+async fn stale_generation(h: &Harness, imp: &Importer, log: &mut TestLog) {
+    let (session_id, native) = uploaded_session(h, imp, "stale").await;
+    let (status, bumped) = imp.register(h, native.body("stale", 2)).await;
+    log.record(format!("re-imported: {status} {bumped}"));
+    assert_eq!(
+        (
+            bumped["action"].clone(),
+            bumped["recording_generation"].clone()
+        ),
+        (json!("reimport"), json!(2))
+    );
+    assert!(recorded(h, &session_id).is_empty());
+
+    let (status, refused) = append(h, &imp.auth, &session_id, 1, "old", 3, 4).await;
+    log.record(format!("stale append: {status} {refused}"));
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["recording_generation"], 2);
+    assert_eq!(refused["received_recording_generation"], 1);
+    assert_eq!(
+        finalize(h, &imp.auth, &session_id, 1, 0).await,
+        StatusCode::CONFLICT,
+        "a stale finalize"
+    );
+    let (status, missing) = append_request(h, &imp.auth, &session_id, None, "old", 3, 4).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "no generation: {missing}");
+    assert!(
+        recorded(h, &session_id).is_empty(),
+        "no stale frame reached the new recording"
+    );
+    assert_eq!(acknowledged(h, &session_id).await, Some(0));
+    assert_eq!(finalized(h, &session_id).await, Some(false));
+
+    let (status, ack) = append(h, &imp.auth, &session_id, 2, "new", 1, 2).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(2))
+    );
+    let (status, _) = append(h, &imp.auth, &session_id, 1, "old", 3, 3).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a late frame of the old upload"
+    );
+    assert_eq!(
+        finalize(h, &imp.auth, &session_id, 2, 2).await,
+        StatusCode::OK
+    );
+    assert_eq!(recorded(h, &session_id), messages("new", 1, 2));
+    assert_eq!(acknowledged(h, &session_id).await, Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_user_stale_generation_upload_is_refused_after_a_reimport() {
+    let mut log = TestLog::new("single-user-stale-generation");
+    let h = spawn_server(DeploymentMode::SingleUser).await;
+    stale_generation(&h, &Importer::single_user(), &mut log).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_tenant_stale_generation_upload_is_refused_after_a_reimport() {
+    let mut log = TestLog::new("multi-tenant-stale-generation");
+    let h = spawn_server(DeploymentMode::MultiTenant).await;
+    stale_generation(&h, &Importer::multi_tenant(), &mut log).await;
+}
+
+/// How long an interleaving test waits for the server to reach a point the
+/// fix guarantees it reaches. Never a synchronization: every step waits for
+/// an event the server reports. Only a regression ever runs into it.
+const INTERLEAVING_DEADLINE: Duration = Duration::from_secs(60);
+
+async fn within<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(INTERLEAVING_DEADLINE, future)
+        .await
+        .unwrap_or_else(|_| panic!("the server never reached: {what}"))
+}
+
+/// Wait until an acquisition of `session_id`'s events lock had to wait.
+async fn lock_waited(waits: &mut tokio::sync::mpsc::UnboundedReceiver<String>, session_id: &str) {
+    loop {
+        let waiter = waits.recv().await.expect("the lock-wait observer is installed");
+        if waiter == session_id {
+            return;
+        }
+    }
+}
+
+/// A re-import that arrives while an append of the old generation is inside
+/// its critical section waits for it: the append completes in the old
+/// recording, the truncation then removes its frames, and the new
+/// recording starts empty at generation 2.
+///
+/// Deterministic: the append is held right after it took the session's
+/// events lock (the registry's test hook), and the test releases it only
+/// once the re-import has been seen waiting for that lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reimport_waits_for_the_append_in_flight_and_removes_its_frames() {
+    let mut log = TestLog::new("reimport-waits-for-append");
+    let h = Arc::new(spawn_server(DeploymentMode::SingleUser).await);
+    let imp = Arc::new(Importer::single_user());
+    let (session_id, native) = uploaded_session(&h, &imp, "in-flight").await;
+
+    let mut waits = h.writers.observe_lock_waits();
+    let pause = h.writers.pause_next_lock_holder(&session_id);
+    let append_task = tokio::spawn({
+        let (h, imp, session_id) = (Arc::clone(&h), Arc::clone(&imp), session_id.clone());
+        async move { append(&h, &imp.auth, &session_id, 1, "old", 3, 4).await }
+    });
+    within("the append holding the events lock", pause.held()).await;
+
+    let reimport_task = tokio::spawn({
+        let (h, imp, body) = (
+            Arc::clone(&h),
+            Arc::clone(&imp),
+            native.body("in-flight", 2),
+        );
+        async move { imp.register(&h, body).await }
+    });
+    within(
+        "the re-import waiting for the append's lock",
+        lock_waited(&mut waits, &session_id),
+    )
+    .await;
+    pause.release();
+
+    let (status, ack) = append_task.await.expect("append task");
+    log.record(format!("append in flight: {status} {ack}"));
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(4)),
+        "it named the generation in force when it took the lock"
+    );
+    let (status, reimported) = reimport_task.await.expect("re-import task");
+    log.record(format!("re-import: {status} {reimported}"));
+    assert_eq!(status, StatusCode::OK, "{reimported}");
+    assert_eq!(
+        (
+            reimported["action"].clone(),
+            reimported["acknowledged_seq"].clone(),
+            reimported["recording_generation"].clone()
+        ),
+        (json!("reimport"), json!(0), json!(2))
+    );
+    assert!(
+        recorded(&h, &session_id).is_empty(),
+        "the old upload's frames, including the ones in flight, are gone"
+    );
+    assert_eq!(acknowledged(&h, &session_id).await, Some(0));
+
+    let (status, _) = append(&h, &imp.auth, &session_id, 2, "new", 1, 2).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(recorded(&h, &session_id), messages("new", 1, 2));
+}
+
+/// An append of the old generation that arrives while a re-import is
+/// truncating the recording waits for it, then finds the new generation and
+/// is refused: none of its frames lands in the new recording and the
+/// high-water mark stays 0.
+///
+/// Deterministic: the re-import is held right after it took the session's
+/// events lock, before its transaction, and the test releases it only once
+/// the append has been seen waiting for that lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_racing_a_reimport_cannot_reach_the_new_recording() {
+    let mut log = TestLog::new("append-races-reimport");
+    let h = Arc::new(spawn_server(DeploymentMode::SingleUser).await);
+    let imp = Arc::new(Importer::single_user());
+    let (session_id, native) = uploaded_session(&h, &imp, "racing").await;
+
+    let mut waits = h.writers.observe_lock_waits();
+    let pause = h.writers.pause_next_lock_holder(&session_id);
+    let reimport_task = tokio::spawn({
+        let (h, imp, body) = (Arc::clone(&h), Arc::clone(&imp), native.body("racing", 2));
+        async move { imp.register(&h, body).await }
+    });
+    within("the re-import holding the events lock", pause.held()).await;
+
+    let append_task = tokio::spawn({
+        let (h, imp, session_id) = (Arc::clone(&h), Arc::clone(&imp), session_id.clone());
+        async move { append(&h, &imp.auth, &session_id, 1, "old", 3, 4).await }
+    });
+    within(
+        "the append waiting for the re-import's lock",
+        lock_waited(&mut waits, &session_id),
+    )
+    .await;
+    pause.release();
+
+    let (status, reimported) = reimport_task.await.expect("re-import task");
+    log.record(format!("re-import: {status} {reimported}"));
+    assert_eq!(status, StatusCode::OK, "{reimported}");
+    assert_eq!(reimported["recording_generation"], 2);
+    let (status, refused) = append_task.await.expect("append task");
+    log.record(format!("racing append: {status} {refused}"));
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["recording_generation"], 2);
+    assert!(
+        recorded(&h, &session_id).is_empty(),
+        "no frame of the superseded upload reached the new recording"
+    );
+    assert_eq!(acknowledged(&h, &session_id).await, Some(0));
+
+    let (status, ack) = append(&h, &imp.auth, &session_id, 2, "new", 1, 2).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(2))
+    );
+    assert_eq!(recorded(&h, &session_id), messages("new", 1, 2));
+}
+
+/// A finalize of the earlier upload that arrives while an append
+/// registration (the native file grew) is reopening the recording waits for
+/// it, then finds the new generation and is refused: the reopened recording
+/// stays open, so the grown file's frames upload instead of meeting a
+/// finalized recording whose stored values no later registration would
+/// reopen.
+///
+/// Deterministic: the registration is held right after it took the
+/// session's events lock, before its reopen, and the test releases it only
+/// once the finalize has been seen waiting for that lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finalize_racing_an_append_registration_cannot_close_the_reopened_recording() {
+    let mut log = TestLog::new("finalize-races-append");
+    let h = Arc::new(spawn_server(DeploymentMode::SingleUser).await);
+    let imp = Arc::new(Importer::single_user());
+    let (session_id, native) = uploaded_session(&h, &imp, "growing").await;
+    let grown = Native::lines(&[r#"{"type":"user"}"#, r#"{"type":"assistant"}"#]);
+    let stored_len = u64::try_from(native.bytes.len()).expect("length");
+
+    let mut waits = h.writers.observe_lock_waits();
+    let pause = h.writers.pause_next_lock_holder(&session_id);
+    let register_task = tokio::spawn({
+        let (h, imp, body) = (
+            Arc::clone(&h),
+            Arc::clone(&imp),
+            grown.body_with_prefix("growing", 1, stored_len),
+        );
+        async move { imp.register(&h, body).await }
+    });
+    within("the registration holding the events lock", pause.held()).await;
+
+    let finalize_task = tokio::spawn({
+        let (h, imp, session_id) = (Arc::clone(&h), Arc::clone(&imp), session_id.clone());
+        async move { finalize(&h, &imp.auth, &session_id, 1, 2).await }
+    });
+    within(
+        "the finalize waiting for the registration's lock",
+        lock_waited(&mut waits, &session_id),
+    )
+    .await;
+    pause.release();
+
+    let (status, registered) = register_task.await.expect("registration task");
+    log.record(format!("append registration: {status} {registered}"));
+    assert_eq!(status, StatusCode::OK, "{registered}");
+    assert_eq!(
+        (
+            registered["action"].clone(),
+            registered["acknowledged_seq"].clone(),
+            registered["recording_generation"].clone()
+        ),
+        (json!("append"), json!(2), json!(2))
+    );
+    let status = finalize_task.await.expect("finalize task");
+    log.record(format!("racing finalize: {status}"));
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "the earlier upload's finalize"
+    );
+    assert_eq!(finalized(&h, &session_id).await, Some(false), "still open");
+
+    let (status, ack) = append(&h, &imp.auth, &session_id, 2, "old", 1, 3).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(3))
+    );
+    assert_eq!(
+        finalize(&h, &imp.auth, &session_id, 2, 3).await,
+        StatusCode::OK
+    );
+    assert_eq!(recorded(&h, &session_id), messages("old", 1, 3));
+}
+
+/// A live session's recording routes are unchanged by imported sessions:
+/// no generation is required, and one a client sends anyway is ignored.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_session_uploads_are_unaffected_by_recording_generations() {
+    let mut log = TestLog::new("live-session-unaffected");
+    let h = spawn_server(DeploymentMode::SingleUser).await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    ah_local_db::test_insert_minimal_session_row(h.db.pool(), "live-upload", &default_org())
+        .await
+        .expect("live session");
+
+    let (status, ack) = append_request(&h, &owner, "live-upload", None, "live", 1, 2).await;
+    log.record(format!("without a generation: {status} {ack}"));
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(2))
+    );
+    let (status, ack) = append(&h, &owner, "live-upload", 7, "live", 3, 3).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(3)),
+        "an arbitrary generation is ignored on a live session"
+    );
+    let status = owner
+        .apply(h.client.post(format!(
+            "{}/api/v1/sessions/live-upload/recording/finalize",
+            h.base_url
+        )))
+        .json(&json!({"final_event_seq": 3}))
+        .send()
+        .await
+        .expect("finalize request")
+        .status();
+    assert_eq!(status, StatusCode::OK, "finalized without a generation");
+    let (status, _) = append_request(&h, &owner, "live-upload", None, "live", 4, 4).await;
+    assert_eq!(status, StatusCode::CONFLICT, "the one-way finalize");
+    assert_eq!(recorded(&h, "live-upload"), messages("live", 1, 3));
+}
+
+/// The QUIC ingest path carries no recording generation, so it refuses an
+/// imported session of its tenant before writing anything: the recording
+/// and its high-water mark are those of the HTTP upload
+/// (`quic_recording_ingest`'s module docs; Fleet-Session-Archive.md §3,
+/// "Recording generation").
+async fn quic_ingest_refused(h: &Harness, imp: &Importer, log: &mut TestLog) {
+    use ah_rest_server::quic_recording_ingest::ingest_recording_stream;
+    use tokio::io::AsyncWriteExt;
+
+    let (session_id, _) = uploaded_session(h, imp, "quic").await;
+    let (mut sender, mut receiver) = tokio::io::duplex(64 * 1024);
+    let stream = frames("quic", 3, 4);
+    let writer = tokio::spawn(async move {
+        // The ingest may refuse before reading, closing its end.
+        let _ = sender.write_all(&stream).await;
+        let _ = sender.shutdown().await;
+    });
+    let tenant = TenantContext::new(TenantId::new(imp.org.clone()).expect("tenant id"));
+    let result = ingest_recording_stream(
+        Arc::clone(&h.db),
+        Arc::clone(&h.writers),
+        &h.recordings_dir,
+        &tenant,
+        &session_id,
+        &mut receiver,
+    )
+    .await;
+    drop(receiver);
+    writer.await.expect("stream writer");
+    log.record(format!("QUIC ingest of an imported session: {result:?}"));
+    let error = result.expect_err("an imported session is refused on the QUIC path");
+    assert!(
+        error.to_string().contains("imported session"),
+        "the refusal names why: {error}"
+    );
+    assert_eq!(recorded(h, &session_id), messages("old", 1, 2));
+    assert_eq!(acknowledged(h, &session_id).await, Some(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn single_user_quic_ingest_refuses_an_imported_session() {
+    let mut log = TestLog::new("single-user-quic-refuses-imported");
+    let h = spawn_server(DeploymentMode::SingleUser).await;
+    quic_ingest_refused(&h, &Importer::single_user(), &mut log).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_tenant_quic_ingest_refuses_an_imported_session() {
+    let mut log = TestLog::new("multi-tenant-quic-refuses-imported");
+    let h = spawn_server(DeploymentMode::MultiTenant).await;
+    quic_ingest_refused(&h, &Importer::multi_tenant(), &mut log).await;
+}
+
+// =============================================================================
 // The session_import token
 // =============================================================================
 
@@ -909,21 +1383,24 @@ async fn session_import_token_reaches_only_its_executors_imports() {
     let b_id = str_of(&b, "session_id").to_string();
     assert_ne!(a_id, b_id, "another executor's key");
 
-    let (status, ack) = append(&h, &exec_a, &a_id, "a", 1, 2).await;
+    let (status, ack) = append(&h, &exec_a, &a_id, 1, "a", 1, 2).await;
     assert_eq!(
         (status, ack["acknowledged_seq"].clone()),
         (StatusCode::OK, json!(2))
     );
-    assert_eq!(finalize(&h, &exec_a, &a_id, 2).await, StatusCode::OK);
+    assert_eq!(finalize(&h, &exec_a, &a_id, 1, 2).await, StatusCode::OK);
 
     // Another executor's import, and a live session.
-    let (status, _) = append(&h, &exec_a, &b_id, "a", 1, 1).await;
+    let (status, _) = append(&h, &exec_a, &b_id, 1, "a", 1, 1).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "another executor's import");
-    assert_eq!(finalize(&h, &exec_a, &b_id, 0).await, StatusCode::FORBIDDEN);
+    assert_eq!(
+        finalize(&h, &exec_a, &b_id, 1, 0).await,
+        StatusCode::FORBIDDEN
+    );
     ah_local_db::test_insert_minimal_session_row(h.db.pool(), "live-session", &org)
         .await
         .expect("live session");
-    let (status, _) = append(&h, &exec_a, "live-session", "a", 1, 1).await;
+    let (status, _) = append(&h, &exec_a, "live-session", 1, "a", 1, 1).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "a live session");
     assert!(recorded(&h, "live-session").is_empty());
     assert!(recorded(&h, &b_id).is_empty());
@@ -1039,18 +1516,19 @@ async fn multi_tenant_import_is_tenant_isolated() {
     assert_ne!(b["session_id"], a_id.as_str());
 
     // Upload in org A.
-    let (status, ack) = append(&h, &token_a, &a_id, "a", 1, 3).await;
+    let (status, ack) = append(&h, &token_a, &a_id, 1, "a", 1, 3).await;
     assert_eq!(
         (status, ack["acknowledged_seq"].clone()),
         (StatusCode::OK, json!(3))
     );
-    assert_eq!(finalize(&h, &token_a, &a_id, 3).await, StatusCode::OK);
+    assert_eq!(finalize(&h, &token_a, &a_id, 1, 3).await, StatusCode::OK);
 
     // Another executor of org A cannot upload to exec-a's import.
     let (status, _) = append(
         &h,
         &import_token("exec-b", ORG_A, Some("alice")),
         &a_id,
+        1,
         "b",
         4,
         4,
@@ -1059,13 +1537,13 @@ async fn multi_tenant_import_is_tenant_isolated() {
     assert_eq!(status, StatusCode::FORBIDDEN, "another executor's import");
 
     // Org B: its token is refused, its user does not find the session.
-    let (status, _) = append(&h, &token_b, &a_id, "b", 4, 4).await;
+    let (status, _) = append(&h, &token_b, &a_id, 1, "b", 4, 4).await;
     assert_eq!(
         status,
         StatusCode::NOT_FOUND,
         "another tenant's token finds no such session"
     );
-    let (status, _) = append(&h, &jwt(ORG_B), &a_id, "b", 4, 4).await;
+    let (status, _) = append(&h, &jwt(ORG_B), &a_id, 1, "b", 4, 4).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "another tenant's user");
     let status = jwt(ORG_B)
         .apply(h.client.get(format!("{}/api/v1/sessions/{a_id}", h.base_url)))
@@ -1100,7 +1578,7 @@ async fn multi_tenant_import_is_tenant_isolated() {
             )
             .expect("mint"),
     );
-    let (status, _) = append(&h, &upload_token, &a_id, "a", 4, 4).await;
+    let (status, _) = append(&h, &upload_token, &a_id, 1, "a", 4, 4).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
@@ -1233,6 +1711,129 @@ async fn links_resolve_in_either_order() {
     );
 }
 
+/// The bytes of a session's `events.ahr`, empty when it does not exist.
+fn recording_bytes(h: &Harness, session_id: &str) -> Vec<u8> {
+    std::fs::read(events_ahr_path(&h.recordings_dir, session_id)).unwrap_or_default()
+}
+
+/// Create a live session through `POST /api/v1/sessions`, naming `parent` as
+/// its fan-out parent (`parentSessionId`), as every live creation route
+/// registers one.
+async fn live_child_of(h: &Harness, auth: &Auth, parent: &str) -> String {
+    let response = auth
+        .apply(h.client.post(format!("{}/api/v1/sessions", h.base_url)))
+        .json(&json!({"prompt": "a live sub-session", "parentSessionId": parent}))
+        .send()
+        .await
+        .expect("create session request");
+    let status = response.status();
+    let body = response.json::<Value>().await.unwrap_or(Value::Null);
+    assert!(status.is_success(), "create session: {status} {body}");
+    str_of(&body, "session_id").to_string()
+}
+
+/// No sub-agent's events are projected into an imported session's recording
+/// (Fleet-Session-Archive.md §3, "Sub-agents and forks"): the recording is
+/// the conversion of its native file alone, numbered and stored by its
+/// uploads under the recording generation, and a server-written `SubAgent`
+/// frame would take a sequence number the next upload needs and move the
+/// high-water mark past frames that were never uploaded.
+///
+/// * An imported sub-agent linked to its imported parent uploads its own
+///   recording, and the parent's `events.ahr` stays byte-identical, with the
+///   same high-water mark.
+/// * A live session naming the imported session as its parent
+///   (`parentSessionId`, which registers the fan-out) uploads events, and
+///   the imported parent's recording is again byte-identical.
+/// * A live session naming a live parent still projects into it: the
+///   parent's recording gains the wrapped `SubAgent` event.
+#[tokio::test(flavor = "multi_thread")]
+async fn sub_agent_events_are_never_projected_into_an_imported_recording() {
+    let mut log = TestLog::new("no-projection-into-imported");
+    let h = spawn_server(DeploymentMode::SingleUser).await;
+    let imp = Importer::single_user();
+    let owner = Auth::ApiKey(OWNER_KEY);
+
+    // The imported parent: uploaded and finalized.
+    let (parent, _) = uploaded_session(&h, &imp, "parent").await;
+    let (status, ack) = append(&h, &imp.auth, &parent, 1, "parent", 3, 3).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(3))
+    );
+    assert_eq!(finalize(&h, &imp.auth, &parent, 1, 3).await, StatusCode::OK);
+    let parent_bytes = recording_bytes(&h, &parent);
+    assert!(!parent_bytes.is_empty(), "the parent's recording exists");
+
+    // An imported sub-agent, linked to it, uploads its own recording.
+    let native = Native::lines(&[r#"{"type":"user"}"#]);
+    let mut body = native.body("agent-a1", 1);
+    body["parent_native_session_id"] = json!("parent");
+    body["parent_relation"] = json!("sub_agent");
+    let (status, child) = imp.register(&h, body).await;
+    log.record(format!("imported child: {status} {child}"));
+    assert_eq!(status, StatusCode::OK, "{child}");
+    let child = str_of(&child, "session_id").to_string();
+    assert_eq!(
+        ah_local_db::SpawnParentage::decode(
+            session_row(&h, &imp.org, &child).await.parent_session_ids.as_deref()
+        )
+        .ids(),
+        std::slice::from_ref(&parent),
+        "the sub-agent is linked to its parent"
+    );
+    let (status, ack) = append(&h, &imp.auth, &child, 1, "child", 1, 4).await;
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(4))
+    );
+    assert_eq!(finalize(&h, &imp.auth, &child, 1, 4).await, StatusCode::OK);
+    assert_eq!(recorded(&h, &child), messages("child", 1, 4));
+    assert!(
+        recording_bytes(&h, &parent) == parent_bytes,
+        "an imported sub-agent's upload changed its imported parent's recording"
+    );
+    assert_eq!(acknowledged(&h, &parent).await, Some(3));
+
+    // A live session naming the imported session as its fan-out parent.
+    let live_child = live_child_of(&h, &owner, &parent).await;
+    let (status, ack) = append_request(&h, &owner, &live_child, None, "live", 1, 2).await;
+    log.record(format!("live child of the imported parent: {status} {ack}"));
+    assert_eq!(
+        (status, ack["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(2))
+    );
+    assert!(
+        recording_bytes(&h, &parent) == parent_bytes,
+        "a live sub-session's events were projected into an imported recording: {:?}",
+        recorded(&h, &parent)
+    );
+    assert_eq!(acknowledged(&h, &parent).await, Some(3));
+    let mut expected = messages("old", 1, 2);
+    expected.extend(messages("parent", 3, 3));
+    assert_eq!(recorded(&h, &parent), expected);
+
+    // A live parent still receives its live sub-session's events.
+    ah_local_db::test_insert_minimal_session_row(h.db.pool(), "live-parent", &default_org())
+        .await
+        .expect("live parent");
+    let live_parent_child = live_child_of(&h, &owner, "live-parent").await;
+    let (status, _) = append_request(&h, &owner, &live_parent_child, None, "projected", 1, 1).await;
+    assert_eq!(status, StatusCode::OK);
+    let path = events_ahr_path(&h.recordings_dir, "live-parent");
+    let projected = reconstruct_session_events(&path).expect("the live parent's recording");
+    log.record(format!("live parent: {projected:?}"));
+    assert!(
+        projected.iter().any(|event| matches!(
+            event,
+            SessionEvent::SubAgent(sub_agent)
+                if sub_agent.sub_agent_id == live_parent_child.as_bytes()
+                    && sub_agent.parent_session_id == b"live-parent"
+        )),
+        "a live parent receives its sub-session's events: {projected:?}"
+    );
+}
+
 // =============================================================================
 // PostgreSQL
 // =============================================================================
@@ -1264,7 +1865,8 @@ async fn open_postgres() -> Database {
 
 /// The hosted migration: the store operations the registration route runs,
 /// on PostgreSQL. The key is unique within a tenant only, links resolve,
-/// the native-file values compare and set, the index row truncates and
+/// the native-file values compare and set, the recording generation
+/// advances, the index row truncates and
 /// reopens, and the gateway refuses a `session_import` token to an SVID
 /// without an owner there.
 #[tokio::test(flavor = "multi_thread")]
@@ -1400,6 +2002,19 @@ async fn postgres_store_operations() {
         .await
         .expect("stale update"),
         "a stale expectation changes nothing"
+    );
+    // A re-import raises the recording generation, in its tenant only.
+    assert_eq!(
+        ImportedSessions::advance_recording_generation(tx.as_mut(), &org_a, &parent)
+            .await
+            .expect("advance"),
+        Some(2)
+    );
+    assert_eq!(
+        ImportedSessions::advance_recording_generation(tx.as_mut(), &org_b, &parent)
+            .await
+            .expect("advance in another tenant"),
+        None
     );
     tx.commit().await.expect("commit");
 

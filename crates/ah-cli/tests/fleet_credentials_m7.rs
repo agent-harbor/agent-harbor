@@ -29,8 +29,11 @@
 //! [`test_background_pass_materializes_retries_and_applies_tombstones`] (the
 //! daemon pass, called directly), [`test_removal_edges_unsealed_account_and_locked_vault`]
 //! (no tombstone for an account the sync policy never sealed; a removal made
-//! with the vault locked) and [`test_enroll_pinned_to_another_vault_is_refused`]
-//! (`--vault-fingerprint` fails closed).
+//! with the vault locked), [`test_enroll_pinned_to_another_vault_is_refused`]
+//! (`--vault-fingerprint` fails closed), [`test_enroll_resumes_after_timeout_and_later_approval`]
+//! (an approval after `enroll` stopped waiting is finished by the next `enroll`)
+//! and [`test_enroll_drops_a_saved_request_gone_from_the_server`] (an expired or
+//! removed request is dropped with a clear message).
 //!
 //! # Mocks and substitutions (justification)
 //!
@@ -334,7 +337,7 @@ impl Host {
         let observed = work.join("observed-env.txt");
         let _ = std::fs::remove_file(&observed);
         let agent = self.home.join("fake-claude");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &agent,
             format!(
                 "#!/bin/sh\n\
@@ -348,11 +351,6 @@ impl Host {
             ),
         )
         .expect("write the stand-in agent");
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod the stand-in agent");
-        }
         init_git_repo(&work);
         let mut cmd = self.ah_with(
             &[
@@ -505,22 +503,24 @@ impl Relay {
     /// The stored version of an object, read from the relay's own store (the
     /// object id is the file name; the file holds `{version, ciphertext}`).
     fn object_version(&self, object_id: &str) -> Option<i64> {
-        fn find(dir: &Path, file_name: &str) -> Option<PathBuf> {
-            for entry in std::fs::read_dir(dir).ok()?.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    if let Some(found) = find(&path, file_name) {
-                        return Some(found);
-                    }
-                } else if path.file_name().and_then(|n| n.to_str()) == Some(file_name) {
-                    return Some(path);
-                }
-            }
-            None
-        }
-        let path = find(self.objects_dir.path(), &format!("{object_id}.json"))?;
+        let path = Self::find_file(self.objects_dir.path(), &format!("{object_id}.json"))?;
         let doc: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
         doc.get("version").and_then(Value::as_i64)
+    }
+
+    /// The file named `file_name` anywhere under `dir` (a relay store).
+    fn find_file(dir: &Path, file_name: &str) -> Option<PathBuf> {
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = Self::find_file(&path, file_name) {
+                    return Some(found);
+                }
+            } else if path.file_name().and_then(|n| n.to_str()) == Some(file_name) {
+                return Some(path);
+            }
+        }
+        None
     }
 }
 
@@ -547,12 +547,16 @@ async fn device_a_with_account(relay: &Relay, log: &TestLog) -> Host {
 /// approves it. A wrong fingerprint approves nothing. Returns `b`'s exit output.
 fn enroll_through_relay(a: &Host, b: &Host, log: &TestLog) -> Output {
     b.register_relay_for(a, log);
+    // A fresh joiner has no vault; one holding a copied `umk.json` has one
+    // that is not a device (decision Q49).
+    let had_vault = ah_vault::Vault::open(b.credentials_dir()).is_initialized();
     let mut child = spawn_enroll(b, &[], log);
-    // The joiner is waiting on the relay: it has no vault yet.
+    // The joiner is waiting on the relay: nothing is written before approval.
     let fingerprint = wait_for_pending_fingerprint(a, log);
+    let waiting = ah_vault::Vault::open(b.credentials_dir());
     assert!(
-        !ah_vault::Vault::open(b.credentials_dir()).is_initialized(),
-        "the joiner has no vault before it is approved"
+        waiting.is_initialized() == had_vault && !waiting.is_device(),
+        "the joiner's vault is unchanged before it is approved"
     );
 
     // Operator-present approval: a fingerprint that is not the one the joining
@@ -1136,6 +1140,338 @@ async fn test_enroll_pinned_to_another_vault_is_refused() {
     assert!(right.registry_names().await.contains(ACCOUNT));
 }
 
+// -----------------------------------------------------------------------------
+// Resuming a pending enrollment (an approval after `enroll` stopped waiting)
+// -----------------------------------------------------------------------------
+
+/// `b`'s saved pending enrollment (`vault/pending-enrollment.json`), if any.
+fn saved_pending(b: &Host) -> Option<Value> {
+    let path = b.credentials_dir().join("vault").join("pending-enrollment.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(serde_json::from_str(&text).expect("the pending enrollment is JSON"))
+}
+
+/// Run `device enroll` on `b` to completion with `wait` seconds and `b`'s own
+/// passphrase (or `passphrase` when given).
+fn enroll_once(b: &Host, wait: &str, passphrase: Option<&str>, log: &TestLog) -> Output {
+    let args = [
+        "credentials",
+        "device",
+        "enroll",
+        "--server",
+        RELAY_NAME,
+        "--device-name",
+        "device-b",
+        "--wait",
+        wait,
+    ];
+    let mut cmd = b.ah_with(&args, passphrase.is_none());
+    if let Some(passphrase) = passphrase {
+        cmd.env("AH_VAULT_PASSPHRASE", passphrase);
+    }
+    b.run(
+        cmd,
+        &format!("device enroll --wait {wait}"),
+        None,
+        log,
+        true,
+    )
+}
+
+/// The relay's pending requests, as `a` lists them.
+fn relay_pending(a: &Host, log: &TestLog) -> Vec<Value> {
+    a.must_json(
+        &[
+            "credentials",
+            "--json",
+            "device",
+            "pending",
+            "--server",
+            RELAY_NAME,
+        ],
+        log,
+    )["pending"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Enroll times out: the request stays on the relay and on the joining host,
+/// sealed under its passphrase. The approval then happens with nothing waiting,
+/// and the next `device enroll` finishes with the saved keypair (the joined
+/// device is the one that was approved). A wrong passphrase opens nothing and
+/// drops nothing (G2, `specs/Self-Hosted-Fleet.md` § 3.6.1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn test_enroll_resumes_after_timeout_and_later_approval() {
+    let log = TestLog::new("enroll-resume");
+    let relay = Relay::start().await;
+    let a = device_a_with_account(&relay, &log).await;
+    let b = Host::new("device-b", PASS_B);
+    b.register_relay_for(&a, &log);
+
+    let timed_out = enroll_once(&b, "2", None, &log);
+    assert!(!timed_out.status.success(), "nothing approved it in time");
+    let stderr = String::from_utf8_lossy(&timed_out.stderr);
+    assert!(
+        stderr.contains("stays on the server") && stderr.contains("enroll` here again"),
+        "the timeout says the request is kept and how to finish: {stderr}"
+    );
+    assert!(
+        !ah_vault::Vault::open(b.credentials_dir()).is_initialized(),
+        "no vault before the approval"
+    );
+    let saved = saved_pending(&b).expect("the request is saved on the joining host");
+    let request_id = saved["request"]["id"].as_str().expect("request id").to_string();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let vault_dir = b.credentials_dir().join("vault");
+        let file = vault_dir.join("pending-enrollment.json");
+        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode(&file), 0o600, "the saved request is owner-only");
+        assert_eq!(mode(&vault_dir), 0o700, "in the owner-only vault directory");
+        let text = std::fs::read_to_string(&file).expect("read saved request");
+        assert!(!text.contains(PASS_B), "the passphrase is not stored");
+        assert!(
+            saved["wrapped_x25519_secret"].as_str().is_some_and(|s| !s.is_empty())
+                && saved["wrapped_ed25519_seed"].as_str().is_some_and(|s| !s.is_empty()),
+            "the private half is stored wrapped"
+        );
+    }
+    let pending = relay_pending(&a, &log);
+    assert_eq!(
+        pending.len(),
+        1,
+        "the timeout keeps the request on the relay: {pending:?}"
+    );
+    let fingerprint = pending[0]["fingerprint"].as_str().expect("fingerprint").to_string();
+
+    // A run with another passphrase cannot open the saved keypair and drops nothing.
+    let wrong = enroll_once(&b, "2", Some("not-the-passphrase-it-was-saved-with"), &log);
+    assert!(!wrong.status.success());
+    assert!(
+        String::from_utf8_lossy(&wrong.stderr).contains("could not open the pending enrollment"),
+        "the refusal says why: {}",
+        String::from_utf8_lossy(&wrong.stderr)
+    );
+    assert!(saved_pending(&b).is_some(), "the saved request is kept");
+    assert_eq!(relay_pending(&a, &log).len(), 1, "and so is the relay's");
+
+    // The approval happens while nothing on the joining host is waiting.
+    a.must(
+        &[
+            "credentials",
+            "device",
+            "approve",
+            &fingerprint,
+            "--server",
+            RELAY_NAME,
+        ],
+        &log,
+    );
+    let resumed = enroll_once(&b, "60", None, &log);
+    assert!(
+        resumed.status.success(),
+        "the next enroll finishes the approved request; {}",
+        log.context()
+    );
+    let vault = ah_vault::Vault::open(b.credentials_dir());
+    assert!(vault.is_initialized(), "the host joined the vault");
+    assert_eq!(
+        vault.read_this_device().expect("this device").id,
+        request_id,
+        "it joined as the device that was approved, with the saved keypair"
+    );
+    assert!(saved_pending(&b).is_none(), "the saved request is removed");
+    assert!(
+        relay_pending(&a, &log).is_empty(),
+        "and the relay entry is removed"
+    );
+    assert!(b.registry_names().await.contains(ACCOUNT), "and it pulled");
+}
+
+/// A saved request the relay no longer has is dropped with a clear message:
+/// one that expired (the relay keeps a request for an hour) and one that was
+/// removed on the server (an approver withdrawing it). Nothing is joined.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn test_enroll_drops_a_saved_request_gone_from_the_server() {
+    let log = TestLog::new("enroll-gone");
+    let relay = Relay::start().await;
+    let a = device_a_with_account(&relay, &log).await;
+    let b = Host::new("device-b", PASS_B);
+    b.register_relay_for(&a, &log);
+
+    // Expired: the relay's copy is made older than its one-hour lifetime.
+    assert!(!enroll_once(&b, "2", None, &log).status.success());
+    let id = saved_pending(&b).expect("saved")["request"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let entry = Relay::find_file(relay.enrollments_dir.path(), &format!("{id}.json"))
+        .expect("the relay stores the request");
+    let mut stored: Value =
+        serde_json::from_str(&std::fs::read_to_string(&entry).expect("read entry")).expect("json");
+    stored["created_at_ms"] = Value::from(chrono::Utc::now().timestamp_millis() - 2 * 3_600_000);
+    std::fs::write(&entry, stored.to_string()).expect("age the relay entry");
+    let expired = enroll_once(&b, "2", None, &log);
+    assert!(!expired.status.success());
+    let stderr = String::from_utf8_lossy(&expired.stderr);
+    assert!(
+        stderr.contains("no longer on the server") && stderr.contains("saved request was deleted"),
+        "the expiry is explained: {stderr}"
+    );
+    assert!(saved_pending(&b).is_none(), "the saved request is dropped");
+    assert!(!ah_vault::Vault::open(b.credentials_dir()).is_initialized());
+
+    // Removed on the server: a new request (the next run posts one), withdrawn.
+    assert!(!enroll_once(&b, "2", None, &log).status.success());
+    let id = saved_pending(&b).expect("a new request is saved")["request"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let response = reqwest::Client::new()
+        .delete(format!("{}/api/v1/vault/enrollments/{id}", relay.url()))
+        .header("authorization", format!("ApiKey {}", relay.api_key))
+        .send()
+        .await
+        .expect("DELETE enrollment");
+    assert!(response.status().is_success(), "{}", response.status());
+    let removed = enroll_once(&b, "2", None, &log);
+    assert!(!removed.status.success());
+    assert!(
+        String::from_utf8_lossy(&removed.stderr).contains("no longer on the server"),
+        "the removal is explained: {}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+    assert!(saved_pending(&b).is_none(), "the saved request is dropped");
+    assert!(!ah_vault::Vault::open(b.credentials_dir()).is_initialized());
+    assert!(relay_pending(&a, &log).is_empty());
+}
+
+/// Copy `from`'s `vault/umk.json` (only that file) into `to`: a host that
+/// received the vault key by hand, the way a proxy host was set up before
+/// decision Q49.
+fn copy_umk(from: &Host, to: &Host) {
+    let vault_dir = to.credentials_dir().join("vault");
+    std::fs::create_dir_all(&vault_dir).expect("mkdir the copied vault");
+    std::fs::copy(
+        from.credentials_dir().join("vault").join("umk.json"),
+        vault_dir.join("umk.json"),
+    )
+    .expect("copy umk.json");
+}
+
+/// Decision Q49 (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § The proxy
+/// host's vault device): a host whose vault came as a copied `umk.json` was
+/// refused by `device enroll` ("already has a vault") and so could never
+/// become the vault device custody needs. Now it enrolls into the vault it
+/// holds like a new host: an enrolled device approves it by fingerprint, it
+/// gets a device record of its own (the one `serve-remote` names in the proxy
+/// store marker), the approving device's roster lists it (what a `push`
+/// handover needs), and the copied key file is replaced by its own wrapping
+/// under its own passphrase. A host holding a copy of another vault is
+/// refused when the grant arrives, and keeps its copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn test_host_with_a_copied_vault_enrolls_as_a_device() {
+    let log = TestLog::new("copied-umk-enroll");
+    let relay = Relay::start().await;
+    let a = device_a_with_account(&relay, &log).await;
+
+    let b = Host::new("device-b", PASS_B);
+    copy_umk(&a, &b);
+    let copied = ah_vault::Vault::open(b.credentials_dir());
+    assert!(
+        copied.is_initialized() && !copied.is_device(),
+        "a copied umk.json is a vault but not a device"
+    );
+    assert!(
+        ah_credentials::held::this_host_device_id(&b.credentials_config()).is_none(),
+        "a copy has no device id for the proxy store to name"
+    );
+
+    let joined = enroll_through_relay(&a, &b, &log);
+    assert!(
+        joined.status.success(),
+        "a host holding a copy of the vault enrolls; {}",
+        log.context()
+    );
+    let vault = ah_vault::Vault::open(b.credentials_dir());
+    assert!(vault.is_device(), "the host is a device now");
+    let device_id = ah_credentials::held::this_host_device_id(&b.credentials_config())
+        .expect("the device id a proxy store marker names");
+    let roster = a.must_json(&["credentials", "--json", "device", "list"], &log);
+    assert!(
+        roster["devices"]
+            .as_array()
+            .is_some_and(|devices| devices.iter().any(|d| d["id"] == device_id.as_str())),
+        "the approving device's roster lists the new device: {roster}"
+    );
+    {
+        let mut vault = ah_vault::Vault::open(b.credentials_dir());
+        assert!(
+            vault.unlock(PASS_A).is_err(),
+            "the copied key file was replaced"
+        );
+        vault.unlock(PASS_B).expect("the host's own passphrase opens the vault");
+    }
+    assert!(
+        b.registry_names().await.contains(ACCOUNT),
+        "the enrolled host pulled the vault's accounts"
+    );
+
+    // A copy of another vault: the grant of this vault is refused and the
+    // copy is left as it was.
+    let stranger_dir = tempfile::tempdir().expect("stranger vault dir");
+    let stranger = Host::at(
+        "stranger",
+        "stranger-passphrase",
+        stranger_dir.path().join("home"),
+    );
+    {
+        let mut vault = ah_vault::Vault::open(stranger.credentials_dir());
+        vault
+            .create_first_device("stranger-passphrase", "stranger")
+            .expect("another vault");
+    }
+    let c = Host::new("device-c", PASS_B);
+    copy_umk(&stranger, &c);
+    let copied_umk =
+        std::fs::read(c.credentials_dir().join("vault").join("umk.json")).expect("read the copy");
+    c.register_relay_for(&a, &log);
+    let mut child = spawn_enroll(&c, &[], &log);
+    let fingerprint = wait_for_pending_fingerprint(&a, &log);
+    a.must(
+        &[
+            "credentials",
+            "device",
+            "approve",
+            &fingerprint,
+            "--server",
+            RELAY_NAME,
+        ],
+        &log,
+    );
+    let refused = wait_for_exit(&mut child, Duration::from_secs(120), &log);
+    assert!(
+        !refused.status.success(),
+        "a grant of another vault than the copy is refused; {}",
+        log.context()
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("this host holds the vault"),
+        "the refusal names the vault the host holds; {}",
+        log.context()
+    );
+    assert!(!ah_vault::Vault::open(c.credentials_dir()).is_device());
+    assert_eq!(
+        std::fs::read(c.credentials_dir().join("vault").join("umk.json")).expect("read"),
+        copied_umk,
+        "the copy is unchanged"
+    );
+}
+
 /// Names of the accounts in `host`'s registry, as `name/agent` labels.
 async fn registry_labels(host: &Host) -> BTreeSet<String> {
     ah_credentials::storage::load_registry(&host.credentials_config())
@@ -1504,7 +1840,7 @@ async fn test_remote_session_gets_projected_setup_token() -> anyhow::Result<()> 
     std::fs::create_dir_all(&bin_dir)?;
     let marker = root.join("m7-exec.ran");
     let agent = bin_dir.join("claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &agent,
         format!(
             "#!/bin/sh\n\
@@ -1517,10 +1853,6 @@ async fn test_remote_session_gets_projected_setup_token() -> anyhow::Result<()> 
             marker.display()
         ),
     )?;
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))?;
-    }
     let mut path = std::ffi::OsString::from(bin_dir.as_os_str());
     if let Some(inherited) = std::env::var_os("PATH") {
         path.push(":");

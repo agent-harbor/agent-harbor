@@ -1261,6 +1261,7 @@ mod tests {
     /// - `Serialize`/`Deserialize` on data types work (via serde_json
     ///   round-trip)
     #[test]
+    #[serial_test::parallel(env)]
     fn test_vm_orchestrator_trait_compiles() {
         // 1. Trait is object-safe: we can name `dyn VmOrchestrator`.
         fn _assert_object_safe(_: &dyn VmOrchestrator) {}
@@ -1389,6 +1390,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unsupported_non_qemu_backend_rejects_carrierless_image_build_before_creation() {
         use crate::backends::docker::DockerOrchestrator;
 
@@ -1427,6 +1429,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn durable_rename_reports_post_publication_sync_failure_truthfully() {
         let log_path = orchestrator_test_log_path(
             "durable-rename-reports-post-publication-sync-failure-truthfully",
@@ -1485,6 +1488,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_image_exists_uses_provider_image_listing_without_a_digest() {
         use crate::mock::MockVmOrchestrator;
 

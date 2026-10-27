@@ -83,8 +83,25 @@
               "null"
             ]
           },
+          "allow-dynamic": {
+            "description": "Let a human approve an operation outside the allowlist (default `false`). Inspectable endpoints only.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "allowed-accounts": {
             "description": "The LLM accounts the source's content may reach (`personal`, `claude:personal`, `custom:<id>`). Absent: unrestricted.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowed-operations": {
+            "description": "Glob allowlist of the operations admitted without approval. Inspectable endpoints only.",
             "items": {
               "type": "string"
             },
@@ -100,6 +117,20 @@
             },
             "type": [
               "array",
+              "null"
+            ]
+          },
+          "auth-header": {
+            "description": "For `http` and `grpc` endpoints: the header that carries the credential (default `authorization`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "credential": {
+            "description": "The credential the broker presents upstream, as a reference (`vault:<name>`), never a value. Endpoints only.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -124,6 +155,21 @@
           },
           "path": {
             "description": "A directory source's path (`~` is the home directory). Directories only, and only from the user's own layers.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "protocol": {
+            "description": "An endpoint's protocol (`postgres`, `http`, `grpc`, `tls`). Endpoints only, and only from the user's own layers.",
+            "enum": [
+              "postgres",
+              "mysql",
+              "redis",
+              "http",
+              "grpc",
+              "tls"
+            ],
             "type": [
               "string",
               "null"
@@ -154,6 +200,15 @@
                 ],
                 "description": "Content bytes served per hour (`\"2MiB\"` or a bare integer)."
               },
+              "rows-per-hour": {
+                "description": "Result rows an agent session reads from a `postgres` endpoint per hour. Endpoints only.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "sessions-per-hour": {
                 "description": "Session transcripts fetched per hour.",
                 "format": "uint64",
@@ -175,6 +230,38 @@
             },
             "type": [
               "object",
+              "null"
+            ]
+          },
+          "read-only": {
+            "description": "Refuse every operation that may write (default `true`). Inspectable endpoints only (not `tls`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "upstream": {
+            "description": "Where an endpoint's broker connects, never a credential. Endpoints only, and only from the user's own layers.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upstream-ca": {
+            "description": "An extra trust anchor (absolute path to a PEM file) for the upstream's certificate. Endpoints only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upstream-tls": {
+            "description": "TLS on the broker's upstream connection. Endpoints only.",
+            "enum": [
+              "verify",
+              "disable"
+            ],
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -650,6 +737,141 @@
             "null"
           ]
         }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "history-accounts": {
+      "additionalProperties": {
+        "additionalProperties": false,
+        "description": "Minimal history account for schema generation (mirrors `ah_config_types::data_sources::history_accounts::HistoryAccountConfig`). Defined only by layers that may widen (SDS9).",
+        "properties": {
+          "account": {
+            "description": "The provider's account id the credential must sign in as (an export or a local store: the account's name, required).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "api-base": {
+            "description": "The API base URL (https://, or http:// to a loopback host).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "credential": {
+            "description": "`vault:<name>`: the vault service credential the adapter signs in with; never a value.",
+            "pattern": "^vault:[A-Za-z0-9][A-Za-z0-9._-]*$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "host": {
+            "description": "The IMAP server's host name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mailboxes": {
+            "description": "The IMAP mailboxes to read (default [\"INBOX\"]).",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "max-pages": {
+            "description": "Pages one sync fetches at most (default 20).",
+            "format": "uint32",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "path": {
+            "description": "The export directory or file, or the local store.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "platform": {
+            "description": "The adapter that reads the account.",
+            "enum": [
+              "slack",
+              "slack-export",
+              "discord-export",
+              "telegram-export",
+              "whatsapp-export",
+              "gmail",
+              "outlook",
+              "imap",
+              "github",
+              "gitlab",
+              "apple-messages"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "description": "The IMAP server's port (default 993).",
+            "format": "uint16",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repositories": {
+            "description": "The GitHub repositories (owner/name) or GitLab projects (group/name) to read.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "security": {
+            "description": "IMAP transport security (tls, the default, or none on loopback).",
+            "enum": [
+              "tls",
+              "none"
+            ],
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "self-names": {
+            "description": "The author names that are the user in an export.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "username": {
+            "description": "The IMAP login name.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "type": [
         "object",

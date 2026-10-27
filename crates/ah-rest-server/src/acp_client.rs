@@ -1426,6 +1426,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_file_operations() {
         let local = tokio::task::LocalSet::new();
         local
@@ -1464,6 +1465,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_path_traversal_prevention() {
         let local = tokio::task::LocalSet::new();
         local
@@ -1489,6 +1491,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_permission_auto_approve() {
         let local = tokio::task::LocalSet::new();
         local
@@ -1538,6 +1541,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_subdirectory_file_operations() {
         let local = tokio::task::LocalSet::new();
         local
@@ -1580,6 +1584,7 @@ mod tests {
     /// held), released via `answer_question`, and mapped back to the tool RESULT
     /// the agent expects (`RequestUserInputResponse`, keyed by question id).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_request_user_input_recognized_parked_and_released() {
         use crate::acp_client::{BlockingQuestion as _BQ, BlockingQuestionPark};
         use std::sync::Mutex as StdMutex;
@@ -1669,6 +1674,7 @@ mod tests {
 
     /// A non-question tool-input is NOT misclassified as a request_user_input.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_request_user_input_rejects_non_question() {
         assert!(parse_request_user_input(&serde_json::json!({ "cmd": "ls" })).is_none());
         assert!(parse_request_user_input(&serde_json::json!({ "questions": [] })).is_none());
@@ -1681,6 +1687,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_unregister_cleanup() {
         let local = tokio::task::LocalSet::new();
         local

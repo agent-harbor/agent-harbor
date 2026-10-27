@@ -672,21 +672,12 @@ impl AgentExecutor for OpenCode {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting OpenCode version");
 
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {}",
-                        e
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1128,6 +1119,7 @@ mod tests {
 
     /// Verifies credential_paths includes opencode auth.json.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_paths() {
         let paths = credential_paths();
         assert!(paths.contains(&PathBuf::from(".local/share/opencode/auth.json")));
@@ -1135,6 +1127,7 @@ mod tests {
 
     /// Verifies config_paths includes both opencode config file variants.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_paths() {
         let paths = config_paths();
         assert!(paths.contains(&PathBuf::from(".config/opencode/.opencode.json")));
@@ -1143,6 +1136,7 @@ mod tests {
 
     /// Verifies state_paths includes OpenCode's model selection state.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_state_paths() {
         let paths = state_paths();
         assert!(paths.contains(&PathBuf::from(".local/state/opencode/model.json")));
@@ -1150,6 +1144,7 @@ mod tests {
 
     /// Verifies opencode data directory created in session home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_session_opencode_home_creates_directory() {
         let temp = TempDir::new().unwrap();
         let session_home = temp.path();
@@ -1165,6 +1160,7 @@ mod tests {
 
     /// Verifies agent name returns "opencode".
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_name() {
         let agent = OpenCode::new();
         assert_eq!(agent.name(), "opencode");
@@ -1241,18 +1237,16 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn non_interactive_run_gets_a_closed_stdin() {
-        use std::os::unix::fs::PermissionsExt as _;
         use tokio::io::AsyncReadExt as _;
 
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
         let stand_in = home.path().join("opencode");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &stand_in,
             "#!/bin/sh\ncat >/dev/null\necho stdin-reached-eof\n",
         )
         .unwrap();
-        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
         let agent = OpenCode {
             binary_path: stand_in.to_string_lossy().into_owned(),
         };
@@ -1527,6 +1521,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_snapshot_plugin_uses_structured_spawn_with_label() {
         let work = TempDir::new().unwrap();
         let agent = OpenCode {
@@ -1563,6 +1558,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_snapshot_command_argv_removes_stderr_redirection() {
         let (command, args) = snapshot_command_argv(
             "ah agent fs snapshot --recorder-socket /tmp/recorder.sock 2>/dev/null",
@@ -1584,6 +1580,7 @@ mod tests {
 
     /// Verifies config directory is ~/.config/opencode under home.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_config_dir() {
         let agent = OpenCode::new();
         let home = PathBuf::from("/home/user");
@@ -1593,6 +1590,7 @@ mod tests {
 
     /// Verifies state directory is ~/.local/share/opencode under home.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_state_dir() {
         let agent = OpenCode::new();
         let home = PathBuf::from("/home/user");
@@ -1602,6 +1600,7 @@ mod tests {
 
     /// Verifies version parsing from "opencode X.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_parse_version() {
         let output = "opencode 0.6.3";
         let result = OpenCode::parse_version(output);
@@ -1612,6 +1611,7 @@ mod tests {
 
     /// Verifies version parsing from bare version number string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_parse_version_simple() {
         let output = "0.6.3";
         let result = OpenCode::parse_version(output);
@@ -1622,6 +1622,7 @@ mod tests {
 
     /// Verifies version parsing from "vX.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_parse_version_with_v_prefix() {
         let output = "v0.6.3";
         let result = OpenCode::parse_version(output);
@@ -1632,6 +1633,7 @@ mod tests {
 
     /// Verifies version parsing fails gracefully on invalid output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_parse_version_invalid() {
         let output = "invalid version output";
         let result = OpenCode::parse_version(output);
@@ -1640,6 +1642,7 @@ mod tests {
 
     /// Verifies credential_paths returns expected paths via trait method.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_credential_paths_trait() {
         let agent = OpenCode::new();
         let paths = agent.credential_paths();
@@ -1648,6 +1651,7 @@ mod tests {
 
     /// Verifies API key extraction from auth.json with direct api_key.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_api_key_direct() {
         let auth_json = r#"{"api_key": "test-api-key-12345"}"#;
         let result = OpenCode::extract_api_key_from_auth(auth_json);
@@ -1657,6 +1661,7 @@ mod tests {
 
     /// Verifies API key extraction from auth.json with provider-specific key.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_api_key_provider_specific() {
         let auth_json = r#"{"anthropic": {"api_key": "sk-ant-test-key"}}"#;
         let result = OpenCode::extract_api_key_from_auth(auth_json);
@@ -1666,6 +1671,7 @@ mod tests {
 
     /// Verifies None returned when no API key found in auth.json.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_api_key_missing() {
         let auth_json = r#"{"some_other_field": "value"}"#;
         let result = OpenCode::extract_api_key_from_auth(auth_json);
@@ -1675,6 +1681,7 @@ mod tests {
 
     /// Verifies error returned for invalid JSON.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_api_key_invalid_json() {
         let auth_json = "not valid json";
         let result = OpenCode::extract_api_key_from_auth(auth_json);

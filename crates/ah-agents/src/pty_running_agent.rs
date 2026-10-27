@@ -1473,6 +1473,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prompt_writes_text_and_newline_to_pty() {
         let (agent, mut reader) = make_agent("pty-1");
         let mut rx = agent.subscribe_events();
@@ -1493,6 +1494,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn keystrokes_write_raw_bytes() {
         let (agent, mut reader) = make_agent("pty-2");
         agent
@@ -1505,6 +1507,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn acp_request_rejected() {
         let (agent, _reader) = make_agent("pty-3");
         let err = agent
@@ -1515,6 +1518,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn set_model_and_permissions_are_not_supported() {
         let (agent, _reader) = make_agent("pty-4");
         let err = agent.set_model("claude-3.5").await.expect_err("must reject");
@@ -1524,6 +1528,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn output_buffer_is_bounded_and_observable() {
         let (agent, _reader) = make_agent("pty-5");
         agent.feed_output(b"hello").await;
@@ -1535,6 +1540,7 @@ mod tests {
     /// EP16: a subscriber sees every chunk fed after it subscribed, in order,
     /// which the rolling snapshot cannot promise.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn output_subscribers_see_the_stream_from_subscription() {
         let (agent, _reader) = make_agent("pty-5b");
         agent.feed_output(b"before").await;
@@ -1547,6 +1553,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn new_instance_rejects_redirect_and_reports_incapable() {
         // A `new`-wrapped adapter does not own a spawn, so it cannot inject a
         // redirect env — it must advertise `command_redirect: false` and reject
@@ -1760,6 +1767,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn spawn_stop_kills_owned_child() {
         use ah_running_agent::RunningAgent;
 
@@ -1789,6 +1797,7 @@ mod tests {
     /// char by char for EP16.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::parallel(env)]
     async fn interleaved_input_and_output_lose_nothing() {
         use ah_running_agent::RunningAgent;
         // Echo every line back, while also printing continuously so reads are
@@ -1846,6 +1855,7 @@ mod tests {
     /// reaches a subscriber.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn spawn_in_runs_the_agent_in_its_working_dir() {
         use ah_running_agent::RunningAgent;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1879,6 +1889,7 @@ mod tests {
     /// no-op-vs-real distinction only matters for LD_PRELOAD-immune agents).
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn agentharborfs_guard_dynamic_agent_is_unchanged() {
         let self_exe = std::env::current_exe().expect("current exe");
         // Sanity: the test runner IS dynamically linked (has PT_INTERP).
@@ -1911,6 +1922,7 @@ mod tests {
     /// the target were static. Returns `None`.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn agentharborfs_guard_absent_when_no_interpose_env() {
         let self_exe = std::env::current_exe().expect("current exe");
         // Command-trace-only env (no AGENTHARBORFS_INTERPOSE_SOCKET) → no guard.
@@ -1925,6 +1937,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn notify_exited_wakes_waiters() {
         let (agent, _reader) = make_agent("pty-6");
         let agent = Arc::new(agent);
@@ -1949,6 +1962,7 @@ mod tests {
     /// for as long as the process lived. Observed through the runtime's count
     /// of live tasks, which returns to what it was before the attach.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stopping_the_adapter_ends_the_attached_watchers_task() {
         let metrics = tokio::runtime::Handle::current().metrics();
         let dir = tempfile::TempDir::new().expect("temp dir");

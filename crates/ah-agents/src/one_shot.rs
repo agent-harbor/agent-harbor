@@ -325,6 +325,7 @@ mod tests {
     /// The `ai --ah-lite` wrapper's one-shot arguments are one-shot for every
     /// agent; the same agents' interactive arguments are not.
     #[test]
+    #[serial_test::parallel(env)]
     fn one_shot_passthrough_is_recognised_per_agent() {
         let one_shot = [
             (
@@ -388,6 +389,7 @@ mod tests {
     /// and wrapped in terminal escapes; ordinary output is not; the refusal is
     /// reported once.
     #[test]
+    #[serial_test::parallel(env)]
     fn output_watch_reports_a_login_prompt_once() {
         let now = Instant::now();
         let mut agy = OneShotOutputWatch::new(AgentSoftware::AntiGravity, now);
@@ -438,6 +440,7 @@ mod tests {
     /// Silence is reported once, after the threshold, and visible output
     /// restarts the clock; escapes alone do not.
     #[test]
+    #[serial_test::parallel(env)]
     fn output_watch_reports_a_long_silence_once() {
         let start = Instant::now();
         let threshold = Duration::from_secs(10);
@@ -469,6 +472,7 @@ mod tests {
     /// output (OpenCode); `claude -p`, `codex exec` and the other modes that
     /// print only at the end of the turn are reported and kept running.
     #[test]
+    #[serial_test::parallel(env)]
     fn long_silence_stops_only_a_streaming_one_shot_agent() {
         let start = Instant::now();
         let threshold = Duration::from_secs(10);

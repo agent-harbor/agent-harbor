@@ -267,6 +267,64 @@
           }
         }
       },
+      "AccountLastRefresh": {
+        "type": "object",
+        "description": "The record of an account's refresh (milestone AL26): which paths it\ntried, in order, and which one served. Kept in the device daemon's\nmemory: a restart forgets it, and a server never has one.",
+        "required": [
+          "finished_at_ms",
+          "trigger",
+          "outcome",
+          "windows",
+          "fell_back",
+          "attempts"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountRefreshAttempt"
+            },
+            "description": "The paths passed over, then the paths called, in order."
+          },
+          "fell_back": {
+            "type": "boolean",
+            "description": "A path ran after another path of the chain failed, could not serve\nthe account, or was passed over."
+          },
+          "finished_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it ended (Unix milliseconds)."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`ok` when a path served, otherwise the outcome of the last path\ncalled."
+          },
+          "served_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The path that served the account; absent when none did."
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The source the serving path's readings carry; absent when none\nserved."
+          },
+          "trigger": {
+            "type": "string",
+            "description": "What started it ([`refresh_trigger`])."
+          },
+          "windows": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Windows recorded.",
+            "minimum": 0
+          }
+        }
+      },
       "AccountLimitCollector": {
         "type": "object",
         "description": "One collector's bookkeeping for an account (spec\n§ `account_limit_collector_state`).",
@@ -285,6 +343,28 @@
           "collector": {
             "type": "string",
             "description": "The collector's name."
+          },
+          "disagrees_with": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The primary collector this fallback disagreed with in its last three\nor more exercises in a row; absent otherwise. The dashboard shows\n\"disagrees with <primary collector>\" on the fallback."
+          },
+          "last_exercise_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When this collector was last exercised (Unix milliseconds); absent\nuntil it was."
+          },
+          "last_exercise_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The outcome of the last fallback exercise of this collector, `agree`\nor `disagree`; absent until an exercise read an answer (spec\n§ Collector health, \"Fallback exercise\"; milestone AL23)."
           },
           "last_outcome": {
             "type": [
@@ -322,6 +402,205 @@
               "$ref": "#/components/schemas/AccountLimitRefusedRequest"
             },
             "description": "What the collector's last run refused locally instead of sending to\nthe provider, by host and path template (the agent-screen collector's\ncollection mode, milestone AL19); empty for every other collector.\nNever a body, a header or a query string."
+          }
+        }
+      },
+      "AccountLimitHistory": {
+        "type": "object",
+        "description": "`GET /account-limits/{account_id}/history` (milestone AL18).",
+        "required": [
+          "now_ms",
+          "account_id",
+          "window_kind",
+          "scope",
+          "limit",
+          "truncated",
+          "rows"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "`<agent>:<name>`."
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The limit the rows were read with."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The server's clock when it read the rows (Unix milliseconds)."
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitHistoryRow"
+            },
+            "description": "Oldest first."
+          },
+          "scope": {
+            "type": "string",
+            "description": "The window's scope (`\"\"` for account-wide)."
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Whether older rows of the range were left out by `limit`; read them\nwith `until_ms` and `before_observation_id` set to the first row's\n`observed_at_ms` and `observation_id`."
+          },
+          "window_kind": {
+            "type": "string",
+            "description": "The window's period."
+          }
+        }
+      },
+      "AccountLimitHistoryQuery": {
+        "type": "object",
+        "description": "Query of `GET /account-limits/{account_id}/history` (milestone AL18).",
+        "properties": {
+          "before_observation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `until_ms`: also the rows observed at `until_ms` whose\n`observation_id` sorts before this one. An older page is read with\n`until_ms` and `before_observation_id` set to the first row's\n`observed_at_ms` and `observation_id`, so rows that share that\nmillisecond are neither skipped nor served twice. Refused (`400`)\nwithout `until_ms`."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "At most this many rows, 1-5000 (default 1000): the newest of the\nrange. A larger value is refused (`400`)."
+          },
+          "scope": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The window's scope; the account-wide window (`\"\"`) when omitted."
+          },
+          "since_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Only rows observed at or after this time (Unix milliseconds)."
+          },
+          "until_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Only rows observed before this time (Unix milliseconds)."
+          },
+          "window_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The window's period (`rolling_5h`, `weekly`, `daily`, `monthly`,\n`per_minute`, `credits`, `overage`, `other`). Required."
+          }
+        }
+      },
+      "AccountLimitHistoryRow": {
+        "type": "object",
+        "description": "One history row of a window, as stored (milestone AL18): a reading at its\nobservation time, not rendered at the response time (no presumed reset).\nIt holds no token, cookie or response body.",
+        "required": [
+          "observed_at_ms",
+          "status",
+          "source",
+          "device_id",
+          "observation_id",
+          "future_skew"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "description": "The device that observed it."
+          },
+          "future_skew": {
+            "type": "boolean",
+            "description": "Whether it lay more than a minute in the future of the database that\nstored it (it never became the latest row)."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider's name for the window."
+          },
+          "limit_value": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The limit in `unit`."
+          },
+          "observation_id": {
+            "type": "string",
+            "description": "The observation's ULID."
+          },
+          "observed_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was observed (skew-corrected Unix milliseconds)."
+          },
+          "reset_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Absolute reset time (Unix milliseconds)."
+          },
+          "source": {
+            "type": "string",
+            "description": "The source (`proxy_header`, `provider_api`, …)."
+          },
+          "source_detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Header family or endpoint path, never a query string."
+          },
+          "status": {
+            "type": "string",
+            "description": "`ok`, `warning`, `limited` or `unknown`, as observed."
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The unit."
+          },
+          "used": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Used amount in `unit`."
+          },
+          "used_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Used share, 0-100, as observed."
+          },
+          "window_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Window length in seconds."
           }
         }
       },
@@ -485,10 +764,36 @@
             },
             "description": "At most [`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`] observations."
           },
+          "refreshed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitObservationUpload"
+            },
+            "description": "The sender's own latest rows that a repeated reading refreshed without\na history row (deduplication keeps an unchanged reading out of history\nfor ten minutes), so they have no `local_seq` of their own and are not\namong `observations` (milestone AL16 review). Their times are already\non the server's clock: the sender corrected them by the skew the\nserver acknowledged, so the server stores them as they are, by the\nmerge key and in the latest row only. Each element's `local_seq` is\nthat of the sender's newest history row of the window (at least 1),\ninformational only; `reset_basis` is `absolute`. At most\n[`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`]; empty, and left out, for\nevery sender but a synchronizing device."
+          },
           "sent_at_ms": {
             "type": "integer",
             "format": "int64",
             "description": "The sender's clock when it sent the batch (Unix milliseconds); the\nserver estimates the sender's clock skew from it."
+          }
+        }
+      },
+      "AccountLimitObservationsConflict": {
+        "type": "object",
+        "description": "Body of the `409` answer to `POST /account-limits/observations:batch`\nwhen the server already stores a *different* observation of the sending\ndevice under a `local_seq` the batch uses (milestone AL16 review). That\nhappens when the device lost its database (or restored an older copy)\nand numbers its observations from 1 again. A replay of the same\nobservation is not a conflict: it is acknowledged and stored once.\n\nNothing of the batch is stored. The device renumbers its unacknowledged\nobservations above `resume_after_seq` and posts them again; without the\nanswer every later batch would fail on the same numbers, for good.",
+        "required": [
+          "reason",
+          "resume_after_seq"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "[`ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT`]."
+          },
+          "resume_after_seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The highest `local_seq` of this device the server holds or has\nacknowledged; the device numbers its observations above it."
           }
         }
       },
@@ -514,6 +819,140 @@
           "path": {
             "type": "string",
             "description": "The path template: the path without its query, identifiers replaced\nby `{id}`."
+          }
+        }
+      },
+      "AccountLimitSyncWindow": {
+        "type": "object",
+        "description": "One latest-window row as stored, for a pulling device (milestone AL16).\nUnlike [`AccountLimitWindow`], which renders a window as shown at the\nresponse time (a rolled-over window reads 0 % and `unknown`), it carries\nthe stored values, so a device merges exactly what the server merged. It\nholds no token, cookie or response body.",
+        "required": [
+          "account_id",
+          "agent",
+          "limit_provider",
+          "window_kind",
+          "scope",
+          "status",
+          "observed_at_ms",
+          "source",
+          "device_id",
+          "observation_id",
+          "updated_at_ms"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "`<agent>:<name>`."
+          },
+          "agent": {
+            "type": "string",
+            "description": "The agent's canonical spelling."
+          },
+          "device_id": {
+            "type": "string",
+            "description": "The device that observed it."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider's name for the window."
+          },
+          "limit_provider": {
+            "type": "string",
+            "description": "Who enforces the limit."
+          },
+          "limit_value": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The limit in `unit`."
+          },
+          "local_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The observing device's `local_seq` of the observation, when the\nserver's history holds it."
+          },
+          "observation_id": {
+            "type": "string",
+            "description": "The observation's ULID."
+          },
+          "observed_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was observed, on the server's clock (Unix milliseconds)."
+          },
+          "reset_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Absolute reset time on the server's clock (Unix milliseconds)."
+          },
+          "scope": {
+            "type": "string",
+            "description": "`\"\"` for the account-wide window."
+          },
+          "source": {
+            "type": "string",
+            "description": "The source."
+          },
+          "source_detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Header family or endpoint path, never a query string."
+          },
+          "status": {
+            "type": "string",
+            "description": "`ok`, `warning`, `limited` or `unknown`, as observed."
+          },
+          "unit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The unit."
+          },
+          "updated_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the server last wrote the row (its Unix milliseconds)."
+          },
+          "used": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Used amount in `unit`."
+          },
+          "used_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Used share, 0-100, as observed."
+          },
+          "window_kind": {
+            "type": "string",
+            "description": "The window's period."
+          },
+          "window_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Window length in seconds."
           }
         }
       },
@@ -704,6 +1143,28 @@
             },
             "description": "Credential facts, one entry per device."
           },
+          "last_fallback": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLastRefresh",
+                "description": "The account's most recent refresh that fell back (milestone AL26), in\nthe same shape; omitted when none did."
+              }
+            ]
+          },
+          "last_refresh": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLastRefresh",
+                "description": "The account's last refresh that called a path (milestone AL26;\n`specs/Account-Limits-Dashboard.md` § \"The fallback chain of an\nactive refresh\"): which path served it, and what the paths before it\nanswered. Omitted until a refresh ran in this daemon, and always by\na server with no refresh scheduler."
+              }
+            ]
+          },
           "limit_provider": {
             "type": "string",
             "description": "Who enforces the account's limits (`anthropic`, `openai-chatgpt`, …)."
@@ -722,6 +1183,17 @@
               "null"
             ],
             "description": "The provider plan, from the newest credential facts that state one."
+          },
+          "refreshing": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountRefreshing",
+                "description": "A refresh of the account in flight now (milestone AL25;\n`specs/Account-Limits-Dashboard.md` § \"In-flight refreshes\"): omitted\nwhen none runs, and always by a server with no refresh scheduler."
+              }
+            ]
           },
           "signed_in": {
             "type": "string",
@@ -755,6 +1227,17 @@
             "type": "integer",
             "format": "int64",
             "description": "The server time freshness and availability were computed at (Unix\nmilliseconds)."
+          },
+          "sync_status": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLimitsSyncStatus",
+                "description": "The device daemon's synchronization with its server (milestone AL16);\nomitted by a server, by the CLI's offline reading, and by a daemon\nthat predates AL16."
+              }
+            ]
           }
         }
       },
@@ -867,6 +1350,13 @@
             "type": "string",
             "description": "The refresh ([`AccountLimitsRefreshAccepted::refresh_id`])."
           },
+          "trigger": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What started an unattended refresh ([`refresh_trigger`]; milestone\nAL25); omitted on a manual refresh's events."
+          },
           "until_ms": {
             "type": [
               "integer",
@@ -880,6 +1370,41 @@
             "format": "int32",
             "description": "Windows recorded.",
             "minimum": 0
+          }
+        }
+      },
+      "AccountLimitsRefreshRecorded": {
+        "type": "object",
+        "description": "SSE `refresh_recorded` (milestone AL26): an account's refresh record\nchanged, after a refresh (scheduled, stale or manual) that called a path.",
+        "required": [
+          "account_id",
+          "last_refresh",
+          "now_ms"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "The account."
+          },
+          "last_fallback": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLastRefresh",
+                "description": "Its most recent refresh that fell back (this one, when it did), if\nany."
+              }
+            ]
+          },
+          "last_refresh": {
+            "$ref": "#/components/schemas/AccountLastRefresh",
+            "description": "Its last refresh."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The server time of the event (Unix milliseconds)."
           }
         }
       },
@@ -980,6 +1505,13 @@
             "type": "string",
             "description": "The account."
           },
+          "collector": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The collector an unattended run calls (milestone AL26), so that a\nsurface can say which path is refreshing; omitted on a manual\nrefresh's events, whose path is chosen as it runs."
+          },
           "now_ms": {
             "type": "integer",
             "format": "int64",
@@ -987,7 +1519,14 @@
           },
           "refresh_id": {
             "type": "string",
-            "description": "The refresh ([`AccountLimitsRefreshAccepted::refresh_id`])."
+            "description": "The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]); for an\nunattended refresh an id no POST answered."
+          },
+          "trigger": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What started an unattended refresh ([`refresh_trigger`]; milestone\nAL25); omitted on a manual refresh's events."
           }
         }
       },
@@ -999,6 +1538,85 @@
           "provider"
         ]
       },
+      "AccountLimitsSyncStatus": {
+        "type": "object",
+        "description": "Where a device daemon's merged view comes from (spec § Multi-device\nsynchronization, \"Offline\"; milestone AL16).",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "last_sync_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The last successful exchange (Unix milliseconds)."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, from a fixed vocabulary: `unreachable` (no connection),\n`refused` (an HTTP error status), `device_identity_required`,\n`not_configured` (the name is not in the catalog). Never response\ntext."
+          },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `[servers.<name>]` catalog name of the server; omitted for\n`local`."
+          },
+          "state": {
+            "type": "string",
+            "description": "`local` (no `sync-server`: this device's data only), `connecting`\n(configured, no exchange yet), `connected` (the last exchange\nsucceeded) or `unreachable` (the server could not be reached or\nrefused the device since `unreachable_since_ms`)."
+          },
+          "unreachable_since_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Since when the server has failed (Unix milliseconds); set for\n`unreachable` only."
+          }
+        }
+      },
+      "AccountLimitsSyncWindows": {
+        "type": "object",
+        "description": "`GET /account-limits/sync/windows` (milestone AL16).",
+        "required": [
+          "now_ms",
+          "windows"
+        ],
+        "properties": {
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The server's clock when it read the rows (Unix milliseconds)."
+          },
+          "windows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitSyncWindow"
+            },
+            "description": "The rows written after `changed_since`."
+          }
+        }
+      },
+      "AccountLimitsSyncWindowsQuery": {
+        "type": "object",
+        "description": "Query of `GET /account-limits/sync/windows` (milestone AL16).",
+        "properties": {
+          "changed_since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Only rows written after this time (the server's Unix milliseconds;\na pulling device sends the previous answer's `now_ms` less an\noverlap). All rows when omitted."
+          }
+        }
+      },
       "AccountPortability": {
         "type": "string",
         "description": "How an account's credential can reach another executor, per the\nportability model of `specs/Credential-Automation.md` (§ Credential Kinds\nand Multi-Executor Sync Strategy).",
@@ -1009,6 +1627,67 @@
           "target_executor_lineage",
           "host_bound"
         ]
+      },
+      "AccountRefreshAttempt": {
+        "type": "object",
+        "description": "One path an account's refresh tried (milestone AL26;\n`specs/Account-Limits-Dashboard.md` § \"The fallback chain of an active\nrefresh\", \"The record of a refresh\"). Identifiers and outcomes only.",
+        "required": [
+          "collector",
+          "source",
+          "outcome",
+          "called"
+        ],
+        "properties": {
+          "called": {
+            "type": "boolean",
+            "description": "`false` for a path passed over because its last run failed and it is\nstill backing off or stopped."
+          },
+          "collector": {
+            "type": "string",
+            "description": "The collector (`anthropic.oauth_usage`, `browser_page`, …)."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The failure's fixed code (`status_5xx`, `timeout`, `no_usage_scope`,\n…), when it failed. Never a message."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "The call's outcome (`ok`, `error`, `drift`, `throttled`,\n`unsupported`, `signed_out`, `invalid`); for a path passed over, the\noutcome of its last run."
+          },
+          "source": {
+            "type": "string",
+            "description": "The source its readings carry: `provider_api`, `browser_page`,\n`agent_output`, or `proxy_header` (the setup-token probe)."
+          }
+        }
+      },
+      "AccountRefreshing": {
+        "type": "object",
+        "description": "A refresh of an account in flight (milestone AL25): the stored reading\nis served at once, and this says that a newer one is being read.",
+        "required": [
+          "started_at_ms",
+          "trigger"
+        ],
+        "properties": {
+          "collector": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The collector it runs, once it runs one (a manual refresh waiting\nfor its turn names none)."
+          },
+          "started_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it started (Unix milliseconds)."
+          },
+          "trigger": {
+            "type": "string",
+            "description": "What started it ([`refresh_trigger`])."
+          }
+        }
       },
       "AcpLaunchCommand": {
         "type": "object",
@@ -3124,6 +3803,37 @@
         "enum": [
           "tokens",
           "usd"
+        ]
+      },
+      "CacheWarmthConfidence": {
+        "type": "string",
+        "description": "How far a warmth estimate's deadline can be trusted.",
+        "enum": [
+          "exact",
+          "estimated",
+          "learned"
+        ]
+      },
+      "CacheWarmthSource": {
+        "type": "string",
+        "description": "Where a warmth estimate's deadline came from, in the spec's order of\nprecedence.",
+        "enum": [
+          "agent",
+          "provider",
+          "capture",
+          "learned",
+          "activity"
+        ]
+      },
+      "CacheWarmthState": {
+        "type": "string",
+        "description": "The state of a session's prompt-cache warmth estimate.",
+        "enum": [
+          "warm",
+          "expiring",
+          "cold",
+          "neutral",
+          "unknown"
         ]
       },
       "CapabilityName": {
@@ -5897,6 +6607,109 @@
             }
           }
         }
+      },
+      "EndpointApproval": {
+        "type": "object",
+        "description": "A pending operation on an authenticated endpoint.",
+        "required": [
+          "id",
+          "sessionId",
+          "source",
+          "protocol",
+          "operation",
+          "readOnly"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Request id, unique within the session.",
+            "minimum": 0
+          },
+          "operation": {
+            "type": "string",
+            "description": "The operation's canonical text: a SQL statement without comments, an\nHTTP request's `METHOD /path`, or a gRPC method path."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "`postgres`, `http` or `grpc`."
+          },
+          "readOnly": {
+            "type": "boolean",
+            "description": "Whether the broker classified the operation as read-only (a gRPC call\nnever is: the protocol does not say)."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session asking."
+          },
+          "source": {
+            "type": "string",
+            "description": "The endpoint source (`endpoint:<name>`)."
+          }
+        }
+      },
+      "EndpointApprovalListResponse": {
+        "type": "object",
+        "description": "Response body for `GET /api/v1/sessions/{id}/endpoint-approvals`.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EndpointApproval"
+            },
+            "description": "Pending requests, ordered by id."
+          }
+        }
+      },
+      "EndpointDecision": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "allow"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "allow-for-session"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "deny"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A human's answer to a pending endpoint operation."
       },
       "EnrollFactor": {
         "type": "string",
@@ -11863,6 +12676,39 @@
           }
         }
       },
+      "ResolveEndpointApprovalRequest": {
+        "type": "object",
+        "description": "Request body for\n`POST /api/v1/sessions/{id}/endpoint-approvals/{rid}/decision`.",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/EndpointDecision",
+            "description": "The decision."
+          }
+        }
+      },
+      "ResolveEndpointApprovalResponse": {
+        "type": "object",
+        "description": "Response body for the endpoint-approval decision route.",
+        "required": [
+          "id",
+          "resolved"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request id.",
+            "minimum": 0
+          },
+          "resolved": {
+            "type": "boolean",
+            "description": "Whether a pending request with this id was resolved."
+          }
+        }
+      },
       "ResolvePathRequest": {
         "type": "object",
         "description": "Request body for the on-demand fallback endpoint\n`POST /api/v1/sessions/{id}/resolve-path` (for manually selected text).\n\nThe broker forwards this to the executor that owns the workspace; the\nexecutor resolves it with the same index behind `list_session_files`\n(`specs/Click-To-Open-File.md` §Transport).",
@@ -13065,6 +13911,17 @@
             ],
             "description": "Explicit hook/request identity or a clearly labelled heuristic."
           },
+          "cacheWarmth": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionCacheWarmth",
+                "description": "The session's prompt-cache warmth estimate\n(`specs/Inbox-Prioritization.md` § \"Cache Warmth\"), present once the\nserver has observed anything to estimate it from. Clients count down\nfrom its `deadline` locally; the server publishes a `cache_warmth` SSE\nevent when its state or deadline changes."
+              }
+            ]
+          },
           "contextReconstruction": {
             "type": [
               "string",
@@ -13570,6 +14427,90 @@
           "total": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "SessionCacheWarmth": {
+        "type": "object",
+        "description": "A session's prompt-cache warmth estimate as clients see it\n(`specs/Inbox-Prioritization.md` § \"What is estimated\").\n\nThe estimate's stake (what expiry adds to the next turn) is an internal\nranking weight and is deliberately not part of this shape: the UI never\nshows money or anything a price could be derived from.",
+        "required": [
+          "state",
+          "confidence"
+        ],
+        "properties": {
+          "anchor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The start of the last session-tied request (or, from activity alone,\nthe last activity event)."
+          },
+          "confidence": {
+            "$ref": "#/components/schemas/CacheWarmthConfidence"
+          },
+          "deadline": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the cached prefix is expected to expire (or was invalidated)."
+          },
+          "prefixTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The anchor request's whole prompt, in tokens.",
+            "minimum": 0
+          },
+          "source": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CacheWarmthSource",
+                "description": "Absent when there is nothing to estimate from."
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/CacheWarmthState"
+          },
+          "surface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The surface catalog row (`crates/ah-llm-cost/data/cache-surfaces.toml`);\nabsent when no row describes the session."
+          },
+          "ttlSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The cache lifetime the deadline was computed with, in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionCacheWarmthEvent": {
+        "type": "object",
+        "description": "The payload of a session-events SSE frame of event type `cache_warmth`:\nthe session's warmth estimate changed state or deadline, including the\ntimed transitions to `expiring` and `cold`\n(`specs/Inbox-Prioritization.md` § \"Where it lives\").\n\nA separate SSE event type rather than a [`SessionEvent`] variant: the\nestimate is derived server state, not a timeline event, so it is never\npersisted or replayed, and clients that only decode `session` frames\nskip it.",
+        "required": [
+          "sessionId",
+          "cacheWarmth"
+        ],
+        "properties": {
+          "cacheWarmth": {
+            "$ref": "#/components/schemas/SessionCacheWarmth"
+          },
+          "sessionId": {
+            "type": "string"
           }
         }
       },
@@ -16719,6 +17660,13 @@
               "null"
             ],
             "format": "double"
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ahr` answers with the session's `events.ahr` exactly as the server\nstores it ([`SESSION_RECORDING_AHR_CONTENT_TYPE`]), the input an AHR\nimport resumes from (Fleet-Session-Archive.md §5). Absent: the JSON\nplayback document. `startTime` and `endTime` do not apply to `ahr`."
           },
           "startTime": {
             "type": [

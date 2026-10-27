@@ -970,6 +970,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cursor_non_interactive_exec_pipes_stdio() {
         let mut config = AgentLaunchConfig::new("/tmp/agent-home");
         config.output_config.non_interactive = true;
@@ -979,6 +980,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cursor_interactive_exec_keeps_stdin() {
         let config = AgentLaunchConfig::new("/tmp/agent-home").interactive(true);
 
@@ -988,6 +990,7 @@ mod tests {
     /// A placeholder and a configured credential are different things, and the
     /// launch config says which it is holding.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_placeholder_is_not_a_configured_credential() {
         use crate::llm_credentials::AgentCredential;
 
@@ -1025,6 +1028,7 @@ mod tests {
     /// or the agent is handed a fake credential in one alias of a role and a
     /// real one in another and picks whichever it prefers.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_launchs_own_env_vars_count_as_the_operators_credential() {
         let config = AgentLaunchConfig::new("/tmp/h")
             .placeholder_api_key("ah-proxy-managed")
@@ -1057,6 +1061,7 @@ mod tests {
     /// credentials. Only an in-process builder that generated the stand-in may
     /// set the provenance bit and receive placeholder precedence.
     #[test]
+    #[serial_test::parallel(env)]
     fn placeholder_provenance_requires_the_trusted_builder_path() {
         use crate::llm_credentials::AgentCredential;
 
@@ -1084,6 +1089,7 @@ mod tests {
     /// `OPENAI_API_KEY` would make "nothing is supplied" untrue for reasons
     /// that have nothing to do with the code under test.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_launch_env_credential_counts_as_an_explicit_auth_input() {
         let config = AgentLaunchConfig::new("/tmp/h").env("CODEX_API_KEY", "theirs");
         assert!(config.has_operator_auth_env("codex"));

@@ -159,7 +159,7 @@ pub struct ChatHistoryStatusResponse {
 // Helpers
 // =============================================================================
 
-fn map_chat_history_err(err: ChatHistoryError) -> ServerError {
+pub(crate) fn map_chat_history_err(err: ChatHistoryError) -> ServerError {
     match err {
         ChatHistoryError::KeyUnavailable(reason) => ServerError::HistoryUnavailable(reason),
         other => ServerError::Internal(format!("Encrypted chat history error: {other}")),
@@ -173,7 +173,9 @@ fn map_chat_history_err(err: ChatHistoryError) -> ServerError {
 /// (`specs/Encrypted-Chat-History-Database.md` § Known Defects item 2, fixed
 /// by SDS1). Content sealed under a constant key would be plaintext in all
 /// but name.
-async fn open_store_for_state(state: &AppState) -> ServerResult<EncryptedChatHistoryStore> {
+pub(crate) async fn open_store_for_state(
+    state: &AppState,
+) -> ServerResult<EncryptedChatHistoryStore> {
     let pool = state.db.pool().clone();
     EncryptedChatHistoryStore::open_with_key_source(pool, state.chat_history_keys.clone())
         .await
@@ -188,7 +190,7 @@ async fn open_store_for_state(state: &AppState) -> ServerResult<EncryptedChatHis
 /// Synchronize active/recent coding sessions from `state.session_store` into
 /// the unified [`EncryptedChatHistoryStore`] so that coding tasks created via
 /// REST/CLI are immediately searchable alongside chat sessions.
-async fn sync_live_coding_sessions(
+pub(crate) async fn sync_live_coding_sessions(
     state: &AppState,
     store: &EncryptedChatHistoryStore,
 ) -> ServerResult<()> {
@@ -430,7 +432,7 @@ fn history_sources() -> &'static [&'static str] {
 /// The organization whose audit chain a read is recorded in: the request's
 /// tenant, which the data-auth layer sets to tenant zero on a single-user
 /// daemon.
-fn audit_org(tenant: Option<&Extension<TenantContext>>) -> String {
+pub(crate) fn audit_org(tenant: Option<&Extension<TenantContext>>) -> String {
     tenant
         .map(|Extension(tenant)| tenant.org_id().as_str().to_string())
         .unwrap_or_else(|| TenantContext::default().org_id().as_str().to_string())
@@ -469,7 +471,7 @@ fn mask_detail(detail: &mut ChatHistorySessionDetailResponse, masked: &mut usize
 }
 
 /// The serialized size of a response, which is what the bytes budget counts.
-fn response_bytes(value: &impl Serialize) -> ServerResult<u64> {
+pub(crate) fn response_bytes(value: &impl Serialize) -> ServerResult<u64> {
     serde_json::to_vec(value)
         .map(|bytes| bytes.len() as u64)
         .map_err(|error| ServerError::Internal(format!("encoding the response: {error}")))
@@ -610,8 +612,18 @@ mod tests {
     use super::*;
     use ah_local_db::{
         ChatAeadCipher, ChatConversationPayload, ChatHistoryKeySource, ChatHistoryResult,
-        ChatSearchQuery, ChatSurface, Database, SymmetricKey, UpsertChatSessionRequest,
+        ChatSearchQuery, ChatSessionAccount, ChatSurface, Database, SymmetricKey,
+        UpsertChatSessionRequest,
     };
+
+    /// The account of the invented ChatGPT sessions (HBR8,
+    /// `specs/Chat-History-Sync-State.md` §4.1): an invented `user.id`.
+    fn invented_account() -> Option<ChatSessionAccount> {
+        Some(ChatSessionAccount {
+            account_key: "id:user-Ex4mpleAcc0untId00000001".to_string(),
+            label: None,
+        })
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -717,6 +729,7 @@ mod tests {
     /// answers `503 history-unavailable` with the reason, and the store is
     /// never opened (so nothing is ever sealed under a constant key).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_chat_history_handler_refuses_without_key() {
         let keys = Arc::new(FailingKeys::default());
         let state = state_with_keys(keys.clone()).await;
@@ -768,6 +781,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn unconfigured_servers_report_history_unavailable() {
         let state = state_with_keys(crate::state::unconfigured_chat_history_keys()).await;
         let (status, body) = get(&router(state), "/api/v1/chat-history/sessions").await;
@@ -782,6 +796,7 @@ mod tests {
     /// link can carry a token in its query string. The token is an invented
     /// fixture.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn masking_covers_the_source_url_of_items_and_transcripts() {
         const URL_TOKEN: &str = "ghp_Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2";
         let db = Database::open_in_memory().await.expect("in-memory DB");
@@ -802,6 +817,7 @@ mod tests {
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
                 source: None,
+                account: invented_account(),
                 created_at: "2026-10-21T01:00:00Z".to_string(),
                 updated_at: "2026-10-21T01:00:05Z".to_string(),
                 payload: ChatConversationPayload {
@@ -842,6 +858,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_chat_history_rest_list_search_and_detail() {
         let db = Database::open_in_memory().await.expect("in-memory DB");
         let master_key = SymmetricKey::from_bytes([0x5A; 32]);
@@ -867,6 +884,7 @@ mod tests {
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
                 source: None,
+                account: invented_account(),
                 created_at: "2026-10-16T01:00:00Z".to_string(),
                 updated_at: "2026-10-16T01:00:05Z".to_string(),
                 payload: ChatConversationPayload {

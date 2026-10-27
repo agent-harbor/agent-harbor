@@ -2725,7 +2725,9 @@ fn session_event_timestamp_ms(event: &SessionEvent) -> u64 {
     }
 }
 
-fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
+/// An event timestamp as a time: legacy recordings carry seconds, current
+/// events milliseconds.
+pub(crate) fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
     let timestamp = i64::try_from(timestamp).ok()?;
     if timestamp < 10_000_000_000 {
         DateTime::<Utc>::from_timestamp(timestamp, 0)
@@ -2821,8 +2823,24 @@ fn session_ids_from_event_maps(
 }
 
 async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
-    let sql_events = state.session_store.get_session_events(session_id).await.unwrap_or_default();
-    let loaded_ahr = load_ahr_session_events(state, session_id);
+    load_session_events_from(
+        state.session_store.as_ref(),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    )
+    .await
+}
+
+/// A session's events from both of its sources, the store's (SQL and cache)
+/// and its AHR recording, merged in time order: what every reader of a
+/// session's history sees.
+async fn load_session_events_from(
+    store: &dyn crate::models::SessionStore,
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+) -> LoadedSessionEvents {
+    let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
+    let loaded_ahr = load_ahr_session_events(recordings_dir, session_id);
     let ahr_events = loaded_ahr.events;
     let ahr_event_count = ahr_events.len();
     LoadedSessionEvents {
@@ -2832,16 +2850,26 @@ async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> Loa
     }
 }
 
+/// [`load_session_events_from`]'s events alone, for the cache-warmth
+/// tracker ([`crate::cache_warmth`]), which hydrates a session from them.
+pub(crate) async fn load_session_history(
+    store: &dyn crate::models::SessionStore,
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+) -> Vec<SessionEvent> {
+    load_session_events_from(store, recordings_dir, session_id).await.events
+}
+
 #[derive(Debug, Clone, Default)]
 struct LoadedAhrEvents {
     events: Vec<SessionEvent>,
     path: Option<PathBuf>,
 }
 
-fn load_ahr_session_events(state: &AppState, session_id: &str) -> LoadedAhrEvents {
+fn load_ahr_session_events(recordings_dir: Option<&FsPath>, session_id: &str) -> LoadedAhrEvents {
     let Some(events_path) = select_ahr_events_path(
         live_agent_record_out_file(session_id),
-        state.config.recordings_dir.as_deref(),
+        recordings_dir,
         session_id,
     ) else {
         return LoadedAhrEvents::default();
@@ -4027,6 +4055,15 @@ pub async fn list_sessions(
         )
         .await;
     }
+    // Each session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
+    // § "Where it lives"), for the page being returned only.
+    state
+        .cache_warmth
+        .attach(&mut filtered_sessions, |session_id| {
+            let state = &state;
+            async move { load_session_events_with_ahr(state, &session_id).await.events }
+        })
+        .await;
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -4438,6 +4475,14 @@ pub async fn get_session(
         )
         .await;
     }
+    // The session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
+    // § "Where it lives").
+    internal_session.session.activity.cache_warmth = state
+        .cache_warmth
+        .session_warmth(&internal_session.session, || async {
+            load_session_events_with_ahr(&state, &session_id).await.events
+        })
+        .await;
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
     // addressable; clients deserializing a bare `Session` ignore the extra
@@ -6140,13 +6185,132 @@ pub async fn summarize_session(
     }))
 }
 
+/// Fail with `404` naming `session_id` unless it is a session of the
+/// request's tenant. Unlike [`require_tenant_session`] it loads none of the
+/// session's events.
+pub(crate) async fn require_tenant_session_row(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<()> {
+    let found = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
+        .await?
+        .is_some();
+    if found || legacy_session_material_exists(state, tenant_ctx, session_id).await? {
+        Ok(())
+    } else {
+        Err(ServerError::SessionNotFound(session_id.to_string()))
+    }
+}
+
+/// `GET /api/v1/sessions/{id}/recording?format=ahr`: the session's
+/// `events.ahr`, byte for byte, for a client that converts it itself (an AHR
+/// import, Fleet-Session-Archive.md §5). `404` names the session when it is
+/// not the tenant's, or when it has no recording.
+async fn download_session_recording_ahr(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<Response> {
+    // The id becomes a path under the recordings directory, so an unsafe one
+    // is refused before anything derives a path from it, the tenant check's
+    // legacy-material probe included.
+    if !ahr_events::is_safe_session_id_component(session_id) {
+        return Err(ServerError::SessionNotFound(session_id.to_string()));
+    }
+    require_tenant_session_row(state, tenant_ctx, session_id).await?;
+    let bytes = match (
+        state.ahr_event_writers.as_ref(),
+        state.config.recordings_dir.as_ref(),
+    ) {
+        (Some(registry), _) => registry.read_session_file(session_id),
+        (None, Some(recordings_dir)) => {
+            let path = ahr_events::events_ahr_path(recordings_dir, session_id);
+            match std::fs::read(&path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(anyhow::Error::new(error)),
+            }
+        }
+        (None, None) => {
+            return Err(ServerError::NotImplemented(
+                "recordings_dir not configured on this server".into(),
+            ));
+        }
+    }
+    .map_err(|error| {
+        ServerError::Internal(format!(
+            "failed to read the recording of session {session_id}: {error:#}"
+        ))
+    })?
+    .ok_or_else(|| ServerError::NotFound(format!("session {session_id} has no recording")))?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(ah_rest_api_contract::SESSION_RECORDING_AHR_CONTENT_TYPE),
+    );
+    headers.insert(
+        CONTENT_DISPOSITION,
+        named_header_value(
+            "content-disposition",
+            format!("attachment; filename=\"session-{session_id}.ahr\""),
+        )?,
+    );
+    headers.insert(
+        "x-ah-session-id",
+        named_header_value("x-ah-session-id", session_id)?,
+    );
+    headers.insert("x-ah-recording-format", HeaderValue::from_static("ahr"));
+    Ok((StatusCode::OK, headers, Body::from(bytes)).into_response())
+}
+
 /// Download durable session recording data reconstructed from AHR events.
 pub async fn download_session_recording(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<SessionRecordingQuery>,
+    upload_auth: Option<Extension<crate::recording_upload_auth::RecordingUploadAuthorization>>,
 ) -> ServerResult<Response> {
+    // An executor's recording credential reaches one download: the AHR of the
+    // session its continuation continues (Fleet-Session-Archive.md §5,
+    // "Executor targeting"). The tenant middleware admitted the route; the
+    // continuation's link and placement are checked here, at use time.
+    if let Some(Extension(authorization)) = upload_auth.as_ref() {
+        if query.format.as_deref() != Some(ah_rest_api_contract::SESSION_RECORDING_FORMAT_AHR) {
+            return Err(ServerError::Forbidden(
+                "an executor's recording credential downloads only the AHR of the session its \
+                 continuation continues"
+                    .to_string(),
+            ));
+        }
+        crate::recording_upload_auth::authorize_continuation_source_download(
+            state.db.as_ref(),
+            &tenant_ctx,
+            authorization,
+            &session_id,
+        )
+        .await?;
+    }
+    match query.format.as_deref() {
+        None => {}
+        Some(ah_rest_api_contract::SESSION_RECORDING_FORMAT_AHR) => {
+            return download_session_recording_ahr(&state, &tenant_ctx, &session_id).await;
+        }
+        Some(other) => {
+            return Err(ServerError::BadRequest(format!(
+                "unknown recording format {other:?}; the formats are the default JSON document \
+                 and `{}`",
+                ah_rest_api_contract::SESSION_RECORDING_FORMAT_AHR
+            )));
+        }
+    }
     let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
     let events = data
         .events
@@ -9729,6 +9893,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn direct_acp_session_requires_launch_command() {
         let log = write_test_log(
             "direct-acp-session-requires-launch-command",
@@ -9747,6 +9912,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn direct_acp_session_allows_launch_command_in_single_user_mode() {
         let log = write_test_log(
             "direct-acp-session-allows-launch-command-single-user",
@@ -9768,6 +9934,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn direct_session_rejects_tenant_supplied_acp_launch_command() {
         let log = write_test_log(
             "direct-session-rejects-tenant-acp-launch-command",
@@ -9790,6 +9957,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_event_log_entry_preserves_message_level_and_timestamp() {
         let entry = session_event_log_entry(SessionEvent::log(
             SessionLogLevel::Warn,
@@ -9805,6 +9973,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn apply_log_query_filters_level_since_and_tail() {
         let base = DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000).unwrap();
         let mut logs = vec![
@@ -9839,6 +10008,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_logs_merge_event_rows_before_tailing() {
         let log_path = write_test_log(
             "session-logs-merge-event-rows-before-tailing",
@@ -9894,6 +10064,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_native_session_log_entries_extract_agent_messages() {
         let log_path = write_test_log(
             "codex-native-session-log-entries",
@@ -9932,6 +10103,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_native_log_events_render_as_timeline_log_moments() {
         let log_path = write_test_log(
             "codex-native-log-events-render-as-timeline-moments",
@@ -9967,6 +10139,7 @@ mod session_logs_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn live_codex_session_selection_prefers_open_rollout_over_wrapper_home_scan() {
         let log_path = write_test_log(
             "live-codex-session-selection-prefers-open-rollout",
@@ -9998,6 +10171,7 @@ mod session_logs_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn live_codex_session_selection_ignores_newer_nested_agent_rollout() {
         let log_path = write_test_log(
             "live-codex-session-selection-ignores-nested-agent",
@@ -10025,6 +10199,7 @@ mod session_logs_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn linux_codex_session_file_from_process_reads_open_rollout_fd() {
         let log_path = write_test_log(
             "linux-codex-session-file-from-process",
@@ -10046,6 +10221,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn newest_codex_session_file_prefers_latest_rollout_under_isolated_home() {
         let log_path = write_test_log(
             "newest-codex-session-file",
@@ -10080,6 +10256,7 @@ mod session_logs_tests {
     /// events) still showed it Running. `require_tenant_session` now loads
     /// events via `load_session_events` before calling this constructor.
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_with_empty_events_returns_completed_now_placeholder() {
         let tenant = TenantContext::default();
         let session = legacy_internal_session_from_events(&tenant, "stub-session", &[]).session;
@@ -10095,6 +10272,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_reflects_latest_status_event() {
         let tenant = TenantContext::default();
         let session = legacy_internal_session_from_events(
@@ -10118,6 +10296,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_reflects_recorded_agent_choice() {
         let tenant = TenantContext::default();
         let agent = AgentChoice {
@@ -10157,6 +10336,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persisted_session_reconciliation_preserves_complete_agent_choice() {
         let log = write_test_log(
             "persisted-session-reconciliation-preserves-complete-agent-choice",
@@ -10336,6 +10516,7 @@ mod session_logs_tests {
     /// of the actual cwd. The launcher now puts `workspace_path` in the
     /// session_metadata payload, and the consumer reads it.
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_reflects_launcher_workspace_path() {
         let tenant = TenantContext::default();
         let agent = AgentChoice {
@@ -10379,6 +10560,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_reflects_recorded_task_prompt() {
         let log = write_test_log(
             "legacy-session-metadata-task-prompt",
@@ -10415,6 +10597,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_reflects_workspace_provider() {
         let log = write_test_log(
             "legacy-session-metadata-workspace-provider",
@@ -10458,6 +10641,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_recording_summary_uses_latest_status_and_metadata() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let recordings_dir = tmp.path().join("recordings");
@@ -10520,6 +10704,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_recording_summary_treats_cancel_event_as_terminal() {
         let log_path = write_test_log(
             "legacy-recording-summary-cancel-event-terminal",
@@ -10574,6 +10759,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_record_cmdline_matcher_requires_exact_session_id() {
         let log_path = write_test_log(
             "agent-record-cmdline-exact-session",
@@ -10634,6 +10820,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_record_session_id_parser_stops_at_child_separator() {
         let log_path = write_test_log(
             "agent-record-session-id-parser",
@@ -10682,6 +10869,7 @@ mod session_logs_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn linux_live_recorder_scan_ignores_non_ah_processes() {
         let log_path = write_test_log(
             "linux-live-recorder-scan-candidates",
@@ -10731,6 +10919,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn live_recorder_reconciliation_promotes_terminal_session_to_running() {
         let log_path = write_test_log(
             "live-recorder-promotes-terminal-session",
@@ -10774,6 +10963,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_record_out_file_parser_ignores_child_args_after_separator() {
         let log_path = write_test_log(
             "agent-record-out-file-parser",
@@ -10815,6 +11005,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ahr_event_path_selection_prefers_live_recorder_out_file() {
         let log_path = write_test_log(
             "ahr-event-path-selection-live-precedence",
@@ -10842,6 +11033,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_recording_scan_limit_bounds_paginated_lists() {
         let default_filters = FilterQuery::default();
         assert_eq!(legacy_recording_scan_limit(&default_filters), Some(200));
@@ -10868,6 +11060,7 @@ mod session_logs_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_recording_active_filter_ignores_stale_files() {
         let now = UNIX_EPOCH + Duration::from_secs(10 * 24 * 60 * 60);
         let recent = now - Duration::from_secs(60 * 60);
@@ -10888,6 +11081,7 @@ mod session_logs_tests {
     /// sessions emitted before the Bug C fix), the constructor still falls
     /// back to the `/tmp/workspace` placeholder. Verifies backward compat.
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_metadata_falls_back_when_workspace_path_absent() {
         let tenant = TenantContext::default();
         let session = legacy_internal_session_from_events(
@@ -10909,6 +11103,7 @@ mod session_logs_tests {
     /// worktree instead of falling back to the `/tmp/workspace` placeholder
     /// (which yields a 404: "not a git worktree").
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_reconstruction_uses_db_workspace_path_fallback() {
         let tenant = TenantContext::default();
         let repo = "/home/me/agent-harbor";
@@ -10933,6 +11128,7 @@ mod session_logs_tests {
     /// An explicit `workspace_path` in the `session_metadata` event always wins
     /// over the DB fallback (the event reflects the launcher's actual --cwd).
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_session_reconstruction_prefers_event_workspace_path_over_db_fallback() {
         let tenant = TenantContext::default();
         let event_path = "/home/me/.cache/ah/git-worktrees/ah_1_2_0_main";
@@ -11047,6 +11243,9 @@ pub(crate) async fn build_session_event_sse(
             session_id = %session_id,
             "SSE: subscribed successfully, sending historical + live events"
         );
+        // The session's `cache_warmth` updates ride the same live stream as
+        // their own SSE event type (module `crate::cache_warmth`).
+        let warmth_stream = cache_warmth_sse_stream(state, &session_id);
         let live_stream = BroadcastStream::new(receiver).filter_map(move |result| {
             let item = match result {
                 Ok(event) => {
@@ -11065,7 +11264,15 @@ pub(crate) async fn build_session_event_sse(
             };
             async move { item }
         });
-        Box::pin(history_stream.chain(live_stream))
+        // The merged stream ends when the timeline stream does (the warmth
+        // stream never ends on its own).
+        let timeline =
+            history_stream.chain(live_stream).map(Some).chain(stream::once(async { None }));
+        Box::pin(
+            stream::select(timeline, warmth_stream.map(Some))
+                .take_while(|item| futures::future::ready(item.is_some()))
+                .filter_map(|item| async move { item }),
+        )
     } else if !history_is_terminal {
         if let Some(ahr_events_path) = ahr_events_path {
             tracing::info!(
@@ -11096,6 +11303,33 @@ pub(crate) async fn build_session_event_sse(
 
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+}
+
+/// The `cache_warmth` SSE frames of `session_id`: every later change of the
+/// session's warmth estimate's state or deadline
+/// ([`ah_rest_api_contract::SessionCacheWarmthEvent`]). Frames carry no id,
+/// so a client's `Last-Event-ID` keeps naming the timeline cursor; the
+/// estimate is derived state and is never replayed.
+fn cache_warmth_sse_stream(state: &AppState, session_id: &str) -> SessionSseStream {
+    let session_id = session_id.to_string();
+    let updates = BroadcastStream::new(state.cache_warmth.subscribe());
+    Box::pin(updates.filter_map(move |update| {
+        let frame = match update {
+            Ok(update) if update.session_id == session_id => match serde_json::to_string(&update) {
+                Ok(payload) => Some(Ok(Event::default()
+                    .event(ah_rest_api_contract::CACHE_WARMTH_SSE_EVENT)
+                    .data(payload))),
+                Err(error) => {
+                    tracing::warn!(%error, "SSE: could not encode a cache_warmth update");
+                    None
+                }
+            },
+            // Another session's, or a lagged receiver's gap: the next read
+            // of the session has the estimate.
+            Ok(_) | Err(_) => None,
+        };
+        async move { frame }
+    }))
 }
 
 fn history_replay_filter(history: &[SessionEvent]) -> HashMap<Vec<u8>, usize> {
@@ -12590,6 +12824,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rejected_delivery_state_does_not_mask_an_immutable_payload_conflict() {
         let log_path = create_test_log("rejected-delivery-payload-conflict");
         let _failure_log = FailureLog(log_path.clone());
@@ -12620,6 +12855,7 @@ mod tests {
     /// `structured_prompt_unavailable` or `delivery_uncertain` with nothing to
     /// act on (issue `2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected`, fixed in `3378bd7130`).
     #[test]
+    #[serial_test::parallel(env)]
     fn an_undelivered_prompt_reports_its_cause_and_a_delivered_one_does_not() {
         use ah_local_db::SessionDeliveryState;
         let log_path = create_test_log("undelivered-prompt-cause");
@@ -12677,6 +12913,7 @@ mod tests {
     /// malformed file produces no AHR events for that session without hiding
     /// events reconstructed from a valid sibling recording.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_projection_event_batch_isolates_corrupt_ahr_recording() {
         let log_path = create_test_log("task-projection-corrupt-ahr-isolation");
         let _failure_log = FailureLog(log_path.clone());
@@ -12724,6 +12961,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_response_work_does_not_block_runtime_worker() {
         let log_path = create_test_log("durable-inspection-response-blocking-boundary");
         let _failure_log = FailureLog(log_path.clone());
@@ -12858,6 +13096,7 @@ mod tests {
     /// @tag security
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_branch_is_refused_across_orgs_and_outside_its_envelope_in_multi_tenant_mode() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -13053,6 +13292,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn branched_session_inherits_parent_team_scope() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -13134,6 +13374,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_team_scope_path_inventory_uses_axum_decoded_capture() {
         let log = create_test_log("session-team-scope-path-inventory");
         for matched_path in [
@@ -13242,6 +13483,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn org_level_session_scope_is_operator_only_when_hosted_role_is_present() {
         let log = create_test_log("org-level-session-role-policy");
         for role in ["owner", "operator"] {
@@ -13268,6 +13510,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_share_capability_boundary_is_exact_and_unambiguous() {
         let log = create_test_log("session-share-capability-boundary");
         for (method, path) in [
@@ -13315,6 +13558,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_fork_agent_type_maps_grok_to_core_grok() {
         let choice = AgentChoice {
             agent: AgentSoftwareBuild {
@@ -13333,6 +13577,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn seed_native_session_for_branch_writes_grok_resume_layout() {
         use ah_core::observed_events::{
             ObservedEvent, ObservedEventKind, ObservedEventTimeline, SessionMetadata, ToolResult,
@@ -13535,6 +13780,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_summary_titles_empty_acp_session_from_first_prompt() {
         let log_path = std::env::temp_dir().join(format!(
             "session_summary_titles_empty_acp_session_from_first_prompt-{}.log",
@@ -13593,6 +13839,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn empty_native_launch_titles_are_recognized_for_every_agent() {
         let log = std::env::temp_dir().join(format!(
             "native-placeholder-titles-{}.log",
@@ -13613,6 +13860,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_summary_projects_activity_metadata() {
         let log_path = std::env::temp_dir().join(format!(
             "session_summary_projects_activity_metadata-{}.log",
@@ -13691,6 +13939,7 @@ mod tests {
     /// "How the result reaches the parent": "Triage without opening every
     /// report").
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_stored_report_s_outcome_reaches_the_session_view() {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("daemon.sqlite");
@@ -13725,6 +13974,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_summary_preserves_acknowledged_model() {
         let log = std::env::temp_dir().join(format!("model-summary-{}.log", uuid::Uuid::new_v4()));
         let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
@@ -13751,6 +14001,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_summary_exposes_provider_failure() {
         let log_path = std::env::temp_dir().join(format!(
             "session_summary_exposes_provider_failure-{}.log",
@@ -13789,6 +14040,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_history_serializes_legacy_seconds_as_milliseconds() {
         let log_path = std::env::temp_dir().join(format!(
             "session_history_serializes_legacy_seconds_as_milliseconds-{}.log",
@@ -13807,6 +14059,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persisted_terminal_session_status_wins_over_stale_ahr_status() {
         let started_at = DateTime::parse_from_rfc3339("2026-07-10T16:56:25Z")
             .unwrap()
@@ -13853,6 +14106,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_status_summary_uses_newest_valid_timestamp_independent_of_order() {
         let log_path = create_test_log("legacy-status-summary-newest-valid-timestamp");
         let newer_running = SessionEvent::status(SessionStatus::Running, 1_783_752_799_008);
@@ -13954,6 +14208,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn out_of_order_events_reconcile_terminal_session_to_newer_running() {
         let log_path = create_test_log("out-of-order-terminal-to-running-reconciliation");
         let started_at = DateTime::parse_from_rfc3339("2026-07-11T06:53:18.000Z")
@@ -14002,6 +14257,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sse_history_replay_filter_preserves_duplicate_multiplicity() {
         let duplicate_status = SessionEvent::status(SessionStatus::Completed, 1_779_997_177_415);
         let history_log = SessionEvent::log(SessionLogLevel::Info, "history".to_string(), None, 2);
@@ -14036,6 +14292,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_sql_and_ahr_events_are_merged_for_session_inspection() {
         let log_path = create_test_log("mixed-sql-and-ahr-events-session-inspection");
         let running = SessionEvent::status(SessionStatus::Running, 1_700_000_000_000);
@@ -14065,6 +14322,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_sql_and_ahr_events_are_replayed_in_timestamp_order() {
         let log_path = create_test_log("mixed-sql-and-ahr-events-timestamp-order");
         let running = SessionEvent::status(SessionStatus::Running, 1_700_000_002_000);
@@ -14095,6 +14353,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_sql_and_ahr_statuses_are_deduplicated_across_timestamp_skew() {
         let log_path = create_test_log("mixed-sql-and-ahr-status-skew-dedup");
         let sql_running = SessionEvent::status(SessionStatus::Running, 1_700_000_000_000);
@@ -14120,6 +14379,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_sql_and_ahr_merge_preserves_ahr_status_multiplicity() {
         let log_path = create_test_log("mixed-sql-and-ahr-status-multiplicity");
         let sql_running = SessionEvent::status(SessionStatus::Running, 1_700_000_000_000);
@@ -14139,6 +14399,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_ahr_tail_stream_emits_appended_recording_events() {
         let tmp = tempfile::tempdir().expect("temp recordings dir");
         let session_id = "legacy-tail-session";
@@ -14181,6 +14442,7 @@ mod tests {
     /// session-keyed and cross-contaminated concurrent same-agent sessions (a
     /// supervisor's transcript leaking into an implementer's `ah session logs`).
     #[test]
+    #[serial_test::parallel(env)]
     fn recorded_session_events_are_isolated_by_session_id() {
         let tmp = tempfile::tempdir().expect("temp recordings dir");
         let registry = crate::ahr_events::AhrEventWriterRegistry::new(
@@ -14239,6 +14501,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn public_session_event_json_renders_log_and_error_bytes_as_text() {
         let log = SessionEvent::log(
             SessionLogLevel::Info,
@@ -14261,6 +14524,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn timeline_response_advances_current_time_for_running_session() {
         let started_at = Utc::now() - chrono::Duration::seconds(120);
         let data = TimelineData {
@@ -14297,6 +14561,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn timeline_uses_second_precision_event_timestamps_for_live_recordings() {
         let started_at = Utc::now() - chrono::Duration::seconds(120);
         let event_timestamp = started_at.timestamp() as u64;
@@ -14355,6 +14620,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_page_window_defaults_to_recent_bounded_page() {
         let filters = FilterQuery::default();
         let (start, end, next_page) = session_list_page_window(&filters, 51).unwrap();
@@ -14367,6 +14633,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_status_filter_uses_full_prefix_while_recorder_is_live() {
         let log_path = create_test_log("session-list-status-filter-live-recorder-prefix");
         let status_filter = FilterQuery {
@@ -14410,6 +14677,7 @@ mod tests {
 
     #[cfg(target_pointer_width = "64")]
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_total_rejects_rest_contract_overflow() {
         let log_path = create_test_log("session-list-total-overflow");
         let overflow = (u32::MAX as usize) + 1;
@@ -14424,6 +14692,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_page_window_honors_explicit_page_and_filters() {
         let filters = FilterQuery {
             status: Some("running".to_string()),
@@ -14446,6 +14715,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_page_window_all_mode_and_invalid_bounds() {
         let all = FilterQuery {
             per_page: Some(0),
@@ -14475,6 +14745,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_blocks_leaf_symlink_escape() {
         let log_path = create_test_log("reject_symlinks_in_workspace_path_blocks_leaf_symlink");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -14499,6 +14770,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_blocks_intermediate_symlink_escape() {
         let log_path =
             create_test_log("reject_symlinks_in_workspace_path_blocks_intermediate_symlink");
@@ -14525,6 +14797,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_allows_plain_relative_file() {
         let log_path = create_test_log("reject_symlinks_in_workspace_path_plain_relative_file");
         let workspace = tempfile::tempdir().expect("temp workspace");
@@ -14542,6 +14815,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reject_symlinks_in_workspace_path_rejects_traversal_components() {
         let log_path =
             create_test_log("reject_symlinks_in_workspace_path_rejects_traversal_components");
@@ -14576,6 +14850,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn redacted_json_response_scrubs_diff_hunk_under_secrets_only() {
         // A diff-hunk-shaped payload with a secret planted in the hunk text.
         let value = json!({
@@ -14607,6 +14882,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn redacted_json_response_scrubs_snapshot_label_under_secrets_only() {
         // A snapshot-list-shaped payload with a secret in a snapshot label.
         let value = json!({
@@ -14639,6 +14915,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn maybe_redact_file_bytes_scrubs_body_under_secrets_only() {
         let body =
             format!("export TOKEN={S2_GITHUB_TOKEN}\nexport AWS={S2_AWS_KEY}\n").into_bytes();
@@ -14656,6 +14933,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn redact_rendered_export_scrubs_conversation_message_under_secrets_only() {
         let rendered = format!(
             "## Tool Result: Bash (ok)\n\n```\nran deploy using {S2_AWS_KEY}\n```\n\nbenign line\n"

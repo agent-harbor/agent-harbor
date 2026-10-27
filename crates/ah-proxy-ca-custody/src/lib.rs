@@ -21,6 +21,11 @@
 //!   the caller falls back to an owner-only key file
 //!   ([`CustodyPlatform::allows_key_file_fallback`]) and says so, because any
 //!   process of the user can read it ([`KeyringCaKeyStore`]).
+//! - **A headless Linux proxy host** (decision Q62): the operator keeps the
+//!   remote proxy's key as an encrypted systemd credential, which the service
+//!   manager decrypts into the unit's private credentials directory at every
+//!   start; [`systemd_credential`] reads it from there, and it takes
+//!   precedence over the OS store and the key file.
 //! - **No wait is unbounded:** every store call runs on a worker thread
 //!   ([`ah_vault::keystore_prompt::PendingKeystoreCall`]) and the caller waits
 //!   at most [`KeystoreInteraction::wait_bound`]. With
@@ -47,6 +52,11 @@ use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod systemd_credential;
+
+pub use systemd_credential::{
+    CA_KEY_CREDENTIAL_NAME, CREDENTIALS_DIRECTORY_ENV, CredentialError, SystemdCredential,
+};
 
 /// The OS secret store service of every proxy CA key; the account is the
 /// CA's SHA-256 fingerprint (lowercase hex of its DER).

@@ -178,6 +178,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn commands_per_agent() {
         assert_eq!(
             compaction_command(&AgentType::ClaudeCode, Some("  keep refs\r\nand SHAs ")).unwrap(),
@@ -214,6 +215,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn plans_submit_with_a_separate_enter() {
         let claude = keystroke_plan(&AgentType::ClaudeCode, "/compact a\nb");
         assert_eq!(claude.len(), 2);

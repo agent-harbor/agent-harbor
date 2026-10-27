@@ -350,10 +350,9 @@ fn parse_systemd_major_version(version_output: &str) -> Option<u32> {
 /// silently rewriting the sandboxed command.
 #[cfg(target_os = "linux")]
 fn systemd_run_needs_expand_environment_off(systemd_run: &Path) -> bool {
-    std::process::Command::new(systemd_run)
-        .arg("--version")
-        .output()
-        .ok()
+    let mut probe = std::process::Command::new(systemd_run);
+    probe.arg("--version");
+    crate::tool_probe::probe_tool(probe)
         .and_then(|out| parse_systemd_major_version(&String::from_utf8_lossy(&out.stdout)))
         .is_none_or(|major| major >= SYSTEMD_RUN_EXPANDS_ENVIRONMENT_SINCE)
 }

@@ -2264,6 +2264,7 @@ mod tests {
     /// good, a watcher starved after the agent's last write would be stopped
     /// before any pass had read those rows, and they would be lost.
     #[test]
+    #[serial_test::parallel(env)]
     fn reached_end_describes_the_latest_scan_pass() {
         let progress = WatchProgress::default();
         assert!(!progress.has_reached_end(), "no pass has completed yet");
@@ -2684,6 +2685,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_watcher_creation() {
         let path =
             PathBuf::from("/home/user/.local/share/opencode/storage/session/global/ses_test.json");
@@ -2696,6 +2698,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_11x_watcher_detects_messages() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let (session_path, session_id) = setup_11x_storage(&temp_dir).await;
@@ -2728,6 +2731,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_11x_watcher_detects_assistant_messages() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let (session_path, session_id) = setup_11x_storage(&temp_dir).await;
@@ -2768,6 +2772,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_11x_watcher_detects_tool_calls() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let (session_path, session_id) = setup_11x_storage(&temp_dir).await;
@@ -2836,6 +2841,7 @@ mod tests {
     /// `<tool>:<callID>` and its call `<callID>`, so the converter paired
     /// neither and dropped the output. Both store layouts, one-shot reads.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class8_tool_result_carries_its_calls_id_in_both_layouts() {
         let log = create_test_log("class8_tool_result_carries_its_calls_id");
 
@@ -2871,6 +2877,7 @@ mod tests {
     /// fix it remembered the part as seen after the call, and the result was
     /// never read.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class8_live_11x_watcher_delivers_the_result_of_a_running_call() {
         let log = create_test_log("class8_live_11x_watcher_delivers_the_result");
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -2938,6 +2945,7 @@ mod tests {
     /// `state.error`; before the fix both readers read only `state.output`,
     /// so the result was empty.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn c2_a_failed_call_keeps_its_error_as_a_failed_result_in_both_layouts() {
         let log = create_test_log("c2_failed_call_keeps_its_error");
 
@@ -3001,6 +3009,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_sqlite_watcher_detects_existing_user_and_tool_events() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let db_path = setup_sqlite_storage(&temp_dir);
@@ -3303,6 +3312,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_watcher_projects_one_use_and_result_per_mutable_tool_part() {
         let mut h = MutableToolHarness::new(
             "test_sqlite_watcher_projects_one_use_and_result_per_mutable_tool_part",
@@ -3361,6 +3371,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_watcher_preserves_distinct_consecutive_calls_to_same_tool() {
         let mut h = MutableToolHarness::new(
             "test_sqlite_watcher_preserves_distinct_consecutive_calls_to_same_tool",
@@ -3392,6 +3403,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_watcher_treats_reused_row_with_new_call_id_as_a_new_call() {
         let mut h = MutableToolHarness::new(
             "test_sqlite_watcher_treats_reused_row_with_new_call_id_as_a_new_call",
@@ -3422,6 +3434,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_watcher_recovers_use_before_terminal_first_observed() {
         let mut h = MutableToolHarness::new(
             "test_sqlite_watcher_recovers_use_before_terminal_first_observed",
@@ -3462,6 +3475,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_watcher_start_from_end_completes_only_in_flight_calls() {
         let mut h = MutableToolHarness::new(
             "test_sqlite_watcher_start_from_end_completes_only_in_flight_calls",
@@ -3538,6 +3552,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_watcher_rejects_unknown_and_malformed_tool_states() {
         let mut h = MutableToolHarness::new(
             "test_sqlite_watcher_rejects_unknown_and_malformed_tool_states",
@@ -3605,6 +3620,7 @@ mod tests {
     /// intermittently — 2 of 6 runs before this fix, always with
     /// "prompt completed without producing session events".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_sqlite_watcher_projects_a_part_first_seen_mid_stream() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let (db_path, part_id) = setup_streaming_assistant_part(&temp_dir);
@@ -3660,6 +3676,7 @@ mod tests {
     /// `time.end`): the watcher defers it, so it never reports itself caught
     /// up, but it has read the store to its end.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn complete_read_returns_when_a_part_never_finished_streaming() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let db_path = setup_sqlite_storage(&temp_dir);
@@ -3708,6 +3725,7 @@ mod tests {
     /// drained, and it does so on a timescale set by the poll interval rather
     /// than by any caller's timeout.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_sqlite_watcher_reports_caught_up_after_draining() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let db_path = setup_sqlite_storage(&temp_dir);
@@ -3762,6 +3780,7 @@ mod tests {
     /// `directory` column (an older schema) reports none, and an empty store
     /// has no session.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_select_sqlite_session_reads_the_latest_row() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let db_path = setup_sqlite_storage(&temp_dir);
@@ -3816,6 +3835,7 @@ mod tests {
     /// directory and message count (an empty session has nothing to
     /// convert), and looks one up by id; an unknown id is `None`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_list_sqlite_sessions_and_lookup_by_id() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let db_path = setup_sqlite_storage(&temp_dir);
@@ -3889,6 +3909,7 @@ mod tests {
     /// it was, creating no `-wal` or `-shm` and writing none
     /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_reads_create_and_write_no_file_beside_the_store() {
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = setup_sqlite_storage(&temp_dir);
@@ -3922,6 +3943,7 @@ mod tests {
     /// selection opens it with the full untrusted-database hardening, so a
     /// file that is not a database is refused by `quick_check`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_reads_refuse_non_database_store() {
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path().join("opencode.db");
@@ -3941,6 +3963,7 @@ mod tests {
     /// non-database file cannot show this: the polling open accepts it and
     /// the first query fails the same way with or without the hardening.)
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_polling_read_keeps_trusted_schema_off() {
         let temp_dir = TempDir::new().expect("temp dir");
         let db_path = temp_dir.path().join("opencode.db");
@@ -3988,6 +4011,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_sqlite_watcher_pins_session_across_concurrent_updates() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let db_path = setup_sqlite_storage(&temp_dir);
@@ -4060,6 +4084,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_parser_skips_known_opencode_metadata_parts() {
         for part_type in [
             "step-start",
@@ -4082,6 +4107,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sqlite_parser_reports_unknown_part_types() {
         let part = serde_json::json!({
             "id": "prt_future",
@@ -4098,6 +4124,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_11x_watcher_start_from_end() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let (session_path, session_id) = setup_11x_storage(&temp_dir).await;
@@ -4130,6 +4157,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_11x_watcher_multiple_messages() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let (session_path, session_id) = setup_11x_storage(&temp_dir).await;
@@ -4201,6 +4229,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_legacy_user_message() {
         let messages = vec![make_user_message("Hello, OpenCode!")];
         let session_json = make_legacy_session(messages);
@@ -4220,6 +4249,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_legacy_assistant_message() {
         let messages = vec![make_assistant_message("I'll help you with that.")];
         let session_json = make_legacy_session(messages);
@@ -4241,6 +4271,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_legacy_only_new_messages() {
         let messages = vec![
             make_user_message("First message"),
@@ -4272,6 +4303,7 @@ mod tests {
     /// The shapes are synthetic, from `MessageV2.FilePart` in
     /// `packages/opencode/src/session/message-v2.ts` (v1.0.105).
     #[test]
+    #[serial_test::parallel(env)]
     fn file_parts_convert_to_attachment_references_without_their_bytes() {
         let log = create_test_log("file_parts_convert_to_attachment_references");
         let mention = serde_json::json!({

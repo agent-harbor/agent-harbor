@@ -954,9 +954,10 @@ enum Commands {
         /// (`IP:PORT`) instead of the `--remote-proxy` URL's host and port.
         /// The TLS handshake still verifies the URL's host against
         /// `--remote-proxy-ca`, so only the route changes. `ah` sets it when
-        /// the relay runs in a Linux namespace sandbox and the proxy listens
-        /// on the host's loopback, which the sandbox reaches only at its
-        /// gateway address.
+        /// the relay runs in a Linux namespace sandbox: to the sandbox's
+        /// gateway address for a proxy on the host's loopback, and to the
+        /// address the host resolved the proxy's name to otherwise, which the
+        /// sandbox's own resolver may not see (decision Q93).
         #[arg(
             long = "remote-proxy-dial",
             value_name = "ADDR",
@@ -1740,6 +1741,9 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         listen_addr: args.listen,
         state_dir,
         ca_key_store: serve_remote_key_store(),
+        // A unit that loads the CA key credential (decision Q62) names its
+        // credentials directory here; the key is read from it, never written.
+        ca_key_credential: ah_proxy_ca_custody::SystemdCredential::from_env(),
         public_names: args.public_names,
         route_overrides: routes,
         upstream_ca_cert_path: args.upstream_ca_cert,
@@ -1763,6 +1767,17 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
             }
             (None, None) => return Err("serve-remote needs a --public-name".into()),
         };
+        // Account Limits AL17, sink (c): the limit windows of every response
+        // this proxy serves go to the same server, with the same service
+        // token, which needs the `account-limits:write` scope for them.
+        let reporter: Arc<dyn llm_api_proxy::account_limits::AccountLimitSink> = Arc::new(
+            llm_api_proxy::account_limits::IngestBufferSink::with_poster(
+                client.clone(),
+                llm_api_proxy::account_limits::INGEST_BUFFER_CAPACITY,
+            ),
+        );
+        server.set_limit_reporter(reporter);
+        tracing::info!("serve-remote reports the limit windows it parses to the server");
         tracing::info!(%advertised, "pushing the CA fingerprint report to the Agent Harbor server");
         let tracker = Arc::new(llm_api_proxy::remote::CustodyTracker::new());
         let custody = tracker.snapshot(&credentials_config).await;
@@ -2051,11 +2066,40 @@ fn build_account_limit_recorder_with_env(
             }
         }
     };
-    Ok(Some(std::sync::Arc::new(AccountLimitRecorder::new(
-        sink,
-        agent,
-        device_id.trim().to_string(),
-    ))))
+    let recorder = AccountLimitRecorder::new(sink, agent, device_id.trim().to_string());
+    // AL22: a wrapper on the host (sink (a)) reports breakage over the
+    // daemon's outbox route when the launcher handed it the coordinates,
+    // which it does only while reporting is on. A wrapper inside a sandbox
+    // (sink (b)) never reports: its only daemon credential is a session
+    // capability token, which the route refuses.
+    // The reporter is not even built for sink (b): it would ask the daemon
+    // for the gate at once.
+    let reporter = match &args.account_limits_database {
+        Some(_) => breakage_reporter(&env),
+        None => None,
+    };
+    let recorder = match reporter {
+        Some(reporter) => recorder.with_breakage(reporter),
+        None => recorder,
+    };
+    Ok(Some(std::sync::Arc::new(recorder)))
+}
+
+/// The breakage reporter of a capture wrapper on the host (milestone AL22):
+/// the daemon's outbox route and the GUI token the launcher put in the
+/// environment, or `None` (and a debug line) without usable coordinates.
+fn breakage_reporter(
+    env: &impl Fn(&str) -> Option<String>,
+) -> Option<std::sync::Arc<dyn llm_api_proxy::breakage_outbox::BreakageSubmitter>> {
+    use llm_api_proxy::breakage_outbox::{
+        BREAKAGE_OUTBOX_TOKEN_ENV, BREAKAGE_OUTBOX_URL_ENV, BreakageOutboxCoordinates,
+    };
+    let (Some(base_url), Some(token)) =
+        (env(BREAKAGE_OUTBOX_URL_ENV), env(BREAKAGE_OUTBOX_TOKEN_ENV))
+    else {
+        return None;
+    };
+    BreakageOutboxCoordinates { base_url, token }.reporter()
 }
 
 /// Run the credential broker process (TPWI **M20**).
@@ -3093,7 +3137,10 @@ async fn run_raw_tls_mitm_launch(
         // Account Limits AL2c: the limit-ingest capability is this wrapper's
         // alone (`--account-limits-ingest`); the agent never inherits it.
         .env_remove(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV)
-        .env_remove(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV);
+        .env_remove(ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV)
+        // Account Limits AL22: so is the breakage outbox token.
+        .env_remove(llm_api_proxy::breakage_outbox::BREAKAGE_OUTBOX_URL_ENV)
+        .env_remove(llm_api_proxy::breakage_outbox::BREAKAGE_OUTBOX_TOKEN_ENV);
     // An Agent Harbor launcher started this process to run the agent (it
     // marked it, `ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`): the agent
     // this starts is marked as started by this process, the agent's actual
@@ -7260,6 +7307,24 @@ async fn handle_chat_completion(
     }
 }
 
+/// The message of a `/prepare-session` field that does not parse: the field
+/// and the kind of failure, never serde's own text. serde quotes the
+/// offending value (`invalid type: string "…", expected …`), and these
+/// fields carry credential material: provider headers and API keys, and the
+/// daemon's breakage outbox token in `session_account_binding.breakage_outbox`
+/// (Account Limits Dashboard AL26). The launcher may print an error it gets
+/// back, so the response must not quote any of it.
+fn prepare_session_parse_error(field: &str, error: &serde_json::Error) -> String {
+    let kind = match error.classify() {
+        serde_json::error::Category::Data => "a value has the wrong type or is not allowed",
+        serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
+            "it is not well-formed"
+        }
+        serde_json::error::Category::Io => "it could not be read",
+    };
+    format!("Invalid {field}: {kind}")
+}
+
 /// Handle session preparation requests
 async fn handle_prepare_session(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
@@ -7287,7 +7352,7 @@ async fn handle_prepare_session(
             Err(e) => {
                 return axum::response::Json(serde_json::json!({
                     "error": {
-                        "message": format!("Invalid providers: {}", e),
+                        "message": prepare_session_parse_error("providers", &e),
                         "type": "validation_error"
                     }
                 }));
@@ -7310,7 +7375,7 @@ async fn handle_prepare_session(
             Err(e) => {
                 return axum::response::Json(serde_json::json!({
                     "error": {
-                        "message": format!("Invalid model_mappings: {}", e),
+                        "message": prepare_session_parse_error("model_mappings", &e),
                         "type": "validation_error"
                     }
                 }));
@@ -7372,7 +7437,7 @@ async fn handle_prepare_session(
                 Err(e) => {
                     return axum::response::Json(serde_json::json!({
                         "error": {
-                            "message": format!("Invalid rate_limit_wait_out: {}", e),
+                            "message": prepare_session_parse_error("rate_limit_wait_out", &e),
                             "type": "validation_error"
                         }
                     }));
@@ -7387,7 +7452,7 @@ async fn handle_prepare_session(
                 Err(e) => {
                     return axum::response::Json(serde_json::json!({
                         "error": {
-                            "message": format!("Invalid session_account_binding: {}", e),
+                            "message": prepare_session_parse_error("session_account_binding", &e),
                             "type": "validation_error"
                         }
                     }));
@@ -9819,6 +9884,129 @@ mod tests {
         path
     }
 
+    /// A `tracing` writer into a shared buffer, so a test can read what the
+    /// handler logged.
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Account Limits Dashboard AL26 (the review's security finding): a
+    /// `/prepare-session` body whose fields do not parse is refused with a
+    /// message that names the field and never quotes a value. serde's own
+    /// message quotes the offending value, and the binding now carries the
+    /// daemon's breakage outbox token, the providers their credentials. Each
+    /// malformed field below holds an invented marker; neither the response
+    /// nor anything logged at any level may contain it. Negative control:
+    /// the refusal still names the field and is a `validation_error`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_al26_prepare_session_parse_errors_never_quote_a_value() {
+        const MARKER: &str = "invented-al26-outbox-token-MARKER-5e2d";
+        let provider = serde_json::json!({"name": "anthropic", "base_url": "http://127.0.0.1:9", "headers": {}});
+        let cases = [
+            (
+                "session_account_binding",
+                serde_json::json!({
+                    "api_key": "sk-session-al26",
+                    "providers": [provider.clone()],
+                    "default_provider": "anthropic",
+                    "session_account_binding": {"device_id": "dev-al26", "breakage_outbox": MARKER},
+                }),
+            ),
+            (
+                "session_account_binding",
+                serde_json::json!({
+                    "api_key": "sk-session-al26",
+                    "providers": [provider.clone()],
+                    "default_provider": "anthropic",
+                    "session_account_binding": {
+                        "breakage_outbox": {"base_url": "http://127.0.0.1:1", "token": [MARKER]}
+                    },
+                }),
+            ),
+            (
+                "providers",
+                serde_json::json!({"api_key": "sk-session-al26", "providers": MARKER, "default_provider": "x"}),
+            ),
+            (
+                "model_mappings",
+                serde_json::json!({
+                    "api_key": "sk-session-al26",
+                    "providers": [provider.clone()],
+                    "model_mappings": MARKER,
+                    "default_provider": "anthropic",
+                }),
+            ),
+            (
+                "rate_limit_wait_out",
+                serde_json::json!({
+                    "api_key": "sk-session-al26",
+                    "providers": [provider.clone()],
+                    "default_provider": "anthropic",
+                    "rate_limit_wait_out": MARKER,
+                }),
+            ),
+        ];
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(ProxyConfig::default()).await.expect("create proxy"),
+        ));
+        let captured = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut transcript = String::new();
+        for (field, body) in cases {
+            let axum::response::Json(answer) =
+                handle_prepare_session(proxy.clone(), axum::extract::Json(body)).await;
+            let text = answer.to_string();
+            transcript.push_str(&text);
+            transcript.push('\n');
+            assert!(
+                !text.contains(MARKER),
+                "{field}: the response quotes the value: {text}"
+            );
+            assert_eq!(answer["error"]["type"], "validation_error", "{text}");
+            let message = answer["error"]["message"].as_str().expect("a message");
+            assert!(
+                message.starts_with(&format!("Invalid {field}: ")),
+                "{message}"
+            );
+        }
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).expect("utf-8");
+        let log = write_unit_test_log(
+            "prepare-session-parse-errors",
+            &format!("{transcript}\n--- log ---\n{logged}"),
+        );
+        assert!(
+            logged.contains("prepare-session"),
+            "the capture saw the handler's log (see {})",
+            log.display()
+        );
+        assert!(
+            !logged.contains(MARKER),
+            "the log quotes the value (see {})",
+            log.display()
+        );
+    }
+
     #[test]
     fn synthetic_completions_preserve_the_requested_model() {
         let log =
@@ -10905,6 +11093,64 @@ timeline:
         ] {
             assert!(
                 source.contains(&format!(".env_remove(ah_rest_api_contract::{variable})")),
+                "the agent's environment loses {variable}"
+            );
+        }
+    }
+
+    /// Account Limits AL22: only a capture wrapper on the host (sink (a))
+    /// reports breakage, and only with the outbox coordinates the launcher
+    /// hands it. A wrapper inside a sandbox (sink (b)) gets no reporter even
+    /// when the coordinates are in its environment, and the agent never
+    /// inherits them.
+    #[tokio::test]
+    async fn test_al22_only_a_host_capture_wrapper_reports_breakage() {
+        use llm_api_proxy::breakage_outbox::{BREAKAGE_OUTBOX_TOKEN_ENV, BREAKAGE_OUTBOX_URL_ENV};
+        let everything = |name: &str| match name {
+            BREAKAGE_OUTBOX_URL_ENV => Some("http://127.0.0.1:41734".to_string()),
+            BREAKAGE_OUTBOX_TOKEN_ENV => Some("invented-gui-token-al22".to_string()),
+            ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_URL_ENV => {
+                Some("http://127.0.0.1:41733/api/v1".to_string())
+            }
+            ah_rest_api_contract::ACCOUNT_LIMITS_INGEST_TOKEN_ENV => {
+                Some("invented-ingest-token".to_string())
+            }
+            _ => None,
+        };
+        let sandboxed = AccountCacheCliArgs {
+            account_limits_device_id: Some("device-a".to_string()),
+            account_limits_agent: Some("claude".to_string()),
+            account_limits_ingest: true,
+            ..AccountCacheCliArgs::default()
+        };
+        let recorder = build_account_limit_recorder_with_env(&sandboxed, everything)
+            .expect("the ingest recorder builds")
+            .expect("a recorder");
+        assert!(!recorder.reports_breakage(), "sink (b) never reports");
+
+        let host = AccountCacheCliArgs {
+            account_limits_database: Some(PathBuf::from("/tmp/ah-al22-daemon.sqlite")),
+            account_limits_ingest: false,
+            ..sandboxed.clone()
+        };
+        let recorder = build_account_limit_recorder_with_env(&host, everything)
+            .expect("the host recorder builds")
+            .expect("a recorder");
+        assert!(
+            recorder.reports_breakage(),
+            "sink (a) with coordinates reports"
+        );
+        assert!(!format!("{recorder:?}").contains("invented-gui-token-al22"));
+        let without = build_account_limit_recorder_with_env(&host, |_| None)
+            .expect("the host recorder builds")
+            .expect("a recorder");
+        assert!(!without.reports_breakage(), "no coordinates, no reporting");
+        let source = include_str!("main.rs");
+        for variable in ["BREAKAGE_OUTBOX_URL_ENV", "BREAKAGE_OUTBOX_TOKEN_ENV"] {
+            assert!(
+                source.contains(&format!(
+                    ".env_remove(llm_api_proxy::breakage_outbox::{variable})"
+                )),
                 "the agent's environment loses {variable}"
             );
         }

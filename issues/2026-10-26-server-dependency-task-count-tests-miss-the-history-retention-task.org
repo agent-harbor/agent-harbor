@@ -1,0 +1,46 @@
+#+TITLE: The server's dependency-task count tests miss the account limits history retention task
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor, origin/agents 47bd3b48c (clean worktree), the FSA7b review (cargo nextest, 2026-10-26)
+  :area: crates/ah-rest-server/src/server.rs (tests server_new_owns_and_aborts_dependency_tasks_on_drop, branch_maintenance_worker_is_owned_and_aborted_with_server)
+  :END:
+
+* Observed
+
+  Both unit tests fail deterministically on a clean checkout of
+  =origin/agents= 47bd3b48c, and on the FSA7b change rebased onto it:
+
+  #+begin_example
+  server_new_owns_and_aborts_dependency_tasks_on_drop:
+    assertion `left == right` failed: local Server::new must own ...
+      left: 14
+     right: 13
+  branch_maintenance_worker_is_owned_and_aborted_with_server:
+    assertion `left == right` failed: injected local state must own ...
+      left: 12
+     right: 11
+  #+end_example
+
+* Expected
+
+  Each test counts the dependency tasks a server owns and aborts on drop,
+  and lists them in its message, so a task added to =Server::with_state=
+  is added to both counts and both lists in the same change.
+
+* Cause
+
+  2ccf1a3d8 (=feat(account-limits): history retention, the history route
+  and --history=, AL18) spawns =spawn_history_retention= on every server
+  that is not real-hosted and pushes its abort handle to
+  =dependency_tasks=, but neither test's expected count (=12 + sweep=,
+  =10 + sweep=) nor its list names it.
+
+* Remedy
+
+  Add the history retention task to both counts and both messages (the
+  credential facts deriver beside it is conditional on a registry and a
+  device id, which these tests do not configure). Owner: the account
+  limits plan (AL18).

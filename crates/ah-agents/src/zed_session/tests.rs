@@ -65,6 +65,7 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTime)> {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn store_files_follow_zeds_layouts() {
     let cases = [
         ("/z/threads/threads.db", Some(ZedStoreFile::ThreadsDatabase)),
@@ -112,6 +113,7 @@ fn store_files_follow_zeds_layouts() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn a_store_copied_elsewhere_is_known_by_its_first_bytes() {
     let log = TestLog::new("a_store_copied_elsewhere_is_known_by_its_first_bytes");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -140,6 +142,7 @@ fn a_store_copied_elsewhere_is_known_by_its_first_bytes() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn the_lmdb_reader_reads_named_entries_inline_and_in_overflow_pages() {
     let log = TestLog::new("the_lmdb_reader_reads_named_entries_inline_and_in_overflow_pages");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -176,6 +179,7 @@ fn the_lmdb_reader_reads_named_entries_inline_and_in_overflow_pages() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn the_lmdb_reader_walks_a_branch_root_in_key_order() {
     let log = TestLog::new("the_lmdb_reader_walks_a_branch_root_in_key_order");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -207,6 +211,7 @@ fn the_lmdb_reader_walks_a_branch_root_in_key_order() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn a_damaged_lmdb_file_is_an_error_never_a_panic_or_a_hang() {
     let log = TestLog::new("a_damaged_lmdb_file_is_an_error_never_a_panic_or_a_hang");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -319,6 +324,7 @@ fn read_lmdb_everything(path: &Path) -> String {
 /// page numbers that overflow) must read as an error or as data, never as a
 /// panic, and never allocate more than the file holds.
 #[test]
+#[serial_test::parallel(env)]
 fn a_crafted_lmdb_file_never_panics_the_reader() {
     let log = TestLog::new("a_crafted_lmdb_file_never_panics_the_reader");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -453,6 +459,7 @@ fn a_crafted_lmdb_file_never_panics_the_reader() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn reading_the_lmdb_store_creates_and_changes_no_file() {
     let log = TestLog::new("reading_the_lmdb_store_creates_and_changes_no_file");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -482,6 +489,7 @@ fn reading_the_lmdb_store_creates_and_changes_no_file() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn the_threads_db_reader_leaves_the_store_untouched() {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = fixture::write_threads_db(&dir.path().join("Zed/threads"));
@@ -496,6 +504,7 @@ fn the_threads_db_reader_leaves_the_store_untouched() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn threads_db_rows_of_every_schema_and_data_type_are_read() {
     let log = TestLog::new("threads_db_rows_of_every_schema_and_data_type_are_read");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -555,6 +564,7 @@ fn threads_db_rows_of_every_schema_and_data_type_are_read() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn store_dirs_cover_every_platforms_data_config_and_state_directories() {
     let home = Path::new("/h");
     let env = |_: &str| None;
@@ -575,6 +585,7 @@ fn store_dirs_cover_every_platforms_data_config_and_state_directories() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn an_lmdb_store_without_threads_lists_none() {
     let log = TestLog::new("an_lmdb_store_without_threads_lists_none");
     let dir = tempfile::tempdir().expect("tempdir");

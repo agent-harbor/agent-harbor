@@ -198,6 +198,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_subject_critical_with_title() {
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -214,6 +215,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_subject_normal_with_category() {
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -230,6 +232,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_subject_no_title_or_category() {
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -246,6 +249,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_from_config_valid() {
         let mut config = HashMap::new();
         config.insert("smtp_host".to_string(), "smtp.example.com".to_string());
@@ -257,6 +261,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_from_config_missing_host() {
         let mut config = HashMap::new();
         config.insert("from".to_string(), "ah@example.com".to_string());
@@ -266,6 +271,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_from_config_with_credentials() {
         let mut config = HashMap::new();
         config.insert("smtp_host".to_string(), "smtp.example.com".to_string());
@@ -280,12 +286,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_status_empty_config() {
         let channel = EmailChannel::new(String::new(), String::new(), String::new());
         assert!(matches!(channel.status(), ChannelStatus::Error(_)));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_capabilities() {
         let channel = EmailChannel::new(
             "smtp.example.com".to_string(),
@@ -300,6 +308,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_tls_defaults_to_true() {
         let channel = EmailChannel::new(
             "smtp.example.com".to_string(),
@@ -311,6 +320,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_with_tls_false() {
         let channel = EmailChannel::new(
             "localhost".to_string(),
@@ -325,6 +335,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_from_config_with_tls_and_port() {
         let mut config = HashMap::new();
         config.insert("smtp_host".to_string(), "localhost".to_string());
@@ -339,6 +350,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_email_from_config_tls_defaults_true() {
         let mut config = HashMap::new();
         config.insert("smtp_host".to_string(), "smtp.example.com".to_string());
@@ -358,6 +370,7 @@ mod e2e_tests {
     use crate::communication::{ChannelMessage, CommunicationChannel, MessageId, Urgency};
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     #[ignore = "requires Mailpit: docker run -p 1025:1025 -p 8025:8025 axllent/mailpit"]
     async fn test_email_send_e2e_mailpit() {
         // Clear Mailpit inbox

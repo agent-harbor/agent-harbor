@@ -289,6 +289,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_conforming_document_validates() {
         assert!(
             validate(
@@ -302,6 +303,7 @@ mod tests {
     // The response the spec promises is `errors: [{ path, message }]`, and the
     // path is what makes a repair possible without guessing.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_violation_names_its_path() {
         let violations = validate(
             &triage_schema(),
@@ -316,6 +318,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_missing_required_field_is_reported_at_the_root() {
         let violations =
             validate(&triage_schema(), &json!({"confidence": 0.1})).expect_err("category missing");
@@ -329,6 +332,7 @@ mod tests {
     // A schema nobody can evaluate must be refused where it was DECLARED, not
     // charged to the session that later obeyed it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_schema_that_cannot_compile_is_refused() {
         assert!(compile(&json!({"type": "not-a-type"})).is_err());
         assert!(compile(&json!("just a string")).is_err());
@@ -337,6 +341,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn json_is_recovered_from_the_prose_providers_actually_return() {
         let bare = extract_json("{\"a\":1}").expect("bare object");
         assert_eq!(bare, json!({"a": 1}));
@@ -358,6 +363,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn server_owned_labels_are_not_caller_writable() {
         assert!(is_server_owned_label(RESULT_LABEL));
         assert!(is_server_owned_label(FAILURE_REASON_LABEL));
@@ -369,6 +375,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn repair_feedback_carries_the_validator_words_verbatim() {
         let violations =
             validate(&triage_schema(), &json!({"confidence": 9})).expect_err("two problems here");

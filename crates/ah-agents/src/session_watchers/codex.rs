@@ -56,7 +56,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, reopen_session_file_if_size_changed,
+    SessionWatcherResult, WatchStart, reopen_session_file_if_size_changed,
 };
 
 // Re-export Codex session entry types for parsing
@@ -589,7 +589,7 @@ impl InjectedFragment {
 /// pause before each read ([`CodexSessionWatcher::read_pause`]).
 #[derive(Debug, Clone, Copy)]
 struct WatchMode {
-    start_from_end: bool,
+    start: WatchStart,
     read_chunk_bytes: usize,
     read_pause: Duration,
 }
@@ -1780,7 +1780,7 @@ impl CodexSessionWatcher {
         mode: WatchMode,
     ) {
         let WatchMode {
-            start_from_end,
+            start,
             read_chunk_bytes,
             read_pause,
         } = mode;
@@ -1820,12 +1820,35 @@ impl CodexSessionWatcher {
             }
         };
 
-        // Seek to end if requested
-        if start_from_end {
-            if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
-                offset.store(pos, Ordering::Relaxed);
-                parser.reset(pos);
-                debug!("CodexSessionWatcher: Starting from end at offset {}", pos);
+        match start {
+            WatchStart::Beginning => {}
+            WatchStart::End => {
+                if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
+                    offset.store(pos, Ordering::Relaxed);
+                    parser.reset(pos);
+                    debug!("CodexSessionWatcher: Starting from end at offset {}", pos);
+                }
+            }
+            // Every byte before the offset is left unread; a failed seek ends
+            // the watch rather than reading from anywhere else.
+            WatchStart::Offset(start_offset) => {
+                match file.seek(SeekFrom::Start(start_offset)).await {
+                    Ok(pos) => {
+                        offset.store(pos, Ordering::Relaxed);
+                        parser.reset(pos);
+                        debug!("CodexSessionWatcher: Starting at offset {}", pos);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "CodexSessionWatcher: Error seeking to offset {} in {}: {}",
+                            start_offset,
+                            session_path.display(),
+                            e
+                        );
+                        running.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                }
             }
         }
 
@@ -1956,6 +1979,18 @@ impl SessionFileWatcher for CodexSessionWatcher {
         &mut self,
         start_from_end: bool,
     ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        self.start_at(if start_from_end {
+            WatchStart::End
+        } else {
+            WatchStart::Beginning
+        })
+        .await
+    }
+
+    async fn start_at(
+        &mut self,
+        start: WatchStart,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
         if self.running.load(Ordering::Relaxed) {
             return Err(SessionWatcherError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -1968,6 +2003,11 @@ impl SessionFileWatcher for CodexSessionWatcher {
 
         self.running.store(true, Ordering::Relaxed);
         self.shutdown_tx = Some(shutdown_tx);
+        if let WatchStart::Offset(start_offset) = start {
+            // Progress is measured from the offset at once, before the task
+            // has seeked: nothing before it is this watch's to read.
+            self.offset.store(start_offset, Ordering::Relaxed);
+        }
 
         let session_path = self.session_path.clone();
         let running = self.running.clone();
@@ -1985,7 +2025,7 @@ impl SessionFileWatcher for CodexSessionWatcher {
                 event_tx,
                 shutdown_rx,
                 WatchMode {
-                    start_from_end,
+                    start,
                     read_chunk_bytes,
                     read_pause,
                 },
@@ -2167,6 +2207,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_native_task_complete_is_preserved_for_turn_tracking() {
         let log =
             std::env::temp_dir().join(format!("codex-task-complete-{}.log", uuid::Uuid::new_v4()));
@@ -2186,6 +2227,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_watcher_creation() {
         let path = PathBuf::from("/tmp/test.rollout.jsonl");
         let watcher = CodexSessionWatcher::new(path.clone());
@@ -2196,6 +2238,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_session_meta() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_session_meta();
@@ -2219,6 +2262,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_current_flat_session_meta() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = serde_json::json!({
@@ -2252,6 +2296,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_current_non_evidence_records_are_skipped() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
 
@@ -2274,6 +2319,7 @@ mod tests {
     /// `no_event_reason`) and one of a type the reader does not know name
     /// none.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_turn_rollback_and_error_markers_name_their_reason() {
         let reason = |line: &str| {
             CodexSessionWatcher::carried_reason(&serde_json::from_str(line).expect("JSON"))
@@ -2322,6 +2368,7 @@ mod tests {
     /// keeps adding record types, and a refusal lost the record from the
     /// import); see `test_a_line_without_the_codex_envelope_is_still_refused`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_token_usage_record_is_nonsemantic_and_unknown_types_are_handed_on() -> Result<()> {
         const START_OFFSET: u64 = 317;
         const TOKEN_USAGE: &str = r#"{"timestamp":"2026-09-10T07:56:27.528Z","ordinal":12,"type":"token_usage_record","payload":{"thread_id":"01a08a51-432f-7aa2-8637-5e807d49c21d","turn_id":"01a08a51-593e-7c10-ad30-be3a31cb840b","session_id":"01a08a51-432f-7aa2-8637-5e807d49c21d","root_turn_id":"01a08a51-593e-7c10-ad30-be3a31cb840b","response_id":"resp_0e82489334da7e69016aa262a7469887d2988e1609278126b1","usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554},"turn_token_usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554},"thread_token_usage":{"input_tokens":17508,"cached_input_tokens":10880,"cache_write_input_tokens":0,"output_tokens":46,"reasoning_output_tokens":0,"total_tokens":17554}}}"#;
@@ -2400,6 +2447,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_user_message() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_message("user", "Hello, Codex!");
@@ -2417,6 +2465,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_assistant_message() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_message("assistant", "I'll help you!");
@@ -2442,6 +2491,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_thinking_message() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_thinking_message("Let me think...");
@@ -2463,6 +2513,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_shell_call_with_output_emits_both_events() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_shell_call("ls -la", "file1.txt\\nfile2.txt");
@@ -2515,6 +2566,7 @@ mod tests {
     /// parser numbers them by their place in the record, so a consumer that
     /// de-duplicates by offset and place keeps both (FSA2 round C2).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parser_numbers_the_events_of_one_record() {
         let mut parser = CodexSessionEventParser::new(0);
         let line = make_shell_call("ls", "files") + "\n";
@@ -2529,6 +2581,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_shell_call_without_output_emits_only_tool_use() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_shell_call_no_output("ls -la");
@@ -2558,6 +2611,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_completed_shell_call_without_output_emits_tool_result() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_completed_shell_call_no_output("python3 -c 'pass'");
@@ -2607,6 +2661,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_shell_call_failed_emits_error_tool_result() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_shell_call_failed("cat /nonexistent", "No such file or directory");
@@ -2647,6 +2702,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_function_call() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_function_call("Read", r#"{"path": "test.txt"}"#);
@@ -2670,6 +2726,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_response_item_user_message() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = serde_json::json!({
@@ -2700,6 +2757,7 @@ mod tests {
     /// state records around the real user prompt. Only the semantic
     /// user/assistant pair belongs in an AHR.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_current_response_item_semantic_sequence() -> Result<()> {
         let log = PersistentTestLog::new("current-response-item-semantic-sequence")?;
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
@@ -2859,6 +2917,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_response_item_function_call() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_response_item_function_call(
@@ -2887,6 +2946,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_response_item_function_call_output() {
         let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = serde_json::json!({
@@ -2931,6 +2991,7 @@ mod tests {
     /// items convert like their `response_item` counterparts, and state
     /// snapshots produce nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_legacy_pre_session_meta_rollout() -> Result<()> {
         let log = PersistentTestLog::new("legacy-pre-session-meta")?;
         let mut parser = CodexSessionEventParser::new(0);
@@ -3169,6 +3230,7 @@ mod tests {
     /// still refused (Native-Session-Migration.md R2), as are known types
     /// that do not deserialize.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_line_without_the_codex_envelope_is_still_refused() {
         for line in [
             r#"{"type":"user","message":{"role":"user","content":"hello"}}"#,
@@ -3206,6 +3268,7 @@ mod tests {
     /// no such variant. It must read, as no event (it carries one boolean and
     /// no conversation), and the records around it must still convert.
     #[test]
+    #[serial_test::parallel(env)]
     fn class1_inter_agent_communication_metadata_is_read() -> Result<()> {
         let log = PersistentTestLog::new("class1-inter-agent-metadata")?;
         let per_line = project_fixture(&log, INTER_AGENT_FIXTURE)?;
@@ -3270,6 +3333,7 @@ mod tests {
     /// rust-v0.153.3). Each prompt must yield exactly one `UserMessage`, from
     /// the response item; converting the event too would duplicate it.
     #[test]
+    #[serial_test::parallel(env)]
     fn class6_each_prompt_converts_once_in_every_version_shape() -> Result<()> {
         for (shape, fixture, prompts, skipped) in [
             (
@@ -3331,6 +3395,7 @@ mod tests {
     /// shape with the top-level `metadata` object, next to real prompts of
     /// the same shapes, which convert.
     #[test]
+    #[serial_test::parallel(env)]
     fn class7_only_context_and_empty_user_messages_yield_no_event() -> Result<()> {
         let log = PersistentTestLog::new("class7-context-and-empty")?;
         let per_line = project_fixture(&log, USER_CONTEXT_AND_EMPTY_FIXTURE)?;
@@ -3363,6 +3428,7 @@ mod tests {
     /// audit's reason comes from the same projection as the events, so the
     /// two cannot disagree.
     #[test]
+    #[serial_test::parallel(env)]
     fn injected_context_messages_report_their_no_event_reason() -> Result<()> {
         let log = PersistentTestLog::new("injected-context-reason")?;
         let message = |items: &[&str]| {
@@ -3413,6 +3479,7 @@ mod tests {
     /// labelled lines (`Current working directory: <path>`) before
     /// openai/codex#2272 switched to `<cwd>` tags; the cwd is read from both.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_legacy_labelled_environment_context_names_the_cwd() -> Result<()> {
         let log = PersistentTestLog::new("legacy-labelled-environment-context")?;
         let fixture =
@@ -3450,6 +3517,7 @@ mod tests {
     /// `session_meta` that names its cwd is never held, and one that does
     /// not takes it from the environment context, like a legacy header.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_header_without_cwd_is_held_only_until_conversation_or_end() -> Result<()> {
         let log = PersistentTestLog::new("held-header-edges")?;
         let header = r#"{"id":"0b0e2f8e-3333-4333-8333-00000000c0de","timestamp":"2025-07-01T10:00:00.000Z","instructions":null}"#;
@@ -3551,6 +3619,7 @@ mod tests {
     /// markers stays a prompt, and an environment context that is one item of
     /// such a message still names the cwd.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_injected_user_instructions_are_not_user_prompts() -> Result<()> {
         let log = PersistentTestLog::new("injected-user-instructions")?;
         let current = |items: serde_json::Value| {
@@ -3633,6 +3702,7 @@ mod tests {
     /// typed (Codex never writes one, another writer might) keeps that text
     /// as its prompt.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_injected_session_activity_is_not_a_user_prompt() -> Result<()> {
         let log = PersistentTestLog::new("injected-session-activity")?;
         let current = |items: serde_json::Value| {
@@ -3801,6 +3871,7 @@ mod tests {
     /// cwd, and one with no conversation still gets its header: the watcher
     /// releases a held header when it stops.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_one_shot_read_releases_the_legacy_header() -> Result<()> {
         let log = PersistentTestLog::new("one-shot-legacy-header")?;
         let temp = TempDir::new()?;
@@ -3839,6 +3910,7 @@ mod tests {
     /// live and completed rollouts. Pin transport details that a line-oriented
     /// test reader can otherwise silently implement differently.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_event_parser_preserves_stream_and_projection_contract() -> Result<()> {
         fn append_record(bytes: &mut Vec<u8>, record: &str, terminator: &[u8]) -> u64 {
             let offset = bytes.len() as u64;
@@ -4057,6 +4129,7 @@ mod tests {
     // ========================================================================
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_detects_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.rollout.jsonl");
@@ -4109,6 +4182,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_batched_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.rollout.jsonl");
@@ -4147,6 +4221,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_start_from_end() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.rollout.jsonl");
@@ -4320,6 +4395,7 @@ mod tests {
     /// work must be bounded by the bytes it is given, whatever the records'
     /// sizes; the chunked parse must also still equal a whole-buffer parse.
     #[test]
+    #[serial_test::parallel(env)]
     fn huge_records_read_in_chunks_are_framed_in_linear_time() -> Result<()> {
         let log = PersistentTestLog::new("huge-records-linear-framing")?;
         let dir = TempDir::new()?;
@@ -4379,6 +4455,7 @@ mod tests {
     /// multi-byte characters) yields the same events as the live framing fed
     /// 8 KiB at a time.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_complete_rollout_is_read_in_large_chunks_with_the_same_events() -> Result<()> {
         let log = PersistentTestLog::new("complete-read-large-chunks")?;
         let dir = TempDir::new()?;

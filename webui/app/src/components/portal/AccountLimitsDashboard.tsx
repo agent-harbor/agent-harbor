@@ -439,6 +439,50 @@ function AccountCard(props: {
         )}
       </Show>
 
+      {/* AL25: a refresh in flight, and how a setup token is kept current. */}
+      <Show when={props.card.refreshing}>
+        {refreshing => (
+          <p
+            class="text-[11px] text-muted"
+            aria-live="polite"
+            data-testid={`account-limits-refreshing-${testId()}`}
+          >
+            {refreshing()}
+          </p>
+        )}
+      </Show>
+      <Show when={props.card.refreshNote}>
+        {note => (
+          <p class="text-[11px] text-muted" data-testid={`account-limits-refresh-note-${testId()}`}>
+            {note()}
+          </p>
+        )}
+      </Show>
+      {/* AL26: which path served the last refresh, and the last fallback. */}
+      <Show when={props.card.lastRefresh}>
+        {record => (
+          <p
+            class={`text-[11px] ${record().tone === 'ok' ? 'text-muted' : 'text-status-warning'}`}
+            data-testid={`account-limits-last-refresh-${testId()}`}
+            data-source={record().source ?? undefined}
+            data-fell-back={record().fellBack ? 'true' : undefined}
+          >
+            {record().text}
+          </p>
+        )}
+      </Show>
+      <Show when={props.card.lastFallback}>
+        {record => (
+          <p
+            class="text-[11px] text-muted"
+            data-testid={`account-limits-last-fallback-${testId()}`}
+            data-source={record().source ?? undefined}
+          >
+            {record().text}
+          </p>
+        )}
+      </Show>
+
       <For each={props.card.collectorNotes}>
         {note => (
           <p
@@ -618,6 +662,26 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
           </Show>
         </span>
       </div>
+
+      {/* AL16: where the merged state comes from. */}
+      <Show when={props.model.syncLine}>
+        {line => (
+          <p
+            class={`text-xs ${
+              line().tone === 'warning'
+                ? 'text-status-warning'
+                : line().tone === 'ok'
+                  ? 'text-secondary'
+                  : 'text-muted'
+            }`}
+            role="status"
+            data-testid="account-limits-sync-status"
+            data-tone={line().tone}
+          >
+            {line().text}
+          </p>
+        )}
+      </Show>
 
       <Show
         when={props.model.totalAccounts > 0}

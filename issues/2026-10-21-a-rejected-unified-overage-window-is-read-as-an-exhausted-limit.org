@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-10-21
-  :observed_in: agent-harbor @ 284977452f (account-limits branch, AL2 review); by reading the code and the Claude Code 2.1.300 bundle, not yet against a live response
+  :observed_in: agent-harbor @ 284977452f (account-limits branch, AL2 review); confirmed live on a 200 at ac7387082 (2026-10-24)
   :area: crates/ah-account-limits/src/headers.rs (anthropic_unified), crates/ah-credentials/src/limit_reset.rs (window_header_reset), crates/ah-account-limits/src/freshness.rs (availability)
   :END:
 
@@ -12,15 +12,16 @@
 
   The header table reads =anthropic-ratelimit-unified-overage-status:
   rejected= as an =overage= window with status =limited=, like any other
-  rejected window. Two readers then treat it as a limit that must reset
+  rejected window. Two readers then treated it as a limit that must reset
   before the account is usable again:
 
-  - =classify_upstream_fault= (RAR5) counts every =limited= window with a
-    reset as exhausted and takes the *latest* reset among them
+  - =classify_upstream_fault= (RAR5) counted every =limited= window with a
+    reset as exhausted and took the *latest* reset among them
     (=LimitReset::from_windows=). Before AL2 it did the same for any
     =-<w>-status: rejected=, so this predates AL2.
-  - AL2's recorder stores the window, and AL1's =availability()= returns
-    =at= the latest reset among the held windows.
+  - AL2's recorder stores the window, and AL1's =availability()= returned
+    =at= the latest reset among the held windows; a rejected overage with
+    no reset made it =unknown= with =limited_reset_unknown=.
 
   Claude Code 2.1.300 treats overage differently. Its rate-limit zone logic
   (=Yw()= in the bundle) reads =-overage-status= only to ask whether extra
@@ -31,39 +32,81 @@
   =anthropic-ratelimit-unified-overage-disabled-reason=, and
   =-overage-reset= at the first day of the next month.
 
+  *Confirmed live (2026-10-24).* A successful (200) one-shot Claude turn on
+  the operator's workstation recorded an =overage= window =limited= with no
+  utilization and no reset beside a 5-hour window at 13 % and a weekly
+  window at 4 %, both =ok=
+  (issues/2026-10-24-verify-marks-a-working-claude-setup-token-invalid-and-the-verdict-outlives-successful-turns.org).
+  So every account without extra usage carries this row after any turn.
+
+  *Impact before AL-INVALID-FIX.*
+
+  - The fault classifier's $t_{\text{reset}}$ for a Claude account whose
+    5-hour window is spent and whose extra usage is off or spent became the
+    first of next month. The RAR wait-out decision then never waited out the
+    5-hour window, and with no permitted alternate the session parked until
+    next month.
+  - Every account without extra usage would read AVAILABLE =limited=
+    (=limited_reset_unknown=) on the dashboard (AL5) and the CLI (AL4), and
+    a rejected overage with a reset made =availability()= and the selection
+    snapshot (=exhausted_window=, AL9) report it unavailable until then.
+
 * Expected
 
   Overage is an alternative to the plan windows, not another window to wait
   for (=specs/Account-Limits-Dashboard.md= § "Window kinds and scopes": "Paid usage
-  beyond the plan"). When a plan window is rejected and overage is rejected
-  too, the account is usable again when the plan window resets (or when
-  overage becomes available, whichever is first), not at the overage reset.
-  A rejected overage that carries =-overage-disabled-reason= means the
-  account has no extra usage at all.
+  beyond the plan"; § Availability as amended by AL-INVALID-FIX). When a
+  plan window is rejected and overage is rejected too, the account is usable
+  again when the plan window resets (or when overage becomes available,
+  whichever is first), not at the overage reset. A rejected overage that
+  carries =-overage-disabled-reason= means the account has no extra usage
+  at all.
 
-* Impact
+* Evidence
 
-  - The fault classifier's $t_{\text{reset}}$ for a Claude account whose
-    5-hour window is spent and whose extra usage is off or spent becomes the
-    first of next month. The RAR wait-out decision then never waits out the
-    5-hour window, and with no permitted alternate the session parks until
-    next month.
-  - If live 200 responses carry =-overage-status: rejected= for accounts
-    without extra usage (not yet confirmed), every such account would show
-    an =overage= window =limited= until next month on the dashboard (AL5),
-    and =availability()= would report it unavailable until then (AL9 reads
-    it for selection).
+  - By reading the code and the Claude Code 2.1.300 bundle at =284977452f=
+    (the two readers named under Observed).
+  - Live: the operator's =ah credentials status= of 2026-10-24, quoted in
+    the issue named above.
+  - Tests: =freshness::tests::a_rejected_overage_never_limits_the_account=
+    (=crates/ah-account-limits/src/freshness.rs=) and the
+    ="unified 7d_oi and overage rejected, 5h warning"= and
+    ="unified overage rejected alone"= fixtures of
+    =limit_reset::tests::test_fault_classifier_and_recorder_share_header_table=
+    (=crates/ah-credentials/src/limit_reset.rs=).
 
 * Suggested direction
 
-  Decide in the spec how =overage= combines with the plan windows: for
-  example, exclude =overage= from the exhausted windows whenever a plan
-  window is exhausted, use the *earlier* of the plan reset and the overage
-  reset, and record a rejected overage that has a =-overage-disabled-reason=
-  as unavailable rather than =limited=. AL2's NEEDS-LIVE step records the
-  =overage= row of a real account, which settles the live header shape. Add
-  a classifier fixture with a rejected =5h= and a rejected =overage= whose
-  reset is a month away, asserting the 5-hour reset.
+  *Done by AL-INVALID-FIX* (milestones/2026-10-21-Account-Limits-Dashboard.milestones.org):
+
+  - =ah_account_limits::is_plan_limit=: an =overage= window never makes
+    =availability()= =at= or =limited_reset_unknown=, and is never
+    =latest_held_window= (so the AL9 reset fallback and the selection
+    snapshot's =exhausted_window= skip it too).
+  - =exhausted_windows= (the classifier's header path) counts an =overage=
+    only when no plan window is exhausted, so the wait is the plan
+    window's reset.
+  - Surfaces show a =limited= overage as "extra usage: not available" (CLI
+    table and single-account view; the WebUI meter "Extra usage" reads
+    "not available", with no bar and a neutral tone), never as a limit.
+
+  *Still open*, which is why this issue stays:
+
+  - "whichever is first": when a plan window is spent and the overage
+    resets *before* it, the account is usable at the overage reset; the
+    classifier and =availability()= still wait for the plan reset.
+  - An =overage= that is =allowed= while a plan window is spent means the
+    account is usable now through extra usage; =availability()= still
+    reports =at= the plan reset. Whether the dashboard should say "now
+    (extra usage)" is a spec decision.
+  - =-overage-disabled-reason= is not read; the stored status stays
+    =limited= and the surfaces interpret it.
+
+* Related
+
+  - issues/2026-10-24-verify-marks-a-working-claude-setup-token-invalid-and-the-verdict-outlives-successful-turns.org
+  - specs/Account-Limits-Dashboard.md § Availability, § "Rank 1: passive recording in the proxy"
+  - specs/Credentials-Management.md § Extracting the Limit Reset Timestamp Across Session and Weekly Windows
 
 * Note (2026-10-22, AL9)
 
@@ -77,3 +120,4 @@
   (=crates/ah-account-limits/src/freshness.rs=), so a fix there corrects both;
   =classify_upstream_fault='s header path (=exhausted_windows= in
   =crates/ah-credentials/src/limit_reset.rs=) must be changed alongside.
+  (2026-10-24: both were changed by AL-INVALID-FIX, above.)

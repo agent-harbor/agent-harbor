@@ -6,9 +6,15 @@
  * the account is throttled, and reads every conversation under the account
  * context that listed it (`specs/Encrypted-Chat-History-Database.md` §6.6).
  *
- * These tests run the real `backfillChatGpt` (its listing, the in-page
- * `pageFetchTexts` queue and the detail reads) in real headless Chromium
- * against a real HTTP server on 127.0.0.1 that plays chatgpt.com.
+ * These tests run the real sync host code (`listEnvelopePage` and
+ * `fetchConversationReads` over one `SyncSession`: its listing, the in-page
+ * `pageFetchTexts` queue and the conversation reads) in real headless
+ * Chromium against a real HTTP server on 127.0.0.1 that plays chatgpt.com.
+ * {@link sweep} drives one host session the way the CLI sweeps it
+ * (`specs/Chat-History-Sync-State.md` §5): every listing page of every
+ * context first, then one read per request. The tests were written for the
+ * `backfillThreads` path, which HBR8 removed; the pacing rules they check
+ * are the queue's, which the sync path shares.
  *
  * Stand-ins, each because a test cannot own a real ChatGPT account:
  *
@@ -46,8 +52,14 @@ import { ChatGptAdapter } from '../chatgpt/index.js';
 import type { ListChatsOptions, LoginStatus } from '../types.js';
 import {
   BackfillNotAuthenticatedError,
-  backfillChatGpt,
+  SyncSession,
+  fetchConversationReads,
+  listEnvelopePage,
   type BackfillContext,
+  type BackfillThread,
+  type EnvelopePage,
+  type ReadFailure,
+  type ThrottleStop,
 } from '../../chat-history/backfill.js';
 
 const SPACING_MS = 200;
@@ -56,6 +68,8 @@ const CLOCK_SLACK_MS = 3;
 const MAX_ATTEMPTS = 6;
 const PERSONAL = 'acct-personal-0001';
 const TEAM = 'ws-team-0001';
+/** The session's `user.id` (invented, of the §4.1.2 shape: `user-` and 24 letters or digits). */
+const USER_ID = 'user-Pq4Ws7Ex2Rd9Tf6Yg1Uh3Ij8';
 
 /** One request as the server saw it. */
 interface LoggedRequest {
@@ -220,7 +234,7 @@ class FakeChatGpt {
     }
     if (url.pathname === '/api/auth/session') {
       return json({
-        user: { email: 'pat.example@example.test' },
+        user: { email: 'pat.example@example.test', id: USER_ID },
         ...(s.noToken ? {} : { accessToken: 'test-access-token' }),
       });
     }
@@ -320,7 +334,79 @@ test.describe('paced ChatGPT reads (real Chromium, real HTTP)', () => {
     await context?.close();
   });
 
-  /** Serve `scenario`, open the page and run the backfill on it. */
+  /**
+   * One sweep of one host session, as the CLI drives it (§5): the first
+   * listing page names the contexts, every page of every context (archived
+   * too) is listed, then each listed conversation is read in its own
+   * request under the first context that listed it, with the others to
+   * retry a 404 under. A throttle stop ends the listing; the reads after it
+   * come back deferred, as the host answers them.
+   */
+  async function sweep(s: SyncSession): Promise<{
+    threads: BackfillThread[];
+    failures: ReadFailure[];
+    deferred: string[];
+    throttleStop?: ThrottleStop;
+    listingSource: EnvelopePage['listingSource'];
+    listed: string[];
+  }> {
+    const contextsOf = new Map<string, string[]>();
+    const record = (page: EnvelopePage) => {
+      for (const item of page.items) {
+        const known = contextsOf.get(item.id) ?? [];
+        if (!known.includes(item.accountContext)) known.push(item.accountContext);
+        contextsOf.set(item.id, known);
+      }
+    };
+    const first = await listEnvelopePage(s, {});
+    record(first);
+    let throttleStop = first.throttleStop;
+    let listingSource = first.listingSource;
+    const follow = async (page: EnvelopePage, context: string, archived: boolean) => {
+      for (let p = page; !p.end && p.nextPageCursor !== undefined && !throttleStop; ) {
+        p = await listEnvelopePage(s, { context, archived, pageCursor: p.nextPageCursor });
+        record(p);
+        throttleStop = p.throttleStop;
+      }
+    };
+    const contexts = first.contexts ?? [];
+    for (const [i, context] of contexts.entries()) {
+      for (const archived of [false, true]) {
+        if (throttleStop) break;
+        if (i === 0 && !archived) {
+          await follow(first, context, false);
+          continue;
+        }
+        const page = await listEnvelopePage(s, { context, archived });
+        record(page);
+        throttleStop = page.throttleStop;
+        listingSource = page.listingSource;
+        await follow(page, context, archived);
+      }
+    }
+    const threads: BackfillThread[] = [];
+    const failures: ReadFailure[] = [];
+    const deferred: string[] = [];
+    if (!throttleStop) {
+      for (const [id, [accountContext, ...otherContexts]] of contextsOf) {
+        const read = await fetchConversationReads(s, [{ id, accountContext, otherContexts }]);
+        threads.push(...read.threads);
+        failures.push(...read.failures);
+        deferred.push(...read.deferred);
+        throttleStop = read.throttleStop ?? throttleStop;
+      }
+    }
+    return {
+      threads,
+      failures,
+      deferred,
+      throttleStop,
+      listingSource,
+      listed: [...contextsOf.keys()],
+    };
+  }
+
+  /** Serve `scenario`, open the page and sweep it in one host session. */
   async function run(scenario: Scenario, overrides: Partial<BackfillContext> = {}) {
     server.reset(scenario);
     await page.goto(`${server.origin}/`);
@@ -332,8 +418,6 @@ test.describe('paced ChatGPT reads (real Chromium, real HTTP)', () => {
       frame: page.mainFrame(),
       page,
       adapter,
-      maxThreads: 50,
-      skip: new Set<string>(),
       checkLogin: async (): Promise<LoginStatus> => {
         logins.push('checked');
         return { status: 'authenticated' };
@@ -344,7 +428,7 @@ test.describe('paced ChatGPT reads (real Chromium, real HTTP)', () => {
       ...overrides,
     };
     const startedAt = Date.now();
-    const result = await backfillChatGpt(ctx);
+    const result = await sweep(new SyncSession(ctx, 'chatgpt'));
     return { result, adapter, logins, lines, elapsed: Date.now() - startedAt };
   }
 
@@ -419,14 +503,14 @@ test.describe('paced ChatGPT reads (real Chromium, real HTTP)', () => {
     const details = server.detailRequests();
     expect(details.length).toBe(4);
     const refusedId = details[3].path.split('/').pop()!;
-    expect(r.result.failures).toEqual([
-      { id: refusedId, status: 429, error: 'HTTP 429', accountContext: PERSONAL },
-    ]);
+    // The refused read leaves its row as it was: deferred, not a failure
+    // (Chat-History-Sync-State.md §5.5), like the two never sent.
+    expect(r.result.failures).toEqual([]);
     expect(r.result.threads.length).toBe(3);
-    const read = new Set([...r.result.threads.map(t => t.id), refusedId]);
+    const read = new Set(r.result.threads.map(t => t.id));
     expect(r.result.deferred.sort()).toEqual(PERSONAL_SIX.filter(id => !read.has(id)));
-    expect(r.result.deferred.length).toBe(2);
-    expect(r.result.throttledCount).toBe(1);
+    expect(r.result.deferred).toContain(refusedId);
+    expect(r.result.deferred.length).toBe(3);
     // Nothing after the refusal, and no hour-long sleep.
     expect(server.log[server.log.length - 1].status).toBe(429);
     expect(r.elapsed).toBeLessThan(10_000);
@@ -452,18 +536,17 @@ test.describe('paced ChatGPT reads (real Chromium, real HTTP)', () => {
     const after403 = server.log.slice(server.log.findIndex(e => e.status === 403) + 1);
     expect(after403.length).toBe(0);
     const refusedId = details[3].path.split('/').pop()!;
-    expect(r.result.failures).toEqual([
-      { id: refusedId, status: 403, error: 'HTTP 403', accountContext: PERSONAL },
-    ]);
-    expect(r.result.throttledCount).toBe(1);
-    expect(r.result.deferred.length).toBe(2);
+    // The 403 the stop came from is deferred too (§5.5).
+    expect(r.result.failures).toEqual([]);
+    expect(r.result.deferred).toContain(refusedId);
+    expect(r.result.deferred.length).toBe(3);
   });
 
   test('a listing still answered 429 on its last attempt stops as throttled without scraping', async () => {
     test.setTimeout(60_000);
     const r = await run(personalOnly(req => (req.listing ? { status: 429 } : undefined)));
     expect(r.result.throttleStop).toEqual({ status: 429 });
-    expect(r.result.discovered).toEqual([]);
+    expect(r.result.listed).toEqual([]);
     expect(r.result.threads).toEqual([]);
     expect(r.result.deferred).toEqual([]);
     expect(r.result.listingSource).toBe('api');
@@ -501,9 +584,7 @@ test.describe('paced ChatGPT reads (real Chromium, real HTTP)', () => {
     expect(server.apiRequests().every(e => e.path === '/api/auth/session' || e.authorized)).toBe(
       true,
     );
-    // Per-context counts are logged, without conversation ids.
-    expect(r.lines).toContain('[backfill] chatgpt context cookie account: listed 3');
-    expect(r.lines).toContain('[backfill] chatgpt context account 2: listed 1');
+    // Nothing is logged with a conversation id.
     expect(r.lines.join('\n')).not.toContain('conv-');
 
     // --- Negative control 1: a personal-only account.
@@ -530,7 +611,13 @@ test.describe('paced ChatGPT reads (real Chromium, real HTTP)', () => {
     expect(shared.result.threads.map(t => t.id)).toEqual(['conv-shared-0001']);
     expect(shared.result.threads[0].workspaceId).toBe(PERSONAL);
     expect(shared.result.failures).toEqual([
-      { id: 'conv-gone-0001', status: 404, error: 'HTTP 404', accountContext: TEAM },
+      {
+        id: 'conv-gone-0001',
+        status: 404,
+        kind: 'not-found',
+        error: 'HTTP 404',
+        accountContext: TEAM,
+      },
     ]);
     expect(
       server
@@ -556,6 +643,12 @@ test.describe('paced ChatGPT reads (real Chromium, real HTTP)', () => {
       (e: unknown) => e,
     );
     expect(failure).toBeInstanceOf(BackfillNotAuthenticatedError);
-    expect(server.apiRequests().map(e => e.path)).toEqual(['/api/auth/session']);
+    // Only the session endpoint: once for the account id, and once more for
+    // the token of the first listing request, since the page keeps only a
+    // session that has a token.
+    expect(server.apiRequests().map(e => e.path)).toEqual([
+      '/api/auth/session',
+      '/api/auth/session',
+    ]);
   });
 });

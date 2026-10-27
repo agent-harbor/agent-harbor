@@ -12,6 +12,7 @@ pub mod active_team;
 pub mod admission;
 pub mod binding_budgets;
 pub mod branch_workspaces;
+pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod command_journal;
@@ -36,6 +37,7 @@ pub mod executor_gateways;
 pub mod executor_policy;
 pub mod executor_team_authorizations;
 pub mod fork_sessions;
+pub mod history;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;
@@ -187,9 +189,17 @@ pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeO
 /// credential facts and collector bookkeeping
 /// (specs/Account-Limits-Dashboard.md).
 pub use account_limits::{
-    AccountLimitStore, CollectorStateRow, DeviceIngestProgress, ImportReport, LatestChange,
-    LatestWindowRow, LimitObservationRow, RecordOutcome, WindowKey,
+    AccountLimitStore, CollectorExerciseState, CollectorStateRow, DeviceClientBinding,
+    DeviceIngestProgress, HISTORY_DAILY_RETENTION_MS, HISTORY_FULL_RETENTION_MS,
+    HISTORY_HOURLY_RETENTION_MS, HISTORY_READ_LIMIT, HistoryPage, HistoryUntil, ImportReport,
+    LatestChange, LatestWindowRow, LimitObservationRow, PruneReport, PulledWindowRow,
+    REMERGE_CANDIDATES, RecordOutcome, SyncCursorRow, UnsyncedHold, WindowKey,
 };
+/// Learned prompt-cache lifetime samples: the idle gap before a session-tied
+/// request on a `learned` cache surface and whether it read the cache, from
+/// which the cache-warmth estimate fits a surface's lifetime
+/// (specs/Inbox-Prioritization.md).
+pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
 
 /// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
 pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
@@ -708,8 +718,8 @@ pub use chat_history::{
     AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, BlindTokenKind,
     ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryError,
     ChatHistoryKeyHierarchy, ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole,
-    ChatSearchHit, ChatSearchQuery, ChatSessionSummary, ChatSourceCapture, ChatStorageTotals,
-    ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
+    ChatSearchHit, ChatSearchQuery, ChatSessionAccount, ChatSessionSummary, ChatSourceCapture,
+    ChatStorageTotals, ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
     EncryptedChatHistoryStore, EncryptedFtsDocEntry, EncryptedFtsSnapshotPayload, INFO_AHR_ARCHIVE,
     INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter, UpsertChatSessionRequest,
     compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,

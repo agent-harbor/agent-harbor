@@ -198,26 +198,32 @@ pub fn is_held_by(account: &Account, this_device: Option<&str>) -> bool {
 /// families (decision Q39, `specs/Remote-LLM-Proxy-Held-Logins.md`). OpenCode
 /// signs in to ChatGPT with the Codex CLI's OAuth client and to SuperGrok
 /// with the grok CLI's, so one held login of either serves both agents.
+/// Goose's `chatgpt_codex` and `xai_oauth` providers sign in with the same
+/// clients, so the families serve Goose too (decision Q57,
+/// `specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`).
 pub fn account_agents_serving(agent: AgentSoftware) -> Vec<AgentSoftware> {
-    if agent == AgentSoftware::Opencode {
-        vec![
-            AgentSoftware::Opencode,
-            AgentSoftware::Codex,
-            AgentSoftware::Grok,
-        ]
+    if serves_held_families(agent) {
+        vec![agent, AgentSoftware::Codex, AgentSoftware::Grok]
     } else {
         vec![agent]
     }
 }
 
+/// Whether sessions of `agent` are served by the held Codex ChatGPT and grok
+/// OIDC logins as well as by its own accounts: OpenCode (decision Q39) and
+/// Goose (decision Q57).
+pub fn serves_held_families(agent: AgentSoftware) -> bool {
+    matches!(agent, AgentSoftware::Opencode | AgentSoftware::Goose)
+}
+
 /// Whether `account` may serve a session of `agent`: an account of the
-/// agent itself, or, for OpenCode, a Codex or grok account with a holder
-/// record (a held login of a family, decision Q39). Whether the login can be
-/// presented now (held by this host, of a holdable shape) is decided when it
-/// is resolved, as for the family's own agent.
+/// agent itself, or, for OpenCode or Goose, a Codex or grok account with a
+/// holder record (a held login of a family, decisions Q39 and Q57). Whether
+/// the login can be presented now (held by this host, of a holdable shape)
+/// is decided when it is resolved, as for the family's own agent.
 pub fn account_serves_agent(account: &Account, agent: AgentSoftware) -> bool {
     account.agent == agent
-        || (agent == AgentSoftware::Opencode
+        || (serves_held_families(agent)
             && matches!(account.agent, AgentSoftware::Codex | AgentSoftware::Grok)
             && account.holder.is_some())
 }
@@ -261,12 +267,53 @@ pub fn family_name_conflict<'a>(
     let mut sessions = vec![agent];
     if held && matches!(agent, AgentSoftware::Codex | AgentSoftware::Grok) {
         sessions.push(AgentSoftware::Opencode);
+        sessions.push(AgentSoftware::Goose);
     }
     accounts.iter().find(|existing| {
         existing.name == name
             && existing.agent != agent
             && sessions.iter().any(|session| account_serves_agent(existing, *session))
     })
+}
+
+/// Whether `payload`, a stored `agent` login whose account recorded
+/// `declared` as its kind, is a **single-holder login**: one that must never
+/// have more than one holder, because the provider rotates its refresh token
+/// on every refresh and revokes the family when a retired token is presented
+/// again (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held
+/// logins, decisions Q50 and Q59). Such a login is never sealed for every
+/// device of a vault; it moves only as a handover to the single custodian.
+///
+/// It is one of:
+///
+/// - a login shape holding is defined for ([`HeldLoginShape::of`]: Codex
+///   ChatGPT, `grok login` OIDC, Amp OAuth, Claude Code's claude.ai login);
+/// - an OpenCode payload with an OAuth entry whose refresh token may rotate
+///   ([`crate::opencode_login::has_rotating_oauth_entry`]): the ChatGPT and
+///   SuperGrok families stored under OpenCode (decision Q39, its `openai` /
+///   `xai` entries) and any other OAuth entry except the static Copilot
+///   token, all of which keep the refresh token under `refresh`; Goose's
+///   `tokens.json` (decision Q57) keeps it under `refresh_token` and is
+///   caught by the rule below;
+/// - any other login recorded `rotating-token` or `browser-session`, or
+///   carrying a refresh token of a provider whose refresh tokens rotate
+///   ([`crate::kind::CredentialKind::refresh_token_rotates`]).
+///
+/// A Google login (agy, Gemini CLI), an API key or a minted setup token is
+/// not: it is shareable.
+pub fn is_single_holder_login(
+    agent: AgentSoftware,
+    declared: Option<crate::kind::CredentialKind>,
+    payload: &Value,
+) -> bool {
+    use crate::kind::CredentialKind;
+    matches!(
+        declared,
+        Some(CredentialKind::RotatingToken | CredentialKind::BrowserSession)
+    ) || HeldLoginShape::of(agent, payload).is_some()
+        || (agent == AgentSoftware::Opencode
+            && crate::opencode_login::has_rotating_oauth_entry(payload))
+        || CredentialKind::refresh_token_rotates(&agent, payload)
 }
 
 // ---------------------------------------------------------------------------

@@ -29,11 +29,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_account_limits::{
-    ObservedAccount, WindowKind, WindowValues, account_id, limit_provider_for, parse_limit_headers,
+    ObservedAccount, WindowKind, WindowObservation, WindowValues, account_id, limit_provider_for,
+    parse_limit_headers,
 };
 use ah_credentials::config::EffectiveRepoLlmPolicy;
 use ah_credentials::routing::ConfiguredAccount;
@@ -45,6 +46,8 @@ use ah_credentials::{
 use ah_domain_types::AgentSoftware;
 use chrono::{DateTime, Utc};
 
+use crate::account_limits::AccountLimitSink;
+
 /// A capture session counts toward its account's live load while it was
 /// used within this long (`concurrent_sessions` of the scored selection).
 pub const LIVE_SESSION_WINDOW: Duration = Duration::from_secs(30 * 60);
@@ -53,16 +56,34 @@ pub const LIVE_SESSION_WINDOW: Duration = Duration::from_secs(30 * 60);
 /// authentication, is held back from selection.
 pub const BACKOFF_WITHOUT_RESET: Duration = Duration::from_secs(5 * 60);
 
-/// Most times one request is replayed (hold or switch) before the
-/// provider's answer is passed on.
-pub const MAX_REPLAYS_PER_REQUEST: u32 = 4;
+/// Most wait-out holds of one request: replays on an account the request has
+/// tried already (decision Q94). Switches are not counted here: each one
+/// moves to an account the request has not tried, so they are bounded by the
+/// number of accounts the session may use, and an account the limit book
+/// holds as limited is skipped without an upstream request at all.
+pub const MAX_HOLDS_PER_REQUEST: u32 = 4;
+
+/// The safety bound on the replays of one request that has tried `tried`
+/// distinct accounts: one attempt per account tried plus
+/// [`MAX_HOLDS_PER_REQUEST`] holds (decision Q94), so one replay fewer than
+/// that, as the first attempt is no replay. A request on one account is
+/// held at most [`MAX_HOLDS_PER_REQUEST`] times, as before Q94. `tried` never
+/// exceeds the accounts the session may use, so the bound grows with them
+/// instead of stopping a roll-over at a fixed count.
+pub fn replay_bound(tried: usize) -> u32 {
+    u32::try_from(tried)
+        .unwrap_or(u32::MAX)
+        .saturating_sub(1)
+        .saturating_add(MAX_HOLDS_PER_REQUEST)
+}
 
 /// Largest fault body the proxy reads to classify it; a larger one is
 /// passed on untouched.
 pub const MAX_INSPECTED_FAULT_BODY_BYTES: usize = 64 * 1024;
 
-/// The device id the limit book attributes its observations to (they are
-/// never reported anywhere yet; Q38).
+/// The device id the limit book attributes its observations to. The server
+/// a reporting book posts them to ignores it and stores them under the
+/// proxy's own device, `proxy:<service token id>` (milestone AL17).
 const LIMIT_BOOK_DEVICE: &str = "remote-proxy";
 
 /// Why a capture session is bound to its account (`selection_reason` of the
@@ -204,10 +225,14 @@ impl SelectionSettings {
     }
 }
 
-/// The proxy's in-memory account telemetry (decision Q38).
+/// The proxy's in-memory account telemetry (decision Q38), and, when the
+/// proxy is linked to a server, the reporter that hands every window it
+/// parses to the server (sink (c), milestone AL17,
+/// [`LimitBook::set_reporter`]).
 #[derive(Debug, Default)]
 pub struct LimitBook {
     inner: Mutex<BookInner>,
+    reporter: std::sync::OnceLock<Arc<dyn AccountLimitSink>>,
 }
 
 #[derive(Debug, Default)]
@@ -233,10 +258,17 @@ impl LimitBook {
 
     /// Whether `name` of `agent` is held back at `now_ms`.
     pub fn is_limited(&self, agent: AgentSoftware, name: &str, now_ms: i64) -> bool {
+        self.limited_until(agent, name, now_ms).is_some()
+    }
+
+    /// Until when (Unix ms) `name` of `agent` is held back, when it is held
+    /// back at `now_ms`.
+    pub fn limited_until(&self, agent: AgentSoftware, name: &str, now_ms: i64) -> Option<i64> {
         self.lock()
             .limited_until
             .get(&account_id(agent, name))
-            .is_some_and(|until| *until > now_ms)
+            .copied()
+            .filter(|until| *until > now_ms)
     }
 
     /// The accounts of `agent` held back at `now_ms`, by name.
@@ -250,16 +282,46 @@ impl LimitBook {
             .collect()
     }
 
+    /// Hand every window this book records from now on to `reporter` too
+    /// (sink (c): the server ingest, milestone AL17). Set once; a second
+    /// call is ignored and returns `false`.
+    pub fn set_reporter(&self, reporter: Arc<dyn AccountLimitSink>) -> bool {
+        self.reporter.set(reporter).is_ok()
+    }
+
+    /// Hand `observations` to the reporter, off the response path. A
+    /// reporter failure is logged at debug level and never affects the
+    /// proxied request (spec § Rank 1, "Sink").
+    pub fn report(&self, observations: Vec<WindowObservation>) {
+        let Some(reporter) = self.reporter.get().cloned() else {
+            return;
+        };
+        if observations.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            if let Err(error) = reporter.record(observations).await {
+                tracing::debug!(
+                    error = %format!("{error:#}"),
+                    "remote proxy: the limit observations were not reported to the server"
+                );
+            }
+        });
+    }
+
     /// Record the limit headers of one response presented as `name` of
-    /// `agent` (the AL2 header table). Only numbers, statuses and window
-    /// names are kept.
+    /// `agent` (the AL2 header table), and return the observations recorded.
+    /// Only numbers, statuses and window names are kept.
     pub fn observe_headers<'h>(
         &self,
         agent: AgentSoftware,
         name: &str,
         headers: impl IntoIterator<Item = (&'h str, &'h str)>,
         now_ms: i64,
-    ) {
+    ) -> Vec<WindowObservation> {
         let observed = ObservedAccount {
             account_id: account_id(agent, name),
             agent: agent.cli_arg().to_string(),
@@ -267,14 +329,19 @@ impl LimitBook {
         };
         let windows = parse_limit_headers(observed.limit_provider, headers, now_ms);
         if windows.is_empty() {
-            return;
+            return Vec::new();
         }
+        let observations: Vec<WindowObservation> = windows
+            .into_iter()
+            .map(|window| window.into_observation(&observed, LIMIT_BOOK_DEVICE, now_ms))
+            .collect();
         let mut inner = self.lock();
         let entry = inner.windows.entry(observed.account_id.clone()).or_default();
-        for window in windows {
-            let values = window.into_observation(&observed, LIMIT_BOOK_DEVICE, now_ms).values;
+        for observation in &observations {
+            let values = observation.values.clone();
             entry.insert((values.window_kind, values.scope.clone()), values);
         }
+        observations
     }
 
     /// The latest windows, as the selection's and the switcher's
@@ -642,6 +709,11 @@ mod tests {
             book.is_limited(AgentSoftware::Claude, "a", 1_500),
             "never shortened"
         );
+        assert_eq!(
+            book.limited_until(AgentSoftware::Claude, "a", 1_500),
+            Some(2_000)
+        );
+        assert_eq!(book.limited_until(AgentSoftware::Claude, "a", 2_000), None);
         assert!(!book.is_limited(AgentSoftware::Claude, "a", 2_000));
         assert!(!book.is_limited(AgentSoftware::Codex, "a", 1_500));
         assert_eq!(
@@ -665,6 +737,22 @@ mod tests {
         let limits =
             ah_credentials::LimitSnapshotSource::account_limits(&book.snapshots(), &account("a"));
         assert!(limits.rolling_5h.is_some(), "{limits:?}");
+    }
+
+    /// Decision Q94: the replay bound grows with the accounts a request has
+    /// tried (one attempt each) plus the holds, instead of a fixed count.
+    #[test]
+    fn the_replay_bound_grows_with_the_accounts_tried() {
+        // One account: its first attempt and at most the holds.
+        assert_eq!(replay_bound(1), MAX_HOLDS_PER_REQUEST);
+        assert_eq!(replay_bound(0), MAX_HOLDS_PER_REQUEST);
+        // Nine accounts: eight switches and the holds.
+        assert_eq!(replay_bound(9), 8 + MAX_HOLDS_PER_REQUEST);
+        assert!(
+            replay_bound(40) >= 39,
+            "every account of a large fleet is tried"
+        );
+        assert_eq!(replay_bound(usize::MAX), u32::MAX);
     }
 
     #[test]

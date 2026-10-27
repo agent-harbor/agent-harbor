@@ -1,0 +1,55 @@
+#+TITLE: The single-user placement tests place their workspace outside the executor's served roots, so the executor refuses it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor agents @ 4f6e902fe, Linux x86_64 (nixos-ci-bare-002), =just test-rust-package-focused ah-cli --test single_user_executor_placement_m4= in the dev shell, on a clean origin/agents worktree
+  :area: crates/ah-cli/tests/single_user_executor_placement_m4.rs (=test_single_user_executor_placement=, =test_placed_session_recording_reaches_oss_hub=); =served_directories= in crates/ah-cli/src/server/executor_workspace.rs
+  :END:
+
+* Observed
+
+  Both tests fail after about 245 s:
+
+  #+begin_example
+  Error: executor byo-…-m4-exec-a never ran the placed session (runs=0)
+  Error: the executor never ran the placed session
+  #+end_example
+
+  The hub places the session and dispatches its =ExecuteAgent=; the executor
+  answers =path_refused= at once and the command is dead-lettered (hub log:
+  =M5: command RPC returned error … code=path_refused st=Ok(DeadLetter)=).
+  The =cwd= the client names (=<test root>/workspace=, under the test's
+  temporary directory) is not inside a directory the executor serves: with
+  neither =AH_EXECUTOR_WORKSPACE_ROOTS= nor =enrollment.workspace-roots= set,
+  the default served directory is the session identity's home
+  (=default_session_identity_home=, =dirs::home_dir()=), and the harness
+  gives each executor daemon =HOME= = its own host directory
+  (=oss_hub_harness.rs=, =ExecutorHost::spawn_daemon=), which does not contain
+  the workspace. The third test of the file
+  (=test_daemon_enrollment_advertises_os_feature=) places nothing and passes.
+
+* Expected
+
+  The executor's refusal is right (=specs/Executor-Enrollment.md= §6.9: a
+  named =cwd= must be inside the roots the executor serves; the served roots
+  were narrowed in 82b1a80be). The tests should configure the executor the
+  way an operator would for a workspace outside its home: set
+  =AH_EXECUTOR_WORKSPACE_ROOTS= to the test's root when spawning the daemon,
+  as =archived_resume_on_executor.rs= (FSA7) does, so they test placement
+  rather than the served-roots refusal.
+
+* Notes
+
+  Found in the FSA7 Round 2 implementation (Fleet Session Archive): the
+  failures are identical on a clean origin/agents 4f6e902fe worktree and with
+  the FSA7 change, and the FSA7 suite hit the same refusal before it set the
+  variable.
+
+  Reproduced by the FSA7 Round 2 review (2026-10-26) on a clean
+  origin/agents e10ebaef6 worktree, in the dev shell: the same two tests
+  fail (3 run, 1 passed), each hub log has the =path_refused= dead letter,
+  and =test_daemon_enrollment_advertises_os_feature= passes. No earlier
+  record of it exists in =issues/= (open or resolved) or in the
+  Self-Hosted-Fleet milestones.

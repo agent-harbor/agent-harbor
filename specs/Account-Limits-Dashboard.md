@@ -1,8 +1,8 @@
-<!-- cspell:ignore wham cloudcode cloudaicompanion cloudaicompanionProject duetProject retrieveUserQuota loadCodeAssist remainingFraction resetTime modelId tokenType copilot_internal openrouter deepseek moonshot zai ULID upsert upserts skew jitter YYYYMMDDNNNNNN chatwidget Workos Awork gho ericc githubcopilot unregistrable -->
+<!-- cspell:ignore wham cloudcode cloudaicompanion cloudaicompanionProject duetProject retrieveUserQuota loadCodeAssist remainingFraction resetTime modelId tokenType copilot_internal openrouter deepseek moonshot zai ULID upsert upserts skew jitter YYYYMMDDNNNNNN chatwidget Workos Awork gho ericc githubcopilot unregistrable CodexBar moonshotai zhipuai bigmodel currentValue nextResetTime usageDetails -->
 
 # Account Limits Dashboard
 
-> **Status:** ☐ Planned. Milestones AL1-AL24 in
+> **Status:** ☐ Planned. Milestones AL1-AL25 in
 > [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The
 > current state of the code is described in [Current state](#current-state),
@@ -67,31 +67,33 @@ wait-out, which today read the merged snapshot.
 
 ## Implementation Status
 
-| Component                                               | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| ------------------------------------------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Limit-window store and pure model (`ah-account-limits`) | ⚠     | AL1 implemented: `crates/ah-account-limits`, `AccountLimitStore`, migration `20261021000100_account_limits`, the legacy import at daemon start. The PostgreSQL legs of its tests have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| Passive recording of proxy limit headers                | ⚠     | AL2 implemented: `ah_account_limits::headers` (shared with `classify_upstream_fault`), sink (a) in `llm-api-proxy` (base-URL and MITM paths), the inference fixture. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| Read-only REST API and SSE                              | ⚠     | AL3 implemented: `/api/v1/account-limits` (list, one account, SSE) as an SDS5 data endpoint, cross-process change detection, the TypeScript client. The `just` recipe leg has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| CLI `ah credentials status` (read-only)                 | ⚠     | AL4 implemented: the table, `--json`, `--watch` (NDJSON with `--json`), `--provider`, `--agent`, `--sort` and the read-only offline fallback; its CLI tests pass against a daemon the command starts. The `just` recipe leg has not run yet. AL4b revised the display (credential badges, SESSION · 2FA, no PROVIDER column, "no data yet", the single-account view) and added `credential_summary`                                                                                                                                                                                                                                                                                                                                                   |
-| WebUI dashboard (read-only)                             | ⚠     | AL5 implemented: `/portal/account-limits` (view model, component, nav entry), live over SSE with a 60 s polling fallback, the sign-in notice, and the Electron GUI token for `/api/v1/account-limits*`; its unit and Playwright tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
-| Credential expiry facts                                 | ⚠     | AL6 implemented: `ah_credentials::account_limits::facts` derives each account's facts from local metadata, and the daemon's server (`ah_rest_server::account_limits_facts`) keeps them current with `source = credential_metadata` (migration `20261021000200`). The `just` recipe leg has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| Registry-backed `/credentials`                          | ⚠     | AL7 implemented: `RegistryCredentialsProvider` serves the registry from `GET /api/v1/credentials` with `limits_summary` (its reads are SDS5 data endpoints of the `account-limits` source), and the Credentials page links each account to its dashboard card; its REST, unit and Playwright tests pass. The `just` recipe leg has not run yet                                                                                                                                                                                                                                                                                                                                                                                                        |
-| Passive recording of the agents' usage-call bodies      | ⚠     | AL8 implemented: `ah_account_limits::bodies` (the three body parsers, which AL12 reuses), recording in the MITM paths with `source = proxy_body` (`record_account_usage_body` in `mitm.rs`), and the usage fixtures in `ah-cred-test-server`. The live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| Refresh scheduler in the daemon                         | ⚠     | AL10 implemented: `ah_rest_server::account_limits::scheduler` (opt-in, re-read every tick, adaptive jittered interval, `Retry-After` and backoff, the per-host cap, the signed-out stop), the collector framework in `ah-account-limits` with `anthropic.oauth_usage`, spawned by the daemon runtime only. The `just` recipe legs have not run yet                                                                                                                                                                                                                                                                                                                                                                                                    |
-| Manual refresh on REST, the CLI and the WebUI           | ⚠     | AL11 implemented (REST and CLI): `POST /api/v1/account-limits/{account_id}/refresh` and `/refresh` on the daemon's scheduler (`ah_rest_server::account_limits::manual`), the `refresh_started`/`refresh_finished` events, the cookie rule of Open Question 1 as Option A behind a constant, `ah credentials status --refresh` and the `refresh-usage` alias, `refreshAccountLimits` in the TypeScript client. AL11b implemented (WebUI): a Refresh button per card and "Refresh all" on the dashboard, with the outcome of `refresh_finished` and the `409` reason and end time in plain words. The live checks wait for a re-pin.                                                                                                                    |
-| Provider API collectors                                 | ⚠     | AL12 (Claude) and AL12b (ChatGPT, Gemini) implemented: `anthropic.oauth_usage`, `openai_chatgpt.wham_usage` (with `ChatGPT-Account-Id`; `plan_type` is the plan) and `google_code_assist.retrieve_user_quota` (`loadCodeAssist`, then `retrieveUserQuota`; the tier is the plan), with their client headers, fixture scripting and never-refresh tests; a setup token is never sent (§ Provider sources). AL14 implemented `github_copilot.copilot_internal_user` (shape unconfirmed on the wire; `copilot_plan` is the plan; no token exchange) and `openrouter.key`, both serving OpenCode accounts, and the coverage table (`ah_account_limits::coverage`, § Coverage). The live checks wait for a re-pin. AL20 (DeepSeek, Kimi, Z.ai; deferrable) |
-| Browser collectors                                      | ⚠     | Claude (DOM) exists but is unverified; AL13 reworks it. The Gemini browser source was removed by AL12b: its request shape was not served by the provider, and Gemini is read by the Code Assist collector                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| Observation ingest endpoint and proxy buffer sink       | ⚠     | AL15 implemented (pulled ahead for AL2c): `POST /api/v1/account-limits/observations:batch` and sink (b) (`IngestBufferSink`); sandboxed launches record through it (AL2c). The `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| Agent screens (the agents' own usage screens)           | ⚠     | AL19 implemented: `ah_account_limits::{variants, screens}` (the variant framework, the pure parsers and the collection-mode allow-lists), `raw-tls-mitm-launch --collection-mode`, the `agent_screen` collector in the daemon (off by default: `agent-screen-enabled`), `refused_requests` in the collector state, the fixture agent `mock-agent-usage`. The `just` recipe legs and the live step have not run yet                                                                                                                                                                                                                                                                                                                                    |
-| Agent limit messages (passive agent output)             | ☐      | AL19b (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| Variant recognition in the fallback and body parsers    | ⚠     | AL24 implemented: every usage body (five, and the Code Assist collector's `loadCodeAssist` answer), agent screen and browser page reads through `ah_account_limits::variants`; `last_variant` in the collector state, REST `collectors[]` and `ah credentials status <account>`; the browser runtime answers `unknown_variant` for a JSON lookup of an unknown shape; the page surfaces registered. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                          |
-| Opt-in breakage telemetry (client wiring)               | ☐      | AL22, against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| Fallback exercise                                       | ☐      | AL23                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| Component                                               | Status | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Limit-window store and pure model (`ah-account-limits`) | ⚠     | AL1 implemented: `crates/ah-account-limits`, `AccountLimitStore`, migration `20261021000100_account_limits`, the legacy import at daemon start. The PostgreSQL legs of its tests have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Passive recording of proxy limit headers                | ⚠     | AL2 implemented: `ah_account_limits::headers` (shared with `classify_upstream_fault`), sink (a) in `llm-api-proxy` (base-URL and MITM paths), the inference fixture. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Read-only REST API and SSE                              | ⚠     | AL3 implemented: `/api/v1/account-limits` (list, one account, SSE) as an SDS5 data endpoint, cross-process change detection, the TypeScript client. The `just` recipe leg has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| CLI `ah credentials status` (read-only)                 | ⚠     | AL4 implemented: the table, `--json`, `--watch` (NDJSON with `--json`), `--provider`, `--agent`, `--sort` and the read-only offline fallback; its CLI tests pass against a daemon the command starts. The `just` recipe leg has not run yet. AL4b revised the display (credential badges, SESSION · 2FA, no PROVIDER column, "no data yet", the single-account view) and added `credential_summary`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| WebUI dashboard (read-only)                             | ⚠     | AL5 implemented: `/portal/account-limits` (view model, component, nav entry), live over SSE with a 60 s polling fallback, the sign-in notice, and the Electron GUI token for `/api/v1/account-limits*`; its unit and Playwright tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| Credential expiry facts                                 | ⚠     | AL6 implemented: `ah_credentials::account_limits::facts` derives each account's facts from local metadata, and the daemon's server (`ah_rest_server::account_limits_facts`) keeps them current with `source = credential_metadata` (migration `20261021000200`). The `just` recipe leg has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Registry-backed `/credentials`                          | ⚠     | AL7 implemented: `RegistryCredentialsProvider` serves the registry from `GET /api/v1/credentials` with `limits_summary` (its reads are SDS5 data endpoints of the `account-limits` source), and the Credentials page links each account to its dashboard card; its REST, unit and Playwright tests pass. The `just` recipe leg has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Passive recording of the agents' usage-call bodies      | ⚠     | AL8 implemented: `ah_account_limits::bodies` (the three body parsers, which AL12 reuses), recording in the MITM paths with `source = proxy_body` (`record_account_usage_body` in `mitm.rs`), and the usage fixtures in `ah-cred-test-server`. The live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Selection and wait-out read the store                   | ☐      | AL9                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Refresh scheduler in the daemon                         | ⚠     | AL10 implemented: `ah_rest_server::account_limits::scheduler` (opt-in, re-read every tick, adaptive jittered interval, `Retry-After` and backoff, the per-host cap, the signed-out stop), the collector framework in `ah-account-limits` with `anthropic.oauth_usage`, spawned by the daemon runtime only. The `just` recipe legs have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Manual refresh on REST, the CLI and the WebUI           | ⚠     | AL11 implemented (REST and CLI): `POST /api/v1/account-limits/{account_id}/refresh` and `/refresh` on the daemon's scheduler (`ah_rest_server::account_limits::manual`), the `refresh_started`/`refresh_finished` events, the cookie rule of Open Question 1 as Option A behind a constant, `ah credentials status --refresh` and the `refresh-usage` alias, `refreshAccountLimits` in the TypeScript client. AL11b implemented (WebUI): a Refresh button per card and "Refresh all" on the dashboard, with the outcome of `refresh_finished` and the `409` reason and end time in plain words. The live checks wait for a re-pin.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Provider API collectors                                 | ⚠     | AL12 (Claude) and AL12b (ChatGPT, Gemini) implemented: `anthropic.oauth_usage`, `openai_chatgpt.wham_usage` (with `ChatGPT-Account-Id`; `plan_type` is the plan) and `google_code_assist.retrieve_user_quota` (`loadCodeAssist`, then `retrieveUserQuota`; the tier is the plan), with their client headers, fixture scripting and never-refresh tests; a setup token is never sent (§ Provider sources). AL14 implemented `github_copilot.copilot_internal_user` (shape unconfirmed on the wire; `copilot_plan` is the plan; no token exchange) and `openrouter.key`, both serving OpenCode accounts, and the coverage table (`ah_account_limits::coverage`, § Coverage). The live checks wait for a re-pin. AL20 implemented `deepseek.balance` and `moonshot.balance` (documented balances; `credits` windows in the stated currency) and `zai.quota_limit` (`rolling_5h` and `weekly`; shape unconfirmed on the wire; the plan from the body), serving OpenCode accounts' `deepseek`, `moonshotai` and `zai-coding-plan` keys; no source is left planned in the coverage table. Its live step waits for a re-pin |
+| Browser collectors                                      | ⚠     | Claude (DOM) exists but is unverified; AL13 reworks it. The Gemini browser source was removed by AL12b: its request shape was not served by the provider, and Gemini is read by the Code Assist collector                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Observation ingest endpoint and proxy buffer sink       | ⚠     | AL15 implemented (pulled ahead for AL2c): `POST /api/v1/account-limits/observations:batch` and sink (b) (`IngestBufferSink`); sandboxed launches record through it (AL2c). The `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Server sync (workstation daemons)                       | ⚠     | AL16 implemented: the device daemon's sync worker (`ah_rest_server::account_limits::sync`, started by `ah-cli`'s `daemon::account_limits_sync`) pushes in `local_seq` order, applies each acknowledged skew to its own rows and re-merges them, and pulls `GET /api/v1/account-limits/sync/windows`; a named per-client API key binds the device id it names (migration `20261025000300`); `sync_status` in the list, the SSE stream, the CLI note and the WebUI line. The review added the `local_seq_conflict` answer and renumbering, one device per named key (migration `20261025000400`) and the refreshed rows. The live step on the operator's server and workstation is pending                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Executor and remote-proxy reporting                     | ⚠     | AL17 implemented: an enrolled executor reports its observations as `ReportAccountLimitObservations` control messages over its SVID-authenticated QUIC connection (`ah_executor_control_proto::account_limits`; the push-only sync worker of `ah server enrollment-agent`; the gateway answers through `ah_rest_server::enrollment::account_limits`), stored under `executor:<executor id>`; `serve-remote` reports every proxied response's windows as sink (c) with its service token (`account-limits:write`, `ah servers proxy service-token mint --scope`), stored under `proxy:<service token id>`, and renumbers after a `409 local_seq_conflict`. The `just` recipe leg and the live steps have not run yet.                                                                                                                                                                                                                                                                                                                                                                                                  |
+| History retention tiers, history route, `--history`     | ⚠     | AL18 implemented: `AccountLimitStore::prune_history` (48 h full, the last row of each UTC hour to 30 d, of each UTC day to 180 d; never a row a latest row was set from, a device's highest `local_seq` or an own row no sync server has acknowledged) on an hourly timer of every open server (`ah_rest_server::account_limits::retention`), `GET /api/v1/account-limits/{account_id}/history`, `getAccountLimitHistory` and `ah credentials status <account> --history <WINDOW> --since <dur>`. The just-recipe legs wait on the snapshot daemon                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Agent screens (the agents' own usage screens)           | ⚠     | AL19 implemented: `ah_account_limits::{variants, screens}` (the variant framework, the pure parsers and the collection-mode allow-lists), `raw-tls-mitm-launch --collection-mode`, the `agent_screen` collector in the daemon (off by default: `agent-screen-enabled`), `refused_requests` in the collector state, the fixture agent `mock-agent-usage`. The `just` recipe legs and the live step have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Agent limit messages (passive agent output)             | ⚠     | AL19b implemented: `ah_account_limits::text` (per-agent, per-version patterns from the Claude Code 2.1.300 bundle and the Codex and Gemini CLI sources, registered as the `*_limit_message` surfaces) and the device daemon's session output subscriber `AgentLimitMessageObserver` (`ah_rest_server::account_limits::agent_output`), which records a `limited` window for the account the session ledger shows at the line's time. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Variant recognition in the fallback and body parsers    | ⚠     | AL24 implemented: every usage body (five, and the Code Assist collector's `loadCodeAssist` answer), agent screen and browser page reads through `ah_account_limits::variants`; `last_variant` in the collector state, REST `collectors[]` and `ah credentials status <account>`; the browser runtime answers `unknown_variant` for a JSON lookup of an unknown shape; the page surfaces registered. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Opt-in breakage telemetry (client wiring)               | ⚠     | AL22 implemented against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b): drift detail in every parser, the scheduler into the daemon outbox, the host capture wrapper over the outbox route; the live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Fallback exercise                                       | ⚠     | AL23 implemented: `[credentials.account-limits.fallback-exercise]` (`device-class`, `ratio` through the policy floor, `max-per-day`); one seeded Bernoulli draw per successful scheduled refresh, the least recently exercised fallback, its reading compared (`ah_account_limits::exercise::compare`) and discarded; the exercise columns in the collector state, REST `collectors[]`, `ah credentials status <account>` and the WebUI note. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Staleness-triggered refresh and the setup-token probe   | ⚠     | AL25 (AL-AUTO-REFRESH) implemented: a stale window triggers a refresh through the account's quota-free path with no flag (`auto-refresh`); `anthropic.unified_probe` reads a Claude setup-token account's unified headers from one bounded probe, unattended only where `[credentials.account-limits.probe]` allows it and on `--refresh` always, throttled per account; `refreshing` in REST, the CLI and the WebUI card. The live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Fallback chain, refresh record and live WebUI refresh   | ⚠     | AL26 (AL-FALLBACK-TELEMETRY) implemented: an active refresh (a stale turn or an operator's) passes a failed path (transport, throttle, drift) on to the next, in the order usage API, browser page, agent screen, probe (`active_paths`), under every path's own standing, pacing, per-host cap and the probe's bounds; each turn that called a path is recorded in memory as the account's `last_refresh` and `last_fallback` (REST, the SSE `snapshot` and `refresh_recorded`, the view model and the card's line); a fallback the primary's failure caused is handed to `SchedulerBreakage::observe_fallback_taken`, which builds nothing while `REPORT_FALLBACK_TAKEN` is off (no report class); the WebUI marks every refresh live from `refresh_started` and `refresh_finished` and never POSTs one on its own; the long-running proxy's prepared sessions report breakage over the outbox route. The just-recipe leg and the NEEDS-LIVE step remain.                                                                                                                                                          |
+| Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Goals `[status:proposed]`
 
@@ -190,6 +192,33 @@ and `five_hour_risk` (`test_percent_only_windows_rank_accounts`). Most
 provider windows report only a percentage. The M11 planner's at-limit test
 decides when a reset is spent, so it still requires counts.
 
+🚧 Proposed, not part of this initiative: a model-aware reserve planner would read per-model
+windows, plan tiers and usage bodies from this store
+([Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning),
+`MAS-AREQ1`..`MAS-AREQ5`); the 5-hour admission stage would read the account-wide `rolling_5h`
+window and its age, and the horizon terms the `weekly` window. Its open questions for this campaign
+(per-session burn labels, window-open semantics, denied attempts, announced resets, planned-work
+and backlog inputs) are listed there under "Data contract questions for account-limits".
+
+🚧 Proposed, not part of this initiative: entitlement gating (`MAS-AREQ6`,
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)) asks this
+store to keep, per account, the plan label with its `as_of_ms`, `read_at_ms` and `source`, to re-read
+it on every token refresh and on a schedule (also for accounts that are never selected), and to show
+the exclusion reason in `ah credentials status` and the WebUI. It extends the `plan_tier` below and
+changes no existing field; questions 33 to 47 of the data contract list what it needs. Selection
+behavior stays outside AL-AREQ8.
+
+🚧 Proposed, not part of this initiative, pending operator: banked reset credits of Codex
+([Credentials-Management.md § Banked reset credits](Credentials-Management.md#mas-reset-credits)) ask this
+store to keep, per Codex account, the `available_count` that the usage body already carries (defect D2: the
+parsers never read it) and, after an operator decision, the list read with per-credit status and expiry,
+each with its own `as_of_ms`; to read them as a passive reader (no reserve header, no consume call; the
+claim is the planner's action, outside this campaign, `AL-AREQ8` stands); and, as a **proposed extension of
+the display**, to show "N banked resets (next expires in 3 d, as of 20 min ago)" next to the account's
+limit state in `ah credentials status` and the WebUI. It extends the `available_resets` and
+`reset_expiries` fields below and changes no existing one; questions 48 to 57 of the data contract list
+what it needs.
+
 The operator added the next three goals on 2026-10-23, when the follow-ups
 of the Claude manual-refresh path were scheduled. None of them delays the
 first visible limits (AL1-AL12).
@@ -230,6 +259,20 @@ provider (see [Rank 3, active: the agents' own usage screens](#rank-3-active-the
 Observed: the fixture provider's inference endpoints count zero calls
 across every collector test, and the operator's windows do not move across
 repeated fallback collections.
+
+**The one exception: the setup-token probe (AL25, operator decision of
+2026-10-25, Open Question 7 Option B).** A Claude account that holds only a
+setup token has no quota-free source, so its only active path is a probe
+that sends one minimal inference request and reads the limit headers of the
+answer ([Staleness-triggered refresh](#staleness-triggered-refresh-and-the-setup-token-probe)).
+It spends quota, so it is bounded and the operator controls it: one request
+of at most one output token, only for setup-token Claude accounts, never
+for an account the operator opted out, at most once per account per
+`probe.min-interval`, unattended only where `probe.enabled` resolves true
+(off by default on a production device) and at most `probe.max-per-day`
+unattended probes per device. A repository's configuration cannot raise any
+of these. Every other collector keeps AL-AREQ11 as stated, and every test
+that names it still counts zero inference calls for them.
 
 ## Current state
 
@@ -349,7 +392,12 @@ What exists today, verified on `agents` @ `c7326da697`:
   `claude:work-a`; the registry's own serde spelling is `Claude`) and `<name>` is the registry name. This pair is already the
   registry's uniqueness key ([Credentials-Management.md § Account
   Metadata](Credentials-Management.md#account-metadata)), and it is
-  preserved by vault sync across devices.
+  preserved by vault sync across devices. ☐ Proposed (Q81, Q86 of
+  [Vault-Account-Credentials.md](Vault-Account-Credentials.md)): an account
+  can have several credentials, one per device that uses it; observations
+  through any of them are recorded under the account's `account_id`, and a
+  device and the proxy also report their live sessions per account as a `load`
+  observation, so selection counts the account's load on every device.
 - **Limit provider**: whoever enforces the limit, derived from the agent and
   the credential shape. Examples: `anthropic` (Claude subscription),
   `anthropic-api`, `openai-chatgpt`, `openai-api`, `google-code-assist`,
@@ -493,20 +541,66 @@ append-only.
   [Clock skew](#multi-device-synchronization)). A flagged row is kept in
   history and never becomes the latest row.
 
-**Retention (AL18, deferrable).** Until AL18, history is bounded only by
-the deduplication rule below, which writes at most one row per window per
-10 minutes while values are unchanged. AL18 adds tiers. History then keeps,
-per window:
+**Retention (AL18).** Besides the deduplication rule below, which writes at
+most one row per window per 10 minutes while values are unchanged, history
+keeps, per window (`org_id`, `account_id`, `window_kind`, `scope`):
 
-- every observation from the last 48 hours;
-- one observation per hour (the last in that hour) for 30 days;
-- one per day for 180 days.
+- every observation less than 48 hours old (and every row in the future, a
+  `future_skew` row);
+- one observation per hour (the last in that hour) up to 30 days;
+- one per day (the last in that day) up to 180 days;
 
-Pruning runs on a daemon timer (the scheduler tick, once AL10 has landed).
-This bound is enough for a usage graph across a month and a weekly window's
-trend, and it keeps the table small: with the busiest source (proxy headers
-on every response) deduplicated as described below, it stays at tens of
-thousands of rows.
+and nothing older. Hours and days are UTC buckets of `observed_at_ms`;
+"last" is by `observed_at_ms`, then `observation_id`, so the choice does not
+depend on the order rows arrived in. This bound is enough for a usage graph
+across a month and a weekly window's trend, and it keeps the table small:
+with the busiest source (proxy headers on every response) deduplicated as
+described below, it stays at tens of thousands of rows.
+
+**What pruning never removes (AL18).** Whatever its age, a row is kept when
+synchronization or the merge still needs it:
+
+- the row a window's latest row was set from (`account_limit_windows.observation_id`):
+  a re-merge after a skew change reads the window's history, and the pull
+  serves that row's `local_seq` (see [Multi-device synchronization](#multi-device-synchronization));
+- each device's highest `local_seq`: a device numbers its next observation
+  one above it, and the server's `local_seq_conflict` answer names it, so
+  pruning it would hand a number out again;
+- this device's own rows that no server has acknowledged, while younger
+  than 180 days: every own row while the configured `sync-server` has no
+  cursor yet (whatever an enrolled executor's gateway has acknowledged),
+  and otherwise those after the lowest `last_acked_local_seq` of its sync
+  cursors (each `sync-server`, and an enrolled executor's gateway). The sync
+  worker pushes exactly these. An older one is pruned like any other row: a
+  server prunes it on arrival, so a cursor that never advances again (a
+  removed enrollment, a `sync-server` that was replaced) holds 180 days of
+  rows at most, not every row forever. An enrollment's own rows are not
+  held before its gateway's first acknowledgement (no cursor names it
+  yet); its gateway applies the same tiers to what it receives, so the rows
+  pruned meanwhile are rows the gateway would prune too.
+
+The 401/403 breakage rule (AL22) reads proxy evidence of the last hour, and
+the deduplication rule the window's newest row; both lie in the full tier.
+Exercise readings (AL23) are never written to history, so nothing of them is
+pruned.
+
+As implemented (AL18): `AccountLimitStore::prune_history` ranks each
+organization's rows with window functions (only the rows before the end of
+the UTC hour of the 48-hour cutoff, so the full tier is never sorted) in a
+read, then deletes the selected rows in statements of 500 that re-check the
+latest-row protection, so a pass never holds SQLite's write lock for long
+against the proxy's writers; on both backends. It runs on a
+timer of every open server that serves the store, a device daemon and
+`ah server start` alike (`ah_rest_server::account_limits::retention`: five
+minutes after start, then hourly), not on the refresh scheduler's tick: the
+scheduler runs in device daemons only and its tick returns early while
+refresh is off, while a server is where many devices' history accumulates.
+A pruned observation id is no longer known to the store, so a device that
+re-sends it (a restored older database) has it stored again and pruned
+again on the next pass; the merge key keeps the latest row correct.
+A server whose database login may not reach the account-limit tables (a
+hosted server, where they are unserved) logs that once and stops the timer
+instead of failing every hour.
 
 **Deduplication.** An observation whose values equal the latest row for its
 window (the same `used_percent`, `used`, `status` and `reset_at_ms` ± 60 s)
@@ -558,6 +652,49 @@ it with `source = credential_metadata`:
   verification (`success` is `signed_in`, `invalid` is `invalid`,
   `expired` is `signed_out`); an account whose registry status is
   `expired` is `signed_out`; else `unknown`.
+- **Later evidence overrides a verdict (AL-INVALID-FIX).** A _verdict_ is
+  an `invalid` or `signed_out` state that rests on an answer at a known
+  time: a failed `invalid` or `expired` verification
+  (`last_verified_at_ms`), or a refresh collector's `invalid` or
+  `signed_out` outcome (AL10, the collector's `last_attempt_at_ms`). When a
+  window of the account, observed on the same device as the facts row, was
+  observed from a provider response that accepted the credential (`source`
+  `proxy_header`, `proxy_body` or `provider_api`) strictly after the latest
+  verdict, the credential has served the provider since, and the served
+  `signed_in` is `signed_in`
+  (`ah_account_limits::signed_in_given_evidence`). Only the same device
+  counts: a verdict is about that device's stored copy, and another
+  device's success says nothing about it (a rotated refresh token works on
+  one device only). Such rows prove acceptance because the proxy records
+  no window from a response that refused the credential (401 or 403),
+  parses a usage body only from a 2xx, and a collector records windows
+  only on success. A 429 does count: Anthropic and OpenAI authenticate a
+  request before they rate-limit it (an unknown or revoked credential is
+  answered 401 `authentication_error`), and the per-account headers a 429
+  carries (`anthropic-ratelimit-unified-*`, `x-codex-*`) name the account's
+  own windows, which the provider can report only for a credential it
+  identified; a 429 without such headers (an edge or per-IP limit) records
+  no window and is no evidence. The override never applies to a state
+  with no verdict time (no stored credential, a lapsed expiry) or to a
+  credential whose stated refresh, issued-token or session expiry has
+  passed. It is the served state only: it is applied when the REST server
+  reads the rows, so the list, the SSE events (a change of the served
+  state sends `credentials_updated`), the credential summary and the CLI's
+  offline reading agree, but the stored row and `accounts.toml` are not
+  rewritten, and selection, which reads the registry status, still
+  excludes an account a failed verify left `error` until a successful
+  `ah credentials verify` makes it `active` again. Whether the proxy's
+  evidence should also clear such a stale registry status is Open
+  Question 13.
+- **Verifying a Claude setup token (AL-INVALID-FIX).** A setup token
+  (`CLAUDE_CODE_OAUTH_TOKEN`) is granted only `user:inference`, so
+  `ah credentials verify` never sends it: it can make no metadata call, and
+  an inference call would spend quota (AL-AREQ11). Verify checks it
+  structurally and by the `expires_at` the stored payload states: a past
+  expiry is `expired`, otherwise `success` with `api_verified` null (no
+  provider request). Before this rule the payload fell through to "missing
+  required credential fields" and verify recorded `invalid` and registry
+  status `error` for a token that served inference.
 - `refresh_urgency` is `compute_refresh_urgency` over that re-login expiry,
   with a 30-minute lead and a failed `invalid` verification as the reactive
   trigger; NULL when the kind is unknown.
@@ -590,11 +727,16 @@ never synchronized. Columns:
   run parsed an answer. Set by a success and by a drift; an answer that ends
   in `signed_out` or `unsupported` (an agent's sign-in or no-usage screen)
   carries no variant and leaves it as it was
-- planned, see [Collector health](#collector-health):
-  `last_exercise_outcome` (`agree`, `disagree`) and
-  `last_exercise_at_ms` (AL23); `refused_requests`, the agent-screen
-  collector's count of requests collection mode refused, by host and path
-  template (AL19). They arrive in one additive migration per milestone.
+- the fallback exercise's columns (AL23, migration
+  `20261025000200_account_limit_fallback_exercise`, see
+  [Collector health](#collector-health)): `last_exercise_outcome`
+  (`agree`, `disagree`; `NULL` until an exercise read an answer),
+  `last_exercise_at_ms` (every exercise run, whatever its outcome),
+  `exercise_disagreements` (consecutive disagreements; an agreement resets
+  it) and `last_exercise_primary` (the collector the last exercise compared
+  with); set only on a fallback an exercise ran
+- `refused_requests`, the agent-screen collector's count of requests
+  collection mode refused, by host and path template (AL19)
 
 #### `account_limit_sync_cursors` and `account_limit_sync_devices`: synchronization progress
 
@@ -607,7 +749,9 @@ tables with their own keys:
   [Clock skew](#multi-device-synchronization)) and `last_contact_at_ms`.
 - `account_limit_sync_devices`, on the server: one row per
   `(org_id, device_id)`, holding `last_ingested_local_seq`, `clock_skew_ms`
-  (the smoothed estimate) and `last_seen_at_ms`.
+  (the smoothed estimate) and `last_seen_at_ms`. From AL16 it also holds
+  `client_name`, the named API key the device id is bound to (migration
+  `20261025000300`; see Multi-device synchronization).
 
 Both tables are created by AL1's migration and filled from AL15 on.
 
@@ -664,6 +808,20 @@ its budget.
 - `state = now` otherwise. `stale = true` when every window of the account
   is stale (the account was not limited when last seen, but nobody has
   looked since), with `reason = stale`.
+- **An `overage` window is never a limit to wait for (AL-INVALID-FIX).**
+  Extra usage is an alternative to the plan windows: a `rejected`
+  `-overage-status` says only that extra usage does not cover a request, and a
+  successful response to an account without extra usage carries it with no
+  reset (observed live, 2026-10-24). So an `overage` row is left out of the
+  held and `limited_reset_unknown` rules above and of
+  `latest_held_window` (the proxy's reset fallback and the selection
+  snapshot read it), though it still counts for staleness. The fault
+  classifier counts an `overage` as exhausted only when no plan window is.
+  A `limited` overage is shown as "extra usage: not available" (CLI) and an
+  "Extra usage" meter reading "not available" with no bar (WebUI), never as
+  a limit. Whether an `allowed` overage beside a spent plan window makes
+  the account available now is open
+  (`issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org`).
 
 "Sort by soonest availability" orders accounts in four groups:
 
@@ -747,14 +905,15 @@ Serves: AL-AREQ1, AL-AREQ3, AL-AREQ7.
 Collectors are ranked by cost. A more expensive collector runs only when no
 cheaper one has produced a fresh observation for that account.
 
-| Rank | Collector         | Cost                                                | Runs                                                    |
-| ---- | ----------------- | --------------------------------------------------- | ------------------------------------------------------- |
-| 1    | **Proxy headers** | Free: already in the response                       | On every response through `llm-api-proxy`               |
-| 1    | **Proxy bodies**  | Free: the agent made the call                       | When an agent's own usage call passes through the proxy |
-| 2    | **Provider API**  | One small authenticated HTTPS call; no inference    | By the scheduler                                        |
-| 3    | **Agent output**  | Free, but low fidelity                              | When an agent prints a limit message                    |
-| 3    | **Agent screens** | A headless agent process; no inference              | By the scheduler, paced, as a fallback                  |
-| 4    | **Browser page**  | A headless browser session on the account's profile | By the scheduler, paced, as a fallback                  |
+| Rank | Collector         | Cost                                                 | Runs                                                    |
+| ---- | ----------------- | ---------------------------------------------------- | ------------------------------------------------------- |
+| 1    | **Proxy headers** | Free: already in the response                        | On every response through `llm-api-proxy`               |
+| 1    | **Proxy bodies**  | Free: the agent made the call                        | When an agent's own usage call passes through the proxy |
+| 2    | **Provider API**  | One small authenticated HTTPS call; no inference     | By the scheduler                                        |
+| 3    | **Agent output**  | Free, but low fidelity                               | When an agent prints a limit message                    |
+| 3    | **Agent screens** | A headless agent process; no inference               | By the scheduler, paced, as a fallback                  |
+| 4    | **Browser page**  | A headless browser session on the account's profile  | By the scheduler, paced, as a fallback                  |
+| 5    | **Quota probe**   | One minimal inference request: spends a little quota | Setup-token Claude accounts only, bounded (AL25)        |
 
 All collectors implement one trait in `ah-account-limits`. The caller (the
 scheduler or the manual-refresh path) reads the registry and passes the
@@ -809,13 +968,20 @@ account it injected:
 - `UpstreamCredential::account_name()` in remote mode
   (`src/remote/injection.rs`).
 
-**Headers.** On **every** response, successful or not, the proxy runs
+**Headers.** On **every** response, successful or not, except one that
+refused the credential (a `401` or `403`, AL-INVALID-FIX), the proxy runs
 `ah_account_limits::headers::parse_limit_headers(provider, headers, now_ms)`
 (`now_ms` anchors the relative resets). It calls this after
 `capture_response_headers` (`proxy.rs`) in base-URL mode, and in the MITM
 paths of `mitm.rs` (`handle_http11_request` and `handle_h2_request`, where
-`response.headers()` is read, and the WebSocket upgrade response). The
-parser handles these header families:
+`response.headers()` is read, and the WebSocket upgrade response). A
+refused response is skipped because a `proxy_header` row is read as proof
+that the provider accepted the credential (§ `account_credential_facts`,
+"Later evidence overrides a verdict"); nothing else needs its headers: a
+`403` permission error to a valid credential (a model or an endpoint its
+plan does not include) loses at most one reading, and the next accepted
+response carries the same account windows. The parser handles these
+header families:
 
 - **Anthropic unified (subscription):**
   - `anthropic-ratelimit-unified-5h-utilization` and `-5h-reset` map to
@@ -958,11 +1124,33 @@ trait, with three implementations:
   retried, so it never holds back the session's later observations.
 - **(c) The server ingest endpoint (AL17).** Used by the remote proxy
   (`serve-remote`). It authenticates with its proxy service token, extended
-  with an `account-limits:write` scope. Until it lands, the remote proxy
-  keeps the windows it parses in an in-memory limit book that only its own
-  account selection and wait-out read
+  with an `account-limits:write` scope. The remote proxy keeps the windows
+  it parses in an in-memory limit book that its own account selection and
+  wait-out read
   ([Remote-LLM-Proxy-Account-Selection.md § Telemetry and health](Remote-LLM-Proxy-Account-Selection.md#telemetry-and-health),
-  decision Q38).
+  decision Q38), and hands the same windows to the server.
+
+  **As implemented (AL17).** A `serve-remote` linked to a server
+  (`--token-verifier server:<URL> --server-service-token-file <FILE>`)
+  reports the windows of every response it serves, except one that refused
+  the credential, through the bounded buffer of sink (b)
+  (`IngestBufferSink::with_poster` over `remote::ServerClient`) to the
+  server's `POST /api/v1/account-limits/observations:batch`, with the
+  service token it introspects and registers with. The server stores them
+  under the device `proxy:<service token id>`: the token that pushes the
+  proxy's registration (`llm_proxy_registrations.service_token_id`) is the
+  proxy's identity, so "registration id" in § Multi-device synchronization
+  is that token's id. The token is minted with the scope by
+  `ah servers proxy service-token mint --scope account-limits:write`; a
+  token without it is refused `403`, the buffer drops and counts the
+  batch as for any permanent refusal, and the proxy logs one warning naming
+  the scope. The buffer numbers its observations from 1 in every process,
+  and the server keeps a service token's device's numbers, so a restarted
+  proxy's first batch is `409 local_seq_conflict`: the buffer moves every
+  observation it holds above `resume_after_seq`, by one offset so their
+  order is kept, numbers later ones after them, and posts again in the same
+  flush (the gap the AL16 review recorded). The base-URL `proxy` keeps sink
+  (a).
 
 Every observation names the account the proxy actually injected for that
 response: `ProviderCredentialState.active_account_name` at the time the
@@ -1012,24 +1200,104 @@ recomputation the kept plan is attributed to `credential_metadata`
 
 #### Rank 3: agent output
 
-Agents print limit messages that include a reset time, for example:
+Serves: AL-AREQ1, AL-AREQ3, AL-AREQ6, AL-AREQ9, AL-AREQ10, AL-AREQ11.
 
-- Claude Code: a line of the form `<limit> · resets <time>`. The 2.1.300
-  binary carries the templates `${…} · resets ${…}` and
-  `${…} · limit resets ${…}`; the exact wording per limit is
-  **unconfirmed**, and AL19b takes it from recorded output;
-- Codex: "You've hit your usage limit. … Try again at 3:05 PM.", or
-  "Try again at Mar 4th, 2026 3:05 PM." when the reset falls on another
-  day, in local time (**C**, `retry_suffix` and `format_retry_timestamp` in
-  `third-party/codex/codex-rs/protocol/src/error.rs`).
+Agents print limit messages that include a reset time. The patterns
+(`ah_account_limits::text`, AL19b), each a declared variant of its agent's
+surface:
 
-A parser in `ah_account_limits::text` turns a matched line into
-an observation with `status = limited` and a reset time, and nothing more.
-It is hooked where the daemon ingests session output events
-(`crates/ah-rest-server/src/ahr_events.rs`); AL19b names the exact
-subscriber. The patterns are per agent version and tested against recorded
-output fixtures with invented values. A pattern that does not match records
-nothing. It never records a guessed value.
+| Agent       | Surface                                       | Pattern                  | Versions              | What the agent prints (source)                                                                                                                                                                                                                                                                                                                                                                                                                  | Window                                                                            |
+| ----------- | --------------------------------------------- | ------------------------ | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Claude Code | `anthropic.claude_code_limit_message`         | `hit_your_limit_v1`      | all known             | `You've hit your <name> · resets <time>[ · …]`, the name from the rate-limit type (`session limit`, `weekly limit`, `Opus limit`, `Sonnet limit`; the overage, credit and spend states have their own names), the time `3pm (America/New_York)` today or `Oct 27, 3pm (UTC)` another day, with the year after the day in another year (**C** from the 2.1.300 bundle: its `at` and `dA(resetsAt, true)`; **U** on the wire until the live step) | `rolling_5h` or `weekly` (scope `opus`, `sonnet`); the other names record nothing |
+| Codex       | `openai_chatgpt.codex_limit_message`          | `usage_limit_at_v2`      | 0.53.0 and later      | "You’ve hit your usage limit. … Try again at 3:05 PM." (or "… or try again at …"), "Try again at Mar 4th, 2026 3:05 PM." when the reset falls on another day, in local time; "Try again later." without a reset (**C**, `retry_suffix` and `format_retry_timestamp` in `third-party/codex/codex-rs/protocol/src/error.rs`; rust-v0.53.0 first carries commit dcf73970d2)                                                                        | `other`, account-wide (the message names no window)                               |
+| Codex       | `openai_chatgpt.codex_limit_message`          | `usage_limit_in_v1`      | before 0.53.0         | "You've hit your usage limit. Try again in 3 hours 32 minutes." (**C**, the removed `format_reset_duration`)                                                                                                                                                                                                                                                                                                                                    | `other`, a relative reset                                                         |
+| Codex       | `openai_chatgpt.codex_limit_message`          | `model_usage_limit_v1`   | all known             | "You’ve hit your usage limit for <model>. Switch to another model now, …" (**C**)                                                                                                                                                                                                                                                                                                                                                               | none: a per-model limit named by free text                                        |
+| Gemini CLI  | `google_code_assist.gemini_cli_limit_message` | `usage_limit_reached_v1` | all known (76e4d7c04) | the lines "Usage limit reached for <model>." (`all Pro models` for a Pro model) and "Access resets at 3:05 PM UTC." (`Intl` `en-US` with a short zone name) (**C**, `useQuotaAndFallback.ts`)                                                                                                                                                                                                                                                   | `other`, scope `pro`, `flash` or `flash_lite` (the AL19 screen's tiers)           |
+
+A message holds a limit message only when one of its lines **starts** with
+the agent's anchor (`You've hit your`, `You’ve hit your usage limit`,
+`Usage limit reached for`), after the frame and status markers a terminal
+draws (`│`, `■`, `●`, `⎿`) and an `ERROR:` prefix. Markdown's quote and list
+markers are kept, so a quoted or listed copy is not a match. Anything else is
+ordinary output and records nothing.
+
+An anchored line is read through the patterns of the agent's version
+(exactly one must match; a version the session records as a placeholder,
+such as `latest`, admits every pattern, whose recognizing rules are disjoint):
+
+- a reading becomes an observation with `status = limited`, the reset and
+  nothing more (no used share, no account name, no part of the message),
+  `source = agent_output` and a fixed `source_detail` (`claude-code limit
+message`, `codex limit message`, `gemini-cli limit message`);
+- a known message that states no window records nothing: no reset, a reset
+  in a zone the clock cannot place, a spend, credit or per-model limit;
+- an anchored line that no pattern of the version recognises, or whose
+  recognised pattern does not parse, is **Drift**. It records nothing and is
+  reported only through the opt-in breakage path ([Breakage
+  telemetry](#breakage-telemetry)), as identifiers only.
+
+It never records a guessed value. Times are read in the agent's local zone,
+which a daemon-launched agent inherits from the daemon: the offset at the
+line's time, and the zone's name (`TZ`, else the system zone) to check a
+named zone against. A named zone is placed only when it is a tz database
+zone (an IANA name such as Claude Code prints, at the offset the zone has on
+the reset's day: a reset after a daylight-saving change is not an hour
+off; a wall-clock time the change repeats is its later instant, one it
+skips an hour on, so the reset is never early), a UTC spelling, the
+daemon's own zone, an explicit `GMT±h[:mm]`, or one of the fixed North
+American abbreviations `Intl` prints for `en-US` (`PDT`, `EST`, …). A
+local time without a zone (Codex) is placed the same way in the daemon's
+zone when its name is a tz database one, else at the offset at the line's
+time. A time without a date is its next occurrence after the line. An agent
+launched with its own `TZ` (an agent environment override) prints Codex's
+zone-less times in that zone, which the daemon does not know: those read
+off by the difference.
+
+**Forged lines.** The anchor rule cannot tell the agent's limit message from
+the same words the agent prints at line start itself (its prose, or a tool's
+output it repeats), so a session's output can forge a reading. What a
+forgery can do is bounded (AL19b review): it is recorded only for the
+account the session itself is bound to, its status is always `limited` (it
+can make that account look exhausted), it never moves earlier the reset of a
+window already recorded as limited (a message whose reset is earlier than
+that of the latest row, from any source, still limited at the line's time
+records nothing, so an account is never shown available early; a limited
+row without a reset takes the message's), and its reset must lie no
+earlier than the line (less a minute) and no later than the longest window
+the message names plus an hour (`rolling_5h`: 5 h; `weekly`: 7 days;
+Codex, whose message names no window: 7 days; Gemini CLI's time of day: a
+day). A reset outside that range is drift (`out_of_range`) and records
+nothing. A later reading of the next window instance from any other source
+outranks a forged one (merge rule).
+
+**The subscriber.** `AgentLimitMessageObserver`
+(`ah_rest_server::account_limits::agent_output`) is a `SessionEventObserver`
+on the daemon's session store: the store calls it for every event it has
+stored and is publishing (`SessionEventObservers::notify`, after the durable
+write and the `events.ahr` append of `ahr_events.rs`).
+`DefaultServerDependencies` registers it beside the cache-warmth tracker
+when the server has an `account_limits_device_id` (a device daemon) and is
+not the hosted plane. It reads only the agent's own output: a `log` event
+without a tool execution id (an agent message or the agent process's
+output) and an `error` event, never tool output, thoughts or tool calls. A
+cheap anchor test runs on the publishing task; a candidate (at most 16 KiB)
+goes to one worker task, in publication order, through a queue of at most
+256 that the publishing task never waits on (a candidate beyond it is
+dropped and counted; the worker reads and writes the database).
+
+**Which account.** The observation is for the account the session's ledger
+shows **at the line's time**: the last entry of the session row's account
+lineage bound at or before it (the row's `associated_account` when it has
+no lineage), qualified with the session's agent. An account the proxy
+failed over to after the line is never blamed for it. A session the daemon
+holds no row for (a direct `ah <agent>` launch registers only its
+recording), or one bound to no account, records nothing. A repeated message
+of the same window and reset within 10 minutes is recorded once.
+
+**Privacy.** No part of a message is stored, logged or reported: the
+window's scope and label are the pattern's fixed spellings, log lines name
+the surface, the pattern and the outcome, and a drift event names the
+surface, the pattern, the field class and the pattern's own path segment.
 
 #### Rank 3, active: the agents' own usage screens
 
@@ -1359,9 +1627,9 @@ identifiers.
 | `cursor` (Cursor, Cursor CLI)                                                 | none known                                                                                                                                                                                                        | `cursor.com/api/usage?user=…` with the `WorkosCursorSessionToken` cookie (**U**, community notes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | cursor.com dashboard: the page's own JSON, then the DOM (**U**)                                                                                                                                                                                                                                                                     | `monthly` (billing cycle), per-model scopes when given                                                                                                                                                        |
 | `xai` (Grok)                                                                  | none documented; 429 / `RESOURCE_EXHAUSTED` only (**C** absence, xAI docs)                                                                                                                                        | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | grok.com: the web app's own rate-limits JSON call, `POST https://grok.com/rest/rate-limits` (**U**: named only by community browser extensions; reported fields `remainingQueries`, `totalQueries`, `windowSizeSeconds`; one extension reports that grok.com stopped returning remaining counts). AL13 confirms it in its live step | `other` with `window_seconds` (kind by window length) if the call is confirmed; otherwise "no limit source" and the signed-in state. Agent output and 429 faults can still record `limited` with a reset time |
 | `openrouter` (OpenCode, Goose with an OpenRouter key)                         | none                                                                                                                                                                                                              | `GET https://openrouter.ai/api/v1/key` (**C**, OpenRouter docs, <https://openrouter.ai/docs/api-reference/limits>, re-checked 2026-10-21; aider reads `is_free_tier` in `third-party/aider/aider/onboarding.py`): `limit`, `limit_remaining`, `limit_reset`, `usage_daily/weekly/monthly`, `is_free_tier`, `free_model_daily_requests.{used, limit, remaining}` (the docs, re-checked 2026-10-24: the daily counters are per "current UTC day", the weekly one per "current UTC week, starting Monday", the monthly one per "current UTC month"; units are credits). AL14: `openrouter.key` sends the key as `Authorization: Bearer` (**C**, Cline's `useOpenRouterKeyInfo.ts`, which reads the older subset `{label, usage, is_free_tier, is_provisioning_key, rate_limit, limit}`) and `Accept: application/json`. The key's limit is the `credits` window (the balance is `limit_remaining`; a `null` limit is unlimited; a `limit_reset` period resets it at the next UTC boundary); the spend counters are `daily`/`weekly`/`monthly` with no limit. `is_free_tier` is not a plan and is not stored. Values **U** until the live step                                                                          | none                                                                                                                                                                                                                                                                                                                                | `credits`, `daily`/`weekly`/`monthly` usage, `daily/free_requests`                                                                                                                                            |
-| `deepseek`                                                                    | none                                                                                                                                                                                                              | `GET https://api.deepseek.com/user/balance` (**C**, DeepSeek docs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  | none                                                                                                                                                                                                                                                                                                                                | `credits`                                                                                                                                                                                                     |
-| `moonshot` (Kimi)                                                             | none                                                                                                                                                                                                              | `GET https://api.moonshot.ai/v1/users/me/balance` (**C**, Kimi docs)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `credits`                                                                                                                                                                                                     |
-| `zai` (GLM coding plan)                                                       | none known                                                                                                                                                                                                        | `GET https://api.z.ai/api/monitor/usage/quota/limit` (**U** endpoint, community; **C** that the plan uses 5-hour and weekly windows, docs.z.ai)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | none                                                                                                                                                                                                                                                                                                                                | `rolling_5h`, `weekly`                                                                                                                                                                                        |
+| `deepseek`                                                                    | none                                                                                                                                                                                                              | `GET https://api.deepseek.com/user/balance` (**C**, DeepSeek docs: `balance_infos[]` per currency, `CNY` or `USD`, amounts as strings; `is_available`); AL20 `deepseek.balance`, an OpenCode `deepseek` key                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | none                                                                                                                                                                                                                                                                                                                                | `credits` per currency (`cny`, `usd`); `limited` when `is_available` is false or the balance is spent                                                                                                         |
+| `moonshot` (Kimi)                                                             | none                                                                                                                                                                                                              | `GET https://api.moonshot.ai/v1/users/me/balance` (**C**, Kimi platform docs: `data.available_balance`, cash plus vouchers, in USD; inference refused at or below 0); AL20 `moonshot.balance`, an OpenCode `moonshotai` key (not `moonshotai-cn`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | none                                                                                                                                                                                                                                                                                                                                | `credits` in `usd`; `limited` at or below 0                                                                                                                                                                   |
+| `zai` (GLM coding plan)                                                       | none known                                                                                                                                                                                                        | `GET https://api.z.ai/api/monitor/usage/quota/limit` (**U** endpoint, body and `Authorization: Bearer`: the community CodexBar `zai.js`, `data.limits[]` of `{type, unit, number, usage, currentValue, remaining, percentage, nextResetTime}`, `unit` 1 day, 3 hour, 5 minute, 6 week; **C** that the plan uses 5-hour and weekly windows, docs.z.ai); AL20 `zai.quota_limit`, an OpenCode `zai-coding-plan` (or `zai`) key; a `nextResetTime` more than one window length (and a minute) ahead, or an answer with no `TOKENS_LIMIT`/`CREDIT_LIMIT` window, is drift and records nothing (AL20 review)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | none                                                                                                                                                                                                                                                                                                                                | `rolling_5h`, `weekly` (`TOKENS_LIMIT`/`CREDIT_LIMIT` by `unit` × `number`), `other/mcp` (`TIME_LIMIT`)                                                                                                       |
 | `openai-api` (Codex or OpenCode with an API key)                              | `x-ratelimit-*` (**C**, OpenAI docs; `third-party/continue/core/llm/utils/retry.ts`)                                                                                                                              | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `per_minute/*`                                                                                                                                                                                                |
 | `qwen` (Qwen OAuth)                                                           | none; only a 429 "free allocated quota exceeded" (**U**)                                                                                                                                                          | none                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | none                                                                                                                                                                                                                                                                                                                                | `daily` from faults only                                                                                                                                                                                      |
 | Amp; cloud agents (`CloudCodex`, `CloudCopilot`, `CloudCursor`, `CloudJules`) | unknown                                                                                                                                                                                                           | unknown                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | unknown                                                                                                                                                                                                                                                                                                                             | not collected in this initiative; listed as "no limit source"                                                                                                                                                 |
@@ -1383,27 +1651,30 @@ sources, built or planned, or to `no_limit_source`.
 variant is added without an entry, and
 `built_sources_match_the_code_that_implements_them` checks every built
 source against the code that implements it (the collectors' `supports`, the
-proxy's usage endpoints, the browser services, the agent-screen surfaces
-and the header families), so the table can neither claim nor omit a source.
-As built after AL19, AL13 and AL14 (2026-10-24):
+proxy's usage endpoints, the browser services, the agent-screen surfaces,
+the agents' limit-message surfaces and the header families), so the table
+can neither claim nor omit a source. As built after AL19, AL13 and AL14
+(2026-10-24), with AL19b's `agent_output` column and AL20's collectors
+(2026-10-26); no source is planned:
 
-| Limit provider (agents, credential)                           | `proxy_header`                | `proxy_body`                             | `provider_api`                                                            | `agent_screen` (Linux only)           | `browser_page` (profile + opt-in)         |
-| ------------------------------------------------------------- | ----------------------------- | ---------------------------------------- | ------------------------------------------------------------------------- | ------------------------------------- | ----------------------------------------- |
-| `anthropic` (Claude Code `/login`)                            | `anthropic-ratelimit-unified` | `anthropic.oauth_usage`                  | `anthropic.oauth_usage` (rotating login with `user:profile`)              | `anthropic.claude_code_usage`         | `anthropic.claude_ai_usage_page` U        |
-| `anthropic` (Claude setup token)                              | `anthropic-ratelimit-unified` | none (Claude Code never calls it)        | none (AL12)                                                               | none (Open Question 7)                | `anthropic.claude_ai_usage_page` U        |
-| `anthropic-api` (Claude or OpenCode key)                      | `anthropic-ratelimit`         | none                                     | none                                                                      | none                                  | none                                      |
-| `openai-chatgpt` (Codex login)                                | `x-codex`                     | `openai_chatgpt.wham_usage`              | `openai_chatgpt.wham_usage` (with the account id)                         | `openai_chatgpt.codex_status`         | `openai_chatgpt.usage_page` U             |
-| `openai-api` (Codex or OpenCode key)                          | `x-ratelimit`                 | none                                     | none                                                                      | none                                  | none                                      |
-| `google-code-assist` (Gemini CLI login)                       | none                          | `google_code_assist.retrieve_user_quota` | `google_code_assist.retrieve_user_quota` (onboarded, with a project)      | `google_code_assist.gemini_cli_stats` | none                                      |
-| `google-code-assist` (Antigravity)                            | none                          | none                                     | none (`retrieveUserQuotaSummary` U, no milestone)                         | none                                  | none                                      |
-| `google-api` (Gemini or OpenCode key)                         | none                          | none                                     | none                                                                      | none                                  | none: `no_limit_source`                   |
-| `github-copilot` (OpenCode's GitHub Copilot login)            | none                          | none (unattributable, below)             | `github_copilot.copilot_internal_user` U (AL14)                           | none                                  | none                                      |
-| `cursor` (Cursor, Cursor CLI)                                 | none                          | none                                     | none                                                                      | none                                  | `cursor.dashboard_usage_page` U           |
-| `xai` (Grok)                                                  | none                          | none                                     | none                                                                      | none                                  | `xai.grok_rate_limits` U (AL13 candidate) |
-| `openrouter` (OpenCode key)                                   | none                          | none (unattributable, below)             | `openrouter.key` (AL14)                                                   | none                                  | none                                      |
-| `deepseek`, `moonshot`, `zai`                                 | none                          | none                                     | planned: `deepseek.balance`, `moonshot.balance`, `zai.quota_limit` (AL20) | none                                  | none                                      |
-| Not a registry account: Copilot CLI, Goose, Qwen              | none                          | none                                     | none                                                                      | none                                  | none                                      |
-| `unknown` (Amp, ACP, the cloud agents, an unrecognized shape) | none                          | none                                     | none                                                                      | none                                  | none: `no_limit_source`                   |
+| Limit provider (agents, credential)                                | `proxy_header`                | `proxy_body`                                                                                                                                        | `provider_api`                                                       | `agent_output` (daemon sessions)              | `agent_screen` (Linux only)           | `browser_page` (profile + opt-in)         |
+| ------------------------------------------------------------------ | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | --------------------------------------------- | ------------------------------------- | ----------------------------------------- |
+| `anthropic` (Claude Code `/login`)                                 | `anthropic-ratelimit-unified` | `anthropic.oauth_usage`                                                                                                                             | `anthropic.oauth_usage` (rotating login with `user:profile`)         | `anthropic.claude_code_limit_message` U       | `anthropic.claude_code_usage`         | `anthropic.claude_ai_usage_page` U        |
+| `anthropic` (Claude setup token)                                   | `anthropic-ratelimit-unified` | none (Claude Code never calls it)                                                                                                                   | none (AL12)                                                          | `anthropic.claude_code_limit_message` U       | none (Open Question 7)                | `anthropic.claude_ai_usage_page` U        |
+| `anthropic-api` (Claude or OpenCode key)                           | `anthropic-ratelimit`         | none                                                                                                                                                | none                                                                 | none                                          | none                                  | none                                      |
+| `openai-chatgpt` (Codex login)                                     | `x-codex`                     | `openai_chatgpt.wham_usage`                                                                                                                         | `openai_chatgpt.wham_usage` (with the account id)                    | `openai_chatgpt.codex_limit_message`          | `openai_chatgpt.codex_status`         | `openai_chatgpt.usage_page` U             |
+| `openai-api` (Codex or OpenCode key)                               | `x-ratelimit`                 | none                                                                                                                                                | none                                                                 | none                                          | none                                  | none                                      |
+| `google-code-assist` (Gemini CLI login)                            | none                          | `google_code_assist.retrieve_user_quota`                                                                                                            | `google_code_assist.retrieve_user_quota` (onboarded, with a project) | `google_code_assist.gemini_cli_limit_message` | `google_code_assist.gemini_cli_stats` | none                                      |
+| `google-code-assist` (Antigravity)                                 | none                          | none                                                                                                                                                | none (`retrieveUserQuotaSummary` U, no milestone)                    | none                                          | none                                  | none                                      |
+| `google-api` (Gemini or OpenCode key)                              | none                          | none                                                                                                                                                | none                                                                 | none                                          | none                                  | none: `no_limit_source`                   |
+| `github-copilot` (OpenCode's Copilot login, a Copilot CLI account) | none                          | OpenCode: none (unattributable, below); Copilot CLI: `github_copilot.copilot_internal_user` (its own call, which the remote-mode placeholder skips) | `github_copilot.copilot_internal_user` U (AL14)                      | none                                          | none                                  | none                                      |
+| `cursor` (Cursor, Cursor CLI)                                      | none                          | none                                                                                                                                                | none                                                                 | none                                          | none                                  | `cursor.dashboard_usage_page` U           |
+| `xai` (Grok)                                                       | none                          | none                                                                                                                                                | none                                                                 | none                                          | none                                  | `xai.grok_rate_limits` U (AL13 candidate) |
+| `openrouter` (OpenCode key)                                        | none                          | none (unattributable, below)                                                                                                                        | `openrouter.key` (AL14)                                              | none                                          | none                                  | none                                      |
+| `deepseek` (OpenCode key)                                          | none                          | none (unattributable, below)                                                                                                                        | `deepseek.balance` (AL20)                                            | none                                          | none                                  | none                                      |
+| `moonshot` (OpenCode key)                                          | none                          | none (unattributable, below)                                                                                                                        | `moonshot.balance` (AL20)                                            | none                                          | none                                  | none                                      |
+| `zai` (OpenCode Coding Plan key)                                   | none                          | none (unattributable, below)                                                                                                                        | `zai.quota_limit` U (AL20)                                           | none                                          | none                                  | none                                      |
+| `unknown` (Amp, ACP, the cloud agents, an unrecognized shape)      | none                          | none                                                                                                                                                | none                                                                 | none                                          | none                                  | none: `no_limit_source`                   |
 
 U marks a surface whose wire shape is unconfirmed (the provider table's
 marks). Every source has conditions beyond its row: `proxy_header` needs the
@@ -1414,7 +1685,10 @@ so it records a body only when `limit_provider_for(agent, None)` is the
 endpoint's provider. An OpenCode session's body resolves to `unknown` and is
 dropped, so OpenCode's Copilot login and OpenRouter key have no
 `proxy_body` source (the matcher still recognises both endpoints, for the
-Copilot CLI's traffic); `agent_screen` needs
+Copilot CLI's traffic); `agent_output` needs the agent to run in a session
+of the device daemon whose ledger binds the account (a direct launch that
+registers only its recording records nothing), and records only when the
+agent is refused for a limit; `agent_screen` needs
 `agent-screen-enabled`, the agent's binary and a host that can confine the
 agent's egress, which is **Linux 6.7 or later only** (Landlock): on macOS it
 needs a Seatbelt profile (milestone AL19c, not built), so a macOS daemon has
@@ -1422,22 +1696,37 @@ no agent-screen source; `browser_page` needs `browser-enabled` and an Agent
 Harbor browser profile the registry names for the account.
 
 The **setup-token gap**: a Claude account that holds only a setup token has
-no scheduled source unless it has a browser profile. Its windows come from
-the proxy's headers when it is used, and from the claude.ai page when the
-registry names a signed-in Agent Harbor profile for it (Open Question 7).
+no quota-free scheduled source unless it has a browser profile. Its windows
+come from the proxy's headers when it is used, and from the claude.ai page
+when the registry names a signed-in Agent Harbor profile for it. AL25 adds a
+sixth source for that row only, `quota_probe`: `anthropic.unified_probe`
+(requirement `probe_allowed`: not opted out, and for an unattended probe
+`probe.enabled`), which spends quota and is bounded as
+[Staleness-triggered refresh](#staleness-triggered-refresh-and-the-setup-token-probe)
+says (Open Question 7, Option B). An account with a Claude Code `/login`
+(OAuth) credential needs none of this: its usage API is free, so it is
+refreshed as soon as it reads stale. That is a reason to prefer an OAuth
+login over a setup token for an account the operator checks often.
 
 **Registry accounts only.** Every collector and the dashboard list the
 registry's accounts, and the registry holds only agents whose credentials it
 stores (`AgentSoftware::supports_credentials`: Claude, Codex, Gemini,
-Cursor, Grok, agy, OpenCode). The Copilot CLI's credential is a vault object
-only (its fine-grained PAT), and Goose and Qwen accounts cannot be
-registered, so Copilot's and OpenRouter's collectors serve **OpenCode**
-accounts today: OpenCode's GitHub Copilot login (`auth.json`
+Cursor, Grok, agy, OpenCode, Amp, and since G9 of the remote LLM proxy Goose, Qwen
+Code and Copilot CLI,
+[Remote-LLM-Proxy-Goose-Qwen-Copilot.md](Remote-LLM-Proxy-Goose-Qwen-Copilot.md)).
+Copilot's collector also serves a Copilot CLI account's GitHub token, and
+Copilot's and OpenRouter's collectors serve **OpenCode** accounts: OpenCode's GitHub Copilot login (`auth.json`
 `github-copilot`, a non-expiring `gho_` GitHub token that OpenCode sends to
 Copilot without a token exchange) and an OpenCode OpenRouter key
 (`openrouter: {type: "api", key}`). `account_ref_for` reads the latter for
 the collector only; `provider_headers` does not present it, so the proxy is
-unchanged (as with a Gemini CLI login's bearer, AL12b). The coverage table
+unchanged (as with a Gemini CLI login's bearer, AL12b). The DeepSeek, Kimi and Z.ai
+collectors (AL20) serve OpenCode accounts the same way: an `auth.json`
+provider key `deepseek`, `moonshotai` or `zai-coding-plan` (then `zai`), read
+for the collectors only; the China platforms' entries (`moonshotai-cn`,
+`zhipuai*`) are separate accounts on other origins and are not read, and an
+OpenCode account is read through the first of its OpenRouter, DeepSeek, Kimi
+and Z.ai keys only. The coverage table
 decides an unregistrable agent as `no_limit_source` (`NotARegistryAccount`).
 
 An OpenCode account's row names its limit provider only once a window is
@@ -1501,7 +1790,22 @@ browser-enabled = false
 # The agent-screen collector (AL19) starts agent processes; opt-in on its own.
 agent-screen-enabled = false
 # Sync with a server from the [servers.<name>] catalog (see Multi-device).
+# Read from the user configuration only, and a catalog name, never a URL (AL16).
 sync-server = ""               # empty = no sync
+# Staleness-triggered refresh (AL25): a stale reading is refreshed through
+# the account's quota-free path, whether or not refresh-enabled is on.
+auto-refresh = true
+auto-refresh-after = "15m"     # never sooner than this after the last reading
+
+# The setup-token probe (AL25). Spends model quota; every key but
+# exclude-accounts is security-critical. Unset keys follow
+# fallback-exercise.device-class (production / development).
+[credentials.account-limits.probe]
+# enabled = false              # unattended probes; unset: false / true
+# min-interval = "1h"          # per account, every probe; unset: 1h / 15m
+# stale-after = "6h"           # unattended threshold; unset: 6h / 1h
+# max-per-day = 4              # unattended, per device; unset: 4 / 48
+exclude-accounts = []          # never probed, not even on --refresh
 ```
 
 Passive collectors (rank 1 and rank 3) do not depend on `refresh-enabled`.
@@ -1577,6 +1881,318 @@ access token ends as `awaiting_agent_refresh`; nothing renews it. A second
 POST for an account whose refresh is still running answers that refresh's
 id. A server has no scheduler, so its refresh routes answer `503`.
 
+#### Staleness-triggered refresh and the setup-token probe
+
+Serves: AL-AREQ3, AL-AREQ7, AL-AREQ11 (and its one exception). Milestone
+AL25 (AL-AUTO-REFRESH), the operator's request of 2026-10-25
+(`issues/2026-10-25-stale-account-limits-are-only-annotated-never-refreshed-and-setup-token-accounts-have-no-active-path.org`).
+
+Passive capture updates a window only when the account is used, so with no
+traffic the dashboard goes stale. The "(stale)" classification
+([Staleness and presumed resets](#staleness-and-presumed-resets)) therefore
+**triggers** a refresh instead of only annotating the reading.
+
+**The trigger, every tick, no flag.** On every tick (30 s), whether or not
+`refresh-enabled` is on, the scheduler takes a **stale turn** for each
+account after its ordinary turn (when there is one), when `auto-refresh` is
+on (the default):
+
+1. The account needs a refresh when it has no window yet, or when any of its
+   windows classifies `stale` or `rolled over` and the newest of them was
+   observed at least `auto-refresh-after` (15 minutes) ago. A `held` window
+   never triggers (a reported limit holds until its reset), and a fresh
+   account triggers nothing. Freshness is classified with the account's
+   expected interval exactly as the surfaces classify it, so the trigger
+   fires on what the operator sees as "(stale)".
+2. It walks the account's **active paths** cheapest first (below). A path
+   runs only when the collector's standing allows a call (not stopped by a
+   sign-out, not backing off, its own pacing passed) and its last attempt
+   for the account is at least `auto-refresh-after` old: a path that just
+   failed or answered "unsupported" is not called again every tick. The
+   per-host cap applies as for any call. A path that served the account ends
+   the turn; one that could not serve it (an expired access token, a sign-out,
+   unsupported) passes the turn to the next path, as a scheduled turn does.
+3. The call runs in the background on the scheduler's task: the status call
+   (`GET /account-limits`, `ah credentials status`) never waits for it. It
+   returns the stored reading at once and marks the account as
+   [refreshing](#in-flight-refreshes); the new windows reach the store, and
+   SSE subscribers, when the call ends.
+
+A stale turn does not apply rule 5 (a stale account has no fresh passive
+reading to skip on), never runs a fallback exercise, and does not move the
+adaptive due time of an ordinary turn beyond what a successful reading
+moves it to. `auto-refresh = false` turns the stale turn off and restores
+the AL10 behaviour (unattended refresh only with `refresh-enabled`).
+
+**Active paths, per account type.**
+
+| Account                                                             | Active path (cheapest first)                                                              | Cost                              | When stale                                              |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------- |
+| Claude Code `/login` (OAuth), Codex ChatGPT login, Gemini CLI login | the rank-2 usage API (`/api/oauth/usage`, `/backend-api/wham/usage`, `retrieveUserQuota`) | none: no inference                | refreshed freely, at most once per `auto-refresh-after` |
+| Copilot, OpenRouter accounts with a usage collector (AL14)          | the rank-2 usage API                                                                      | none                              | the same                                                |
+| Any account, where the device enabled them                          | then `agent_screen` (`agent-screen-enabled`), then `browser_page` (`browser-enabled`)     | no quota; a process or a page     | the same, under their own pacing                        |
+| Claude setup token (`user:inference` only)                          | `anthropic.unified_probe` (rank 5), after any enabled browser page                        | **one minimal inference request** | only within the probe's bounds (below)                  |
+| API keys, Gemini API key, no limit source                           | none: the proxy's headers when used                                                       | -                                 | nothing to do                                           |
+
+An account with an OAuth login gets free, immediate refresh through its usage
+API; a setup-token account gets the bounded probe only. For an account the
+operator checks often, an OAuth login is the better credential.
+
+**The setup-token probe.** `anthropic.unified_probe`
+(`ah_account_limits::probe::AnthropicUnifiedProbeCollector`, rank
+`quota_probe`) supports exactly one account type: limit provider `anthropic`,
+credential kind `long-lived-issued-token` (a `claude setup-token`), with an
+`authorization` header. It never serves a Claude OAuth login (whose usage
+API is free) or an API key. One collection is one request:
+
+- `POST https://api.anthropic.com/v1/messages`, with the account-bound
+  `authorization: Bearer <setup token>` header that `provider_headers` builds
+  and the fixed headers `anthropic-version: 2023-06-01`, `anthropic-beta:
+oauth-2025-04-20,claude-code-20250219`, `user-agent: claude-cli/2.1.300
+(external, cli)`, `x-app: cli` and `content-type: application/json`;
+- the body `{"model": "claude-haiku-4-5", "max_tokens": 1, "system": "You are
+Claude Code, Anthropic's official CLI for Claude.", "messages": [{"role":
+"user", "content": "ping"}]}`: the smallest request there is (the model and
+  prompt of `ah_credentials::cdp_mint::probe_organization`), carrying the
+  client identity a Claude subscription credential is served with: Claude
+  Code's system prompt, its betas and its agent string, as the proxy's
+  subscription mode (`llm_api_proxy::subscription_mode`) sends them with a
+  subscription token. (AL25 review: the first build sent only the OAuth beta,
+  as the minting probe does, which no live run has confirmed; a request
+  without Claude Code's identity is reported to be refused for such a
+  credential.) Which of that identity the API requires on the smallest model
+  is **U**; the live step confirms the request is served.
+- The answer's headers go through the proxy capture's own path: the header
+  table `ah_account_limits::headers::read_limit_headers` and
+  `HeaderWindow::into_observation`, so the windows are `proxy_header`
+  observations of the `anthropic-ratelimit-unified` family, exactly what the
+  proxy records for the account's own traffic. A `200` and a `429` are both
+  read (a limited account's `429` carries the `rejected` status and the
+  reset); `Retry-After` backs the probe off. The response body is drained up
+  to 64 KiB and discarded unread; nothing of it, and no header value, is
+  logged. A `401` stops the probe for the account until its credential
+  changes (`Invalid`); a `403` is `no_usage_scope`; a 5xx or another status
+  is a transport error with exponential backoff. A `200` or `429` with no
+  unified header records no window and is a transport error of code
+  `no_limit_headers` (exponential backoff), so a provider that stops sending
+  the headers is not probed again every interval.
+- **No proxy process.** The daemon makes the call itself rather than through
+  a running `llm-api-proxy`: the daemon is not a proxy client, a proxy would
+  add a process and a credential hop for no extra fidelity, and the code that
+  turns the headers into windows is the proxy's. (Deviation from the
+  operator's wording "through the proxy", recorded in AL25.)
+
+**Its bounds** (`[credentials.account-limits.probe]`; the defaults follow
+`fallback-exercise.device-class`, the one key that makes a device a
+development machine, AL23):
+
+| Key                | Production default | Development default | Applies to                                         | Security-critical                                    |
+| ------------------ | ------------------ | ------------------- | -------------------------------------------------- | ---------------------------------------------------- |
+| `enabled`          | `false`            | `true`              | unattended probes (a stale turn)                   | `BoolSafe(false)`: a repository may only turn it off |
+| `min-interval`     | `1h`               | `15m`               | every probe of one account, `--refresh` included   | `TrustedScopesOnly`                                  |
+| `stale-after`      | `6h`               | `1h`                | unattended: the newest window's age (or no window) | `TrustedScopesOnly`                                  |
+| `max-per-day`      | `4`                | `48`                | unattended probes per device, rolling 24 h         | `TrustedScopesOnly`                                  |
+| `exclude-accounts` | `[]`               | `[]`                | every probe (`claude:<name>` or the bare name)     | `GrowIsTightening`: a repository may only add        |
+
+- **Why off in production.** A probe spends quota from the very window it
+  reads, which AL-AREQ11 exists to prevent; an operator near a limit should
+  not lose a request to the dashboard by default. A production operator can
+  still read a setup-token account on demand (`--refresh`), and can turn
+  unattended probes on with one trusted key. Development devices, where the
+  operator wants the dashboard live while working on Agent Harbor, probe a
+  stale account once an hour at most, and at most 48 times a day across all
+  accounts.
+- **Spending bound.** Per account at most `24h / min-interval` probes a day
+  (24 in production with `--refresh` in a loop, 96 on a development device),
+  each of at most one output token and a handful of input tokens; per device
+  at most `max-per-day` unattended ones. Manual probes count toward the day's
+  total but are not refused by it.
+- **An explicit refresh always may probe** (`--refresh`, `refresh-usage`, the
+  WebUI button, the refresh POSTs): it is operator-initiated, so
+  `enabled = false` does not refuse it. It is still refused, with `409`, for
+  an opted-out account (`no_collector`, `detail: probe_excluded`) and within
+  the account's `min-interval` (`backoff`, `until_ms` the end of the
+  interval, `detail: probe_min_interval`).
+- **Never for an unhealthy credential.** No probe runs while the probe is
+  stopped (a `401`) or backing off for the account, while the registry status
+  of the account is not `active`, or while `ah credentials verify` is backing
+  off after failures (`telemetry.next_verify_after` in the future with
+  `consecutive_failures > 0`). Such an account is refused with
+  `credential_unavailable` and `detail: credential_unhealthy`.
+- **Configuration errors.** A probe duration that is not a duration or is
+  under a minute, a `max-per-day` that is not a whole number, and an
+  untrusted scope's value are reported by key and scope (never the value)
+  and the class default applies, as for the fallback exercise.
+
+**In-flight refreshes.** <a id="in-flight-refreshes"></a> The scheduler keeps, in
+memory, every refresh it is running per account (a scheduled, stale or
+manual turn, the probe included; not a fallback exercise, which records
+nothing): when it started, the collector it is calling and its trigger
+(`scheduled`, `stale`, `manual`). A manual refresh is marked from the moment
+its POST is accepted. REST serves it as an optional `refreshing` object on
+the account (below), the CLI prints `refreshing…` with the age, and the WebUI
+card shows "Refreshing… (started 12s ago)". Unattended refreshes also emit
+`refresh_started` and `refresh_finished` on the SSE stream, with
+`trigger` set and a `refresh_id` that no POST answered, so a client that
+tracks its own refresh ids ignores them.
+
+**The hook AL26 extends.** The stale turn is one function over the
+account's ordered active-path chain (`AccountLimitsScheduler::stale_turn`
+and `active_paths`), and every refresh reports to one in-memory activity
+stream (`RefreshActivity`, `started` and `finished` with the trigger, the
+collector, the outcome and whether the turn fell back). Milestone AL26
+(AL-FALLBACK-TELEMETRY) builds on it with no change to the trigger, the
+bounds or the surfaces specified here: see
+[The fallback chain of an active refresh](#the-fallback-chain-of-an-active-refresh).
+
+**Design linkage (CRED-SEL).** This cadence and the account-selection
+decisions of [Credentials-Management.md](Credentials-Management.md) are one
+design. OD-1 admits further quota-free reads to the collectors one
+allow-list entry at a time; each such read joins the active-path chain above
+with no further decision, and the staleness trigger is its cadence. OD-16
+starts the selection modes at `off`, and the probe's production default is
+off for the same reason; OD-3 keeps capture-all off, and the probe records
+only the limit headers through the capture's own parser, never a body.
+
+#### The fallback chain of an active refresh
+
+Serves: AL-AREQ3, AL-AREQ4, AL-AREQ9, AL-AREQ10. Milestone AL26
+(AL-FALLBACK-TELEMETRY), the operator's request of 2026-10-26
+(`issues/2026-10-26-an-active-refresh-stops-at-a-failing-primary-path-and-the-webui-never-sees-a-refresh-begin-or-end.org`).
+
+An **active refresh** is a stale turn (AL25) or an operator's refresh
+(`--refresh`, `refresh-usage`, the WebUI buttons, the refresh POSTs). It
+walks the account's active paths (`active_paths`) in this order:
+
+1. `provider_api`: the quota-free usage API (rank 2);
+2. `browser_page`: the provider's own usage page in the account's Agent
+   Harbor browser profile (rank 4, `browser-enabled`), read and never
+   logged into;
+3. `agent_screen`: the agent's own usage screen (rank 3, source
+   `agent_output`, `agent-screen-enabled`);
+4. the setup-token probe (`anthropic.unified_probe`, rank 5). It spends one
+   minimal request of quota, so it comes last (AL-AREQ11 and its one
+   exception, AL25).
+
+The browser page comes before the agent screen here because the
+operator's expanded-collection design orders them so: the page is what the
+provider itself shows the operator, and the agent screen starts an agent
+process. A scheduled turn (AL10, `refresh-enabled`) and the fallback
+exercise (AL23) keep the rank order (`agent_screen` before
+`browser_page`). Neither is an active refresh, and the exercise's "then the
+cheaper candidate" is stated in rank terms. A scheduled turn whose primary
+failed still reaches the chain within the same tick, because the account's
+stale turn runs after it and passes over the backing-off primary.
+
+**Falling back.** As in AL25, a path that could not serve the account
+passes the turn to the next one (a sign-out, a refused credential,
+`unsupported`, `no_usage_scope`, an expired access token). On an active
+refresh, a path that **failed** passes the turn on too: a transport failure
+(a timeout, a connection error, a 5xx or another status), a throttle or a
+drift. Each failure is recorded first, exactly as for any failed
+collection: the failed path gets its backoff, its `last_outcome`, its
+`last_error_code` and its AL22 breakage judgement. The next path then runs
+under every rule that binds that path:
+
+- its standing (stopped or backing off);
+- its own pacing (the browser's one run per device and 15 minutes per
+  account, the agent screen's 15 minutes per account);
+- the per-host cap, the browser profile lock and the shared throttle state;
+- for the probe, AL25's bounds. Unattended probes need `probe.enabled`,
+  `stale-after` and a run left in `max-per-day`; every probe needs its
+  `min-interval`, the account not excluded and a healthy credential.
+
+In a stale turn the per-host cap of one path ends the turn, as in AL25; an
+operator's refresh goes on to the next path, as in AL11. Nothing is retried
+within the turn, and a failed path is not called again before its backoff
+ends. That holds across overlapping refreshes of one account too (an
+operator's refresh and the stale turn): a path without its own pacing is
+judged again under the per-host lock, and when another run attempted it
+meanwhile and left it backing off, this run passes it over instead of
+calling it.
+
+A manual refresh walks the same chain. Its POST is accepted when any path
+can run now, the probe included (within its manual bounds) when it supports
+the account. Its `refresh_finished` names the path that ended the refresh.
+When no path served, the outcome is the last transport failure, throttle or
+drift on the chain, as before AL26 when that path was the only one; with
+none, the refusal of AL11 (a sign-out, a refused credential, no collector)
+stands.
+
+**The record of a refresh.** The scheduler keeps two records per account, in
+memory: the account's **last refresh**, and its **last fallback** (the most
+recent refresh that fell back). A record is written when a turn (scheduled,
+stale or manual) called at least one path. It holds:
+
+- `finished_at_ms` and `trigger`;
+- `attempts`, in order. First, every path the turn passed over because its
+  last run failed and it is still backing off or stopped (`called: false`,
+  with that run's outcome). Then every path the turn called, each with its
+  `collector`, its `source` (`provider_api`, `browser_page`, `agent_output`,
+  or `proxy_header` for the probe), its outcome and its error code (a fixed
+  identifier such as `status_5xx`, never a message);
+- `served_by` and `source`: the path that served the account, absent when
+  none did;
+- `outcome`: `ok` when a path served, otherwise the outcome of the last path
+  called;
+- `windows`: how many windows were recorded;
+- `fell_back`: a path ran after another path of the chain failed, could not
+  serve the account, or was passed over.
+
+A restart forgets both records; each path's own outcome stays in
+`collectors[]`. REST serves them as `last_refresh` and `last_fallback` on the
+account (in the list, the one-account route and the SSE `snapshot`). The SSE
+stream sends `refresh_recorded` (`{account_id, last_refresh,
+last_fallback?, now_ms}`) whenever a record is written. Neither record holds
+a value read from a provider, a URL, a message or a token.
+
+**Breakage reports of a fallback taken.** Every failure on the chain is a
+failed collection of its own path, judged by AL22's rules. A drift is
+reported. A persistent HTTP failure is reported under the handoff's rules.
+The excluded outcomes are never reported. A failure of the fallback itself is
+judged the same way, under the fallback's own collection path
+(`browser_page`, `agent_output`).
+
+A fallback taken because the primary **failed** (a drift, a throttle, a
+transport failure, or a refused credential) is also handed to
+`SchedulerBreakage::observe_fallback_taken`. An expired access token does
+not count as such a failure. Report contract v1 has no error class for "a
+fallback was taken", and this campaign adds none, because the classes belong
+to the Breakage Ingestion API's owner. While
+`ah_rest_server::account_limits::breakage::REPORT_FALLBACK_TAKEN` is
+`false`, that hook therefore builds nothing. AL23's disagreements wait behind
+`REPORT_FALLBACK_DISAGREEMENTS` in the same way. The proposed class is
+recorded for the owner in
+`issues/2026-10-24-the-breakage-ingestion-account-limits-handoff-describes-the-collectors-before-al22.org`:
+`fallback_taken`, with the primary's collection path and surface and no
+`changed_fields`.
+
+A random exercise (AL23) is not a fallback taken: it records nothing and is
+judged only for its own failures. The probe has no registered surface, so
+its failures stay unreported (AL25 deviation 4).
+
+**The WebUI refreshes live.** The daemon's stale turn is the WebUI's
+auto-refresh: the page never asks for a refresh on its own. It shows each
+refresh while it runs, and its result when it lands, from the SSE stream:
+
+- `refresh_started` sets the card's "Refreshing… (started 4s ago)"; for
+  unattended runs the event now also carries the `collector`;
+- `refresh_finished` clears it, unless another run of the account the page
+  saw start (by `refresh_id`) is still open, such as an operator's refresh
+  overlapping the stale turn; the mark then shows the earliest open run;
+- `window_updated` moves the meters;
+- `refresh_recorded` updates the card's last-refresh line.
+
+A page that opens while a refresh runs reads it from the list's
+`refreshing`.
+
+The page does not POST a refresh of a stale card when the card is viewed. A
+POST is an operator's refresh: it skips rule 5, it may probe a setup-token
+account whatever `probe.enabled` says, and `auto-refresh-after` does not
+bind its paths. A page left open, or several pages, would turn every view
+into unattended calls outside AL25's bounds. Viewing the page therefore
+costs nothing, and the Refresh button stays the explicit way to ask.
+
 #### Never logs in
 
 The guarantee has a structural part and a behavioural part, and the tests
@@ -1629,8 +2245,12 @@ to:
 
 The header parser has no variants: a header's name is its schema, and an
 absent family yields no reading rather than a different one. The
-agent-message patterns of AL19b do not either: a line that matches no
-pattern is ordinary output, not drift.
+agent-message patterns of AL19b are variants of their agent's message
+surface, but only behind an anchor: a line that does not start with the
+agent's anchor is ordinary output, not drift; an anchored line that no
+pattern of the agent's version recognises, or whose pattern does not parse,
+is drift (amended by AL19b: unknown message shapes are reported, opt-in,
+as identifiers only; see [Rank 3: agent output](#rank-3-agent-output)).
 
 The rules:
 
@@ -1755,6 +2375,51 @@ traffic: an agent-screen exercise makes one usage call through the agent,
 and a browser exercise loads a page, which counts toward the provider's
 anti-abuse budget for the profile. That is why the production default is 0.
 
+**As built (AL23).** The keys are
+`ah_config_types::account_limits::FallbackExerciseConfig`; the device
+daemon resolves them from every configuration layer through the policy
+floor (`resolve_fallback_exercise`), as the breakage-reports gate does, and
+logs what the floor clamped or ignored, by key and scope only, when it
+changes. The scheduler (`ah_rest_server::account_limits::scheduler`) draws
+from an injected `ExerciseDraw` (`SeededExerciseDraw` in tests), and the
+comparison is `ah_account_limits::exercise::compare`. Where this section
+left a detail open, the implementation chose:
+
+- **Bookkeeping.** "Three consecutive disagreements" needs a count and
+  "disagrees with <primary collector>" a name, so the migration adds
+  `exercise_disagreements` and `last_exercise_primary` beside the two
+  planned columns. `last_exercise_at_ms` is written by every exercise run;
+  `last_exercise_outcome` only by a run that read an answer (a drift or a
+  throttle shows in `last_outcome` and leaves the last comparison as it
+  was).
+- **Due time.** An exercise leaves the fallback's `next_due_at_ms` alone (a
+  `Retry-After` may only push it later): the fallback did not serve the
+  account, so it stays due for the day the primary fails.
+- **Waiting.** One exercise per account waits at a time, in memory, and
+  compares with the newest successful primary reading; a primary reading
+  with no window draws nothing. `max-per-day` counts the runs that started
+  in the rolling 24 hours before; a run is counted (reserved) before it
+  starts, in the same step as the check, because a tick runs several
+  accounts' turns at once and a run takes a while, and a reservation whose
+  run does not start is given back. A restart drops a waiting exercise and
+  starts the count over.
+- **The log line.** A disagreement's warn line names the window kind, the
+  scope, the field and the two collector ids; it carries no value and no
+  account id (the operator's own name for a login). The fallback's row in
+  `ah credentials status` says which account it was.
+- **Precision and windows.** A collector declares the reset precision of
+  each variant (`AccountLimitCollector::reset_precision`, 2 minutes by
+  default); every variant known today prints at least minutes. When the
+  fallback declares no `expected_windows` (neither the agent-screen nor the
+  browser collector does), the windows both readings hold are compared, and
+  a fallback reading that shares none with the primary's disagrees.
+- **Errors.** A `max-per-day` that is not a whole number is reported and
+  the default applies. A TOML `ratio = nan` cannot reach the resolved JSON
+  (JSON has no NaN), so it reads as unset.
+- **Disagreement reports.** Behind
+  `ah_rest_server::account_limits::breakage::REPORT_FALLBACK_DISAGREEMENTS`,
+  which is `false`: no event is built for a disagreement.
+
 #### Breakage telemetry
 
 The contract, the consent gate, the daemon outbox and the sender belong to
@@ -1762,29 +2427,47 @@ The contract, the consent gate, the daemon outbox and the sender belong to
 BI5b), and § Account limits handoff there is what this campaign implements
 against (AL22). Reporting is configured only by that spec's
 `[breakage-reports]` keys; account limits adds no key. With reporting off,
-no event is built or submitted. This section names, per collection path,
-what account limits reports and from where, including the two paths that
-postdate the handoff (the header parser and the agent screens).
+no event is built or submitted: the scheduler asks the gate before it builds
+one, and a capture wrapper is handed the outbox coordinates only while the
+gate is on and asks the daemon again before its first post and every five minutes. This section names,
+per collection path, what account limits reports and from where, including
+the two paths that postdate the handoff (the header parser and the agent
+screens).
 
-| Collection path | Surfaces                                                                                                                    | Field paths                                                                                   | Submitted by                                                                 |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `proxy_header`  | One per header family the parser reads (Anthropic unified, Anthropic API key, Codex, OpenAI-compatible), registered by AL22 | The header name from the parser's table, lower-cased                                          | The proxy recorder, over the daemon's local outbox route                     |
-| `proxy_body`    | `anthropic.oauth_usage`, `openai_chatgpt.wham_usage`, `google_code_assist.retrieve_user_quota` (registered by BI1)          | Expected members only, built through `FieldPath`                                              | The proxy recorder (`record_usage_body`), over the local outbox route        |
-| `provider_api`  | The same three, and the AL12b, AL14 and AL20 collectors' surfaces as they land                                              | Expected members only                                                                         | The scheduler, in process                                                    |
-| `browser_page`  | Named by AL13                                                                                                               | The collector's logical field (`usage_meter.used`), never a selector                          | The browser collector, over the local outbox route                           |
-| `agent_output`  | One per agent screen (AL19), for example `anthropic.claude_code_usage`                                                      | The driver's anchor or pattern id, one segment (`codex_status_limits_row`); never screen text | The scheduler, in process; `client.component_version` is the agent's version |
+| Collection path | Surfaces                                                                                                                                                                                                                                            | Field paths                                                                                                                                                   | Submitted by                                                                                                  |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `proxy_header`  | One per header family the parser reads: `anthropic.ratelimit_unified_headers`, `anthropic_api.ratelimit_headers`, `openai_chatgpt.codex_headers` (Codex limits and credits), `openai_api.ratelimit_headers`; no variants                            | The header name from the parser's table, lower-cased                                                                                                          | The proxy recorder, over the daemon's local outbox route                                                      |
+| `proxy_body`    | The usage-body surfaces (`anthropic.oauth_usage`, `openai_chatgpt.wham_usage`, `google_code_assist.retrieve_user_quota`, `github_copilot.copilot_internal_user`, `openrouter.key`; AL20: `deepseek.balance`, `moonshot.balance`, `zai.quota_limit`) | Expected members only, built through `FieldPath` (`five_hour.utilization`, `limits[].percent`, `*.utilization` for a `seven_day_<x>` the provider names)      | The proxy recorder (`record_usage_body`), over the local outbox route                                         |
+| `provider_api`  | The same surfaces (the AL20 collectors' among them, registered append-only, server first)                                                                                                                                                           | Expected members only                                                                                                                                         | The scheduler, in process                                                                                     |
+| `browser_page`  | The AL13 page surfaces (`anthropic.claude_ai_usage_page`, …)                                                                                                                                                                                        | The collector's logical field (`usage_meter.used`; the JSON variants the expected member), never a selector                                                   | The scheduler, in process: the browser collector runs in the daemon                                           |
+| `agent_output`  | One per agent screen (AL19), for example `anthropic.claude_code_usage`                                                                                                                                                                              | The driver's pattern id, one segment (`codex_status_limits_row`, `gemini_model_usage_row`); none for `unknown_variant`; never screen text                     | The scheduler, in process; `client.component_version` is the agent's version (`<agent> --version`)            |
+| `agent_output`  | One per agent's limit messages (AL19b): `anthropic.claude_code_limit_message`, `openai_chatgpt.codex_limit_message`, `google_code_assist.gemini_cli_limit_message`; only an anchored message that does not parse                                    | The pattern's id, one segment (`claude_limit_line`, `codex_retry_at`, `codex_retry_in`, `gemini_limit_lines`); none for `unknown_variant`; never message text | The daemon's session output subscriber, in process; `client.component_version` is the session's agent version |
 
 What is reported:
 
 - every `Drift`, on every path, including one found by a fallback
   exercise (an exercise is not marked as such: no field exists for it and
   none is needed);
-- on `proxy_header`, only a value the parser reads and rejects: a
-  `-utilization` outside `[0, 1.5]` (`value_out_of_range`), a reset that is
-  not a number (`type_mismatch`). Labels and `-status` values the parser
-  deliberately ignores (see [Rank 1](#rank-1-passive-recording-in-the-proxy))
-  are not breakage;
-- the persistent HTTP classes, under the handoff's rules.
+- on `proxy_header`, only a value the parser reads and rejects, for a
+  header name of its own table: a unified `-utilization` outside `[0, 1.5]`
+  (`value_out_of_range`) or not a number, and a reset its family's format
+  does not read (`type_mismatch`: Unix seconds for the unified and the
+  default Codex limit's headers, RFC 3339 for the API-key counters, a
+  duration for `x-ratelimit-*`, the last only on an OpenAI account, since
+  the surface is OpenAI's). Labels and `-status` values the parser
+  deliberately ignores (see [Rank 1](#rank-1-passive-recording-in-the-proxy)),
+  and the headers of a Codex limit id the provider names, are not breakage;
+- the persistent HTTP classes, under the handoff's rules, on the provider
+  API collectors only: `http_404` and `http_410` at once; `http_401` (a
+  401, `Invalid`) and `http_403` (a usage endpoint's 403, `NoUsageScope`)
+  only while the credential has not expired and a `proxy_header` or
+  `proxy_body` observation of the account is less than an hour old (in the
+  window history: a newer reading of the collector itself may hold the latest
+  row);
+  `http_429` from the third consecutive throttle (the scheduler never calls
+  before `Retry-After`, so each one outlasted it); `http_5xx` once the
+  backoff reached its 6-hour cap. An unexpected status with no rule
+  (`http_other`) is not reported.
 
 What is never reported: the outcomes the handoff excludes (`SignedOut`,
 `Invalid` other than its persistent rule, `Unsupported`,
@@ -1792,6 +2475,46 @@ What is never reported: the outcomes the handoff excludes (`SignedOut`,
 status), the requests collection mode refused (they stay in the local
 collector state), and fallback disagreements (until
 [Open Question 8](#open-questions) is answered).
+
+How it is wired (AL22):
+
+- A parser builds the drift detail where it fails
+  (`ah_account_limits::breakage::DriftDetail`, carried by
+  `CollectError::Drift` and by `UsageBodyError::detail`): the report's
+  error class, the recognised variant or `unknown`, and the expected member
+  as a `FieldChange`. A redirect is `unexpected_redirect` and a body over
+  `MAX_USAGE_BODY_BYTES` is `body_too_large`, with no member. A page or
+  screen failure that names no member names its route's logical field
+  (`usage_meter`, `usage_json`) or the variant's pattern id.
+- The scheduler judges every failed collection after saving the
+  collector's state, on a spawned task (`ah_rest_server::account_limits::breakage`):
+  only a reportable failure is taken further, only an open gate lets an
+  event be built, and the event is counted in the daemon's outbox in
+  process. The browser and agent-screen collectors run inside the daemon
+  under the scheduler, so their events take this path too.
+- A capture wrapper on the host (sink (a)) is handed the daemon's REST
+  URL and a GUI token bound to the launcher's control connection
+  (`AH_BREAKAGE_OUTBOX_URL`, `AH_BREAKAGE_OUTBOX_TOKEN`; removed from the
+  agent's environment), only while the gate is on, and posts the event's
+  wire form to `POST /api/v1/breakage-reports/outbox` from a background
+  task with a bounded queue (`llm_api_proxy::breakage_outbox`). A refused
+  token stops it; a full queue or an absent daemon drops the event.
+- The long-running proxy's prepared sessions (`/prepare-session`) get the
+  same coordinates (AL26). A launch that holds the lease (the gate is on)
+  and records limits (its binding has a device id) sends them as the
+  binding's `breakage_outbox` (`llm_api_proxy::breakage_outbox::
+BreakageOutboxCoordinates`, whose `Debug` never prints the token), and
+  the session's recorder reports through the same reporter. The lease stays
+  with the launch, so the daemon revokes the token when the launch ends and
+  the reporter stops; the reporter's poster ends with the session. The proxy
+  runs outside every sandbox, so privacy rule 3 holds. `/prepare-session` is
+  plain HTTP, so the launcher sends the coordinates, and mints the lease
+  for them, only to a proxy on this host (`http://` to a loopback address,
+  `llm_api_proxy::breakage_outbox::is_loopback_http_url`); a
+  `--llm-api-proxy-url` naming another machine gets the binding without
+  them. A `/prepare-session` field that does not parse is refused with the
+  field's name and the kind of failure, never serde's message, which quotes
+  the offending value.
 
 Privacy rules, which restate the Breakage Ingestion API's non-negotiable
 constraint (BI-AREQ2) in this subsystem's terms:
@@ -1812,7 +2535,12 @@ constraint (BI-AREQ2) in this subsystem's terms:
    active collectors.
 4. Volume is bounded by the client's hourly aggregation (at most 32 keys
    an hour, `occurrences` rounded down to a power of ten), so a passive
-   path that fails on every response sends one report an hour.
+   path that fails on every response sends one report an hour. Each
+   process also hands the daemon at most 10 of one event and 64 in all per
+   hour (`ah_account_limits::breakage::ReportLimiter`), so a proxy that
+   sees the same drift on every response makes a few local requests an
+   hour, and its report says 10: on a passive path a larger count would
+   only measure how much the agent was used.
 
 ### Multi-device synchronization
 
@@ -1826,10 +2554,14 @@ Serves: AL-AREQ5.
   they run, and through agent output.
 - The remote proxy (`llm-api-proxy serve-remote`) observes every proxied
   request of every device.
-- Every observation carries `device_id`. On an enrolled executor that is its
-  executor id. On a workstation it is its device identity
+- Every observation carries `device_id`. On an enrolled executor that is
+  `executor:<executor id>` (AL17 review: never the bare id, which a named
+  REST client could bind first, since an executor id may be a well-formed
+  REST device id; the colon is in no REST device id). On a workstation it
+  is its device identity
   ([Executor-Enrollment.md §2.4.3](Executor-Enrollment.md)). For the remote
-  proxy it is `proxy:<registration id>`.
+  proxy it is `proxy:<registration id>`: the id of the service token that
+  pushes the proxy's registration (AL17, sink (c) above).
 
 **Transport.**
 
@@ -1840,9 +2572,82 @@ Serves: AL-AREQ5.
   session, else the catalog entry's API key. The daemon calls:
   - `POST /api/v1/account-limits/observations:batch` with observations in
     `local_seq` order, since `last_acked_local_seq`;
-  - `GET /api/v1/account-limits?changed_since=<cursor>` to pull the merged
-    state, or a subscription to the server's SSE stream while it is
-    connected.
+  - `GET /api/v1/account-limits/sync/windows?changed_since=<cursor>` to pull
+    the merged state (AL16; see "As implemented" below).
+
+  **As implemented (AL16).** The worker is
+  `ah_rest_server::account_limits::sync::SyncWorker`, which `ah-cli`'s
+  `daemon::account_limits_sync` starts in every device daemon (never in a
+  server, like the refresh scheduler). Its rules:
+  - **Which server.** `credentials.account-limits.sync-server` is read from
+    the **user** configuration only, the file that also holds the
+    `[servers.<name>]` catalog it names, and is re-read before every round
+    (no restart). A repository's or project's configuration cannot set it:
+    it chooses where the operator's account names and usage go. A URL is
+    refused: only a catalog entry carries the server's credential.
+  - **Rounds.** Push every pending row in batches of at most 500, then the
+    device's refreshed latest rows (see "Refreshed readings" under Clock
+    skew), then pull. A round runs every 5 s while the server answers; after
+    a failure the next one waits 1 s, 2 s, 4 s, … up to 30 s. A failed round
+    leaves the cursor where the last acknowledgement put it, so the next one
+    pushes from `last_acked_local_seq + 1` again; a replayed observation id
+    is stored once.
+  - **A device that lost its database** (or restored an older copy)
+    numbers its observations again from where that copy stopped, under
+    numbers the server already stores with other observations of the
+    device. The server checks each batch: when a `local_seq` it uses is
+    stored with a _different_ `observation_id` (a replay of the same
+    observation is no conflict), it stores nothing and answers
+    `409 {reason: "local_seq_conflict", resume_after_seq}`, its highest
+    number for the device (stored or acknowledged). The device moves every
+    unacknowledged observation by one offset, at least both its own highest
+    number and `resume_after_seq`, so the order is kept and no two rows
+    ever share a number, and posts them again in the same round; its later
+    observations are numbered after them. An observation the server already
+    holds under an older number is recognized by its id and stored once.
+    Without the answer the unique `(org_id, device_id, local_seq)` would
+    refuse every batch of the new database, for good (AL16 review).
+  - **The pull** reads the server's _stored_ latest rows written after the
+    cursor, with each observation's `local_seq` in the server's history
+    (`AccountLimitSyncWindow`). The list route cannot serve it:
+    `GET /account-limits` renders a window as shown at the response time (a
+    rolled-over window reads 0 % and `unknown`), and merging rendered values
+    would store readings no device made. The next cursor is the answer's
+    `now_ms` less 60 s, because a writer stamps `updated_at_ms` before it
+    commits; a row served twice merges as a no-op. A pulled row of another
+    device with a `local_seq` is recorded as that device's observation; one
+    without (a duplicate that refreshed the server's row) takes the latest
+    row only. The device's own rows are not pulled back. The deliverable's
+    alternative, a subscription to the server's SSE stream, is not used: a
+    pull every 5 s keeps another device's reading within one round.
+  - **Device identity of a REST credential.** The server takes the device
+    from the credential, never from the payload: a named per-client API key
+    ([Self-Hosted-Fleet.md §3.3](Self-Hosted-Fleet.md)), or an `ah login`
+    session exchanged for one, names the client. The daemon names its device
+    id ([Executor-Enrollment.md §2.4.3](Executor-Enrollment.md)) in the
+    `X-AH-Device-Id` header; the first batch binds that id to the client
+    (`account_limit_sync_devices.client_name`, migration
+    `20261025000300_account_limit_sync_device_clients`), and a later batch
+    naming it under another client is refused `403 device_bound_elsewhere`.
+    A client binds one device id only (AL16 review: a unique index on
+    `(org_id, client_name)`, migration
+    `20261025000400_account_limit_sync_one_device_per_client`): a batch of
+    the key, or of a session exchanged for it, naming another id is refused
+    `403 client_bound_to_another_device`. Otherwise the holder of one key
+    could post as any number of devices and take the ids of devices that
+    have not posted yet, whose own keys would then be refused. No client
+    binds the server's own device id (`device_identity_required`): the
+    server stores its own proxies' observations and its registry's facts
+    under it. A credential
+    that names no client (the shared key, a per-user key, a hosted session),
+    a missing header and a malformed id (anything but 1-128 lowercase
+    hexadecimal characters) are refused `403 device_identity_required`. The
+    binding is first-use and per organization: an operator who reinstalls a
+    machine under the same machine id keeps its key; a new key for an old
+    device id, or a new device id for an old key (a new machine id, or a
+    second OS user), needs the binding row removed on the server, or a key of
+    its own. Every refusal is logged to the `ah_audit` target.
+
 - **Executor → server.** A new `ExecutorControl` pull-RPC method,
   `ReportAccountLimitObservations { executor_id, batch }`, on the executor's
   QUIC connection (`crates/ah-executor-control-proto/src/lib.rs`
@@ -1852,6 +2657,61 @@ Serves: AL-AREQ5.
   (`crates/ah-local-db/src/event_spool.rs`,
   `crates/ah-rest-server/src/gateway_event_ingest.rs`), applied to a small
   idempotent payload.
+
+  **As implemented (AL17).** `PullRpcRequest` is the server → executor
+  envelope (the server opens a stream and the executor's dispatcher
+  answers), so the report is not one of its variants: it is the
+  executor-initiated control message `ReportAccountLimitObservations
+{executor_id, batch}` on a bidirectional stream the executor opens on its
+  enrollment connection, as `RedeemCredentials` and
+  `IssueRecordingUploadToken` are, answered on the same stream with
+  `AccountLimitObservationsReported {acked_through_seq, clock_skew_ms}` or
+  `AccountLimitObservationsRefused {code, resume_after_seq?}`. The payload
+  types are `ah_executor_control_proto::account_limits` (the batch is the
+  REST route's `AccountLimitObservationsBatch` as a JSON value, so the
+  protocol crate stays free of the REST contract); the control-message
+  variants are in `ah_connectivity::control_messages`. Its rules:
+  - **Identity.** The gateway (`ah-cli`'s `agent::access_point`) passes
+    the connection's SVID-proven executor id and organization to
+    `ah_rest_server::enrollment::account_limits::report_executor_observations`,
+    which stores the batch under `device_id` = `executor:<executor id>`
+    (`executor_device_id`) exactly as
+    the REST route stores a posted one (one transaction, the ack after the
+    commit, the skew estimated per device, a replayed id stored once, the
+    `local_seq` conflict). The `executor_id` the message carries is only
+    the executor's claim, as `Heartbeat`'s is: one that differs from the
+    SVID is refused `executor_mismatch`. The other refusals are
+    `bad_request`, `unavailable` (a gateway without a database, or whose
+    database login may not write the account-limit tables: PostgreSQL
+    `insufficient_privilege` or `undefined_table`, as for a hosted gateway's
+    `ah_executor_gateway`, the tables being unserved on a hosted server) and
+    `internal`; the reason is logged to `ah_audit`, never told to the peer.
+  - **The sender.** `ah server enrollment-agent` (the operator-installed
+    multiplexer of a fleet executor) gives its pool
+    `enrollment_pool::AccountLimitsReporting`: the executor's durable
+    database (the daemon database, where its epoch fence lives and its
+    sessions' proxies record) and this host's device id. While an
+    enrollment is connected, the push-only `SyncWorker` of AL16 (its
+    transport answers `pulls() = false`: an executor shows no dashboard)
+    sends that device's observations after its cursor
+    (`account_limit_sync_cursors`, server id `executor:<enrollment>`), a
+    round every 5 s and a backoff after a failure; the cursor moves only
+    after an acknowledgement, so a report lost with its connection is sent
+    again on the next one. A `local_seq_conflict` renumbers the
+    unacknowledged observations above `resume_after_seq`, as on a
+    workstation. A gateway that takes no reports (one that answers
+    `unavailable`, or closes the stream without an answer: a gateway older
+    than AL17 cannot decode the message) is not asked again on that
+    connection. The executor logs it once, and the next connection asks
+    afresh; retried every round, it would log a refusal on both sides each
+    time for as long as the connection lasts (AL17 review). A hosted
+    deployment therefore stores no executor report; whether it should is
+    open
+    ([issue](../issues/2026-10-26-a-hosted-executor-gateway-stores-no-executor-account-limit-reports.org)).
+    A workstation's own daemon does not report this way, even when it is
+    self-enrolled: it sends its observations to a server only when its user
+    configuration names a `sync-server` (AL16).
+
 - **Remote proxy → server.** The same batch endpoint, with the proxy service
   token (sink (c) above).
 
@@ -1890,6 +2750,37 @@ times on the server's clock, so that all of them pick the same latest row
 A device whose skew changes re-merges its own latest rows with the new
 value on the next acknowledgement, so its view converges to the server's
 within one sync round.
+
+**As implemented (AL16).** The server corrects a batch with its smoothed
+estimate including that batch's sample, and acknowledges with that value.
+The device gives its own rows of the acknowledged batch exactly that skew,
+so they carry the times the server stored, and the rows recorded after the
+batch the same skew as the best estimate until their own acknowledgement
+(`AccountLimitStore::apply_acknowledged_skew`: a row's correction is
+`observed_at_ms - observed_at_raw_ms`, a relative reset moves with it, an
+absolute one stays). It then re-merges each affected window from its
+history (the newest 500 rows that are not `future_skew`) and its latest row
+when another device observed it. Once a device has a sync cursor, the store
+corrects each of its own new observations by the cursor's skew when it
+records it, and every "future" test on the device compares against its own
+clock corrected by the same skew. A database with no cursor (a server, a
+device with no `sync-server`) stores its own observations as recorded.
+
+**Refreshed readings (AL16 review).** A device's repeated reading that only
+advanced its latest row (deduplication keeps an unchanged reading out of
+history for ten minutes) has no `local_seq`, so the history push never
+carries it, and as first implemented the server's row of that window stayed
+as old as the reading the device last appended, for up to ten minutes,
+while the device's own was current. After the history batches each round
+therefore sends the device's own latest rows that no history row holds, as
+a batch's `refreshed` (only those the server has not acknowledged since the
+daemon started): their times are on the server's clock already, so the
+server stores them as they are, by the merge key, in the latest row only,
+and another device pulls them as rows without a `local_seq`. A re-merge on
+the device keeps such a row as a candidate unless it lies in the future of
+the corrected clock (one recorded before the first acknowledgement on a
+fast clock, which the server would hold back), so both sides keep the same
+row.
 
 **Merge rule** (the same pure function on the server and on every device:
 `ah_account_limits::merge::merge_key(row)`). Each candidate row gets a key,
@@ -1999,6 +2890,18 @@ row first.
 On reconnect it pushes from `last_acked_local_seq + 1` and pulls since its
 cursor. A device with no `sync-server` shows only local data and says so.
 
+**Sync status (AL16).** The daemon's list carries `sync_status`
+(`AccountLimitsSyncStatus`: `state` `local`, `connecting`, `connected` or
+`unreachable`; `server`, the catalog name; `last_sync_at_ms`;
+`unreachable_since_ms`, the first failure in a row; `reason` from a fixed
+vocabulary: `unreachable`, `refused`, `device_identity_required`,
+`not_configured`, `local_store`, never response text). A server's list, the
+CLI's offline reading and an older daemon's list omit it. The SSE stream
+sends a `sync_status` event when the state, the server, the reason or the
+outage start changes, and every 30 s while `connected`, so a client's "last
+sync 12s ago" stays near the truth; a daemon with no `sync-server` sends
+none (its `local` is in every list).
+
 **Avoiding duplicate polling.** The scheduler computes due times from the
 _merged_ windows (rule 5 of the adaptive interval). An account another
 device observed recently is therefore not polled again. The recommended
@@ -2019,15 +2922,44 @@ utoipa document (`handlers/openapi.rs`), and are mirrored in
 `js-libs/rest-client/src/types.ts`. Every route serves the daemon and the
 server alike:
 
-| Method and path                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /account-limits`                       | All accounts: `{now_ms, accounts: [{account_id, agent, name, limit_provider, plan_tier, signed_in, availability {state, available_at_ms, reason, stale}, windows [{window_kind, scope, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, observed_at_ms, freshness, source, source_detail, device_id}], credentials [{device_id, …facts…}], collectors [{collector, last_outcome, last_success_at_ms, next_due_at_ms, backoff_until_ms, refused_requests?, last_variant}], no_limit_source: bool, credential_summary?}]}`. Query: `provider`, `agent`, `sort=availability\|provider`, `changed_since`. AL3 |
-| `GET /account-limits/{account_id}`          | One account, in the same shape. AL3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| `GET /account-limits/{account_id}/history`  | History rows. Query: `window_kind`, `scope`, `since_ms`, `until_ms`, `limit` (≤ 5000). AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started` (`{refresh_id, account_id, now_ms}`), `refresh_finished` (`{refresh_id, account_id, outcome, collector?, windows, until_ms?, detail?, now_ms}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                                                  |
-| `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}` (optional; `allow_browser` reserved until AL13). Answers `202 {refresh_id, accounts}`, or `409 {reason, until_ms, detail?}` with `reason` one of `backoff`, `host_cap`, `signed_out`, `invalid`, `no_collector`, `credential_unavailable`, `settings_invalid`; `no_collector` carries `detail: collectors_disabled` when a collector would serve the account but `credentials.account-limits.collectors` leaves its class out; `404` for an account not in the registry, `503` on a server (no scheduler). AL11                                                           |
-| `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`. AL15                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Method and path                             | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /account-limits`                       | All accounts: `{now_ms, accounts: [{account_id, agent, name, limit_provider, plan_tier, signed_in, availability {state, available_at_ms, reason, stale}, windows [{window_kind, scope, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, observed_at_ms, freshness, source, source_detail, device_id}], credentials [{device_id, …facts…}], collectors [{collector, last_outcome, last_success_at_ms, next_due_at_ms, backoff_until_ms, refused_requests?, last_variant}], no_limit_source: bool, credential_summary?}]}`. Query: `provider`, `agent`, `sort=availability\|provider`, `changed_since`. AL3                                                                                                                                                                                                                                                                                                           |
+| `GET /account-limits/{account_id}`          | One account, in the same shape. AL3                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `GET /account-limits/{account_id}/history`  | One window's stored history rows, oldest first: `{now_ms, account_id, window_kind, scope, limit, truncated, rows: [{observed_at_ms, label, used_percent, used, limit_value, unit, status, reset_at_ms, window_seconds, source, source_detail, device_id, observation_id, future_skew}]}`. Query: `window_kind` (required), `scope` (default `""`), `since_ms` (inclusive), `until_ms` (exclusive), `before_observation_id` (with `until_ms` only: also the rows observed at `until_ms` whose id sorts before it), `limit` (1-5000, default 1000; a larger one is refused `400`, never clamped). The newest `limit` rows of the range are answered, with `truncated` when older ones were left out (read them with `until_ms` and `before_observation_id` = the first row's `observed_at_ms` and `observation_id`, so rows sharing that millisecond are neither skipped nor repeated). `404` for an account the one-account route does not serve. AL18 |
+| `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started` (`{refresh_id, account_id, now_ms}`), `refresh_finished` (`{refresh_id, account_id, outcome, collector?, windows, until_ms?, detail?, now_ms}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}` (optional; `allow_browser` reserved until AL13). Answers `202 {refresh_id, accounts}`, or `409 {reason, until_ms, detail?}` with `reason` one of `backoff`, `host_cap`, `signed_out`, `invalid`, `no_collector`, `credential_unavailable`, `settings_invalid`; `no_collector` carries `detail: collectors_disabled` when a collector would serve the account but `credentials.account-limits.collectors` leaves its class out; `404` for an account not in the registry, `503` on a server (no scheduler). AL11                                                                                                                                                                                                                                                                                                                                                                     |
+| `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`, or `409 {reason: local_seq_conflict, resume_after_seq}` when another observation of the device holds one of the batch's numbers. AL15, AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `GET /account-limits/sync/windows`          | The stored latest rows written after `changed_since` (the server's Unix ms), with each observation's `local_seq`: `{now_ms, windows: [AccountLimitSyncWindow]}`. What a synchronizing device pulls (see Multi-device, "As implemented"). A data endpoint of the `account-limits` source. AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+
+A fallback's row of `collectors[]` also carries its exercise (AL23, see
+[Collector health](#collector-health)): `last_exercise_outcome` (`agree`,
+`disagree`), `last_exercise_at_ms`, and `disagrees_with`, the primary
+collector it disagreed with in its last three or more exercises in a row.
+Each is omitted while unset, so a client of an older server reads them as
+absent.
+
+An account with a refresh in flight (AL25,
+[In-flight refreshes](#in-flight-refreshes)) also carries `refreshing:
+{started_at_ms, collector?, trigger}` (`trigger` one of `scheduled`,
+`stale`, `manual`; `collector` omitted while a manual refresh waits for its
+turn), in the list, the one-account route and the SSE `snapshot`; it is
+omitted otherwise, and the offline reading of the CLI never has it.
+`refresh_started` and `refresh_finished` gain an optional `trigger`, set on
+the events of unattended refreshes. `refresh_finished` of a probe names the
+collector `anthropic.unified_probe`.
+
+From AL26 ([The fallback chain of an active
+refresh](#the-fallback-chain-of-an-active-refresh)) an account a refresh of
+this daemon reached also carries `last_refresh` and, when one fell back,
+`last_fallback`: `{finished_at_ms, trigger, served_by?, source?, outcome,
+windows, fell_back, attempts: [{collector, source, outcome, error_code?,
+called}]}`, in the list, the one-account route and the SSE `snapshot`; a
+server never has them. `refresh_started` of an unattended run also names
+its `collector`, and the stream sends `refresh_recorded` (`{account_id,
+last_refresh, last_fallback?, now_ms}`) after every refresh that called a
+path (after its `refresh_finished`, for an operator's refresh).
 
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
 
@@ -2084,8 +3016,9 @@ renderer's: it depends on the time of display.
 (the daemon, and the CLI's offline reading of the daemon database) lists
 exactly the registry's accounts, with their stored rows. The rows of an
 account removed from the registry stay in the store, which never deletes
-them, but that account is not listed, not served by
-`GET /account-limits/{account_id}` (`404`) and sends no SSE event; adding it
+them (its history is pruned to the retention tiers like any other, AL18),
+but that account is not listed, not served by
+`GET /account-limits/{account_id}` or its history route (`404`) and sends no SSE event; adding it
 back shows its rows again. The dashboard is the operator's current accounts,
 and the store keeps the history. A server that holds no registry lists every
 account the store has rows for.
@@ -2163,7 +3096,10 @@ So, following
   carries `X-AH-Requested-With: webui`. A custom header forces a CORS
   preflight, which the daemon does not grant to other origins.
 - `observations:batch` accepts only:
-  - a validated REST credential bound to an enrolled device;
+  - a validated REST credential bound to a device: a named per-client API
+    key, or a session exchanged for one, with the `X-AH-Device-Id` header it
+    binds on first use (AL16; see Multi-device, "Device identity of a REST
+    credential");
   - the QUIC executor identity (through the RPC, not REST);
   - a proxy service token with the `account-limits:write` scope;
   - on the daemon, the session listener's session token, for proxy sink
@@ -2234,6 +3170,20 @@ AL4 delivers the read-only command: the table, `--json`, `--watch`,
 `--provider`, `--agent` and `--sort`. AL11 adds `--refresh` (with
 `--timeout-seconds`) and the `refresh-usage` alias; AL18 adds `--history`.
 
+As built (AL18): `ah credentials status <account> --history <WINDOW>`
+reads `GET /account-limits/{account_id}/history` of the one account ACCOUNT
+names (a name several agents share is refused: name it as
+`<agent>:<name>`), or, with no daemon reachable, the same rows from the
+database read-only through the route's own reader
+(`read_account_limit_history`), with the offline note. WINDOW is a window
+kind, or `5h` for `rolling_5h`. `--since` takes a duration back from now
+(`90m`, `36h`, `7d`, `2w`) or an RFC 3339 time; `--scope` names a scoped
+window (`opus`); `--limit` (1-5000, default 1000) keeps the newest rows.
+The table prints one line per stored reading, oldest first (OBSERVED in
+local time, USED, STATUS, RESET, SOURCE, DEVICE), with a footer when older
+rows were left out; `--json` prints the route's answer. It conflicts with
+`--watch` and `--refresh`.
+
 As built (AL11): `--refresh` lists the selected accounts, opens the event
 stream, posts one `POST /account-limits/{account_id}/refresh` per account
 (retrying a `503` while a daemon it has just started brings its scheduler
@@ -2241,9 +3191,20 @@ up: one grace of at most 20 s for the whole command, never past the
 timeout), waits for each `refresh_finished` within the timeout, and then
 prints the view as without `--refresh`. Each account's outcome is one
 line on stderr in plain words, so `--json` stays the list alone; an account
-that cannot be refreshed (no collector, a setup token, a backoff, an
-expired access token) is reported, not an error. With no daemon reachable it
+that cannot be refreshed (no collector, a backoff, an expired access token)
+is reported, not an error. With no daemon reachable it
 prints the stored state and exits non-zero.
+
+As built (AL25): a setup-token Claude account is refreshed by the probe
+(`refresh claude:<name>: refreshed by a one-token probe of the Messages API (2
+windows)`), whether or not unattended probes are on; within its
+`probe.min-interval` it prints `not refreshed: probed recently; next probe
+allowed at 14:32`, and an opted-out account `not refreshed: probes are
+turned off for this account (credentials.account-limits.probe.exclude-accounts)`.
+Without `--refresh` the table never waits: an account whose refresh is in
+flight shows `refreshing…` after its age (`3h proxy (stale) · refreshing…`),
+and the single-account view adds a `Refreshing:` line with its start, trigger
+and collector.
 
 The default table has one row per account and one column per common window
 (as revised by AL4b, below):
@@ -2287,7 +3248,10 @@ a table that names things plainly. Its rules, specified in full in
   `setup token · 355d left`, `OAuth access · 6h left`,
   `OAuth refresh · 30d left`, `OAuth · refresh not stated`,
   `session · 9d left`, `API key · no expiry`, `setup token · expired`. The
-  kind is the summary's (below).
+  kind is the summary's (below). The signed-in state never replaces the
+  badge (AL-INVALID-FIX): `signed out` or `invalid` is shown under
+  AVAILABLE and on the single-account view's "Signed in" line, so a refused
+  credential still says what it is and when it expires.
 - **Countdown horizon.** No expiry more than 365 days ahead is counted down
   (a Claude setup token, the longest-lived credential named here, lasts a
   year; a browser cookie at most 400 days, RFC 6265bis § 5.6.1). Beyond it
@@ -2412,7 +3376,15 @@ The page shows:
   - **Provenance**: the source (proxy, API, browser, agent output), the age
     with a freshness badge (fresh, stale), and the device. A collector
     problem shows as a note, for example "Collector needs update (drift)"
-    or "Backoff until 14:20 (provider throttled)".
+    or "Backoff until 14:20 (provider throttled)". While a refresh is in
+    flight (AL25, the account's `refreshing`) the card notes "Refreshing…
+    (started 12s ago)". From AL26 the mark follows the stream (it
+    appears on `refresh_started` and goes on `refresh_finished`, for the
+    daemon's own refreshes too), and a line names the path that served the
+    last refresh and, when it fell back, what the paths before it answered
+    ("Last refresh 2m ago via browser, after provider API: error
+    (status_5xx)"), with a second line for an earlier fallback. A setup-token card notes that an OAuth login is
+    refreshed for free, and that this one is read by a bounded probe.
   - **Availability**: "Available now", "Available in 22m", "No data yet"
     (a provider with a readable source, nothing observed yet; AL4b) or
     "Unknown (signed out)".
@@ -2447,8 +3419,11 @@ The page shows:
   `window_updated` events in place. Polling every 60 s is the fallback when
   SSE is unavailable.
 - **Sync status (AL16).** A header line reads "Merged from server <name>, last sync
-  12s ago", or "Server unreachable since 13:02 — showing this device's
-  data".
+  12s ago", or "Server <name> unreachable since 13:02 — showing this device's
+  data", or "This device's data only (no sync server)"; nothing on a server.
+  The view model's `toSyncLine` words it, from the list's `sync_status` and
+  the SSE `sync_status` event. `ah credentials status` prints the same line
+  on stderr above the table (and in a `--watch` redraw), never into `--json`.
 - **Link from the Credentials page (AL7).** Each account row on the existing page
   links to its card here, and shows `limits_summary`.
 - **Sign-in notice.** A WebUI that has not signed in (`401
@@ -2471,13 +3446,44 @@ is filtered to `DATA_ENDPOINT_PATH_PREFIXES`, which lists only
 list, so the list and its SSE stream carry the GUI token in the desktop
 app too. Without it the Electron window would show the sign-in notice.
 
-The remaining Electron-specific work is AL21, which is deferrable:
+AL21 adds the entry points and the notifications:
 
-- an application-menu and tray-menu entry "Account limits" that navigates
-  the main window to the route;
-- an optional native notification, when an account the operator pinned
-  becomes available again or crosses 90 %. It is off by default and
-  controlled by the same SSE events.
+- **Menu entries.** The application menu's View menu starts with "Account
+  limits" (`electron-app/src/main/menu.ts`, item id `account-limits`), which
+  shows the main window on `/portal/account-limits`. The tray belongs to the
+  Tier-1 launcher (`ah-background`), whose menu has "Account limits" above
+  "Open Agent Harbor" (`crates/ah-background/src/tray.rs`). It opens the
+  deep link `agent-harbor://account-limits`, which the app routes to the
+  same page ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md)). Where
+  no application handles the scheme (a development build), it opens the
+  app as "Open Agent Harbor" does.
+- **Notifications.** They are optional and off by default. Two settings in
+  the `gui` section of the app's settings store control them
+  ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) § Configuration Options):
+  `gui.accountLimitsNotifications` turns them on, and `gui.pinnedAccounts`
+  lists the pinned accounts by `account_id`. While both are set and the app
+  holds its GUI token, the main process reads
+  `GET /api/v1/account-limits/events` with that token. The token never
+  enters a renderer. The decision is
+  `electron-app/src/main/account-limits-notifications.ts`:
+  - "Available again": the account's availability goes from limited
+    (`at`, or `unknown` with `limited_reset_unknown`) to `now`. A reading
+    that says nothing about the limit (signed out, stale) does not reset
+    "limited".
+  - "Near its limit": a window's `used_percent` goes from below 90 % to
+    90 % or above. A credits balance never counts, and a rolled-over window
+    reads 0 % and re-arms.
+  - The first reading of an account or a window is a baseline, so starting
+    the app, reconnecting the stream or pinning an account does not notify.
+  - Only pinned accounts are notified, at most once per account, kind and
+    window every 30 minutes, so a flapping account does not repeat it.
+  - A notification names the account by its display name (`name`) and the
+    window by its kind (`Weekly`). It carries no token, device id, scope or
+    measured percentage. Clicking it opens the dashboard on that account
+    (`#<account_id>`).
+
+  The notifications are an Electron feature, so they fire only while the
+  app runs. Tier 1, which is always resident, does not read the stream.
 
 ### Tests and fixtures
 
@@ -2504,7 +3510,23 @@ Provider endpoints are replaced by **fixture providers** in
   (AL24);
 - inference endpoints that return the Anthropic unified and Codex header
   families on 200 responses, for the proxy tests. They count their calls,
-  and every agent-screen test asserts that count is zero (AL-AREQ11).
+  and every agent-screen test asserts that count is zero (AL-AREQ11). AL25's
+  probe tests assert the opposite bound against the same endpoint: exactly
+  the probes the bounds allow, each recorded with its `max_tokens` and
+  message count (never its content), so a probe that grew is caught.
+
+Since the staleness trigger (AL25) refreshes a stale account with no flag, a
+test daemon could otherwise send an invented credential to a real provider:
+a `test-support` build of the daemon whose base-URL override names no
+loopback fixture calls `http://127.0.0.1:9` (the discard port, where every
+call fails to connect) instead of the provider's origin
+(`ah_account_limits::api_collectors::TEST_SUPPORT_UNREACHABLE_BASE_URL`).
+The gate is compile-time and only a test build has it: `cargo test -p ah-cli`
+gets it from that package's dev-dependencies, and the `ah` the test recipes
+build for every other package's tests (`just build-rust-test-binaries`) is
+built with ah-cli's `account-limits-test-support` feature (AL25 review), so
+a harness daemon there never sees the real origins. A release or Nix build
+never enables it and calls the providers' origins.
 
 The agent-screen collector (AL19) has two kinds of fixture. **Screen
 fixtures** are terminal snapshots (the emulator's text grid) of each known
@@ -2601,7 +3623,11 @@ credentials status --refresh` says so for each such account. Whether the
    following the existing `credentials.usage-refresh.enabled` and the
    operator's "opt-in". Rank-2 collectors cost no tokens, so the developer
    may prefer it on for the provider-API collectors only, keeping the
-   browser opt-in.
+   browser opt-in. AL25 (operator, 2026-10-25) answers the part that
+   mattered: `auto-refresh`, on by default, refreshes a stale account through
+   its quota-free path whether or not `refresh-enabled` is on, so
+   `refresh-enabled` now only adds the adaptive cadence for accounts that are
+   not stale yet.
 4. **Decision Needed: which device daemon runs the scheduler.** A server
    never runs it (see [Refresh scheduler](#refresh-scheduler)); the question
    is only which of the operator's device daemons do.
@@ -2642,7 +3668,10 @@ credentials status --refresh` says so for each such account. Whether the
      AL14's live step compares them with the console);
    - the claude.ai and chatgpt.com in-page JSON paths;
    - the grok.com rate-limits call;
-   - the Z.ai quota endpoint;
+   - the Z.ai quota endpoint, its body and whether it takes the key as
+     `Authorization: Bearer` (AL20 built its collector from the community
+     CodexBar reading; an unknown shape, a reset beyond its window or an
+     answer without a plan window is drift, nothing recorded);
    - the layouts of Claude Code's `/usage` and Gemini CLI's `/stats`
      screens, whether `claude -p /usage` runs without a model call, and
      each agent's startup calls (the collection-mode allow-lists), all
@@ -2677,6 +3706,15 @@ credentials status --refresh` says so for each such account. Whether the
    not support a setup-token-only account and never starts the agent for
    one. AL19's live step (step 4) reports what `/usage` shows under a setup
    token; until then Option A stands as built.
+
+   **Decided (operator, 2026-10-25): Option B, bounded** (AL25,
+   [Staleness-triggered refresh](#staleness-triggered-refresh-and-the-setup-token-probe)).
+   The probe is per device class rather than opt-in per account: off
+   unattended on a production device, on (hourly at most) on a development
+   device, always allowed on an explicit refresh, with a per-account opt-out
+   (`probe.exclude-accounts`). Option D (a non-inference call carrying the
+   headers) stays open: if a live check finds one, it replaces the probe's
+   request and the exception to AL-AREQ11 goes away.
 
 8. **Decision Needed (owner of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md)):
    reporting a fallback disagreement.** Report contract v1 has no error
@@ -2745,9 +3783,27 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
     - Option B: keep the provider-level flag; the CLI's "no refresh source"
       line explains the per-account gap, as today.
 
+13. **Decision Needed (AL-INVALID-FIX): later evidence and a stale
+    registry status.** A failed verify sets the registry status to `error`,
+    and selection (`selection::score_account`) takes only `active` accounts.
+    Later accepted proxy observations override the served `signed_in`
+    (§ `account_credential_facts`, "Later evidence overrides a verdict"),
+    but not that status, so an account an older build's verify marked
+    `error` is shown signed in yet never selected until it is verified
+    again.
+    - Option A (proposed, current): nothing but `ah credentials verify`
+      (and the commands that already write it) changes the registry
+      status; the served state and the selection inputs differ until then,
+      and the operator re-runs verify.
+    - Option B: the daemon resets `error` to `active` when an accepted
+      observation newer than the failed verification arrives. That makes
+      the proxy a registry writer, needs the registry lock on the
+      recording path, and a mis-attributed observation would re-enable a
+      refused credential for selection.
+
 ## Planned Changes
 
-All of this document is planned work. Milestones AL1-AL24 in
+All of this document is planned work. Milestones AL1-AL26 in
 [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
 implement it in dependency order. A read-only dashboard lands first, and
 the collectors follow:
@@ -2774,7 +3830,18 @@ the collectors follow:
 5. **Multi-device synchronization (AL15-AL17).** The ingest endpoint and
    the proxy buffer sink (AL15, pulled ahead for AL2c), workstation sync
    with the server (AL16), and executor and remote-proxy reporting (AL17).
-6. **Deferrable (AL18, AL19b, AL20, AL21).** History retention tiers and
+6. **Liveness (AL25, AL-AUTO-REFRESH, operator priority 2026-10-25).** A
+   stale reading triggers a refresh through the account's quota-free path,
+   setup-token Claude accounts are read by the bounded probe (unattended
+   within its bounds, on `--refresh` always), and every surface marks a
+   refresh in flight; see
+   [Staleness-triggered refresh](#staleness-triggered-refresh-and-the-setup-token-probe).
+   AL26 (AL-FALLBACK-TELEMETRY, operator request 2026-10-26) extends its
+   hook: the fallback chain of an active refresh, the refresh record, the
+   WebUI's live refresh, a breakage hand-over per fallback taken, and
+   breakage reports from the proxy's prepared sessions; see
+   [The fallback chain of an active refresh](#the-fallback-chain-of-an-active-refresh).
+7. **Deferrable (AL18, AL19b, AL20, AL21).** History retention tiers and
    `--history` (AL18), the passive agent limit messages (AL19b), the
    DeepSeek, Kimi and Z.ai collectors (AL20), and the Electron menu entry
    and notifications (AL21).
@@ -2800,7 +3867,8 @@ When the milestones complete, the following follow-ups apply:
 
 Opt-in breakage telemetry (milestone AL22):
 
-- ☐ **Opt-in breakage telemetry (AL22).** Report collector drift (and the
+- ⚠ **Opt-in breakage telemetry (AL22).** Implemented (2026-10-24); the
+  live step is pending. Report collector drift (and the
   persistent HTTP failures listed there) through the
   [Breakage Ingestion API](Breakage-Ingestion-API.md), so maintainers see a
   provider change fleet-wide instead of waiting for an operator to file it
@@ -2811,6 +3879,7 @@ Opt-in breakage telemetry (milestone AL22):
   `DriftDetail` on `Drift`, a typed status class on the HTTP failures, the
   scheduler, the proxy recorder and the browser collector submitting to
   the daemon outbox, and never forwarding the browser runtime's
-  value-bearing `details`. Until it lands, and on installations that have
-  not opted in, parser drift is still recorded by hand as an issue with the
-  response shape (values replaced).
+  value-bearing `details` ([Breakage telemetry](#breakage-telemetry), "How
+  it is wired"). On installations that have not opted in, parser drift is
+  still recorded by hand as an issue with the response shape (values
+  replaced).

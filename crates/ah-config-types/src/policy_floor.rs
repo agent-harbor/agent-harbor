@@ -927,6 +927,34 @@ security_critical_keys! {
         // absent floor: a directory is read-only by default.
         AbsentFloor::SafeValueIsTheDefault,
         GrantFloor::LatticeOnly;
+    /// `[data-sources."endpoint:<name>"] read-only` (SDS10, `SDS-AREQ11`):
+    /// whether the endpoint's broker refuses every operation that may write.
+    DataSourceReadOnly => "data-sources.*.read-only",
+        Monotonicity::BoolSafe(true),
+        // absent floor: an endpoint is read-only by default.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources."endpoint:<name>"] allow-dynamic` (SDS10): whether the
+    /// agent may ask a human to approve an operation outside the allowlist.
+    DataSourceAllowDynamic => "data-sources.*.allow-dynamic",
+        Monotonicity::BoolSafe(false),
+        // absent floor: no dynamic requests by default.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources."endpoint:<name>"] allowed-operations` (SDS10): adding
+    /// an operation relaxes, so a narrow-only layer may only remove entries.
+    DataSourceAllowedOperations => "data-sources.*.allowed-operations",
+        Monotonicity::GrowIsRelaxing,
+        // absent floor: absent admits nothing (`crate::data_sources` starts
+        // every fold from the empty list), which is also the strictest value.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources."endpoint:<name>"] read-budget.rows-per-hour` (SDS10).
+    DataSourceReadBudgetRows => "data-sources.*.read-budget.rows-per-hour",
+        Monotonicity::AtMost,
+        // absent floor: as for sessions-per-hour.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[step-up] methods` (SDS6): adding a method relaxes.
     StepUpMethods => "step-up.methods",
         Monotonicity::GrowIsRelaxing,
@@ -980,6 +1008,77 @@ security_critical_keys! {
         // value, not the empty list.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.fallback-exercise] device-class`
+    /// (`specs/Account-Limits-Dashboard.md` § Collector health, "Fallback
+    /// exercise"; milestone AL23): whether this device is a development
+    /// machine, whose default exercise ratio is above zero. A development
+    /// class means more unattended provider traffic from the operator's
+    /// accounts, so a repository's `.agents/config.toml` may only set
+    /// `production`.
+    AccountLimitsFallbackExerciseDeviceClass =>
+        "credentials.account-limits.fallback-exercise.device-class",
+        Monotonicity::Ladder(&["development", "production"]),
+        // absent floor: `production` is both the default and the safe rung.
+        AbsentFloor::SafeValueIsTheDefault,
+        // A third-party grant has nothing to say about the operator's own
+        // limit collection.
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.fallback-exercise] ratio` (milestone
+    /// AL23): the probability that a successful scheduled refresh also runs
+    /// a fallback collector. The macro has no numeric order, so the value of
+    /// an untrusted scope is ignored outright and reported.
+    AccountLimitsFallbackExerciseRatio =>
+        "credentials.account-limits.fallback-exercise.ratio",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: an untrusted value is ignored whether or not a trusted
+        // scope named one; the device class's default then stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] enabled`
+    /// (`specs/Account-Limits-Dashboard.md` § "Staleness-triggered refresh
+    /// and the setup-token probe"; milestone AL25): unattended setup-token
+    /// probes, which spend model quota. A repository may turn them off,
+    /// never on.
+    AccountLimitsProbeEnabled => "credentials.account-limits.probe.enabled",
+        Monotonicity::BoolSafe(false),
+        // absent floor: with no trusted value an untrusted `true` is clamped
+        // to the safe `false`; the resolver then applies the device class's
+        // default (`resolve_probe`), so the clamp never turns probes on.
+        AbsentFloor::SafeValueIsTheDefault,
+        // The operator's own limit collection; no grant is involved.
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] min-interval` (AL25): a shorter
+    /// interval spends more quota, and the macro has no duration order, so
+    /// an untrusted scope's value is ignored and reported.
+    AccountLimitsProbeMinInterval => "credentials.account-limits.probe.min-interval",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the device class's default stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] stale-after` (AL25): a lower
+    /// threshold probes sooner, so trusted scopes only.
+    AccountLimitsProbeStaleAfter => "credentials.account-limits.probe.stale-after",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the device class's default stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] max-per-day` (AL25): a higher
+    /// count probes more, so trusted scopes only (`AtMost` would let a
+    /// repository's value stand when no trusted scope named one).
+    AccountLimitsProbeMaxPerDay => "credentials.account-limits.probe.max-per-day",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the device class's default stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] exclude-accounts` (AL25): the
+    /// accounts never probed. Adding one tightens, so a repository may only
+    /// add entries.
+    AccountLimitsProbeExcludeAccounts => "credentials.account-limits.probe.exclude-accounts",
+        Monotonicity::GrowIsTightening,
+        // absent floor: the default is the empty list; a repository's
+        // additions stand.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -998,6 +1097,19 @@ const DATA_SOURCE_FIELD_KEYS: &[(&str, SecurityCriticalKey)] = &[
         ".read-budget.bytes-per-hour",
         SecurityCriticalKey::DataSourceReadBudgetBytes,
     ),
+    (
+        ".read-budget.rows-per-hour",
+        SecurityCriticalKey::DataSourceReadBudgetRows,
+    ),
+    (
+        ".allowed-operations",
+        SecurityCriticalKey::DataSourceAllowedOperations,
+    ),
+    (
+        ".allow-dynamic",
+        SecurityCriticalKey::DataSourceAllowDynamic,
+    ),
+    (".read-only", SecurityCriticalKey::DataSourceReadOnly),
     (
         ".allowed-providers",
         SecurityCriticalKey::DataSourceAllowedProviders,
@@ -2319,11 +2431,19 @@ mod tests {
         // allowed-accounts, classification, organization, tags — RAR2), 9
         // data-source keys (agent-access, allowed-providers, allowed-accounts,
         // human-access, masking, three read-budget dimensions, writable — SDS7)
-        // and 2 step-up keys (methods, lifetime — SDS6, registered by SDS7),
-        // and 4 breakage-report keys (enabled, dry-run, endpoint, subsystems —
-        // Breakage Ingestion API BI5).
-        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 2 + 4, 47);
-        assert_eq!(SecurityCriticalKey::ALL.len(), 47);
+        // and 4 endpoint keys (read-only, allow-dynamic, allowed-operations,
+        // read-budget.rows-per-hour — SDS10), 2 step-up keys (methods,
+        // lifetime — SDS6, registered by SDS7), 4 breakage-report keys
+        // (enabled, dry-run, endpoint, subsystems — Breakage Ingestion API
+        // BI5), 2 account-limits fallback exercise keys (device-class,
+        // ratio — Account Limits Dashboard AL23) and 5 setup-token probe keys
+        // (enabled, min-interval, stale-after, max-per-day, exclude-accounts —
+        // AL25).
+        assert_eq!(
+            10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5,
+            58
+        );
+        assert_eq!(SecurityCriticalKey::ALL.len(), 58);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2800,6 +2920,19 @@ mod tests {
             ),
             (K::DataSourceReadBudgetBytes, AbsentFloor::LowerScopeStands),
             (K::DataSourceWritable, AbsentFloor::SafeValueIsTheDefault),
+            // SDS10: an endpoint is read-only, without dynamic requests and
+            // with an empty allowlist by default, each its safe value; the row
+            // budget is a number the lattice does not know.
+            (K::DataSourceReadOnly, AbsentFloor::SafeValueIsTheDefault),
+            (
+                K::DataSourceAllowDynamic,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::DataSourceAllowedOperations,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (K::DataSourceReadBudgetRows, AbsentFloor::LowerScopeStands),
             (K::StepUpMethods, AbsentFloor::LowerScopeStands),
             (K::StepUpLifetime, AbsentFloor::LowerScopeStands),
             // BI5: reporting is off by default (its safe value); dry-run
@@ -2812,6 +2945,39 @@ mod tests {
             (K::BreakageReportsDryRun, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsEndpoint, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsSubsystems, AbsentFloor::LowerScopeStands),
+            // AL23: `production` is the default and the safe rung; the ratio
+            // has no value to clamp to.
+            (
+                K::AccountLimitsFallbackExerciseDeviceClass,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::AccountLimitsFallbackExerciseRatio,
+                AbsentFloor::LowerScopeStands,
+            ),
+            // AL25: probes are off by default on a production device, the
+            // safe value; the other probe keys have no value to clamp to,
+            // and the exclusion list's default is the empty list.
+            (
+                K::AccountLimitsProbeEnabled,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::AccountLimitsProbeMinInterval,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AccountLimitsProbeStaleAfter,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AccountLimitsProbeMaxPerDay,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AccountLimitsProbeExcludeAccounts,
+                AbsentFloor::LowerScopeStands,
+            ),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -2851,7 +3017,12 @@ mod tests {
                 "data-sources.*.agent-access",
                 "data-sources.*.masking",
                 "data-sources.*.writable",
+                "data-sources.*.read-only",
+                "data-sources.*.allow-dynamic",
+                "data-sources.*.allowed-operations",
                 "breakage-reports.enabled",
+                "credentials.account-limits.fallback-exercise.device-class",
+                "credentials.account-limits.probe.enabled",
             ]
         );
         // And the split is observable, not decorative: each half behaves

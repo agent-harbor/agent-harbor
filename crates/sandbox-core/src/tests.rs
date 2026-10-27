@@ -2545,6 +2545,159 @@ except OSError:
     }
 }
 
+/// A non-loopback IPv4 address of this host, read from `ip -4 -o addr show`
+/// (slirp4netns does not forward the sandbox's connections to the host's
+/// `127/8`, so a reachable host service under test listens on one of these).
+/// An address of a local bridge (`docker0`, `virbr0`, `incusbr0`, `br-…`) is
+/// preferred, so the test's listeners are not offered on a physical network.
+fn non_loopback_host_ipv4() -> Option<std::net::Ipv4Addr> {
+    let out = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show"])
+        .output()
+        .ok()?;
+    let addresses: Vec<(String, std::net::Ipv4Addr)> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            // "<index>: <interface>    inet <address>/<prefix> ..."
+            let mut words = line.split_whitespace().skip(1);
+            let interface = words.next()?.to_string();
+            words.find(|word| *word == "inet")?;
+            let address: std::net::Ipv4Addr = words.next()?.split('/').next()?.parse().ok()?;
+            (!address.is_loopback()).then_some((interface, address))
+        })
+        .collect();
+    let bridge = |name: &str| {
+        ["docker", "virbr", "incusbr", "lxdbr", "br-"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    };
+    addresses
+        .iter()
+        .find(|(interface, _)| bridge(interface))
+        .or_else(|| addresses.first())
+        .map(|(_, address)| *address)
+}
+
+/// Decision Q93 of `specs/Remote-LLM-Proxy.md`: an address the egress
+/// allowlist admits whole is narrowed to the ports
+/// `with_egress_port_restrictions` names for it. With the allowlist alone
+/// both services of the address are reachable (the control); with the
+/// restriction only the named one is.
+#[test]
+fn test_egress_port_restrictions_narrow_an_admitted_address_to_its_ports() {
+    use std::net::TcpListener;
+    let Some(host_ip) = non_loopback_host_ipv4() else {
+        ci_skip_tracker::skip_void!(
+            "this host has no non-loopback IPv4 address for the sandbox to reach through \
+             slirp4netns"
+        );
+    };
+    let allowed = TcpListener::bind((host_ip, 0)).expect("bind the allowed host service");
+    let other = TcpListener::bind((host_ip, 0)).expect("bind the other host service");
+    let allowed_port = allowed.local_addr().unwrap().port();
+    let other_port = other.local_addr().unwrap().port();
+    let scratch = tempfile::Builder::new()
+        .prefix("sbx-egress-ports-")
+        .tempdir_in("/var/tmp")
+        .expect("scratch dir");
+
+    for (label, restrictions) in [
+        ("allowlist-only", vec![]),
+        (
+            "restricted",
+            vec![std::net::SocketAddr::new(host_ip.into(), allowed_port)],
+        ),
+    ] {
+        let out = scratch.path().join(format!("out-{label}.txt"));
+        let script = format!(
+            r#"
+            py() {{ python3 -c "$1" "$2" "$3" >> {out} 2>/dev/null || echo "$2=error" >> {out}; }}
+            CONNECT='import socket,sys
+s=socket.socket(); s.settimeout(5)
+try:
+  s.connect(("{host_ip}", int(sys.argv[2]))); print(sys.argv[1]+"=ok")
+except OSError:
+  print(sys.argv[1]+"=failed")'
+            py "$CONNECT" allowed {allowed_port}
+            py "$CONNECT" other {other_port}
+            "#,
+            out = out.display(),
+        );
+        let scratch_str = scratch.path().to_string_lossy().to_string();
+        let config = ProcessConfig {
+            command: vec!["sh".to_string(), "-c".to_string(), script],
+            working_dir: Some(scratch_str.clone()),
+            env: vec![],
+            tmpfs_size: None,
+            net_isolation: true,
+            allow_internet: true,
+            agentharborfs_overlay: None,
+            agentharborfs_interpose_runtime_dir: None,
+            allow_containers: false,
+            init_files: vec![],
+            egress_allowlist_ips: vec![host_ip.into()],
+            egress_allowlist_hosts: vec![],
+            dns_upstream: None,
+            dns_min_ttl_secs: None,
+            resolver_control_fd: None,
+        };
+        let filesystem = sandbox_fs::FilesystemConfig {
+            readonly_paths: Vec::new(),
+            bind_mounts: vec![(scratch_str.clone(), scratch_str.clone())],
+            working_dir: Some(scratch_str.clone()),
+            overlay_paths: Vec::new(),
+            blacklist_paths: Vec::new(),
+            session_state_dir: None,
+            static_mode: false,
+            ipc_endpoint_dirs: Vec::new(),
+            readonly_bind_mounts: Vec::new(),
+            hidden_paths: Vec::new(),
+        };
+        let uid = nix::unistd::getuid().as_raw();
+        let gid = nix::unistd::getgid().as_raw();
+        let namespace_config = NamespaceConfig {
+            user_ns: true,
+            mount_ns: true,
+            pid_ns: true,
+            uts_ns: true,
+            ipc_ns: true,
+            net_ns: true,
+            time_ns: false,
+            uid_map: Some(format!("{uid} {uid} 1")),
+            gid_map: Some(format!("{gid} {gid} 1")),
+        };
+        ProcessManager::with_config(config)
+            .with_namespace_config(namespace_config)
+            .with_filesystem_config(filesystem)
+            .with_egress_port_restrictions(restrictions)
+            .exec_as_pid1()
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+
+        let report = std::fs::read_to_string(&out).unwrap_or_default();
+        let value = |key: &str| {
+            report
+                .lines()
+                .find_map(|l| l.strip_prefix(&format!("{key}=")))
+                .map(str::to_string)
+        };
+        assert_eq!(
+            value("allowed").as_deref(),
+            Some("ok"),
+            "{label}: the admitted service {host_ip}:{allowed_port}; full report:\n{report}"
+        );
+        let expected_other = if label == "restricted" {
+            "failed"
+        } else {
+            "ok"
+        };
+        assert_eq!(
+            value("other").as_deref(),
+            Some(expected_other),
+            "{label}: the other service {host_ip}:{other_port}; full report:\n{report}"
+        );
+    }
+}
+
 /// Launch `script` under `sh -c` in a sandbox whose only writable bind is
 /// `workspace`, with the given read-only binds. Returns the launch result so
 /// a caller can assert a refused launch as well as a completed one.

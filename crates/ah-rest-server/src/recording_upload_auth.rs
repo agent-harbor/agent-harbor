@@ -322,6 +322,75 @@ pub fn recording_upload_route<'a>(method: &Method, path: &'a str) -> Option<&'a 
     (valid_id && matches!(action, "append" | "finalize")).then_some(session_id)
 }
 
+/// The session id of an AHR download (`GET /api/v1/sessions/{id}/recording`
+/// whose query is exactly `format=ahr`), the one route besides a session's
+/// recording upload routes that a `recording_upload` token is accepted on: an
+/// executor resuming an archived session downloads the recording of the
+/// session its continuation continues (Fleet-Session-Archive.md §5,
+/// "Executor targeting"). The download handler then admits it only for that
+/// one source ([`authorize_continuation_source_download`]).
+pub fn continuation_source_download_route<'a>(
+    method: &Method,
+    path: &'a str,
+    query: Option<&str>,
+) -> Option<&'a str> {
+    if method != Method::GET || query != Some("format=ahr") {
+        return None;
+    }
+    let session_id = path.strip_prefix("/api/v1/sessions/")?.strip_suffix("/recording")?;
+    (!session_id.is_empty() && !session_id.contains('/')).then_some(session_id)
+}
+
+/// Admit an executor's `recording_upload` token on the AHR download of
+/// `source_session_id` only when the session the token names (`sid`, a
+/// continuation the hub placed on that executor) continues it
+/// (`continues_from`), is still placed on the executor the token was issued
+/// to, and has not ended (its placement is `assigned` or `running`).
+/// Everything else is refused, as `403`, before any byte of the source is
+/// read, and audited.
+pub async fn authorize_continuation_source_download(
+    db: &Database,
+    tenant: &TenantContext,
+    authorization: &RecordingUploadAuthorization,
+    source_session_id: &str,
+) -> Result<(), ServerError> {
+    let claims = &authorization.0;
+    let refuse = |reason: &str| {
+        tracing::warn!(
+            target: "ah_audit",
+            event = "continuation_source_download_refused",
+            executor_id = %claims.executor_id,
+            continuation = %claims.sid,
+            source = %source_session_id,
+            reason,
+            "an executor's recording credential asked for a recording it may not read"
+        );
+        Err(ServerError::Forbidden(
+            "an executor's recording credential downloads only the recording of the session its \
+             continuation continues"
+                .to_string(),
+        ))
+    };
+    if claims.scope_kind() != Some(RecordingUploadScope::RecordingUpload) || claims.sid.is_empty() {
+        return refuse("not a recording_upload token");
+    }
+    let continuation = ah_local_db::SessionStore::for_database(db, tenant).get(&claims.sid).await?;
+    if continuation.and_then(|row| row.continues_from).as_deref() != Some(source_session_id) {
+        return refuse("the token's session does not continue the requested one");
+    }
+    match live_placement_on(db, &claims.org_id, &claims.sid, &claims.executor_id).await? {
+        LivePlacement::Live => {}
+        LivePlacement::Elsewhere => {
+            return refuse("the token's continuation is not placed on its executor");
+        }
+        // The executor reads the source before its run; a continuation that
+        // has ended (or was cancelled) needs it no more, so a leaked or
+        // replayed credential of a finished run reads nothing.
+        LivePlacement::Ended => return refuse("the token's continuation has ended"),
+    }
+    Ok(())
+}
+
 /// Whether `method` + `path` is the import registration route
 /// (`POST /api/v1/sessions/import`), the one route besides the recording
 /// routes that a `session_import` token is accepted on.
@@ -352,6 +421,46 @@ async fn placed_on(
         row.executor_id == executor_id
             && (row.session_id == session_id || row.executor_session_id == session_id)
     }))
+}
+
+/// Where a session's placement stands for the executor a token was issued to
+/// ([`live_placement_on`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivePlacement {
+    /// Placed on that executor and not ended (`assigned`, `running`).
+    Live,
+    /// Placed on that executor, and ended (`succeeded`, `failed`,
+    /// `cancelled`, or anything else that is not live).
+    Ended,
+    /// Not placed, or placed on another executor.
+    Elsewhere,
+}
+
+/// [`placed_on`], telling a live placement apart from one that has ended.
+async fn live_placement_on(
+    db: &Database,
+    org_id: &str,
+    session_id: &str,
+    executor_id: &str,
+) -> Result<LivePlacement, ServerError> {
+    let org = TenantId::new(org_id.to_string())
+        .map_err(|_| ServerError::Forbidden("the token's organization is invalid".to_string()))?;
+    let tenant = TenantContext::new(org);
+    let assignment =
+        HostedExecutorAssignmentStore::for_database(db, &tenant).get(session_id).await?;
+    Ok(match assignment {
+        Some(row)
+            if row.executor_id == executor_id
+                && (row.session_id == session_id || row.executor_session_id == session_id) =>
+        {
+            if matches!(row.status.as_str(), "assigned" | "running") {
+                LivePlacement::Live
+            } else {
+                LivePlacement::Ended
+            }
+        }
+        _ => LivePlacement::Elsewhere,
+    })
 }
 
 /// Re-check, when a recording route is called with a recording-upload token,
@@ -548,6 +657,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_token_validates_only_under_its_own_derived_key() {
         let tokens = RecordingUploadTokens::from_session_secret("hub-secret");
         let token = tokens.mint(grant(), RECORDING_UPLOAD_TOKEN_TTL).expect("mint");
@@ -576,6 +686,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_expired_token_is_refused() {
         let tokens = RecordingUploadTokens::from_session_secret("hub-secret");
         let now = chrono::Utc::now().timestamp() as usize;
@@ -599,6 +710,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_the_two_recording_routes_match() {
         assert_eq!(
             recording_upload_route(&Method::POST, "/api/v1/sessions/s-1/recording/append"),
@@ -625,6 +737,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn debug_never_renders_the_key() {
         let tokens = RecordingUploadTokens::from_session_secret("hub-secret");
         let rendered = format!("{tokens:?}");
@@ -701,6 +814,7 @@ mod tests {
     /// executor, and the handlers' re-check accepts it only for that session
     /// while it stays placed there.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn tokens_are_issued_and_accepted_only_for_sessions_placed_on_the_executor() {
         let db = placed("sess-1", "exec-a").await;
         let org = TenantContext::default().org_id().as_str().to_string();
@@ -776,6 +890,7 @@ mod tests {
     /// with a key of its own that verifies only its own tokens; a dedicated
     /// gateway without a secret issues none.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_hub_without_a_session_secret_signs_with_a_per_process_key() {
         let (derived, origin) =
             RecordingUploadTokens::for_hub(Some("hub-secret"), false).expect("derived signer");
@@ -810,6 +925,7 @@ mod tests {
     /// and is told apart from a `recording_upload` token by its scope; a
     /// token that mixes the two shapes is refused.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_import_tokens_validate_with_their_own_shape() {
         let tokens = RecordingUploadTokens::from_session_secret("hub-secret");
         let token = tokens
@@ -867,6 +983,7 @@ mod tests {
     /// session its executor imported into the request's tenant, never for a
     /// live session or another executor's import.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_import_tokens_reach_only_their_executors_imported_sessions() {
         use ah_local_db::{
             ImportKey, ImportProvenanceFields, ImportedSessions, NativeFileState,
@@ -946,6 +1063,7 @@ mod tests {
     /// presented SVID; a serial the store does not know has none, which a
     /// single-user (SQLite) hub accepts.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_import_tokens_carry_the_svid_owner() {
         let db = Database::open_in_memory().await.expect("database");
         let org = TenantContext::default().org_id().as_str().to_string();
@@ -999,6 +1117,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_secret_means_no_signer() {
         assert!(RecordingUploadTokens::from_optional_secret(None).is_none());
         assert!(RecordingUploadTokens::from_optional_secret(Some("")).is_none());

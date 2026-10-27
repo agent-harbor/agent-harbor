@@ -47,6 +47,11 @@ pub const DEVICES_FILE: &str = "devices.json";
 /// File name recording this host's own device id (so it knows which roster
 /// entry is "self" and which wrapped-UMK to unwrap with the device keypair).
 pub const THIS_DEVICE_FILE: &str = "this-device.json";
+
+/// File name of a posted, unanswered device enrollment request (written by a
+/// joining host before it has a vault; removed once it joins or the request is
+/// gone from the relay).
+pub const PENDING_ENROLLMENT_FILE: &str = "pending-enrollment.json";
 /// File name recording the co-enrolled non-passphrase unlock backends (OS
 /// keystore / TPM / passkey-PRF), each carrying the UMK wrapped under that
 /// backend's Root Unlock Key (milestone M5).
@@ -111,6 +116,13 @@ impl VaultPaths {
     /// (`vault/this-device.json`).
     pub fn this_device_file(&self) -> PathBuf {
         self.vault_dir().join(THIS_DEVICE_FILE)
+    }
+
+    /// Path of the device enrollment request this host posted and is waiting
+    /// on (`vault/pending-enrollment.json`): the request and its keypair, the
+    /// private half sealed under the passphrase like `this-device.json`'s.
+    pub fn pending_enrollment_file(&self) -> PathBuf {
+        self.vault_dir().join(PENDING_ENROLLMENT_FILE)
     }
 
     /// Path of the co-enrolled unlock-backend configuration

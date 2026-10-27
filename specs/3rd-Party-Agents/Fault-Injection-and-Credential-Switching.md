@@ -184,6 +184,19 @@ its `apiKeyHelper` cannot carry a subscription OAuth credential at all (see "Cla
 
 ## Dynamic Credential Reread Experiments
 
+> **Superseded for credential switching (2026-10-26).** The measurements below
+> come from the legacy probe, which routes through `LD_PRELOAD` and feeds
+> agents Agent Harbor's own credential inputs (API keys, Claude Code's
+> `apiKeyHelper`). The vanilla measurement of every pinned agent version — the
+> agent's own configuration and native login file, `HTTPS_PROXY` routing —
+> and the strategy it selects per agent are in
+> [Credential-Switching.md](Credential-Switching.md) and
+> [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+> The Claude Code rows of 2026-05-20 moved to
+> [Claude-Code.md § Credential switching](Claude-Code.md#credential-switching),
+> marked superseded because the AH `apiKeyHelper` made them measure the helper,
+> not Claude Code.
+
 `scripts/probe_agent_credential_reload.py` is a repeatable no-cost probe for this question. It runs a
 real installed agent through `llm-api-proxy raw-tls-mitm-launch`, routes the production provider
 hostname to a local backend, rewrites the agent's on-disk credential file after the first
@@ -267,44 +280,41 @@ fault. The named profile set currently includes `openai_rate_limit`,
 
 Current results:
 
-| Date       | Agent and version                 | Credential path                              | Retry-inducing fault | Observed auth fingerprints                                                                                                                              | Classification                                                                                                                                                                         |
-| ---------- | --------------------------------- | -------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 2026-05-20 | Codex CLI `0.130.0`               | `$CODEX_HOME/auth.json`                      | HTTP 500             | 14 backend hits; every retry after the rewrite reused the primary bearer fingerprint.                                                                   | Cached in memory.                                                                                                                                                                      |
-| 2026-05-21 | Codex CLI `0.130.0`               | `$CODEX_HOME/auth.json`, `auth_mode=chatgpt` | HTTP 500             | 21 backend hits on `chatgpt.com/backend-api/codex`; 12 post-fault inference retries reused the primary ChatGPT bearer fingerprint.                      | Cached in memory for subscription auth.                                                                                                                                                |
-| 2026-05-20 | Claude Code `2.1.137`             | `apiKeyHelper` script reading a file         | HTTP 500             | The first retry after the rewrite reused the primary fingerprint; the next retry and follow-up telemetry used the alternate fingerprint.                | **Invalidated 2026-09-25**: the helper carries an API key, so this probe never proved the switched OAuth credential authenticated. `apiKeyHelper` withdrawn for projected credentials. |
-| 2026-05-20 | Qwen Code `0.15.6`                | `~/.qwen/settings.json`                      | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every attempt reused the primary bearer fingerprint.                               | Cached in memory.                                                                                                                                                                      |
-| 2026-05-20 | Gemini CLI `0.41.2`               | `GEMINI_API_KEY` process environment         | HTTP 500             | Two intercepted `:streamGenerateContent` attempts; the retry reused the primary `x-goog-api-key` fingerprint.                                           | Static process credential.                                                                                                                                                             |
-| 2026-05-20 | OpenCode `1.14.35`                | `~/.local/share/opencode/auth.json`          | HTTP 500             | Two intercepted `POST /v1/responses` attempts after rewrite; the retry reused the primary bearer fingerprint.                                           | Cached in memory.                                                                                                                                                                      |
-| 2026-05-20 | Goose `1.28.0`                    | `~/.config/goose/secrets.yaml`               | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every retry reused the primary bearer fingerprint.                                 | Cached in memory.                                                                                                                                                                      |
-| 2026-05-20 | Cursor Agent `2026.04.08-a41fba1` | `~/.config/cursor/auth.json`                 | HTTP 500             | 24 backend hits; after the `RunSSE` fault and auth-file rewrite, the retry and follow-up requests reused the primary bearer fingerprint.                | Cached in memory.                                                                                                                                                                      |
-| 2026-05-20 | GitHub Copilot CLI `1.0.40`       | `GITHUB_ASKPASS` helper backing file         | HTTP 500             | After a GitHub-like `/models` fault and token-file rewrite, the `/models` retry reused the primary bearer fingerprint.                                  | Cached in memory.                                                                                                                                                                      |
-| 2026-07-02 | Grok Build `0.2.73`               | `$GROK_HOME/auth.json`, xAI OAuth bearer     | HTTP 500             | 17 backend hits; after the first `/v1/responses` fault and auth-file rewrite, seven post-fault inference retries reused the primary bearer fingerprint. | Cached in memory.                                                                                                                                                                      |
+| Date       | Agent and version                 | Credential path                              | Retry-inducing fault | Observed auth fingerprints                                                                                                                              | Classification                          |
+| ---------- | --------------------------------- | -------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| 2026-05-20 | Codex CLI `0.130.0`               | `$CODEX_HOME/auth.json`                      | HTTP 500             | 14 backend hits; every retry after the rewrite reused the primary bearer fingerprint.                                                                   | Cached in memory.                       |
+| 2026-05-21 | Codex CLI `0.130.0`               | `$CODEX_HOME/auth.json`, `auth_mode=chatgpt` | HTTP 500             | 21 backend hits on `chatgpt.com/backend-api/codex`; 12 post-fault inference retries reused the primary ChatGPT bearer fingerprint.                      | Cached in memory for subscription auth. |
+| 2026-05-20 | Qwen Code `0.15.6`                | `~/.qwen/settings.json`                      | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every attempt reused the primary bearer fingerprint.                               | Cached in memory.                       |
+| 2026-05-20 | Gemini CLI `0.41.2`               | `GEMINI_API_KEY` process environment         | HTTP 500             | Two intercepted `:streamGenerateContent` attempts; the retry reused the primary `x-goog-api-key` fingerprint.                                           | Static process credential.              |
+| 2026-05-20 | OpenCode `1.14.35`                | `~/.local/share/opencode/auth.json`          | HTTP 500             | Two intercepted `POST /v1/responses` attempts after rewrite; the retry reused the primary bearer fingerprint.                                           | Cached in memory.                       |
+| 2026-05-20 | Goose `1.28.0`                    | `~/.config/goose/secrets.yaml`               | HTTP 500             | Four intercepted `POST /v1/chat/completions` attempts after rewrite; every retry reused the primary bearer fingerprint.                                 | Cached in memory.                       |
+| 2026-05-20 | Cursor Agent `2026.04.08-a41fba1` | `~/.config/cursor/auth.json`                 | HTTP 500             | 24 backend hits; after the `RunSSE` fault and auth-file rewrite, the retry and follow-up requests reused the primary bearer fingerprint.                | Cached in memory.                       |
+| 2026-05-20 | GitHub Copilot CLI `1.0.40`       | `GITHUB_ASKPASS` helper backing file         | HTTP 500             | After a GitHub-like `/models` fault and token-file rewrite, the `/models` retry reused the primary bearer fingerprint.                                  | Cached in memory.                       |
+| 2026-07-02 | Grok Build `0.2.73`               | `$GROK_HOME/auth.json`, xAI OAuth bearer     | HTTP 500             | 17 backend hits; after the first `/v1/responses` fault and auth-file rewrite, seven post-fault inference retries reused the primary bearer fingerprint. | Cached in memory.                       |
 
 Generic HTTP 505 matrix results:
 
-| Date       | Command                                               | Agent        | Post-fault inference retry | Credential reread result                                           |
-| ---------- | ----------------------------------------------------- | ------------ | -------------------------- | ------------------------------------------------------------------ |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Codex CLI    | Yes, 12 attempts           | No reread; primary bearer reused.                                  |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Claude Code  | Yes, 2 attempts            | Dynamic reread after one stale retry; alternate seen on attempt 4. |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Qwen Code    | Yes, 3 attempts            | No reread; primary bearer reused.                                  |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Gemini CLI   | Yes, 1 attempt             | Static process credential; primary key reused.                     |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | OpenCode     | Yes, 1 attempt             | No reread; primary bearer reused.                                  |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Goose        | Yes, 3 attempts            | No reread; primary bearer reused.                                  |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Cursor Agent | Yes, 1 attempt             | No reread; primary bearer reused.                                  |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Copilot CLI  | Yes, 1 attempt             | No reread; primary bearer reused; child timed out.                 |
+| Date       | Command                                               | Agent        | Post-fault inference retry | Credential reread result                           |
+| ---------- | ----------------------------------------------------- | ------------ | -------------------------- | -------------------------------------------------- |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Codex CLI    | Yes, 12 attempts           | No reread; primary bearer reused.                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Qwen Code    | Yes, 3 attempts            | No reread; primary bearer reused.                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Gemini CLI   | Yes, 1 attempt             | Static process credential; primary key reused.     |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | OpenCode     | Yes, 1 attempt             | No reread; primary bearer reused.                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Goose        | Yes, 3 attempts            | No reread; primary bearer reused.                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Cursor Agent | Yes, 1 attempt             | No reread; primary bearer reused.                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505` | Copilot CLI  | Yes, 1 attempt             | No reread; primary bearer reused; child timed out. |
 
 Generic HTTP 429 matrix results:
 
-| Date       | Command                                               | Agent        | Post-fault inference retry | Credential reread result                                           |
-| ---------- | ----------------------------------------------------- | ------------ | -------------------------- | ------------------------------------------------------------------ |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Codex CLI    | Yes, 12 attempts           | No reread; primary bearer reused.                                  |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Claude Code  | Yes, 2 attempts            | Dynamic reread after one stale retry; alternate seen on attempt 4. |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Qwen Code    | Yes, 3 attempts            | No reread; primary bearer reused.                                  |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Gemini CLI   | Yes, 1 attempt             | Static process credential; primary key reused.                     |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | OpenCode     | Yes, 1 attempt             | No reread; primary bearer reused.                                  |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Goose        | Yes, 3 attempts            | No reread; primary bearer reused.                                  |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Cursor Agent | Yes, 1 attempt             | No reread; primary bearer reused.                                  |
-| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Copilot CLI  | Yes, 1 attempt             | No reread; primary bearer reused; child timed out.                 |
+| Date       | Command                                               | Agent        | Post-fault inference retry | Credential reread result                           |
+| ---------- | ----------------------------------------------------- | ------------ | -------------------------- | -------------------------------------------------- |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Codex CLI    | Yes, 12 attempts           | No reread; primary bearer reused.                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Qwen Code    | Yes, 3 attempts            | No reread; primary bearer reused.                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Gemini CLI   | Yes, 1 attempt             | Static process credential; primary key reused.     |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | OpenCode     | Yes, 1 attempt             | No reread; primary bearer reused.                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Goose        | Yes, 3 attempts            | No reread; primary bearer reused.                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Cursor Agent | Yes, 1 attempt             | No reread; primary bearer reused.                  |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429` | Copilot CLI  | Yes, 1 attempt             | No reread; primary bearer reused; child timed out. |
 
 The 429 table is a generic temporary-rate-limit baseline, not a subscription or quota-limit result.
 Provider-specific payloads such as OpenAI `usage_limit_reached`, Anthropic weekly-limit messages,
@@ -313,13 +323,12 @@ agents branch on error body shape rather than status alone.
 
 Named fault-profile spot checks:
 
-| Date       | Command                                                                                       | Agent       | Retry result             | Credential and harness notes                                                                                           |
-| ---------- | --------------------------------------------------------------------------------------------- | ----------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
-| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent claude --fault-profile anthropic_rate_limit`        | Claude Code | Yes, 2 inference retries | Dynamic reread after one stale retry; alternate credential seen on attempt 4.                                          |
-| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent gemini --fault-profile gemini_quota_exhausted`      | Gemini CLI  | Yes, 1 inference retry   | No reread; this fixture is not yet strong enough to reproduce the documented terminal Cloud Code quota path.           |
-| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent qwen --fault-profile openai_usage_limit_reached`    | Qwen Code   | Yes, 3 inference retries | No reread; Qwen treated this OpenAI-compatible body like a retryable 429 in the transparent run.                       |
-| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent opencode --fault-profile openai_insufficient_quota` | OpenCode    | Yes, 1 inference retry   | No reread; the installed release did not halt on this first-pass insufficient-quota fixture.                           |
-| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent codex --fault-profile openai_usage_limit_reached`   | Codex CLI   | Harness-limited retry    | The fault landed on Codex's `GET /v1/responses` websocket probe, so this does not validate parsed POST error handling. |
+| Date       | Command                                                                                       | Agent      | Retry result             | Credential and harness notes                                                                                           |
+| ---------- | --------------------------------------------------------------------------------------------- | ---------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------- |
+| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent gemini --fault-profile gemini_quota_exhausted`      | Gemini CLI | Yes, 1 inference retry   | No reread; this fixture is not yet strong enough to reproduce the documented terminal Cloud Code quota path.           |
+| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent qwen --fault-profile openai_usage_limit_reached`    | Qwen Code  | Yes, 3 inference retries | No reread; Qwen treated this OpenAI-compatible body like a retryable 429 in the transparent run.                       |
+| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent opencode --fault-profile openai_insufficient_quota` | OpenCode   | Yes, 1 inference retry   | No reread; the installed release did not halt on this first-pass insufficient-quota fixture.                           |
+| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent codex --fault-profile openai_usage_limit_reached`   | Codex CLI  | Harness-limited retry    | The fault landed on Codex's `GET /v1/responses` websocket probe, so this does not validate parsed POST error handling. |
 
 ## Subscription Authentication Inventory (2026-05-21)
 
@@ -1224,7 +1233,9 @@ The classifier should emit at least these normalized classes:
 ### Dynamic Reread Path
 
 Use this path only when experiments prove the agent re-reads credentials before the retry AH wants to
-trigger.
+trigger. Which agents and versions do, measured with their vanilla configuration, and the shim that
+performs the switch, are specified in [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1);
+it supersedes the per-agent guesses in the table below.
 
 1. Detect an expired credential, quota limit, or subscription limit.
 2. Mark the current credential unhealthy with a reset timestamp when available.

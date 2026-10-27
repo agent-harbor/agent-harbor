@@ -15,6 +15,10 @@
 //! via `option_env!` and default to empty, so a plain `cargo build` embeds
 //! nothing; a release/CI build may inject `GIT_SHA` / `GIT_DESCRIBE` / … as
 //! environment variables to get the exact provenance.
+//!
+//! The long version string also carries the build channel and, for a `dev`
+//! build, the checkout id ([`ah_domain_types::BUILD_CHANNEL`]); those are
+//! always compiled in, by the `ah-domain-types` build script.
 
 /// Cargo package version from Cargo.toml
 pub const PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -71,6 +75,12 @@ pub struct BuildInfo {
     pub build_profile: &'static str,
     pub build_timestamp: &'static str,
     pub is_release: bool,
+    /// The build channel compiled into this binary (`release` or `dev`), see
+    /// [`ah_domain_types::BUILD_CHANNEL`]. Not the same as [`Self::is_release`],
+    /// which means "built from an exact `vX.Y.Z` tag".
+    pub channel: ah_domain_types::BuildChannel,
+    /// The checkout id of a `dev` build; `None` for a `release` build.
+    pub checkout_id: Option<&'static str>,
 }
 
 /// Get build information.
@@ -84,6 +94,8 @@ pub fn build_info() -> BuildInfo {
         build_profile: BUILD_PROFILE,
         build_timestamp: BUILD_TIMESTAMP,
         is_release: is_release_build(),
+        channel: ah_domain_types::BUILD_CHANNEL,
+        checkout_id: ah_domain_types::CHECKOUT_ID,
     }
 }
 
@@ -142,15 +154,37 @@ pub fn version_string() -> String {
 
 /// Generate the long version string with build details.
 ///
-/// Example: `0.1.0-dev+a1b2c3d.main (debug, 2026-02-18)`
+/// The build channel is a field after the build date
+/// ([Local-State-Channels.md § Build channels](../../../specs/Local-State-Channels.md#build-channels)),
+/// followed, for a `dev` build, by its checkout id:
+///
+/// - `0.1.0-dev+a1b2c3d.main (debug, 2026-02-18, channel dev, checkout 0123456789ab)`
+/// - `0.1.0-dev+a1b2c3d.agents (release, 2026-02-18, channel release)`
+///
+/// The first slot stays the Cargo profile. A build that was given neither
+/// the profile nor the date (a plain `cargo build`, a Nix build) reports only
+/// the channel fields: `0.1.0-dev (channel dev, checkout 0123456789ab)`.
 pub fn long_version_string() -> String {
-    let base = version_string();
+    format_long_version(
+        &version_string(),
+        BUILD_PROFILE,
+        BUILD_TIMESTAMP,
+        &ah_domain_types::BuildIdentity::current(),
+    )
+}
 
-    if BUILD_PROFILE == "unknown" && BUILD_TIMESTAMP == "unknown" {
-        return base;
+/// The formatting rule of [`long_version_string`], separated from the
+/// compiled-in constants so that every shape can be tested.
+fn format_long_version(
+    base: &str,
+    profile: &str,
+    timestamp: &str,
+    identity: &ah_domain_types::BuildIdentity,
+) -> String {
+    if profile == "unknown" && timestamp == "unknown" {
+        return format!("{base} ({identity})");
     }
-
-    format!("{} ({}, {})", base, BUILD_PROFILE, BUILD_TIMESTAMP)
+    format!("{base} ({profile}, {timestamp}, {identity})")
 }
 
 /// Get the long version string as a static str (for clap).
@@ -179,5 +213,53 @@ mod tests {
     fn test_build_info() {
         let info = build_info();
         assert!(!info.version.is_empty());
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn long_version_carries_the_channel_after_the_build_date() {
+        use ah_domain_types::{BuildChannel, BuildIdentity};
+        let release = BuildIdentity {
+            channel: BuildChannel::Release,
+            checkout_id: None,
+        };
+        let dev = BuildIdentity {
+            channel: BuildChannel::Dev,
+            checkout_id: Some("0123456789ab".to_string()),
+        };
+        // The spec's example (Local-State-Channels.md § Build channels).
+        assert_eq!(
+            format_long_version(
+                "0.7.2-dev+5296e9b57.agents",
+                "release",
+                "2026-10-24",
+                &release
+            ),
+            "0.7.2-dev+5296e9b57.agents (release, 2026-10-24, channel release)"
+        );
+        assert_eq!(
+            format_long_version("0.1.0-dev+a1b2c3d.main", "debug", "2026-02-18", &dev),
+            "0.1.0-dev+a1b2c3d.main (debug, 2026-02-18, channel dev, checkout 0123456789ab)"
+        );
+        // Without profile and date the channel is still reported.
+        assert_eq!(
+            format_long_version("0.1.0-dev", "unknown", "unknown", &dev),
+            "0.1.0-dev (channel dev, checkout 0123456789ab)"
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn long_version_reports_this_binarys_channel() {
+        let info = build_info();
+        assert_eq!(info.channel, ah_domain_types::BUILD_CHANNEL);
+        let long = long_version_string();
+        assert!(
+            long.contains(&format!("channel {}", info.channel)),
+            "{long}"
+        );
+        if let Some(checkout_id) = info.checkout_id {
+            assert!(long.contains(&format!("checkout {checkout_id}")), "{long}");
+        }
     }
 }

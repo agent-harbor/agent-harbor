@@ -22,8 +22,6 @@ pub const GROK_BINARY_ENV: &str = "AH_GROK_BINARY";
 /// Write the fake `grok` script into `dir` and return its path. Unix only:
 /// include this module with `#[cfg(unix)]`.
 pub fn write_fake_grok_login(dir: &std::path::Path) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     std::fs::create_dir_all(dir).expect("create fake grok dir");
     let path = dir.join("grok");
     let script = r#"#!/bin/sh
@@ -42,8 +40,6 @@ cat > "$GROK_HOME/auth.json" <<'JSON'
 }
 JSON
 "#;
-    std::fs::write(&path, script).expect("write fake grok");
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .expect("chmod fake grok");
+    ah_test_process_tree::write_executable(&path, script).expect("write fake grok");
     path
 }

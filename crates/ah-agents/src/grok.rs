@@ -589,20 +589,12 @@ impl AgentExecutor for GrokAgent {
     }
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {e}"
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1022,6 +1014,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_parse_version() {
         let version = GrokAgent::parse_version("grok 0.2.73 (9ff14c43bb)").unwrap();
         assert_eq!(version.version, "0.2.73");
@@ -1029,12 +1022,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_agent_name() {
         let agent = GrokAgent::new();
         assert_eq!(agent.name(), "grok");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_config_dir() {
         let agent = GrokAgent::new();
         let home = PathBuf::from("/tmp/session-home");
@@ -1045,6 +1040,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_credential_paths() {
         let agent = GrokAgent::new();
         let paths = agent.credential_paths();
@@ -1055,6 +1051,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_extract_token_from_oauth_entry() {
         let auth_json = include_str!("../tests/fixtures/grok/auth.json");
         let token = GrokAgent::extract_token_from_auth(auth_json).unwrap();
@@ -1062,6 +1059,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_extract_token_from_api_key_entry() {
         let auth_json = r#"{"api_key": "xai-fixture-api-key"}"#;
         let token = GrokAgent::extract_token_from_auth(auth_json).unwrap();
@@ -1099,12 +1097,11 @@ mod tests {
     #[serial_test::serial(env)]
     async fn test_grok_login_env_overrides_are_applied() {
         use crate::test_support::EnvVarGuard;
-        use std::os::unix::fs::PermissionsExt;
 
         let temp = TempDir::new().unwrap();
         let fake_grok = temp.path().join("grok-fixture");
         let capture_path = temp.path().join("login-capture.txt");
-        std::fs::write(
+        ah_test_process_tree::write_executable_with_mode(
             &fake_grok,
             format!(
                 r#"#!/bin/sh
@@ -1115,11 +1112,9 @@ exit 0
 "#,
                 capture_path.display()
             ),
+            0o700,
         )
         .unwrap();
-        let mut perms = std::fs::metadata(&fake_grok).unwrap().permissions();
-        perms.set_mode(0o700);
-        std::fs::set_permissions(&fake_grok, perms).unwrap();
 
         let _binary_guard = EnvVarGuard::set("AH_GROK_BINARY", fake_grok.to_str().unwrap());
         let _xai_guard = EnvVarGuard::remove("XAI_API_KEY");
@@ -1236,6 +1231,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_export_import_session_round_trip() {
         let agent = GrokAgent::new();
         let home = TempDir::new().unwrap();

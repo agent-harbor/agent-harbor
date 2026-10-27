@@ -1289,6 +1289,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rest_task_manager_preserves_starting_point_selectors_for_rest() {
         let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-core-rest-task-manager");
         std::fs::create_dir_all(&log_dir).expect("create rest task manager test log directory");
@@ -1357,6 +1358,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_task_manager_maps_local_auto_selector_to_workspace_path() {
         let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-core-rest-task-manager");
         std::fs::create_dir_all(&log_dir).expect("create rest task manager test log directory");
@@ -1426,6 +1428,7 @@ mod tests {
 
     /// Verifies TaskLaunchParams validation rejects invalid inputs.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_task_manager_validates_parameters() {
         // Test that TaskLaunchParams validation works correctly
 
@@ -1538,6 +1541,7 @@ mod tests {
 
     /// Verifies the RestApiClient trait compiles correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_task_manager_has_correct_description() {
         // Test that the trait compiles correctly
         // Since we can't instantiate clients in this crate, we just verify compilation
@@ -1556,6 +1560,7 @@ mod tests {
     /// `handle_session_event` consumes so a hydrated timeline reproduces what
     /// the live SSE stream produces.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_contract_session_event_to_core_conversion_roundtrip() {
         use ah_rest_api_contract::{SessionEvent as Contract, SessionToolStatus};
 
@@ -1650,6 +1655,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn contract_session_event_timestamp_preserves_seconds_and_milliseconds() {
         let log_dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-core-rest-task-manager");
         std::fs::create_dir_all(&log_dir).expect("create REST timestamp test log directory");
@@ -1810,6 +1816,7 @@ mod tests {
     /// the user's teams/orgs; switching re-scopes the underlying client so the
     /// next fetch carries the new team.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_dashboard_fetches_by_selected_team() {
         const TEAM_A: &str = "a1111111-0000-0000-0000-000000000001";
         const TEAM_B: &str = "b2222222-0000-0000-0000-000000000002";

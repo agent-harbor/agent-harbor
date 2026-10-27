@@ -25,10 +25,11 @@
 //! ([`refresh_answer`]), so the device and the proxy cannot disagree on the
 //! format. Nothing here reads or produces a real token.
 //!
-//! agy's Google login is not held (it does not rotate; [`crate::google_login`],
-//! decision Q32), but the device's agy runs with a placeholder of the same
-//! kind for the same reason, so its shape ([`PlaceholderDescriptor::AgyGoogle`])
-//! lives here too.
+//! agy's and Gemini CLI's Google logins are not held (they do not rotate;
+//! [`crate::google_login`], decisions Q32 and Q48), but the device's agent
+//! runs with a placeholder of the same kind for the same reason, so their
+//! shapes ([`PlaceholderDescriptor::AgyGoogle`],
+//! [`PlaceholderDescriptor::GeminiGoogle`]) live here too.
 
 use std::time::Duration;
 
@@ -117,6 +118,12 @@ pub enum PlaceholderDescriptor {
         /// The login's `auth_method` (always `consumer`, the one served).
         auth_method: String,
     },
+    /// A Gemini CLI "Sign in with Google" login the proxy serves and
+    /// refreshes (`{"shape": "gemini-google"}`; decision Q48). The device's
+    /// Gemini CLI runs with a placeholder `oauth_creds.json` in a
+    /// session-scoped home.
+    #[serde(rename = "gemini-google")]
+    GeminiGoogle {},
     /// An OpenCode login the proxy presents without custody: a Zen or Go key
     /// or the Copilot login (`{"shape": "opencode-key", "provider":
     /// "opencode"}`; `specs/Remote-LLM-Proxy-Coverage.md` G5). The device's
@@ -164,6 +171,39 @@ pub enum PlaceholderDescriptor {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rate_limit_tier: Option<String>,
     },
+    /// A Goose API-key account (`{"shape": "goose-key", "provider":
+    /// "anthropic", "model": "…"}`; `specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`
+    /// § Goose, decision Q53). The device's Goose runs that provider, with
+    /// the remote-mode placeholder as its key and the provider's default
+    /// host; no login file is written.
+    #[serde(rename = "goose-key")]
+    GooseKey {
+        /// Goose's provider id ([`crate::endpoint_keys::GooseProvider::id`]).
+        provider: String,
+        /// The model recorded with the account, used when the launch names
+        /// none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// A Qwen Code API-key account (`{"shape": "qwen-key", "base_url":
+    /// "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "…"}`;
+    /// § Qwen Code, decision Q54). The device's Qwen Code runs in its
+    /// `openai` auth type against that base URL with the placeholder key.
+    #[serde(rename = "qwen-key")]
+    QwenKey {
+        /// The endpoint ([`crate::endpoint_keys::QWEN_ENDPOINTS`]).
+        base_url: String,
+        /// The model recorded with the account, used when the launch names
+        /// none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+    },
+    /// A GitHub Copilot CLI account (`{"shape": "copilot"}`; § GitHub
+    /// Copilot CLI, decision Q55): the device's Copilot runs with
+    /// [`crate::copilot_login::PLACEHOLDER_TOKEN`], and its relay forwards
+    /// Copilot's session-scoped API host.
+    #[serde(rename = "copilot")]
+    Copilot {},
 }
 
 /// The most scopes a Claude placeholder carries, and the longest scope.
@@ -264,6 +304,28 @@ impl PlaceholderDescriptor {
         }
     }
 
+    /// The descriptor of a Gemini CLI Google login the proxy serves
+    /// ([`crate::google_login::GoogleLogin`], decision Q48).
+    pub fn gemini_google() -> Self {
+        Self::GeminiGoogle {}
+    }
+
+    /// The descriptor of a Google login of `agent` the proxy serves: agy's
+    /// or Gemini CLI's; `None` for another agent.
+    pub fn google_login(agent: AgentSoftware) -> Option<Self> {
+        match agent {
+            AgentSoftware::AntiGravity => Some(Self::agy_google()),
+            AgentSoftware::Gemini => Some(Self::gemini_google()),
+            _ => None,
+        }
+    }
+
+    /// Whether this is the placeholder of a Google login (agy's or Gemini
+    /// CLI's), whose token endpoint is `oauth2.googleapis.com`.
+    pub fn is_google_login(&self) -> bool {
+        matches!(self, Self::AgyGoogle { .. } | Self::GeminiGoogle {})
+    }
+
     /// The token endpoint host the agent's own refresh of this placeholder
     /// goes to. The proxy intercepts it and answers the refresh itself, so
     /// it must be among the hosts the proxy's CA permits (decision Q26 as
@@ -277,48 +339,75 @@ impl PlaceholderDescriptor {
         match self {
             Self::CodexChatgpt { .. } => Some("auth.openai.com"),
             Self::GrokOidc { .. } => Some("auth.x.ai"),
-            Self::AgyGoogle { .. } => Some(crate::google_login::GOOGLE_TOKEN_HOST),
+            Self::AgyGoogle { .. } | Self::GeminiGoogle {} => {
+                Some(crate::google_login::GOOGLE_TOKEN_HOST)
+            }
             Self::Amp { oauth: true } => Some(ah_domain_types::REMOTE_PROXY_AMP_AUTH_HOST),
             Self::ClaudeAiOauth { .. } => Some(ah_domain_types::REMOTE_PROXY_CLAUDE_AUTH_HOST),
-            Self::OpencodeKey { .. } | Self::Amp { oauth: false } => None,
+            Self::OpencodeKey { .. }
+            | Self::Amp { oauth: false }
+            | Self::GooseKey { .. }
+            | Self::QwenKey { .. }
+            | Self::Copilot {} => None,
         }
     }
 
     /// Every host beyond the provider hosts the proxy must intercept for an
-    /// agent running with this placeholder: [`Self::auth_host`], for agy its
-    /// identity host (`www.googleapis.com`, whose user info agy needs before
-    /// it starts; [`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]), and for
+    /// agent running with this placeholder: [`Self::auth_host`], for agy and
+    /// Gemini CLI their identity host (`www.googleapis.com`, whose user info
+    /// agy needs before it starts and Gemini CLI looks up after sign-in;
+    /// [`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]), and for
     /// OpenCode's Copilot login Copilot's API, which is session-scoped
     /// ([`ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST`]), and for Amp
     /// its API host ([`ah_domain_types::REMOTE_PROXY_AMP_HOST`], also
-    /// session-scoped). The proxy
+    /// session-scoped), and for a Goose, Qwen Code or Copilot account the
+    /// host its key is presented on (G9; OpenRouter's, DashScope's and
+    /// Copilot's are session-scoped). The proxy
     /// refuses the capture session when its CA does not permit one of them
     /// (decision Q26, per host).
     pub fn proxy_hosts(&self) -> Vec<&'static str> {
         let mut hosts: Vec<&'static str> = self.auth_host().into_iter().collect();
         match self {
-            Self::AgyGoogle { .. } => hosts.extend(ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS),
+            Self::AgyGoogle { .. } | Self::GeminiGoogle {} => {
+                hosts.extend(ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS);
+            }
             Self::OpencodeKey { provider }
                 if provider == crate::opencode_login::COPILOT_PROVIDER =>
             {
                 hosts.push(ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST);
             }
             Self::Amp { .. } => hosts.insert(0, ah_domain_types::REMOTE_PROXY_AMP_HOST),
+            Self::GooseKey { provider, .. } => {
+                if let Some(provider) = crate::endpoint_keys::GooseProvider::from_id(provider) {
+                    hosts.push(provider.host());
+                }
+            }
+            Self::QwenKey { base_url, .. } => {
+                if let Some(endpoint) = crate::endpoint_keys::qwen_endpoint(base_url) {
+                    hosts.push(crate::endpoint_keys::qwen_endpoint_host(endpoint));
+                }
+            }
+            Self::Copilot {} => hosts.push(ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST),
             _ => {}
         }
         hosts
     }
 
     /// The shape's name (`codex-chatgpt`, `grok-oidc`, `agy-google`,
-    /// `opencode-key`).
+    /// `gemini-google`, `opencode-key`, `amp`, `claude-ai-oauth`, `goose-key`,
+    /// `qwen-key`, `copilot`).
     pub fn shape(&self) -> &'static str {
         match self {
             Self::CodexChatgpt { .. } => "codex-chatgpt",
             Self::GrokOidc { .. } => "grok-oidc",
             Self::AgyGoogle { .. } => "agy-google",
+            Self::GeminiGoogle {} => "gemini-google",
             Self::OpencodeKey { .. } => "opencode-key",
             Self::Amp { .. } => "amp",
             Self::ClaudeAiOauth { .. } => "claude-ai-oauth",
+            Self::GooseKey { .. } => "goose-key",
+            Self::QwenKey { .. } => "qwen-key",
+            Self::Copilot {} => "copilot",
         }
     }
 
@@ -328,9 +417,13 @@ impl PlaceholderDescriptor {
             Self::CodexChatgpt { .. } => AgentSoftware::Codex,
             Self::GrokOidc { .. } => AgentSoftware::Grok,
             Self::AgyGoogle { .. } => AgentSoftware::AntiGravity,
+            Self::GeminiGoogle {} => AgentSoftware::Gemini,
             Self::OpencodeKey { .. } => AgentSoftware::Opencode,
             Self::Amp { .. } => AgentSoftware::Amp,
             Self::ClaudeAiOauth { .. } => AgentSoftware::Claude,
+            Self::GooseKey { .. } => AgentSoftware::Goose,
+            Self::QwenKey { .. } => AgentSoftware::Qwen,
+            Self::Copilot {} => AgentSoftware::Copilot,
         }
     }
 
@@ -339,8 +432,60 @@ impl PlaceholderDescriptor {
     /// which serve OpenCode sessions too (decision Q39).
     pub fn serves(&self, agent: AgentSoftware) -> bool {
         self.agent() == agent
-            || (agent == AgentSoftware::Opencode
+            || (crate::held::serves_held_families(agent)
                 && matches!(self, Self::CodexChatgpt { .. } | Self::GrokOidc { .. }))
+    }
+
+    /// Goose's placeholder login for this held login, at `now`, expiring
+    /// `lifetime` later (decision Q57): Goose's provider (`chatgpt_codex`
+    /// or `xai_oauth`) and its `tokens.json`, with JWT-shaped placeholder
+    /// tokens, [`PLACEHOLDER_REFRESH_TOKEN`] as the refresh token and, for
+    /// the ChatGPT login, the held login's account id (else
+    /// [`CODEX_PLACEHOLDER_ACCOUNT_ID`]), which Goose sends as
+    /// `chatgpt-account-id`. Goose refreshes 60 (ChatGPT) or 120 (xAI)
+    /// seconds before `expires_at`, through the proxy. `None` for a login
+    /// Goose does not use.
+    pub fn goose_tokens_expiring(
+        &self,
+        now: DateTime<Utc>,
+        lifetime: Duration,
+    ) -> Option<(&'static str, Value)> {
+        let expires = now + chrono_lifetime(lifetime);
+        match self {
+            Self::CodexChatgpt {
+                account_id,
+                plan_type,
+            } => {
+                let account_id = account_id.as_deref().unwrap_or(CODEX_PLACEHOLDER_ACCOUNT_ID);
+                let mut auth = json!({ "chatgpt_account_id": account_id });
+                if let Some(plan) = plan_type {
+                    auth["chatgpt_plan_type"] = Value::String(plan.clone());
+                }
+                Some((
+                    crate::goose_login::CHATGPT_PROVIDER,
+                    crate::goose_login::placeholder_tokens(
+                        jwt_until(now, expires, json!({})),
+                        Some(jwt_until(
+                            now,
+                            expires,
+                            json!({ "https://api.openai.com/auth": auth }),
+                        )),
+                        Some(account_id),
+                        expires,
+                    ),
+                ))
+            }
+            Self::GrokOidc { .. } => Some((
+                crate::goose_login::XAI_PROVIDER,
+                crate::goose_login::placeholder_tokens(
+                    jwt_until(now, expires, json!({})),
+                    None,
+                    None,
+                    expires,
+                ),
+            )),
+            _ => None,
+        }
     }
 
     /// Check a descriptor received from the proxy before anything is written
@@ -389,7 +534,23 @@ impl PlaceholderDescriptor {
                     return Err(PlaceholderError::InvalidField { field: "provider" });
                 }
             }
-            Self::Amp { .. } => {}
+            Self::Amp { .. } | Self::GeminiGoogle {} | Self::Copilot {} => {}
+            Self::GooseKey { provider, model } => {
+                if crate::endpoint_keys::GooseProvider::from_id(provider).is_none() {
+                    return Err(PlaceholderError::InvalidField { field: "provider" });
+                }
+                if model.as_deref().is_some_and(|model| !crate::endpoint_keys::is_model_id(model)) {
+                    return Err(PlaceholderError::InvalidField { field: "model" });
+                }
+            }
+            Self::QwenKey { base_url, model } => {
+                if crate::endpoint_keys::qwen_endpoint(base_url) != Some(base_url.as_str()) {
+                    return Err(PlaceholderError::InvalidField { field: "base_url" });
+                }
+                if model.as_deref().is_some_and(|model| !crate::endpoint_keys::is_model_id(model)) {
+                    return Err(PlaceholderError::InvalidField { field: "model" });
+                }
+            }
             Self::ClaudeAiOauth {
                 scopes,
                 subscription_type,
@@ -414,7 +575,8 @@ impl PlaceholderDescriptor {
     }
 
     /// The file name of the agent's login in its configuration directory
-    /// (`CODEX_HOME`, `GROK_HOME`; agy's `~/.gemini/antigravity-cli`;
+    /// (`CODEX_HOME`, `GROK_HOME`; agy's `~/.gemini/antigravity-cli`; Gemini
+    /// CLI's `~/.gemini`;
     /// OpenCode's data directory, although OpenCode receives it in
     /// `OPENCODE_AUTH_CONTENT` instead).
     pub fn native_login_file(&self) -> &'static str {
@@ -423,7 +585,11 @@ impl PlaceholderDescriptor {
                 "auth.json"
             }
             Self::AgyGoogle { .. } => "antigravity-oauth-token",
+            Self::GeminiGoogle {} => crate::google_login::GEMINI_OAUTH_CREDS_KEY,
             Self::Amp { .. } => "secrets.json",
+            // No login file: these run with a placeholder key in the
+            // environment.
+            Self::GooseKey { .. } | Self::QwenKey { .. } | Self::Copilot {} => "",
             Self::ClaudeAiOauth { .. } => ".credentials.json",
         }
     }
@@ -494,7 +660,13 @@ impl PlaceholderDescriptor {
             Self::OpencodeKey { provider } => json!({
                 provider.as_str(): { "type": "api", "key": PLACEHOLDER_REFRESH_TOKEN }
             }),
-            Self::AgyGoogle { .. } | Self::Amp { .. } | Self::ClaudeAiOauth { .. } => return None,
+            Self::AgyGoogle { .. }
+            | Self::GeminiGoogle {}
+            | Self::Amp { .. }
+            | Self::ClaudeAiOauth { .. }
+            | Self::GooseKey { .. }
+            | Self::QwenKey { .. }
+            | Self::Copilot {} => return None,
         })
     }
 
@@ -517,6 +689,11 @@ impl PlaceholderDescriptor {
     ///   a JWT-shaped `access_token`, `token_type` `Bearer`, `refresh_token`
     ///   [`PLACEHOLDER_REFRESH_TOKEN`] and an RFC 3339 `expiry` a year ahead
     ///   (agy refreshes only once `expiry` has passed; Q32).
+    /// - **Gemini CLI** `oauth_creds.json`: a JWT-shaped `access_token`,
+    ///   `refresh_token` [`PLACEHOLDER_REFRESH_TOKEN`], `token_type`
+    ///   `Bearer`, Gemini CLI's `scope` and an `expiry_date` (milliseconds) a
+    ///   year ahead (Gemini CLI refreshes five minutes before it; Q48). No
+    ///   `id_token`: it would carry the account's identity.
     pub fn native_login(&self, now: DateTime<Utc>) -> Value {
         self.native_login_expiring(now, PLACEHOLDER_LIFETIME)
     }
@@ -575,12 +752,22 @@ impl PlaceholderDescriptor {
                     "expiry": expires.to_rfc3339_opts(SecondsFormat::Secs, true),
                 }
             }),
+            Self::GeminiGoogle {} => json!({
+                "access_token": jwt_until(now, expires, json!({})),
+                "refresh_token": PLACEHOLDER_REFRESH_TOKEN,
+                "scope": crate::google_login::GEMINI_OAUTH_SCOPES,
+                "token_type": "Bearer",
+                "expiry_date": expires.timestamp_millis(),
+            }),
             Self::OpencodeKey { .. } => {
                 self.opencode_auth_content_expiring(now, lifetime).unwrap_or(Value::Null)
             }
             // Amp runs with the placeholder in `AMP_API_KEY`; no login file
             // is written for it.
             Self::Amp { .. } => json!({}),
+            // Goose, Qwen Code and Copilot run with a placeholder key in the
+            // environment; no login file is written.
+            Self::GooseKey { .. } | Self::QwenKey { .. } | Self::Copilot {} => json!({}),
             Self::ClaudeAiOauth {
                 scopes,
                 subscription_type,
@@ -601,6 +788,34 @@ impl PlaceholderDescriptor {
                 json!({ "claudeAiOauth": oauth })
             }
         }
+    }
+
+    /// The proxy's answer, at `now`, to a Google login's token-info lookup
+    /// of `access_token`, a placeholder access token of this placeholder
+    /// (`POST https://oauth2.googleapis.com/tokeninfo`, which Gemini CLI's
+    /// client library sends once at start to check its stored login;
+    /// decision Q48): the agent's client id as `azp` and `aud`, its scopes,
+    /// and `expires_in`, the seconds left before the placeholder's `exp`.
+    /// It names no user. `None` when this is not a Google login's
+    /// placeholder, or `access_token` is not a placeholder token.
+    pub fn token_info(&self, access_token: &str, now: DateTime<Utc>) -> Option<Value> {
+        if !self.is_google_login() || !is_placeholder_token(access_token) {
+            return None;
+        }
+        let agent = self.agent();
+        let expires_in = jwt_exp(access_token).map_or(0, |exp| (exp - now).num_seconds().max(0));
+        let scope = match self {
+            Self::GeminiGoogle {} => crate::google_login::GEMINI_OAUTH_SCOPES,
+            _ => "https://www.googleapis.com/auth/cloud-platform",
+        };
+        let client_id = crate::google_login::default_client_id(agent);
+        Some(json!({
+            "azp": client_id,
+            "aud": client_id,
+            "scope": scope,
+            "expires_in": expires_in,
+            "access_type": "offline",
+        }))
     }
 
     /// The proxy's answer, at `now`, to the agent's refresh grant carrying
@@ -760,6 +975,15 @@ pub fn is_placeholder_login(agent: AgentSoftware, payload: &Value) -> bool {
         AgentSoftware::AntiGravity => {
             is_placeholder(payload.get("token").and_then(|token| token.get("refresh_token")))
         }
+        // Gemini CLI's `oauth_creds.json`, or a stored account holding it.
+        AgentSoftware::Gemini => {
+            is_placeholder(payload.get("refresh_token"))
+                || is_placeholder(
+                    payload
+                        .get(crate::google_login::GEMINI_OAUTH_CREDS_KEY)
+                        .and_then(|creds| creds.get("refresh_token")),
+                )
+        }
         // OpenCode's `auth.json`: any entry whose refresh token or key is the
         // placeholder.
         AgentSoftware::Opencode => payload.as_object().is_some_and(|entries| {
@@ -772,6 +996,21 @@ pub fn is_placeholder_login(agent: AgentSoftware, payload: &Value) -> bool {
         AgentSoftware::Amp => payload
             .as_object()
             .is_some_and(|entries| entries.values().any(|value| is_placeholder(Some(value)))),
+        // A Goose, Qwen Code or Copilot account holding a placeholder key (G9).
+        // A Goose key, or one of Goose's `tokens.json` (decision Q57).
+        AgentSoftware::Goose => {
+            crate::endpoint_keys::goose_key(payload)
+                .is_some_and(|key| is_placeholder(Some(&Value::String(key.key))))
+                || is_placeholder(payload.get("refresh_token"))
+        }
+        AgentSoftware::Qwen => crate::provider_headers::qwen_credential_info(payload)
+            .is_some_and(|info| is_placeholder(Some(&Value::String(info.token)))),
+        AgentSoftware::Copilot => {
+            crate::copilot_login::stored_token(payload).is_some_and(|token| {
+                is_placeholder(Some(&Value::String(token.clone())))
+                    || token.starts_with(crate::copilot_login::PLACEHOLDER_TOKEN_PREFIX)
+            })
+        }
         // Claude Code's `.credentials.json` (or a stored account).
         AgentSoftware::Claude => {
             is_placeholder(payload.get("claudeAiOauth").and_then(|oauth| oauth.get("refreshToken")))
@@ -834,6 +1073,88 @@ mod tests {
         assert!(
             crate::google_login::GoogleLogin::of(AgentSoftware::AntiGravity, &login)
                 .is_some_and(|login| login.is_ok())
+        );
+    }
+
+    /// Decision Q48: Gemini CLI's placeholder is its `oauth_creds.json` with
+    /// the placeholder refresh token, a placeholder access token, Gemini
+    /// CLI's scopes and an `expiry_date` (milliseconds) a year ahead; it
+    /// carries no `id_token` (no identity) and refreshes at
+    /// `oauth2.googleapis.com`, which the relay forwards with the identity
+    /// host for this session only.
+    #[test]
+    fn gemini_placeholder_is_an_oauth_creds_file_a_year_from_expiry() {
+        let descriptor = PlaceholderDescriptor::gemini_google();
+        assert_eq!(
+            serde_json::to_value(&descriptor).expect("json"),
+            json!({"shape": "gemini-google"})
+        );
+        assert_eq!(
+            serde_json::from_value::<PlaceholderDescriptor>(json!({"shape": "gemini-google"}))
+                .expect("parse"),
+            descriptor
+        );
+        assert!(
+            serde_json::from_value::<PlaceholderDescriptor>(
+                json!({"shape": "gemini-google", "refresh_token": "x"})
+            )
+            .is_err(),
+            "no field is accepted from the proxy"
+        );
+        descriptor.validate_for(AgentSoftware::Gemini).expect("valid for gemini");
+        assert!(descriptor.validate_for(AgentSoftware::AntiGravity).is_err());
+        assert!(PlaceholderDescriptor::agy_google().validate_for(AgentSoftware::Gemini).is_err());
+        assert!(descriptor.is_google_login());
+        assert_eq!(
+            PlaceholderDescriptor::google_login(AgentSoftware::Gemini),
+            Some(descriptor.clone())
+        );
+        assert_eq!(descriptor.auth_host(), Some("oauth2.googleapis.com"));
+        assert_eq!(
+            descriptor.proxy_hosts(),
+            vec!["oauth2.googleapis.com", "www.googleapis.com"]
+        );
+        assert_eq!(descriptor.native_login_file(), "oauth_creds.json");
+        assert!(descriptor.opencode_auth_content_expiring(now(), PLACEHOLDER_LIFETIME).is_none());
+        let login = descriptor.native_login(now());
+        assert_eq!(login["refresh_token"], PLACEHOLDER_REFRESH_TOKEN);
+        assert_eq!(login["token_type"], "Bearer");
+        assert_eq!(login["scope"], crate::google_login::GEMINI_OAUTH_SCOPES);
+        assert_eq!(
+            login["expiry_date"],
+            (now() + chrono::Duration::days(365)).timestamp_millis()
+        );
+        assert!(login.get("id_token").is_none());
+        assert!(is_placeholder_token(
+            login["access_token"].as_str().expect("access")
+        ));
+        assert!(is_placeholder_login(AgentSoftware::Gemini, &login));
+        assert!(is_placeholder_login(
+            AgentSoftware::Gemini,
+            &json!({ "oauth_creds.json": login.clone() })
+        ));
+        assert!(!is_placeholder_login(
+            AgentSoftware::Gemini,
+            &json!({ "refresh_token": "fake-real-refresh" })
+        ));
+        // A short lifetime (the test seam) makes Gemini CLI refresh at once.
+        let expiring = descriptor.native_login_expiring(now(), Duration::from_secs(1));
+        assert_eq!(expiring["expiry_date"], now().timestamp_millis() + 1000);
+
+        // The token-info answer: only for a placeholder access token, with
+        // Gemini CLI's client and scopes and the placeholder's lifetime left.
+        let access = login["access_token"].as_str().expect("access");
+        let info = descriptor
+            .token_info(access, now() + chrono::Duration::days(1))
+            .expect("token info");
+        assert_eq!(info["aud"], crate::google_login::GEMINI_CLIENT_ID);
+        assert_eq!(info["scope"], crate::google_login::GEMINI_OAUTH_SCOPES);
+        assert_eq!(info["expires_in"], 364 * 24 * 60 * 60);
+        assert!(info.get("email").is_none(), "it names no user");
+        assert!(descriptor.token_info("fake-real-access-token", now()).is_none());
+        assert!(
+            PlaceholderDescriptor::Amp { oauth: true }.token_info(access, now()).is_none(),
+            "only a Google login's placeholder has a token-info answer"
         );
     }
 
@@ -1248,5 +1569,109 @@ mod tests {
                 .as_array()
                 .is_some_and(|scopes| scopes.contains(&json!("user:inference")))
         );
+    }
+
+    /// G9 (decisions Q53-Q55): the Goose, Qwen Code and Copilot descriptors
+    /// name the host their key is presented on, carry no login file, and are
+    /// checked before the device uses them.
+    #[test]
+    fn endpoint_key_descriptors_name_their_host_and_are_checked() {
+        let goose: PlaceholderDescriptor = serde_json::from_value(
+            json!({ "shape": "goose-key", "provider": "openrouter", "model": "anthropic/claude-sonnet-4.5" }),
+        )
+        .expect("goose");
+        assert!(goose.validate_for(AgentSoftware::Goose).is_ok());
+        assert!(goose.validate_for(AgentSoftware::Qwen).is_err());
+        assert_eq!(goose.proxy_hosts(), vec!["openrouter.ai"]);
+        assert_eq!(goose.auth_host(), None);
+        let qwen = PlaceholderDescriptor::QwenKey {
+            base_url: "https://coding-intl.dashscope.aliyuncs.com/v1".into(),
+            model: None,
+        };
+        assert!(qwen.validate_for(AgentSoftware::Qwen).is_ok());
+        assert_eq!(
+            qwen.proxy_hosts(),
+            vec!["coding-intl.dashscope.aliyuncs.com"]
+        );
+        assert_eq!(
+            serde_json::to_value(&qwen).expect("json"),
+            json!({ "shape": "qwen-key", "base_url": "https://coding-intl.dashscope.aliyuncs.com/v1" })
+        );
+        let copilot = PlaceholderDescriptor::Copilot {};
+        assert!(copilot.validate_for(AgentSoftware::Copilot).is_ok());
+        assert_eq!(copilot.proxy_hosts(), vec!["api.githubcopilot.com"]);
+        assert_eq!(
+            serde_json::to_value(&copilot).expect("json"),
+            json!({ "shape": "copilot" })
+        );
+        for descriptor in [&goose, &qwen, &copilot] {
+            assert_eq!(descriptor.native_login(now()), json!({}));
+            assert!(
+                descriptor.opencode_auth_content_expiring(now(), PLACEHOLDER_LIFETIME).is_none()
+            );
+        }
+        for bad in [
+            json!({ "shape": "goose-key", "provider": "databricks" }),
+            json!({ "shape": "goose-key", "provider": "openai", "model": "gpt 5" }),
+            json!({ "shape": "qwen-key", "base_url": "https://example.com/v1" }),
+            // Only the canonical spelling travels.
+            json!({ "shape": "qwen-key", "base_url": "https://api.openai.com/v1/" }),
+        ] {
+            let parsed: PlaceholderDescriptor = serde_json::from_value(bad.clone()).expect("parse");
+            assert!(parsed.validate_for(parsed.agent()).is_err(), "{bad}");
+        }
+        // A placeholder key is never imported.
+        assert!(is_placeholder_login(
+            AgentSoftware::Goose,
+            &json!({ "GOOSE_PROVIDER": "openai", "OPENAI_API_KEY": PLACEHOLDER_REFRESH_TOKEN })
+        ));
+        assert!(is_placeholder_login(
+            AgentSoftware::Qwen,
+            &json!({ "OPENAI_API_KEY": PLACEHOLDER_REFRESH_TOKEN })
+        ));
+        assert!(is_placeholder_login(
+            AgentSoftware::Copilot,
+            &json!({ "COPILOT_GITHUB_TOKEN": crate::copilot_login::PLACEHOLDER_TOKEN })
+        ));
+        assert!(!is_placeholder_login(
+            AgentSoftware::Qwen,
+            &json!({ "OPENAI_API_KEY": "fake-real-key" })
+        ));
+    }
+
+    /// Decision Q57: a held ChatGPT or grok login serves Goose with a placeholder
+    /// `tokens.json` of Goose's own provider.
+    #[test]
+    fn goose_placeholder_tokens_name_the_provider_and_carry_no_secret() {
+        let chatgpt = PlaceholderDescriptor::CodexChatgpt {
+            account_id: Some("acct-1".into()),
+            plan_type: Some("plus".into()),
+        };
+        assert!(chatgpt.validate_for(AgentSoftware::Goose).is_ok());
+        let (provider, tokens) = chatgpt
+            .goose_tokens_expiring(now(), PLACEHOLDER_LIFETIME)
+            .expect("goose tokens");
+        assert_eq!(provider, "chatgpt_codex");
+        assert_eq!(tokens["refresh_token"], PLACEHOLDER_REFRESH_TOKEN);
+        assert_eq!(tokens["account_id"], "acct-1");
+        assert!(is_placeholder_token(
+            tokens["access_token"].as_str().expect("access")
+        ));
+        assert!(is_placeholder_login(AgentSoftware::Goose, &tokens));
+        let grok = PlaceholderDescriptor::GrokOidc {
+            issuer: GROK_ISSUER.into(),
+            client_id: "client".into(),
+        };
+        let (provider, tokens) =
+            grok.goose_tokens_expiring(now(), Duration::from_secs(1)).expect("goose tokens");
+        assert_eq!(provider, "xai_oauth");
+        assert!(tokens.get("account_id").is_none());
+        assert_eq!(tokens["expires_at"], "2026-10-22T09:00:01Z");
+        assert!(
+            PlaceholderDescriptor::agy_google()
+                .goose_tokens_expiring(now(), PLACEHOLDER_LIFETIME)
+                .is_none()
+        );
+        assert!(PlaceholderDescriptor::agy_google().validate_for(AgentSoftware::Goose).is_err());
     }
 }

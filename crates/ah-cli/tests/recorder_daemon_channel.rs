@@ -122,7 +122,7 @@ impl Fixture {
     /// A watchdog bounds its life so a failed cell cannot leak it.
     fn write_fake_agent(&self) {
         let path = self.bin.join("claude");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &path,
             format!(
                 "#!/bin/sh\n\
@@ -141,9 +141,6 @@ impl Fixture {
             ),
         )
         .expect("write the fake agent");
-        let mut perms = std::fs::metadata(&path).expect("stat fake agent").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod fake agent");
     }
 
     /// An `ah` invocation bound to this fixture's daemon and nothing else.
@@ -820,7 +817,7 @@ time.sleep(8)
     )
     .expect("write the hijack script");
     let attacker = fixture.bin.join("claude-attacker");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &attacker,
         format!(
             "#!/bin/sh\n\
@@ -835,9 +832,6 @@ time.sleep(8)
         ),
     )
     .expect("write the attacker agent");
-    let mut perms = std::fs::metadata(&attacker).expect("stat attacker").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&attacker, perms).expect("chmod attacker");
 
     let status = fixture
         .launch(&["--detach"])

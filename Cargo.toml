@@ -121,6 +121,8 @@ members = [
   "crates/ah-domain-types",
   # Egress broker — agent-requests-a-domain ask→approve→grant (Egress-Broker spec)
   "crates/ah-egress-broker",
+  # Authenticated endpoints — per-session protocol-aware brokers (SDS10)
+  "crates/ah-endpoint-broker",
   "crates/ah-enroll-config",
   # Tier-3 macOS EndpointSecurity AUTH_EXEC observer (SBI macOS SIP-off M3)
   "crates/ah-es-observer",
@@ -152,6 +154,8 @@ members = [
   "crates/ah-hang-diag-fixtures",
   "crates/ah-harness-containers",
   "crates/ah-harness-vm",
+  # History adapters for communication tools (Sensitive Data Sources SDS9)
+  "crates/ah-history-adapters",
   "crates/ah-hosted-catalog",
   "crates/ah-identity-provider",
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
@@ -282,6 +286,9 @@ members = [
   # Screen Activity Archive layer 1: change detection and pixel-only window
   # detection through GuiAssert's vision verbs (specs/Screen-Activity-Archive.md).
   "crates/ah-screen-activity",
+  # SDS14: capture-cost benchmark of the three screen-activity pipelines
+  # (`just bench-screen-capture`, specs/Screen-Activity-Archive.md).
+  "crates/ah-screen-capture-bench",
   "crates/ah-semantic-index",
   "crates/ah-server",
   "crates/ah-session-supervision",
@@ -506,6 +513,7 @@ ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-device-id = { path = "./crates/ah-device-id" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-egress-broker = { path = "./crates/ah-egress-broker" }
+ah-endpoint-broker = { path = "./crates/ah-endpoint-broker" }
 ah-enroll-config = { path = "./crates/ah-enroll-config" }
 ah-es-observer = { path = "./crates/ah-es-observer" }
 ah-execution-profiles = { path = "./crates/ah-execution-profiles" }
@@ -526,6 +534,7 @@ ah-hang-diag = { path = "./crates/ah-hang-diag" }
 ah-hang-diag-fixtures = { path = "./crates/ah-hang-diag-fixtures" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
+ah-history-adapters = { path = "./crates/ah-history-adapters" }
 ah-hosted-catalog = { path = "./crates/ah-hosted-catalog" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
@@ -583,6 +592,7 @@ ah-scenario-format = { path = "./crates/ah-scenario-format" }
 ah-scheduled-tasks-parser = { path = "./crates/ah-scheduled-tasks-parser" }
 ah-scheduled-tasks-runtime = { path = "./crates/ah-scheduled-tasks-runtime" }
 ah-scheduled-tasks-tools = { path = "./crates/ah-scheduled-tasks-tools" }
+ah-screen-activity = { path = "./crates/ah-screen-activity" }
 ah-semantic-index = { path = "./crates/ah-semantic-index" }
 ah-server = { path = "./crates/ah-server" }
 ah-snapshot-service = { path = "./crates/ah-snapshot-service" }

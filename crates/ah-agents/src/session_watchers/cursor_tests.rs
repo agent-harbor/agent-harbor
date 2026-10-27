@@ -173,6 +173,7 @@ fn write_conversation(chats: &Path) -> PathBuf {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_cli_store_converts_to_a_paired_conversation_with_every_record_accounted()
 -> anyhow::Result<()> {
     let log = TestLog::new("cli-store-conversation")?;
@@ -321,6 +322,7 @@ async fn a_cli_store_converts_to_a_paired_conversation_with_every_record_account
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_live_store_emits_each_message_once_across_checkpoints_and_compaction()
 -> anyhow::Result<()> {
     let log = TestLog::new("live-store")?;
@@ -419,6 +421,7 @@ async fn a_live_store_emits_each_message_once_across_checkpoints_and_compaction(
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn ide_composers_convert_from_bubbles_and_agent_state() -> anyhow::Result<()> {
     let log = TestLog::new("ide-composer")?;
     let dir = tempfile::tempdir()?;
@@ -484,6 +487,7 @@ async fn ide_composers_convert_from_bubbles_and_agent_state() -> anyhow::Result<
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn an_agent_transcript_converts_line_by_line_and_counts_bad_lines() -> anyhow::Result<()> {
     let log = TestLog::new("agent-transcript")?;
     let dir = tempfile::tempdir()?;
@@ -531,6 +535,7 @@ async fn an_agent_transcript_converts_line_by_line_and_counts_bad_lines() -> any
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn records_a_store_lost_are_unknown_without_a_reason() {
     for kind in ["missing_blob", "undecodable_blob", "missing_bubble"] {
         let record = json!({"type": kind, "blob_id": "00"});
@@ -559,6 +564,7 @@ fn records_a_store_lost_are_unknown_without_a_reason() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn cursor_paths_name_their_conversation_by_the_path_rule() {
     use crate::session_identity::path_session_id;
     let store = Path::new("/h/.cursor/chats/0123456789abcdef0123456789abcdef/conv-1/store.db");

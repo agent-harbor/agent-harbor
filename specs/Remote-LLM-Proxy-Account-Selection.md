@@ -14,7 +14,8 @@ _Serves:_ [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-c
 
 _Implementation status:_ ✓ proxy-side selection, durable session affinity,
 the portable policy and its enforcement, runtime switching and wait-out in
-`serve-remote`, and the device side of `ah agent start` (decisions Q33-Q38).
+`serve-remote`, and the device side of `ah agent start` (decisions Q33-Q38),
+and the roll-over past every limited account (Q94).
 🚧 Device-side recording is limited to launches that open their own capture
 session (a recorded launch joins the recorder's session and records no
 account on the device; the proxy's own affinity record still holds).
@@ -39,9 +40,34 @@ The `201` answer names the bound `account` (always set now) and its
 `selection_reason`: `named`, `session_affinity`, `associated_account`,
 `only_account`, `policy` or `load_fallback`. The body limit is 64 KiB.
 
+🚧 Proposed, with the reserve and admission stages of step 4 below: the request gains the optional
+`model` (a model id), `launch_class` (`interactive`, the default, or a scheduled or automated
+class), `deferral_age_ms` and `burn_hint` (`burn_p90`, `total_p90`, `model_version`), and the
+answer may add `selection_warning` and `selection_model`. The request type rejects unknown fields
+today, so a device sends them only to a proxy host that advertises them. A non-interactive
+opening that nothing admits is answered `409 remote_proxy_admission_deferred` with
+`retry_after_ms` and `cause`. The whole design is in
+[Credentials-Management.md § Placement](Credentials-Management.md#mas-placement).
+
+🚧 Proposed, with the entitlement gate of `MAS-AREQ6`: the request may also carry `entitlement_aware`
+(a boolean), and the host advertises the capability `entitlement` next to the fields above. The answer
+may add `selection_excluded` (a list of `{account, reason}`, reasons from the fixed vocabulary of
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)); an
+opening that no entitled account can serve is answered `409 remote_proxy_entitlement_unsatisfied`
+only to an `entitlement_aware` device. An older device is never stranded by an unreadable label (an interactive opening with only unknown candidates binds the best last-known one with a `selection_warning`) and receives `remote_proxy_no_account` with
+the explanation only when nothing but known-not-entitled accounts remain. A host that does not advertise the capability does not gate.
+
 ## Which account a session gets
 
 Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
+
+> ☐ **Proposed** (2026-10-26, Q86 of
+> [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#selection-and-limits-per-account-q86)):
+> when an account has credentials on several devices, the limit book also
+> reads the merged limits of the other devices (the custodian's sync writes
+> them for the proxy), live load counts the sessions every device reports for
+> the account, and switching and wait-out never treat another credential of
+> the same account as an alternate. Affinity stays to the account.
 
 In order; the first that applies wins:
 
@@ -73,10 +99,42 @@ In order; the first that applies wins:
      proxy host's `[credentials] default-accounts` entry for the agent (a
      preference, never a pin), then the rest;
    - the reason is `only_account` when one candidate is left, else `policy`.
+   - 🚧 Proposed: the proxy host also applies the model-access map and reserve plan of
+     [Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning)
+     (`MAS-AREQ1`) here, through the same planner library; it changes new bindings only, and the
+     opening request may carry a `model` hint for it. Step 5 ignores holds.
+   - 🚧 Proposed: before every stage below, an entitlement gate (`MAS-AREQ6`) removes the candidates whose
+     current plan does not grant the agent or the requested `model`, or whose entitlement is unknown
+     for a need that requires a known one, reading the proxy host's own custody store and limit book
+     (never a device's claim). Named, affinity and hint bindings (steps 1 to 3) are explained, not
+     gated. An interactive opening is never stranded: the device runs the confirm-or-name escalation
+     of [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement),
+     and a named account then binds at step 1 with a `selection_warning`.
+   - 🚧 Proposed: before the score, a 5-hour admission stage keeps the candidates that fit their
+     account's remaining 5-hour capacity (`MAS-AREQ2`,
+     [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission)).
+     The opening request may also carry `launch_class`, `deferral_age_ms` and `burn_hint`; an
+     interactive opening is never refused (an override carries a `selection_warning`), and an
+     opening of another class that nothing admits is answered `409 remote_proxy_admission_deferred`
+     with `retry_after_ms`. The request type rejects unknown fields today, so a device sends the
+     added fields (`model`, `launch_class`, `deferral_age_ms`, `burn_hint`) only to a proxy host
+     that advertises them, and only a device that sends a non-interactive `launch_class` can
+     receive the `409`; a repeated opening of one AH session id is answered by step 2 and adds no
+     load. Named, affinity and hint bindings (steps 1 to 3) skip admission but count as
+     load, and step 5 keeps its reason.
 5. **Load fallback.** When every permitted candidate is at the cap, backed
    off or limited, the least-loaded permitted active account is bound
    (ties: preference tier, then name), reason `load_fallback`. Load never
    refuses a session, as locally (`PolicyFallbackMostRecentlyUsed`).
+
+🚧 Proposed, pending operator: banked reset credits (Codex) add no step to this order. A reset-backed
+depleted account is supply for the planner and a candidate only after a claim completed
+([Credentials-Management.md § Banked reset credits](Credentials-Management.md#mas-reset-credits)). A claim
+is never traffic of a capture session (the capture allow-list refuses the reset-credit endpoints,
+[LLM-Request-Capture.md](LLM-Request-Capture.md)); it is a call of the account's **claim owner** (the
+planner owner), so a proxy host that holds the credential of an account whose claim owner is elsewhere
+only proposes a claim and never calls the consume endpoint (`MAS-INV24`, gap G1 double-claim race). The
+host's usage reads are passive: they never send the reserve header (`MAS-INV22`).
 
 An account chosen by steps 2-5 whose credential cannot be presented
 (a rotating login this host does not hold, an unsupported payload) is set
@@ -193,8 +251,8 @@ reset). It then decides with `decide_rate_limit_action`:
   the hold limit is `client_hold_limit(agent)`;
 - a permitted alternate is the scored selection of
   [§ Which account a session gets](#which-account-a-session-gets) step 4,
-  under the session's policy, without the current account and the limited
-  ones; a named session has none;
+  under the session's policy, without the accounts this request was already
+  sent on and without the limited ones; a named session has none;
 - **wait out, hold:** the request is held for $\Delta t$ and replayed on the
   same account (`waiting_for_limit_reset`, then `limit_wait_completed`);
   at most the hold limit in total per request;
@@ -207,13 +265,59 @@ reset). It then decides with `decide_rate_limit_action`:
   from its next request;
 - a fault to a request sent on the account the session has since left (another
   connection switched it) is replayed at once on the session's current
-  account, when that one is not limited, instead of switching again;
+  account, when that one is not limited and this request has not been sent
+  on it, instead of switching again;
 - anything else (`FailClosed`, an overload, a request error) is passed on.
 
-At most four replays per request. A `401` to a login the proxy refreshes
-(held, Google) keeps Q21: the login is refreshed and the `401` passed on.
-Only the account-bound headers change on a replay; the body is the one the
-agent sent. Requests already streaming a response are never replayed.
+**Roll-over bound (decision Q94).** The roll-over continues while an account
+the session may use (its policy, the affinity rules, and for a named session
+only the named account) is neither limited nor already tried by this
+request; it is not cut off at a fixed count. The rules, for every agent and
+provider that goes through the replay:
+
+- **Known-limited accounts cost nothing.** An account the limit book holds as
+  limited is never an alternate, so no upstream request is sent on it. When
+  the session's own account is held as limited and the decision rule would
+  switch away from it (its reset is beyond the wait-out threshold), the
+  session is switched to a permitted alternate _before_ the request is sent
+  (`account_switched` with reason `known_limited`); a near reset is still
+  waited out on it, and with no alternate the account's own answer decides.
+- **One attempt per account per request.** Each account a fault came from is
+  noted in the request's replay history and excluded from its alternates; the
+  one replay on the same account is a wait-out hold, after its reset.
+- **Safety bound.** The upstream attempts of one request are at most one per
+  account it tried plus four holds (`replay_bound`, `MAX_HOLDS_PER_REQUEST`);
+  a request on one account is held at most four times, as before Q94. The
+  accounts tried never exceed those the session may use, so the bound grows
+  with them.
+- **Marks are shared.** An account is marked limited at its fault, before the
+  decision, so every concurrent request of every session skips it from then
+  on, however this request ends.
+- **The last `429`.** A `429` reaches the agent only when no permitted account
+  is left untried and unlimited (or a wait-out cannot hold, as above). When
+  every account the session may use is limited, it names the earliest reset
+  among them — the soonest the agent's retry can be served — not the reset
+  of the account that answered last, everywhere the agent reads a reset:
+  - `Retry-After`, always: the delay rounded up to whole seconds, at least
+    one; `retry-after-ms` too when the answer carries it (the SDKs read it
+    first);
+  - `anthropic-ratelimit-unified-reset` (Unix seconds), when present: the
+    reset Claude Code shows on a usage limit (it reads that header with
+    `-representative-claim`; Claude Code 2.1.300);
+  - in OpenAI's `usage_limit_reached` error body, `resets_at` (Unix seconds,
+    what Codex shows) and `resets_in_seconds`, each when present.
+
+  Nothing the provider did not send is added. The per-window headers
+  (`anthropic-ratelimit-unified-<window>-*`, `x-codex-*`) still describe the
+  windows of the account that answered last. A named session's `429` is the
+  provider's own, unchanged.
+
+A `401` to a login the proxy refreshes (held, Google) keeps Q21: the login is
+refreshed and the `401` passed on. Only the account-bound headers change on a
+replay; the body is the one the agent sent. Only a `401`, `403` or `429` is
+replayed, and only after its whole body (at most 64 KiB) has been read and
+before any byte of it is passed on; a response already streaming to the agent
+is never replayed.
 
 ## Telemetry and health
 
@@ -279,6 +383,38 @@ against the real `serve-remote` binary and simulated providers:
   and its affinity record on the alternate, and a named session never
   switched.
 - `a_session_without_policy_uses_scored_selection`.
+- Decision Q94, with Claude-shaped limits (`anthropic-ratelimit-unified-*`
+  headers naming a rejected window and its reset) unless noted; the
+  simulated provider counts each account's attempts:
+  - `a_request_rolls_over_past_more_than_four_limited_accounts`: six limited
+    accounts ranked before the free one; the request is served by the free
+    one, each account receiving one attempt; the session's next request and a
+    new session go straight to it.
+  - `known_limited_accounts_are_skipped_and_new_limits_roll_over`: three
+    accounts limited by an earlier request get no attempt; five newly limited
+    ones get one each; the free one serves.
+  - `every_account_limited_passes_one_429_with_the_earliest_reset`: six
+    limited accounts, one attempt each, one `429` whose `Retry-After` and
+    `anthropic-ratelimit-unified-reset` both name the earliest reset (the
+    first account's), not the last account's.
+  - `openai_limits_roll_over_the_same_way`: Codex accounts with OpenAI API
+    keys and OpenAI's `usage_limit_reached` body roll over five limited
+    accounts to the free one; once it is limited too (resetting latest), the
+    agent gets one `429` naming the earliest reset (the first account's) in
+    its `Retry-After` and its body's `resets_in_seconds`, with no attempt on
+    the known-limited accounts.
+  - `concurrent_requests_do_not_hammer_limited_accounts`: three sessions'
+    requests roll over the same six limited accounts at once, each served by
+    the free one with at most one attempt per account per request; afterwards
+    their requests, and a session bound to a limited account through its
+    hint (switched before sending, `known_limited`), cost the limited
+    accounts no attempt.
+
+These are the observables FC10's limit-handling verification relies on: with
+N accounts of which N−1 are limited, a request reaches the free one whatever
+N is; with all N limited, the agent gets one `429` that names the earliest
+reset: for Claude Code the `anthropic-ratelimit-unified-reset` it shows (and
+the `Retry-After`), for Codex the body's `resets_at`.
 
 End to end, `e2e_remote_proxy_serves_a_governed_session_within_its_policy`
 (`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`): `ah agent start` in a
@@ -291,7 +427,9 @@ Unit tests: `portable_policy_evaluates_like_the_local_resolver`
 (`ah_credentials::config`; the portable form is the same whatever accounts
 the device has, and its evaluation equals the local resolver's),
 `remote_policy.rs`, `remote/selection.rs` (choice order, tiers, fallback,
-limit book, settings), `remote/capture.rs`
+limit book, settings, the Q94 replay bound), `remote/injection.rs`
+(`the_last_429_names_the_earliest_reset_wherever_the_agent_reads_one`),
+`remote/capture.rs`
 (`bindings_are_durable_and_counted_as_live_load`), and on the device
 `test_remote_launch_policy_is_sent_whatever_accounts_the_device_has` and
 `capture_session_requests_carry_the_policy_and_the_affinity_hint`.
@@ -334,3 +472,19 @@ The index of every decision is in
 - **Q38. Telemetry in memory until AL17.** _Resolved:_ the limit headers the
   proxy sees feed an in-memory limit book and a limit back-off used by
   selection and the switcher; nothing is persisted or reported yet.
+- **Q94. A request rolls over every account it may use, once each.**
+  _Resolved (2026-10-26, FC8):_ the fixed limit of four replays per request
+  is replaced by the rule of
+  [§ Runtime switching and wait-out](#runtime-switching-and-wait-out),
+  "Roll-over bound": known-limited accounts are skipped without an upstream
+  request (the session's own one too, before sending, when the decision rule
+  would switch away from it), each account gets at most one attempt per
+  request besides a wait-out hold, the attempts stay within one per account
+  tried plus four holds, and when every permitted account is limited the
+  agent's `429` names the earliest reset (in `Retry-After` and in the reset
+  fields Claude Code and Codex show). Rationale: the four counted real upstream
+  attempts, so a fleet with five or more accounts limited at once passed a
+  `429` to the agent while a free account was left untried; a bound derived
+  from the accounts tried still prevents a loop (an account whose mark
+  expires mid-request cannot be tried twice), and the earliest reset is the
+  soonest the agent's retry can be served.

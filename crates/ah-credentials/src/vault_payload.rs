@@ -252,18 +252,24 @@ impl RegistryVaultPayload {
     /// provider rotates refresh tokens
     /// ([`CredentialKind::refresh_token_rotates`]).
     ///
+    /// It also covers the other single-holder logins of
+    /// [`crate::held::is_single_holder_login`] (an OpenCode ChatGPT or
+    /// SuperGrok entry, whose refresh token sits under `refresh`).
+    ///
     /// Syncing a rotating credential to a second machine is hazardous: when
     /// one copy refreshes, providers that enforce refresh-token reuse
-    /// detection invalidate the other. Callers use this to warn, and to keep
-    /// the automatic push reconcile from fanning such a credential out
-    /// without an opt-in. A Google login (agy, Gemini CLI) keeps one refresh
-    /// token valid across refreshes, so it is not rotating here unless its
-    /// account was recorded with an executor-scoped kind.
+    /// detection invalidate the other. Such a credential is therefore never
+    /// sealed for every device of a vault, nor materialized from one
+    /// (decisions Q50, Q59 and Q60 of `specs/Remote-LLM-Proxy.md`). A Google
+    /// login (agy, Gemini CLI) keeps one refresh token valid across
+    /// refreshes, so it is not rotating here unless its account was recorded
+    /// with an executor-scoped kind.
     pub fn is_rotating(&self) -> bool {
-        matches!(
+        crate::held::is_single_holder_login(
+            self.account.agent,
             self.account.credential_kind,
-            Some(CredentialKind::RotatingToken | CredentialKind::BrowserSession)
-        ) || CredentialKind::refresh_token_rotates(&self.account.agent, &self.credential)
+            &self.credential,
+        )
     }
 
     /// The registry [`Account`] a receiving device creates for this envelope.
@@ -487,6 +493,48 @@ mod tests {
         assert!(!rotating(
             AgentSoftware::Codex,
             json!({"api_key": "k", "refresh_token": ""})
+        ));
+        // The ChatGPT and SuperGrok families stored under OpenCode (Q39)
+        // keep the refresh token under `refresh`; OpenCode's static logins
+        // (a Zen key, the non-rotating Copilot token) are shareable.
+        assert!(rotating(
+            AgentSoftware::Opencode,
+            json!({"openai": {"type": "oauth", "refresh": "r", "access": "a", "expires": 1}})
+        ));
+        assert!(rotating(
+            AgentSoftware::Opencode,
+            json!({"xai": {"type": "oauth", "refresh": "r", "access": "a", "expires": 1}})
+        ));
+        assert!(!rotating(
+            AgentSoftware::Opencode,
+            json!({"opencode": {"type": "api", "key": "k"}})
+        ));
+        // OAuth logins OpenCode keeps that Agent Harbor does not serve
+        // (Claude Pro/Max through `anthropic`, GitLab): their rotation is not
+        // ruled out, so they are single-holder too, alone or beside a key.
+        assert!(rotating(
+            AgentSoftware::Opencode,
+            json!({"anthropic": {"type": "oauth", "refresh": "r", "access": "a", "expires": 1}})
+        ));
+        assert!(rotating(
+            AgentSoftware::Opencode,
+            json!({
+                "opencode": {"type": "api", "key": "k"},
+                "gitlab": {"type": "oauth", "refresh": "r", "access": "a", "expires": 1}
+            })
+        ));
+        assert!(!rotating(
+            AgentSoftware::Opencode,
+            json!({"anthropic": {"type": "oauth", "refresh": " ", "access": "a", "expires": 1}})
+        ));
+        assert!(!rotating(
+            AgentSoftware::Opencode,
+            json!({"github-copilot": {"type": "oauth", "refresh": "gho_t", "access": "gho_t", "expires": 0}})
+        ));
+        // Goose's `tokens.json` login (Q57) keeps it under `refresh_token`.
+        assert!(rotating(
+            AgentSoftware::Goose,
+            json!({"access_token": "a", "refresh_token": "r", "expires_at": "2026-01-01T00:00:00Z"})
         ));
     }
 

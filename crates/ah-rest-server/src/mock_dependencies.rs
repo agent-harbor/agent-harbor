@@ -335,6 +335,7 @@ impl MockServerDependencies {
             ahr_event_writers: None,
             tray_metrics: None,
             multi_server_tray: None,
+            servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
@@ -344,6 +345,7 @@ impl MockServerDependencies {
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
+            cache_warmth: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -2204,6 +2206,7 @@ impl RealAgentDependencies {
             ahr_event_writers: None,
             tray_metrics: None,
             multi_server_tray: None,
+            servers_catalog_observer: None,
             task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
             pdf_renderer: None,
             onboarding: None,
@@ -2213,6 +2216,7 @@ impl RealAgentDependencies {
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
+            cache_warmth: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

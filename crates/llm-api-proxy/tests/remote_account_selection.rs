@@ -820,3 +820,593 @@ async fn a_session_without_policy_uses_scored_selection() {
         "an agent without accounts is still remote_proxy_no_account (Q31)",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Roll-over past every limited account (decision Q94, FC8)
+// ---------------------------------------------------------------------------
+
+/// The fake OpenAI API key of the Codex account `account`.
+fn openai_key_of(account: &str) -> String {
+    format!("sk-proj-fake-{account}-account-key")
+}
+
+/// The provider a limited account's usage limit is shaped like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitShape {
+    /// Anthropic's unified subscription limit: `anthropic-ratelimit-unified-*`
+    /// headers naming the rejected 5-hour window and its reset (Unix
+    /// seconds), and a `Retry-After`
+    /// (<https://docs.anthropic.com/en/api/rate-limits#response-headers>).
+    Anthropic,
+    /// OpenAI's structured usage limit: a `usage_limit_reached` body with
+    /// `resets_in_seconds`.
+    OpenAi,
+}
+
+/// The simulated provider's limited accounts: key -> (shape, seconds from
+/// the answer to the reset). Every request presenting a listed key is
+/// answered with the usage limit; every other one with `200`.
+#[derive(Default)]
+struct RollScript {
+    limits: HashMap<String, (LimitShape, u64)>,
+}
+
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after the epoch")
+        .as_secs()
+}
+
+/// The key a request presented: `x-api-key`, else the bearer token.
+fn presented_key(request: &ObservedRequest) -> String {
+    let api_key = request.header_values("x-api-key").concat();
+    if !api_key.is_empty() {
+        return api_key;
+    }
+    request
+        .header_values("authorization")
+        .concat()
+        .trim_start_matches("Bearer ")
+        .to_string()
+}
+
+fn roll_responder(script: Arc<Mutex<RollScript>>) -> Responder {
+    Arc::new(move |request: &ObservedRequest| {
+        let key = presented_key(request);
+        let script = script.lock().expect("script");
+        let Some((shape, reset_in)) = script.limits.get(&key).copied() else {
+            return SimResponse::ok();
+        };
+        match shape {
+            LimitShape::Anthropic => {
+                let reset = (unix_now_secs() + reset_in).to_string();
+                SimResponse {
+                    status: 429,
+                    headers: vec![
+                        ("content-type".into(), "application/json".into()),
+                        ("retry-after".into(), reset_in.to_string()),
+                        ("anthropic-ratelimit-unified-status".into(), "rejected".into()),
+                        ("anthropic-ratelimit-unified-reset".into(), reset.clone()),
+                        (
+                            "anthropic-ratelimit-unified-representative-claim".into(),
+                            "five_hour".into(),
+                        ),
+                        ("anthropic-ratelimit-unified-5h-status".into(), "rejected".into()),
+                        ("anthropic-ratelimit-unified-5h-reset".into(), reset),
+                        ("anthropic-ratelimit-unified-5h-utilization".into(), "1.0".into()),
+                    ],
+                    body: r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#
+                        .into(),
+                }
+            }
+            LimitShape::OpenAi => SimResponse {
+                status: 429,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: serde_json::json!({
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "message": "The usage limit has been reached",
+                        "resets_in_seconds": reset_in,
+                    }
+                })
+                .to_string(),
+            },
+        }
+    })
+}
+
+/// The account a key belongs to (either provider's fake key shape).
+fn account_of_any(key: &str) -> String {
+    if let Some(rest) = key.strip_prefix("sk-proj-fake-") {
+        return rest.trim_end_matches("-account-key").to_string();
+    }
+    account_of(key)
+}
+
+/// The accounts the provider received requests for, in order, drained now.
+fn served_any(provider: &mut ProviderSim) -> Vec<String> {
+    provider
+        .drain()
+        .iter()
+        .map(|request| account_of_any(&presented_key(request)))
+        .collect()
+}
+
+/// How many requests each account received.
+fn attempts(served: &[String]) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for account in served {
+        *counts.entry(account.clone()).or_default() += 1;
+    }
+    counts
+}
+
+/// The header `name` of a response, as a number.
+fn numeric_header(response: &HttpResponse, name: &str) -> Option<u64> {
+    response
+        .head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(present, _)| present.trim().eq_ignore_ascii_case(name))
+        .and_then(|(_, value)| value.trim().parse().ok())
+}
+
+/// The `Retry-After` of a response, in seconds.
+fn retry_after(response: &HttpResponse) -> Option<u64> {
+    numeric_header(response, "retry-after")
+}
+
+/// A base-URL Chat Completions request through `auth`'s capture session.
+async fn call_openai(proxy: &ProxyProcess, ca_pem: &str, auth: &str) -> HttpResponse {
+    const BODY: &str = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#;
+    let request = format!(
+        "POST /p/api.openai.com/v1/chat/completions HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\ncontent-type: application/json\r\nProxy-Authorization: {auth}\r\nauthorization: Bearer {PLACEHOLDER}\r\ncontent-length: {}\r\n\r\n{BODY}",
+        BODY.len()
+    );
+    fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// A session of `agent` under a policy permitting `accounts`, preferring
+/// `preferred` in that order (so the limited accounts rank before the free
+/// one, deterministically).
+fn ranked_session(
+    id: &str,
+    agent: &str,
+    accounts: &[&str],
+    preferred: &[&str],
+    hint: Option<&str>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "ah_session_id": id, "agent": agent, "llm_policy": policy(None, accounts, preferred)
+    });
+    if let Some(hint) = hint {
+        body["associated_account"] = serde_json::json!(hint);
+    }
+    body
+}
+
+/// Decision Q94 (FC8): six Claude accounts that each answer a usage limit
+/// rank before the one free account. The request rolls over all of them —
+/// more than the four replays the proxy once stopped at — and is served by
+/// the free account; each account receives exactly one upstream attempt.
+/// The session's next request, and a new session, go to the free account
+/// with no attempt on a limited one (FC10's observable: with N accounts of
+/// which N-1 are limited, the request reaches the free one regardless of N).
+#[tokio::test]
+async fn a_request_rolls_over_past_more_than_four_limited_accounts() {
+    let mut log = TestLog::new("a_request_rolls_over_past_more_than_four_limited_accounts");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let limited = ["lim-1", "lim-2", "lim-3", "lim-4", "lim-5", "lim-6"];
+    let mut all: Vec<&str> = limited.to_vec();
+    all.push("zz-free");
+    let setup = setup_with(work.path(), &provider, &all, "").await;
+    for (index, name) in limited.iter().enumerate() {
+        script.lock().expect("script").limits.insert(
+            key_of(name),
+            (LimitShape::Anthropic, 7_200 + index as u64 * 60),
+        );
+    }
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let opened = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("roll-1", "claude", &all, &limited, None),
+    )
+    .await;
+    log.check(
+        opened.status == 201 && opened.account() == "lim-1",
+        format!(
+            "the session is bound to the first preferred account: {}",
+            opened.json
+        ),
+    );
+    let response = call(&proxy, &ca_pem, &opened.auth()).await;
+    let served = served_any(&mut provider);
+    log.line(format!("roll-over: {} via {served:?}", response.status));
+    log.check(
+        response.status == 200,
+        format!(
+            "the free account serves the request: {} {}",
+            response.status,
+            response.body_text()
+        ),
+    );
+    log.check(
+        served.last().map(String::as_str) == Some("zz-free") && served.len() == all.len(),
+        format!("every limited account was tried before the free one: {served:?}"),
+    );
+    log.check(
+        attempts(&served).values().all(|count| *count == 1),
+        format!("each account received at most one attempt: {served:?}"),
+    );
+    let events = events_of(&setup, &opened.id());
+    log.check(
+        events.matches("\"account_switched\"").count() == limited.len(),
+        "each roll-over step is logged as a switch",
+    );
+
+    // The session stays on the free account; a new session skips the
+    // limited ones without an upstream request.
+    log.check(
+        call(&proxy, &ca_pem, &opened.auth()).await.status == 200
+            && served_any(&mut provider) == vec!["zz-free".to_string()],
+        "the session's next request goes straight to the free account",
+    );
+    let fresh = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("roll-2", "claude", &all, &limited, None),
+    )
+    .await;
+    log.check(
+        fresh.account() == "zz-free",
+        format!("a new session is bound to the free account: {}", fresh.json),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &fresh.auth()).await.status == 200
+            && served_any(&mut provider) == vec!["zz-free".to_string()],
+        "a new session's request costs no limited account an attempt",
+    );
+}
+
+/// Decision Q94 (FC8): accounts the limit book already holds as limited are
+/// skipped without an upstream request, and do not use up the roll-over:
+/// three accounts limited by an earlier request plus five that answer a
+/// usage limit for the first time still leave the request to the free one.
+#[tokio::test]
+async fn known_limited_accounts_are_skipped_and_new_limits_roll_over() {
+    let mut log = TestLog::new("known_limited_accounts_are_skipped_and_new_limits_roll_over");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let known = ["known-1", "known-2", "known-3"];
+    let fresh = ["new-1", "new-2", "new-3", "new-4", "new-5"];
+    let mut all: Vec<&str> = known.iter().chain(fresh.iter()).copied().collect();
+    all.push("zz-free");
+    let setup = setup_with(work.path(), &provider, &all, "").await;
+    for name in known {
+        script
+            .lock()
+            .expect("script")
+            .limits
+            .insert(key_of(name), (LimitShape::Anthropic, 7_200));
+    }
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    // An earlier request meets the limits of the three known accounts.
+    let mut first_accounts: Vec<&str> = known.to_vec();
+    first_accounts.push("zz-free");
+    let earlier = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("mixed-earlier", "claude", &first_accounts, &known, None),
+    )
+    .await;
+    log.check(
+        call(&proxy, &ca_pem, &earlier.auth()).await.status == 200,
+        "the earlier request is served",
+    );
+    let served = served_any(&mut provider);
+    log.check(
+        served == vec!["known-1", "known-2", "known-3", "zz-free"],
+        format!("the earlier request marked the known accounts limited: {served:?}"),
+    );
+
+    // Five more accounts now answer a usage limit for the first time.
+    for name in fresh {
+        script
+            .lock()
+            .expect("script")
+            .limits
+            .insert(key_of(name), (LimitShape::Anthropic, 7_200));
+    }
+    let mut preferred: Vec<&str> = known.to_vec();
+    preferred.extend(fresh);
+    let session = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("mixed", "claude", &all, &preferred, None),
+    )
+    .await;
+    log.check(
+        session.account() == "new-1",
+        format!(
+            "selection skips the known limited accounts: {}",
+            session.json
+        ),
+    );
+    let response = call(&proxy, &ca_pem, &session.auth()).await;
+    let served = served_any(&mut provider);
+    log.line(format!("mixed: {} via {served:?}", response.status));
+    log.check(
+        response.status == 200,
+        format!("the free account serves the request: {}", response.status),
+    );
+    log.check(
+        served == vec!["new-1", "new-2", "new-3", "new-4", "new-5", "zz-free"],
+        format!("the known limited accounts got no attempt, each new one one: {served:?}"),
+    );
+}
+
+/// Decision Q94 (FC8): when every account is limited, each receives one
+/// attempt and exactly one `429` reaches the agent, whose `Retry-After` is
+/// the earliest reset among them (the soonest a retry can be served), not
+/// the reset of the account that answered last.
+#[tokio::test]
+async fn every_account_limited_passes_one_429_with_the_earliest_reset() {
+    let mut log = TestLog::new("every_account_limited_passes_one_429_with_the_earliest_reset");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let names = ["all-1", "all-2", "all-3", "all-4", "all-5", "all-6"];
+    let setup = setup_with(work.path(), &provider, &names, "").await;
+    // The first account tried resets soonest; the last one latest.
+    for (index, name) in names.iter().enumerate() {
+        script.lock().expect("script").limits.insert(
+            key_of(name),
+            (LimitShape::Anthropic, 3_600 * (index as u64 + 2)),
+        );
+    }
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let session = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("all", "claude", &names, &names, None),
+    )
+    .await;
+    let asked_at = unix_now_secs();
+    let response = call(&proxy, &ca_pem, &session.auth()).await;
+    let served = served_any(&mut provider);
+    let retry = retry_after(&response);
+    log.line(format!(
+        "all limited: {} retry-after {retry:?} via {served:?}",
+        response.status
+    ));
+    log.check(response.status == 429, "the limit reaches the agent");
+    log.check(
+        served.len() == names.len() && attempts(&served).values().all(|count| *count == 1),
+        format!("every account received exactly one attempt: {served:?}"),
+    );
+    log.check(
+        retry.is_some_and(|secs| (7_200 - 60..=7_200 + 5).contains(&secs)),
+        format!("the Retry-After names the earliest reset (about 7200 s): {retry:?}"),
+    );
+    // Claude Code shows this reset on a usage limit: it must agree.
+    let unified = numeric_header(&response, "anthropic-ratelimit-unified-reset");
+    log.check(
+        unified.is_some_and(|reset| (asked_at + 7_200..=asked_at + 7_200 + 5).contains(&reset)),
+        format!(
+            "anthropic-ratelimit-unified-reset names the earliest reset (about {}): {unified:?}",
+            asked_at + 7_200
+        ),
+    );
+}
+
+/// Decision Q94 for another provider: Codex accounts with OpenAI API keys
+/// whose usage limits arrive as OpenAI's structured `429` body roll over the
+/// same way — past five limited accounts to the free one, one attempt each —
+/// and with every account limited the agent gets one `429` naming the
+/// earliest reset.
+#[tokio::test]
+async fn openai_limits_roll_over_the_same_way() {
+    let mut log = TestLog::new("openai_limits_roll_over_the_same_way");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let limited = ["oa-1", "oa-2", "oa-3", "oa-4", "oa-5"];
+    let mut all: Vec<&str> = limited.to_vec();
+    all.push("oa-zz-free");
+    let mut setup = ProxySetup::bare(work.path()).with_provider(&provider);
+    setup.extra_args.extend([
+        "--route".to_string(),
+        provider.route_arg_for("api.openai.com"),
+    ]);
+    for name in &all {
+        setup
+            .add_account(
+                ah_credentials::AgentSoftware::Codex,
+                name,
+                serde_json::json!({ "OPENAI_API_KEY": openai_key_of(name) }),
+            )
+            .await;
+    }
+    for (index, name) in limited.iter().enumerate() {
+        script.lock().expect("script").limits.insert(
+            openai_key_of(name),
+            (LimitShape::OpenAi, 7_200 + index as u64 * 600),
+        );
+    }
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let session = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("oa-roll", "codex", &all, &limited, None),
+    )
+    .await;
+    log.check(
+        session.account() == "oa-1",
+        format!("bound to the first preferred account: {}", session.json),
+    );
+    let response = call_openai(&proxy, &ca_pem, &session.auth()).await;
+    let served = served_any(&mut provider);
+    log.line(format!(
+        "openai roll-over: {} via {served:?}",
+        response.status
+    ));
+    log.check(
+        response.status == 200,
+        format!(
+            "the free account serves the request: {} {}",
+            response.status,
+            response.body_text()
+        ),
+    );
+    log.check(
+        served == vec!["oa-1", "oa-2", "oa-3", "oa-4", "oa-5", "oa-zz-free"],
+        format!("each limited account tried once, then the free one: {served:?}"),
+    );
+
+    // Now the free account is limited too, and resets latest of all: the
+    // earliest reset is oa-1's (about 7200 s), not the last answer's.
+    script
+        .lock()
+        .expect("script")
+        .limits
+        .insert(openai_key_of("oa-zz-free"), (LimitShape::OpenAi, 9_000));
+    let response = call_openai(&proxy, &ca_pem, &session.auth()).await;
+    let served = served_any(&mut provider);
+    let retry = retry_after(&response);
+    log.line(format!(
+        "openai all limited: {} retry-after {retry:?} via {served:?}",
+        response.status
+    ));
+    log.check(response.status == 429, "the limit reaches the agent");
+    log.check(
+        served == vec!["oa-zz-free"],
+        format!("the other accounts are known limited and cost no attempt: {served:?}"),
+    );
+    log.check(
+        retry.is_some_and(|secs| (7_200 - 60..=7_200 + 5).contains(&secs)),
+        format!("the Retry-After names the earliest reset (about 7200 s): {retry:?}"),
+    );
+    // Codex shows the body's reset: it must agree too.
+    let resets_in = serde_json::from_str::<serde_json::Value>(&response.body_text())
+        .ok()
+        .and_then(|body| body["error"]["resets_in_seconds"].as_u64());
+    log.check(
+        resets_in.is_some_and(|secs| (7_200 - 60..=7_200 + 5).contains(&secs)),
+        format!("the body's resets_in_seconds names the earliest reset: {resets_in:?}"),
+    );
+}
+
+/// Decision Q94 under concurrency: three sessions' requests roll over the
+/// same six limited accounts at once; each is served by the free account and
+/// no account receives more than one attempt per request. Afterwards the
+/// marks keep every request off the limited accounts: the sessions' next
+/// requests, and a session bound to a limited account through its hint, are
+/// sent straight to the free account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_requests_do_not_hammer_limited_accounts() {
+    let mut log = TestLog::new("concurrent_requests_do_not_hammer_limited_accounts");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let limited = ["con-1", "con-2", "con-3", "con-4", "con-5", "con-6"];
+    let mut all: Vec<&str> = limited.to_vec();
+    all.push("zz-free");
+    let setup = setup_with(
+        work.path(),
+        &provider,
+        &all,
+        "[credentials.selection]\nmax-concurrent-per-account = 8\n",
+    )
+    .await;
+    for name in limited {
+        script
+            .lock()
+            .expect("script")
+            .limits
+            .insert(key_of(name), (LimitShape::Anthropic, 7_200));
+    }
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let mut sessions = Vec::new();
+    for index in 0..3 {
+        let session = open(
+            &proxy,
+            &ca_pem,
+            ranked_session(&format!("burst-{index}"), "claude", &all, &limited, None),
+        )
+        .await;
+        log.check(
+            session.account() == "con-1",
+            format!("bound to the first preferred account: {}", session.json),
+        );
+        sessions.push(session);
+    }
+    let auths: Vec<String> = sessions.iter().map(Opened::auth).collect();
+    let responses =
+        futures::future::join_all(auths.iter().map(|auth| call(&proxy, &ca_pem, auth))).await;
+    let served = served_any(&mut provider);
+    let counts = attempts(&served);
+    log.line(format!("burst: {counts:?}"));
+    log.check(
+        responses.iter().all(|response| response.status == 200),
+        "every concurrent request is served by the free account",
+    );
+    log.check(
+        counts.get("zz-free") == Some(&3),
+        format!("the free account served each request once: {counts:?}"),
+    );
+    log.check(
+        limited
+            .iter()
+            .all(|name| counts.get(*name).copied().unwrap_or(0) <= sessions.len()),
+        format!("no limited account received more than one attempt per request: {counts:?}"),
+    );
+
+    // The marks keep later requests off the limited accounts.
+    for session in &sessions {
+        log.check(
+            call(&proxy, &ca_pem, &session.auth()).await.status == 200,
+            "the next request is served",
+        );
+    }
+    let hinted = open(
+        &proxy,
+        &ca_pem,
+        ranked_session("burst-hinted", "claude", &all, &limited, Some("con-2")),
+    )
+    .await;
+    log.check(
+        hinted.account() == "con-2" && hinted.reason() == "associated_account",
+        format!(
+            "the hint binds the session to a limited account: {}",
+            hinted.json
+        ),
+    );
+    log.check(
+        call(&proxy, &ca_pem, &hinted.auth()).await.status == 200,
+        "the hinted session's request is served",
+    );
+    let served = served_any(&mut provider);
+    log.check(
+        served == vec!["zz-free"; 4],
+        format!("later requests cost the limited accounts no attempt: {served:?}"),
+    );
+    log.check(
+        events_of(&setup, &hinted.id()).contains("\"known_limited\""),
+        "the switch before sending is logged",
+    );
+}

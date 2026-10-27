@@ -216,6 +216,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn only_an_attested_peer_with_a_capability_is_authorised() {
         let owner = RecorderControlCapability::mint();
         let other = RecorderControlCapability::mint();
@@ -252,6 +253,7 @@ mod tests {
     /// namespace. It is refused whatever capability it presents.
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_process_in_a_nested_pid_namespace_is_never_authorised() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("tm.sock");

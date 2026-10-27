@@ -43,11 +43,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-/// `GET /sdk` reports this as `limits.graphNodes`.
-pub const MAX_GRAPH_NODES: usize = 512;
+/// `GET /sdk` reports this as `limits.graphNodes`. One advertised ceiling
+/// bounds both graphs a task can submit: this session graph and a workflow
+/// graph definition ([`WORKFLOW_GRAPH_MAX_NODES`]).
+///
+/// [`WORKFLOW_GRAPH_MAX_NODES`]: ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_NODES
+pub const MAX_GRAPH_NODES: usize = ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_NODES;
 /// `GET /sdk` reports this as `limits.graphDepth`. Depth is the node count of
-/// the longest dependency chain, so a single node is depth 1.
-pub const MAX_GRAPH_DEPTH: usize = 32;
+/// the longest dependency chain, so a single node is depth 1; for a workflow
+/// graph definition it is the nesting depth of its nodes
+/// ([`WORKFLOW_GRAPH_MAX_DEPTH`]), under the same advertised number.
+///
+/// [`WORKFLOW_GRAPH_MAX_DEPTH`]: ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_DEPTH
+pub const MAX_GRAPH_DEPTH: usize = ah_rest_api_contract::workflow_graph::WORKFLOW_GRAPH_MAX_DEPTH;
 
 /// Fields a node may NOT carry.
 ///
@@ -1443,6 +1451,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_default_on_failure_is_fail() {
         // Load-bearing: a node that acts on the world (pushes a commit, opens a
         // PR) must not be retried, because the retry does not undo the effect.
@@ -1456,6 +1465,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_cycle_is_named_not_merely_detected() {
         let err = validate(&graph(vec![
             node("a", "implementation", &["c"]),
@@ -1480,6 +1490,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_self_edge_is_a_cycle() {
         let err = validate(&graph(vec![node("a", "implementation", &["a"])]))
             .expect_err("a self-edge is a cycle");
@@ -1487,6 +1498,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_node_may_not_name_its_agent() {
         let err = parse_and_validate(&json!({
             "nodes": [{
@@ -1501,6 +1513,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_template_may_only_read_its_own_dependencies() {
         let mut reviewer = node("review", "reviewer", &[]);
         reviewer.prompt = "Review {{ inputs.impl.summary }}".to_string();
@@ -1510,6 +1523,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn depth_is_bounded() {
         let mut nodes = vec![node("n0", "implementation", &[])];
         for index in 1..=MAX_GRAPH_DEPTH {
@@ -1525,6 +1539,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_absent_result_is_an_error_not_an_empty_string() {
         let mut reviewer = node("review", "reviewer", &["impl"]);
         reviewer.prompt = "Review {{ inputs.impl.summary }} carefully".to_string();
@@ -1539,6 +1554,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_present_result_interpolates_by_path() {
         let mut reviewer = node("review", "reviewer", &["impl"]);
         reviewer.prompt = "Review {{ inputs.impl.summary }} / {{inputs.impl.count}}".to_string();
@@ -1554,6 +1570,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn skip_propagates_transitively() {
         let mut document = GraphDocument::initial(graph(vec![
             node("a", "implementation", &[]),
@@ -1586,6 +1603,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_skipped_node_serializes_without_a_result_key() {
         let state = NodeState {
             id: "review".to_string(),
@@ -1606,6 +1624,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_failing_node_halts_admission_by_default() {
         let mut document = GraphDocument::initial(graph(vec![
             node("a", "implementation", &[]),
@@ -1632,6 +1651,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn retry_re_admits_until_the_budget_is_spent() {
         let mut spec = node("flaky", "reviewer", &[]);
         spec.on_failure = OnFailure::Retry;
@@ -1663,6 +1683,7 @@ mod tests {
 
     /// The milestone's load-bearing assertion, at the level of the gate itself.
     #[test]
+    #[serial_test::parallel(env)]
     fn skipped_reviewers_cannot_manufacture_convergence() {
         let mut document = GraphDocument::initial(graph(vec![
             node("impl", "implementation", &[]),
@@ -1683,6 +1704,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn failed_and_deferred_reviewers_are_excluded_too() {
         for status in [NodeStatus::Failed, NodeStatus::Deferred] {
             let mut document = GraphDocument::initial(graph(vec![
@@ -1702,6 +1724,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_succeeded_reviewer_without_a_readable_verdict_is_uncounted() {
         let mut document = GraphDocument::initial(graph(vec![node("review-a", "reviewer", &[])]));
         document.nodes[0].status = NodeStatus::Succeeded;
@@ -1724,6 +1747,7 @@ mod tests {
     /// `packages/workflow-sdk/tests/ledger.test.ts`, which reads the floor from
     /// the GENERATED view of this same module.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_graph_gate_enforces_the_shared_reviewer_floor() {
         let accepts = |clean: usize| {
             let nodes: Vec<GraphNode> = (0..clean)
@@ -1761,6 +1785,7 @@ mod tests {
     /// `converged=false stalled=false` — permanently, which reads to a Manager
     /// as "still working".
     #[test]
+    #[serial_test::parallel(env)]
     fn a_deferred_node_reaches_its_dependents() {
         let mut document = GraphDocument::initial(graph(vec![
             node("impl", "implementation", &[]),
@@ -1820,6 +1845,7 @@ mod tests {
     /// blocking node — so a future terminal status that nobody remembers to
     /// propagate degrades to a reported stall rather than to silence.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_wedged_graph_reports_itself_wedged_and_names_the_blocker() {
         let mut document = GraphDocument::initial(graph(vec![
             node("impl", "implementation", &[]),
@@ -1855,6 +1881,7 @@ mod tests {
     /// The control for the wedge report: a graph that is merely still working
     /// must not be called wedged.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_graph_with_work_left_to_do_is_not_wedged() {
         let mut document = GraphDocument::initial(graph(vec![
             node("impl", "implementation", &[]),
@@ -1873,6 +1900,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn two_clean_reviewers_do_converge() {
         // The control: without this the gate could pass merely by never
         // converging, which is not a gate.

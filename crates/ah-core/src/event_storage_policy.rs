@@ -86,6 +86,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_is_sqlite_indexed() {
         assert_eq!(
             EventStoragePolicy::default(),
@@ -94,6 +95,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn writes_to_sqlite_per_variant() {
         assert!(!EventStoragePolicy::AhrOnly.writes_to_sqlite());
         assert!(EventStoragePolicy::SqliteIndexed.writes_to_sqlite());
@@ -101,6 +103,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn writes_full_events_to_sqlite_per_variant() {
         assert!(!EventStoragePolicy::AhrOnly.writes_full_events_to_sqlite());
         assert!(!EventStoragePolicy::SqliteIndexed.writes_full_events_to_sqlite());
@@ -108,6 +111,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn writes_to_ahr_all_variants() {
         assert!(EventStoragePolicy::AhrOnly.writes_to_ahr());
         assert!(EventStoragePolicy::SqliteIndexed.writes_to_ahr());
@@ -115,6 +119,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reads_from_ahr_for_history_per_variant() {
         assert!(EventStoragePolicy::AhrOnly.reads_from_ahr_for_history());
         assert!(!EventStoragePolicy::SqliteIndexed.reads_from_ahr_for_history());
@@ -122,6 +127,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn deserialize_from_string() {
         let ahr: EventStoragePolicy = serde_json::from_str(r#""ahr_only""#).unwrap();
         assert_eq!(ahr, EventStoragePolicy::AhrOnly);
@@ -134,6 +140,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn from_str_parsing() {
         assert_eq!(
             "ahr_only".parse::<EventStoragePolicy>().unwrap(),
@@ -151,6 +158,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn display_roundtrips_with_from_str() {
         for policy in [
             EventStoragePolicy::AhrOnly,

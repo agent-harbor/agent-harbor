@@ -17,8 +17,8 @@
 
 use crate::device::{
     DeviceRecord, DeviceRoster, ENROLLMENT_GRANT_FORMAT, EnrollmentGrant, EnrollmentRequest,
-    EnrollmentUpload, Fingerprint, GeneratedDevice, PassphraseBackend, ThisDevice, generate_device,
-    sign_device_invite, verify_device_invite,
+    EnrollmentUpload, Fingerprint, GeneratedDevice, PassphraseBackend, PendingDeviceEnrollment,
+    ThisDevice, generate_device, sign_device_invite, verify_device_invite,
 };
 use crate::error::{Result, VaultError};
 use crate::object::{
@@ -626,17 +626,34 @@ impl Vault {
     /// keypair at rest under the same Root Unlock Key, writes the roster and a
     /// sync ledger, and leaves the session unlocked.
     ///
-    /// Fails with [`VaultError::AlreadyExists`] on a host that already has a
-    /// vault, so a join never overwrites one.
+    /// Fails with [`VaultError::AlreadyExists`] on a host that is already a
+    /// device of a vault, so a join never overwrites one.
+    ///
+    /// A host that holds a copy of a vault (`vault/umk.json`) without being
+    /// one of its devices (no `vault/this-device.json`) may join **that**
+    /// vault (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § The proxy
+    /// host's vault device, decision Q49): the grant must carry the identity
+    /// public keys of the copy, else the join fails with
+    /// [`VaultError::Malformed`] and writes nothing. The copied `umk.json` is
+    /// then replaced by this device's own wrapping of the grant's UMK under
+    /// `passphrase`; the sealed objects and an existing sync ledger are kept.
     pub fn join_with_grant(
         &mut self,
         generated: GeneratedDevice,
         grant: &EnrollmentGrant,
         passphrase: &str,
     ) -> Result<()> {
-        if self.is_initialized() {
-            return Err(VaultError::AlreadyExists);
-        }
+        // The identity of a copied vault this host already holds, which the
+        // grant must match.
+        let held_identity = if self.is_initialized() {
+            if self.is_device() {
+                return Err(VaultError::AlreadyExists);
+            }
+            let held = self.read_wrapped()?;
+            Some((held.x25519_public, held.ed25519_public))
+        } else {
+            None
+        };
         if grant.format != ENROLLMENT_GRANT_FORMAT {
             return Err(VaultError::Malformed("unsupported enrollment grant format"));
         }
@@ -659,6 +676,15 @@ impl Vault {
             &upload.ed25519_public,
             &upload.inviter_signature,
         )?;
+        if let Some((x25519_public, ed25519_public)) = held_identity {
+            if x25519_public != upload.identity_x25519_public
+                || ed25519_public != upload.identity_ed25519_public
+            {
+                return Err(VaultError::Malformed(
+                    "the enrollment grant is for another vault than the one this host holds",
+                ));
+            }
+        }
         let umk = ah_vault_crypto::wrap::unwrap_with_recipient(
             &generated.keypair.x25519,
             &upload.wrapped_umk,
@@ -681,7 +707,11 @@ impl Vault {
 
         self.ensure_vault_dir()?;
         self.write_wrapped(&wrapped)?;
-        self.write_sync_state(&SyncState::default())?;
+        // A copied vault keeps its ledger: its sealed objects stay, and a
+        // fresh ledger would take every one of them for a new object.
+        if !self.paths.sync_state_file().is_file() {
+            self.write_sync_state(&SyncState::default())?;
+        }
         self.write_devices(&grant.roster)?;
         self.write_this_device(&this_device)?;
         self.store_unlocked(unlocked)?;
@@ -835,6 +865,24 @@ impl Vault {
         }
         let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
         Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Whether this host is an enrolled device of its vault: it has its own
+    /// device record (`vault/this-device.json`). A host holding only a copy of
+    /// another device's `umk.json` is initialized but not a device.
+    pub fn is_device(&self) -> bool {
+        self.paths.this_device_file().is_file()
+    }
+
+    /// The vault identity fingerprint (of the identity public keys in
+    /// `umk.json`): what `ah credentials device list` shows and a joining
+    /// device pins.
+    pub fn vault_fingerprint(&self) -> Result<Fingerprint> {
+        let wrapped = self.read_wrapped()?;
+        Ok(Fingerprint::from_public_keys(
+            &wrapped.x25519_public,
+            &wrapped.ed25519_public,
+        ))
     }
 
     /// Read this host's own device record (`vault/this-device.json`).
@@ -1096,6 +1144,33 @@ impl Vault {
             state.objects.keys().filter(|k| k.starts_with("svc_")).cloned().collect();
         ids.sort();
         Ok(ids)
+    }
+
+    /// The `secret` of every **named service credential** whose payload
+    /// `name` is `name` (the `{name, service, kind, secret}` JSON that
+    /// `ah credentials add --service` seals), in id order. Requires an
+    /// unlocked session. Callers that need exactly one (the Extras injector,
+    /// the endpoint brokers) refuse zero or several, so a launch never
+    /// proceeds with an absent or ambiguous secret.
+    ///
+    /// # Errors
+    ///
+    /// A locked vault, an object that does not open, or a matching payload
+    /// without a `secret` string.
+    pub fn service_secrets_named(&mut self, name: &str) -> Result<Vec<zeroize::Zeroizing<String>>> {
+        let mut matches = Vec::new();
+        for id in self.service_credential_ids()? {
+            let bytes = zeroize::Zeroizing::new(self.open_object(&id)?);
+            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if value.get("name").and_then(|v| v.as_str()) != Some(name) {
+                continue;
+            }
+            let secret = value.get("secret").and_then(|v| v.as_str()).ok_or(
+                VaultError::Malformed("a service credential has no `secret` field"),
+            )?;
+            matches.push(zeroize::Zeroizing::new(secret.to_string()));
+        }
+        Ok(matches)
     }
 
     /// Seal `plaintext` into a personal vault object under `id` (a fresh
@@ -1925,6 +2000,45 @@ impl Vault {
         let path = self.paths.devices_file();
         let json = serde_json::to_vec_pretty(roster)?;
         write_private(&path, &json)
+    }
+
+    /// The device enrollment request this host posted and has not joined with
+    /// (`vault/pending-enrollment.json`), if any.
+    pub fn pending_enrollment(&self) -> Result<Option<PendingDeviceEnrollment>> {
+        let path = self.paths.pending_enrollment_file();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let bytes = fs::read(&path).map_err(|e| VaultError::io(&path, e))?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    /// Persist `pending` (owner-only file in the owner-only vault directory),
+    /// replacing any earlier one. Refused once the host is a device of a
+    /// vault; a host holding only a copied `umk.json` enrolls like a new one
+    /// (decision Q49, [`Vault::join_with_grant`]).
+    pub fn save_pending_enrollment(&self, pending: &PendingDeviceEnrollment) -> Result<()> {
+        if self.is_initialized() && self.is_device() {
+            return Err(VaultError::AlreadyExists);
+        }
+        self.ensure_vault_dir()?;
+        let json = serde_json::to_vec_pretty(pending)?;
+        write_private(&self.paths.pending_enrollment_file(), &json)
+    }
+
+    /// Remove the pending enrollment, if any.
+    pub fn clear_pending_enrollment(&self) -> Result<()> {
+        let path = self.paths.pending_enrollment_file();
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(VaultError::io(&path, e)),
+        }
+    }
+
+    /// Where [`Self::pending_enrollment`] is kept.
+    pub fn pending_enrollment_path(&self) -> std::path::PathBuf {
+        self.paths.pending_enrollment_file()
     }
 
     fn write_this_device(&self, this: &ThisDevice) -> Result<()> {

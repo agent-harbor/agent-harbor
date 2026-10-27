@@ -654,20 +654,12 @@ impl AgentExecutor for CursorAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Cursor CLI version");
 
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {}",
-                        e
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1787,6 +1779,7 @@ mod tests {
 
     /// Verifies version parsing from "cursor-agent version X" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version() {
         let output = "cursor-agent version 2025.09.18-39624ef";
         let result = CursorAgent::parse_version(output);
@@ -1797,6 +1790,7 @@ mod tests {
 
     /// Verifies version parsing from bare version string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_simple() {
         let output = "2025.09.18-39624ef";
         let result = CursorAgent::parse_version(output);
@@ -1807,6 +1801,7 @@ mod tests {
 
     /// Verifies parsing of current date-commit version format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_current_format() {
         let output = "2025.10.02-bd871ac";
         let result = CursorAgent::parse_version(output);
@@ -1817,6 +1812,7 @@ mod tests {
 
     /// Verifies agent name returns "cursor-cli".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_name() {
         let agent = CursorAgent::new();
         assert_eq!(agent.name(), "cursor-cli");
@@ -1824,6 +1820,7 @@ mod tests {
 
     /// Verifies AH copies Cursor CLI's own login/config files into isolated homes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cursor_credential_paths_include_cli_config() {
         let agent = CursorAgent {
             binary_path: "cursor-agent".to_string(),
@@ -1839,6 +1836,7 @@ mod tests {
     /// preload expects them after it makes Cursor's credential helper use the
     /// Linux/XDG path logic in an isolated HOME.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cursor_file_credentials_written_for_preload() {
         let temp = tempfile::tempdir().unwrap();
 
@@ -2222,6 +2220,7 @@ mod tests {
 
     /// Verifies config directory is ~/.cursor under home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_config_dir() {
         let agent = CursorAgent::new();
         let home = PathBuf::from("/home/user");
@@ -2231,6 +2230,7 @@ mod tests {
 
     /// Verifies status reports unavailable when Cursor CLI is not found.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_cursor_status_agent_not_found() {
         // Create an agent with a non-existent binary path
         let agent = CursorAgent {
@@ -2250,6 +2250,7 @@ mod tests {
 
     /// Verifies status handles version detection timeout gracefully.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_cursor_status_timeout() {
         use std::time::Duration;
         use tokio::time::sleep;
@@ -2387,6 +2388,7 @@ mod tests {
     /// read-only connection, and a file that is not a database is refused by
     /// `quick_check` before any query.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_cursor_auth_data_uses_hardened_open() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let valid = temp.path().join("state.vscdb");
@@ -2437,6 +2439,7 @@ mod tests {
     /// credential lookup creates and writes no file beside it
     /// (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`, FSA2m class M6).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_cursor_auth_data_creates_and_writes_no_file_beside_the_store() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let store = temp.path().join("state.vscdb");
@@ -2466,30 +2469,8 @@ mod tests {
     /// the kind found and its length (so the capture is not vacuous) and must
     /// contain no 4-character window of the token.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cursor_token_lookup_never_logs_token_material() {
-        use std::io;
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::fmt::MakeWriter;
-
-        #[derive(Clone, Default)]
-        struct SharedLog(Arc<Mutex<Vec<u8>>>);
-        struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
-        impl<'a> MakeWriter<'a> for SharedLog {
-            type Writer = SharedLogWriter;
-            fn make_writer(&'a self) -> Self::Writer {
-                SharedLogWriter(Arc::clone(&self.0))
-            }
-        }
-        impl io::Write for SharedLogWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.lock().expect("log lock").extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
         // Invented tokens. The short one is under 20 bytes, which the old
         // prefix/suffix slicing could not handle.
         let cases = [
@@ -2528,25 +2509,16 @@ mod tests {
             .expect("insert invented token");
             drop(conn);
 
-            let logs = SharedLog::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::TRACE)
-                .with_writer(logs.clone())
-                .without_time()
-                .with_ansi(false)
-                .finish();
-            let found = tracing::subscriber::with_default(subscriber, || {
-                CursorAgent::cursor_login_token_for_home(home.path())
-            })
-            .expect("lookup");
+            let logs = crate::test_support::CapturedLogs::start(tracing::Level::TRACE);
+            let found = CursorAgent::cursor_login_token_for_home(home.path()).expect("lookup");
             assert_eq!(
                 found.as_deref(),
                 Some(token),
                 "{key}: the token is returned"
             );
 
-            let log =
-                String::from_utf8(logs.0.lock().expect("log lock").clone()).expect("utf-8 log");
+            let log = logs.contents();
+            drop(logs);
             assert!(log.contains(message), "{key}: the lookup was logged");
             assert!(
                 log.contains(&format!("length={}", token.len())),
@@ -2569,6 +2541,7 @@ mod tests {
     /// [`crate::test_support::plant_unsafe_trigger`]); a missing target is an
     /// error and is not created.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_populate_database_with_credentials_uses_hardened_read_write_open() {
         let temp = tempfile::TempDir::new().expect("temp dir");
         let schema = "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)";
@@ -2622,6 +2595,7 @@ mod tests {
 
     /// Verifies successful status with session token from database.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_cursor_status_successful_with_auth() {
         use std::fs;
         use tempfile::TempDir;
@@ -2740,6 +2714,7 @@ mod tests {
 
     /// Verifies status shows available but not authenticated without token.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_cursor_status_no_auth() {
         struct TestCursorAgentNoAuth;
 
@@ -2808,6 +2783,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_stream_json() {
         let agent = CursorAgent::new();
         let stream_data = r#"
@@ -2849,6 +2825,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_text_fallback() {
         let agent = CursorAgent::new();
         let raw_data = "Thinking about the task...\nRunning shell command: ls -la\nOutput text line.\nError occurred: permission denied\n";
@@ -2889,6 +2866,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_cursor_gui_agent_metadata() {
         let agent = CursorGuiAgent::new();
         assert_eq!(agent.name(), "cursor-gui");
@@ -2991,6 +2969,7 @@ mod tests {
     /// defaulted.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cursor_gui_version_from_synthetic_info_plist() {
         let (_dir, plist) = synthetic_info_plist(Some("9.87.654"));
         assert_ne!("9.87.654", CURSOR_GUI_FALLBACK_VERSION);
@@ -3004,6 +2983,7 @@ mod tests {
     /// back to the verified version instead of erroring.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cursor_gui_version_falls_back_without_short_version_key() {
         let (_dir, plist) = synthetic_info_plist(None);
         let version = cursor_gui_version_from_info_plist(&plist);
@@ -3018,6 +2998,7 @@ mod tests {
     /// A blank `CFBundleShortVersionString` is not reported as a version.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cursor_gui_version_falls_back_on_blank_short_version() {
         let (_dir, plist) = synthetic_info_plist(Some("   "));
         let version = cursor_gui_version_from_info_plist(&plist);
@@ -3031,6 +3012,7 @@ mod tests {
 
     /// A missing bundle falls back to the verified version on every platform.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cursor_gui_version_falls_back_without_bundle() {
         let dir = tempfile::tempdir().expect("tempdir");
         let version =

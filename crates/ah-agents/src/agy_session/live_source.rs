@@ -347,6 +347,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn presence_lock_is_live_only_while_another_holder_has_it() {
         let dir = tempfile::tempdir().unwrap();
         let id = uuid::Uuid::new_v4().to_string();
@@ -419,6 +420,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn proc_locks_text_is_matched_by_device_and_inode() {
         let locks = "1: FLOCK  ADVISORY  WRITE 4242 fd:01:5678 0 EOF\n\
                      1: -> FLOCK  ADVISORY  WRITE 4243 fd:01:9999 0 EOF\n\
@@ -452,6 +454,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn data_root_comes_from_the_brain_layout() {
         let transcript = Path::new(
             "/h/.gemini/antigravity/brain/abc/.system_generated/logs/transcript_full.jsonl",
@@ -467,6 +470,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_process_names_an_unused_conversation() {
         assert!(agy_processes_naming(&uuid::Uuid::new_v4().to_string()).is_empty());
         assert!(agy_processes_naming("").is_empty());
@@ -480,6 +484,7 @@ mod tests {
     /// Not a test: the body of the multithreaded fake `agy` that
     /// [`a_multithreaded_agy_is_reported_once`] runs.
     #[test]
+    #[serial_test::parallel(env)]
     #[ignore = "helper process for a_multithreaded_agy_is_reported_once"]
     fn agy_sleeper_helper() {
         let Some(ready) = std::env::var_os(AGY_SLEEPER_READY_ENV) else {
@@ -497,6 +502,7 @@ mod tests {
     /// entry with the process's name and arguments; only the process counts.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_multithreaded_agy_is_reported_once() {
         let dir = tempfile::tempdir().unwrap();
         let agy = dir.path().join("agy");

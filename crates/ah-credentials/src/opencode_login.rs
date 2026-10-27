@@ -371,6 +371,25 @@ pub fn rotating_entries(auth: &Value) -> Vec<(&'static str, &str)> {
         .collect()
 }
 
+/// Whether an OpenCode `auth.json` (or a stored `opencode` payload) holds
+/// an OAuth entry whose refresh token may rotate: any `type: "oauth"` entry
+/// with a `refresh` token except the Copilot login, whose `refresh` is the
+/// non-expiring `gho_` GitHub token itself. Besides the
+/// ChatGPT and SuperGrok logins of [`rotating_entries`] this covers the
+/// OAuth logins OpenCode keeps that Agent Harbor does not serve (for
+/// example `anthropic` or `gitlab`), whose rotation is not ruled out, so a
+/// payload carrying one is a single-holder login
+/// ([`crate::held::is_single_holder_login`]).
+pub fn has_rotating_oauth_entry(auth: &Value) -> bool {
+    auth.as_object().is_some_and(|entries| {
+        entries.iter().any(|(provider, entry)| {
+            provider != COPILOT_PROVIDER
+                && text(entry, "type") == Some("oauth")
+                && text(entry, "refresh").is_some()
+        })
+    })
+}
+
 /// OpenCode's own `auth.json` files on this host, in the order OpenCode reads
 /// its data directory: `$XDG_DATA_HOME/opencode/auth.json`, then
 /// `<home>/.local/share/opencode/auth.json`.

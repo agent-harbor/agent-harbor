@@ -217,7 +217,9 @@ pub fn checksum_hex(sql: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "runner")]
     use sqlx::migrate::{Migration, MigrationType};
+    #[cfg(feature = "runner")]
     use std::borrow::Cow;
 
     #[test]
@@ -306,13 +308,16 @@ mod tests {
         assert_eq!(checksum_hex(a), hex::encode(checksum(a)));
         assert_eq!(checksum_hex(a).len(), CHECKSUM_LEN * 2);
         // Sanity: the recorded checksum is not SQLx's raw-byte one.
-        let raw = Migration::new(
-            1,
-            Cow::Borrowed("test"),
-            MigrationType::Simple,
-            Cow::Borrowed(a),
-            false,
-        );
-        assert_ne!(checksum(a).as_slice(), raw.checksum.as_ref());
+        #[cfg(feature = "runner")]
+        {
+            let raw = Migration::new(
+                1,
+                Cow::Borrowed("test"),
+                MigrationType::Simple,
+                Cow::Borrowed(a),
+                false,
+            );
+            assert_ne!(checksum(a).as_slice(), raw.checksum.as_ref());
+        }
     }
 }

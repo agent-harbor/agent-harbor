@@ -1,0 +1,61 @@
+{
+  "description": "Every node of a definition is reachable from body unless a constant closes the way: a literal condition test, or a for-each over a literal empty list (its body never runs). A for-each over a literal non-empty list is a fixed fan-out, not an error.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "sequence",
+      "id": "main",
+      "steps": [
+        {
+          "kind": "forEach",
+          "id": "never",
+          "items": {
+            "op": "literal",
+            "value": []
+          },
+          "as": "item",
+          "itemKey": "id",
+          "body": {
+            "kind": "extension",
+            "id": "unreached",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        },
+        {
+          "kind": "forEach",
+          "id": "fixed",
+          "items": {
+            "op": "literal",
+            "value": [
+              {
+                "id": "a"
+              },
+              {
+                "id": "b"
+              }
+            ]
+          },
+          "as": "each",
+          "itemKey": "id",
+          "body": {
+            "kind": "extension",
+            "id": "reached",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "constant_test",
+        "field": "body.steps[0].items",
+        "node": "never"
+      }
+    ]
+  }
+}

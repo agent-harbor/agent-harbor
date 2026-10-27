@@ -365,6 +365,12 @@ impl AgentSoftware {
             AgentSoftware::AntiGravity,
             AgentSoftware::Opencode,
             AgentSoftware::Amp,
+            // G9 (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`): API-key
+            // accounts of Goose and Qwen Code, and GitHub tokens of Copilot
+            // CLI, which `ah credentials add` / `import` store.
+            AgentSoftware::Goose,
+            AgentSoftware::Qwen,
+            AgentSoftware::Copilot,
         ]
     }
 
@@ -1140,21 +1146,38 @@ impl AgentSoftware {
             ProviderHost::new("api.x.ai", Prod),
             ProviderHost::new(REMOTE_PROXY_GITHUB_COPILOT_HOST, Prod),
         ];
-        // Qwen's production plan is Alibaba's Qwen Coding Plan (Model Studio /
-        // DashScope): qwen-code defaults to the dedicated *coding* subdomain
-        // `coding[-intl].dashscope.aliyuncs.com`. Production today only
-        // connect-redirects the OpenAI-compatible fallback host; the matrix
-        // additionally redirects every DashScope host so a real qwen run stays
-        // hermetic. The DashScope hosts are therefore `HermeticTestOnly`.
+        // Qwen Code's API-key endpoints (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`
+        // § Qwen Code, decision Q54): Alibaba Model Studio (DashScope), whose
+        // OpenAI-compatible base `dashscope.aliyuncs.com/compatible-mode/v1` is
+        // qwen-code's default, its international and US regions, the Qwen
+        // Coding Plan's dedicated `coding[-intl].dashscope.aliyuncs.com/v1`,
+        // and OpenAI's API. The order is the matrix's; `dashscope-us` joined
+        // with G9. In remote mode the DashScope hosts are session-scoped
+        // ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]).
         const QWEN: &[ProviderHost] = &[
-            ProviderHost::new("coding.dashscope.aliyuncs.com", TestOnly),
-            ProviderHost::new("coding-intl.dashscope.aliyuncs.com", TestOnly),
-            ProviderHost::new("dashscope.aliyuncs.com", TestOnly),
-            ProviderHost::new("dashscope-intl.aliyuncs.com", TestOnly),
+            ProviderHost::new(REMOTE_PROXY_DASHSCOPE_HOSTS[0], Prod),
+            ProviderHost::new(REMOTE_PROXY_DASHSCOPE_HOSTS[1], Prod),
+            ProviderHost::new(REMOTE_PROXY_DASHSCOPE_HOSTS[2], Prod),
+            ProviderHost::new(REMOTE_PROXY_DASHSCOPE_HOSTS[3], Prod),
+            ProviderHost::new(REMOTE_PROXY_DASHSCOPE_HOSTS[4], Prod),
             ProviderHost::new("api.openai.com", Prod),
         ];
-        // Goose dials the OpenAI-compatible host.
-        const GOOSE: &[ProviderHost] = &[ProviderHost::new("api.openai.com", Prod)];
+        // Goose's API-key providers (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`
+        // § Goose, decision Q53): OpenAI, Anthropic, Google (the Gemini API),
+        // xAI and OpenRouter, each on its default host, and ChatGPT's Codex
+        // backend for its `chatgpt_codex` provider (Q57). In remote mode
+        // `openrouter.ai` is session-scoped
+        // ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]).
+        const GOOSE: &[ProviderHost] = &[
+            ProviderHost::new("api.openai.com", Prod),
+            ProviderHost::new("api.anthropic.com", Prod),
+            ProviderHost::new("generativelanguage.googleapis.com", Prod),
+            ProviderHost::new("api.x.ai", Prod),
+            ProviderHost::new(REMOTE_PROXY_OPENROUTER_HOST, Prod),
+            // Goose's `chatgpt_codex` provider on a held ChatGPT login
+            // (decision Q57).
+            ProviderHost::new("chatgpt.com", Prod),
+        ];
         const GROK: &[ProviderHost] = &[
             ProviderHost::new("cli-chat-proxy.grok.com", Prod),
             ProviderHost::new("api.x.ai", Prod),
@@ -1174,10 +1197,13 @@ impl AgentSoftware {
         // remote mode `ampcode.com` is session-scoped
         // ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]).
         const AMP: &[ProviderHost] = &[ProviderHost::new(REMOTE_PROXY_AMP_HOST, Prod)];
-        // Copilot is GitHub-hosted; production does not connect-redirect it yet
-        // (the matrix cell is `#[ignore]`d), so its hosts are `HermeticTestOnly`.
+        // GitHub Copilot CLI's model API (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`
+        // § GitHub Copilot CLI, decision Q55), where it presents its GitHub
+        // token. In remote mode it is session-scoped
+        // ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]). `api.openai.com` stays
+        // hermetic-test-only (the matrix cell's BYOK provider).
         const COPILOT: &[ProviderHost] = &[
-            ProviderHost::new("api.githubcopilot.com", TestOnly),
+            ProviderHost::new(REMOTE_PROXY_GITHUB_COPILOT_HOST, Prod),
             ProviderHost::new("api.openai.com", TestOnly),
         ];
         // agy is a Cloud Code client. Stable and daily builds use the public
@@ -1534,8 +1560,8 @@ pub enum ProviderHostScope {
 /// its devices: the rotating logins it holds (Codex ChatGPT logins at
 /// `auth.openai.com`, `grok login` OIDC logins at `auth.x.ai`, Amp OAuth
 /// logins at `authapi.ampcode.com`, Claude Code's claude.ai logins at
-/// `platform.claude.com`, decision Q40) and agy's Google login
-/// (`oauth2.googleapis.com`, decision Q32).
+/// `platform.claude.com`, decision Q40) and agy's and Gemini CLI's Google logins
+/// (`oauth2.googleapis.com`, decisions Q32 and Q48).
 ///
 /// The remote proxy intercepts them although it injects no credential there:
 /// it answers a device agent's refresh grant that carries the placeholder
@@ -1585,14 +1611,39 @@ pub const REMOTE_PROXY_AMP_AUTH_HOST: &str = "authapi.ampcode.com";
 pub const REMOTE_PROXY_IDENTITY_HOSTS: [&str; 1] = ["www.googleapis.com"];
 
 /// GitHub Copilot's inference API, where OpenCode's Copilot login (a static
-/// `gho_` GitHub OAuth token) is presented (`specs/Remote-LLM-Proxy-Coverage.md`
-/// G5). The remote proxy routes it for OpenCode sessions only: it is
-/// session-scoped ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]), because the
-/// `copilot` agent and editors reach it with their own GitHub logins, which
-/// the proxy does not hold (G9), and it is an optional CA host
+/// `gho_` GitHub OAuth token; `specs/Remote-LLM-Proxy-Coverage.md` G5) and a
+/// `copilot` account's GitHub token (decision Q55) are presented. The remote
+/// proxy routes it only for sessions on such an account: it is session-scoped
+/// ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]), because editors, `gh` extensions
+/// and a `copilot` started from another agent's session reach it with the
+/// device's own GitHub login, and it is an optional CA host
 /// ([`remote_proxy_optional_ca_hosts`]), because it joined the intercepted
 /// set after the first proxy CAs were generated.
 pub const REMOTE_PROXY_GITHUB_COPILOT_HOST: &str = "api.githubcopilot.com";
+
+/// OpenRouter's API host, where a Goose OpenRouter key is presented
+/// (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md` § Goose, decision Q53).
+/// Session-scoped ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]): only a session on
+/// a Goose OpenRouter account forwards it, because other processes reach it
+/// with their own keys. An optional CA host ([`remote_proxy_optional_ca_hosts`]):
+/// it joined the intercepted set with G9.
+pub const REMOTE_PROXY_OPENROUTER_HOST: &str = "openrouter.ai";
+
+/// Alibaba Model Studio's (DashScope's) OpenAI-compatible hosts, where a
+/// Qwen Code API key is presented (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`
+/// § Qwen Code, decision Q54): the Qwen Coding Plan's two hosts, then the
+/// Beijing (default), Singapore and US regions. Session-scoped
+/// ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]): only a session on a Qwen account
+/// of that endpoint forwards them. Optional CA hosts
+/// ([`remote_proxy_optional_ca_hosts`]): they joined the intercepted set
+/// with G9.
+pub const REMOTE_PROXY_DASHSCOPE_HOSTS: [&str; 5] = [
+    "coding.dashscope.aliyuncs.com",
+    "coding-intl.dashscope.aliyuncs.com",
+    "dashscope.aliyuncs.com",
+    "dashscope-intl.aliyuncs.com",
+    "dashscope-us.aliyuncs.com",
+];
 
 /// The intercepted hosts that joined the set after the first remote proxy
 /// CAs were generated ([`REMOTE_PROXY_AUTH_HOSTS`] and
@@ -1604,13 +1655,18 @@ pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
     REMOTE_PROXY_AUTH_HOSTS
         .into_iter()
         .chain(REMOTE_PROXY_IDENTITY_HOSTS)
-        .chain([REMOTE_PROXY_GITHUB_COPILOT_HOST, REMOTE_PROXY_AMP_HOST])
+        .chain([
+            REMOTE_PROXY_GITHUB_COPILOT_HOST,
+            REMOTE_PROXY_AMP_HOST,
+            REMOTE_PROXY_OPENROUTER_HOST,
+        ])
+        .chain(REMOTE_PROXY_DASHSCOPE_HOSTS)
 }
 
 /// The intercepted hosts the device relay forwards to the remote proxy only
-/// for a session whose placeholder login needs them (agy's Google login:
-/// its token endpoint and its identity host, decision Q32), and otherwise
-/// tunnels from the device like any other host.
+/// for a session whose placeholder login needs them (the Google logins of agy
+/// and Gemini CLI: their token endpoint and identity host, decisions Q32 and
+/// Q48), and otherwise tunnels from the device like any other host.
 ///
 /// Google's OAuth and API hosts are used by far more than the agents the
 /// proxy serves: any process the agent starts (`gcloud`, Google client
@@ -1622,9 +1678,14 @@ pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
 /// (agy), "Hosts").
 ///
 /// GitHub Copilot's API ([`REMOTE_PROXY_GITHUB_COPILOT_HOST`], OpenCode's
-/// Copilot login) is session-scoped for the same reason: the `copilot` agent,
-/// editors and `gh` extensions reach it with the device's own GitHub login,
-/// which the proxy does not hold.
+/// Copilot login and `copilot` accounts) is session-scoped for the same
+/// reason: editors, `gh` extensions and a `copilot` another agent runs reach
+/// it with the device's own GitHub login.
+///
+/// OpenRouter's API ([`REMOTE_PROXY_OPENROUTER_HOST`]) and DashScope's hosts
+/// ([`REMOTE_PROXY_DASHSCOPE_HOSTS`]) are forwarded only for sessions on a
+/// Goose OpenRouter key or a Qwen Code key of that endpoint (G9): other
+/// processes reach them with their own keys.
 ///
 /// Amp's API and token hosts ([`REMOTE_PROXY_AMP_HOST`],
 /// [`REMOTE_PROXY_AMP_AUTH_HOST`]) are forwarded for `amp` sessions only
@@ -1633,13 +1694,19 @@ pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
 /// Claude Code's token host ([`REMOTE_PROXY_CLAUDE_AUTH_HOST`]) is forwarded
 /// for sessions on a held Claude login only (G2, Q40): it is also the
 /// Claude Console, which a `claude /login` or a browser reaches directly.
-pub const REMOTE_PROXY_SESSION_SCOPED_HOSTS: [&str; 6] = [
+pub const REMOTE_PROXY_SESSION_SCOPED_HOSTS: [&str; 12] = [
     "oauth2.googleapis.com",
     "www.googleapis.com",
     REMOTE_PROXY_GITHUB_COPILOT_HOST,
     REMOTE_PROXY_AMP_HOST,
     REMOTE_PROXY_AMP_AUTH_HOST,
     REMOTE_PROXY_CLAUDE_AUTH_HOST,
+    REMOTE_PROXY_OPENROUTER_HOST,
+    REMOTE_PROXY_DASHSCOPE_HOSTS[0],
+    REMOTE_PROXY_DASHSCOPE_HOSTS[1],
+    REMOTE_PROXY_DASHSCOPE_HOSTS[2],
+    REMOTE_PROXY_DASHSCOPE_HOSTS[3],
+    REMOTE_PROXY_DASHSCOPE_HOSTS[4],
 ];
 
 /// The hosts the device relay of one session forwards to the remote proxy:
@@ -2608,6 +2675,16 @@ mod tests {
         );
     }
 
+    /// Goose's hosts (decision Q53).
+    const GOOSE_HOSTS: [&str; 6] = [
+        "api.openai.com",
+        "api.anthropic.com",
+        "generativelanguage.googleapis.com",
+        "api.x.ai",
+        "openrouter.ai",
+        "chatgpt.com",
+    ];
+
     fn host_names(hosts: &[ProviderHost]) -> Vec<&'static str> {
         hosts.iter().map(|h| h.host).collect()
     }
@@ -2660,12 +2737,13 @@ mod tests {
                 "coding-intl.dashscope.aliyuncs.com",
                 "dashscope.aliyuncs.com",
                 "dashscope-intl.aliyuncs.com",
+                "dashscope-us.aliyuncs.com",
                 "api.openai.com",
             ]
         );
         assert_eq!(
             host_names(AgentSoftware::Goose.provider_model().connect_redirect_hosts()),
-            vec!["api.openai.com"]
+            GOOSE_HOSTS
         );
         assert_eq!(
             host_names(AgentSoftware::Grok.provider_model().connect_redirect_hosts()),
@@ -2750,28 +2828,35 @@ mod tests {
                 "api.githubcopilot.com"
             ]
         );
-        // Production redirects only the OpenAI-compatible fallback for Qwen; the
-        // DashScope hosts are hermetic-test-only.
+        // G9 (decisions Q53, Q54): Qwen Code's DashScope endpoints and
+        // Goose's API-key providers are production hosts.
         assert_eq!(
             prod_host_names(&AgentSoftware::Qwen.provider_model()),
-            vec!["api.openai.com"]
+            vec![
+                "coding.dashscope.aliyuncs.com",
+                "coding-intl.dashscope.aliyuncs.com",
+                "dashscope.aliyuncs.com",
+                "dashscope-intl.aliyuncs.com",
+                "dashscope-us.aliyuncs.com",
+                "api.openai.com",
+            ]
         );
         assert_eq!(
             prod_host_names(&AgentSoftware::Goose.provider_model()),
-            vec!["api.openai.com"]
+            GOOSE_HOSTS
         );
         assert_eq!(
             prod_host_names(&AgentSoftware::Grok.provider_model()),
             vec!["cli-chat-proxy.grok.com", "api.x.ai", "auth.x.ai"]
         );
-        // Amp's HTTP API (G6); Copilot is not connect-redirected yet.
+        // Amp's HTTP API (G6); Copilot's model API (G9, decision Q55).
         assert_eq!(
             prod_host_names(&AgentSoftware::Amp.provider_model()),
             vec!["ampcode.com"]
         );
         assert_eq!(
             prod_host_names(&AgentSoftware::Copilot.provider_model()),
-            Vec::<&str>::new()
+            vec!["api.githubcopilot.com"]
         );
         assert_eq!(
             prod_host_names(&AgentSoftware::AntiGravity.provider_model()),
@@ -2837,9 +2922,19 @@ mod tests {
                 "chatgpt.com",
                 "cli-chat-proxy.grok.com",
                 "cloudcode-pa.googleapis.com",
+                // Qwen Code's DashScope endpoints (G9, decision Q54);
+                // session-scoped and optional CA hosts.
+                "coding-intl.dashscope.aliyuncs.com",
+                "coding.dashscope.aliyuncs.com",
                 "daily-cloudcode-pa.googleapis.com",
+                "dashscope-intl.aliyuncs.com",
+                "dashscope-us.aliyuncs.com",
+                "dashscope.aliyuncs.com",
                 "generativelanguage.googleapis.com",
                 "opencode.ai",
+                // Goose's OpenRouter key (G9, decision Q53); session-scoped
+                // and an optional CA host.
+                "openrouter.ai",
             ]
         );
         let mut sorted = hosts.clone();
@@ -2922,13 +3017,8 @@ mod tests {
             .iter()
             .copied()
             .filter(|host| {
-                ![
-                    super::REMOTE_PROXY_GITHUB_COPILOT_HOST,
-                    super::REMOTE_PROXY_AMP_HOST,
-                    super::REMOTE_PROXY_AMP_AUTH_HOST,
-                    super::REMOTE_PROXY_CLAUDE_AUTH_HOST,
-                ]
-                .contains(host)
+                !super::REMOTE_PROXY_SESSION_SCOPED_HOSTS.contains(host)
+                    || ["oauth2.googleapis.com", "www.googleapis.com"].contains(host)
             })
             .collect();
         assert_eq!(agy, all_but_copilot_and_amp);
@@ -2956,6 +3046,20 @@ mod tests {
         let copilot = super::remote_proxy_relay_hosts(&[super::REMOTE_PROXY_GITHUB_COPILOT_HOST]);
         assert!(copilot.contains(&super::REMOTE_PROXY_GITHUB_COPILOT_HOST));
         assert!(!copilot.contains(&"www.googleapis.com"));
+        // G9 (decisions Q53, Q54): OpenRouter and the DashScope hosts are
+        // forwarded only for the session whose account names them, one
+        // endpoint at a time.
+        assert!(!unscoped.contains(&super::REMOTE_PROXY_OPENROUTER_HOST));
+        for host in super::REMOTE_PROXY_DASHSCOPE_HOSTS {
+            assert!(!unscoped.contains(&host), "{host}");
+            assert!(all.contains(&host), "{host}");
+        }
+        let qwen = super::remote_proxy_relay_hosts(&["dashscope-intl.aliyuncs.com"]);
+        assert!(qwen.contains(&"dashscope-intl.aliyuncs.com"));
+        assert!(!qwen.contains(&"dashscope.aliyuncs.com"));
+        assert!(!qwen.contains(&super::REMOTE_PROXY_OPENROUTER_HOST));
+        let openrouter = super::remote_proxy_relay_hosts(&[super::REMOTE_PROXY_OPENROUTER_HOST]);
+        assert!(openrouter.contains(&super::REMOTE_PROXY_OPENROUTER_HOST));
         // A name outside the intercepted set never widens the relay's set.
         assert_eq!(
             super::remote_proxy_relay_hosts(&["example.com", "storage.googleapis.com"]),

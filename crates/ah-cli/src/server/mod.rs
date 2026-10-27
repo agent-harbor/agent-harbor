@@ -51,6 +51,12 @@ pub mod in_vm_local_services;
 // Self-Hosted-Fleet M5 — the executor's recording-upload token, issued by the
 // hub over the enrollment's SVID-authenticated connection.
 pub mod recording_credentials;
+// Fleet-Session-Archive FSA7 — the executor's half of resuming an archived
+// session on an enrolled executor (`ResumeAgent`).
+pub mod archived_resume_executor;
+// Fleet-Session-Archive FSA7b — the executor's half of resuming a native
+// session in its own store, in place (`ResumeAgent` with a native source).
+pub mod native_resume_executor;
 // Graph-Workflows — the executor's half of a hosted operation execution
 // (`ExecuteOperation`): runs an operation's pinned program contained.
 pub mod operation_runner;
@@ -204,7 +210,9 @@ pub enum ServerCommands {
 impl ServerArgs {
     pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
-            Some(ServerCommands::Start(args)) => apply_server_start_defaults(args).run().await,
+            Some(ServerCommands::Start(args)) => {
+                apply_server_start_defaults(with_server_config(args, config)).run().await
+            }
             Some(ServerCommands::ExecutorGateway(args)) => args.run_executor_gateway().await,
             Some(ServerCommands::EnrollmentAgent(args)) => args.run().await,
             Some(ServerCommands::BootstrapFromCarrier(args)) => args.run().await,
@@ -228,9 +236,24 @@ impl ServerArgs {
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.
-            None => apply_server_start_defaults(self.access_point).run().await,
+            None => {
+                apply_server_start_defaults(with_server_config(self.access_point, config))
+                    .run()
+                    .await
+            }
         }
     }
+}
+
+/// Hand `ah server start` the server keys of the configuration `ah` loaded
+/// (global `--config` included), so the REST stack applies them exactly as
+/// `ah-rest-server --config` applies its TOML file's.
+fn with_server_config(
+    mut args: AccessPointArgs,
+    config: &crate::config::ConfigResult,
+) -> AccessPointArgs {
+    args.server_llm_proxy = Some(crate::llm_proxy_client::server_llm_proxy_section(config));
+    args
 }
 
 /// Fill in SC2 defaults so `ah server start` boots a complete loopback

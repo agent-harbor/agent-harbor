@@ -232,7 +232,21 @@ impl GitInvocation {
                 command.env_remove(name);
             },
         );
-        let output = command.output().ok()?;
+        // Bounded: a `git` wrapper that never answers must not hang the
+        // caller; it is killed (with its process group) and treated as an
+        // unknown version.
+        let output = match ah_proc_contain::bounded_output::probe_output(
+            command,
+            ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT,
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                if !error.is_not_found() {
+                    tracing::warn!(error = %error, "git version probe failed");
+                }
+                return None;
+            }
+        };
         if !output.status.success() {
             return None;
         }
@@ -364,6 +378,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_plain_invocation_adds_nothing_and_a_hardened_diff_disables_drivers() {
         let plain = GitInvocation::plain();
         assert_eq!(plain.diff_args(&["diff", "HEAD"]), vec!["diff", "HEAD"]);
@@ -382,6 +397,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn git_versions_are_read_from_every_platforms_spelling() {
         assert_eq!(parse_git_version("git version 2.43.0\n"), Some((2, 43)));
         assert_eq!(
@@ -398,6 +414,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn driver_names_keep_their_subsection() {
         assert_eq!(
             driver_of("filter.lfs.clean"),

@@ -141,6 +141,7 @@ mod tests {
 
     /// Test kill_fallback with signal 0 (existence check).
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_kill_fallback_self() {
         let our_pid = std::process::id();
 
@@ -151,6 +152,7 @@ mod tests {
 
     /// Test kill_fallback with non-existent process.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_kill_fallback_nonexistent() {
         let nonexistent_pid = 999_999_999_u32;
 
@@ -164,6 +166,7 @@ mod tests {
 
     /// Test kill_fallback rejects PID 0.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_kill_fallback_pid_zero() {
         let result = kill_fallback(0, libc::SIGTERM);
         assert!(
@@ -175,6 +178,7 @@ mod tests {
 
     /// Test kill_fallback with overflow PID.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_kill_fallback_overflow_pid() {
         // A PID larger than i32::MAX should be rejected
         let overflow_pid = (i32::MAX as u32) + 1;
@@ -189,6 +193,7 @@ mod tests {
 
     /// Test pidfd_send_signal_raw with a valid pidfd (if supported).
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_pidfd_send_signal_self() {
         use super::super::fd::pidfd_open_raw;
 
@@ -213,6 +218,7 @@ mod tests {
 
     /// Test pidfd_send_signal_raw with an invalid fd.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_pidfd_send_signal_invalid_fd() {
         // Use a definitely-invalid fd
         let invalid_fd = -1;

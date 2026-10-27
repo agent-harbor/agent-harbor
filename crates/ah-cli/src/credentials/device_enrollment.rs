@@ -57,7 +57,11 @@ pub const MIN_FINGERPRINT_HEX_DIGITS: usize = 16;
 /// How [`join_vault`] behaves.
 #[derive(Debug, Clone)]
 pub struct JoinOptions {
-    /// The human-readable name of the joining device.
+    /// The base URL of the server whose relay carries the request (a saved
+    /// request is resumed only against the server it was posted to).
+    pub server: String,
+    /// The human-readable name of the joining device (ignored when a saved
+    /// request is resumed: it keeps the name it was posted with).
     pub device_name: String,
     /// The passphrase this device protects the vault with (its own, not the
     /// first device's).
@@ -226,63 +230,169 @@ pub async fn approve_pending(
     })
 }
 
-/// Enroll this host as a device of the vault behind `transport`: generate a
-/// device keypair, post the request, call `on_posted` (the caller shows the
-/// fingerprint so the operator can approve), wait for the grant, verify it,
-/// and join. Leaves `vault` initialized, protected by `options.passphrase`,
-/// and unlocked.
+/// How a joining host's request came to be waited on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOrigin {
+    /// This run generated the keypair and posted the request.
+    Posted,
+    /// This run resumed the request an earlier run posted and saved.
+    Resumed,
+}
+
+/// Enroll this host as a device of the vault behind `transport`.
 ///
-/// Fails, writing nothing, when the host already has a vault, when no approval
-/// arrives within `options.wait`, when the request expires on the relay, or
-/// when the grant fails verification.
+/// When the host has a saved pending request (an earlier run that was not
+/// approved in time, or was interrupted), it is resumed: its keypair is opened
+/// with `options.passphrase`, and the relay is asked for it. Otherwise a device
+/// keypair is generated, the request is posted, and the request and keypair are
+/// saved ([`ah_vault::PendingDeviceEnrollment`]) before anything waits on it.
+/// `on_waiting` is called before waiting (the caller shows the fingerprint so
+/// the operator can approve). Leaves `vault` initialized, protected by
+/// `options.passphrase`, and unlocked.
+///
+/// A host that holds a copy of a vault (`vault/umk.json`) but is not one of
+/// its devices joins **that** vault: the grant must be for the vault the
+/// copy belongs to (as if `options.expect_vault_fingerprint` named it), and
+/// the join replaces the copied `umk.json` with this device's own wrapping
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § The proxy host's vault
+/// device, decision Q49).
+///
+/// Writes no vault when the host is already a vault device, when no approval
+/// arrives within `options.wait`, when the request is gone from the relay, or
+/// when the grant fails verification. Running out of time keeps the request
+/// on the relay and the saved copy, so a later run finishes once it is
+/// approved; a request the relay no longer has (expired, or removed by an
+/// approver) and a grant from an unexpected vault remove the saved copy.
 pub async fn join_vault(
     vault: &mut Vault,
     transport: &VaultSyncTransport,
     options: &JoinOptions,
-    on_posted: &mut dyn FnMut(&EnrollmentRequest),
+    on_waiting: &mut dyn FnMut(&EnrollmentRequest, RequestOrigin),
 ) -> Result<JoinReport> {
-    if vault.is_initialized() {
+    if vault.is_initialized() && vault.is_device() {
         bail!("this host already has a vault; use `ah credentials unlock` to open it");
     }
+    // The vault a copied `umk.json` belongs to: the only one this host may join.
+    let held_vault = if vault.is_initialized() {
+        Some(
+            vault
+                .vault_fingerprint()
+                .map_err(|e| anyhow!("read the vault this host holds: {e}"))?,
+        )
+    } else {
+        None
+    };
     if options.passphrase.is_empty() {
         bail!("a passphrase is required to protect the vault on this device");
     }
     // A pin that is too short to mean anything (or not a fingerprint at all) is an
     // error before a request is posted, never a pin that passes by chance.
     if let Some(pin) = &options.expect_vault_fingerprint {
-        let digits = normalize_fingerprint(pin);
-        if digits.len() < MIN_FINGERPRINT_HEX_DIGITS
-            || !digits.chars().all(|c| c.is_ascii_hexdigit())
-        {
+        check_vault_pin(pin)?;
+    }
+    let saved_path = vault.pending_enrollment_path();
+    let saved = vault.pending_enrollment().map_err(|e| {
+        anyhow!(
+            "read the pending enrollment at {}: {e}",
+            saved_path.display()
+        )
+    })?;
+
+    let (generated, request, saved_pin, origin) = match saved {
+        Some(saved) => {
+            if !same_server(&saved.server, &options.server) {
+                bail!(
+                    "this host is waiting for the approval of an enrollment request it posted to \
+                     {}, not {}; run `ah credentials device enroll --server {}` to resume it, or \
+                     delete {} to drop it",
+                    saved.server,
+                    options.server,
+                    saved.server,
+                    saved_path.display()
+                );
+            }
+            let generated = saved.open(&options.passphrase).map_err(|e| {
+                anyhow!(
+                    "could not open the pending enrollment saved at {} ({e}); give the \
+                     passphrase the earlier `ah credentials device enroll` was given, or delete \
+                     that file to start over",
+                    saved_path.display()
+                )
+            })?;
+            (
+                generated,
+                saved.request,
+                saved.expect_vault_fingerprint,
+                RequestOrigin::Resumed,
+            )
+        }
+        None => {
+            let generated = generate_device();
+            let request = new_enrollment_request(&generated, &options.device_name);
+            let request_json =
+                serde_json::to_value(&request).context("encode the enrollment request")?;
+            transport
+                .post_enrollment_request(&request_json)
+                .await
+                .context("post the device enrollment request")?;
+            // Saved before anything waits on it, so that the approval can
+            // happen after this run ends. A request that cannot be saved could
+            // only be finished by this run: it is withdrawn instead.
+            let saved = ah_vault::PendingDeviceEnrollment::seal(
+                &generated,
+                &request,
+                &options.server,
+                options.expect_vault_fingerprint.as_deref(),
+                chrono::Utc::now().timestamp_millis(),
+                &options.passphrase,
+            )
+            .and_then(|saved| vault.save_pending_enrollment(&saved));
+            if let Err(error) = saved {
+                let _ = transport.delete_enrollment(&request.id).await;
+                bail!(
+                    "could not save the enrollment request at {} ({error}); it was withdrawn \
+                     from the server",
+                    saved_path.display()
+                );
+            }
+            (generated, request, None, RequestOrigin::Posted)
+        }
+    };
+    let grant = match await_grant(transport, &request, origin, options, on_waiting).await? {
+        GrantWait::Granted(grant) => *grant,
+        GrantWait::Gone => {
+            let _ = vault.clear_pending_enrollment();
             bail!(
-                "--vault-fingerprint needs at least {MIN_FINGERPRINT_HEX_DIGITS} hex digits, as \
-                 `ah credentials device list` shows the vault fingerprint"
+                "the enrollment request this host posted (fingerprint {}) is no longer on the \
+                 server: it expired (the server keeps a request for one hour) or was removed. \
+                 Nothing was joined and the saved request was deleted; run `ah credentials \
+                 device enroll` again to post a new one",
+                request.computed_fingerprint().short
             );
         }
-    }
-    let generated = generate_device();
-    let request = new_enrollment_request(&generated, &options.device_name);
-    let request_json = serde_json::to_value(&request).context("encode the enrollment request")?;
-    transport
-        .post_enrollment_request(&request_json)
-        .await
-        .context("post the device enrollment request")?;
-    on_posted(&request);
-
-    let grant = match await_grant(transport, &request.id, options).await {
-        Ok(grant) => grant,
-        Err(error) => {
-            // Leave nothing behind on the relay for a request that will not be
-            // approved; the cleanup failing is not worth masking the cause.
-            let _ = transport.delete_enrollment(&request.id).await;
-            return Err(error);
+        GrantWait::TimedOut => {
+            bail!(
+                "no device approved the enrollment within {} seconds. The request stays on the \
+                 server (for one hour after it was posted) and this host keeps it: approve it \
+                 with `ah credentials device approve {}` on an enrolled device, then run `ah \
+                 credentials device enroll` here again to finish",
+                options.wait.as_secs(),
+                request.computed_fingerprint().short
+            );
         }
     };
     let vault_fingerprint = grant.vault_fingerprint();
-    if let Some(expected) = &options.expect_vault_fingerprint {
+    for expected in [
+        options.expect_vault_fingerprint.as_ref(),
+        saved_pin.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
         let expected = normalize_fingerprint(expected);
         if expected.is_empty() || !vault_fingerprint.digest_hex.starts_with(&expected) {
             let _ = transport.delete_enrollment(&request.id).await;
+            let _ = vault.clear_pending_enrollment();
             bail!(
                 "the enrollment was granted by a vault with fingerprint {}, not the expected \
                  one; nothing was joined. If you did not expect another vault, do not \
@@ -291,12 +401,32 @@ pub async fn join_vault(
             );
         }
     }
-    vault
-        .join_with_grant(generated, &grant, &options.passphrase)
-        .map_err(|e| anyhow!("join the vault: {e}"))?;
+    if let Some(held) = &held_vault {
+        if held.digest_hex != vault_fingerprint.digest_hex {
+            let _ = transport.delete_enrollment(&request.id).await;
+            let _ = vault.clear_pending_enrollment();
+            bail!(
+                "the enrollment was granted by the vault with fingerprint {}, but this host holds \
+                 the vault {}; nothing was joined. Approve the request on a device of the vault \
+                 this host holds.",
+                vault_fingerprint.short,
+                held.short,
+            );
+        }
+    }
+    vault.join_with_grant(generated, &grant, &options.passphrase).map_err(|e| {
+        anyhow!(
+            "join the vault: {e}; the request is kept: run `ah credentials device enroll` again, \
+             or delete {} to start over",
+            saved_path.display()
+        )
+    })?;
     // The grant has served its purpose; the relay copy is ciphertext only, but
-    // there is no reason to keep it.
+    // there is no reason to keep it, nor the saved request.
     let _ = transport.delete_enrollment(&request.id).await;
+    if let Err(error) = vault.clear_pending_enrollment() {
+        warn!(error = %error, "could not remove the joined enrollment request");
+    }
 
     Ok(JoinReport {
         device_id: request.id.clone(),
@@ -306,33 +436,66 @@ pub async fn join_vault(
     })
 }
 
-/// Poll the relay until the request is granted, expires, or `options.wait`
-/// runs out.
+/// Refuse a `--vault-fingerprint` that cannot name a vault.
+fn check_vault_pin(pin: &str) -> Result<()> {
+    let digits = normalize_fingerprint(pin);
+    if digits.len() < MIN_FINGERPRINT_HEX_DIGITS || !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!(
+            "--vault-fingerprint needs at least {MIN_FINGERPRINT_HEX_DIGITS} hex digits, as \
+             `ah credentials device list` shows the vault fingerprint"
+        );
+    }
+    Ok(())
+}
+
+/// Whether two server base URLs name the same server (a trailing `/` aside).
+fn same_server(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+/// What waiting for an approval ended with.
+enum GrantWait {
+    /// An enrolled device approved the request (boxed: the grant is far
+    /// larger than the other outcomes).
+    Granted(Box<EnrollmentGrant>),
+    /// The relay no longer has the request (expired, or removed).
+    Gone,
+    /// `options.wait` ran out with the request still pending.
+    TimedOut,
+}
+
+/// Poll the relay until the request is granted, is gone, or `options.wait`
+/// runs out. `on_waiting` is called once, before the first wait, and not at
+/// all when the first answer settles it. A relay that cannot be reached is an
+/// error (the saved request is kept for the next run).
 async fn await_grant(
     transport: &VaultSyncTransport,
-    request_id: &str,
+    request: &EnrollmentRequest,
+    origin: RequestOrigin,
     options: &JoinOptions,
-) -> Result<EnrollmentGrant> {
+    on_waiting: &mut dyn FnMut(&EnrollmentRequest, RequestOrigin),
+) -> Result<GrantWait> {
     let deadline = tokio::time::Instant::now() + options.wait;
+    let mut announced = false;
     loop {
-        let entry = transport
-            .get_enrollment(request_id)
+        let Some(entry) = transport
+            .get_enrollment(&request.id)
             .await
             .context("poll for the enrollment approval")?
-            .ok_or_else(|| {
-                anyhow!("the enrollment request expired or was removed on the server")
-            })?;
+        else {
+            return Ok(GrantWait::Gone);
+        };
         if let Some(grant) = entry.grant {
             return serde_json::from_value(grant)
+                .map(|grant| GrantWait::Granted(Box::new(grant)))
                 .context("the enrollment grant on the relay is malformed");
         }
+        if !announced {
+            on_waiting(request, origin);
+            announced = true;
+        }
         if tokio::time::Instant::now() >= deadline {
-            bail!(
-                "no device approved the enrollment within {} seconds; run \
-                 `ah credentials device approve <fingerprint>` on an enrolled device and \
-                 enroll again",
-                options.wait.as_secs()
-            );
+            return Ok(GrantWait::TimedOut);
         }
         tokio::time::sleep(options.poll_interval).await;
     }
@@ -375,9 +538,26 @@ pub async fn run_enroll(
 ) -> Result<()> {
     let credentials_dir = credentials_dir(config)?;
     let mut vault = Vault::open(&credentials_dir);
-    if vault.is_initialized() {
+    if vault.is_initialized() && vault.is_device() {
         bail!(
             "this host already has a vault at {}; use `ah credentials unlock` to open it",
+            credentials_dir.display()
+        );
+    }
+    // A copied `umk.json` makes this host a holder of the vault key but not a
+    // device of the vault (decision Q49): it enrolls into that vault like a
+    // new host, approved by an enrolled device, and the copy is replaced.
+    let copied_vault = vault.is_initialized();
+    if copied_vault {
+        let held = vault
+            .vault_fingerprint()
+            .map_err(|e| anyhow!("read the vault this host holds: {e}"))?;
+        eprintln!(
+            "This host holds a copy of the vault {} at {} but is not one of its devices. \
+             Enrolling makes it a device of that vault (a grant from any other vault is \
+             refused); its copied key file is replaced by this device's own, protected by the \
+             passphrase given now.",
+            held.short,
             credentials_dir.display()
         );
     }
@@ -401,6 +581,7 @@ pub async fn run_enroll(
         device_name
     };
     let options = JoinOptions {
+        server: server.clone(),
         device_name,
         passphrase: passphrase.clone(),
         expect_vault_fingerprint: args.vault_fingerprint.clone(),
@@ -408,19 +589,25 @@ pub async fn run_enroll(
         poll_interval: DEFAULT_POLL_INTERVAL,
     };
     let json = args.json;
-    let mut announce = |request: &EnrollmentRequest| {
+    let mut announce = |request: &EnrollmentRequest, origin: RequestOrigin| {
         // stderr: the fingerprint is read by a human on this screen, and must
         // not disturb a `--json` report on stdout.
         let fingerprint = request.computed_fingerprint();
+        let resumed = match origin {
+            RequestOrigin::Posted => "",
+            RequestOrigin::Resumed => "Resuming the enrollment request this host posted earlier.\n",
+        };
         eprintln!(
-            "Waiting for approval from an enrolled device ({server}).\n  \
+            "{resumed}Waiting for approval from an enrolled device ({server}).\n  \
              This device: {} ({})\n  Fingerprint: {}   ({})\n\
-             On an enrolled, unlocked device run:\n  ah credentials device approve {}",
+             On an enrolled, unlocked device run:\n  ah credentials device approve {}\n\
+             If this command stops waiting first, run it again here after the approval.",
             request.name, request.id, fingerprint.short, fingerprint.phrase, fingerprint.short
         );
     };
     let report = join_vault(&mut vault, &transport, &options, &mut announce).await?;
-    if args.vault_fingerprint.is_none() {
+    // A copied vault pins the vault itself, so there is nothing to compare.
+    if args.vault_fingerprint.is_none() && !copied_vault {
         // Without a pin this device accepted whichever vault the server's relay
         // answered with. Say which one, so the operator can compare it with
         // `ah credentials device list` on a device they trust (stderr, so a
@@ -449,6 +636,7 @@ pub async fn run_enroll(
                 passphrase: Some(passphrase),
                 json,
                 include_rotating: false,
+                accounts: Vec::new(),
             },
         )
         .await?;
@@ -583,13 +771,14 @@ mod tests {
             VaultSyncTransport::from_url_api_key("http://127.0.0.1:9", "unused").unwrap();
         for pin in ["", "ab", "ABCD:EF01", "zzzz:zzzz:zzzz:zzzz"] {
             let options = JoinOptions {
+                server: "http://127.0.0.1:9".to_string(),
                 device_name: "d".to_string(),
                 passphrase: "p".to_string(),
                 expect_vault_fingerprint: Some(pin.to_string()),
                 wait: Duration::from_millis(10),
                 poll_interval: Duration::from_millis(10),
             };
-            let error = join_vault(&mut vault, &transport, &options, &mut |_| {})
+            let error = join_vault(&mut vault, &transport, &options, &mut |_, _| {})
                 .await
                 .unwrap_err()
                 .to_string();

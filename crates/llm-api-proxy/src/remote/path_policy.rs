@@ -323,14 +323,55 @@ const OPENCODE_GATEWAY: &[Rule] = &[
     rule(POST, "/zen/go/v1/models/*:streamGenerateContent"),
 ];
 
-/// `api.githubcopilot.com`: OpenCode 1.19.0's Copilot login (its GitHub
-/// OAuth token is the bearer; there is no token exchange in 1.19): models,
-/// chat completions, Responses and Anthropic messages.
+/// `api.githubcopilot.com`: OpenCode 1.19.0's Copilot login and GitHub
+/// Copilot CLI 1.0.40 (decision Q55; the GitHub token is the bearer, there is
+/// no token exchange in either): models, chat completions, Responses,
+/// Anthropic messages and embeddings, and Copilot CLI's auto-model session
+/// (`POST /models/session`, which answers a `Copilot-Session-Token`). Not
+/// allowed: the GitHub MCP server (`/mcp`, `/mcp/readonly`, which act on the
+/// account's repositories with its token; a remote-mode launch disables
+/// Copilot's built-in MCP servers), the remote and cloud agent sessions
+/// (`/agents/...`) and everything else.
 const GITHUB_COPILOT: &[Rule] = &[
     rule(GET, "/models"),
+    rule(POST, "/models/session"),
     rule(POST, "/chat/completions"),
     rule(POST, "/responses"),
     rule(POST, "/v1/messages"),
+    rule(POST, "/embeddings"),
+];
+
+/// `openrouter.ai`: Goose 1.50.1's OpenRouter provider (decision Q53):
+/// chat completions and the model list (`goose-providers` `openrouter`,
+/// `api/v1/...`). Not allowed: the key-management API (`/api/v1/keys`,
+/// which creates and deletes API keys with a provisioning key), the
+/// credits, activity and account endpoints and the web pages.
+const OPENROUTER: &[Rule] = &[
+    rule(POST, "/api/v1/chat/completions"),
+    rule(GET, "/api/v1/models"),
+    rule(GET, "/api/v1/models/**"),
+];
+
+/// Alibaba Model Studio's (DashScope's) regional hosts: Qwen Code 0.23.4 in
+/// its `openai` (and `openai-responses`) auth type against
+/// `/compatible-mode/v1` (decision Q54): chat completions, Responses,
+/// embeddings and models. Not allowed: the native DashScope API
+/// (`/api/v1/...`: applications, files, fine-tuning, workspaces) and the
+/// console.
+const DASHSCOPE_COMPATIBLE: &[Rule] = &[
+    rule(POST, "/compatible-mode/v1/chat/completions"),
+    rule(POST, "/compatible-mode/v1/responses"),
+    rule(POST, "/compatible-mode/v1/embeddings"),
+    rule(GET, "/compatible-mode/v1/models"),
+];
+
+/// The Qwen Coding Plan's hosts (`coding[-intl].dashscope.aliyuncs.com`):
+/// Qwen Code 0.23.4's Coding Plan base URL is `/v1` (decision Q54).
+const DASHSCOPE_CODING: &[Rule] = &[
+    rule(POST, "/v1/chat/completions"),
+    rule(POST, "/v1/responses"),
+    rule(POST, "/v1/embeddings"),
+    rule(GET, "/v1/models"),
 ];
 
 /// `ampcode.com`: Amp 0.0.1792022479. Observed in the real-binary runs:
@@ -546,6 +587,36 @@ const POLICIES: &[HostPolicy] = &[
         denied: &[],
     },
     HostPolicy {
+        host: "openrouter.ai",
+        allowed: OPENROUTER,
+        denied: &[],
+    },
+    HostPolicy {
+        host: "dashscope.aliyuncs.com",
+        allowed: DASHSCOPE_COMPATIBLE,
+        denied: &[],
+    },
+    HostPolicy {
+        host: "dashscope-intl.aliyuncs.com",
+        allowed: DASHSCOPE_COMPATIBLE,
+        denied: &[],
+    },
+    HostPolicy {
+        host: "dashscope-us.aliyuncs.com",
+        allowed: DASHSCOPE_COMPATIBLE,
+        denied: &[],
+    },
+    HostPolicy {
+        host: "coding.dashscope.aliyuncs.com",
+        allowed: DASHSCOPE_CODING,
+        denied: &[],
+    },
+    HostPolicy {
+        host: "coding-intl.dashscope.aliyuncs.com",
+        allowed: DASHSCOPE_CODING,
+        denied: &[],
+    },
+    HostPolicy {
         host: "api2.cursor.sh",
         allowed: CURSOR,
         denied: &[],
@@ -620,6 +691,17 @@ pub const KNOWN_MINTING: &[(&str, &str, &str)] = &[
     ("opencode.ai", "POST", "/console/auth/device/token"),
     ("opencode.ai", "GET", "/console/api/user"),
     ("api.githubcopilot.com", "GET", "/copilot_internal/v2/token"),
+    // G9 (Q55): the GitHub MCP server acts on the account's repositories
+    // with its token; remote agent sessions start work on the account.
+    ("api.githubcopilot.com", "POST", "/mcp"),
+    ("api.githubcopilot.com", "POST", "/mcp/readonly"),
+    ("api.githubcopilot.com", "POST", "/agents/sessions"),
+    // G9 (Q53): OpenRouter's key-management API.
+    ("openrouter.ai", "POST", "/api/v1/keys"),
+    ("openrouter.ai", "GET", "/api/v1/credits"),
+    // G9 (Q54): DashScope's native API (applications, files).
+    ("dashscope.aliyuncs.com", "POST", "/api/v1/files"),
+    ("coding.dashscope.aliyuncs.com", "POST", "/api/v1/files"),
     ("ampcode.com", "POST", "/api/auth/cli-redeem"),
     ("ampcode.com", "POST", "/api/auth/oauth-logout"),
     ("api2.cursor.sh", "POST", "/auth/exchange_user_api_key"),
@@ -972,6 +1054,25 @@ mod tests {
             ("api.x.ai", "POST", "/v1/responses"),
             ("opencode.ai", "POST", "/zen/v1/responses"),
             ("api.githubcopilot.com", "POST", "/chat/completions"),
+            // G9 (Q53-Q55): Goose's OpenRouter provider, Qwen Code on
+            // DashScope and the Coding Plan, Copilot CLI's auto model.
+            ("openrouter.ai", "POST", "/api/v1/chat/completions"),
+            (
+                "dashscope.aliyuncs.com",
+                "POST",
+                "/compatible-mode/v1/chat/completions",
+            ),
+            (
+                "dashscope-intl.aliyuncs.com",
+                "GET",
+                "/compatible-mode/v1/models",
+            ),
+            (
+                "coding.dashscope.aliyuncs.com",
+                "POST",
+                "/v1/chat/completions",
+            ),
+            ("api.githubcopilot.com", "POST", "/models/session"),
             ("ampcode.com", "POST", "/api/internal"),
             ("ampcode.com", "POST", "/api/thread-actors"),
             ("ampcode.com", "POST", "/api/telemetry"),

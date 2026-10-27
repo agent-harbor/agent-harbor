@@ -290,7 +290,7 @@ impl Supervised {
     fn write_fake_agent(&self, extra: &str) -> PathBuf {
         let path = self.bin.join("claude");
         let ah = ah_bin();
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &path,
             format!(
                 r#"#!/bin/sh
@@ -327,9 +327,6 @@ exit 0
             ),
         )
         .expect("write the stand-in agent");
-        let mut permissions = std::fs::metadata(&path).expect("stat the agent").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&path, permissions).expect("make the agent executable");
         path
     }
 

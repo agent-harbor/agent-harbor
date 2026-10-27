@@ -263,9 +263,15 @@ enrollment, the SVID its fleet connection to the hub is authenticated with
    scheme of its own. A single-user hub accepts the scheme on exactly the two
    recording routes of the session the token names, and the handlers re-check
    at use time that the session is still placed on the executor the token was
-   issued to. Any other route, any other session, or a session placed
-   elsewhere since, is refused. The hosted platform does not accept this
-   scope (the `session_import` scope below is accepted in both modes).
+   issued to. One more route admits it, for a continuation the hub placed on
+   the executor to resume an archived session (Fleet-Session-Archive.md §5,
+   "Executor targeting"): `GET /api/v1/sessions/{id}/recording?format=ahr`
+   of the one session that continuation continues (`continues_from`), while
+   the continuation is still placed on that executor and its run has not
+   ended. Any other route, any
+   other session, or a session placed elsewhere since, is refused. The hosted
+   platform does not accept this scope (the `session_import` scope below is
+   accepted in both modes).
 4. When the hub refuses an expired token (or after a hub restart), the
    uploader asks for a new one over the enrollment's connection that is live
    then, and retries once. A refused request is terminal for that session's
@@ -379,12 +385,38 @@ entry, and no vault on the host. It:
 
 1. generates this host's device keypair and posts an enrollment request (public
    keys, name, fingerprint, self-signature: no secret) to the server's **blind
-   enrollment relay**;
+   enrollment relay**, and saves the request and keypair on this host (below);
 2. prints the request's **fingerprint** (`XXXX:XXXX:XXXX:XXXX` and a word
    phrase) and waits, up to `--wait` (default 900 s), for an approval;
 3. receives the **grant**, verifies it, joins the vault, protects it with a
    passphrase of **this device's own** (`--passphrase`, `AH_VAULT_PASSPHRASE`
    or a prompt), leaves it unlocked, and pulls (`--no-pull` skips the pull).
+
+**The approval does not have to happen while `enroll` waits.** The passphrase is
+asked for before the request is posted, and the request is saved in
+`vault/pending-enrollment.json` under the credentials directory (owner-only
+file, owner-only directory): the request as posted, the server it was posted
+to, the `--vault-fingerprint` pin it was given, and the device keypair, whose
+private half is wrapped under a Root Unlock Key derived from that passphrase
+(Argon2id with a Secret Key and salt of its own), the protection a joined
+device's keypair has in `this-device.json`. When `--wait` runs out, or the
+command is interrupted, the request stays on the relay and on the host; the
+timeout says so and nothing is withdrawn. A later `ah credentials device enroll`
+on the host finds the saved request and resumes it instead of posting another:
+
+- it needs the same passphrase (another one opens nothing and drops nothing; the
+  message names the file to delete to start over) and the same server (another
+  `--server` is refused with the one to use); the request keeps the name it was
+  posted with, and a grant must match the saved pin as well as any given now;
+- it asks the relay for the request: **approved**, it joins with the saved
+  keypair at once; **still pending**, it prints the fingerprint again and waits
+  up to `--wait`, keeping everything when that runs out again; **gone** (the
+  relay keeps a request for one hour, and its owner can remove it with
+  `DELETE /api/v1/vault/enrollments/{id}`), it deletes the saved request, joins nothing, and says to run `enroll`
+  again to post a new one. A relay that cannot be reached keeps everything.
+
+Joining removes the relay entry and the saved request. A grant from a vault
+other than the pinned one removes both, as before.
 
 The approval is the operator's act on a device that already holds the vault:
 `ah credentials device pending` lists the waiting requests with their

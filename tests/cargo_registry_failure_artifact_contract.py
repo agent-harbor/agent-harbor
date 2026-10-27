@@ -141,11 +141,19 @@ def validate_workflow(workflow: str) -> None:
     jobs = document.get("jobs")
     require(isinstance(jobs, dict), f"{SOURCE}: jobs must be a mapping")
     parsed_job = jobs.get("lint")
+    # The gate must stay on a self-hosted Linux x64 runner; which class of
+    # self-hosted runner serves it is a capacity decision, so extra labels
+    # are allowed. `lint` carries `bare-metal` because it substitutes the
+    # devshell and builds the workspace, which needs a warm CARGO_TARGET_DIR.
+    # The `wrong-lint-runner` mutation below still proves a move to a
+    # GitHub-hosted runner is rejected.
+    parsed_labels = parsed_job.get("runs-on") if isinstance(parsed_job, dict) else None
     require(
         isinstance(parsed_job, dict)
         and "if" not in parsed_job
         and "continue-on-error" not in parsed_job
-        and parsed_job.get("runs-on") == ["self-hosted", "linux", "x64"],
+        and isinstance(parsed_labels, list)
+        and {"self-hosted", "linux", "x64"}.issubset(set(parsed_labels)),
         f"{SOURCE}: required lint job cannot be disabled or failure-masked",
     )
     steps = parsed_job.get("steps")
@@ -266,6 +274,20 @@ def replace_once(original: str, old: str, new: str, label: str) -> str:
     return original.replace(old, new, 1)
 
 
+def runs_on_line(job: str, label: str) -> str:
+    """The job's own `runs-on:` line, whatever labels it carries.
+
+    A mutation that retargets the runner must not hard-code today's label
+    set: the labels are a capacity decision and do change (`lint` gained
+    `bare-metal`), and a fixture spelling them out silently stops matching,
+    which makes `replace_once` fail the whole contract instead of testing it.
+    """
+
+    matches = [line for line in job.splitlines(keepends=True) if line.startswith("    runs-on:")]
+    require(len(matches) == 1, f"{label}: lint job must declare exactly one runs-on")
+    return matches[0]
+
+
 def assert_mutations_rejected(
     workflow: str, justfile: str, gate_wrapper: str, source_wrapper: str
 ) -> int:
@@ -323,7 +345,10 @@ def assert_mutations_rejected(
         job.replace(fast, placeholder, 1).replace(gate, fast, 1).replace(placeholder, gate, 1),
     )
     mutate_job("disabled-lint-job", replace_once(job, "    steps:\n", "    if: false\n    steps:\n", "disabled-lint-job"))
-    mutate_job("wrong-lint-runner", replace_once(job, "runs-on: [self-hosted, linux, x64]", "runs-on: ubuntu-latest", "wrong-lint-runner"))
+    mutate_job(
+        "wrong-lint-runner",
+        replace_once(job, runs_on_line(job, "wrong-lint-runner"), "    runs-on: ubuntu-latest\n", "wrong-lint-runner"),
+    )
     mutate_job(
         "failure-masked-lint-job",
         replace_once(job, "    steps:\n", "    continue-on-error: true\n    steps:\n", "failure-masked-lint-job"),

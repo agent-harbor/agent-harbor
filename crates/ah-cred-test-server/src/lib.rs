@@ -230,12 +230,20 @@ impl AppState {
         self.with_inference(|inference| {
             inference.script = script;
             inference.calls.clear();
+            inference.messages_requests.clear();
         });
     }
 
     /// How many inference requests each scripted account made.
     pub fn inference_calls(&self) -> std::collections::BTreeMap<String, u64> {
         self.with_inference(|inference| inference.calls.clone())
+    }
+
+    /// The shape of every `POST /v1/messages` request since the script was
+    /// last set, in arrival order (Account Limits Dashboard AL25): never a
+    /// message's content or a credential.
+    pub fn messages_requests(&self) -> Vec<crate::inference::MessagesRequestShape> {
+        self.with_inference(|inference| inference.messages_requests.clone())
     }
 
     /// Run a closure with mutable access to the browser usage-page state.
@@ -422,6 +430,13 @@ pub fn build_router(state: AppState) -> Router {
         // GitHub Copilot and OpenRouter (Account Limits Dashboard AL14).
         .route("/copilot_internal/user", get(usage::copilot_user))
         .route("/api/v1/key", get(usage::openrouter_key))
+        // DeepSeek, Kimi and Z.ai (Account Limits Dashboard AL20).
+        .route("/user/balance", get(usage::deepseek_balance))
+        .route("/v1/users/me/balance", get(usage::moonshot_balance))
+        .route(
+            "/api/monitor/usage/quota/limit",
+            get(usage::zai_quota_limit),
+        )
         // The Code Assist RPCs (`/v1internal:<method>`). The router reads a
         // `:` in a path as the start of a parameter, so one route takes every
         // `/v1internal…` path and `usage::code_assist_rpc` dispatches on the

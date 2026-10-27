@@ -101,6 +101,9 @@ pub fn production_context(
         state_dir: crate::llm_proxy_client::default_state_dir()?,
         remote: configured_remote(),
         serve_remote_dir,
+        // Set only when this command runs inside a unit that loads
+        // credentials (decision Q62).
+        systemd_credential: ah_proxy_ca_custody::SystemdCredential::from_env(),
     })
 }
 

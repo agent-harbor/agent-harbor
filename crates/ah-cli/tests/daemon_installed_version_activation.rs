@@ -1961,23 +1961,10 @@ struct TestLog {
 }
 
 fn create_executable_file(path: &Path) -> std::io::Result<()> {
-    let mut file = File::create(path)?;
-    writeln!(file, "#!/bin/sh")?;
-    writeln!(file, "case \"$1\" in --version) exit 0;; esac")?;
-    writeln!(file, "exit 0")?;
-    make_executable(path, &file)?;
-    Ok(())
-}
-
-fn make_executable(path: &Path, file: &File) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = file.metadata()?.permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions)?;
-    }
-    Ok(())
+    ah_test_process_tree::write_executable(
+        path,
+        "#!/bin/sh\ncase \"$1\" in --version) exit 0;; esac\nexit 0\n",
+    )
 }
 
 impl TestLog {

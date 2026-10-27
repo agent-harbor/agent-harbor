@@ -593,6 +593,15 @@ impl Server {
                 );
                 dependency_tasks.push(deriver.abort_handle());
             }
+            // Account limits (AL18): prune the history to the retention
+            // tiers, on a daemon and on a server alike, holding back this
+            // device's observations no sync server has acknowledged yet.
+            let retention = crate::account_limits::retention::spawn_history_retention(
+                std::sync::Arc::clone(&state.db),
+                config.account_limits_device_id.clone(),
+                config.account_limits_sync.clone(),
+            );
+            dependency_tasks.push(retention.abort_handle());
         }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
@@ -1663,6 +1672,25 @@ impl Server {
                 "/sessions/import",
                 post(handlers::session_import::import_session),
             )
+            // Fleet-Session-Archive FSA7 — register the continuation of a
+            // session resumed from its archived recording; the recording
+            // uploads through the two routes below.
+            .route(
+                "/sessions/:id/continuations",
+                post(handlers::session_continuation::register_continuation),
+            )
+            // Fleet-Session-Archive FSA7 — resume a session's archived recording
+            // on one of the caller's enrolled executors.
+            .route(
+                "/sessions/:id/continuations/launch",
+                post(handlers::session_continuation::launch_continuation),
+            )
+            // Fleet-Session-Archive FSA7b — resume a native session in place on
+            // the enrolled executor whose store holds it.
+            .route(
+                "/native-sessions/resume",
+                post(handlers::session_continuation::resume_native_session),
+            )
             // M10 — AHR upstream streaming
             .route(
                 "/sessions/:id/recording/append",
@@ -2124,6 +2152,25 @@ impl Server {
             .route(
                 "/chat-history/facets",
                 get(handlers::chat_history::get_facets),
+            )
+            // SDS8: the history conversation model, per source
+            // (`ah history`, `ah mcp history`).
+            .route("/history/sources", get(handlers::history::get_sources))
+            // SDS9: run the history adapters of the configured accounts
+            // (human UIs only; `ah history sync`).
+            .route("/history/sync", post(handlers::history::post_sync))
+            .route(
+                "/history/conversations",
+                get(handlers::history::list_conversations),
+            )
+            .route("/history/search", get(handlers::history::search))
+            .route(
+                "/history/conversations/:id",
+                get(handlers::history::get_conversation),
+            )
+            .route(
+                "/history/conversations/:id/thread",
+                get(handlers::history::get_thread),
             )
             // Delta application (M46: cross-environment delta transfer)
             .route("/delta/apply", post(handlers::delta::apply_delta_handler))
@@ -2593,6 +2640,17 @@ impl Server {
                 .route(
                     "/audit/data-sources",
                     get(crate::data_access::handlers::list_audit),
+                )
+                // SDS10: answering an endpoint's dynamic operations. Human-UI-only
+                // (`crate::data_auth::is_human_ui_route`), so a session cannot
+                // approve its own request.
+                .route(
+                    "/sessions/:id/endpoint-approvals",
+                    get(handlers::endpoint_approvals::list_endpoint_approvals),
+                )
+                .route(
+                    "/sessions/:id/endpoint-approvals/:rid/decision",
+                    post(handlers::endpoint_approvals::resolve_endpoint_approval),
                 )
         } else {
             api_routes
@@ -3899,6 +3957,12 @@ fn account_limits_routes() -> Router<AppState> {
             "/account-limits/events",
             get(handlers::account_limits::account_limits_events),
         )
+        // The pull of a synchronizing device (AL16): the stored latest rows.
+        // `sync` names no account (an account id always holds `:`).
+        .route(
+            "/account-limits/sync/windows",
+            get(handlers::account_limits::sync_account_limit_windows),
+        )
         // `POST /account-limits/observations:batch` (AL15) shares the
         // `{account_id}` pattern: an account id always holds `:`, so the
         // ingest's segment names no account (see the handler).
@@ -3917,6 +3981,11 @@ fn account_limits_routes() -> Router<AppState> {
         .route(
             "/account-limits/:account_id/refresh",
             post(handlers::account_limits::refresh_account_limits),
+        )
+        // One window's stored history (AL18), a read like the others.
+        .route(
+            "/account-limits/:account_id/history",
+            get(handlers::account_limits::account_limit_history),
         )
 }
 
@@ -4585,6 +4654,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn bind_with_listener_preserves_prebound_socket() {
         let mut log = TestLog::new("bind_with_listener_preserves_prebound_socket");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dynamic test listener");
@@ -4607,6 +4677,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn bind_with_listener_rejects_configured_address_mismatch() {
         let mut log = TestLog::new("bind_with_listener_rejects_configured_address_mismatch");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dynamic test listener");
@@ -4635,6 +4706,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn server_new_owns_and_aborts_dependency_tasks_on_drop() {
         // A project materializer directory of the test's own, so the
         // workspace feed's commit sweep starts without reading this user's.
@@ -4672,6 +4744,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn refused_server_boot_aborts_dependency_tasks() {
         let state_config = ServerConfig::default();
         let deps = MockServerDependencies::new(state_config.clone())
@@ -4707,6 +4780,7 @@ mod tests {
 
     /// Verifies ACP gateway binds when enabled in config.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn acp_flag_enables_gateway() {
         let mut log = TestLog::new("acp_flag_enables_gateway");
 
@@ -4749,6 +4823,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn branch_maintenance_worker_is_owned_and_aborted_with_server() {
         // See `server_new_owns_and_aborts_dependency_tasks_on_drop`.
         let materializer_dir = tempfile::tempdir().expect("materializer dir");
@@ -4853,6 +4928,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn real_hosted_config_is_accepted() {
         validate_security_config(&valid_real_hosted_config())
             .expect("a complete real-hosted PG config must validate");
@@ -4866,6 +4942,7 @@ mod tests {
     /// deployment (real-hosted or not) refuses to start with any, while a
     /// single-tenant server keeps them.
     #[test]
+    #[serial_test::parallel(env)]
     fn multi_tenant_configs_refuse_an_integration_registry() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("operations.toml");
@@ -4913,6 +4990,7 @@ mod tests {
     /// single-tenant, or the hosted shape's local identity fixtures — keeps
     /// it.
     #[test]
+    #[serial_test::parallel(env)]
     fn hosted_configs_refuse_a_server_side_workflow_command_registry() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("operations.toml");
@@ -4954,6 +5032,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn real_hosted_disables_unported_global_supervisors_only_on_strict_topology() {
         assert!(
             !should_start_unported_global_supervisors(&valid_real_hosted_config()),
@@ -4969,6 +5048,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unified_host_trusts_configured_front_door_origin_hosts() {
         let mut log = TestLog::new("unified-front-door-origin-hosts");
         let mut config = valid_real_hosted_config();
@@ -5018,6 +5098,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sqlite_real_hosted_is_refused() {
         // Forced RLS is PostgreSQL-only; the hosted plane must refuse SQLite.
         let mut c = valid_real_hosted_config();
@@ -5040,6 +5121,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_or_aliased_serving_configuration_is_refused() {
         let mut missing_request = valid_real_hosted_config();
         missing_request.platform.serving_database_url = None;
@@ -5079,6 +5161,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_jwt_trust_is_refused() {
         let mut no_issuer = valid_real_hosted_config();
         no_issuer.jwt_issuers = None;
@@ -5108,6 +5191,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_org_context_signer_is_refused_without_fallback() {
         let mut log = TestLog::new("missing_org_context_signer_is_refused_without_fallback");
         let mut config = valid_real_hosted_config();
@@ -5123,6 +5207,7 @@ mod tests {
     /// it refuses to start, naming the variable, rather than falling back to a
     /// key of its own.
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_sdk_token_or_executor_credential_key_is_refused_without_fallback() {
         let mut log = TestLog::new(
             "missing_sdk_token_or_executor_credential_key_is_refused_without_fallback",
@@ -5143,6 +5228,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_or_short_sso_kek_is_refused() {
         let mut no_kek = valid_real_hosted_config();
         no_kek.platform.sso_secrets_kek = None;
@@ -5161,6 +5247,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hosted_byo_requires_separate_https_gateway_origin() {
         let mut config = valid_real_hosted_config();
         config.platform.byo_executor_enabled = true;
@@ -5191,6 +5278,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hosted_byo_refuses_missing_shared_ca_identity() {
         let mut config = valid_real_hosted_config();
         config.platform.byo_executor_enabled = true;
@@ -5202,6 +5290,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn readiness_fixtures_path_skips_real_hosted_checks() {
         // The OSS / readiness fixtures path (local_identity_fixtures_enabled) is
         // NOT subject to the real-hosted invariants — it may run on SQLite without

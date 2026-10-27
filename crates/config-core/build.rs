@@ -503,6 +503,31 @@ mod schema {
         pub snippets_per_hour: Option<u64>,
         /// Content bytes served per hour (`"2MiB"` or a bare integer).
         pub bytes_per_hour: Option<ByteCount>,
+        /// Result rows an agent session reads from a `postgres` endpoint per
+        /// hour. Endpoints only.
+        pub rows_per_hour: Option<u64>,
+    }
+
+    /// An endpoint's protocol
+    /// (mirrors `ah_config_types::data_sources::EndpointProtocol`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum EndpointProtocol {
+        Postgres,
+        Mysql,
+        Redis,
+        Http,
+        Grpc,
+        Tls,
+    }
+
+    /// TLS on an endpoint's upstream connection
+    /// (mirrors `ah_config_types::data_sources::UpstreamTlsMode`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum UpstreamTlsMode {
+        Verify,
+        Disable,
     }
 
     /// Whether a session may be granted a data source
@@ -541,6 +566,32 @@ mod schema {
         /// Whether a granted directory may be exposed read-write (default
         /// `false`). Directories only.
         pub writable: Option<bool>,
+        /// An endpoint's protocol (`postgres`, `http`, `grpc`, `tls`).
+        /// Endpoints only, and only from the user's own layers.
+        pub protocol: Option<EndpointProtocol>,
+        /// Where an endpoint's broker connects, never a credential.
+        /// Endpoints only, and only from the user's own layers.
+        pub upstream: Option<String>,
+        /// The credential the broker presents upstream, as a reference
+        /// (`vault:<name>`), never a value. Endpoints only.
+        pub credential: Option<String>,
+        /// TLS on the broker's upstream connection. Endpoints only.
+        pub upstream_tls: Option<UpstreamTlsMode>,
+        /// An extra trust anchor (absolute path to a PEM file) for the
+        /// upstream's certificate. Endpoints only.
+        pub upstream_ca: Option<String>,
+        /// For `http` and `grpc` endpoints: the header that carries the
+        /// credential (default `authorization`).
+        pub auth_header: Option<String>,
+        /// Refuse every operation that may write (default `true`).
+        /// Inspectable endpoints only (not `tls`).
+        pub read_only: Option<bool>,
+        /// Glob allowlist of the operations admitted without approval.
+        /// Inspectable endpoints only.
+        pub allowed_operations: Option<Vec<String>>,
+        /// Let a human approve an operation outside the allowlist (default
+        /// `false`). Inspectable endpoints only.
+        pub allow_dynamic: Option<bool>,
     }
 
     /// The protocol a custom LLM provider speaks
@@ -563,6 +614,71 @@ mod schema {
         pub base_url: String,
         /// The protocol it speaks.
         pub api: CustomLlmProviderApi,
+    }
+
+    /// The adapter that reads a history account (mirrors
+    /// `ah_config_types::data_sources::history_accounts::HistoryPlatform`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HistoryPlatform {
+        Slack,
+        SlackExport,
+        DiscordExport,
+        TelegramExport,
+        WhatsappExport,
+        Gmail,
+        Outlook,
+        Imap,
+        Github,
+        Gitlab,
+        AppleMessages,
+    }
+
+    /// IMAP transport security (mirrors
+    /// `ah_config_types::data_sources::history_accounts::ImapSecurity`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum ImapSecurity {
+        Tls,
+        None,
+    }
+
+    /// Minimal history account for schema generation (mirrors
+    /// `ah_config_types::data_sources::history_accounts::HistoryAccountConfig`).
+    /// Defined only by layers that may widen (SDS9).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct HistoryAccount {
+        /// The adapter that reads the account.
+        pub platform: Option<HistoryPlatform>,
+        /// `vault:<name>`: the vault service credential the adapter signs in
+        /// with; never a value.
+        #[schemars(regex(pattern = r"^vault:[A-Za-z0-9][A-Za-z0-9._-]*$"))]
+        pub credential: Option<String>,
+        /// The provider's account id the credential must sign in as (an export
+        /// or a local store: the account's name, required).
+        pub account: Option<String>,
+        /// The API base URL (https://, or http:// to a loopback host).
+        pub api_base: Option<String>,
+        /// The IMAP server's host name.
+        pub host: Option<String>,
+        /// The IMAP server's port (default 993).
+        pub port: Option<u16>,
+        /// IMAP transport security (tls, the default, or none on loopback).
+        pub security: Option<ImapSecurity>,
+        /// The IMAP login name.
+        pub username: Option<String>,
+        /// The IMAP mailboxes to read (default ["INBOX"]).
+        pub mailboxes: Option<Vec<String>>,
+        /// The GitHub repositories (owner/name) or GitLab projects (group/name)
+        /// to read.
+        pub repositories: Option<Vec<String>>,
+        /// The export directory or file, or the local store.
+        pub path: Option<String>,
+        /// The author names that are the user in an export.
+        pub self_names: Option<Vec<String>>,
+        /// Pages one sync fetches at most (default 20).
+        pub max_pages: Option<u32>,
     }
 
     /// Minimal step-up section for schema generation
@@ -662,6 +778,8 @@ mod schema {
         pub history: Option<History>,
         #[serde(rename = "data-sources")]
         pub data_sources: Option<std::collections::BTreeMap<String, DataSourceAccess>>,
+        #[serde(rename = "history-accounts")]
+        pub history_accounts: Option<std::collections::BTreeMap<String, HistoryAccount>>,
         #[serde(rename = "llm-providers")]
         pub llm_providers: Option<std::collections::BTreeMap<String, CustomLlmProvider>>,
         #[serde(rename = "step-up")]

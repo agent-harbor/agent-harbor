@@ -24,17 +24,31 @@
 //! acknowledged_seq` before persisting it, then bump the high-water-mark
 //! to the max `event_idx` actually written.  Re-posting an overlapping
 //! batch is therefore a no-op (200 OK + unchanged `acknowledged_seq`).
+//!
+//! Imported sessions (Fleet-Session-Archive.md §3, "Native-file check")
+//! add one rule: a re-import truncates the recording, so every append and
+//! finalize of an imported session names the recording generation its
+//! registration returned (`X-AH-Recording-Generation`), and one that names
+//! another generation is refused with `409` without touching the recording.
+//! The generation check, the writes and the high-water-mark update run under
+//! the session's events lock ([`AhrEventWriterRegistry::lock_session`]),
+//! which the re-import holds across its truncation, so a superseded upload
+//! can neither slip frames into the new recording nor move its
+//! high-water-mark. Live sessions keep the unlocked path above unchanged.
 
 use crate::ServerResult;
-use crate::ahr_events::events_ahr_path;
+use crate::ahr_events::{AhrEventWriterRegistry, events_ahr_path};
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
 use crate::recording_upload_auth::{RecordingUploadAuthorization, authorize_recording_upload};
 use crate::state::AppState;
-use ah_local_db::{RecordingsIndexStore, TenantContext};
+use ah_local_db::{
+    Database, DatabaseBackend, ImportedSessions, RecordingsIndexStore, TenantContext,
+};
 use ah_recorder::format::Record;
 use ah_rest_api_contract::{
-    RecordingAppendResponse, RecordingFinalizeRequest, RecordingFinalizeResponse, SessionEvent,
+    RECORDING_GENERATION_HEADER, RecordingAppendResponse, RecordingFinalizeRequest,
+    RecordingFinalizeResponse, SessionEvent,
 };
 use axum::{
     Extension, Json,
@@ -46,6 +60,7 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::json;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tracing::{debug, warn};
 
 const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
@@ -146,17 +161,110 @@ pub async fn append_recording(
     )
     .map_err(|e| ServerError::BadRequest(format!("invalid frame buffer: {e}")).into_response())?;
 
+    match imported_recording_generation(&state, &tenant_ctx, &session_id)
+        .await
+        .map_err(IntoResponse::into_response)?
+    {
+        None => append_live(&state, registry, &session_id, &request, batch).await,
+        Some(_) => {
+            let presented =
+                required_recording_generation(&headers).map_err(IntoResponse::into_response)?;
+            append_imported(
+                &state,
+                &tenant_ctx,
+                registry,
+                &session_id,
+                presented,
+                &request,
+                batch,
+            )
+            .await
+        }
+    }
+}
+
+/// The append of a live session: unchanged by imported sessions.
+async fn append_live(
+    state: &AppState,
+    registry: &Arc<AhrEventWriterRegistry>,
+    session_id: &str,
+    request: &AppendRequest,
+    batch: ValidatedFrameBatch,
+) -> Result<Json<RecordingAppendResponse>, Response> {
     // Resolve the recordings_index row (creating it on the very first
     // valid append for a session).  The HWM lives in this row.
-    let (_events_path, row) = ensure_recordings_index_row(&state, &session_id)
+    let (_events_path, row) = ensure_recordings_index_row(state, session_id)
         .await
         .map_err(IntoResponse::into_response)?;
+    let hwm = refuse_finalized(&row)?;
+    let persisted = persist_frames(
+        state,
+        session_id,
+        hwm,
+        request,
+        batch,
+        |record| registry.write_raw_record(session_id, record),
+        Publish::Inline,
+    )
+    .await?;
+    commit_acknowledged_seq(state, session_id, hwm, &persisted).await
+}
 
-    // Gap 4 — reject post-finalize appends with a structured 409 body
-    // carrying the current `acknowledged_seq` so the daemon can stop
-    // resending.  We deliberately bypass the generic ProblemDetails
-    // shape here because the daemon contract specifies a small JSON
-    // object with `error` + `acknowledged_seq`.
+/// The append of an imported session: the generation check, the writes and
+/// the high-water-mark update under the session's events lock (see the
+/// module docs).
+async fn append_imported(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    registry: &Arc<AhrEventWriterRegistry>,
+    session_id: &str,
+    presented_generation: u64,
+    request: &AppendRequest,
+    batch: ValidatedFrameBatch,
+) -> Result<Json<RecordingAppendResponse>, Response> {
+    ensure_recordings_index_row(state, session_id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let guard = registry.lock_session(session_id).await.map_err(|e| {
+        ServerError::Internal(format!("locking the recording failed: {e}")).into_response()
+    })?;
+    require_current_generation(state, tenant_ctx, session_id, presented_generation).await?;
+    // Read under the lock: a re-import that committed before it reset the
+    // row.
+    let row = RecordingsIndexStore::new(state.db.pool())
+        .get(session_id)
+        .await
+        .map_err(|e| ServerError::Internal(format!("recordings_index get: {e}")).into_response())?
+        .ok_or_else(|| {
+            ServerError::Internal("recordings_index row vanished".to_string()).into_response()
+        })?;
+    let hwm = refuse_finalized(&row)?;
+    let persisted = persist_frames(
+        state,
+        session_id,
+        hwm,
+        request,
+        batch,
+        |record| guard.write_raw_record(record),
+        Publish::Deferred,
+    )
+    .await?;
+    let response = commit_acknowledged_seq(state, session_id, hwm, &persisted).await;
+    drop(guard);
+    // Published after the lock is released: a subscriber's projection may
+    // write other sessions' recordings (a sub-agent's parent), and no events
+    // lock is ever held while another is taken.
+    publish_events(state, session_id, persisted.deferred).await;
+    response
+}
+
+/// Gap 4 — reject post-finalize appends with a structured 409 body carrying
+/// the current `acknowledged_seq` so the daemon can stop resending, else the
+/// high-water mark. We deliberately bypass the generic ProblemDetails shape
+/// here because the daemon contract specifies a small JSON object with
+/// `error` + `acknowledged_seq`.
+#[allow(clippy::result_large_err)]
+fn refuse_finalized(row: &ah_local_db::RecordingsIndexRecord) -> Result<u64, Response> {
     if row.finalized {
         let body = json!({
             "error": "session finalized",
@@ -164,20 +272,51 @@ pub async fn append_recording(
         });
         return Err((StatusCode::CONFLICT, Json(body)).into_response());
     }
+    Ok(row.acknowledged_seq.max(0) as u64)
+}
 
-    // Gap 1 — server-side HWM filter.  Drop any record whose
-    // `event_idx <= acknowledged_seq`; persist the survivors; bump the
-    // HWM.  Non-AgentEvent records (e.g. PTY data, manifests) carry no
-    // event_idx so they always go through — but the daemon should not
-    // be re-streaming those, the diff-recovery suffix is the AgentEvent
-    // stream.
-    let hwm: u64 = row.acknowledged_seq.max(0) as u64;
+/// When an uploaded event reaches live subscribers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Publish {
+    /// Right after its frame is written (a live session).
+    Inline,
+    /// After the batch, once the caller released the events lock (an
+    /// imported session).
+    Deferred,
+}
+
+/// What [`persist_frames`] wrote.
+struct PersistedFrames {
+    written: usize,
+    frame_count: usize,
+    max_written_seq: u64,
+    /// The decoded events not yet published ([`Publish::Deferred`]).
+    deferred: Vec<SessionEvent>,
+}
+
+/// Gap 1 — server-side HWM filter.  Drop any record whose
+/// `event_idx <= acknowledged_seq`; persist the survivors through `write`.
+/// Non-AgentEvent records (e.g. PTY data, manifests) carry no event_idx so
+/// they always go through — but the daemon should not be re-streaming
+/// those, the diff-recovery suffix is the AgentEvent stream.
+async fn persist_frames(
+    state: &AppState,
+    session_id: &str,
+    hwm: u64,
+    request: &AppendRequest,
+    batch: ValidatedFrameBatch,
+    write: impl Fn(Record) -> anyhow::Result<()>,
+    publish: Publish,
+) -> Result<PersistedFrames, Response> {
     let inferred_first_seq =
         inferred_first_frame_seq(request.expected_last_event_seq, batch.frame_count)
             .map_err(IntoResponse::into_response)?;
-    let mut written_count: usize = 0;
-    let mut max_written_seq: u64 = hwm;
-    let frame_count = batch.frame_count;
+    let mut persisted = PersistedFrames {
+        written: 0,
+        frame_count: batch.frame_count,
+        max_written_seq: hwm,
+        deferred: Vec::new(),
+    };
     for (index, record) in batch.records.into_iter().enumerate() {
         let fallback_seq = if let Record::AgentEvent(ref ev) = record {
             Some(ev.event_idx as u64)
@@ -188,13 +327,13 @@ pub async fn append_recording(
             inferred_first_seq.map(|first_seq| first_seq + index as u64).or(fallback_seq);
         if let Some(seq) = frame_seq {
             if seq <= hwm {
-                trace_skip(&session_id, seq, hwm);
+                trace_skip(session_id, seq, hwm);
                 continue;
             }
-            max_written_seq = max_written_seq.max(seq);
+            persisted.max_written_seq = persisted.max_written_seq.max(seq);
         }
         let decoded_session_event = session_event_from_record(&record);
-        registry.write_raw_record(&session_id, record).map_err(|e| {
+        write(record).map_err(|e| {
             warn!(
                 session_id = %session_id,
                 error = %e,
@@ -203,23 +342,42 @@ pub async fn append_recording(
             ServerError::Internal(format!("persisting AHR frame failed: {e}")).into_response()
         })?;
         if let Some(event) = decoded_session_event {
-            if let Err(err) = state.session_store.publish_session_event(&session_id, event).await {
-                warn!(
-                    session_id = %session_id,
-                    error = %err,
-                    "recording append: failed to publish uploaded event to live subscribers"
-                );
+            match publish {
+                Publish::Inline => publish_events(state, session_id, vec![event]).await,
+                Publish::Deferred => persisted.deferred.push(event),
             }
         }
-        written_count += 1;
+        persisted.written += 1;
     }
+    Ok(persisted)
+}
 
-    // Bump the HWM if we made forward progress.  `bump_acknowledged_seq`
-    // is idempotent — it skips writes that would lower the watermark.
-    if max_written_seq > hwm {
+/// Hand uploaded events to the session's live subscribers.
+async fn publish_events(state: &AppState, session_id: &str, events: Vec<SessionEvent>) {
+    for event in events {
+        if let Err(err) = state.session_store.publish_session_event(session_id, event).await {
+            warn!(
+                session_id = %session_id,
+                error = %err,
+                "recording append: failed to publish uploaded event to live subscribers"
+            );
+        }
+    }
+}
+
+/// Bump the HWM if the batch made forward progress and answer the append.
+/// `bump_acknowledged_seq` is idempotent — it skips writes that would lower
+/// the watermark.
+async fn commit_acknowledged_seq(
+    state: &AppState,
+    session_id: &str,
+    hwm: u64,
+    persisted: &PersistedFrames,
+) -> Result<Json<RecordingAppendResponse>, Response> {
+    if persisted.max_written_seq > hwm {
         let store = RecordingsIndexStore::new(state.db.pool());
         store
-            .bump_acknowledged_seq(&session_id, max_written_seq as i64)
+            .bump_acknowledged_seq(session_id, persisted.max_written_seq as i64)
             .await
             .map_err(|e| {
                 ServerError::Internal(format!("recordings_index bump_acknowledged_seq: {e}"))
@@ -229,16 +387,93 @@ pub async fn append_recording(
 
     debug!(
         session_id = %session_id,
-        acknowledged_seq = max_written_seq,
-        written = written_count,
-        frame_count,
+        acknowledged_seq = persisted.max_written_seq,
+        written = persisted.written,
+        frame_count = persisted.frame_count,
         previous_hwm = hwm,
         "recording append: persisted batch"
     );
 
     Ok(Json(RecordingAppendResponse {
-        acknowledged_seq: max_written_seq,
+        acknowledged_seq: persisted.max_written_seq,
     }))
+}
+
+/// The recording generation of `session_id` when it is an imported session
+/// of the request's tenant (Fleet-Session-Archive.md §3), else `None`.
+///
+/// Read in the tenant's signed transaction, as every read of
+/// `imported_sessions` is. A PostgreSQL database without a tenant
+/// transaction context cannot open one, and registration, which writes the
+/// row in such a transaction, never succeeded there: it holds no imported
+/// session, so every session is live without a query.
+async fn imported_recording_generation(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<Option<u64>> {
+    imported_session_recording_generation(&state.db, tenant_ctx, session_id).await
+}
+
+/// [`imported_recording_generation`] on a bare [`Database`], for an ingest
+/// path without an [`AppState`]: `crate::quic_recording_ingest` refuses an
+/// imported session with it.
+pub(crate) async fn imported_session_recording_generation(
+    db: &Database,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<Option<u64>> {
+    if db.backend() == DatabaseBackend::Postgres && !db.has_tenant_transaction_context() {
+        return Ok(None);
+    }
+    let org_id = tenant_ctx.org_id().as_str();
+    let mut tx = db.begin_tenant_tx(org_id).await?;
+    let imported = ImportedSessions::get(tx.as_mut(), org_id, session_id).await?;
+    tx.commit().await.map_err(ah_local_db::Error::from)?;
+    Ok(imported.map(|row| u64::try_from(row.recording_generation).unwrap_or_default()))
+}
+
+/// The recording generation an imported session's append or finalize names.
+/// Required: the registration response gave the client one.
+fn required_recording_generation(headers: &HeaderMap) -> ServerResult<u64> {
+    parse_optional_u64_header(headers, RECORDING_GENERATION_HEADER)?.ok_or_else(|| {
+        ServerError::BadRequest(format!(
+            "an imported session's recording upload carries {RECORDING_GENERATION_HEADER}, the \
+             recording_generation its registration returned"
+        ))
+    })
+}
+
+/// Refuse, with `409` and the current generation, an upload of an imported
+/// session that names another generation than the stored one: a re-import
+/// superseded it, and its client registers again. Called under the
+/// session's events lock, so the generation cannot change before the
+/// caller's writes are done.
+async fn require_current_generation(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    presented: u64,
+) -> Result<(), Response> {
+    let current = imported_recording_generation(state, tenant_ctx, session_id)
+        .await
+        .map_err(IntoResponse::into_response)?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()).into_response())?;
+    if current != presented {
+        debug!(
+            session_id = %session_id,
+            presented,
+            current,
+            "recording upload: refusing a superseded recording generation"
+        );
+        let body = json!({
+            "error": "stale recording generation",
+            "recording_generation": current,
+            "received_recording_generation": presented,
+        });
+        return Err((StatusCode::CONFLICT, Json(body)).into_response());
+    }
+    Ok(())
 }
 
 #[inline]
@@ -297,6 +532,7 @@ pub async fn finalize_recording(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     upload_auth: Option<Extension<RecordingUploadAuthorization>>,
+    headers: HeaderMap,
     Json(body): Json<RecordingFinalizeRequest>,
 ) -> Result<Json<RecordingFinalizeResponse>, Response> {
     authorize_recording_upload(
@@ -311,7 +547,48 @@ pub async fn finalize_recording(
         .await
         .map_err(IntoResponse::into_response)?;
 
-    let (_events_path, row) = ensure_recordings_index_row(&state, &session_id)
+    let imported = imported_recording_generation(&state, &tenant_ctx, &session_id)
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let registry = state.ahr_event_writers.as_ref();
+    match (imported, registry) {
+        (Some(_), Some(registry)) => {
+            let presented =
+                required_recording_generation(&headers).map_err(IntoResponse::into_response)?;
+            let guard = registry.lock_session(&session_id).await.map_err(|e| {
+                ServerError::Internal(format!("locking the recording failed: {e}")).into_response()
+            })?;
+            require_current_generation(&state, &tenant_ctx, &session_id, presented).await?;
+            finalize_checked(&state, &session_id, &body, || guard.flush()).await
+        }
+        (Some(_), None) => {
+            // No event writer: no append ever reaches this server, so no
+            // re-import races the finalize; the generation is still checked.
+            let presented =
+                required_recording_generation(&headers).map_err(IntoResponse::into_response)?;
+            require_current_generation(&state, &tenant_ctx, &session_id, presented).await?;
+            finalize_checked(&state, &session_id, &body, || {}).await
+        }
+        (None, _) => {
+            finalize_checked(&state, &session_id, &body, || {
+                if let Some(registry) = registry {
+                    registry.flush_session(&session_id);
+                }
+            })
+            .await
+        }
+    }
+}
+
+/// The finalize itself, after the route's checks: `flush` flushes the
+/// session's buffered events before the finalization is recorded.
+async fn finalize_checked(
+    state: &AppState,
+    session_id: &str,
+    body: &RecordingFinalizeRequest,
+    flush: impl FnOnce(),
+) -> Result<Json<RecordingFinalizeResponse>, Response> {
+    let (_events_path, row) = ensure_recordings_index_row(state, session_id)
         .await
         .map_err(IntoResponse::into_response)?;
 
@@ -347,14 +624,12 @@ pub async fn finalize_recording(
     // Flush any buffered events to disk before recording the
     // finalization timestamp; readers that hit the index row should
     // see a fully-flushed file.
-    if let Some(registry) = state.ahr_event_writers.as_ref() {
-        registry.flush_session(&session_id);
-    }
+    flush();
 
     let now = chrono::Utc::now().to_rfc3339();
     let store = RecordingsIndexStore::new(state.db.pool());
     store
-        .mark_finalized(&session_id, body.final_event_seq as i64, &now)
+        .mark_finalized(session_id, body.final_event_seq as i64, &now)
         .await
         .map_err(|e| {
             ServerError::Internal(format!("recordings_index mark_finalized: {e}")).into_response()
@@ -573,6 +848,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_round_trips_one_record() {
         let rec = Record::AgentEvent(RecAgentEvent::new(
             42,
@@ -592,6 +868,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_round_trips_many_records() {
         let mut buf = Vec::new();
         for i in 0..5u32 {
@@ -608,6 +885,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_accepts_agent_event_before_pty_frames_in_same_transport_batch() {
         let mut buf = Vec::new();
         let agent_event = Record::AgentEvent(RecAgentEvent::new(
@@ -631,6 +909,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_rejects_agent_event_not_aligned_to_inferred_transport_frame() {
         let mut buf = Vec::new();
         let pty_data = Record::Data(RecData::new(100, 0, b"terminal output".to_vec()));
@@ -655,6 +934,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_rejects_agent_event_misalignment_without_frame_count_header() {
         let rec = Record::AgentEvent(RecAgentEvent::new(
             100,
@@ -676,12 +956,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_rejects_truncated_prefix() {
         let buf = vec![0u8, 0, 0];
         assert!(validate_length_prefixed_frames(&buf, None, None).is_err());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_rejects_short_body() {
         let buf = vec![10, 0, 0, 0, 1, 2, 3];
         assert!(validate_length_prefixed_frames(&buf, None, None).is_err());

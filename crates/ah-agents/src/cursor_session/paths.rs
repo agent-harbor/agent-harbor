@@ -290,6 +290,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn source_kinds_follow_cursors_layouts() {
         let cases = [
             (
@@ -336,6 +337,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn conversation_ids_and_workspace_rules() {
         let store = Path::new("/h/.cursor/chats/d41d8cd98f00b204e9800998ecf8427e/abc/store.db");
         assert_eq!(conversation_id_from_path(store).as_deref(), Some("abc"));
@@ -371,6 +373,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn transcript_cwd_accepts_only_candidates_matching_the_project_slug() {
         let dir = tempfile::tempdir().expect("tempdir");
         let workspace = dir.path().join("my-repo");
@@ -403,6 +406,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn store_roots_honour_cursors_variables() {
         let home = Path::new("/h");
         let none = |_: &str| None;

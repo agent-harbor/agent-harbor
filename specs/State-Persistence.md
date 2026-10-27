@@ -33,14 +33,16 @@ All behavior follows standard configuration layering (CLI flags > env > projectâ
   - Windows: `%LOCALAPPDATA%\agent-harbor\state.db`
   - Custom (when `AH_HOME` is set): `$AH_HOME/state.db`
 
-Development, test and CI builds never use these paths by default: each build
-has a compile-time **build channel**, and a `dev`-channel build resolves its
-own state root (`agent-harbor-dev/<checkout>/` beside the release one), as do
-the daemon database, the PID file and the sockets. Test processes have no
-default at all. The full path table, the opt-in for sharing release state and
-the behaviour when a database carries another build's migrations are in
-[Local-State-Isolation.md](Local-State-Isolation.md) (DBISO-AREQ1 to
-DBISO-AREQ13).
+Development, test and CI builds never use the release paths by default: each
+build has a compile-time **build channel**, and a `dev` build resolves its own
+state root (`agent-harbor-dev/<checkout>/` beside the release one), as do the
+daemon database, the credential store, the PID file and the sockets. Test
+processes have no default at all. A database created under a retired genesis
+migration is reset automatically at the same path, with the original kept in
+`quarantine/` and its rows imported. The full path table, the opt-in for
+sharing release state and the behaviour when a database carries another
+build's migrations are in [Local-State-Isolation.md](Local-State-Isolation.md)
+(DBISO-AREQ1 to DBISO-AREQ20).
 
 SQLite is opened in WAL mode. Migrations are applied by the shared runner
 ([Database-Migrations.md](../docs/Database-Migrations.md)).
@@ -387,7 +389,7 @@ This dual-layer design ensures reliability (persistent data survives restarts) w
 
 ### Schema Versioning
 
-- Migrations are versioned files applied by the shared runner and recorded in its tracking table, not `PRAGMA user_version`; the rules are in [Database-Migrations.md](../docs/Database-Migrations.md). What a build does when a database carries migrations it does not recognise (another channel's, another release's, renumbered or back-dated ones) is defined in [Local-State-Isolation.md Â§ Store identity and classification](Local-State-Isolation.md#store-identity-and-classification).
+- Migrations are versioned files applied by the shared runner and recorded in its tracking table, not `PRAGMA user_version`; the rules are in [Database-Migrations.md](../docs/Database-Migrations.md). What a build does when a database carries migrations it does not recognise (another channel's, another release's, renumbered or back-dated ones, or a retired lineage's) is defined in [Local-State-Classes.md](Local-State-Classes.md).
 
 ### Concurrency and Locking
 

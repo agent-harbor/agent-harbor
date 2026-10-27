@@ -1,0 +1,56 @@
+{
+  "description": "A constant condition makes a branch unreachable; a constant until never repeats or never converges.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "sequence",
+      "id": "main",
+      "steps": [
+        {
+          "kind": "condition",
+          "id": "c",
+          "test": {
+            "op": "literal",
+            "value": true
+          },
+          "whenTrue": {
+            "kind": "extension",
+            "id": "x",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        },
+        {
+          "kind": "repeatUntil",
+          "id": "r",
+          "maxIterations": 3,
+          "until": {
+            "op": "literal",
+            "value": false
+          },
+          "body": {
+            "kind": "extension",
+            "id": "y",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "constant_test",
+        "field": "body.steps[0].test",
+        "node": "c"
+      },
+      {
+        "code": "constant_test",
+        "field": "body.steps[1].until",
+        "node": "r"
+      }
+    ]
+  }
+}

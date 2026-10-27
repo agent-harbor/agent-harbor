@@ -568,6 +568,7 @@ mod tests {
     /// URLs), paired by the record's id. Before this round it was an
     /// `Unknown` event, and the search and its sources were lost.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_backend_tool_call_converts_to_a_call_and_its_result() {
         let watcher = GrokSessionWatcher::new(PathBuf::from("chat_history.jsonl"));
         let events = watcher.parse_entry(40, BACKEND_WEB_SEARCH).expect("parses");
@@ -614,6 +615,7 @@ mod tests {
     /// (the audit's `ignored`); records that convert, and types the reader
     /// does not know, name none.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_records_without_an_event_name_their_reason() {
         let reason = |line: &str| {
             GrokSessionWatcher::no_event_reason(&serde_json::from_str(line).expect("JSON"))
@@ -641,6 +643,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_reopens_after_atomic_replacement_at_eof() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("chat_history.jsonl");
@@ -681,6 +684,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_parse_assistant_message() {
         let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
         let json = fixture_line(3);
@@ -717,6 +721,7 @@ mod tests {
     /// numbered by their place in it, so a consumer that de-duplicates by
     /// offset and place keeps all of them (FSA2 round C2).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_numbers_the_events_of_one_entry() {
         let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
         let events = watcher.parse_entry(100, &fixture_line(3)).expect("Should parse");
@@ -729,6 +734,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_parse_tool_use() {
         let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
         let json = fixture_line(3);
@@ -758,6 +764,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_parse_tool_result() {
         let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
         let json = fixture_line(4);
@@ -783,6 +790,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_parse_reasoning() {
         let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
         let json = fixture_line(2);
@@ -803,6 +811,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_parse_user_message() {
         let watcher = GrokSessionWatcher::new(PathBuf::from("/tmp/chat_history.jsonl"));
         let json = fixture_line(1);
@@ -819,6 +828,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_infer_agent_type_from_path() {
         use crate::session_watchers::infer_agent_type_from_path;
 

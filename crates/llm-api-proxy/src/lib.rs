@@ -6,6 +6,7 @@ pub mod account_cache_simulator;
 pub mod account_limits;
 pub mod anti_halting;
 pub mod backends;
+pub mod breakage_outbox;
 pub mod browser_backend;
 pub mod collection_mode;
 pub mod compaction;

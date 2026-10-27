@@ -176,6 +176,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn unavailable_cloud_vm_launcher_reports_cloud_configuration_error() {
         let mut log =
             TestLog::create("unavailable_cloud_vm_launcher_reports_cloud_configuration_error");
@@ -206,6 +207,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn unavailable_cloud_vm_launcher_rejects_non_cloud_artifacts_before_unavailable() {
         let mut log = TestLog::create(
             "unavailable_cloud_vm_launcher_rejects_non_cloud_artifacts_before_unavailable",

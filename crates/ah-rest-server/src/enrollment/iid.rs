@@ -529,6 +529,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn happy_path_verifies_and_returns_doc() {
         let verifier = AwsIidVerifier::new();
         let sk = SigningKey::generate(&mut OsRng);
@@ -542,6 +543,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn untrusted_signer_rejected() {
         let verifier = AwsIidVerifier::new();
         let sk = SigningKey::generate(&mut OsRng);
@@ -557,6 +559,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bad_signature_rejected() {
         let verifier = AwsIidVerifier::new();
         let sk = SigningKey::generate(&mut OsRng);
@@ -574,6 +577,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn jwt_freshness_accepts_fresh_rejects_stale_and_expired() {
         let now = 1_000_000i64;
         // Fresh: iat == now, no exp.
@@ -610,6 +614,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn jwt_freshness_audience_mismatch_rejected() {
         let now = 1_000_000i64;
         let wrong_aud = JwtFreshnessClaims {
@@ -630,6 +635,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn jwt_single_use_key_prefers_jti_else_derives() {
         let with_jti = JwtFreshnessClaims {
             iat: Some(1),
@@ -654,6 +660,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn aws_iid_freshness_and_uniqueness_key() {
         let now = 1_000_000i64;
         assert!(check_aws_iid_fresh(Some(now), now).is_ok());

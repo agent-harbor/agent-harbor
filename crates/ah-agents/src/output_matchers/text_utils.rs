@@ -289,6 +289,7 @@ mod tests {
 
     /// Test stripping basic SGR (color) codes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strip_ansi_sgr_codes() {
         // Red text
         assert_eq!(strip_ansi_codes("\x1b[31mRed\x1b[0m"), "Red");
@@ -317,6 +318,7 @@ mod tests {
 
     /// Test stripping cursor movement codes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strip_ansi_cursor_codes() {
         // Cursor up
         assert_eq!(strip_ansi_codes("\x1b[AText"), "Text");
@@ -333,6 +335,7 @@ mod tests {
 
     /// Test stripping screen clearing codes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strip_ansi_clear_codes() {
         // Clear screen
         assert_eq!(strip_ansi_codes("\x1b[2JText"), "Text");
@@ -346,6 +349,7 @@ mod tests {
 
     /// Test stripping OSC (Operating System Command) sequences.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strip_ansi_osc_codes() {
         // Set window title (terminated by BEL)
         assert_eq!(strip_ansi_codes("\x1b]0;Window Title\x07Text"), "Text");
@@ -362,6 +366,7 @@ mod tests {
 
     /// Test that strings without ANSI codes are returned unchanged.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strip_ansi_no_codes() {
         let plain = "Just plain text";
         let result = strip_ansi_codes(plain);
@@ -373,6 +378,7 @@ mod tests {
 
     /// Test handling of malformed or edge-case escape sequences.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strip_ansi_malformed() {
         // Incomplete CSI sequence - note that 'T' (0x54) is a valid final byte (SD - Scroll Down)
         // so ESC [ T is technically a complete sequence, consuming the T
@@ -394,6 +400,7 @@ mod tests {
 
     /// Test with unicode content.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strip_ansi_unicode() {
         // Emoji with color codes
         assert_eq!(
@@ -416,6 +423,7 @@ mod tests {
 
     /// Test stripping Claude Code specific symbols with ANSI codes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_strip_ansi_claude_symbols() {
         // Activity indicator with color
         assert_eq!(
@@ -448,6 +456,7 @@ mod tests {
 
     /// Test basic buffer operations.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_buffer_basic() {
         let mut buffer = MessageBuffer::new();
 
@@ -470,6 +479,7 @@ mod tests {
 
     /// Test peek operation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_buffer_peek() {
         let mut buffer = MessageBuffer::new();
 
@@ -491,6 +501,7 @@ mod tests {
 
     /// Test clear operation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_buffer_clear() {
         let mut buffer = MessageBuffer::new();
 
@@ -504,6 +515,7 @@ mod tests {
 
     /// Test mark_complete operation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_buffer_mark_complete() {
         let mut buffer = MessageBuffer::new();
 
@@ -520,6 +532,7 @@ mod tests {
 
     /// Test with multi-line message simulation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_buffer_multiline_message() {
         let mut buffer = MessageBuffer::new();
 
@@ -542,6 +555,7 @@ mod tests {
 
     /// Test DetectedMessage creation and accessors.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detected_message_creation() {
         let msg = DetectedMessage::new("Test message".to_string());
         assert_eq!(msg.content, "Test message");
@@ -552,6 +566,7 @@ mod tests {
 
     /// Test DetectedMessage with thinking flag.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detected_message_thinking() {
         let msg = DetectedMessage::with_thinking("Thinking...".to_string(), true);
         assert_eq!(msg.content, "Thinking...");
@@ -560,6 +575,7 @@ mod tests {
 
     /// Test DetectedMessage with line range.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detected_message_line_range() {
         let msg = DetectedMessage::new("Content".to_string()).with_line_range(5, 10);
 

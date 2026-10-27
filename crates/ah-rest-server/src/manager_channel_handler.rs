@@ -449,6 +449,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn group_message_routes_to_channel_message_prompt() {
         let llm = ScriptedManagerLlm::new().with(
             ManagerSituation::ChannelMessage,
@@ -467,6 +468,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dm_with_single_workspace_auto_pins_and_dispatches() {
         let dispatcher = Arc::new(RecordingSubPromptDispatcher::new());
         let directory = Arc::new(InMemoryWorkspaceDirectory::new().with_user(

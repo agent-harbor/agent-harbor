@@ -338,6 +338,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn relay_keys_cannot_collide_through_delimiters() {
         let a = RelayedFeedback {
             target_rest_url: "http://a".to_string(),
@@ -353,6 +354,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn refusals_keep_their_meaning_for_the_caller() {
         let conflict = RemoteFeedbackError::Refused {
             status: 409,

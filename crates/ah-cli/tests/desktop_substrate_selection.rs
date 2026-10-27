@@ -60,12 +60,11 @@ impl Env {
         let target = fixture
             .map(|f| format!("exec '{}' \"$@\"", f.display()))
             .unwrap_or_else(|| "exit 97".to_string());
-        fs::write(
+        ah_test_process_tree::write_executable(
             &spy,
             format!("#!/bin/sh\ntouch '{}'\n{target}\n", marker.display()),
         )
         .expect("write spy");
-        fs::set_permissions(&spy, fs::Permissions::from_mode(0o755)).expect("chmod spy");
         let log_path = std::env::temp_dir().join(format!("ah-test-{test}.log"));
         let log = fs::File::create(&log_path).expect("log");
         Self {

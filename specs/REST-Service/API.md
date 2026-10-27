@@ -1508,6 +1508,47 @@ Idempotent: a task that is already terminal keeps the status it reached and repo
 
 **Authorization.** Normal REST authentication, and deliberately **not** part of the SDK allowlist: a task-scoped SDK token must not be able to terminate its own task, or a prompt-injected loop could revoke its supervisor's credential and abandon the work while the run still reported success.
 
+#### Cache Warmth
+
+Every session object in `GET /api/v1/sessions` and `GET /api/v1/sessions/{id}`
+carries `cacheWarmth` once the server has observed anything to estimate it from
+(a captured LLM request or an agent activity event): its prompt-cache warmth
+estimate ([Inbox-Prioritization.md](../Inbox-Prioritization.md#cache-warmth)).
+
+```json
+"cacheWarmth": {
+  "state": "warm",
+  "deadline": "2026-10-24T09:05:00Z",
+  "confidence": "exact",
+  "surface": "claude-code-short",
+  "ttlSecs": 300,
+  "anchor": "2026-10-24T09:00:00Z",
+  "prefixTokens": 30032,
+  "source": "capture"
+}
+```
+
+`state` is `warm`, `expiring`, `cold`, `neutral` or `unknown`; `confidence` is
+`exact`, `estimated` or `learned`; `source` is `agent`, `provider`, `capture`,
+`learned` or `activity`. `deadline`, `surface`, `ttlSecs`, `anchor`,
+`prefixTokens` and `source` are omitted when not known. The estimate's stake is
+internal and is never part of the response. Clients count down from `deadline`
+themselves.
+
+When the estimate's state or deadline changes, including the timed transitions
+to `expiring` and `cold`, the session's SSE stream
+(`GET /api/v1/sessions/{id}/events`) carries a frame of event type
+`cache_warmth`:
+
+```text
+event: cache_warmth
+data: {"sessionId":"01HVZ6K9T1N8S6M3V3Q3F0X5B7","cacheWarmth":{"state":"cold","deadline":"2026-10-24T09:05:00Z",...}}
+```
+
+The frame has no `id`: the estimate is derived state, not a timeline event, so
+it is not replayed after a reconnect (read the session for the current one), and
+a client that decodes only `session` frames skips it.
+
 #### Send Prompt to Existing Session
 
 - `POST /api/v1/sessions/{id}/prompt`
@@ -1864,6 +1905,7 @@ them identically:
 
   Optional request headers:
   - `X-AH-Frame-Count`: integer count of frames in this batch. Used as a sanity check; the server may reject mismatched batches with `400 Bad Request`.
+  - `X-AH-Recording-Generation`: required for an _imported_ session (`POST /api/v1/sessions/import` below), ignored for any other: the `recording_generation` of the registration the upload belongs to. Without it the append is `400`; naming another generation than the stored one (an upload a re-import superseded) it is `409 Conflict` with `{"error": "stale recording generation", "recording_generation": <stored>, "received_recording_generation": <sent>}`, and nothing is written. The client registers again. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Recording generation", has the serialization with the re-import's truncation.
 
   Earlier drafts of this endpoint accepted a JSON body with `frames` (base64-encoded) and `lastEventSeq` fields. That encoding has been retired in favor of the raw binary upload because (a) AHR frames are already a binary format on disk, so base64 inflates the upload by ~33% with no benefit, and (b) the JSON envelope forces both leader and server to allocate the entire batch in memory before parsing. Servers MAY accept the legacy JSON body indefinitely for backward compatibility — when received, it MUST behave identically to a binary upload of the decoded `frames` bytes with `lastEventSeq` moved into the `X-AH-Last-Event-Seq` header.
 
@@ -1891,7 +1933,7 @@ them identically:
   { "finalizedAt": "2026-04-25T12:30:00Z" }
   ```
 
-  The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured.
+  The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured. An imported session's finalize carries `X-AH-Recording-Generation` as its appends do, with the same `400` and `409`.
 
 - `POST /api/v1/sessions/import`
 
@@ -1922,11 +1964,69 @@ them identically:
     "converter_version": 1,
     "native_len": 48213,
     "native_sha256": "9f86d0…",
-    "origin_node": "byo-…"
+    "origin_node": "byo-…",
+    "recording_generation": 1
   }
   ```
 
-  `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
+  `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
+
+- `POST /api/v1/sessions/{id}/continuations`
+
+  Register the continuation of session `{id}`: a run of an agent that resumed `{id}`'s archived recording on an executor (`ah session resume {id} --agent …`, [Fleet-Session-Archive.md §5](../Fleet-Session-Archive.md#5-resume)). The continuation is a new session whose `continuesFrom` is `{id}`, with the run's terminal status and no placement (no executor claims it); its recording then uploads through `recording/append` and `recording/finalize` above. Registered after the run; the caller's ordinary credentials, in both deployment modes, within the request's tenant.
+
+  Request:
+
+  ```json
+  {
+    "agent": "claude-code",
+    "agent_version": "2.1.300",
+    "cwd": "/home/u/project",
+    "native_session_id": "4a0c…",
+    "origin_host": "nixos-ci-bare-002",
+    "started_at": "2026-10-25T10:00:00Z",
+    "ended_at": "2026-10-25T10:20:00Z",
+    "outcome": "completed"
+  }
+  ```
+
+  `outcome` is `completed` (the default) or `failed`, and becomes the status. The continuation belongs to `{id}`'s team (none for an organization-level session), so a caller who reaches `{id}` through its team reaches the continuation, and uploads its recording, through the same team. Response `200 OK`: `{ "session_id": "…", "continues_from": "{id}" }`. Response `404` naming `{id}` when it is not a session the caller may address; `400` for a malformed registration (an agent name outside `[A-Za-z0-9._-]{1,64}`, an empty or over-long id, `ended_at` before `started_at`).
+
+- `POST /api/v1/sessions/{id}/continuations/launch`
+
+  Resume `{id}`'s archived recording on one of the caller's enrolled executors (`ah session resume {id} --agent … --executor <e>`, [Fleet-Session-Archive.md §5](../Fleet-Session-Archive.md#5-resume), "Executor targeting"). The server places a new session, the continuation (`continuesFrom` = `{id}`, `{id}`'s team, status `queued`), on `executor` exactly as it places any session on an enrolled executor, and that executor downloads `{id}`'s recording, installs a native session for `agent`, runs one non-interactive turn of the agent's resume with `prompt` under `ah agent record`, and uploads the continuation's recording. Follow the continuation with `GET /api/v1/sessions/{session_id}` until its status is terminal (`completed` when the agent exited 0, `failed` otherwise); its `task.labels` then carry `agentHarbor.continuation.exitCode`, `.nativeSessionId` and `.uploadedFrames`, or `agentHarbor.continuation.errorCode` and `.errorMessage` (`resume_agent_unavailable`, `resume_source_refused`, `resume_source_unusable`, `resume_unsupported`, `path_refused`, `session_identity_refused`, `executor_unreachable`).
+
+  Request:
+
+  ```json
+  {
+    "executor": "byo-…",
+    "agent": "claude-code",
+    "prompt": "Carry on from where we stopped.",
+    "cwd": "/home/u/project",
+    "continuation_id": "0b8e…"
+  }
+  ```
+
+  `agent` is `claude-code` or `codex`; `cwd` defaults to the recording's; `continuation_id` is an optional client-chosen UUID: a repeated request with it answers the same continuation instead of placing another. Response `202 Accepted`: `{ "session_id": "…", "continues_from": "{id}", "executor": "byo-…", "status": "queued" }`. Response `404` naming `{id}` when it is not a session the caller may address; `400` for a malformed request; `409` naming the executor when it is not one of the caller's connected executors, or does not advertise `sessions.resume` with `archived` in its `sources` (an executor built before the request; [Executor-Enrollment.md §6.8](../Executor-Enrollment.md#68-capability-advertisement)), with the connected ones listed in `connectedExecutors`, or when `continuation_id` names another session; `503` when the server places no sessions on enrolled executors: only a single-user hub with BYO executors does (a hosted deployment answers `503` too, since an executor's recording credential is accepted by a single-user hub only).
+
+- `POST /api/v1/native-sessions/resume`
+
+  Resume, in place, an agent-native session that Agent Harbor never recorded, on the enrolled executor whose store holds it (`ah session resume --native <agent>:<native-id> --executor <e>`, [Fleet-Session-Archive.md §5](../Fleet-Session-Archive.md#5-resume), "Native session in place"). The server places a continuation (status `queued`) on `executor` exactly as `…/continuations/launch` does. That executor finds the session in the agent's own store, refuses it when a live process owns it, and otherwise runs one non-interactive turn of the agent's own resume with `prompt`, under `ah agent record`, in the working directory the session recorded. It then uploads the continuation's recording. The continuation continues no session of the server: `continuesFrom` is empty, and the label `agentHarbor.continuation.nativeSource` names the source as `<agent>:<native-id>`. It belongs to the caller's selected team (`X-AH-Team`; none: organization-level). Follow it as above. Its outcome labels are those of a launched continuation, and its refusal codes add `resume_source_not_found` (the executor's store does not hold the session; the message names the id) and `resume_source_in_use` (a live process owns it; the message names the evidence).
+
+  Request:
+
+  ```json
+  {
+    "executor": "byo-…",
+    "agent": "claude-code",
+    "native_session_id": "4a0c…",
+    "prompt": "Carry on from where we stopped.",
+    "continuation_id": "0b8e…"
+  }
+  ```
+
+  `agent` is `claude-code` or `codex`. `native_session_id` is the agent's own session id (a Claude Code session id, a Codex thread id), as a lower-case hyphenated UUID. `continuation_id` is an optional client-chosen UUID: a repeated request with it answers the same continuation. Response `202 Accepted`: `{ "session_id": "…", "executor": "byo-…", "agent": "claude-code", "native_session_id": "4a0c…", "status": "queued" }`. Response `400` for a malformed request (a native id that is not such a UUID among them). Response `409` naming the executor when it is not one of the caller's connected executors, or does not advertise `sessions.resume` with `native` in its `sources` (an executor built before FSA7b), with the connected ones listed, or when `continuation_id` names another session. Response `503` as for `…/continuations/launch`.
 
 #### Paginated Event History
 
@@ -3987,6 +4087,7 @@ attachment; filename="session-{id}-recording.json"`,
   Query parameters:
   - `startTime`: Start time in seconds (default: 0)
   - `endTime`: End time in seconds (default: session duration)
+  - `format`: `ahr` answers with the session's `events.ahr` byte for byte instead (`Content-Type: application/vnd.ah.ahr`, `X-AH-Recording-Format: ahr`, `Content-Disposition: attachment; filename="session-{id}.ahr"`), read after flushing the session's AHR writer so it ends at a block boundary; `startTime` and `endTime` do not apply. It is what `ah session resume {id} --agent …` resumes from ([Fleet-Session-Archive.md §5](../Fleet-Session-Archive.md#5-resume)). `404` names the session when it is not the tenant's, and says so when it has no recording; any other value is `400`. An enrolled executor's recording-upload token (`Authorization: AhRecordingToken`) is admitted here only with exactly `format=ahr`, and only for the session that the continuation the token names continues, while that continuation is placed on the token's executor and its run has not ended (`403` otherwise): the download an executor makes to resume an archived session on behalf of `POST /api/v1/sessions/{id}/continuations/launch`.
 
 The canonical file-content path is
 `GET /api/v1/sessions/{id}/files/content/{filePath}` as documented in
@@ -5229,8 +5330,9 @@ SHA-256 of a token; its value appears once, in the issue response.
   the real client to whatever the client sent). Forwarding headers are consulted only from a loopback
   peer, and only to refuse. The server has no TLS listener
   of its own, so a TLS deployment terminates TLS in a front end on the same
-  host. The server TOML key `llm-proxy.allow-plain-http = true` lifts the
-  refusal for a network the operator trusts
+  host. The server configuration key `llm-proxy.allow-plain-http = true`
+  (`ah-rest-server --config`, or the configuration `ah server start` loads)
+  lifts the refusal for a network the operator trusts
   ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication),
   decision Q29).
 - `GET /api/v1/llm-proxy/tokens[?kind=device|service][&device_id=...]` (user
@@ -5385,6 +5487,14 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   `no_collector` (no collector supports the account), `credential_unavailable`
   (`detail` `credential_encrypted`, `credential_missing`, …). `404` for an
   account not in the registry; `503` on a server, which runs no scheduler.
+  The refresh walks the account's fallback chain (AL26: the usage API, the
+  browser page, the agent screen, then the setup-token probe): a path that
+  failed or could not serve passes it to the next, and `refresh_finished`
+  names the path that ended it. After it, `refresh_recorded`
+  (`{account_id, last_refresh, last_fallback?, now_ms}`) carries the
+  account's refresh record, which the list, the one-account route and the
+  `snapshot` also serve as `last_refresh` and `last_fallback`
+  (Account-Limits-Dashboard.md § "The fallback chain of an active refresh").
 - `POST /api/v1/account-limits/refresh` (AL11) → the same for every registry
   account, under the same pacing: always `202` `{ "refresh_id", "accounts",
 "skipped": [{account_id, reason, until_ms?, detail?}] }`.
@@ -5539,6 +5649,9 @@ claims that an endpoint exists.
 | implemented | GET /api/v1/sessions/{id}/branches                           | ah session branches <SESSION_ID>                                            | -                                                                                          |
 | implemented | POST /api/v1/sessions/{id}/summarize                         | ah session summarize <SESSION_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/sessions/{id}/recording                          | ah session recording <SESSION_ID>                                           | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/continuations                     | ah session resume <SESSION_ID> --agent <AGENT>                              | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/continuations/launch              | ah session resume <SESSION_ID> --agent <AGENT> --executor <EXECUTOR>        | -                                                                                          |
+| implemented | POST /api/v1/native-sessions/resume                          | ah session resume --native <AGENT:NATIVE_ID> --executor <EXECUTOR>          | -                                                                                          |
 | implemented | GET /api/v1/snapshots                                        | ah snapshot list                                                            | -                                                                                          |
 | implemented | POST /api/v1/snapshots                                       | ah snapshot create                                                          | -                                                                                          |
 | implemented | GET /api/v1/snapshots/{id}                                   | ah snapshot show <SNAPSHOT_ID>                                              | -                                                                                          |

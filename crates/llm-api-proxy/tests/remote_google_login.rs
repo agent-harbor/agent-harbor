@@ -668,6 +668,17 @@ async fn google_login_failures_and_the_per_host_ca_rule() {
             no_client.body_text()
         ),
     );
+    // Decision Q51: the message says what is missing, never that Google
+    // rejected a refresh that was not attempted.
+    log.check(
+        no_client.body_text().contains("has no Google OAuth client recorded")
+            && no_client.body_text().contains("no refresh was attempted")
+            && !no_client.body_text().contains("Google rejected"),
+        format!(
+            "the missing client is named as such: {}",
+            no_client.body_text()
+        ),
+    );
     log.check(
         google_grants(&sim).len() == grants_before,
         "a login without a client sends no grant",
@@ -701,6 +712,11 @@ async fn google_login_failures_and_the_per_host_ca_rule() {
         rejected.body_text().contains("ah credentials import agy"),
         "the refusal names the fix",
     );
+    log.check(
+        rejected.body_text().contains("Google rejected the refresh")
+            && !rejected.body_text().contains("no refresh was attempted"),
+        format!("a real rejection says so: {}", rejected.body_text()),
+    );
     let grants = google_grants(&sim).len();
     let again = device.open_session(&proxy, &ca_pem, "agy", AGY_ACCOUNT).await;
     log.check(
@@ -719,4 +735,353 @@ async fn google_login_failures_and_the_per_host_ca_rule() {
         "the proxy log names the failure",
     );
     assert_no_issued_token(&mut log, "device", &device.received_text(), &sim);
+}
+
+// ---------------------------------------------------------------------------
+// Gemini CLI (decision Q48)
+// ---------------------------------------------------------------------------
+
+const GEMINI_LOGIN_ACCOUNT: &str = "gemini-google";
+const GEMINI_KEY_ACCOUNT: &str = "gemini-key";
+/// The Gemini API key the proxy host stores (a fake test value the
+/// simulated Gemini API accepts).
+const GEMINI_KEY: &str = "fake-proxy-host-gemini-api-key";
+const CODE_ASSIST_HOST: &str = "cloudcode-pa.googleapis.com";
+const GEMINI_API_HOST: &str = "generativelanguage.googleapis.com";
+
+/// One request on `host` through a new tunnel.
+async fn request_on(
+    device: &mut Device,
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+    auth: &str,
+    host: &str,
+    head_and_body: String,
+) -> HttpResponse {
+    device.tunnel(proxy, ca_pem, host, auth, &head_and_body).await
+}
+
+/// A Code Assist request as Gemini CLI sends it with its (placeholder)
+/// access token.
+fn code_assist_request(bearer: &str) -> String {
+    let body = r#"{"metadata":{"ideType":"IDE_UNSPECIFIED","pluginType":"GEMINI"}}"#;
+    format!(
+        "POST /v1internal:loadCodeAssist HTTP/1.1\r\nHost: {CODE_ASSIST_HOST}\r\ncontent-type: application/json\r\nauthorization: Bearer {bearer}\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// A Gemini API request as Gemini CLI sends it with an API key (the
+/// remote-mode placeholder, in the header and the query).
+fn gemini_api_request() -> String {
+    let body = r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+    format!(
+        "POST /v1beta/models/gemini-test:generateContent?key={PLACEHOLDER} HTTP/1.1\r\nHost: {GEMINI_API_HOST}\r\ncontent-type: application/json\r\nx-goog-api-key: {PLACEHOLDER}\r\ncontent-length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+/// Spec § Gemini CLI (decision Q48): a Gemini CLI Google login is served
+/// without custody like agy's. Its capture session carries the
+/// `gemini-google` descriptor; Code Assist requests on
+/// `cloudcode-pa.googleapis.com` carry the access token the proxy refreshes
+/// with Gemini CLI's client (the stored refresh token, unchanged), never the
+/// placeholder; Gemini CLI's token-info lookup of its placeholder and its
+/// placeholder refresh are answered on `oauth2.googleapis.com` without
+/// reaching the simulator (zero placeholder grants upstream), and a lookup
+/// of any other token is refused; the login's token never reaches the Gemini
+/// API. A Gemini API-key account is presented on the Gemini API only, in
+/// `x-goog-api-key` in place of the device's placeholder (the query key is
+/// removed). The device receives no token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gemini_google_login_and_api_key_are_served_on_their_own_hosts() {
+    let mut log = TestLog::new("gemini_google_login_and_api_key_are_served_on_their_own_hosts");
+    let work = tempfile::tempdir().expect("tempdir");
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(2)).await;
+    let mut setup = ProxySetup::new(work.path()).await;
+    setup.routes.extend(sim.route_args());
+    setup.routes.extend(sim.google_route_args());
+    setup.routes.extend(sim.gemini_route_args());
+    setup.upstream_ca = Some(sim.ca_path.clone());
+    sim.set_google_client(
+        ah_credentials::google_login::GEMINI_CLIENT_ID,
+        std::slice::from_ref(&FAKE_CLIENT_SECRET.to_string()),
+    );
+    sim.add_gemini_key(GEMINI_KEY);
+    let login = sim.new_login(Style::Google);
+    let mut stored_login = login.gemini_stored_login();
+    // As `ah credentials import gemini` records the client on a proxy store
+    // (the id defaults to Gemini CLI's).
+    stored_login["google_oauth_client"] =
+        serde_json::json!({ "client_secret": FAKE_CLIENT_SECRET });
+    setup
+        .add_account(
+            ah_credentials::AgentSoftware::Gemini,
+            GEMINI_LOGIN_ACCOUNT,
+            stored_login,
+        )
+        .await;
+    setup
+        .add_account(
+            ah_credentials::AgentSoftware::Gemini,
+            GEMINI_KEY_ACCOUNT,
+            serde_json::json!({ "GEMINI_API_KEY": GEMINI_KEY }),
+        )
+        .await;
+    // Recorded `rotating-token`, as releases before Q48 recorded a Gemini
+    // login: the provider's semantics decide, not the recorded kind.
+    let config = credentials_config(&setup);
+    let mut registry = ah_credentials::storage::load_registry(&config).await.expect("registry");
+    for entry in &mut registry.accounts {
+        if entry.name == GEMINI_LOGIN_ACCOUNT {
+            entry.credential_kind = Some(ah_credentials::CredentialKind::RotatingToken);
+        }
+    }
+    ah_credentials::storage::save_registry(&config, &registry)
+        .await
+        .expect("save registry");
+    let before = stored(&setup, GEMINI_LOGIN_ACCOUNT).await;
+    let proxy = setup.start(&mut log, "gemini").await;
+    let ca_pem = setup.ca_pem();
+    let mut device = Device::new();
+
+    // --- The Google login.
+    let opened = device.open_session(&proxy, &ca_pem, "gemini", GEMINI_LOGIN_ACCOUNT).await;
+    log.check(
+        opened.status == 201,
+        format!(
+            "capture session for the Gemini CLI login: {}",
+            opened.body_text()
+        ),
+    );
+    let issued: serde_json::Value = serde_json::from_slice(&opened.body).expect("201 JSON");
+    log.check(
+        issued["placeholder"] == serde_json::json!({ "shape": "gemini-google" }),
+        format!(
+            "the session carries the gemini-google descriptor: {}",
+            issued["placeholder"]
+        ),
+    );
+    let auth = basic(&capture_session_id(&opened), VALID_TOKEN);
+    let placeholder_access =
+        ah_credentials::held_placeholder::placeholder_access_token(chrono::Utc::now());
+    for cycle in 0..=2 {
+        let response = request_on(
+            &mut device,
+            &proxy,
+            &ca_pem,
+            &auth,
+            CODE_ASSIST_HOST,
+            code_assist_request(&placeholder_access),
+        )
+        .await;
+        log.check(
+            response.status == 200,
+            format!(
+                "Code Assist request {cycle}: {} {}",
+                response.status,
+                response.body_text()
+            ),
+        );
+        if cycle < 2 {
+            sleep(Duration::from_millis(2_300)).await;
+        }
+    }
+    let grants = google_grants(&sim);
+    log.check(
+        grants.len() >= 2
+            && grants.iter().all(|grant| {
+                grant.presented == login.refresh_token && grant.outcome == "refreshed"
+            }),
+        format!(
+            "the proxy refreshed on expiry with Gemini CLI's client and the stored refresh token \
+             ({} grants)",
+            grants.len()
+        ),
+    );
+    let code_assist: Vec<InferenceRecord> = google_inferences(&sim)
+        .into_iter()
+        .filter(|record| record.path.starts_with("/v1internal:"))
+        .collect();
+    log.check(
+        code_assist.len() == 3
+            && code_assist.iter().all(|record| {
+                record.status == 200
+                    && record.authorization.starts_with("Bearer google-at-")
+                    && !record.authorization.contains("agent-harbor-llm-proxy-placeholder")
+            }),
+        format!(
+            "every Code Assist request upstream carried the proxy's access token: {:?}",
+            code_assist.iter().map(|record| record.status).collect::<Vec<_>>()
+        ),
+    );
+    let info = device.identity_get(&proxy, &ca_pem, &auth, "/oauth2/v2/userinfo").await;
+    log.check(
+        info.status == 200 && info.body_text().contains(GOOGLE_EMAIL),
+        format!(
+            "Gemini CLI's user-info lookup is forwarded: {}",
+            info.status
+        ),
+    );
+
+    // Gemini CLI's token-info check of its stored login, answered from the
+    // placeholder; any other token is refused; neither is forwarded.
+    let inferences_before = sim.inferences().len();
+    let token_info = |bearer: &str| {
+        format!(
+            "POST /tokeninfo HTTP/1.1\r\nHost: {TOKEN_HOST}\r\ncontent-type: application/x-www-form-urlencoded\r\nauthorization: Bearer {bearer}\r\ncontent-length: 0\r\n\r\n"
+        )
+    };
+    let answered = request_on(
+        &mut device,
+        &proxy,
+        &ca_pem,
+        &auth,
+        TOKEN_HOST,
+        token_info(&placeholder_access),
+    )
+    .await;
+    let answer: serde_json::Value = serde_json::from_slice(&answered.body).unwrap_or_default();
+    log.check(
+        answered.status == 200
+            && answer["scope"] == ah_credentials::google_login::GEMINI_OAUTH_SCOPES
+            && answer["aud"] == ah_credentials::google_login::GEMINI_CLIENT_ID
+            && answer["expires_in"].as_i64().is_some_and(|secs| secs > 3600),
+        format!(
+            "the placeholder's token-info lookup is answered: {} {answer}",
+            answered.status
+        ),
+    );
+    let other = request_on(
+        &mut device,
+        &proxy,
+        &ca_pem,
+        &auth,
+        TOKEN_HOST,
+        token_info("fake-device-own-access-token"),
+    )
+    .await;
+    log.check(
+        other.status == 403 && error_code(&other) == "remote_proxy_auth_host_refused",
+        format!(
+            "a token-info lookup of another token is refused: {}",
+            other.status
+        ),
+    );
+    log.check(
+        sim.inferences().len() == inferences_before,
+        "no token-info lookup reached the simulator",
+    );
+
+    // Gemini CLI's own refresh of its placeholder.
+    let grants_before = google_grants(&sim).len();
+    let form = format!(
+        "refresh_token={PLACEHOLDER}&client_id={}&client_secret=fake&grant_type=refresh_token",
+        ah_credentials::google_login::GEMINI_CLIENT_ID
+    );
+    let refreshed = device.token_post(&proxy, &ca_pem, &auth, "/token", &form).await;
+    let answer: serde_json::Value = serde_json::from_slice(&refreshed.body).unwrap_or_default();
+    log.check(
+        refreshed.status == 200
+            && answer["refresh_token"] == PLACEHOLDER
+            && answer["access_token"]
+                .as_str()
+                .is_some_and(ah_credentials::held_placeholder::is_placeholder_token),
+        format!(
+            "the placeholder refresh is answered with a placeholder: {}",
+            refreshed.status
+        ),
+    );
+    log.check(
+        google_grants(&sim).len() == grants_before
+            && sim.grants().iter().all(|grant| grant.presented != PLACEHOLDER),
+        "zero placeholder grants reached the simulated Google token endpoint",
+    );
+
+    // The login's token never reaches the Gemini API.
+    let refused = request_on(
+        &mut device,
+        &proxy,
+        &ca_pem,
+        &auth,
+        GEMINI_API_HOST,
+        gemini_api_request(),
+    )
+    .await;
+    log.check(
+        refused.status != 200 && sim.gemini_api_requests().is_empty(),
+        format!(
+            "a Gemini API request on the Google-login session is refused before upstream: {}",
+            refused.status
+        ),
+    );
+
+    // --- The API key.
+    let opened = device.open_session(&proxy, &ca_pem, "gemini", GEMINI_KEY_ACCOUNT).await;
+    log.check(
+        opened.status == 201,
+        format!(
+            "capture session for the Gemini API key: {}",
+            opened.body_text()
+        ),
+    );
+    let issued: serde_json::Value = serde_json::from_slice(&opened.body).expect("201 JSON");
+    log.check(
+        issued.get("placeholder").is_none_or(serde_json::Value::is_null),
+        format!("an API key has no placeholder login: {issued}"),
+    );
+    let key_auth = basic(&capture_session_id(&opened), VALID_TOKEN);
+    let served = request_on(
+        &mut device,
+        &proxy,
+        &ca_pem,
+        &key_auth,
+        GEMINI_API_HOST,
+        gemini_api_request(),
+    )
+    .await;
+    let requests = sim.gemini_api_requests();
+    log.check(
+        served.status == 200
+            && served.body_text().contains(SIM_ANSWER_TEXT)
+            && requests.len() == 1
+            && requests[0].key == GEMINI_KEY
+            && requests[0].path == "/v1beta/models/gemini-test:generateContent",
+        format!(
+            "the API key is presented on the Gemini API in place of the placeholder: {} {:?}",
+            served.status,
+            requests.iter().map(|record| (&record.path, record.status)).collect::<Vec<_>>()
+        ),
+    );
+    let code_assist_before = google_inferences(&sim).len();
+    let not_served = request_on(
+        &mut device,
+        &proxy,
+        &ca_pem,
+        &key_auth,
+        CODE_ASSIST_HOST,
+        code_assist_request(PLACEHOLDER),
+    )
+    .await;
+    log.check(
+        not_served.status != 200 && google_inferences(&sim).len() == code_assist_before,
+        format!(
+            "Code Assist on the API-key session is refused before upstream: {}",
+            not_served.status
+        ),
+    );
+
+    log.check(
+        stored(&setup, GEMINI_LOGIN_ACCOUNT).await == before,
+        "the key file is unchanged (the refreshed access token lives in memory)",
+    );
+    assert_no_issued_token(&mut log, "device", &device.received_text(), &sim);
+    log.check(
+        !device.received_text().contains(GEMINI_KEY),
+        "the device never received the API key",
+    );
+    log.check(
+        !proxy.output().contains(&login.refresh_token) && !proxy.output().contains(GEMINI_KEY),
+        "the proxy log names no refresh token or key",
+    );
 }

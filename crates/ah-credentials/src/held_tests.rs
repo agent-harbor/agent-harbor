@@ -1102,6 +1102,59 @@ fn family_name_conflicts_are_found_across_the_agents_serving_a_session() {
     assert_eq!(conflict("held-codex", AgentSoftware::Codex, true), None);
 }
 
+/// Decision Q57: the held ChatGPT and grok logins serve Goose sessions as
+/// they serve OpenCode's (Goose's `chatgpt_codex` and `xai_oauth` providers
+/// use the same OAuth clients); a Goose account and a held login of one name
+/// would shadow each other for Goose sessions.
+#[test]
+fn held_codex_and_grok_logins_serve_goose_sessions() {
+    let account = |name: &str, agent: AgentSoftware, held: bool| {
+        let mut account = Account::new(name.to_string(), agent);
+        if held {
+            account.holder = Some(HolderRecord::new(DEVICE, ""));
+        }
+        account
+    };
+    let accounts = vec![
+        account("chatgpt", AgentSoftware::Codex, true),
+        account("unheld", AgentSoftware::Codex, false),
+        account("supergrok", AgentSoftware::Grok, true),
+        account("goose-key", AgentSoftware::Goose, false),
+        account("zen", AgentSoftware::Opencode, false),
+    ];
+    let names: Vec<String> = accounts_serving(&accounts, AgentSoftware::Goose)
+        .into_iter()
+        .map(|account| format!("{}:{}", account.agent.cli_arg(), account.name))
+        .collect();
+    assert_eq!(
+        names,
+        vec!["goose:goose-key", "codex:chatgpt", "grok:supergrok"]
+    );
+    assert!(serves_held_families(AgentSoftware::Goose));
+    assert!(serves_held_families(AgentSoftware::Opencode));
+    assert!(!serves_held_families(AgentSoftware::Qwen));
+    assert_eq!(
+        account_agents_serving(AgentSoftware::Goose),
+        vec![
+            AgentSoftware::Goose,
+            AgentSoftware::Codex,
+            AgentSoftware::Grok
+        ]
+    );
+    // Name conflicts across Goose and the families.
+    assert_eq!(
+        family_name_conflict(&accounts, "goose-key", AgentSoftware::Codex, true)
+            .map(|account| account.agent),
+        Some(AgentSoftware::Goose)
+    );
+    assert_eq!(
+        family_name_conflict(&accounts, "chatgpt", AgentSoftware::Goose, false)
+            .map(|account| account.agent),
+        Some(AgentSoftware::Codex)
+    );
+    assert!(family_name_conflict(&accounts, "unheld", AgentSoftware::Goose, false).is_none());
+}
+
 fn amp_login(access_exp: DateTime<Utc>, refresh: &str) -> Value {
     json!({
         "auth_mode": "workos",

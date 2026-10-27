@@ -126,6 +126,20 @@ pub struct SchemaRoot {
         std::collections::BTreeMap<String, ah_config_types::data_sources::DataSourceAccessConfig>,
     >,
 
+    /// `[history-accounts.<name>]`: the accounts the daemon's history
+    /// adapters read into the `messages`, `email` and `forums` sources (SDS9).
+    /// Defined only by layers that may widen. See
+    /// `ah_config_types::data_sources::history_accounts` and
+    /// `specs/Sensitive-Data-Sources.md` § "History adapters as implemented
+    /// (SDS9)".
+    #[serde(default, rename = "history-accounts")]
+    pub history_accounts: Option<
+        std::collections::BTreeMap<
+            String,
+            ah_config_types::data_sources::history_accounts::HistoryAccountConfig,
+        >,
+    >,
+
     /// `[llm-providers.<id>]`: custom (self-hosted) LLM providers, named
     /// `custom:<id>` in the routing vocabulary (SDS7). See
     /// `ah_config_types::custom_llm_providers`.

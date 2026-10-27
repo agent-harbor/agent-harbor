@@ -841,6 +841,7 @@ mod tests {
 
     /// Test that PostToolUseInput parses correctly from JSON.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_post_tool_use_parsing() {
         let json = sample_post_tool_use_json();
         let input: PostToolUseInput =
@@ -868,6 +869,7 @@ mod tests {
 
     /// Test that SessionEndInput parses correctly from JSON.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_end_parsing() {
         let json = sample_session_end_json();
         let input: SessionEndInput =
@@ -885,6 +887,7 @@ mod tests {
 
     /// Test that post_tool_use_to_observed_event creates correct ObservedEvent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_post_tool_use_to_observed_event() {
         let input: PostToolUseInput =
             serde_json::from_str(sample_post_tool_use_json()).expect("Failed to parse input");
@@ -914,6 +917,7 @@ mod tests {
 
     /// Test that the hook handler accumulates events correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_hook_handler_accumulates_events() {
         let mut handler = ClaudeCodeHookHandler::new();
 
@@ -988,6 +992,7 @@ mod tests {
 
     /// Test that HookResponse serializes to expected JSON format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_hook_response_serialization() {
         // Empty/success response
         let success = HookResponse::success();
@@ -1008,6 +1013,7 @@ mod tests {
 
     /// Test parse_hook_input dispatches correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_hook_input_dispatch() {
         // PostToolUse
         let result = parse_hook_input(sample_post_tool_use_json());
@@ -1030,6 +1036,7 @@ mod tests {
 
     /// Test parsing Read tool responses.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_read_response() {
         let response = serde_json::json!({
             "filePath": "/test/file.txt",
@@ -1051,6 +1058,7 @@ mod tests {
 
     /// Test parsing Write tool responses.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_write_response() {
         let response = serde_json::json!({
             "filePath": "/test/file.txt",
@@ -1072,6 +1080,7 @@ mod tests {
 
     /// Test parsing Bash tool responses.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_bash_response() {
         // Success case
         let response = serde_json::json!({
@@ -1097,6 +1106,7 @@ mod tests {
 
     /// Test handler initialization methods.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_handler_initialization() {
         // Test new() - uninitialized
         let handler = ClaudeCodeHookHandler::new();
@@ -1127,6 +1137,7 @@ mod tests {
 
     /// Test take_observed_timeline consumes the timeline.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_take_observed_timeline() {
         let mut handler =
             ClaudeCodeHookHandler::with_session("session-123".to_string(), PathBuf::from("/test"));
@@ -1146,6 +1157,7 @@ mod tests {
 
     /// Test handling SessionEnd.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_handle_session_end() {
         let mut handler = ClaudeCodeHookHandler::new();
 
@@ -1169,6 +1181,7 @@ mod tests {
 
     /// Test auto-initialization from first event.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_auto_initialization() {
         let mut handler = ClaudeCodeHookHandler::new();
         assert!(!handler.is_initialized());
@@ -1184,6 +1197,7 @@ mod tests {
 
     /// Test ClaudeHookInput fields are correctly flattened.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_hook_input_flattening() {
         let json = sample_post_tool_use_json();
         let input: PostToolUseInput = serde_json::from_str(json).expect("Failed to parse");
@@ -1195,6 +1209,7 @@ mod tests {
 
     /// Test HookError variants.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_hook_error_display() {
         let parse_err = HookError::ParseError(serde_json::from_str::<()>("invalid").unwrap_err());
         assert!(parse_err.to_string().contains("Failed to parse hook input"));
@@ -1211,6 +1226,7 @@ mod tests {
 
     /// Test parsing Edit tool response.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_edit_response() {
         let response = serde_json::json!({
             "filePath": "/test/file.txt",
@@ -1223,6 +1239,7 @@ mod tests {
 
     /// Test parsing Glob/Grep tool responses.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_search_response() {
         let response = serde_json::json!({
             "matches": ["/test/file1.txt", "/test/file2.txt"]
@@ -1235,6 +1252,7 @@ mod tests {
 
     /// Test parsing unknown tool responses.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_generic_response() {
         let response = serde_json::json!({
             "custom_field": "custom_value"
@@ -1253,6 +1271,7 @@ mod tests {
 
     /// Test multiple sessions don't interfere.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_independent_handlers() {
         let mut handler1 =
             ClaudeCodeHookHandler::with_session("session-1".to_string(), PathBuf::from("/test1"));
@@ -1272,6 +1291,7 @@ mod tests {
 
     /// Test PreToolUse is recognized but not fully parsed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_pre_tool_use_recognized() {
         let json = r#"{
             "session_id": "test",
@@ -1286,6 +1306,7 @@ mod tests {
 
     /// Test SessionStart is recognized but not fully parsed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_start_recognized() {
         let json = r#"{
             "session_id": "test",
@@ -1299,6 +1320,7 @@ mod tests {
 
     /// Test event ID generation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_event_id_generation() {
         let input: PostToolUseInput =
             serde_json::from_str(sample_post_tool_use_json()).expect("Failed to parse");

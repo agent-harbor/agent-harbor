@@ -55,7 +55,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     ParentChainGate, SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, byte_offset_reached_end, reopen_session_file_if_size_changed,
+    SessionWatcherResult, WatchStart, byte_offset_reached_end, reopen_session_file_if_size_changed,
 };
 
 // Re-export Claude session entry types for parsing
@@ -882,7 +882,7 @@ impl ClaudeCodeSessionWatcher {
         watcher: ClaudeCodeSessionWatcher,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
+        start: WatchStart,
     ) {
         let session_path = watcher.session_path.clone();
         let running = Arc::clone(&watcher.running);
@@ -934,8 +934,31 @@ impl ClaudeCodeSessionWatcher {
             }
         };
 
-        // If starting from end, seek to end of file
-        if start_from_end {
+        // A watch from a given offset leaves every byte before it unread, and
+        // the gate learns the `uuid`s of that prefix, as for a watch from the
+        // end: the first appended records thread onto it.
+        if let WatchStart::Offset(start_offset) = start {
+            match file.seek(SeekFrom::Start(start_offset)).await {
+                Ok(pos) => {
+                    offset.store(pos, Ordering::Relaxed);
+                    parser.reset(pos);
+                    Self::seed_gate_from_prefix(&session_path, pos, &mut gate).await;
+                    debug!("ClaudeCodeSessionWatcher: Starting at offset {}", pos);
+                }
+                Err(e) => {
+                    // Never fall back to another position: the prefix is not
+                    // this watch's to read.
+                    warn!(
+                        "ClaudeCodeSessionWatcher: Error seeking to offset {} in {}: {}",
+                        start_offset,
+                        session_path.display(),
+                        e
+                    );
+                    running.store(false, Ordering::Relaxed);
+                    return;
+                }
+            }
+        } else if start == WatchStart::End {
             match file.seek(SeekFrom::End(0)).await {
                 Ok(pos) => {
                     offset.store(pos, Ordering::Relaxed);
@@ -1130,6 +1153,18 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
         &mut self,
         start_from_end: bool,
     ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        self.start_at(if start_from_end {
+            WatchStart::End
+        } else {
+            WatchStart::Beginning
+        })
+        .await
+    }
+
+    async fn start_at(
+        &mut self,
+        start: WatchStart,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
         if self.running.load(Ordering::Relaxed) {
             return Err(SessionWatcherError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -1142,11 +1177,16 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
 
         self.running.store(true, Ordering::Relaxed);
         self.shutdown_tx = Some(shutdown_tx);
+        if let WatchStart::Offset(start_offset) = start {
+            // Progress is measured from the offset at once, before the task
+            // has seeked: nothing before it is this watch's to read.
+            self.offset.store(start_offset, Ordering::Relaxed);
+        }
 
         let watcher = self.shared_handle();
 
         tokio::spawn(async move {
-            Self::watch_loop(watcher, event_tx, shutdown_rx, start_from_end).await;
+            Self::watch_loop(watcher, event_tx, shutdown_rx, start).await;
         });
 
         debug!(
@@ -1271,6 +1311,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_watcher_creation() {
         let path = PathBuf::from("/tmp/test-session.jsonl");
         let watcher = ClaudeCodeSessionWatcher::new(path.clone());
@@ -1282,6 +1323,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_user_message() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_user_message("Hello, Claude!", None);
@@ -1300,6 +1342,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_assistant_message() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_assistant_message("I'll help you with that.", "parent-uuid");
@@ -1326,6 +1369,7 @@ mod tests {
     /// its old shape: an empty agent message, or an unknown user entry. The
     /// events share the record's offset and are numbered in order.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_record_block_edge_cases() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let record = |kind: &str, content: serde_json::Value| {
@@ -1414,6 +1458,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tool_use() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_tool_use("Read", "toolu_abc123", "parent-uuid");
@@ -1435,6 +1480,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tool_result() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = make_tool_result("toolu_abc123", "File contents here", "parent-uuid");
@@ -1456,6 +1502,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_invalid_json() {
         let watcher = ClaudeCodeSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
         let json = "{ invalid json }";
@@ -1477,6 +1524,7 @@ mod tests {
     // ========================================================================
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_detects_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1530,6 +1578,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_start_from_end() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1579,6 +1628,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_batched_writes() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1615,6 +1665,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn watcher_reopens_atomically_replaced_placeholder() {
         let temp_dir = TempDir::new().expect("create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1685,6 +1736,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_waits_for_file() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("nonexistent.jsonl");
@@ -1718,6 +1770,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_stop_and_restart() {
         let temp_dir = TempDir::new().expect("Failed to create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1824,6 +1877,7 @@ mod tests {
     /// both batches in a single poll and the only thing that can order them is
     /// the `parentUuid` chain.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn claude_watcher_restores_causal_order_when_child_batch_precedes_parent_batch() {
         let temp_dir = TempDir::new().expect("create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1865,6 +1919,7 @@ mod tests {
     /// child batch is on disk and fully consumed while the parent batch has
     /// not been written at all. The child must be HELD, not forwarded.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn claude_watcher_holds_child_until_late_parent_batch_arrives() {
         let temp_dir = TempDir::new().expect("create temp dir");
         let session_path = temp_dir.path().join("session.jsonl");
@@ -1968,6 +2023,7 @@ mod tests {
     /// from the text blocks of a block prompt, in thread order; before this
     /// round it was an `Unknown` event and the prompt was lost.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_queued_command_attachments_convert_to_user_messages() {
         let converted: Vec<String> = parse_lines(RECORDS_NOT_CONVERTED)
             .into_iter()
@@ -2003,6 +2059,7 @@ mod tests {
     /// type, `system` subtype or attachment kind the reader does not know
     /// names none either, so the audit keeps counting it as `unknown`.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_every_record_not_converted_names_its_reason() {
         let mut by_reason: std::collections::BTreeMap<&str, usize> = Default::default();
         for (record, events) in parse_lines(RECORDS_NOT_CONVERTED) {
@@ -2063,6 +2120,7 @@ mod tests {
     /// metadata. Before the review it was `Unknown`, and the PR URL reached
     /// neither the AHR nor the index.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_a_pr_link_converts_to_session_metadata() {
         let lines = parse_lines(RECORDS_NOT_CONVERTED);
         let pr_links: Vec<_> =
@@ -2133,6 +2191,7 @@ mod tests {
     /// `ExitPlanMode` call (which holds the plan) and the reply convert as
     /// before. Before the fix every one of these records named no reason.
     #[test]
+    #[serial_test::parallel(env)]
     fn fsa2m_artifact_plan_and_diagnostics_records_name_their_reason() {
         let mut decided: Vec<(String, &str)> = Vec::new();
         let mut converted = Vec::new();
@@ -2245,6 +2304,7 @@ mod parent_chain_gate_tests {
     /// A grandchild held behind a child held behind a parent is released in
     /// one cascade, in causal order.
     #[test]
+    #[serial_test::parallel(env)]
     fn releases_a_multi_level_chain_when_the_root_arrives() {
         let mut gate = ParentChainGate::new();
         let now = Instant::now();
@@ -2277,6 +2337,7 @@ mod parent_chain_gate_tests {
     /// A record whose parent lives in another file (a resumed or forked
     /// session) must not be held forever: the bound releases it in file order.
     #[test]
+    #[serial_test::parallel(env)]
     fn releases_an_orphan_at_the_hold_limit() {
         let mut gate = ParentChainGate::new();
         let now = Instant::now();
@@ -2313,6 +2374,7 @@ mod parent_chain_gate_tests {
     /// `file-history-snapshot` rows) pass straight through: nothing can be
     /// waiting on them, so holding them would only add latency.
     #[test]
+    #[serial_test::parallel(env)]
     fn passes_through_records_without_a_uuid() {
         let mut gate = ParentChainGate::new();
         let now = Instant::now();
@@ -2324,6 +2386,7 @@ mod parent_chain_gate_tests {
     /// A reordered release must not move a downstream timestamp backwards:
     /// the AHR payload and the REST projection both read `detected_at`.
     #[test]
+    #[serial_test::parallel(env)]
     fn re_stamps_released_events_so_time_never_runs_backwards() {
         let mut gate = ParentChainGate::new();
         let now = Instant::now();
@@ -2353,6 +2416,7 @@ mod parent_chain_gate_tests {
     /// `mark_seen` is what lets a `start_from_end` watcher forward the tail
     /// immediately instead of holding every record for the full limit.
     #[test]
+    #[serial_test::parallel(env)]
     fn seeded_parents_release_immediately() {
         let mut gate = ParentChainGate::new();
         gate.mark_seen("skipped-prefix-uuid");
@@ -2371,6 +2435,7 @@ mod parent_chain_gate_tests {
     /// arrives, the hold expires or the gate drains. A record with no events
     /// still threads the chain.
     #[test]
+    #[serial_test::parallel(env)]
     fn holds_and_releases_every_event_of_a_record_together() {
         let now = Instant::now();
         let held = |gate: &mut ParentChainGate| {
@@ -2421,6 +2486,7 @@ mod parent_chain_gate_tests {
 
     /// Shutdown must not swallow a held record.
     #[test]
+    #[serial_test::parallel(env)]
     fn drain_releases_everything_still_held() {
         let mut gate = ParentChainGate::new();
         let now = Instant::now();

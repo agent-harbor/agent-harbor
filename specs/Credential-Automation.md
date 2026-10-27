@@ -77,7 +77,8 @@ authenticated session on B with zero login-flow round trips.
 A developer who chooses never to entrust hard credentials (TOTP seeds, passkeys, email magic-link
 channels) to Agent Harbor (`LoginAutonomy::HumanAlways`, `enroll: []`) can still mint or capture
 soft credentials, sync them across their fleet (including explicit single-consumer handoff of
-`CredentialKind::RotatingToken` credentials via `--include-rotating`), see proactive expiry
+`CredentialKind::RotatingToken` credentials: handed over to the remote LLM proxy host by
+`--include-rotating`, never sealed for every device, Remote-LLM-Proxy Q59), see proactive expiry
 warnings, and manually refresh and re-sync them when they expire. Rationale: hard credentials
 elevate vault compromise from bounded inference abuse to account takeover
 ([Credential-Threat-Model.md](Credential-Threat-Model.md)), so declining hard-credential storage
@@ -112,12 +113,13 @@ request-scoped RemoteView provisioning.
 Agent Harbor never silently invalidates a credential by concurrently applying a single-executor
 rotating OAuth lineage (`CredentialKind::RotatingToken`) across multiple active executors, and
 never migrates a device-bound browser session (`Migratability::DeviceBound`, e.g. DBSC). Rotating
-tokens are executor-scoped by default and synced across devices only on explicit developer opt-in
-(such as workstation-to-server handoff) with a concurrent-use warning; device-bound sessions are
+tokens are executor-scoped: they are never sealed for every device of a vault, and move between
+devices only as a handover to the single custodian, the remote LLM proxy host (Remote-LLM-Proxy
+Q50, Q59); device-bound sessions are
 structurally refused at export/migration and routed to on-target authentication. Rationale:
 refresh-token rotation with reuse detection (RFC 9700) revokes the token family on concurrent
 refresh, and DBSC cookies cannot authenticate on another device's TPM. Observed:
-`test_device_bound_session_flagged_non_migratable` and vault-bridge opt-in gating for rotating
+`test_device_bound_session_flagged_non_migratable` and vault-bridge single-holder gating for rotating
 credentials.
 
 ### CRED-AREQ7: Provable correctness across hermetic CI, cached-soft/hard live CI, and interactive `ah ask` verification
@@ -201,13 +203,13 @@ Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ6.
 Whether a credential is synced across executors by default, synced on explicit handoff, or refused
 depends on its `CredentialKind` and portability:
 
-| Credential / Factor Kind                             | Tier | Examples                                                                                                  | Multi-executor & sync strategy                                                                                                                                                                                                              |
-| ---------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **`StaticKey` & `LongLivedIssuedToken`**             | Soft | `XAI_API_KEY`, Claude `setup-token` (~1yr), `CURSOR_API_KEY`, PATs, Google OAuth logins (agy, Gemini CLI) | **Shareable (synced by default)** — one vault object synced fleet-wide; warms every executor immediately with no per-executor lineage hazard.                                                                                               |
-| **Portable `BrowserSession` (`SessionBundle`)**      | Soft | Non-DBSC web sessions (ChatGPT, Claude web, Cursor, Grok)                                                 | **Shareable when `Migratable` (synced by default)** — cleartext cookies + `localStorage` + `IndexedDB` + `Fingerprint` sealed in the vault and injected on target executors ([Browser-Session-Migration.md](Browser-Session-Migration.md)). |
-| **Device-bound `BrowserSession` (`DeviceBound`)**    | Soft | Google / Gemini DBSC-bound sessions                                                                       | **Never synced (structurally refused)** — hardware-bound to the source TPM; `plan_migration` and export refuse transfer with a recorded `DroppedItem` and route the target executor to direct authentication.                               |
-| **`RotatingToken` (OAuth refresh-token lineage)**    | Soft | Consumer Codex `auth.json`, Claude Code `claudeAiOauth` login, `grok login`                               | **Per-executor lineage by default; opt-in handoff (`--include-rotating`)** — never used concurrently on two executors (RFC 9700 reuse detection), but syncable on explicit opt-in with a reuse warning for workstation → server handoff.    |
-| **Hard factors (`Totp`, `Passkey`, `EmailChannel`)** | Hard | TOTP seed, `SoftTokenCredential`, `InboundAddress` channel                                                | **Shareable when enrolled (synced by default)** — sealed under `SecretTier::TwoFactor` / channel store so any authorized executor can re-authenticate unattended when a soft credential expires.                                            |
+| Credential / Factor Kind                             | Tier | Examples                                                                                                  | Multi-executor & sync strategy                                                                                                                                                                                                                          |
+| ---------------------------------------------------- | ---- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`StaticKey` & `LongLivedIssuedToken`**             | Soft | `XAI_API_KEY`, Claude `setup-token` (~1yr), `CURSOR_API_KEY`, PATs, Google OAuth logins (agy, Gemini CLI) | **Shareable (synced by default)** — one vault object synced fleet-wide; warms every executor immediately with no per-executor lineage hazard.                                                                                                           |
+| **Portable `BrowserSession` (`SessionBundle`)**      | Soft | Non-DBSC web sessions (ChatGPT, Claude web, Cursor, Grok)                                                 | **Shareable when `Migratable` (synced by default)** — cleartext cookies + `localStorage` + `IndexedDB` + `Fingerprint` sealed in the vault and injected on target executors ([Browser-Session-Migration.md](Browser-Session-Migration.md)).             |
+| **Device-bound `BrowserSession` (`DeviceBound`)**    | Soft | Google / Gemini DBSC-bound sessions                                                                       | **Never synced (structurally refused)** — hardware-bound to the source TPM; `plan_migration` and export refuse transfer with a recorded `DroppedItem` and route the target executor to direct authentication.                                           |
+| **`RotatingToken` (OAuth refresh-token lineage)**    | Soft | Consumer Codex `auth.json`, Claude Code `claudeAiOauth` login, `grok login`                               | **Per-executor lineage; handover to the LLM proxy host only (`--include-rotating`)** — never used concurrently on two executors (RFC 9700 reuse detection) and never sealed for every device, whether minted, added or imported (Remote-LLM-Proxy Q59). |
+| **Hard factors (`Totp`, `Passkey`, `EmailChannel`)** | Hard | TOTP seed, `SoftTokenCredential`, `InboundAddress` channel                                                | **Shareable when enrolled (synced by default)** — sealed under `SecretTier::TwoFactor` / channel store so any authorized executor can re-authenticate unattended when a soft credential expires.                                                        |
 
 **Subscription-backed long-lived issued tokens (`LongLivedIssuedToken`) are the preferred soft
 credential wherever a provider offers one.** For a Claude subscription account
@@ -252,10 +254,12 @@ interactive login or `grok login`):**
 
 - If two executors run the same account concurrently, each executor maintains its own
   per-`(agent, account, executor)` lineage.
-- If a developer authenticates on a workstation solely to seed a remote executor (single active
-  consumer), minting/importing on a vault-enrolled device or passing `--include-rotating` on
-  `ah credentials push` / `sync` seals and transfers the credential while emitting an explicit
-  refresh-token reuse warning.
+- A rotating login minted or added on a vault-enrolled device stays on that device: it is never
+  sealed for every device (Remote-LLM-Proxy Q59; before Q59 `mint` and `add` sealed it and the
+  next `push` gave every device a copy). An executor that needs the login signs in there (its
+  own lineage), or the login is handed over to the remote LLM proxy host: `--include-rotating`
+  on `ah credentials push` / `sync` hands it over and refuses it where there is no such host
+  (Remote-LLM-Proxy Q50).
 - ✓ **Held by a remote LLM proxy (single holder).** A Codex ChatGPT or `grok login` login can
   instead be taken into custody by the remote LLM proxy host (`ah credentials add` or `import` on
   the proxy's credential store, or `push` from a device and `pull` on that host): that host's
@@ -270,6 +274,16 @@ interactive login or `grok login`):**
 ## Per-Executor Lineage and the Profile Model
 
 Serves: CRED-AREQ6.
+
+> ☐ **Proposed** (2026-10-26,
+> [Vault-Account-Credentials.md](Vault-Account-Credentials.md), VAR-AREQ2):
+> each per-executor lineage becomes a **credential** recorded in the vault
+> under its account, with its holder, so every device lists the account once
+> with all its lineages. A device that needs a lineage of an account mints
+> one by sign-in, the device-code flow, or an unattended login when the
+> account's autonomy level allows it
+> ([Q85](Vault-Account-Credentials-Operations.md#minting-a-credential-in-an-existing-account-q85));
+> a lineage is never copied.
 
 `Credentials-Management.md §"AH-Managed Agent Homes and Subscription Token Refresh"` maintains a
 persistent per-`(agent)` home so the agent's own rotation carries forward on **one** machine. This
@@ -736,7 +750,7 @@ Serves: CRED-AREQ7.
   execute cold-start logins from CI IPs, `test-accounts.toml` separates `soft_secret_refs` (cached
   `LongLivedIssuedToken` `claude-setup-token`, `StaticKey`, `RotatingToken` lineages, and portable
   `SessionBundle`s such as `claude-browser-session`, `chatgpt-browser-session`,
-  `cursor-browser-session`, `grok-browser-session`) from `hard_secret_refs` (`*-totp-seed`,
+  `cursor-browser-session`, `grok-browser-session`) from `hard_secret_refs` (`*-password`, `*-totp-seed`,
   soft-passkeys, email channels). On a trusted runner with `AH_LIVE_SOFT_CRED_TESTS=1` (soft tier
   only) or `AH_LIVE_CRED_TESTS=1` (both tiers), Tier 2a seals the cached soft credentials on
   Host/Executor A, pushes them through the blind vault relay to Host/Executor B, materializes the
@@ -748,8 +762,12 @@ Serves: CRED-AREQ7.
   - **Tiered registry.** The tier of a secret ref is a property of its name
     (`registry::classify_secret_ref`): a hard ref listed under `soft_secret_refs`, or a ref of
     unknown shape, fails the registry parse. Rotating lineages (`*-consumer-lineage`) are soft but
-    are used only with `AH_LIVE_SOFT_CRED_INCLUDE_ROTATING=1`, mirroring
-    `ah credentials push --include-rotating`.
+    are used only with `AH_LIVE_SOFT_CRED_INCLUDE_ROTATING=1`, and never propagated: a rotating
+    login is never sealed for every device (Remote-LLM-Proxy Q59), so the pipeline asserts that
+    no object of the lineage reaches the relay and mints it on Host B, its single holder, with
+    `ah credentials mint --from-stdin`. The live gate therefore needs a lineage dedicated to the
+    CI runner: no workstation, proxy host or other runner may hold or refresh the same refresh
+    token, and a lineage the runner refreshed must be re-captured into the secret store.
   - **The soft gate cannot reach hard refs.** `live_secret::soft_live_gate_from_env` probes only
     soft ref names, and its only read path, `SoftSecrets::read`, takes a `SoftSecretRef`, which is
     constructed solely from the registry's validated soft refs. The CI job decrypts only the names
@@ -776,11 +794,47 @@ Serves: CRED-AREQ7.
     nor an `ah ask` check fails the run instead of passing unverified.
 - **Tier 2b — Gated live CI with hard-credential unattended recovery (scheduled / on-expiry).**
   Dedicated provider accounts with `hard_secret_refs` decrypted only on a locked-down `cred-live`
-  runner exercise full unattended re-login (in
-  [`e2e_live_fullstack_m15.rs`](../crates/browser-credentials-migration/tests/e2e_live_fullstack_m15.rs)),
-  wrapped in `ah_cred_test_server::quarantine` (`Ok` / `Quarantined` / `HardFailure`), and refresh
-  the cached Tier-2a soft credentials when they approach expiry. Both Tier 2a and Tier 2b self-skip
-  cleanly when their respective secret refs are absent.
+  runner (`hard_live_gate_from_env`, `AH_LIVE_CRED_TESTS=1`) are recovered unattended through the
+  **production** recovery path by
+  [`e2e_live_hard_recovery_m15.rs`](../crates/ah-cli/tests/e2e_live_hard_recovery_m15.rs) (it drives
+  the `ah` binary, so it lives in `ah-cli`), wrapped in `ah_cred_test_server::quarantine` (`Ok` /
+  `Quarantined` / `HardFailure`):
+  - **Routes.** `codex`, `grok`, `cursor`, `copilot`: `ah credentials login --provider …` (the M2
+    adapters; the account password, hard ref `<id>-password`, reaches the child through its
+    environment only, and the TOTP seed, hard ref `<id>-totp-seed`, is enrolled into the run's own
+    vault and answered by the M3 authenticator hook). `claude` (passwordless): `ah credentials
+email-forwarding login` through the account's login mailbox (hard ref `claude-email-channel`,
+    that mailbox server's API credential; M23) followed by `ah credentials mint --browser-profile`
+    (the M20 consent mint). `gemini` is escalation-first: Agent Harbor types no Google credential,
+    so it is classified **operator-required**, reported loudly and never counted as a recovery. A
+    provider with no route **hard-fails**; so does a present secret whose runner variable
+    (`AH_CRED_LIVE_<ID>_BASE_URL`, `_EMAIL`, …) is unset.
+  - **Verdict.** The run fails on any hard failure and when nothing recovered, so a quarantined or
+    operator-required account is never a pass. The live run also requires one recovery in which the
+    provider really asked a hard-factor question and the vault (or the email channel) answered it.
+  - **Hard gate only.** Hard references are read through a source that can be built solely from a
+    running Tier-2b decision and refuses any name that is not a hard reference; the Tier-2a soft
+    gate has no path to it.
+  - **Refreshing the cache.** Each adapter recovery starts from an invented stale cached credential
+    sealed in the slot the login re-seals (back-dated). Success requires that re-reading the sealed
+    object shows a different payload and a newer modification time. A recovery that "succeeds"
+    without replacing the cache fails.
+  - **Hermetic counterpart (never self-skips).** `e2e_hermetic_hard_recovery_*` runs the same
+    pipeline against the `ah-cred-test-server` vendor fixtures with invented accounts and secrets and
+    a real headless Chromium (Linux): a TOTP challenge is solved from the vault seed unattended
+    (including a seed enrolled by the real `ah credentials enroll`, M17), the cached credential is
+    refreshed, an absent or wrong seed fails closed (hard failure, nothing issued, stale cache
+    untouched), and no hard secret reaches any command output or the test log. The Claude route is
+    not exercised hermetically as one chain: its halves have their own suites (M23 email-login
+    driver, M20 consent mint, M17 token mint).
+  - **Real-provider page contracts.** The adapters are fixture-shaped (they join the fixtures'
+    endpoint paths onto `--vendor-base`, see
+    `issues/2026-10-23-login-adapters-hard-code-the-fixture-endpoint-paths.org`), so the first live
+    run is expected to stop fail-closed at the first page of any provider whose endpoints are not yet
+    mapped. That is a reported failure, not a pass.
+
+  Both Tier 2a and Tier 2b self-skip cleanly when their respective secret refs are absent.
+
 - **Tier 3 — Interactive end-to-end verification via `ah ask` (Workstation → Self-Hosted OSS
   Server).** Every milestone that touches credential capture, browser-profile import, token minting,
   or vault sync pairs its persisted CI hard gates with an interactive verification step using the
@@ -864,8 +918,9 @@ Execution is tracked in
   `DeviceBound` refusal (`e2e_session_migrates_across_executors_and_authenticates`,
   `test_device_bound_session_flagged_non_migratable`).
 - [`crates/browser-credentials-migration/tests/e2e_live_fullstack_m15.rs`](../crates/browser-credentials-migration/tests/e2e_live_fullstack_m15.rs):
-  secret-gated full-stack live provider recovery and session-migration harness with retry and
-  three-valued quarantine.
+  secret-gated live session-migration harness (Tier 2a) with retry and three-valued quarantine; the
+  Tier-2b hard-credential recovery harness is
+  [`crates/ah-cli/tests/e2e_live_hard_recovery_m15.rs`](../crates/ah-cli/tests/e2e_live_hard_recovery_m15.rs).
 - [`crates/ah-cli/tests/vault_sync_e2e.rs`](../crates/ah-cli/tests/vault_sync_e2e.rs) and
   [`crates/ah-cli/tests/credentials_commands.rs`](../crates/ah-cli/tests/credentials_commands.rs):
   verify vault sync, registry bridging, and CLI credential management workflows.

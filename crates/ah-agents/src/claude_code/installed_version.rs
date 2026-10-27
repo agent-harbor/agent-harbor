@@ -86,6 +86,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_the_shapes_claude_prints() {
         assert_eq!(
             parse_claude_version("2.1.300 (Claude Code)\n").as_deref(),
@@ -109,6 +110,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn refuses_output_without_a_version() {
         assert_eq!(parse_claude_version(""), None);
         assert_eq!(parse_claude_version("command not found"), None);
@@ -119,10 +121,9 @@ mod tests {
 
     #[cfg(unix)]
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ah_test_process_tree::write_executable(&path, format!("#!/bin/sh\n{body}\n"))
+            .expect("write script");
         path
     }
 
@@ -131,6 +132,7 @@ mod tests {
     // how its `--version` output and exit status are interpreted.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn probes_and_reports_failures() {
         let temp = tempfile::tempdir().expect("temp dir");
         let ok = script(temp.path(), "ok", "echo '2.1.999 (Claude Code)'");
@@ -168,6 +170,7 @@ mod tests {
     // runtime would panic) and outside any runtime alike.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_blocking_probe_works_outside_a_runtime() {
         let temp = tempfile::tempdir().expect("temp dir");
         let ok = script(temp.path(), "ok", "echo '2.1.301 (Claude Code)'");
@@ -184,6 +187,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_blocking_probe_works_inside_a_runtime() {
         let temp = tempfile::tempdir().expect("temp dir");
         let ok = script(temp.path(), "ok", "echo 'claude version 2.1.302'");

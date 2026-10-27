@@ -801,10 +801,15 @@ The first production integration is in place:
   listener's `CONNECT` policy only; the remote proxy service below refuses
   such targets.
 - `ah agent record` creates and advertises a notification socket for supported
-  `ah agent start --agent <agent> ...` recordings when the local proxy and
-  redirect shims are available, allowing `ah agent start` to wrap the final
-  third-party process with transparent request capture when monitoring is
-  enabled.
+  `ah agent start --agent <agent> ...` recordings, and for the direct launchers
+  of the same agents (`ah claude --no-record ...`, how the REST server's
+  executor starts a native agent), when the local proxy and redirect shims are
+  available, allowing `ah agent start` to wrap the final third-party process
+  with transparent request capture when monitoring is enabled. The headless
+  passthrough recorder the executor uses forwards each captured request it
+  receives there as an `LlmRequest` event, into the recording and to the
+  session's task-manager socket, as the foreground recorder does; the event's
+  timestamp is the request's start where the capture measured it.
 - Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
   binary, redirect shim, routes, or connect origins cannot be resolved, or the
   capture directory or socket directory cannot be written (a read-only static
@@ -878,7 +883,14 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   and the CA fingerprint, and no key file is written. There is no option to
   choose a key file. A Linux host without a Secret Service falls back to
   `ca-key.pem` (`0600`) automatically, with a warning at every start, and
-  `ah health --proxy-state-dir` reports it; macOS never falls back. A
+  `ah health --proxy-state-dir` reports it; macOS never falls back. When
+  the service manager starts it with the encrypted credential
+  `agent-harbor.llm-proxy-ca-key` (`LoadCredentialEncrypted=`, decision
+  Q62, [Remote-LLM-Proxy-Trust.md § A headless Linux proxy host](Remote-LLM-Proxy-Trust.md#a-headless-linux-proxy-host)),
+  it reads the key from `$CREDENTIALS_DIRECTORY` before the store and the
+  file, never writes it, and refuses a credential that others can read. At
+  every start and CA reload it logs where the key came from and records it
+  in `ca-key-source.json` (no secret) for `ah health`. A
   `ca-key.pem` left by an earlier version
   keeps working, with a warning naming `ah health fix-proxy-trust`, the only
   thing that moves it. The CA is name-constrained to the
@@ -1127,9 +1139,24 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     - Observed: `POST /zen/v1/responses`.
     - Refused: the console's device login and token endpoints
       (`/console/auth/device/...`) and its account API (`/console/api/...`).
-  - `api.githubcopilot.com` (OpenCode's Copilot login):
-    - Allowed: `GET /models`; `POST /chat/completions`, `/responses` and
-      `/v1/messages`.
+  - `api.githubcopilot.com` (OpenCode's Copilot login; Copilot CLI 1.0.40,
+    decision Q55):
+    - Allowed: `GET /models`; `POST /models/session`, `/chat/completions`,
+      `/responses`, `/v1/messages` and `/embeddings`.
+    - Not allowed: the GitHub MCP server (`/mcp`, `/mcp/readonly`) and the
+      remote agent sessions (`/agents/...`).
+  - `openrouter.ai` (Goose 1.50.1's OpenRouter provider, decision Q53):
+    - Allowed: `POST /api/v1/chat/completions`; `GET /api/v1/models` and
+      `/api/v1/models/**`.
+    - Not allowed: the key-management API (`/api/v1/keys`), credits and
+      account endpoints.
+  - `dashscope.aliyuncs.com`, `dashscope-intl.aliyuncs.com`,
+    `dashscope-us.aliyuncs.com` (Qwen Code 0.23.4, decision Q54):
+    - Allowed: `POST /compatible-mode/v1/chat/completions`, `/responses` and
+      `/embeddings`; `GET /compatible-mode/v1/models`.
+    - Not allowed: DashScope's native API (`/api/v1/...`).
+  - `coding.dashscope.aliyuncs.com`, `coding-intl.dashscope.aliyuncs.com`
+    (the Qwen Coding Plan, decision Q54): the same under `/v1`.
   - `ampcode.com` (Amp 0.0.1792022479):
     - Allowed: `POST /api/internal`, `/api/telemetry`, `/api/thread-actors`,
       `/api/thread-actors/*` and `/api/user-actor-credentials`;
@@ -1372,7 +1399,15 @@ host's `127.0.0.1` at its gateway `10.0.2.2`, the mechanism every
 host-loopback LLM endpoint uses, and `ah` passes the relay
 `--remote-proxy-dial 10.0.2.2:PORT`: the relay dials there while its TLS
 handshake still verifies the URL's own host against the verified CA, so
-only the route changes. The FIFO and the CA copy live in the launch's output
+only the route changes. A proxy named by a host name is resolved by `ah` on
+this host, with this host's name service, before the sandbox starts, and the
+relay is passed `--remote-proxy-dial ADDRESS:PORT` for the address it
+resolved to (a loopback one becomes the gateway route above); the allowlist
+admits that address, for the proxy's port only, with the name. The sandbox's own resolver does not see
+what this host's name service resolves by other means (mDNS `.local` names,
+`/etc/hosts` through `nscd`), so a relay left to resolve the name itself
+could not reach the proxy (decision Q93,
+[Remote-LLM-Proxy-Launch.md § The default Linux sandbox](Remote-LLM-Proxy-Launch.md#the-default-linux-sandbox-decision-q93)). The FIFO and the CA copy live in the launch's output
 directory, which the sandbox mounts for the wrapper as it does for local
 capture.
 
@@ -1382,8 +1417,9 @@ and would need the CA in the login keychain, which a launch never modifies;
 ☐ served once installation trusts the CA, RLP-AREQ2);
 the ACP client and the browser-automation agents (no local agent process the
 relay could attribute); devcontainer and VM executors (the guest starts the
-agent outside this device's relay; ☐ served by the relay on the host,
-RLP-AREQ5); non-Unix hosts (no credential pipe); and a launch whose
+agent outside this device's relay) other than a host-network devcontainer
+and a local QEMU VM, which a guest relay on the host serves (RLP-AREQ5,
+[Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests)); non-Unix hosts (no credential pipe); and a launch whose
 configuration cannot say whether `[llm-proxy]` is set because
 the configuration did not load, or a layer was dropped as invalid, while one of
 the sources it could not use mentions `llm-proxy`. When none of them does,

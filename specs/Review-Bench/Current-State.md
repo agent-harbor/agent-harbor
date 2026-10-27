@@ -71,8 +71,8 @@ or CLI spec changed in between.
   under AH, where this measurement can observe them.
 - **Repository-scoped routing can forbid a provider.** Repository account
   routing ([Credentials-Management.md § Repository-Scoped Provider and Account Routing & Restrictions](../Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions-))
-  can exclude providers for a governed repository. A contestant, a supervisor or a
-  check judge may therefore be ineligible for some reviews.
+  can exclude providers for a governed repository. A contestant or a
+  supervisor may therefore be ineligible for some reviews.
 - **Neighbouring measurement does not cover this.** Arena mode ranks models by
   blind human pairwise votes on whole task outputs (ELO). It has no notion of
   individual findings or of their validity. Its platform leaderboard

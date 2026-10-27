@@ -18,6 +18,16 @@
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin isx86_64;
+      # The cargo flags that link the Secret Service into `ah` and
+      # `llm-api-proxy` on Linux (`ah-cli`'s `vault-os-keychain` feature,
+      # `ah-vault`'s `os-keychain-native`): the vault's `os-keychain` unlock
+      # and the proxy CA keys of RLP-AREQ3 use it where a Secret Service runs
+      # (specs/Remote-LLM-Proxy-Trust.md § CA trust and key custody, decision
+      # Q52). macOS and Windows link their keystore unconditionally.
+      linuxSecretServiceFeatures = pkgs.lib.optionals isLinux [
+        "--features"
+        "ah-cli/vault-os-keychain"
+      ];
       portableLinuxDynamicLinker =
         if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
           "/lib/ld-linux-aarch64.so.1"
@@ -160,6 +170,24 @@
       # from this one value; nix/macos-app.nix fails evaluation if
       # electron-app/package.json ever disagrees with it.
       agentHarborVersion = cargoToml.workspace.package.version;
+
+      # Build channel and checkout id (specs/Local-State-Channels.md § Build
+      # channels, DBISO-M1). The `ah-domain-types` build script compiles them
+      # into the binary from `AH_BUILD_CHANNEL` and
+      # `AH_BUILD_CHECKOUT_REVISION`. The default outputs are `dev` builds whose
+      # checkout id is derived from the flake revision (`self.rev`, else
+      # `self.dirtyRev`). A source without git metadata has neither, and nor
+      # does a clean tree evaluated with an `--override-input` that changes
+      # the lock without writing it (the Justfile's `platform` override,
+      # scripts/nix-override-shim.sh); those fall back to the NAR hash, which
+      # still names exactly one source tree.
+      # `ah-release` (below) is the release-channel output. Setting the
+      # revision makes these derivations differ per commit, by design.
+      flakeRevision = inputs.self.rev or inputs.self.dirtyRev or inputs.self.narHash;
+      devChannelEnv = {
+        AH_BUILD_CHANNEL = "dev";
+        AH_BUILD_CHECKOUT_REVISION = flakeRevision;
+      };
 
       # Convert member paths (e.g., "crates/ah-cli") to fileset paths
       memberToPath = member: ../. + "/${member}";
@@ -585,6 +613,7 @@
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
           ORT_PREFER_DYNAMIC_LINK = "1";
         }
+        // devChannelEnv
         // onnxruntimeDarwinRpathEnv;
         cargoBuildFlags = [
           # `--bin` alone resolves only within the workspace's default members
@@ -603,7 +632,9 @@
           "ah-command-relay"
           "--bin"
           "ah-command-relay"
-        ];
+        ]
+        # The Secret Service on Linux, as in `ah-binary` below.
+        ++ linuxSecretServiceFeatures;
         doCheck = false; # Skip tests for faster builds
         meta = with pkgs.lib; {
           description = "Agent Harbor CLI (unwrapped)";
@@ -664,7 +695,15 @@
           "llm-api-proxy"
           "--bin"
           "llm-api-proxy"
-        ];
+        ]
+        # Link the Secret Service on Linux (macOS and Windows always link
+        # their OS keystore). Built in this one cargo invocation, the feature
+        # also reaches `llm-api-proxy`, whose proxy CA keys then go to the
+        # Secret Service where one runs instead of a `ca-key.pem` file
+        # (specs/Remote-LLM-Proxy-Trust.md § CA trust and key custody,
+        # decision Q52). The store's libdbus is vendored (built from source
+        # by `libdbus-sys`), so no system library is added.
+        ++ linuxSecretServiceFeatures;
         doCheck = false; # Skip tests for faster builds
         # Provide default sandbox tools dir to the binary and wrap to set env for runtime discovery
         env = {
@@ -672,6 +711,7 @@
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
           ORT_PREFER_DYNAMIC_LINK = "1";
         }
+        // devChannelEnv
         // onnxruntimeDarwinRpathEnv;
         # Wrap for sandbox-tool discovery, and bundle the portable static-musl
         # remote-session daemon into a discoverable libexec location so
@@ -713,6 +753,28 @@
           mainProgram = "ah";
         };
       };
+
+      # The release-channel `ah` (specs/Local-State-Channels.md § Build
+      # channels): `ah-binary` built with AH_BUILD_CHANNEL=release, so it uses
+      # the release state roots and carries no checkout id. A Nix build cannot
+      # see git history, so selecting this output is the pinner's statement
+      # that the revision is on a release ref (release-refs.toml); fleets pin
+      # it. It refuses to evaluate for a dirty tree (`self.dirtyRev`): an
+      # uncommitted tree is never a release (DBISO-AREQ11). The refusal sits
+      # in the channel variable, so `nix flake show` still lists the output
+      # while building or instantiating it fails.
+      ah-release = ah-binary.overrideAttrs (old: {
+        env = (builtins.removeAttrs old.env [ "AH_BUILD_CHECKOUT_REVISION" ]) // {
+          AH_BUILD_CHANNEL =
+            if inputs.self ? dirtyRev then
+              throw "packages.${pkgs.stdenv.hostPlatform.system}.ah-release refuses a dirty tree (${inputs.self.dirtyRev}): a release-channel build comes only from a committed revision on a release ref (specs/Local-State-Channels.md § Build channels). Commit first, or build the default `ah` output, which is a dev build."
+            else
+              "release";
+        };
+        meta = old.meta // {
+          description = "Agent Harbor CLI (release channel)";
+        };
+      });
 
       # Build the ah-fs-snapshot-daemon binary from the workspace
       ah-fs-snapshot-daemon-binary = workspaceRustPlatform.buildRustPackage rec {
@@ -1575,6 +1637,9 @@
             alsa-lib.dev
             alsa-lib.out
           ];
+
+          # A dev-channel build, like the default `ah` (see devChannelEnv).
+          env = devChannelEnv;
 
           # Static linking flags
           PKG_CONFIG_ALL_STATIC = "1";
@@ -2580,7 +2645,10 @@
         webui-csr-deps = webuiCsr.webui-csr-deps;
 
         # Cross-platform binaries (available on Linux and macOS)
+        # `ah` (and `default`) is a dev-channel build; `ah-release` is the
+        # release-channel build fleets pin (DBISO-M1).
         ah = ah-binary;
+        inherit ah-release;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         # SC31: in-VM AgentHarborFS control-plane daemon, baked into Layer-2
         # base images alongside `ah` so an in-VM agent process can be

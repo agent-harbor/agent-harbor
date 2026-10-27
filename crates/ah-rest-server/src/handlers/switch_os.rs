@@ -502,6 +502,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_fence_rejects_invalid_base64_before_anything_is_confirmed() {
         let error = decode_fence(&fence(vec![SwitchOsFencedFile {
             path: "src/lib.rs".into(),
@@ -516,6 +517,7 @@ mod tests {
     /// confirmed — the fence arrives over the network and its paths are joined onto
     /// the target's workspace root.
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_fence_rejects_paths_that_escape_the_workspace() {
         for path in [
             "../../etc/passwd",
@@ -570,6 +572,7 @@ mod tests {
     /// choosing and echoes its first line into the error it logs. It must be
     /// refused before anything is confirmed.
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_fence_rejects_a_base_commit_that_is_really_an_option() {
         for base_commit in [
             "--pathspec-from-file=/etc/shadow",
@@ -609,6 +612,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_fence_defaults_an_absent_delta_to_a_no_op_at_the_base_commit() {
         let decoded = decode_fence(&fence(vec![SwitchOsFencedFile {
             path: "README.md".into(),
@@ -623,6 +627,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_claimed_fence_identity_must_match_the_fence_that_was_sent() {
         let decoded = decode_fence(&fence(vec![SwitchOsFencedFile {
             path: "README.md".into(),
@@ -645,6 +650,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_claimed_identity_without_a_fence_is_taken_as_is() {
         let resolved = resolve_fence_identity(Some("ah1s:b3:abc"), &None)
             .expect("handoff-only requests keep the claimed identity");

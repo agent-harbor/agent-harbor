@@ -16,6 +16,7 @@ use url::Url;
 
 use crate::auth::{AuthConfig, AuthMethod, CredentialRenewal};
 use crate::error::{RestClientError, RestClientResult};
+use crate::event_stream::EventStream;
 use crate::sse::SessionEventStream;
 use crate::team::{
     AddTeamMemberRequest, ChangeTeamMemberRoleRequest, CreateTeamRequest, MoveWorkspaceRequest,
@@ -116,6 +117,77 @@ pub struct EditorStashDocument {
     pub task_id: Option<String>,
     pub editor_pid: Option<String>,
     pub basename: Option<String>,
+}
+
+/// Which HTTP version a [`PersistentTransport`] speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpVersionPreference {
+    /// Whatever the server negotiates: HTTP/2 over TLS when the server offers
+    /// it through ALPN, HTTP/1.1 otherwise. A plaintext URL gets HTTP/1.1.
+    Negotiate,
+    /// HTTP/2 without negotiation ("prior knowledge", RFC 9113 §3.3), the only
+    /// way to multiplex over a plaintext `http://` URL. A server that speaks
+    /// only HTTP/1.1 fails the connection, so a caller keeps a fallback.
+    Http2PriorKnowledge,
+    /// HTTP/1.1 only.
+    Http1Only,
+}
+
+/// HTTP transport settings for a client that holds one long-lived connection
+/// to its server and reuses it for every request and stream
+/// ([`RestClient::with_persistent_transport`]).
+///
+/// - HTTP/2 ([`HttpVersionPreference`]) multiplexes concurrent requests and
+///   the event stream onto one TCP/TLS connection; HTTP/2 PING keep-alives
+///   detect a dead peer even while the connection is idle
+///   (<https://docs.rs/reqwest/0.12/reqwest/struct.ClientBuilder.html#method.http2_keep_alive_interval>).
+/// - Over HTTP/1.1 idle keep-alive connections are kept (one per host) instead
+///   of being closed after the default 90-second idle timeout.
+/// - Redirects are never followed: the credential belongs to the configured
+///   URL, and a redirect must not carry it, or the client's identity, to
+///   another endpoint.
+#[derive(Debug, Clone)]
+pub struct PersistentTransport {
+    pub version: HttpVersionPreference,
+    /// Bound on establishing a connection.
+    pub connect_timeout: std::time::Duration,
+    /// TCP keep-alive probe interval (`SO_KEEPALIVE`).
+    pub tcp_keepalive: std::time::Duration,
+    /// HTTP/2 PING interval; a PING unanswered within
+    /// [`Self::http2_keep_alive_timeout`] closes the connection.
+    pub http2_keep_alive_interval: std::time::Duration,
+    pub http2_keep_alive_timeout: std::time::Duration,
+}
+
+impl Default for PersistentTransport {
+    fn default() -> Self {
+        Self {
+            version: HttpVersionPreference::Negotiate,
+            connect_timeout: std::time::Duration::from_secs(10),
+            tcp_keepalive: std::time::Duration::from_secs(30),
+            http2_keep_alive_interval: std::time::Duration::from_secs(20),
+            http2_keep_alive_timeout: std::time::Duration::from_secs(10),
+        }
+    }
+}
+
+impl PersistentTransport {
+    fn apply(&self, builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+        let builder = builder
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(self.connect_timeout)
+            .tcp_keepalive(self.tcp_keepalive)
+            .pool_idle_timeout(None)
+            .pool_max_idle_per_host(1)
+            .http2_keep_alive_interval(self.http2_keep_alive_interval)
+            .http2_keep_alive_timeout(self.http2_keep_alive_timeout)
+            .http2_keep_alive_while_idle(true);
+        match self.version {
+            HttpVersionPreference::Negotiate => builder,
+            HttpVersionPreference::Http2PriorKnowledge => builder.http2_prior_knowledge(),
+            HttpVersionPreference::Http1Only => builder.http1_only(),
+        }
+    }
 }
 
 /// REST API client for agent-harbor service
@@ -322,6 +394,44 @@ impl RestClient {
         Ok(self)
     }
 
+    /// Rebuild this client's HTTP transport for one long-lived, multiplexed
+    /// connection to its server ([`PersistentTransport`],
+    /// Federated-Remote-Daemon M1). Every clone made *afterwards* shares that
+    /// transport's connection pool; clones made before keep the old one.
+    pub fn with_persistent_transport(
+        mut self,
+        transport: &PersistentTransport,
+    ) -> RestClientResult<Self> {
+        self.http_client = transport.apply(Self::http_client_builder()).build()?;
+        Ok(self)
+    }
+
+    /// GET `path` with this client's credential and deserialize the JSON
+    /// answer. The generic counterpart of [`Self::post_json`], for callers that
+    /// carry their own contract types (a health probe, a federated query).
+    pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> RestClientResult<T> {
+        self.get(path).await
+    }
+
+    /// Open a Server-Sent Events stream at `path` on this client's own
+    /// connection pool, authenticated (and renewed after a `401`) like every
+    /// other request ([`crate::event_stream`]).
+    ///
+    /// Fails with the server's error when it does not answer `2xx`. The
+    /// request carries no timeout of its own: the stream lives until the
+    /// server ends it, the transport fails, or the caller drops it, so a
+    /// caller that needs liveness bounds the time between items itself.
+    pub async fn open_event_stream(&self, path: &str) -> RestClientResult<EventStream> {
+        let url = self.base_url.join(path)?;
+        let request =
+            self.http_client.get(url).header(reqwest::header::ACCEPT, "text/event-stream");
+        let response = self.send_authenticated(request).await?;
+        if !response.status().is_success() {
+            return Err(response_to_client_error(response).await);
+        }
+        Ok(EventStream::from_response(response))
+    }
+
     /// Create a client from a base URL string
     pub fn from_url(base_url: &str, auth: AuthConfig) -> RestClientResult<Self> {
         let base_url = Url::parse(base_url)?;
@@ -368,6 +478,36 @@ impl RestClient {
         B: serde::Serialize,
     {
         self.post(path, body).await
+    }
+
+    /// Send an authenticated JSON request (`body` for `POST`/`PUT`, `None`
+    /// for `GET`) carrying `headers` besides the credential, and deserialize
+    /// the JSON response. For a caller whose route needs a non-credential
+    /// header of its own, such as a device's `X-AH-Device-Id` with its
+    /// account limits batch (milestone AL16). The credential is renewed as
+    /// for every other call.
+    pub async fn request_json_with_headers<T, B>(
+        &self,
+        method: Method,
+        path: &str,
+        headers: reqwest::header::HeaderMap,
+        body: Option<&B>,
+    ) -> RestClientResult<T>
+    where
+        T: DeserializeOwned,
+        B: serde::Serialize,
+    {
+        let url = if path.starts_with("http") {
+            path.to_string()
+        } else {
+            self.base_url.join(path)?.to_string()
+        };
+        let mut request = self.http_client.request(method, &url).headers(headers);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = self.send_authenticated(request).await?;
+        self.handle_response(response).await
     }
 
     /// Create a task/session

@@ -39,10 +39,10 @@
 //! next occurrence after the capture.
 
 mod allow_list;
-mod claude;
+pub(crate) mod claude;
 mod codex;
 mod gemini;
-mod text;
+pub(crate) mod text;
 
 use ah_domain_types::AgentSoftware;
 
@@ -365,6 +365,37 @@ pub fn read_screen(route: ScreenRoute, input: &ScreenInput) -> Result<ScreenRead
         variant,
         state,
     })
+}
+
+/// The pattern id a drift of the screen variant `variant` names (spec
+/// § Field paths, rule 4: an `agent_output` report names the parser's own
+/// pattern id as its single path segment, never any part of the screen;
+/// milestone AL22): the anchor whose parse failed. The variants whose parse
+/// cannot fail (a sign-in or a no-usage screen) name the screen as a whole.
+pub fn anchor_of_variant(variant: &str) -> &'static str {
+    match variant {
+        "p_usage_v1" => "claude_print_usage_line",
+        "tui_usage_wide_v1" => "claude_usage_window_block",
+        "app_server_v2" => "codex_rate_limits_answer",
+        "tui_status_v1" => "codex_status_limits_row",
+        "tui_model_usage_v1" => "gemini_model_usage_row",
+        _ => "usage_screen",
+    }
+}
+
+/// The drift of a screen read as a breakage report describes it (milestone
+/// AL22): `unknown_variant`, or the field class with the recognised
+/// variant's pattern id ([`anchor_of_variant`]) as its one path.
+pub fn drift_detail(error: &VariantError) -> crate::breakage::DriftDetail {
+    let anchor = match error {
+        VariantError::Parse { variant, .. } => anchor_of_variant(variant),
+        VariantError::UnknownVariant { .. } => "usage_screen",
+    };
+    crate::breakage::DriftDetail::of_anchored(
+        error,
+        crate::breakage::ClassMapping::Document,
+        ah_breakage_report::FieldPath::root().push_key(anchor),
+    )
 }
 
 /// Every variant id of `surface`, across its routes, in route order (the

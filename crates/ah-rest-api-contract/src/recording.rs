@@ -182,11 +182,267 @@ pub struct SessionImportResponse {
     pub native_sha256: String,
     /// The executor id the session is keyed under.
     pub origin_node: String,
+    /// The recording generation the upload must name: every
+    /// `recording/append` and `recording/finalize` of this session carries it
+    /// in the [`RECORDING_GENERATION_HEADER`] header, and one naming another
+    /// generation (an upload a re-import superseded) is refused with `409`.
+    /// Starts at 1 and rises with every `append` and `reimport`.
+    pub recording_generation: u64,
+}
+
+/// The request header that carries an imported session's recording
+/// generation ([`SessionImportResponse::recording_generation`]) on its
+/// `recording/append` and `recording/finalize` requests.
+pub const RECORDING_GENERATION_HEADER: &str = "x-ah-recording-generation";
+
+/// Body of `POST /api/v1/sessions/{id}/continuations`: register the
+/// continuation of a recorded session (imported or live) that an executor ran
+/// by resuming the session's archived recording in an agent
+/// (Fleet-Session-Archive.md §5, "Archived session on any executor").
+///
+/// The continuation is a new session whose `continues_from` is `{id}`. It is
+/// registered after the run, with a terminal status and no placement, and its
+/// recording uploads through the standard `recording/append` and
+/// `recording/finalize` routes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionContinuationRequest {
+    /// The agent that ran the continuation (`claude-code`, `codex`, …).
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    /// The working directory the continuation ran in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The agent-native session id the continuation resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    /// The executor's host name, for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// How the run ended.
+    #[serde(default)]
+    pub outcome: SessionContinuationOutcome,
+}
+
+/// How a continuation's run ended; the session's terminal status.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionContinuationOutcome {
+    /// The agent exited successfully (status `completed`).
+    #[default]
+    Completed,
+    /// The agent exited with a failure (status `failed`).
+    Failed,
+}
+
+impl SessionContinuationOutcome {
+    /// The stored session status.
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Response of `POST /api/v1/sessions/{id}/continuations`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionContinuationResponse {
+    /// The continuation's session id; upload its recording under it.
+    pub session_id: String,
+    /// The session it continues.
+    pub continues_from: String,
+}
+
+/// Request of `POST /api/v1/sessions/{id}/continuations/launch`: resume the
+/// session's archived recording on one of the caller's enrolled executors
+/// (Fleet-Session-Archive.md §5, "Executor targeting").
+///
+/// The server places a new session, the continuation, on `executor` and asks
+/// it over the enrollment control channel to download `{id}`'s recording,
+/// install a native session for `agent` and run one non-interactive turn of
+/// the agent's resume with `prompt` under `ah agent record`. The executor
+/// uploads the continuation's recording itself.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionContinuationLaunchRequest {
+    /// The enrolled executor that resumes the session (its executor id).
+    pub executor: String,
+    /// The agent to resume in: `claude-code` or `codex`.
+    pub agent: String,
+    /// The turn the resumed agent takes.
+    pub prompt: String,
+    /// The working directory on the executor; the recording's by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// A UUID the client chose for the continuation. A request repeated with
+    /// the same id (a retry after a lost answer) returns that continuation
+    /// instead of starting another; one naming another source is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_id: Option<String>,
+}
+
+/// Response of `POST /api/v1/sessions/{id}/continuations/launch` (`202`):
+/// the continuation, placed on its executor. Follow it with
+/// `GET /api/v1/sessions/{session_id}` until its status is terminal; its
+/// labels then carry the outcome ([`CONTINUATION_EXIT_CODE_LABEL`],
+/// [`CONTINUATION_ERROR_CODE_LABEL`], …).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionContinuationLaunchResponse {
+    /// The continuation's session id.
+    pub session_id: String,
+    /// The session it continues.
+    pub continues_from: String,
+    /// The executor it was placed on.
+    pub executor: String,
+    /// Its status when answered (`queued` for a new continuation; a repeated
+    /// request answers the current one).
+    pub status: String,
+}
+
+/// The session label with the exit code of a launched continuation's
+/// `ah agent record` (a decimal integer).
+pub const CONTINUATION_EXIT_CODE_LABEL: &str = "agentHarbor.continuation.exitCode";
+/// The session label with the agent-native session id a launched
+/// continuation resumed on its executor.
+pub const CONTINUATION_NATIVE_SESSION_LABEL: &str = "agentHarbor.continuation.nativeSessionId";
+/// The session label with the number of recording frames a launched
+/// continuation's executor uploaded.
+pub const CONTINUATION_UPLOADED_FRAMES_LABEL: &str = "agentHarbor.continuation.uploadedFrames";
+/// The session label with the stable code of a launched continuation's
+/// refusal or failure (the executor's `PullRpcError.code`, or `transport`).
+pub const CONTINUATION_ERROR_CODE_LABEL: &str = "agentHarbor.continuation.errorCode";
+/// The session label with the human-readable detail of that refusal.
+pub const CONTINUATION_ERROR_MESSAGE_LABEL: &str = "agentHarbor.continuation.errorMessage";
+/// The session label naming the agent-native session a continuation resumes
+/// in place, as `<agent>:<native-session-id>` (FSA7b). It is set when the
+/// continuation is placed: such a continuation continues no session of the
+/// server, so `continuesFrom` is empty.
+pub const CONTINUATION_NATIVE_SOURCE_LABEL: &str = "agentHarbor.continuation.nativeSource";
+
+/// Request of `POST /api/v1/native-sessions/resume`: resume, in place, an
+/// agent-native session that Agent Harbor never recorded, on the enrolled
+/// executor whose store holds it (`ah session resume --native <agent>:<id>
+/// --executor <e>`, Fleet-Session-Archive.md §5 "Native session in place").
+/// The server places a continuation on `executor` and asks it, over the
+/// enrollment control channel, to run one non-interactive turn of the agent's
+/// own resume with `prompt` in the session's recorded working directory under
+/// `ah agent record`. The executor uploads the continuation's recording.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct NativeSessionResumeRequest {
+    /// The enrolled executor whose store holds the session (its executor id).
+    pub executor: String,
+    /// The session's agent: `claude-code` or `codex`.
+    pub agent: String,
+    /// The agent's own session id (a Claude Code session id, a Codex thread
+    /// id): a UUID.
+    pub native_session_id: String,
+    /// The turn the resumed agent takes.
+    pub prompt: String,
+    /// A UUID the client chose for the continuation. A request repeated with
+    /// the same id answers that continuation instead of starting another; one
+    /// naming another native session is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_id: Option<String>,
+}
+
+/// Response of `POST /api/v1/native-sessions/resume` (`202`): the
+/// continuation, placed on its executor. Follow it with
+/// `GET /api/v1/sessions/{session_id}` until its status is terminal; its
+/// labels then carry the outcome, as for a launched continuation.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct NativeSessionResumeResponse {
+    /// The continuation's session id.
+    pub session_id: String,
+    /// The executor it was placed on.
+    pub executor: String,
+    /// The agent it resumes in.
+    pub agent: String,
+    /// The native session it resumes in place.
+    pub native_session_id: String,
+    /// Its status when answered (`queued` for a new continuation; a repeated
+    /// request answers the current one).
+    pub status: String,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launch request needs an executor, an agent and a prompt, and
+    /// round-trips with its optional fields left out.
+    #[test]
+    fn continuation_launch_request_roundtrips() {
+        let request: SessionContinuationLaunchRequest = serde_json::from_value(
+            serde_json::json!({"executor": "e1", "agent": "codex", "prompt": "go"}),
+        )
+        .expect("minimal");
+        assert_eq!(request.cwd, None);
+        assert_eq!(request.continuation_id, None);
+        let json = serde_json::to_value(&request).expect("serialize");
+        assert!(json.get("cwd").is_none(), "{json}");
+        let back: SessionContinuationLaunchRequest = serde_json::from_value(json).expect("back");
+        assert_eq!(back, request);
+        assert!(
+            serde_json::from_value::<SessionContinuationLaunchRequest>(
+                serde_json::json!({"agent": "codex", "prompt": "go"})
+            )
+            .is_err(),
+            "the executor is required"
+        );
+    }
+
+    /// The native resume request needs an executor, an agent, the native id
+    /// and a prompt, and round-trips without its optional continuation id.
+    #[test]
+    fn native_session_resume_request_roundtrips() {
+        let request: NativeSessionResumeRequest = serde_json::from_value(serde_json::json!({
+            "executor": "e1", "agent": "claude-code",
+            "native_session_id": "11111111-2222-4333-8444-555555555555", "prompt": "go",
+        }))
+        .expect("minimal");
+        assert_eq!(request.continuation_id, None);
+        let json = serde_json::to_value(&request).expect("serialize");
+        assert!(json.get("continuation_id").is_none(), "{json}");
+        let back: NativeSessionResumeRequest = serde_json::from_value(json).expect("back");
+        assert_eq!(back, request);
+        assert!(
+            serde_json::from_value::<NativeSessionResumeRequest>(
+                serde_json::json!({"executor": "e1", "agent": "codex", "prompt": "go"})
+            )
+            .is_err(),
+            "the native session id is required"
+        );
+    }
+
+    /// The continuation's outcome defaults to `completed` and is spelled in
+    /// snake case, and the request round-trips.
+    #[test]
+    fn continuation_request_roundtrips_and_defaults_to_completed() {
+        let request: SessionContinuationRequest =
+            serde_json::from_value(serde_json::json!({"agent": "codex"})).expect("minimal");
+        assert_eq!(request.outcome, SessionContinuationOutcome::Completed);
+        assert_eq!(request.outcome.status(), "completed");
+        let request = SessionContinuationRequest {
+            outcome: SessionContinuationOutcome::Failed,
+            cwd: Some("/w".to_string()),
+            ..request
+        };
+        let json = serde_json::to_value(&request).expect("serialize");
+        assert_eq!(json["outcome"], "failed");
+        let back: SessionContinuationRequest = serde_json::from_value(json).expect("back");
+        assert_eq!(back, request);
+    }
 
     /// J1 — wire/contract round-trip for the append request/response.
     #[test]
@@ -281,9 +537,11 @@ mod tests {
             native_len: 20,
             native_sha256: "1".repeat(64),
             origin_node: "byo-x".to_string(),
+            recording_generation: 2,
         };
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["action"], "reimport");
         assert_eq!(json["acknowledged_seq"], 0);
+        assert_eq!(json["recording_generation"], 2);
     }
 }

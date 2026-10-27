@@ -263,6 +263,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_repeated_recipients_in_order() {
         let parsed = EnvelopeHeaders::from_headers(&headers(&[
             (ENVELOPE_TO_HEADER, " b.manager@mail.example.com "),
@@ -282,6 +283,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn refuses_malformed_envelopes() {
         let at = (RECEIVED_AT_HEADER, "2026-10-15T12:00:00Z");
         let to = (ENVELOPE_TO_HEADER, "a@example.com");
@@ -323,6 +325,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn routes_recipients_through_the_address_template() {
         let template = AddressTemplate::for_mail_domain("mail.example.com").expect("template");
         let mailbox = EnvelopeRecipient::route("Alice.Manager@Mail.Example.com", Some(&template));

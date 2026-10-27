@@ -581,8 +581,6 @@ mod tests {
     #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt as _;
-    #[cfg(unix)]
     use std::path::PathBuf;
 
     fn sample_spec() -> VmLaunchSpec {
@@ -892,13 +890,11 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("runtime");
         let log = temp.path().join("argv.log");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &runtime,
             format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", log.display()),
         )
         .expect("write fake runtime");
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
-            .expect("chmod fake runtime");
 
         let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
         launcher
@@ -924,13 +920,11 @@ mod tests {
     async fn teardown_treats_missing_container_as_idempotent_success() {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("runtime");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &runtime,
             "#!/bin/sh\necho 'Error: No such container: test' >&2\nexit 1\n",
         )
         .expect("write fake runtime");
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
-            .expect("chmod fake runtime");
 
         let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
         launcher
@@ -964,7 +958,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let runtime = temp.path().join("runtime");
         let calls = temp.path().join("calls.log");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &runtime,
             format!(
                 "#!/bin/sh\n\
@@ -979,8 +973,6 @@ mod tests {
             ),
         )
         .expect("write fake runtime");
-        fs::set_permissions(&runtime, fs::Permissions::from_mode(0o755))
-            .expect("chmod fake runtime");
 
         let launcher = DevcontainerSessionLauncher::with_runtime(runtime.display().to_string());
         launcher.launch(&sample_spec()).await.unwrap_or_else(|err| {

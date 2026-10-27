@@ -180,6 +180,7 @@ mod tests {
     // ==========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_executor_tenant_match_succeeds() {
         let org_id = "123e4567-e89b-12d3-a456-426614174000";
         let result = validate_task_executor_tenant(org_id, org_id);
@@ -187,6 +188,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_executor_tenant_mismatch_fails() {
         let task_tenant = "123e4567-e89b-12d3-a456-426614174000";
         let executor_tenant = "987fcdeb-51a2-3b4c-d5e6-789012345678";
@@ -207,6 +209,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_executor_default_tenant_match() {
         let default_tenant = "00000000-0000-0000-0000-000000000000";
         let result = validate_task_executor_tenant(default_tenant, default_tenant);
@@ -218,6 +221,7 @@ mod tests {
     // ==========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fleet_homogeneity_match_succeeds() {
         let org_id = "123e4567-e89b-12d3-a456-426614174000";
         let result = validate_fleet_homogeneity(org_id, org_id);
@@ -225,6 +229,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fleet_homogeneity_violation_fails() {
         let fleet_tenant = "123e4567-e89b-12d3-a456-426614174000";
         let executor_tenant = "987fcdeb-51a2-3b4c-d5e6-789012345678";
@@ -249,6 +254,7 @@ mod tests {
     // ==========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_require_executor_tenant_present() {
         let org_id = "123e4567-e89b-12d3-a456-426614174000";
         let result = require_executor_tenant("executor-1", Some(org_id));
@@ -257,6 +263,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_require_executor_tenant_missing() {
         let result = require_executor_tenant("executor-1", None);
         assert!(result.is_err());
@@ -270,6 +277,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_require_task_tenant_present() {
         let org_id = "123e4567-e89b-12d3-a456-426614174000";
         let result = require_task_tenant("task-1", Some(org_id));
@@ -278,6 +286,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_require_task_tenant_missing() {
         let result = require_task_tenant("task-1", None);
         assert!(result.is_err());

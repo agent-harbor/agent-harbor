@@ -393,11 +393,12 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   check values (Fleet-Session-Archive.md §3; migration
 ///   `20261024000500_imported_sessions`). `ImportedSessions` registers a
 ///   session (INSERT), reads it by key or session id (SELECT), stores its
-///   new native-file values (UPDATE), and the recording routes read it to
-///   admit an executor's `session_import` token, each in the owning org's
-///   signed tenant transaction. Nothing deletes a row but the cascade of its
-///   session's deletion, so the request role gets no DELETE. Its text key has
-///   no sequence.
+///   new native-file values and raises its recording generation (UPDATE),
+///   and the recording routes read it to admit an executor's
+///   `session_import` token and check its generation, each in the owning
+///   org's signed tenant transaction. Nothing deletes a row but the cascade
+///   of its session's deletion, so the request role gets no DELETE. Its text
+///   key has no sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
@@ -563,8 +564,15 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 /// * `account_limit_collector_state`, `account_limit_sync_cursors`,
 ///   `account_limit_sync_devices`: refresh and synchronization bookkeeping.
 ///
+/// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
+/// order of precedence"; migration `20261024000600_cache_gap_samples`), which
+/// the cache-warmth tracker persists in the local daemon and on the open
+/// server only:
+///
+/// * `cache_gap_samples`: (idle gap, hit) pairs per surface and model.
+///
 /// Per-session prompt snapshots (Enabled-Practices.md "Prompt assembly";
-/// migration `20261025000100_session_prompt_snapshots`), written and read by
+/// migration `20261027000100_session_prompt_snapshots`), written and read by
 /// the local task executor, which a hosted deployment does not run (hosted
 /// sessions are placed on organization executors):
 ///
@@ -577,7 +585,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 18] = [
+const UNSERVED_TENANT_TABLES: [&str; 19] = [
     "agents",
     "runtimes",
     "operations",
@@ -595,6 +603,7 @@ const UNSERVED_TENANT_TABLES: [&str; 18] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "cache_gap_samples",
     "session_prompt_snapshots",
 ];
 

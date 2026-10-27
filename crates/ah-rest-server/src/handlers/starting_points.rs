@@ -1161,6 +1161,7 @@ mod tests {
     use tokio::sync::Mutex;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_repo_url_accepts_well_known_schemes() {
         for url in [
             "https://github.com/example/repo.git",
@@ -1178,6 +1179,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_repo_url_rejects_server_local_paths() {
         for url in [
             "",
@@ -1201,6 +1203,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_repo_url_rejects_pathy_colons_without_user_host() {
         // Absolute POSIX paths with a literal colon must not be mistaken for
         // SCP-style remotes.
@@ -1210,6 +1213,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn branch_maintenance_refresh_uses_configured_refs_when_body_omits_filter() {
         let configured = tracked_ref("configured", "memory://configured", "refs/heads/main");
         let supplied = tracked_ref("supplied", "memory://supplied", "refs/heads/main");
@@ -1239,6 +1243,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn branch_maintenance_refresh_rejects_unconfigured_request_ref() {
         let configured = tracked_ref("configured", "memory://configured", "refs/heads/main");
         let supplied = tracked_ref("supplied", "memory://supplied", "refs/heads/main");
@@ -1269,6 +1274,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn branch_maintenance_status_returns_configured_refs() {
         let configured = tracked_ref("configured", "memory://configured", "refs/heads/main");
         let state = branch_maintenance_state(
@@ -1287,6 +1293,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn m66_branch_maintenance_status_exposes_build_progress_and_artifact() {
         let configured = tracked_ref("configured", "memory://configured", "refs/heads/main");
         let captured = Arc::new(Mutex::new(Vec::new()));
@@ -1329,6 +1336,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn branch_maintenance_refresh_rejects_empty_server_configuration() {
         let state =
             branch_maintenance_state(Vec::new(), default_branch_maintenance_service()).await;
@@ -1346,6 +1354,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn image_gc_status_groups_active_artifacts_and_preserves_store_rows() {
         let config = ServerConfig::default();
         let deps = MockServerDependencies::new(config.clone()).await.expect("mock dependencies");
@@ -1491,6 +1500,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn image_gc_status_exposes_persisted_startup_reconciliation() {
         let config = ServerConfig::default();
         let deps = MockServerDependencies::new(config.clone()).await.expect("mock dependencies");
@@ -1559,6 +1569,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn image_gc_status_reports_unavailable_when_reconciliation_lookup_fails() {
         let config = ServerConfig::default();
         let deps = MockServerDependencies::new(config.clone()).await.expect("mock dependencies");

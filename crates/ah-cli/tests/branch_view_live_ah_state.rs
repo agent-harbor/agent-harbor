@@ -344,7 +344,7 @@ fn a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy() -> a
     let bin = tempfile::TempDir::new()?;
     let observed = bin.path().join("observed.txt");
     let agent = bin.path().join("fake-claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &agent,
         format!(
             "#!/bin/sh\n\
@@ -354,7 +354,6 @@ fn a_launcher_in_a_branch_view_uses_the_live_ah_state_not_the_clones_copy() -> a
             observed.display()
         ),
     )?;
-    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
     let launched = layout
         .ah()
         .args([

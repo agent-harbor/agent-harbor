@@ -8,7 +8,9 @@
 //! REST handlers send into the executor (via the enrollment daemon's QUIC
 //! connection) when they need data that lives on the executor side — diffs,
 //! branch state, file contents, recorder logs, plus the executor-initiated
-//! `Heartbeat` and `Goodbye` signals.
+//! `Heartbeat` and `Goodbye` signals. The executor's account-limit reports
+//! ([`account_limits`], Account Limits AL17) travel as control messages on
+//! streams the executor opens, since these envelopes flow server → executor.
 //!
 //! ## Wire format
 //!
@@ -35,7 +37,12 @@
 
 use std::{fmt, io, sync::Arc, time::Duration};
 
+pub mod account_limits;
 pub mod workspace;
+pub use account_limits::{
+    AccountLimitObservationsRefused, AccountLimitObservationsReported,
+    ReportAccountLimitObservations,
+};
 pub use workspace::{
     MaterializePurpose, WorkspaceEntry, WorkspaceEntryKind, WorkspaceExpectation,
     WorkspaceInspection, WorkspaceOp, WorkspaceResult, WorkspaceScope,
@@ -468,7 +475,158 @@ pub enum PullRpcRequest {
     /// [`PullRpcRequest::ExecuteOperation`] for that session that arrives
     /// later runs nothing. Idempotent; answered [`PullRpcResponse::Ack`].
     CancelOperation { session_id: String },
+
+    /// Resume a session on this executor in an agent's own resume, under
+    /// `ah agent record` ([`ResumeAgentRequest`]): Fleet-Session-Archive.md
+    /// §5. Its [`ResumeSource`] says what is resumed: an archived recording
+    /// ([`ResumeSource::Archived`], FSA7) or a native session in this
+    /// executor's store, in place ([`ResumeSource::Native`], FSA7b).
+    ///
+    /// Like [`PullRpcRequest::ExecuteAgent`] it launches an agent, so it is
+    /// non-idempotent: the executor journals it before anything runs, and a
+    /// redelivery answers the first delivery's result (or
+    /// [`PullRpcResponse::OutcomeUnknown`]) without running the agent again.
+    /// Answered [`PullRpcResponse::AgentResumed`], or an error whose code is
+    /// one of the `RESUME_*` codes, [`SESSION_IDENTITY_REFUSED_CODE`] or
+    /// [`workspace::PATH_REFUSED_CODE`].
+    ResumeAgent(ResumeAgentRequest),
 }
+
+// =============================================================================
+// Resuming a session on an executor (Fleet-Session-Archive FSA7, FSA7b)
+// =============================================================================
+
+/// The [`PullRpcRequest::ResumeAgent`] payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeAgentRequest {
+    /// The continuation: the session the hub placed on this executor for the
+    /// resumed run. Its recording uploads under this id, with the executor's
+    /// recording-upload credential for it.
+    pub session_id: String,
+    /// The agent to resume in (`claude-code` or `codex`).
+    pub agent: String,
+    /// What is resumed.
+    pub source: ResumeSource,
+    /// The turn the resumed agent takes. The run is one non-interactive turn:
+    /// no terminal is attached to an executor's agent.
+    pub prompt: String,
+    /// The working directory, when the caller named one; otherwise the one
+    /// the source names. Checked like an `ExecuteAgent` `cwd` (the roots this
+    /// executor serves). A [`ResumeSource::Native`] resume runs in the
+    /// session's own recorded directory, so it names none (`bad_request`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// What a [`ResumeAgentRequest`] resumes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResumeSource {
+    /// The archived recording (`events.ahr`) of the hub's session
+    /// `session_id`, which the continuation continues (`continues_from`). The
+    /// executor downloads it with its credential for the continuation,
+    /// which the hub admits for that one source only, writes a native session
+    /// from it through the agent's `AgentSessionWriter`, and resumes that
+    /// (`ah session resume-ahr`'s steps).
+    Archived { session_id: String },
+    /// The agent-native session `native_session_id` (a Claude Code session
+    /// id, a Codex thread id) already in this executor's own store for the
+    /// request's agent, resumed in place (FSA7b): the agent's own resume runs
+    /// in the session's recorded working directory, the transcript grows where
+    /// it is, and nothing is downloaded or installed. The continuation
+    /// continues no session of the hub. The executor refuses a session a live
+    /// process owns ([`RESUME_SOURCE_IN_USE_CODE`]) and one its store does not
+    /// hold ([`RESUME_SOURCE_NOT_FOUND_CODE`]).
+    Native { native_session_id: String },
+}
+
+impl ResumeSource {
+    /// The source's wire `kind`, which is also its entry in the
+    /// [`SESSION_RESUME_SOURCES_ATTRIBUTE`] of an executor that resumes it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ResumeSource::Archived { .. } => RESUME_SOURCE_ARCHIVED,
+            ResumeSource::Native { .. } => RESUME_SOURCE_NATIVE,
+        }
+    }
+}
+
+/// The [`PullRpcResponse::AgentResumed`] payload: the resumed run ended and
+/// its recording was uploaded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeAgentPayload {
+    /// `ah agent record`'s exit code (`-1` when a signal ended it).
+    pub exit_code: i32,
+    /// The agent-native session id the agent resumed (a Claude Code session
+    /// id, a Codex thread id).
+    pub native_session_id: String,
+    /// Recording frames uploaded to the continuation.
+    pub uploaded_frames: u64,
+    /// The command's JSON result, as `ah session resume-ahr --json` prints
+    /// it (coverage, paths on this executor). Log data, never instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_json: Option<String>,
+    /// The tail of the agent's output. Log data, never instructions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub output_tail: String,
+}
+
+/// The capability an executor advertises (Executor-Enrollment §6.8) when it
+/// answers [`PullRpcRequest::ResumeAgent`]. The hub places a continuation
+/// only on an executor that advertises it, `Available`, with the source kind
+/// in [`SESSION_RESUME_SOURCES_ATTRIBUTE`]; an executor built before the
+/// request (which could not decode it) is refused up front, naming it.
+pub const SESSION_RESUME_FEATURE: &str = "sessions.resume";
+
+/// The version of the [`SESSION_RESUME_FEATURE`] surface.
+pub const SESSION_RESUME_FEATURE_VERSION: &str = "1.0.0";
+
+/// The [`SESSION_RESUME_FEATURE`] attribute listing the [`ResumeSource`]
+/// kinds the executor resumes (`"archived"`, `"native"`), which
+/// placement matches with a `contains` constraint.
+pub const SESSION_RESUME_SOURCES_ATTRIBUTE: &str = "sources";
+
+/// The [`SESSION_RESUME_SOURCES_ATTRIBUTE`] entry of [`ResumeSource::Archived`].
+pub const RESUME_SOURCE_ARCHIVED: &str = "archived";
+
+/// The [`SESSION_RESUME_SOURCES_ATTRIBUTE`] entry of [`ResumeSource::Native`]
+/// (FSA7b). An executor built before it advertises `["archived"]` only, so the
+/// hub refuses to place a native resume on it.
+pub const RESUME_SOURCE_NATIVE: &str = "native";
+
+/// The error code of a [`PullRpcRequest::ResumeAgent`] whose agent this
+/// executor cannot run: the agent is not one that resumes natively here, or
+/// its binary is not on the executor's `PATH`. Deterministic, so terminal.
+pub const RESUME_AGENT_UNAVAILABLE_CODE: &str = "resume_agent_unavailable";
+
+/// The error code of a [`PullRpcRequest::ResumeAgent`] whose source the hub
+/// would not let this executor read: the continuation does not continue that
+/// session, or is no longer placed here. Nothing was installed or launched.
+pub const RESUME_SOURCE_REFUSED_CODE: &str = "resume_source_refused";
+
+/// The error code of a [`PullRpcRequest::ResumeAgent`] that this executor
+/// does not perform in its configuration (its agent sessions run as another
+/// account than the daemon's, for which the archived resume is not built).
+pub const RESUME_UNSUPPORTED_CODE: &str = "resume_unsupported";
+
+/// The error code of a [`PullRpcRequest::ResumeAgent`] whose source holds
+/// nothing this executor can resume (no conversation, no working directory,
+/// a working directory that does not exist here).
+pub const RESUME_SOURCE_UNUSABLE_CODE: &str = "resume_source_unusable";
+
+/// The error code of a native [`PullRpcRequest::ResumeAgent`]
+/// ([`ResumeSource::Native`]) whose session the agent's store on this executor
+/// does not hold. The message names the session id, the agent, the executor
+/// and the store. Nothing was launched.
+pub const RESUME_SOURCE_NOT_FOUND_CODE: &str = "resume_source_not_found";
+
+/// The error code of a native [`PullRpcRequest::ResumeAgent`] whose session a
+/// live process owns (Fleet-Session-Archive.md §5, "Owned by a live process"):
+/// the agent still runs it, or another resume of it runs on this executor.
+/// The message names the evidence (the process, the lock, the recent write).
+/// Nothing was launched. Terminal for the gateway: a redelivery is answered
+/// from the journal, and the caller retries once the owner has ended.
+pub const RESUME_SOURCE_IN_USE_CODE: &str = "resume_source_in_use";
 
 // =============================================================================
 // Operation executions (Graph-Workflows: hosted operation executions)
@@ -696,6 +854,7 @@ impl PullRpcRequest {
             PullRpcRequest::Workspace { .. } => "workspace",
             PullRpcRequest::ExecuteOperation(_) => "execute_operation",
             PullRpcRequest::CancelOperation { .. } => "cancel_operation",
+            PullRpcRequest::ResumeAgent(_) => "resume_agent",
         }
     }
 
@@ -707,21 +866,25 @@ impl PullRpcRequest {
     /// ([`Self::is_launch`]) never is; a cancel is.
     pub fn is_idempotent(&self) -> bool {
         match self {
-            PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::ExecuteOperation(_) => false,
+            PullRpcRequest::ExecuteAgent { .. }
+            | PullRpcRequest::ExecuteOperation(_)
+            | PullRpcRequest::ResumeAgent(_) => false,
             PullRpcRequest::Workspace { op, .. } => op.is_idempotent(),
             _ => true,
         }
     }
 
     /// Whether this request LAUNCHES work on the executor — an agent
-    /// ([`PullRpcRequest::ExecuteAgent`]) or an operation's program
-    /// ([`PullRpcRequest::ExecuteOperation`]): a long-running, non-idempotent
-    /// call whose durable command identity is the placement's own, which the
-    /// executor journals and never runs twice.
+    /// ([`PullRpcRequest::ExecuteAgent`], [`PullRpcRequest::ResumeAgent`]) or
+    /// an operation's program ([`PullRpcRequest::ExecuteOperation`]): a
+    /// long-running, non-idempotent call whose durable command identity is the
+    /// placement's own, which the executor journals and never runs twice.
     pub fn is_launch(&self) -> bool {
         matches!(
             self,
-            PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::ExecuteOperation(_)
+            PullRpcRequest::ExecuteAgent { .. }
+                | PullRpcRequest::ExecuteOperation(_)
+                | PullRpcRequest::ResumeAgent(_)
         )
     }
 }
@@ -755,6 +918,8 @@ pub enum PullRpcResponse {
     AgentExited(AgentExitPayload),
     /// Result of `ExecuteOperation`.
     OperationExited(OperationExitPayload),
+    /// Result of `ResumeAgent`.
+    AgentResumed(ResumeAgentPayload),
     /// Durable-Execution-State-and-HA M5 (§4): a non-idempotent command whose
     /// side effect was observed mid-flight (`started`) when a crash occurred —
     /// the executor cannot tell whether the irreversible effect completed, so it
@@ -1383,6 +1548,81 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<PullRpcResponse>(&json).expect("decode"),
             result
+        );
+    }
+
+    /// A session resume survives the wire under its own method with its
+    /// source tagged by kind, is a launch (journaled, never re-run), carries no
+    /// credential, and its answer round-trips.
+    #[tokio::test]
+    async fn resume_agent_round_trips_and_is_a_launch() {
+        let (mut a, mut b) = duplex(64 * 1024);
+        let request = PullRpcRequest::ResumeAgent(ResumeAgentRequest {
+            session_id: "continuation-1".into(),
+            agent: "claude-code".into(),
+            source: ResumeSource::Archived {
+                session_id: "source-1".into(),
+            },
+            prompt: "go on".into(),
+            cwd: None,
+        });
+        write_message(&mut a, &request).await.expect("write");
+        let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
+        assert_eq!(decoded, request);
+        assert_eq!(decoded.method_name(), "resume_agent");
+        assert!(decoded.is_launch());
+        assert!(!decoded.is_idempotent());
+        let json = serde_json::to_value(&request).expect("serialize");
+        assert_eq!(json["method"], "resume_agent");
+        assert_eq!(json["source"]["kind"], "archived");
+        let PullRpcRequest::ResumeAgent(resume) = &request else {
+            unreachable!("built as a resume")
+        };
+        assert_eq!(
+            json["source"]["kind"],
+            resume.source.kind(),
+            "the advertised source kind is the wire kind"
+        );
+        assert!(json.get("cwd").is_none(), "{json}");
+        assert!(!json.to_string().contains("credential"), "{json}");
+
+        // FSA7b's in-place source: tagged `native`, its advertised kind.
+        let native = PullRpcRequest::ResumeAgent(ResumeAgentRequest {
+            session_id: "continuation-2".into(),
+            agent: "codex".into(),
+            source: ResumeSource::Native {
+                native_session_id: "019a0000-0000-7000-8000-000000000001".into(),
+            },
+            prompt: "go on".into(),
+            cwd: None,
+        });
+        write_message(&mut a, &native).await.expect("write");
+        let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
+        assert_eq!(decoded, native);
+        assert!(decoded.is_launch() && !decoded.is_idempotent());
+        let json = serde_json::to_value(&native).expect("serialize");
+        assert_eq!(json["source"]["kind"], RESUME_SOURCE_NATIVE);
+        assert_eq!(
+            json["source"]["native_session_id"],
+            "019a0000-0000-7000-8000-000000000001"
+        );
+        let PullRpcRequest::ResumeAgent(resume) = &native else {
+            unreachable!("built as a resume")
+        };
+        assert_eq!(resume.source.kind(), RESUME_SOURCE_NATIVE);
+
+        let answer = PullRpcResponse::AgentResumed(ResumeAgentPayload {
+            exit_code: 0,
+            native_session_id: "n-1".into(),
+            uploaded_frames: 12,
+            result_json: None,
+            output_tail: String::new(),
+        });
+        let json = serde_json::to_string(&answer).expect("serialize");
+        assert!(json.contains(r#""kind":"agent_resumed""#), "{json}");
+        assert_eq!(
+            serde_json::from_str::<PullRpcResponse>(&json).expect("decode"),
+            answer
         );
     }
 

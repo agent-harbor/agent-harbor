@@ -1109,7 +1109,7 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
 /// where the agent ran and what it saw there.
 fn fake_agent(dir: &Path, observed: &Path, extra: &str) -> PathBuf {
     let script = dir.join("fake-claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &script,
         format!(
             "#!/bin/sh\n\
@@ -1124,9 +1124,6 @@ fn fake_agent(dir: &Path, observed: &Path, extra: &str) -> PathBuf {
         ),
     )
     .expect("write the fake agent");
-    let mut permissions = std::fs::metadata(&script).expect("stat").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&script, permissions).expect("chmod");
     script
 }
 

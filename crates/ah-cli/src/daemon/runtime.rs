@@ -169,6 +169,11 @@ pub struct UnifiedServerConfig {
     /// hub and the executor gateway are servers and never run it
     /// (`specs/Account-Limits-Dashboard.md` § Refresh scheduler).
     pub account_limits_scheduler: bool,
+    /// The server `[llm-proxy]` section (`specs/Configuration.md`
+    /// § "`[llm-proxy]` Section (server)"), taken from the configuration the
+    /// command already loaded ([`crate::llm_proxy_client::server_llm_proxy_section`]).
+    /// `None` loads the configuration when the server starts.
+    pub llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
 }
 
 fn nonempty_env(name: &str) -> Option<String> {
@@ -681,6 +686,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         token_signing_key,
         recording_upload_tokens,
         account_limits_scheduler,
+        llm_proxy,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -690,6 +696,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // stays empty and the refresh routes answer 503.
     let account_limits_manual_refresh =
         ah_rest_server::account_limits::manual::ManualRefresh::default();
+    // Account limits (AL16): the server synchronization state, published by
+    // the device daemon's sync worker (started beside the scheduler) and
+    // served by the REST list and stream as `sync_status`. Empty in a server.
+    let account_limits_sync = ah_rest_server::account_limits::sync::SyncStatusHandle::default();
 
     // Convert to absolute paths so the PID file always records canonical
     // locations (consumers of `control_sock` should not need to know our cwd).
@@ -981,10 +991,38 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
     }
 
+    // Federated-Remote-Daemon M1: one persistent, authenticated upstream
+    // connection per enabled `[servers.<name>]` entry (`specs/Remote-Mode.md`
+    // §3.1). Built here so the REST stack can attach the tray aggregator to it
+    // and the control socket can report it; it starts connecting below, once
+    // its observers are attached.
+    let servers_catalog_path = ah_rest_server::connected_servers::servers_config_path();
+    let server_pool = crate::daemon::server_pool::build(
+        crate::server_access::ServerAccessContext::discover(),
+        &servers_catalog_path,
+    );
+
     // Bind the REST listener once and retain it through server construction.
     // In particular, port 0 must remain an atomic OS allocation: reading the
     // assigned port and dropping the listener before `Server` re-binds would
     // create a TOCTOU window where another process can claim the port.
+    // Breakage Ingestion BI5b: the device daemon is the installation's one
+    // sender of breakage reports (`specs/Breakage-Ingestion-API.md`
+    // § Architecture). Its outbox is fed by the local
+    // `POST /api/v1/breakage-reports/outbox` route and, in process, by the
+    // account limits scheduler (milestone AL22), and drained by the sender
+    // loop, which asks the consent gate (rebuilt from the configuration)
+    // before every cycle, so nothing is sent until the operator ran
+    // `ah breakage-reports enable`. Servers hold no outbox.
+    let breakage_reports = if account_limits_scheduler {
+        crate::breakage_reports_cmd::daemon_outbox_service()
+    } else {
+        None
+    };
+    if let Some(service) = &breakage_reports {
+        // Detached: the task ends with the runtime when the daemon exits.
+        let _sender = crate::breakage_reports_cmd::spawn_daemon_sender(Arc::clone(service));
+    }
     let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
     } else {
@@ -1119,23 +1157,6 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
-        // Breakage Ingestion BI5b: the device daemon is the installation's one
-        // sender of breakage reports (`specs/Breakage-Ingestion-API.md`
-        // § Architecture). Its outbox is fed by the local
-        // `POST /api/v1/breakage-reports/outbox` route and drained by the
-        // sender loop, which asks the consent gate (rebuilt from the
-        // configuration) before every cycle, so nothing is sent until the
-        // operator ran `ah breakage-reports enable`. Servers hold no outbox.
-        let breakage_reports = if account_limits_scheduler {
-            crate::breakage_reports_cmd::daemon_outbox_service()
-        } else {
-            None
-        };
-        if let Some(service) = &breakage_reports {
-            // Detached: the task ends with the runtime when the daemon exits.
-            let _sender = crate::breakage_reports_cmd::spawn_daemon_sender(Arc::clone(service));
-        }
-
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
@@ -1153,6 +1174,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             step_up_factors_path: Some(step_up_factors_path),
+            // SDS9: the Apple Messages history adapter reads its foreign store
+            // through this binary's `ah history read-apple-messages`, in a
+            // process that never holds the history key.
+            history_store_reader: ah_history_adapters::apple_messages::HelperCommand::current_ah()
+                .ok(),
             // Account limits (AL3): `/api/v1/account-limits` lists this
             // daemon's registry. Without it the endpoints still serve the
             // stored observations.
@@ -1176,7 +1202,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 .ok(),
             // Account limits (AL11): installed below once the scheduler runs.
             account_limits_manual_refresh: account_limits_manual_refresh.clone(),
-            breakage_reports,
+            account_limits_sync: account_limits_sync.clone(),
+            breakage_reports: breakage_reports.clone(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -1185,6 +1212,19 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         .with_inbound_email_process_env()
         .map_err(anyhow::Error::msg)
         .context("reading the inbound message API keys")?;
+        // The server `[llm-proxy]` section reaches the REST stack through the
+        // same `ServerConfig` method `ah-rest-server --config` uses
+        // (decision Q29: `allow-plain-http` lifts `llm_proxy_plain_http_refused`).
+        let llm_proxy =
+            llm_proxy.unwrap_or_else(crate::llm_proxy_client::configured_server_llm_proxy_section);
+        server_config.apply_llm_proxy_section(&llm_proxy);
+        if server_config.llm_proxy_allow_plain_http {
+            warn!(
+                "[llm-proxy] allow-plain-http is on: device and service proxy tokens are issued \
+                 to requests that reach this server over plain HTTP from another host, in clear \
+                 text; only for a network that protects the traffic itself"
+            );
+        }
         // Executor enrollment (including Fleet Connect M1's self-enroll mint)
         // is configured through the same `AH_EXECUTOR_*` environment the
         // standalone `ah-rest-server` binary reads, so a host configured once
@@ -1212,42 +1252,23 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         state.tray_metrics = Some(tray_metrics.clone());
 
         // Remote-Mode M4: the resident daemon is the desktop tray's aggregator.
-        // Construct the multi-server subscriber, subscribe to every enabled
-        // `[servers.<name>]` entry's metrics stream, and share it through
-        // AppState so the loopback `GET /api/v1/metrics/tokens?scope=fleet`
-        // endpoint merges local + remote activity, and the `servers`
-        // config-reload subsystem can re-reconcile it after `ah servers
-        // add|remove` without a restart.
+        // Its loopback `GET /api/v1/metrics/tokens?scope=fleet` merges local
+        // activity with every enabled `[servers.<name>]` entry's frames.
+        //
+        // Federated-Remote-Daemon M1: those frames arrive on the upstream
+        // connection pool's one stream per server, so the subscriber is only
+        // the store here and never opens a subscription of its own; the pool
+        // keeps it configured and marks a dropped server offline. The pool is
+        // also what the `servers` config-reload subsystem reconciles after
+        // `ah servers add|remove`.
         {
             let subscriber =
                 std::sync::Arc::new(ah_rest_server::tray_metrics::MultiServerSubscriber::new(
                     ah_rest_server::tray_metrics::LOCAL_DEVICE_NAME,
                 ));
-            let servers_path = std::env::var_os("AH_SERVERS_CONFIG")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| config_core::paths::discover_paths(None).user);
-            if servers_path.exists() {
-                match std::fs::read_to_string(&servers_path) {
-                    Ok(body) => match ah_config_types::server::parse_servers_catalog(&body) {
-                        Ok(catalog) => subscriber.reconcile(&catalog),
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                path = %servers_path.display(),
-                                "skipping multi-server tray aggregation: unparseable servers catalog"
-                            );
-                        }
-                    },
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            path = %servers_path.display(),
-                            "skipping multi-server tray aggregation: unreadable servers catalog"
-                        );
-                    }
-                }
-            }
+            server_pool.add_observer(std::sync::Arc::new(subscriber.aggregator().clone()));
             state.multi_server_tray = Some(subscriber);
+            state.servers_catalog_observer = Some(std::sync::Arc::new(server_pool.clone()));
         }
 
         // Fleet-Connect M6: the onboarding endpoints answer from the shared
@@ -2333,6 +2354,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         .set_idle_policy(crate::server::enrollment_pool::IdlePolicy::disabled())
         .await;
 
+    // Federated-Remote-Daemon M1: every observer is attached; connect.
+    crate::daemon::server_pool::start(&server_pool, servers_catalog_path.clone());
+
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
     let remote_workspace_for_loop = remote_workspace_proxy.clone();
@@ -2382,6 +2406,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // cross-machine leg (executor CONNECT over QUIC, M13e2) stays the documented
     // stub in `control_plane_wire`; this resolver only serves local sessions.
     let session_socket_resolver = build_session_socket_resolver();
+    // The handler closure below is `move`; keep `server_pool` for shutdown.
+    let server_pool_for_control = server_pool.clone();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -2392,6 +2418,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 let remote_workspace = remote_workspace_for_loop.clone();
                 let resolver = session_socket_resolver.clone();
                 let fleet = fleet_reconciler.clone();
+                let pool = server_pool_for_control.clone();
                 let (ui_credential_minter, session_capability_minter) =
                     credential_minters.clone().unzip();
                 let control_peer =
@@ -2405,6 +2432,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         Some(resolver),
                         fleet,
                         control_peer,
+                        Some(pool),
                     )
                     .await
                     {
@@ -2573,6 +2601,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         fleet: None,
         acp_sock: acp_sock_path.clone(),
         task_manager_sock: task_manager_sock_path.clone(),
+        // The daemon records its own channel and checkout id, which clients
+        // compare with theirs in the handshake (Local-State-Channels.md
+        // § Runtime endpoints and the handshake).
+        build: Some(ah_domain_types::BuildIdentity::current()),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -2691,6 +2723,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let account_limits_handle = if account_limits_scheduler {
         crate::daemon::account_limits_scheduler::start(
             &ah_server::recorder::default_daemon_db_path(),
+            breakage_reports.clone(),
         )
         .await
     } else {
@@ -2699,6 +2732,19 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     if let Some(handle) = &account_limits_handle {
         account_limits_manual_refresh.install(std::sync::Arc::clone(handle.scheduler()));
     }
+    // Account limits (AL16): the server synchronization worker, in a device
+    // daemon only, like the scheduler. It does nothing but publish `local`
+    // until the user configuration names a `sync-server`, which it re-reads
+    // every round.
+    let account_limits_sync_handle = if account_limits_scheduler {
+        crate::daemon::account_limits_sync::start(
+            &ah_server::recorder::default_daemon_db_path(),
+            account_limits_sync.clone(),
+        )
+        .await
+    } else {
+        None
+    };
 
     // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet enrollment_
     // step 1: with the REST, control and task-manager listeners bound, run the
@@ -2781,6 +2827,12 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         fleet_pool.shutdown().await;
     }
 
+    // Federated-Remote-Daemon M1: close every upstream server connection and
+    // stop the catalog watch now, rather than whenever the last clone of the
+    // pool happens to drop (AppState and in-flight control-socket sessions
+    // hold clones and may outlive this function in an embedding process).
+    server_pool.shutdown();
+
     // M14: stop the background credential-sync driver cleanly so its in-flight
     // pass finishes (or is cancelled at the next tick boundary) before the
     // daemon exits.
@@ -2790,6 +2842,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             passes,
             "background credential sync driver stopped on daemon exit"
         );
+    }
+    if let Some(handle) = account_limits_sync_handle {
+        handle.shutdown().await;
+        debug!("account limits sync worker stopped on daemon exit");
     }
     if let Some(handle) = account_limits_handle {
         account_limits_manual_refresh.uninstall();
@@ -3326,6 +3382,7 @@ mod tests {
             token_signing_key: None,
             recording_upload_tokens: None,
             account_limits_scheduler: false,
+            llm_proxy: None,
         };
 
         assert_send(run_unified_server(config));
@@ -3354,6 +3411,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         }
     }
 

@@ -15,10 +15,10 @@ serves ([ArenaMode.md § Leaderboards](../ArenaMode.md#leaderboards),
 `GET /api/v1/leaderboard/:category`, UI in
 [WebUI-PRD.md § Leaderboard Pages](../WebUI-PRD.md#leaderboard-pages)):
 
-| Board                | Category          | Data source                                                         | Answers                                                              |
-| -------------------- | ----------------- | ------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| Operator leaderboard | `review-operator` | The operator's own production reviews, plus any panel runs they ran | Which models review best on the operator's projects, in expert hands |
-| Global leaderboard   | `review-global`   | Attested contributions from TEE instances only                      | How models review across many users, projects and practices          |
+| Board                | Category          | Data source                                    | Answers                                                              |
+| -------------------- | ----------------- | ---------------------------------------------- | -------------------------------------------------------------------- |
+| Operator leaderboard | `review-operator` | The operator's own production reviews          | Which models review best on the operator's projects, in expert hands |
+| Global leaderboard   | `review-global`   | Attested contributions from TEE instances only | How models review across many users, projects and practices          |
 
 Each board has its own snapshots, and a snapshot counts only judgments from its
 own board's source. The operator's own runs reach the global board only as
@@ -30,11 +30,12 @@ without being blended.
 
 **Columns.** Rank (ties shared, per the ordering rule of
 [Scoring](Scoring.md#statistical-caveats-handled-by-construction)), model and
-effort, provider, value score with interval, precision (raw and corrected), unique yield, reviews, findings, assignment and, on the
+effort, provider, value score with interval, precision (raw), match recall, unique yield, fix-quality and match ratings, reviews, findings, assignment and, on the
 global board, contributors and the largest contributor's share. Each board
-links to its [methodology write-up](Methodology-Write-Up.md). It is not an ELO
-board: Arena's ratings come from human pairwise votes, and these scores come
-from adjudicated findings.
+links to its [methodology write-up](Methodology-Write-Up.md). Its ratings are
+on the Elo scale, like Arena's, but come from the review supervisor's graded
+comparisons of competing work ([Match ratings](Match-Ratings.md)), not from
+human votes, and the value score comes from adjudicated findings.
 
 ## Visibility
 
@@ -54,18 +55,18 @@ private project, or how models fared on it, can itself disclose what the
 operator works on.
 
 The global board's breakdowns are public, because they carry no project
-identity: per reviewer role, and the "in the wild" view below.
+identity: per reviewer role.
 
 ## The global board
 
 **Contributions.** An attested instance computes contestant-level aggregates
-in the instance: the counts, task IDs from the public corpus or salted hashes
-for private tasks, supervisor check results and consumption. It emits these as
+in the instance: the counts, salted hashes of task IDs, the counts behind its supervisor checks, comparisons and
+consumption. It emits these as
 a contribution record, signed by a key bound to the instance's attestation
 report. The platform verifies the report against a measurement published in
 the append-only log that AgentHarborOS already uses
 ([Sensitive-Store-Key-Custody.md § An AgentHarborOS confidential VM as holder](../Sensitive-Store-Key-Custody.md#an-agentharboros-confidential-vm-as-holder)).
-That measurement must cover the bench workflow, supervisor-decision fragment, check-judge templates and scoring
+That measurement must cover the bench workflow, supervisor-decision fragment, the supervisor checks and scoring
 code at a released version. Contributions are opt-in per instance, and carry
 only what the [score contract](Score-Contract.md) carries. Code and findings
 never leave the instance.
@@ -74,23 +75,26 @@ never leave the instance.
 
 Attestation proves that the software was unmodified, not how well it was used.
 
-- **Task selection.** An instance can review only the subjects that flatter a
-  model. The global board's canonical ranking is computed on the public corpus,
-  which every contributor runs under the same task identifiers
-  ([Data sources § The optional corpus](Data-Sources.md#the-optional-corpus)).
-  Contributions from production reviews appear in a separate "in the wild"
-  view.
+- **Task selection.** Contributions come from contributors' own production
+  reviews, so an instance can review only the subjects that flatter a model.
+  A canonical ranking on shared public tasks would bound this, and was
+  considered and rejected for now
+  ([Rejected for now § A calibration corpus](Rejected-For-Now.md#a-calibration-corpus)).
+  The board shows, per model, its contributors, their share and the reviewer
+  roles behind its figures, so a ranking resting on few contributors or one
+  kind of review is visible as such.
 - **Volume.** A contributor's weight in any model's figures is capped (default
   20% of that model's decided findings). Re-runs of the same task by the same
   contributor count once.
 - **Configuration and skill.** Contributors' review plans, focus text and
   project instructions vary, and some uses are naive. Every contribution
   records its plan digest and whether its prompts are the shipped defaults.
-  The canonical ranking counts only shipped-default plans and prompts.
+  The board's ranking counts only contributions with shipped-default plans
+  and prompts.
 - **Supervisor configuration.** Only contributions whose supervisors used the
-  published decision fragment and ran the published checks count. Their
-  calibration is recomputed on the platform from the contributed replay counts,
-  not taken from the contributor's summary.
+  published decision fragment and ran the published checks count. Their check
+  rates are recomputed on the platform from the contributed counts, not taken
+  from the contributor's summary.
 
 These limits are stated in the global board's methodology write-up. They are
 also why the operator board exists as a separate reference: its reviews,
@@ -103,21 +107,21 @@ private testing has distorted prominent ones
 ([Zheng 2024](Literature.md#ref-zheng-2024); [Singh 2025](Literature.md#ref-singh-2025)).
 Every published board follows these rules:
 
-- **A rotating private split.** On the global board, each period's canonical
-  ranking is computed on a held-out set of tasks built from changes made after
-  the measured models' training cutoffs. It is not published while it is live.
-  A retired split is published with the results it produced. The operator
-  board needs no split: its production subjects are new code by construction.
-- **Equal exposure.** Every model in the global board's canonical ranking was
-  measured on the same tasks. On the operator board, assignment is shown per
-  model.
+- **Fresh subjects.** Both boards rank reviews of production changes, which
+  are new code written after the measured models' training cutoffs, so
+  memorized public history cannot pass for review skill. A rotating held-out
+  task split, which a public task set would need, is not used because there is
+  no public task set.
+- **Exposure is shown.** Models are not measured on the same tasks. Each entry
+  shows its assignment (rotated or operator-chosen) and, on the global board,
+  its contributors.
 - **Everything tested is shown.** Every model variant measured for a board
   appears on it. A result cannot be withdrawn because it was unfavourable.
 - **Ranks as bands.** Ranks are shown with their intervals, and tied models
   share a rank.
-- **Live check prompts stay private.** The decision vocabulary and method are
-  public in the write-up. The exact live check-judge prompts and canaries are
-  published when they retire.
+- **The method is public.** The decision vocabulary, the supervisor-decision
+  fragment and every formula are published in the write-up. No check relies on
+  a secret prompt.
 
 **Publication hygiene.** Both boards show model names and providers as the
 launchers report them, with the agent-software version used. A model whose

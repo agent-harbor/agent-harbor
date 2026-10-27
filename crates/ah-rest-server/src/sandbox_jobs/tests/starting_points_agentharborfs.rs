@@ -291,6 +291,7 @@ fn job_from(name: &str, sp: StartingPointRequest) -> CreateSandboxJobRequest {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn job_writes_land_in_its_branch_never_in_the_starting_point() {
     let e = Engine::new().await;
     let m = e.manager().await;
@@ -358,6 +359,7 @@ async fn job_writes_land_in_its_branch_never_in_the_starting_point() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn restart_reconcile_and_cleanup_tokens_drop_real_branches() {
     let e = Engine::new().await;
     let m = e.manager().await;
@@ -420,6 +422,7 @@ async fn restart_reconcile_and_cleanup_tokens_drop_real_branches() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn real_provider_reports_unavailable_starting_points_without_recording_a_job() {
     let e = Engine::new().await;
     let m = e.manager().await;

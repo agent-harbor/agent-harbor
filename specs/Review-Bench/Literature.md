@@ -1,4 +1,4 @@
-<!-- cspell:ignore AACL Aditya Ahmet Aleksandra Althammer Anastasios Angelopoulos Arawjo Arjun Arkady Arkhangorodsky Beyza Binghuai Björn Bohan Boyeau Changsheng Chao Chawla Chenguang Chiang Chiyu Choi Chungpa commenters Cuadron D'Souza Dacheng Dawei Debojyoti Diao Dmitrii Dongping Dorner Dutta Ermis Fadaee Faeze Fannjiang Feng Florian Geyer Ghosh Gladen Haitao Haolin Hardt Hofstatter Hongchao Huan ICML IJCNLP Jaehun Jeong Jiang Jiawei Jiayi Jing Jitendra Jongwon Jürgen Kaicheng Kangwook Kapoor Keke Khizbullin Koyejo Krippendorff's Krishnamoorthi Liang Lianmin Longpre Malik Marzieh Meijia Mingchen Minjie misdescribed misdescribes Moniz Moritz Nastl Neelabh Neur Nitesh Nuno operatorname oversampled Panickssery Parameswaran Peiyi Pereira Piktus Popa Pradel Qian Qihui Raghuraman Rajat Raluca recalibrated Renliang reweighted Rogan Ruikai RVB Sanmi Sayash Schmidhuber Shayne Sheng Shikun Shivalika Shreya Sijun Sinha Siyuan Sohn Soroush stationarity Stoica Sunyuan Tian Tianyu Tijana unfavourable unjudged untampered Verga Vikas Vosoughi Weicheng Wenhua Wenyi Xiangliang Xiaosen Xingjian Xiong Yanbo Yangyang Yejin Yidong Yiming Ying Yixin Yixuan Yiyang Yonghao Yosef Yuandong Yulai Yunbo Yuntian Yunyang Yushi Zamfirescu Zechun Zefan Zeng Zhang Zhanghao Zheng Zhengran Zhifang Zhong Zhongxin Zhuang Zhuge Zhuohan Zhuohao Zrnic Üstün Balázs Dubois Galambosi Hashimoto Yann Tatsunori Debias COLM -->
+<!-- cspell:ignore AACL Aditya Ahmet Aleksandra Althammer Anastasios Angelopoulos Arawjo Arjun Arkady Arkhangorodsky Beyza Binghuai Björn Bohan Boyeau Changsheng Chao Chawla Chenguang Chiang Chiyu Choi Chungpa commenters Cuadron D'Souza Dacheng Dawei Debojyoti Diao Dmitrii Dongping Dorner Dutta Ermis Fadaee Faeze Fannjiang Feng Florian Geyer Ghosh Gladen Haitao Haolin Hardt Hofstatter Hongchao Huan ICML IJCNLP Jaehun Jeong Jiang Jiawei Jiayi Jing Jitendra Jongwon Jürgen Kaicheng Kangwook Kapoor Keke Khizbullin Koyejo Krippendorff's Krishnamoorthi Liang Lianmin Longpre Malik Marzieh Meijia Mingchen Minjie misdescribed misdescribes Moniz Moritz Nastl Neelabh Neur Nitesh Nuno operatorname oversampled Panickssery Parameswaran Peiyi Pereira Piktus Popa Pradel Qian Qihui Raghuraman Rajat Raluca recalibrated Renliang reweighted Rogan Ruikai RVB Sanmi Sayash Schmidhuber Shayne Sheng Shikun Shivalika Shreya Sijun Sinha Siyuan Sohn Soroush stationarity Stoica Sunyuan Tian Tianyu Tijana unfavourable unjudged untampered Verga Vikas Vosoughi Weicheng Wenhua Wenyi Xiangliang Xiaosen Xingjian Xiong Yanbo Yangyang Yejin Yidong Yiming Ying Yixin Yixuan Yiyang Yonghao Yosef Yuandong Yulai Yunbo Yuntian Yunyang Yushi Zamfirescu Zechun Zefan Zeng Zhang Zhanghao Zheng Zhengran Zhifang Zhong Zhongxin Zhuang Zhuge Zhuohan Zhuohao Zrnic Üstün Balázs Dubois Galambosi Hashimoto Yann Tatsunori Debias COLM Banghua Tianle Biometrika Nikolas -->
 
 # Review-Bench: Literature
 
@@ -22,31 +22,31 @@ The judge is the review supervisor, by the operator's decision
 shapes how the supervisor is checked, not who judges:
 
 - **Judges favour themselves and related models, and are swayed by order and
-  cues.** So the supervisor is blinded to contestant identity, its preference
-  for related contestants is measured, it is rotated where possible, and its
-  decisions are replayed in another order
+  cues.** So the supervisor is blinded to contestant identity, and its model
+  and the order it sees the work in are randomized, which measures both
+  effects and averages them out of every contestant's figures in expectation
   ([Supervisor checks § 1, 3, 4](Supervisor-Checks.md)).
-- **Agreement between judges is not correctness.** So check-judge agreement
-  is reported as consistency, and is read beside mechanical evidence and later
-  outcomes, never as truth
-  ([§ 5](Supervisor-Checks.md#5-check-judges)).
-- **Raw judge scores are biased.** So precision is also published corrected
-  for the supervisor's measured error, with intervals that carry the
-  calibration's own uncertainty ([Scoring § Precision](Scoring.md#precision)).
 - **Tests are weak oracles.** So each finding's demonstrating test is re-run
   before and after its fix, with the project's own verification
   ([§ 2](Supervisor-Checks.md#2-the-supervisors-evidence-is-re-run-mechanically)).
-- **Judges are fooled by planted inputs.** So replays carry canaries, and an
-  accepted canary withholds snapshots ([§ 4](Supervisor-Checks.md#4-replays)).
 - **Public boards are cheap to game.** So they follow the
   [integrity rules](Leaderboards.md#integrity-rules).
+
+The literature recommends more than this design does. Raw judge scores are
+biased and should be corrected with the judge's measured sensitivity and
+specificity ([Lee 2025](#ref-lee-2025)); judges should be replayed in other
+orders and seeded with canaries ([Wang 2023](#ref-wang-2023);
+[Zhao 2025](#ref-zhao-2025)); several judges should decide together, or a second judge should check a
+sample ([Verga 2024](#ref-verga-2024)). Each of those spends tokens on measurement
+alone, so each was considered and rejected for now
+([Rejected for now](Rejected-For-Now.md)).
 
 The literature also recommends human labels as the anchor of any judge-based
 evaluation ([Dorner 2024](#ref-dorner-2024); [Jung 2024](#ref-jung-2024)). The
 operator has ruled out human labels as a requirement, for a fully autonomous
 process. The design keeps the methods that can use them, such as
 prediction-powered inference, as optional uses of gold labels, and anchors
-everything else on mechanical evidence, planted findings and check judges.
+everything else on mechanical evidence and randomization.
 
 ## Limits this design cannot remove
 
@@ -57,31 +57,36 @@ The methodology write-up states each of these:
   milestone, as well as correctness. A finding it sets aside to keep a merge
   simple is recorded as rejected, though it may be real. Later outcomes
   ("rejected, but real") measure this, late and incompletely.
+- **The supervisor's error is not corrected.** Without replays there is no
+  measured sensitivity or specificity, so precision is the supervisor's raw
+  figure, and nothing detects a supervisor that a crafted finding fools
+  beyond what the mechanical re-run catches.
 - **No human anchor by default.** Correctness rests on the supervisor, checked
-  against mechanical evidence, planted findings and check judges. Where all of
+  against mechanical evidence, randomization and later outcomes. Where all of
   them share a blind spot, the scores share it too, and nothing automated
   reveals it ([Dorner 2024](#ref-dorner-2024)).
 - **A supervisor weaker than the reviewers it decides on cannot confirm their
   hardest correct findings**, and will reject some of them.
-- **Planted findings may not transfer.** Injected defects differ from real
-  ones, so a supervisor calibrated on them may err differently on real
-  findings. Check-judge agreement is the check on this, and is itself a judge.
 - **Style survives blinding**, and undisclosed distillation makes relatedness
   incomplete ([Panickssery 2024](#ref-panickssery-2024); [Li 2025](#ref-li-2025)).
 - **Excluding undecided findings assumes that censoring is unrelated to
   quality.** The undecided-rate test detects a violation between contestants,
   not a violation that affects all of them alike.
-- **Production assignment is not random unless rotation is on**, and escaped
-  defects arrive late and incompletely.
-- **Gaming adapts.** Rotation and canaries raise its cost, but do not prevent
-  it.
+- **Production assignment is not random unless rotation is on**, and nor is
+  the supervisor's model unless `rotate-supervisor` is: without it, the
+  family effect can only be estimated observationally.
+- **Match recall is relative.** It counts only defects some contestant in the
+  match found, so a defect every contestant missed lowers no one's recall.
+- **Gaming adapts.** Rotation and blinding raise its cost, but do not prevent
+  it, and without canaries a finding crafted to sway the supervisor is caught
+  only if its test fails the mechanical re-run.
 
 ## References
 
-Works cited in this specification. Each entry links to its notes in
-[LLM-As-A-Judge.md](../../docs/research/Evals/LLM-As-A-Judge.md), which also
-explains how to download offline copies. Venues are given only where the
-arXiv record states them.
+Works cited in this specification. Each entry of the first list links to its
+notes in [LLM-As-A-Judge.md](../../docs/research/Evals/LLM-As-A-Judge.md),
+which also explains how to download offline copies. Venues are given only where the
+arXiv record states them, or where a work is not on arXiv.
 
 - <a id="ref-zhuge-2024"></a>**Zhuge 2024.** Mingchen Zhuge, Changsheng Zhao, Dylan Ashley, Wenyi Wang, Dmitrii Khizbullin, Yunyang Xiong, Zechun Liu, Ernie Chang, Raghuraman Krishnamoorthi, Yuandong Tian, Yangyang Shi, Vikas Chandra and Jürgen Schmidhuber. _Agent-as-a-Judge: Evaluate Agents with Agents._ 2024. [arXiv:2410.10934](https://arxiv.org/abs/2410.10934v2). [Notes](../../docs/research/Evals/LLM-As-A-Judge.md#zhuge-2024).
 - <a id="ref-zheng-2023"></a>**Zheng 2023.** Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan Zhuang, Zhanghao Wu, Yonghao Zhuang, Zi Lin, Zhuohan Li, Dacheng Li, Eric P. Xing, Hao Zhang, Joseph E. Gonzalez and Ion Stoica. _Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena._ NeurIPS 2023 Datasets and Benchmarks Track. [arXiv:2306.05685](https://arxiv.org/abs/2306.05685v4). [Notes](../../docs/research/Evals/LLM-As-A-Judge.md#zheng-2023).
@@ -106,3 +111,9 @@ arXiv record states them.
 - <a id="ref-zeng-2025"></a>**Zeng 2025.** Zhengran Zeng, Ruikai Shi, Keke Han, Yixin Li, Kaicheng Sun, Yidong Wang, Zhuohao Yu, Rui Xie, Wei Ye and Shikun Zhang. _SWR-Bench: Assessing LLM Performance in Real-World Code Review Comment Generation._ 2025. [arXiv:2509.01494](https://arxiv.org/abs/2509.01494v2). [Notes](../../docs/research/Evals/LLM-As-A-Judge.md#zeng-2025).
 - <a id="ref-pereira-2026"></a>**Pereira 2026.** Kristen Pereira, Neelabh Sinha, Rajat Ghosh and Debojyoti Dutta. _CR-Bench: Evaluating the Real-World Utility of AI Code Review Agents._ 2026. [arXiv:2603.11078](https://arxiv.org/abs/2603.11078v1). [Notes](../../docs/research/Evals/LLM-As-A-Judge.md#pereira-2026).
 - <a id="ref-dubois-2024"></a>**Dubois 2024.** Yann Dubois, Balázs Galambosi, Percy Liang and Tatsunori B. Hashimoto. _Length-Controlled AlpacaEval: A Simple Way to Debias Automatic Evaluators._ COLM 2024. [arXiv:2404.04475](https://arxiv.org/abs/2404.04475v2). [Notes](../../docs/research/Evals/LLM-As-A-Judge.md#dubois-2024).
+
+Two further works ground the [match ratings](Match-Ratings.md). They lie
+outside the judge survey, so they have no notes in the research note:
+
+- <a id="ref-bradley-1952"></a>**Bradley 1952.** Ralph Allan Bradley and Milton E. Terry. _Rank Analysis of Incomplete Block Designs: I. The Method of Paired Comparisons._ Biometrika 39(3/4), 1952.
+- <a id="ref-chiang-2024"></a>**Chiang 2024.** Wei-Lin Chiang, Lianmin Zheng, Ying Sheng, Anastasios Nikolas Angelopoulos, Tianle Li, Dacheng Li, Hao Zhang, Banghua Zhu, Michael Jordan, Joseph E. Gonzalez and Ion Stoica. _Chatbot Arena: An Open Platform for Evaluating LLMs by Human Preference._ 2024. [arXiv:2403.04132](https://arxiv.org/abs/2403.04132v1).

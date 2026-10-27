@@ -140,6 +140,7 @@ fn expected_conversation() -> Vec<SessionEntryType> {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_flat_session_converts_every_request_response_and_tool_call() -> anyhow::Result<()> {
     let log = TestLog::new("a_flat_session_converts_every_request_response_and_tool_call")?;
     let dir = tempfile::tempdir()?;
@@ -196,6 +197,7 @@ async fn a_flat_session_converts_every_request_response_and_tool_call() -> anyho
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_mutation_log_replays_to_the_same_conversation_as_the_flat_file() -> anyhow::Result<()> {
     let log = TestLog::new("a_mutation_log_replays_to_the_same_conversation_as_the_flat_file")?;
     let dir = tempfile::tempdir()?;
@@ -229,6 +231,7 @@ async fn a_mutation_log_replays_to_the_same_conversation_as_the_flat_file() -> a
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn every_record_not_converted_has_a_documented_reason_or_is_unknown() -> anyhow::Result<()> {
     let log = TestLog::new("every_record_not_converted_has_a_documented_reason_or_is_unknown")?;
     let dir = tempfile::tempdir()?;
@@ -285,6 +288,7 @@ fn every_record_not_converted_has_a_documented_reason_or_is_unknown() -> anyhow:
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn copilot_chat_paths_are_inferred_as_copilot_chat_and_others_are_not() {
     for path in [
         "/h/Library/Application Support/Code/User/workspaceStorage/w/chatSessions/s.json",
@@ -313,6 +317,7 @@ fn copilot_chat_paths_are_inferred_as_copilot_chat_and_others_are_not() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn reading_a_session_changes_nothing_in_its_store() -> anyhow::Result<()> {
     let log = TestLog::new("reading_a_session_changes_nothing_in_its_store")?;
     let dir = tempfile::tempdir()?;
@@ -332,6 +337,7 @@ async fn reading_a_session_changes_nothing_in_its_store() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_file_that_is_no_session_is_a_parse_failure_not_a_conversation() -> anyhow::Result<()> {
     let log = TestLog::new("a_file_that_is_no_session_is_a_parse_failure_not_a_conversation")?;
     let dir = tempfile::tempdir()?;
@@ -400,6 +406,7 @@ async fn receive_until(
 /// (whole), and a tool call's result that arrived after the call, and never
 /// emits the call, the prompt or the header twice.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_live_watcher_emits_a_grown_markdown_run_and_a_late_tool_result() -> anyhow::Result<()> {
     let log = TestLog::new("a_live_watcher_emits_a_grown_markdown_run_and_a_late_tool_result")?;
     let dir = tempfile::tempdir()?;
@@ -496,6 +503,7 @@ async fn a_live_watcher_emits_a_grown_markdown_run_and_a_late_tool_result() -> a
 /// counts them, and it converts to `Unknown` with no reason, which the
 /// audit counts as unknown.
 #[test]
+#[serial_test::parallel(env)]
 fn log_lines_that_do_not_apply_are_carried_as_unknown() -> anyhow::Result<()> {
     let log = TestLog::new("log_lines_that_do_not_apply_are_carried_as_unknown")?;
     let dir = tempfile::tempdir()?;

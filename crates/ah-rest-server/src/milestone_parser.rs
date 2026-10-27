@@ -336,6 +336,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_fixture_milestone_file() {
         let content = include_str!(
             "../../../tests/unified-e2e/fixtures/seeded-workspace/Feature.milestones.org"
@@ -378,6 +379,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_completed_and_planned_milestones() {
         let content = r#"#+TITLE: Test Milestones
 
@@ -475,6 +477,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_deliverable_counting() {
         let content = r#"#+TITLE: Counting Test
 
@@ -506,6 +509,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_empty_file() {
         let result = parse_milestone_file("empty.milestones.org", "");
         assert_eq!(result.milestones.len(), 0);
@@ -514,6 +518,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_milestone_heading() {
         assert_eq!(
             parse_milestone_heading("** M0: Setup"),
@@ -540,6 +545,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn milestones_are_read_only_from_the_milestones_section() {
         let content = "* Document\n  :PROPERTIES:\n  :status: active\n  :END:\n\
                        * Introduction\n** M9: An example in prose\n   :status: completed\n\
@@ -553,6 +559,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn plan_facts_reads_the_document_summary_and_each_status() {
         let content = "* Document\n  :PROPERTIES:\n  :executive_summary: Half done.\n  :END:\n\
                        * Milestones\n** EP1: First\n   :PROPERTIES:\n   :status: completed\n   :END:\n\

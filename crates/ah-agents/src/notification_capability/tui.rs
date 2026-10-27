@@ -403,6 +403,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_hook_command_names_no_session_and_quotes_the_binary() {
         let command = launch(TurnHookFormat::Qwen).command(TurnEdge::Ended);
         assert_eq!(command, "'/opt/ah dir/ah' agent turn-boundary ended");
@@ -416,6 +417,7 @@ mod tests {
     /// Each format lands where its agent reads hooks, keeps what the file
     /// already held, and is not duplicated by a second launch.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn hooks_land_where_each_agent_reads_them_and_merge_idempotently() {
         let home = tempfile::tempdir().expect("home");
         let existing = home.path().join(".qwen/settings.json");

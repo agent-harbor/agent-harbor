@@ -1994,6 +1994,12 @@ pub struct AccessPointArgs {
     /// Shared across clones so both halves see the same per-process key.
     #[arg(skip)]
     pub recording_upload_signer: RecordingUploadSignerCell,
+
+    /// The server `[llm-proxy]` section from the configuration `ah server`
+    /// loaded (`ServerArgs::run`); `None` (the hidden `ah agent access-point`
+    /// alias) loads it when the REST stack starts.
+    #[arg(skip)]
+    pub server_llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
 }
 
 impl AccessPointArgs {
@@ -2455,6 +2461,7 @@ impl AccessPointArgs {
             // `ah server start` is a server: it never runs the account limits
             // refresh scheduler (AL10, spec § Refresh scheduler).
             account_limits_scheduler: false,
+            llm_proxy: self.server_llm_proxy.clone(),
         })
     }
 
@@ -2575,6 +2582,7 @@ impl AccessPointArgs {
             // runs the account limits refresh scheduler (AL10). The server
             // roles that reuse daemon mode do not.
             account_limits_scheduler: self.is_device_daemon(),
+            llm_proxy: self.server_llm_proxy.clone(),
         })
     }
 
@@ -5103,6 +5111,36 @@ pub async fn handle_executor_connection(
                                     );
                                 }
                             }
+                            // Account Limits AL17: the executor reports the
+                            // limit observations of the sessions it runs,
+                            // stored under this connection's SVID-proven
+                            // executor id and organization.
+                            Ok(ControlMessage::ReportAccountLimitObservations(report)) => {
+                                let answer =
+                                    match ah_rest_server::enrollment::account_limits::report_executor_observations(
+                                        database.as_deref(),
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                        &report,
+                                    )
+                                    .await
+                                    {
+                                        Ok(reported) => {
+                                            ControlMessage::AccountLimitObservationsReported(reported)
+                                        }
+                                        Err(refused) => {
+                                            ControlMessage::AccountLimitObservationsRefused(refused)
+                                        }
+                                    };
+                                if let Err(err) = send_control_message(&mut bi_send, &answer).await
+                                {
+                                    warn!(
+                                        executor_id = %executor_id,
+                                        error = %err,
+                                        "Failed to answer an account-limit report"
+                                    );
+                                }
+                            }
                             Ok(other) => {
                                 warn!(
                                     executor_id = %executor_id,
@@ -7021,6 +7059,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -7054,6 +7093,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -7309,6 +7349,7 @@ mod tests {
             upgrade_from: None,
             target_tokens_per_sec: None,
             recording_upload_signer: RecordingUploadSignerCell::default(),
+            server_llm_proxy: None,
         };
 
         let result = args.load_fleet_config();
@@ -7365,6 +7406,7 @@ mod tests {
             upgrade_from: None,
             target_tokens_per_sec: None,
             recording_upload_signer: RecordingUploadSignerCell::default(),
+            server_llm_proxy: None,
         };
 
         let result = args.load_fleet_config();
