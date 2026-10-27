@@ -2422,6 +2422,7 @@ record-sessions = true
         has_unsaved_changes: false,
         project_root: Some(project_root.clone()),
         save_confirmation: None,
+        unsaved_pinned: Vec::new(),
     };
 
     // Load from settings (which should trigger TOML loading from Project scope)
