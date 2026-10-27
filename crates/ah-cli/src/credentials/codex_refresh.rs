@@ -225,35 +225,7 @@ pub async fn run_codex_refresh_with(
         bail!("account '{identifier}' is not a Codex account");
     }
 
-    let host_id = config
-        .codex
-        .host_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| {
-            anyhow!(
-                "set credentials.codex.host-id to this executor's identity before refreshing a Codex account"
-            )
-        })?
-        .to_string();
-    let vault_pass = vault_passphrase
-        .map(str::to_string)
-        .or_else(|| std::env::var(VAULT_PASSPHRASE_ENV).ok().filter(|v| !v.is_empty()))
-        .ok_or_else(|| {
-            anyhow!("vault passphrase required (--vault-passphrase or {VAULT_PASSPHRASE_ENV})")
-        })?;
-
-    let credentials_dir = config
-        .storage_dir()
-        .map_err(|e| anyhow!("resolve credentials storage dir: {e}"))?;
-    let slots = VaultSlots::unlock(&credentials_dir, &vault_pass)?;
-    let store = CodexRecordStore::new(
-        Box::new(slots),
-        credentials_dir.join("codex-custody-locks"),
-        host_id,
-    )?;
-
+    let store = open_custody(config, vault_passphrase)?;
     let now = Utc::now();
     if store.load(&account.name)?.is_none() {
         // First use: this host adopts the login already in the registry.
@@ -424,4 +396,106 @@ pub async fn run_codex_tick(
             Err(e.context("recover the vault after the Codex tick")),
         ),
     }
+}
+
+/// Opens the custody store on this host: the vault in the credentials directory, unlocked
+/// with `--vault-passphrase` or `AH_VAULT_PASSPHRASE`, keyed by `credentials.codex.host-id`.
+pub fn open_custody(
+    config: &CredentialsConfig,
+    vault_passphrase: Option<&str>,
+) -> Result<CodexRecordStore> {
+    let host_id = config
+        .codex
+        .host_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "set credentials.codex.host-id to this executor's identity before using a Codex account"
+            )
+        })?
+        .to_string();
+    let vault_pass = vault_passphrase
+        .map(str::to_string)
+        .or_else(|| std::env::var(VAULT_PASSPHRASE_ENV).ok().filter(|v| !v.is_empty()))
+        .ok_or_else(|| {
+            anyhow!("vault passphrase required (--vault-passphrase or {VAULT_PASSPHRASE_ENV})")
+        })?;
+    let credentials_dir = config
+        .storage_dir()
+        .map_err(|e| anyhow!("resolve credentials storage dir: {e}"))?;
+    let slots = VaultSlots::unlock(&credentials_dir, &vault_pass)?;
+    Ok(CodexRecordStore::new(
+        Box::new(slots),
+        credentials_dir.join("codex-custody-locks"),
+        host_id,
+    )?)
+}
+
+/// `ah credentials reauth <codex-account> --method codex-device` (CXR M5).
+///
+/// The operator approves a code in a browser. This function shows the code and waits;
+/// it types nothing into any page. The rotated login is mirrored into the registry copy
+/// like any other rotation.
+pub async fn run_codex_device_reauth(
+    config: &CredentialsConfig,
+    identifier: &str,
+    passphrase: Option<&str>,
+    vault_passphrase: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    let account = registry
+        .find_account(identifier)
+        .await
+        .ok_or_else(|| anyhow!("Account '{identifier}' not found"))?;
+    if account.agent != AgentSoftware::Codex {
+        bail!("account '{identifier}' is not a Codex account");
+    }
+    let store = open_custody(config, vault_passphrase)?;
+    let endpoint = TokenEndpoint::from_env()?;
+    let http = build_http_client()?;
+
+    let outcome = ah_credentials::codex_device::relogin_with_device_code(
+        &store,
+        &http,
+        &endpoint,
+        &account.name,
+        Utc::now(),
+        ah_credentials::codex_device::DEVICE_LOGIN_MAX_WAIT,
+        |code| {
+            // Printed to stderr so a JSON stdout stays parseable. This is the only place
+            // the operator learns what to enter, and the only human step in the flow.
+            eprintln!(
+                "Open {} in a browser and enter the code: {}",
+                code.verification_url, code.user_code
+            );
+            eprintln!("Waiting up to 15 minutes for approval...");
+        },
+    )
+    .await
+    .map_err(|e| anyhow!("device-code re-login: {e}"))?;
+
+    mirror_rotation(config, &registry, &account, passphrase, &outcome.record).await?;
+    if json {
+        println!(
+            "{}",
+            json!({
+                "account": account.name,
+                "outcome": "relogged",
+                "generation": outcome.generation,
+                "plan": outcome.plan,
+            })
+        );
+    } else {
+        println!(
+            "{}: re-login approved (custody generation {}, plan {})",
+            account.name,
+            outcome.generation,
+            outcome.plan.as_deref().unwrap_or("unknown")
+        );
+    }
+    Ok(())
 }

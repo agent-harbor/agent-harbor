@@ -613,6 +613,49 @@ NEEDS-LIVE (not verifiable hermetically):
 - Confirm the Codex catalog rows against the providers (M3 gap 1) before `enforce` is set.
 - Decide how the operator is told about `NeedsReauth` and `NeedsAttention` (gap 2).
 
+### M5 as built (device-code re-login)
+
+- **Protocol:** `crates/ah-credentials/src/codex_device.rs`, following the Codex CLI device flow:
+  usercode (JSON), poll (403 or 404 is pending, 200 returns the approved code and PKCE verifier),
+  and a form-encoded `authorization_code` exchange. The issuer is the origin of the token endpoint,
+  so production uses `https://auth.openai.com`, and tests use loopback.
+- **Only path to NeedsReauth recovery:** `relogin_with_device_code` runs only for a record in
+  `needs-reauth`, from the authorised refresher. Any other state is refused with no request sent.
+- **Commit:** the new login mints a new refresh family (`commit_new_login`), and goes through the
+  same generation compare-and-swap. A record that moved while the operator was approving is not
+  overwritten (`Superseded`).
+- **Operator step:** `ah credentials reauth <codex-account> --method codex-device` prints the
+  verification URL and user code to stderr and waits up to 15 minutes. AH types no code, password
+  or factor into any page, signs no WebAuthn assertion, and drives no provider UI.
+- **Tests:** `crates/ah-credentials/tests/codex_device_m5.rs` (six hermetic cases with pinned request
+  counts: success with re-keyed family, healthy account refused with zero requests, replica refused,
+  expiry commits nothing, account mismatch refused, and a record that moved during approval).
+- **Not built:** the CLI path itself has no hermetic test (the library tests cover the protocol).
+  `ah credentials refresh --mode codex-device` is refused by design.
+
+### Notification routing
+
+Account-needs-attention is not routed through a new notification subsystem. Two existing surfaces
+are the intended route, and neither is built from this branch: the account-limits dashboard per-account
+state, and the opt-in breakage telemetry. Both need decisions in another campaign. See
+`issues/2026-10-27-codex-needs-attention-has-no-dashboard-state-or-durable-route.org`. A dedicated
+durable operator notification is a documented follow-up.
+
+## Consolidated live steps (run once, on the high-mem server, when the branch is ready to land)
+
+1. **M2 adoption and sync.** Set `credentials.codex.host-id` on the high-mem server, run
+   `ah credentials refresh <codex-account>` to adopt the login, then `ah credentials push --server <name>`.
+   Confirm the `svc_…codex-oauth` object reaches the server.
+2. **M4 tick.** Confirm the daemon background sync runs the Codex tick (debug event
+   `codex refresh tick`) with the vault unlocked from `AH_VAULT_PASSPHRASE` or the keystore, and that a
+   token refreshes inside the lead window.
+3. **Catalog.** Confirm the Codex plan catalog (`free`, `plus`, `pro`) against the providers before
+   `credentials.entitlement.mode` is set to `enforce`. The rows are unverified.
+4. **M5 browser approval.** Run `ah credentials reauth <codex-account> --method codex-device` on a
+   NeedsReauth account, open the printed URL, and approve the code. This is the operator's own act. It
+   is the one step that cannot be automated, by the AUP boundary.
+5. **Decision, not a run.** Choose where a rejected token is surfaced durably (the issue above).
+
 ## Test Strategy
 
 - Hermetic: mock token server via `CODEX_REFRESH_TOKEN_URL_OVERRIDE` for the refresh grant,

@@ -395,7 +395,29 @@ impl CodexRecordStore {
         let _lock = self.lock(account)?;
         let current = self.require_current(account, expected)?;
         self.require_refresher(&current)?;
-        self.commit_locked(current, expected, next)
+        self.commit_locked(current, expected, next, false)
+    }
+
+    /// Commits a new login in place of a dead token family (CXR M5). Unlike [`commit`],
+    /// this takes `next.refresh_family` as given, so a device-code re-login mints a new
+    /// family. The same generation check and refresher rule apply.
+    pub fn commit_new_login(
+        &self,
+        account: &str,
+        expected: u64,
+        next: CodexAccountRecord,
+    ) -> Result<CodexAccountRecord> {
+        validate_account_name(account)?;
+        let _lock = self.lock(account)?;
+        let current = self.require_current(account, expected)?;
+        self.require_refresher(&current)?;
+        if next.refresh_family.trim().is_empty() {
+            return Err(CodexRecordError::InvalidRecord(
+                account.to_string(),
+                "empty refresh family",
+            ));
+        }
+        self.commit_locked(current, expected, next, true)
     }
 
     /// Stages `next` as the write-ahead pending record, built on `expected`.
@@ -450,7 +472,8 @@ impl CodexRecordStore {
             return Ok(PendingOutcome::Discarded);
         }
         self.require_refresher(&current)?;
-        let committed = self.commit_locked(current, pending.expected_generation, pending.record)?;
+        let committed =
+            self.commit_locked(current, pending.expected_generation, pending.record, false)?;
         self.remove_pending(account)?;
         Ok(PendingOutcome::Applied(committed.generation))
     }
@@ -460,6 +483,7 @@ impl CodexRecordStore {
         current: CodexAccountRecord,
         expected: u64,
         mut next: CodexAccountRecord,
+        new_family: bool,
     ) -> Result<CodexAccountRecord> {
         validate_record(&next)?;
         if next.account_id != current.account_id {
@@ -472,7 +496,9 @@ impl CodexRecordStore {
         next.account = current.account.clone();
         next.account_id = current.account_id.clone();
         next.authorised_refresher = current.authorised_refresher.clone();
-        next.refresh_family = current.refresh_family.clone();
+        if !new_family {
+            next.refresh_family = current.refresh_family.clone();
+        }
         next.generation = expected + 1;
         next.schema = RECORD_SCHEMA.to_string();
         self.write_record(&next)?;

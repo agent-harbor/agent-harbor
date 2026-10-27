@@ -170,6 +170,9 @@ pub enum CodexOAuthError {
     AccountMismatch { expected: String, got: String },
     #[error("invalid token endpoint: {0}")]
     Endpoint(&'static str),
+    /// The device login was not approved before its deadline.
+    #[error("the device login was not approved in time")]
+    Expired,
 }
 
 impl CodexOAuthError {

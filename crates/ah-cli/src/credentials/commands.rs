@@ -984,11 +984,18 @@ pub enum ReauthMethod {
     Native,
     /// Route browser-based login through an Agent Harbor browser profile
     Web,
+    /// Codex device-code re-login for a dead refresh token: the operator approves a
+    /// code in a browser (`specs/Codex-OAuth-Refresh.md` CXR-AREQ6). `reauth` only.
+    #[value(name = "codex-device")]
+    CodexDevice,
 }
 
 impl From<ReauthMethod> for crate::credentials::refresh_adapter::RefreshMode {
     fn from(m: ReauthMethod) -> Self {
         match m {
+            // `codex-device` never reaches a browser adapter: `reauth` routes it to the device
+            // flow before this conversion, and `refresh` refuses it.
+            ReauthMethod::CodexDevice => crate::credentials::refresh_adapter::RefreshMode::Native,
             ReauthMethod::Native => Self::Native,
             ReauthMethod::Web => Self::Web,
         }
@@ -1425,6 +1432,11 @@ impl CredentialsArgs {
                         "`refresh` requires an account (or `--service <name>` for a service credential)"
                     )
                 })?;
+                if matches!(mode, ReauthMethod::CodexDevice) {
+                    anyhow::bail!(
+                        "`--mode codex-device` is a re-login: use `ah credentials reauth <account> --method codex-device`"
+                    );
+                }
                 // Codex accounts refresh through the OAuth grant (CXR M2). The
                 // browser login modes are form automation, which O2 keeps off.
                 if !remote
@@ -3805,13 +3817,23 @@ async fn reauth_account(
         .await
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
 
+    if matches!(method, ReauthMethod::CodexDevice) {
+        if existing.agent != AgentSoftware::Codex {
+            anyhow::bail!("`--method codex-device` applies only to Codex accounts");
+        }
+        return crate::credentials::codex_refresh::run_codex_device_reauth(
+            config, identifier, passphrase, None, json,
+        )
+        .await;
+    }
     // O2: the browser login (`web`) is form automation; keep it off for Codex.
     if matches!(method, ReauthMethod::Web) {
         crate::credentials::codex_refresh::guard_form_login(config, existing.agent)?;
     }
 
     let web_options = match method {
-        ReauthMethod::Native => None,
+        // `codex-device` returned above, before this match, so it has no web options.
+        ReauthMethod::Native | ReauthMethod::CodexDevice => None,
         ReauthMethod::Web => Some(
             crate::credentials::web_reauth::build_web_acquisition_options(
                 config,

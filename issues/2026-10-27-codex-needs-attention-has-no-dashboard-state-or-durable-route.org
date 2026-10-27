@@ -1,0 +1,43 @@
+#+TITLE: A Codex account that needs re-login has no dashboard state and no restart-durable route to the operator
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor @ 45930f22d8
+  :area: `crates/ah-account-limits/` — per-account state; `crates/ah-account-limits/src/breakage.rs`; `crates/ah-credentials/src/codex_schedule.rs` — `TickEvent`
+  :END:
+
+* Observed
+
+  A stored Codex account whose refresh token was rejected moves to `NeedsReauth` in its
+  custody record, and a transient-failure streak moves it to `NeedsAttention` in the tick.
+  Both states are durable in the record only for `NeedsReauth` and `Suspect`. Nothing reaches
+  the operator through a durable route:
+
+  - The account-limits dashboard has no per-account authentication-state field to render the
+    account as degraded. Its state fields are availability and source state for usage reads,
+    not credential health.
+  - The breakage telemetry in `ah-account-limits/src/breakage.rs` is specified for collector
+    drift: a parser or provider output that no longer matches. A rejected refresh token is not
+    drift, so routing it there would misreport the event.
+  - The tick result is a `TickEvent` that the daemon logs. The log does not survive a restart as
+    an operator-visible state.
+
+* Expected
+
+  The account-limits dashboard shows a Codex account in `NeedsReauth` or `Suspect` as
+  degraded, with the reason, read from the custody record's `state`. That needs the account-limits
+  store to carry a field for it, which the account-limits campaign owns. A restart-durable record
+  of the event should go through the operator's opt-in telemetry, under a breakage kind that
+  describes credential health rather than collector drift. Both are decisions for the
+  account-limits campaign and the operator who owns the telemetry contract.
+
+  Until then, the custody record is the durable state, and the tick log is the only signal. A
+  dedicated durable operator notification is a documented follow-up, not part of CXR M5.
+
+* Repro (not run; follows from the code above)
+
+  Set a Codex record's state to `NeedsReauth` (the device-code path in M5 or the refresh path
+  does this), restart the daemon, and look at the account-limits dashboard. Nothing marks the
+  account as needing attention.
