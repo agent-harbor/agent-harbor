@@ -1275,7 +1275,7 @@ slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
 
 # Everything that drives the single shared AgentHarborFS mount. `sandbox_path_classes`
 # belongs here for the same reason as its per-OS siblings: on Windows it runs
-# `ah agent sandbox --fs-snapshots agentharborfs`, which mounts (or reuses) the very
+# `ah sandbox --fs-snapshots agentharborfs`, which mounts (or reuses) the very
 # same per-user WinFsp mount the `sandbox_workspace_agentharborfs_*` binaries assert
 # on. It was previously left ungrouped, so it ran fully parallel against them —
 # an `ah.exe` from this binary would spawn the shared host, and its exit tore
