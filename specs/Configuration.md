@@ -28,6 +28,10 @@ Layered configuration supports system, user, repo, and repo-user scopes. Values 
 - Repo: `<repo>/.agents/config.toml`
 - Repo‑user: `<repo>/.agents/config.user.toml` (ignored by VCS; add to `.gitignore`)
 
+`<repo>` is the repository of [Repository discovery](#repository-discovery):
+`--repo` when given, otherwise the nearest version-control root above the
+working directory.
+
 A legacy `<workspace>/.ah/config.toml` is **not** a configuration location: it is never loaded. `ah config --explain` and `ah workspace show` report it as unread, and `ah workspace import-legacy-config` imports it explicitly into the workspace file.
 
 Paths are illustrative; the CLI prints the exact search order in `ah config --explain` and logs them at debug level.
@@ -98,9 +102,197 @@ so a configuration is never read from two places at once. A one-time notice
 names the old per-platform file when it exists and is non-empty, so a value
 left behind there after switching is not silently lost.
 
+### Repository discovery
+
+The repository whose `.agents/config.toml` (repo scope) and
+`.agents/config.user.toml` (repo-user scope) a command reads and writes is:
+
+1. the directory named by `--repo`, when given; otherwise
+2. the **nearest version-control root** at or above the working directory (or
+   above `ah agent start --cwd`): the nearest directory holding `.git` (a
+   directory, or the file a linked worktree or submodule has), `.hg`, `.bzr`,
+   `.fslckout` or `_FOSSIL_`. The starting directory is canonicalized first, so
+   one reached through a symlink resolves to the repository it is in.
+
+This is one rule, implemented once (`config_core::paths::discover_repo_root`,
+whose marker list is `ah_repo::VcsRepo`'s), for every consumer of repository
+configuration:
+
+- `ah task` loads `<VcsRepo root>/.agents/…` (`VcsRepo::new(cwd)`, the same walk);
+- `ah agent start` — its third-party-grant policy-floor gate **and** every
+  resolution the session itself makes (Extras, role Extras, credential
+  projection, the role prompt — where a local launch assembles it and where a
+  remote `--server` launch checks the role before dispatch) — resolves from
+  `--cwd` (else the working directory) by this rule, falling back to the
+  starting directory itself when it is in no repository. The gate and the
+  session therefore read the same repository layers; before, the session took
+  `--cwd` literally while the gate walked up from it. Not yet covered: the
+  session-priority default (`[inbox] default-priority`) and a direct remote
+  launch's server access still resolve from `--cwd` taken literally;
+- `ah config --explain-security`, and every `ah config` subcommand — `show`,
+  `get`, `explain`, `set` and `<key> --delete` — resolve the repository the same
+  way, so a value `ah config set --scope repo` writes is the value `get` and
+  `explain` read back, and a repository pin that refuses a `repo-user` write is
+  the pin `explain` reports;
+- the daemon and the REST server resolve a session's configuration at the
+  session's workspace root, which they pass explicitly (and launch
+  `ah agent start --cwd <workspace>`), so they do no discovery of their own.
+
+Outside any repository (and without `--repo`) there is no repository scope:
+`ah config set … --scope repo` fails, naming `--repo` as the remedy, and
+`ah config --explain-security` prints
+`repository: (none discovered from the working directory)`. A repository
+that has no `.agents` directory yet still has a repository scope; a write
+creates `<repo>/.agents/config.toml`.
+
+This replaced a walk to the nearest ancestor holding an `.agents` directory.
+That walk did not stop at the repository: in a repository without `.agents`
+nested under a directory that had one, it chose the outer directory, so
+`ah config set --scope repo` wrote a file `ah task` never read; and a
+repository with no `.agents` yet had no repository scope at all.
+
 ### Admin-enforced values
 
 Enterprise deployments may enforce specific keys at the System scope. Enforced values are read‑only to lower scopes. The CLI surfaces enforcement in `ah config <key> --explain` output and prevents writes with a clear error. See the initial rationale in [Configuration](Configuration.md).
+
+**Write refusal.** "Lower scopes" are the layers a pin binds: every layer
+above the pinning one in the precedence order (masking runs
+foundation-upward). `ah config set`, `ah config <key> --delete` and the
+`ah server remote-tasks enable|disable` toggle (which writes
+`daemon.accept-remote-tasks` to the user scope) refuse a write into a scope
+when a pin bound by a scope **below** it covers the written path — a pin on the
+key itself, on a table containing it (`enforced = ["ui_broker"]` binds
+`ui_broker.mode`), or on a key inside it (deleting `ui_broker` would rewrite a
+pinned `ui_broker.mode`). The error names the key, the target scope, the
+pinning scope and the pinned path
+(`Cannot set 'ui_broker.mode' in user scope: it is enforced by the system scope's pin on 'ui_broker', which a user value cannot override`),
+and nothing is written. The refusal is decided before the write: a
+user-scope `ah config set` commits through the compare-and-swap writer, whose
+retry after a conflict re-applies the same one-key patch, and a change to the
+user file in between cannot add a pin that binds the user scope (a pin binds
+only the scopes above its own). A write into the pinning scope itself (how the pinned
+value is changed) or into a scope below it is not refused: the pin does not
+mask that scope's value (a value below the pin simply loses the ordinary
+merge). Only applied pins count; a [refused](#non-overridable-pins-generalized)
+untrusted pin binds nothing. The lookup is `Provenance::pin_refusing_write`;
+the refusal is `Provenance::refuse_pinned_write`'s value-free `PinnedWrite`.
+
+**Every writer applies the rule.** A key a writer puts under `[general]` is
+checked by the name the loader reads it as (`general.multiplexer` is
+`multiplexer`). Beyond `ah config` and the remote-tasks toggle:
+
+- `ah onboard` checks each of its writes — `general.multiplexer`,
+  `general.agents`, `daemon.autostart`, `general.sign-in-skipped` and
+  `remote-server` — against the resolution every command loads. A pinned value
+  is **not written**; after the wizard it prints
+  `Not saved: Cannot save 'multiplexer' in user scope: it is enforced by the system scope's pin on 'multiplexer', which a user value cannot override. The admin-enforced value is in effect.`
+  for each, prints `Configuration saved to <file>` only for files it actually
+  wrote, and prints `You are all set!` only when nothing was left unsaved
+  ([User Onboarding](User-Onboarding.md#admin-enforced-pinned-values)).
+- `POST /api/onboard/select-tools` refuses a pinned selection with
+  `409 Conflict` carrying the same message, and writes nothing.
+- `ah servers add|remove` refuse `servers.<name>`, `ah extensions
+add|remove` (alias `ah extras`) refuse `extensions.default`,
+  `ah extensions enable|disable` refuse `extensions.<NAME>.enabled` — a pin on
+  the key, on `[extensions.<NAME>]` or on `[extensions]`, and `--clear` too
+  (`Cannot delete …`) — and `ah workspace import-legacy-config` refuses an
+  import any of whose keys a pin below the workspace-file scope covers — each
+  naming the pin, and writing nothing. The import's refusal is part of its
+  compare-and-swap patch, so it is made on the file as it is at commit time
+  and `--dry-run` reports it too.
+- `ah breakage-reports enable|disable` apply a stricter check of their own to
+  `breakage-reports.enabled`: any layer's `enforced` entry on the key or on
+  `[breakage-reports]` — the user file's included — refuses `enable` of a value
+  enforced `false` (`cannot change 'breakage-reports.enabled': it is enforced by
+system configuration`) and makes both commands leave the key unwritten,
+  since the consent gate's own `enforced_off` state is decided from the same
+  set ([Breakage-Ingestion-API.md](Breakage-Ingestion-API.md#configuration-keys)).
+- The background process's always-on listening switch is shown as managed
+  (and cannot be toggled) when a pin below the user scope covers
+  `background.always-on-voice` or `[background]`, and its save is refused.
+- The TUI Settings dialog saves only the keys it owns, patched onto the
+  existing file. A dialog value a pin below the selected scope covers is not
+  written: the file keeps whatever it had for that key (nothing is overwritten
+  or deleted), and the dialog's other values are saved. The dialog then stays
+  open with a notice naming each such value
+  (`Cannot save 'theme' in user scope: it is enforced by the system scope's pin on 'theme', which a user value cannot override`)
+  until the next save; each is logged too. A dialog value the user cleared —
+  the MCP config path, or every default agent — is removed from the file
+  (`agent.mcp-config-path`, `default-agents.agents`) by the same rule: a
+  removal such a pin covers is not made, the file keeps the key's value, and
+  the notice names it the same way
+  (`Cannot delete 'agent.mcp-config-path' in user scope: it is enforced by the system scope's pin on 'agent.mcp-config-path', which a user value cannot override`).
+  The values to leave out and the removals to skip are decided before the
+  write, so the compare-and-swap commit (at every writable scope) re-applies
+  only the allowed values and removals after a conflict.
+
+Every writer above refuses before it commits. Its compare-and-swap patch, which
+is re-applied when another writer changed the file in the meantime, sets only
+keys already checked, and a change to the target file cannot add a pin that
+binds the target scope (a pin binds only the scopes above the layer that
+declares it), so a retry never writes a refused key.
+
+Writers that have no command-line resolution of their own (the REST
+onboarding endpoint, `ah extensions add|remove`, the background process, the
+TUI dialog)
+check the pins of the discovered file layers (system, user, and the
+repository layers when they have a repository). Known gaps: those writers do
+not see a database-layer pin or a workspace-file pin; the onboarding wizard
+still offers a choice for a pinned key (it saves nothing for it and says so
+afterwards) rather than showing the enforced value; and the TUI dialog writes
+every value it owns on each save (and removes each cleared one), not only the
+edited ones, so while a pin
+below the selected scope covers any of them every save shows the notice and
+keeps the dialog open (Esc closes it), even when the user did not touch that
+value and whether or not the file holds that key — the dialog still offers
+the pinned value for editing rather than showing the enforced one.
+
+### Typed values on the command line
+
+`ah config set <key> <value>` (and `ah config <key> <value>`) receives the
+value as text and writes it with the **schema type of the key**, read from the
+same runtime schema the loader validates against
+(`config_core::cli_value`): the text is read as a TOML literal — an integer
+(`67108864`, `64_000`), a float, `true`/`false`, or an inline array
+(`["a", "b"]`) — and that literal is written when the key accepts its type (an
+integer also where the key takes a number); otherwise, when the key accepts a
+string, the text is written verbatim as a string (quotes included). A value
+that is none of the key's types is refused with the types the key takes
+(`Cannot set 'plugin-host.max-crashes' in user scope: it takes an integer; the value given is not one`),
+and a well-typed value is still validated against the schema, so a range, an
+enum or a pattern refuses it with what the key accepts, read from the schema
+(`Cannot set 'credentials.storage' in user scope: it takes one of "plaintext", "encrypted-file", "os-keychain", "broker-only"; the value given is not one`;
+a range reads `it takes an integer from <min> to <max>`, a pattern
+`a string matching the pattern …`). Tables (`object`)
+are not written from the command line; set their keys one at a time. A key the
+schema does not describe — the root admits keys it does not list — or describes
+without a type is written as a string, as before. Before this, every value was
+written and validated as a string, so no integer key (all of
+[`[plugin-host]`](#plugin-host-section)) and no boolean key could be set
+through the CLI.
+
+**A refusal never quotes the value.** A configuration value is as likely as
+not a secret (a token pasted into the wrong key), and refusals reach terminals
+and logs. Every `ah config set` refusal names the key, the scope and what the
+key accepts — its types, its enum's values, its range or pattern, all read
+from the schema (`config_core::cli_value::describe_accepted`) — and never the
+value. Schema validation's own messages are value-free for the same reason:
+`config_core::loader::validate_against_schema` reports each failing key with a
+schema-derived reason, as a loaded layer's faults always have. Before, an enum
+or range refusal printed the validator's message, which embeds the instance
+(`{"storage":"ghp_…"} is not valid under any of the schemas…`).
+
+The write scopes are `user` (the default), `repo`, `repo-user` and
+`cli-config` (the `--config` file). `repo` and `repo-user` write the
+repository of [Repository discovery](#repository-discovery) — the same one
+`get`, `show` and `explain` read — and a write is checked against the pins of
+the same resolution those report from (every layer a command run there
+loads, including that repository's). A key of a trusted-only
+table is refused into an untrusted scope before anything is written:
+`ah config set plugin-host.<key> … --scope repo` (or `repo-user`) fails with
+the `[plugin-host]` trusted-scopes error rather than writing a layer
+`effective_policy` would refuse. Deleting such a key from a repository file —
+the repair — is allowed.
 
 System-scope enforcement is the original, most-trusted case of a general
 mechanism: **any** layer may mark keys it sets as non-overridable by the layers
@@ -510,12 +702,45 @@ Rules:
   paths (the existing System-scope `enforced` mechanism, now available to every
   layer, including each database layer and fragment). Database layers carry their
   pins alongside the fragment document (see
-  [Database Configuration Source](#database-configuration-source)).
+  [Database Configuration Source](#database-configuration-source)). A path may
+  name a table; the pin then covers every key under it.
+- **Untrusted layers pin only what they set.** The untrusted scopes
+  (`Scope::trust_tier` `untrusted`: a repository's `.agents/config.toml` and
+  `.agents/config.user.toml`) are held to "any key it sets" literally. Each
+  declared path is narrowed to the leaves that layer itself sets at or beneath
+  it, so a repository can neither pin a key it leaves unset nor, by pinning a
+  table, mask the table's other keys out of the database repository layer, the
+  environment, `--config` and flags — which would veto their values without the
+  repository stating any of its own, and without leaving anything in the
+  post-mask history that a consumer refusing untrusted values could see. A
+  narrowed leaf that is, contains or lies within a
+  [security-critical key](#security-critical-keys-and-the-monotonic-policy-floor)
+  is not pinned either: untrusted scopes may only narrow those, the floor
+  decides that from every scope's request, and a pin would hide a stricter
+  request from a higher layer before the floor saw it. A declared pin that is
+  not applied is recorded as a **refused pin** (`Provenance::refused_pins`,
+  reason `sets-nothing` or `security-critical`) and shown by `--explain` and
+  `--explain-security`; the layer's values themselves are unaffected. The
+  configured and invoking-user scopes may still pin a key they leave unset: a
+  pin at the default is how a system or user file keeps a repository from
+  setting `agent-session-user` at all (see [Agent session identity](#agent-session-identity)).
 - **Provenance and explainability.** Each key's winning layer, its full change
-  history, and whether it is pinned (and by which layer) are tracked as
-  provenance and surfaced by `ah config <key> --explain`. A would-be override
-  that was dropped because a lower layer pinned the key is visible, auditable,
-  and testable.
+  history, and whether it is pinned (and by which layer — for a key under a
+  pinned table, the table pin that binds it) are tracked as provenance and
+  surfaced by `ah config <key> --explain`. A would-be override that was dropped
+  because a lower layer pinned the key — or a table containing it — is visible
+  under the key's own path, auditable, and testable; so is a key a pin holds at
+  its default, which no layer set.
+- **Known gap.** An untrusted layer's pin on an _ordinary_ key it does set still
+  binds the higher layers above it, including the configured database
+  repository layer: that is the developer use above, applied to a scope the
+  floor does not trust. It cannot weaken a security-critical key (refused, as
+  above) or a trusted-only setting that refuses any untrusted value (the pin
+  requires setting the key, and setting it is refused — `[plugin-host]`, a
+  plaintext credential-storage request). A consumer that instead _clamps_ an
+  untrusted value against trusted ones for a key outside the
+  security-critical set would be exposed, and must add the key to that set
+  rather than read the post-mask history alone.
 - **Relationship to security-critical keys.** Pins are a general capability;
   the [security-critical monotonic floor](#security-critical-keys-and-the-monotonic-policy-floor)
   is a stricter, value-clamping discipline that additionally constrains
@@ -2166,6 +2391,88 @@ force-on. `AH_DISABLE_BREAKAGE_REPORTS` (any value) and `DO_NOT_TRACK=1`
 disable reporting in a process; both are read by hand, since the `AH_*`
 mapping does not map nested keys.
 
+### `[plugin-host]` Section
+
+The trusted plugin-host policy (Plugin Framework X10;
+`PluginHostPolicyConfig`, `crates/ah-config-types/src/plugin_host.rs`;
+`deny_unknown_fields`): restart, crash-window, circuit, deadline, I/O and
+resource limits for every plugin child an owner — the unified daemon, each
+foreground Active Proxy — supervises. Normative behaviour:
+[Plugin-Framework.md → Trusted `[plugin-host]` policy](Plugin-Framework.md#trusted-plugin-host-policy).
+
+**Trusted scopes only.** The table may be set from every scope whose
+`Scope::trust_tier` is `configured` or `invoking-user` (see
+[Security-critical keys and the monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)):
+the system and user files, the database layers, `--config` and flags (`AH_*`
+environment variables are accepted too, but their flat keys cannot express a
+table).
+A repository's `.agents/config.toml` (`repo`) or `.agents/config.user.toml`
+(`repo-user`) that sets **any** `[plugin-host]` key — even to a stricter value —
+is refused (`plugin_host_untrusted_scope`), and no plugin child starts until it
+is removed; a value such a layer wrote that a trusted scope's pin (`enforced`)
+masked never reaches the resolved configuration and is not refused. Such a
+layer's own pin cannot veto the table either: an untrusted pin binds only keys
+the layer sets ([Non-overridable pins](#non-overridable-pins-generalized)), and
+setting one is the refusal. A plugin
+manifest may only _request_ tighter values for the requestable keys, never
+through configuration. The loader is `ah_plugin_host::config::effective_policy`.
+`ah config set plugin-host.<key> <integer>` writes an integer into a trusted
+scope ([Typed values on the command line](#typed-values-on-the-command-line))
+and refuses the repository scopes.
+
+**Every key is optional** and takes its default; every value must lie within
+its hard floor and ceiling (the JSON Schema states both as `minimum` /
+`maximum`), and the combination must be satisfiable:
+`restart-max-delay-ms ≥ restart-initial-delay-ms` and
+`max-in-flight ≤ queue-capacity`. An unknown key, a non-integer or an
+out-of-bounds value is refused rather than ignored: a file layer whose
+`[plugin-host]` content fails the schema is not loaded (the usual warning), and
+because running on the remaining layers would silently replace the operator's
+policy with defaults, the policy itself is then refused
+(`plugin_host_layer_rejected`); values from layers the schema does not check
+(database layers, flags) are checked when the policy is built
+(`plugin_host_unknown_key`, `plugin_host_not_an_integer`,
+`plugin_host_invalid_policy`).
+
+| Key                                       | Default    | Hard floor | Hard ceiling | Stricter | Requestable | Purpose                                                                                               |
+| ----------------------------------------- | ---------- | ---------- | ------------ | -------- | ----------- | ----------------------------------------------------------------------------------------------------- |
+| `plugin-host.restart-initial-delay-ms`    | 250        | 10         | 60000        | higher   | yes         | First restart delay after a crash; doubles per consecutive restart                                    |
+| `plugin-host.restart-max-delay-ms`        | 30000      | 10         | 3600000      | higher   | yes         | Cap on the restart delay; also the open-circuit cool-down before a half-open probe                    |
+| `plugin-host.restart-jitter-percent`      | 20         | 0          | 100          | —        | no          | Downward jitter of every delay, as a percentage of it                                                 |
+| `plugin-host.crash-window-ms`             | 60000      | 100        | 86400000     | higher   | yes         | Sliding window in which crashes count toward `max-crashes`                                            |
+| `plugin-host.max-crashes`                 | 5          | 1          | 1000         | lower    | yes         | Crashes within the window that open the circuit (persistent crash-loop condition)                     |
+| `plugin-host.restart-budget`              | 20         | 0          | 10000        | lower    | yes         | Restarts allowed per crash episode; exhaustion halts the child until reset                            |
+| `plugin-host.stable-recovery-ms`          | 60000      | 10         | 86400000     | higher   | yes         | Continuous ready time that ends an episode and clears the condition                                   |
+| `plugin-host.handshake-timeout-ms`        | 10000      | 10         | 300000       | lower    | yes         | Bound on spawn-to-handshake-accepted                                                                  |
+| `plugin-host.request-deadline-ms`         | 30000      | 1          | 3600000      | lower    | yes         | Default and maximum per-request deadline (queueing included)                                          |
+| `plugin-host.shutdown-grace-ms`           | 2000       | 0          | 60000        | lower    | yes         | Graceful shutdown window before the process tree is killed                                            |
+| `plugin-host.deadline-misses-before-kill` | 3          | 1          | 1000         | lower    | yes         | Consecutive deadline misses after which the child is killed as hung                                   |
+| `plugin-host.abandon-grace-ms`            | 5000       | 10         | 300000       | lower    | yes         | How long an abandoned, already-written request may stay unanswered                                    |
+| `plugin-host.stderr-max-bytes`            | 65536      | 0          | 16777216     | lower    | yes         | Bytes of stderr tail retained per child                                                               |
+| `plugin-host.max-line-bytes`              | 1048576    | 1024       | 67108864     | lower    | yes         | Maximum NDJSON line in either direction                                                               |
+| `plugin-host.max-json-depth`              | 64         | 2          | 128          | lower    | yes         | Maximum JSON nesting of an inbound message                                                            |
+| `plugin-host.queue-capacity`              | 64         | 1          | 65536        | lower    | yes         | Requests admitted per child (queued plus in flight)                                                   |
+| `plugin-host.max-in-flight`               | 8          | 1          | 4096         | lower    | yes         | Requests written but not yet answered (the handshake may only narrow it)                              |
+| `plugin-host.inbound-queue-capacity`      | 1024       | 1          | 65536        | lower    | yes         | Child-originated messages buffered for the owner                                                      |
+| `plugin-host.memory-max-bytes`            | 1073741824 | 16777216   | 68719476736  | lower    | yes         | Memory ceiling (Windows: Job committed memory of the tree; Linux: `RLIMIT_DATA`; macOS: not enforced) |
+
+Durations are milliseconds and sizes bytes. "Stricter" is the direction a
+manifest request may move a value (`lower` for ceilings, budgets and deadlines;
+`higher` for delays, windows and the recovery interval).
+
+```toml
+[plugin-host]
+restart-initial-delay-ms = 250
+max-crashes = 5
+queue-capacity = 64
+memory-max-bytes = 536870912
+```
+
+This table and the generated schema's `plugin-host` property are kept in
+agreement by `crates/ah-plugin-host/tests/layered_config.rs` (both directions:
+every knob documented here with its default and bounds, and no key here that
+is not a knob).
+
 ### `[sharing]` Section
 
 Session-sharing policy (`SharingConfig`, `crates/ah-config-types/src/sharing.rs`);
@@ -2332,7 +2639,7 @@ Session-viewer and built-in-multiplexer behavior (`SessionViewer`,
 - Every writer of a configuration file (`ah config set|delete`, `ah servers add|remove`, `ah onboard`, the TUI Settings Dialog, `ah extras`, …) writes atomically and **through symlinks**: when the file is a symlink (or a chain of them, as Home Manager produces), the final target is replaced and every link is kept. If the target is not writable — for example it resolves into the read-only `/nix/store` — the write fails with an error naming the link and its target; the link is never replaced by a regular file.
 - The CLI can read, write, and explain config values via `ah config`.
 - Backend selection: if `remote-server` is set (by flag/env/config), AH uses the REST API; otherwise it uses the local SQLite database.
-- Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found.
+- Repo detection: when `--repo` is not specified, AH walks parent directories to find a VCS root among supported systems; commands requiring a repo fail with a clear error when none is found. Repository configuration follows the same rule for every consumer — see [Repository discovery](#repository-discovery).
 - Operating-system-specific key variants are **not** a general facility. A `<key>-<os>` spelling is meaningful only where a key's own section documents it — currently only [Command execution shell](#command-execution-shell). Making the suffix universal would require every layer of the merge, the [admin-enforced values](#admin-enforced-values), the [monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor), and the [non-overridable pins](#non-overridable-pins-generalized) to treat `<key>` and `<key>-<os>` as one pinnable unit — otherwise an admin pin on `<key>` would be trivially bypassed by setting `<key>-<os>` in a lower-trust scope. Any key adopting the suffix must state so explicitly, so an unrecognized `<key>-<os>` remains an error rather than a key that silently does nothing.
 
 ### Configuration Schema, Validation & Evolution
