@@ -367,7 +367,12 @@ provisioned-but-stopped host, so the lease carries a `lease_kind`:
   cloud-per-session capacity). It only ever goes `running → terminated`;
   `desired=stopped` is **invalid** for this kind. Untrusted agent code runs
   here and never shares the host machine-identity credential namespace or a
-  writable filesystem with it.
+  writable filesystem with it. A session instance that enrolls itself (its
+  own enrollment daemon runs inside it, as a per-session cloud VM's does)
+  holds one identity only, and it is **session-scoped**: never a placement
+  candidate, delivered nothing but its own session's work, renewed only while
+  the session is live, and revoked when the instance is torn down
+  ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
 
 `desired=stopped` and the `stopping`/`stopped` states apply **only** to
 `managed_executor_host` leases; the reconciler rejects them for
@@ -712,8 +717,11 @@ no parent role — in particular not the platform worker, whose
 cross-organization authority spans sessions, tasks, channel secrets and tenant
 data keys — and grants it exactly the control plane it runs: `server_nodes`
 (register and heartbeat), `executor_gateways` (ensure, claim, renew,
-release), read-only `issued_svids` lookups of the serial a connection
-presents, `commands` claiming (SELECT, DELETE for retention, and UPDATE of the
+release, and rebinding a live lease to a renewed serial of the same
+identity), read-only `issued_svids` lookups of the serial a connection
+presents (at `Hello`, periodically and before everything it delivers on the
+connection; [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)),
+`commands` claiming (SELECT, DELETE for retention, and UPDATE of the
 claim/result columns only — it never enqueues and cannot retarget a command),
 and `executor_features` writes stamped with the organization of the SVID it
 validated (replace and clear, plus UPDATE of `health`, `health_detail` and
@@ -987,6 +995,16 @@ SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   connection ends (that organization's routes, and routes bound to no
   organization), and the reconciler's lease liveness, which reads only the
   presence of the lease's own organization in a multi-tenant deployment.
+- **Dispatch re-checks the connection's identity (Batch K1).** Before a
+  claimed command is sent, the dispatcher reads the issuance row of the
+  serial the command's `(cell_id, executor_id, org_id)` lease is bound to.
+  A revoked or expired SVID is never delivered to: the dispatcher closes that
+  connection and requeues the command as retryable for the executor's next,
+  re-authenticated connection. A session-scoped identity
+  ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains))
+  is delivered only a command for its own session; any other is
+  dead-lettered as terminal (`executor_session_scope`), since no reconnect of
+  that identity makes it deliverable.
 - **Ordering.** Per-executor ordering is preserved (claim/dispatch in
   `created_at`/`priority` order per `executor_id`); there is no global order.
 - **Long-running commands do not block the queue (Batch E1).** A command
@@ -1536,7 +1554,18 @@ operator the freedom to choose, and it makes the risks explicit.**
 A managed/hosted deployment may choose a **stronger, non-negotiable** default
 (e.g. per-session microVM for untrusted tenants, dedicated pools for
 regulated customers); that is a product decision of the deployment, layered
-on top of — not baked into — the open software. Control-plane RLS
+on top of — not baked into — the open software.
+
+The same split governs the **executor's own identity** (owner decision,
+2026-10-26; [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
+On a `managed_executor_host` the platform machine identity stays on the host
+and every session runs in a `session_instance` of its own, so root inside a
+session reaches nothing but that session. Personal, BYO and operator hosts are
+not changed: no guest VM is forced on them and placement does not avoid them,
+because the local sandbox, which needs no image and no setup, stays the
+default. Their exposure (a session account that can become root can read the
+SVID key) is reported, not refused. Revocation reaches every kind's live
+connection at once. Control-plane RLS
 ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)) protects the
 _database_; it does not protect tenant A from tenant B's code on
 a shared executor, which is why this is a placement decision, not an RLS one.

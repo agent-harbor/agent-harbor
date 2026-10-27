@@ -641,7 +641,13 @@ _(the executor's presence subject)_
 - On crash/kill: systemd `Restart=always` brings it back; the
   retained SVID lets it skip Phase 2 entirely. SVID rotation is
   handled by the SPIRE agent / file-IDP watcher; the daemon picks
-  up new materials on the next reconnect.
+  up new materials on the next reconnect. An SVID the daemon
+  redeemed itself at Phase 2 is renewed by the daemon, two thirds
+  into its lifetime, over the same endpoint (`method = "svid_renewal"`),
+  and the live connection is kept across the renewal
+  ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
+  §3.7 "Renewal"). A per-session VM's identity is session-scoped and
+  renews only while its session is live.
 
 **Failure boundaries** (what to look for when presence goes wrong):
 
@@ -676,7 +682,11 @@ The combined design (this doc + REST-Service §"Credential bootstrap"
   firewalled; on-disk bootstrap deleted after use.
 * **Server can revoke any executor.** Revoking the executor's
   SPIFFE registration causes the next SVID rotation to fail; the
-  daemon shuts down on rotation failure.
+  daemon shuts down on rotation failure. Revoking an SVID the
+  server issued (`POST /api/v1/executors/{id}/revoke`) closes the
+  executor's live connection at the gateway's next check of it, and
+  nothing more is delivered on it
+  ([Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains)).
 
 ## 11. Execution principal context and epoch threading
 

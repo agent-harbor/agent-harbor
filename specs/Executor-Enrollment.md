@@ -422,10 +422,15 @@ consulted, and the executor images grant the `agent` session account
 passwordless `sudo` on purpose (development VMs and recipes need it): an agent
 there can read the identity key as root, whatever this check finds. The owner
 decided on 2026-10-21 to keep that grant and to move the executor's identity
-key out of root's reach instead (a TPM- or KMS-backed key, or a key held on a
-separate VM or host), in an infrastructure batch after Batch E2. Until then an
-executor whose session account can become root must be treated as one whose
-agents can act with its identity
+out of root's reach instead, and on 2026-10-26 to do so only for hosted and
+managed executors: there the identity lives on the host and each session in a
+VM of its own, and a per-session VM's own identity is session-scoped
+(§3.1.1, "Identity domains", which also gives the phased plan). On a
+personal, BYO or operator host whose session account can become root, the
+agents can still act with the executor's identity; the owner accepted that to
+keep the local sandbox the zero-setup default (§3.1.1). Revocation applies to
+such a host's live connection at once, so revoking the executor ends what a
+stolen key can do
 (`issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`).
 
 ### 2.4 Automatic enrollment — the default path for a user's own machine
@@ -623,6 +628,106 @@ an unauthenticated local-only mode.
 - **aw‑agent (executor) identity:** `spiffe://<org>/ah/agent/<node-id>`
 - **aw‑serve identity:** `spiffe://<org>/ah/serve`
 - **Human clients (ah CLI / web):** OIDC (JWT) or enterprise mTLS. We _can_ also support SPIFFE for internal service users.
+
+#### 3.1.1 Identity domains
+
+An executor host runs two kinds of code, and they hold different credentials:
+
+- The **controller domain** is the enrollment daemon (§3.9). It holds the
+  executor's SVID and its private key, the enrollment registry, the
+  bootstrap handoff and the control socket. It is the only party that talks
+  to the gateway as the executor: it redeems credential grants, asks for
+  recording-upload tokens and answers pull-RPCs.
+- The **session domain** is where an agent session runs untrusted code: the
+  session account (§2.3.3), its sandbox, or a guest VM. It holds only
+  credentials scoped to its own session, each short-lived and bound to it:
+  the credentials its `ExecuteAgent` redeemed
+  ([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
+  "Executor credentials travel as a single-use reference"), a task-scoped SDK
+  token, and its recording-upload token. It never holds the SVID.
+
+How far apart the two domains are depends on the kind of executor:
+
+| Executor kind                                                                                                          | Where the two domains are                                                                                                   | What an agent with root in its session can reach                                              | Hardening                     |
+| ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ----------------------------- |
+| **Hosted and managed**: a platform-managed host (`managed_executor_host`) and its per-session VMs (`session_instance`) | the host holds the identity; each session runs in its own VM or microVM, which shares no credential namespace with the host | its own session's credentials                                                                 | fully hardened (K1–K4 below)  |
+| **Per-session VM that enrolls itself** (`/vm-sessions/launch`, a per-session cloud VM)                                 | one VM, which is the session; its identity is **session-scoped** (below)                                                    | its own session's credentials and an identity that serves nothing but that session            | session-scoped identity (K1)  |
+| **Personal, BYO and operator**: a user's own device (`source = "auto"`), a BYO executor, an operator-enrolled host     | one operating system; the boundary is the session account (§2.3.3)                                                          | the SVID key, when the session account can become root (the images grant passwordless `sudo`) | unchanged; informational only |
+
+**Owner decision (2026-10-26): the fully hardened model applies only to
+hosted and managed executors.** Personal, BYO and operator hosts keep the
+behaviour above: no forced guest VM and no new placement restriction. At most
+they report the exposure; `ah health` will say that the session account can
+gain root. The reason is the first-run experience. The local sandbox is the
+default precisely so that an existing project works on the machine it already
+builds on, with no image to build and no setup tax
+([Agent-Harbor-Sandboxing-Strategies.md §2](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md#2-developer-illusion--ux),
+[Sandbox-Spec.md](Sandboxing/Sandbox-Spec.md): the built-in `local` profile is
+the default on every command). Forcing a guest VM on a person's own machine
+would put that setup tax in front of every first-time user. On those hosts
+the session account's privilege is the operator's choice, as co-tenant
+isolation is
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#multi-tenant-executors-isolation-is-a-deployment-choice-finding-from-review)).
+
+Two rules apply to every executor kind, because they cost nothing and add no
+friction:
+
+- **A live connection follows its SVID.** The gateway re-reads the issuance
+  row of the SVID a connection presented periodically (with its lease
+  renewal, every 5 s) and before every credential-grant redemption,
+  recording-upload or session-import token and command delivery. Once that
+  row is revoked or expired, the gateway closes the connection and delivers
+  nothing more on it (`access_point::recheck_live_identity`,
+  `command_dispatch_worker`). Revocation no longer waits for a reconnect.
+- **A service daemon renews its SVID.** SVIDs live for an hour
+  (`enrollment::DEFAULT_SVID_TTL_SECS`). An enrollment daemon renews the SVID
+  it redeemed itself (one under its identity directory) once two thirds of
+  its lifetime have passed, over the existing rotation path:
+  `POST /api/v1/executors/enroll` with `method = "svid_renewal"`, proving
+  possession of the current key (§3.7, "Renewal"). It then tells the gateway
+  over the live connection (`ControlMessage::SvidRenewed`), which checks that
+  the new serial is the same identity, rebinds its lease to it and keeps the
+  connection. The next reconnect presents the new certificate. A daemon whose
+  renewal keeps failing reaches the old certificate's expiry and is treated
+  as before: its connection is closed, and an `auto` row re-runs the §2.4.2
+  mint.
+
+**Session-scoped identities.** A per-session VM holds its own SVID inside the
+session domain, so that identity is what the session can steal. It is
+therefore bound to its session. The bootstrap token carries the session
+(`scope = "session"`, `session_id`, and the instance lease id when there is
+one), and the issuance row records it (`issued_svids.scope`, `session_id`,
+`lease_id`). Such an identity:
+
+- is never a placement candidate: no task, sub-session or session of any
+  member is placed on it, pinned or not;
+- is delivered nothing but its own session's work: the gateway refuses a
+  command, a credential grant or a recording-upload token for any other
+  session, and every session-import token;
+- lives no longer than its session: a renewal is refused once the session is
+  terminal, and tearing the VM down revokes the session's SVIDs;
+- cannot share an executor id with a pool executor of its organization: an
+  enrollment whose id has a live issuance of the other scope is refused
+  (`409 executor_id_in_use`).
+
+A stolen per-session identity is therefore worth exactly the session it was
+issued for, which the thief already ran.
+
+**The phased plan** (tracked in
+`issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`):
+
+1. **K1**: this section; the live-connection re-check and SVID renewal for
+   every executor; session-scoped identities for self-enrolling per-session
+   VMs.
+2. **K2**: on managed hosts, every session runs in a guest VM of its own while
+   the host keeps the identity; the platform `ProvisioningBackend` that
+   creates them.
+3. **K3**: the executor generates its key and sends a CSR, so the server
+   never holds or ships a private key; hardware-backed keys (TPM, cloud KMS)
+   where the host has them; key rotation.
+4. **K4**: the Windows guest runtime; the `ah health` exposure report for
+   personal, BYO and operator hosts; re-measuring an agent with `sudo` on a
+   managed executor, and closing the issue.
 
 ### 3.2 SPIRE deployment (managed via NixOS modules)
 
@@ -923,8 +1028,30 @@ Two enrollment methods are supported:
    `POST /api/v1/executors/{executor_id}/revoke`. The route requires the
    current tenant's `executor.admin`/`ManageExecutors` grant and atomically
    marks every still-active SVID for that `(tenant, executor_id)` pair revoked.
-   Revoked identities are immediately excluded from placement and are rejected
-   by the authoritative PostgreSQL issuance check on their next QUIC connect.
+   Revoked identities are immediately excluded from placement, a connection
+   that presented one is closed at the gateway's next check of it (at most
+   5 s later, and before anything more is delivered on it; §3.1.1), and the
+   issuance check refuses them on every later QUIC connect.
+
+   **Renewal.** An enrolled executor renews its SVID with
+   `method = "svid_renewal"` on the same endpoint. The proof is
+   `{ "cert_pem", "org_id", "signed_at", "signature" }`: the current leaf,
+   its organization, a Unix time within 5 minutes of the server's, and an
+   ECDSA P-256 signature with the current key over
+   `agent-harbor/executor-svid-renewal/v1 ‖ serial ‖ org_id ‖ signed_at`
+   (`ah_executor_control_proto::svid_renewal`). The server checks that the
+   leaf chains to its CA, that the signature verifies with the leaf's key,
+   and, in a transaction signed for `org_id`, that the serial is an active
+   issuance of that organization for the leaf's SPIFFE id. It spends the
+   proof once (in the store that makes bootstrap tokens single-use), then
+   issues a new leaf for the same SPIFFE id with the same scope:
+   organization, team, owner and session (`rotate_svid_by_serial`). A session-scoped identity is renewed only while
+   its session is live. The old serial stays valid until it expires, so a
+   connection that presented it keeps working; the executor rebinds it to the
+   new serial (§3.1.1). A revoked, expired, unknown or foreign serial, a bad
+   signature, a stale time and a replayed proof are refused with
+   `401 renewal_refused`. A key held by a TPM or KMS (K3) changes only who
+   signs; the proof stays the same.
 
 2. **`iid_*` / cloud-native node attestation** — preferred where
    available. The in-VM enroller fetches the cloud's native
@@ -1647,9 +1774,15 @@ Executor-side reconnect (the `ah-enrollment-daemon.service` unit):
   the connection; the daemon enters an exponential-backoff
   reconnect loop: 1 s, 2 s, 5 s, 10 s, 30 s, 60 s (capped).
 - Each reconnect attempt uses the **current** SVID — the SPIRE
-  agent / file-IDP watcher rotates SVIDs in the background; the
-  daemon picks up new materials on the next reconnect without
-  re-running enrollment.
+  agent / file-IDP watcher rotates SVIDs in the background, and the
+  daemon renews the SVID it redeemed itself (§3.1.1, §3.7 "Renewal");
+  the daemon picks up new materials on the next reconnect without
+  re-running enrollment, and keeps the live connection across a
+  renewal.
+- While connected, the gateway re-checks the presented SVID (§3.1.1). A
+  connection whose SVID was revoked or expired is closed by the gateway;
+  the reconnect then presents the same, refused identity, which is the
+  revocation case below.
 - On reconnect the daemon sends `Hello` first to let the server
   match it to its remembered executor row, then resumes Heartbeat.
 - If reconnect fails because the SVID was revoked (server reaped
