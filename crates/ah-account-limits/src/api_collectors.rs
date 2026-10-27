@@ -150,7 +150,7 @@ use serde_json::{Map, Value, json};
 
 use crate::bodies::{
     BodyWindow, UsageBodyError, UsageEndpoint, parse_chatgpt_wham_plan_type, parse_copilot_plan,
-    parse_zai_plan, read_load_code_assist,
+    parse_zai_plan, read_load_code_assist, read_usage_reading,
 };
 use ah_breakage_report::ErrorClass;
 
@@ -469,14 +469,28 @@ impl CollectorHttp {
         account: &AccountRef,
     ) -> reqwest::RequestBuilder {
         let mut request = self.client.request(method, self.url(path));
-        for (name, value) in client_headers {
-            request = request.header(*name, *value);
-        }
-        for (name, value) in account.headers.iter() {
+        for (name, value) in client_headers.iter().copied().chain(account.headers.iter()) {
+            // A collector is a passive reader: it never opts an account in to
+            // a provider feature by reading it (MAS-INV22; milestone AL27),
+            // whatever a credential's headers carry.
+            if is_reserve_opt_in(name) {
+                continue;
+            }
             request = request.header(name, value);
         }
         request
     }
+}
+
+/// Codex's Luna Reserve opt-in, which no collector sends: defined beside the
+/// collection-mode allow-lists, which strip it too
+/// ([`crate::screens::CODEX_LUNA_RESERVE_HEADER`]).
+pub use crate::screens::CODEX_LUNA_RESERVE_HEADER;
+
+/// Whether `name` is a passive reader's forbidden opt-in, in any case
+/// ([`crate::screens::is_passive_read_opt_in`]).
+fn is_reserve_opt_in(name: &str) -> bool {
+    crate::screens::is_passive_read_opt_in(name)
 }
 
 /// Send `request` and map its status (module docs) and body size. `surface`
@@ -715,6 +729,7 @@ impl AccountLimitCollector for AnthropicOauthUsageCollector {
             facts: None,
             retry_after: answer.retry_after,
             variant: Some(variant),
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -811,15 +826,20 @@ impl AccountLimitCollector for ChatgptWhamUsageCollector {
             account,
         );
         let answer = send(request, endpoint.surface(), ctx.now_ms).await?;
-        let (variant, windows) =
-            endpoint.read(&answer.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
+        // The banked-reset count (AL27) rides this same answer: no other call
+        // is made for it. A reshaped `rate_limit_reset_credits` drifts alone
+        // (bodies module docs, "Optional members"): the limits are still
+        // recorded, and the drift is logged by identifiers only.
+        let reading = read_usage_reading(endpoint, &answer.body, ctx.now_ms)
+            .map_err(|error| body_drift(&error))?;
         let plan =
             parse_chatgpt_wham_plan_type(&answer.body).and_then(|plan| plan_tier_name(&plan));
         Ok(CollectedLimits {
-            windows: observations(windows, account, ctx),
+            windows: observations(reading.windows, account, ctx),
             facts: plan.map(|plan| plan_facts(account, ctx, plan)),
             retry_after: answer.retry_after,
-            variant: Some(variant),
+            variant: Some(reading.variant),
+            member_drifts: reading.field_drifts.iter().map(body_drift).collect(),
         })
     }
 }
@@ -1016,6 +1036,7 @@ impl AccountLimitCollector for GoogleCodeAssistQuotaCollector {
             facts: plan.map(|plan| plan_facts(account, ctx, plan)),
             retry_after: later(setup.retry_after, quota.retry_after),
             variant: Some(variant),
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -1122,6 +1143,7 @@ impl AccountLimitCollector for GithubCopilotUserCollector {
             facts: plan.map(|plan| plan_facts(account, ctx, plan)),
             retry_after: answer.retry_after,
             variant: Some(variant),
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -1223,6 +1245,7 @@ impl AccountLimitCollector for OpenRouterKeyCollector {
             facts: None,
             retry_after: answer.retry_after,
             variant: Some(variant),
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -1460,6 +1483,7 @@ impl AccountLimitCollector for DeepSeekBalanceCollector {
             facts: None,
             retry_after: read.retry_after,
             variant: Some(read.variant),
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -1503,6 +1527,7 @@ impl AccountLimitCollector for MoonshotBalanceCollector {
             facts: None,
             retry_after: read.retry_after,
             variant: Some(read.variant),
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -1547,6 +1572,7 @@ impl AccountLimitCollector for ZaiQuotaLimitCollector {
             facts: plan.map(|plan| plan_facts(account, ctx, plan)),
             retry_after: read.retry_after,
             variant: Some(read.variant),
+            member_drifts: Vec::new(),
         })
     }
 }

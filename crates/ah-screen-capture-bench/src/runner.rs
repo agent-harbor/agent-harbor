@@ -44,7 +44,10 @@ use std::time::{Duration, Instant};
 
 use crate::fixture::{ActivityScript, Timeline, expand};
 use crate::measure::{self, BatteryReading};
-use crate::pipelines::{Pipeline, STATS_FILE, VideoSettings, WorkerConfig, WorkerStats, now_ms};
+use crate::pipelines::{Pipeline, STATS_FILE, VideoSettings, WorkerConfig, WorkerStats};
+// Only the Linux capture runner reads the clock.
+#[cfg(target_os = "linux")]
+use crate::pipelines::now_ms;
 use crate::report::{
     BatteryUse, FixtureInfo, GpuUse, LatencyStats, Measured, Outcome, Parameters, PipelineReport,
     PlatformInfo, REPORT_FORMAT, ReplayCheck, Report, ThresholdCount, per_hour,

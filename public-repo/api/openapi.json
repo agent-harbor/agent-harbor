@@ -1007,7 +1007,7 @@
           },
           "scope": {
             "type": "string",
-            "description": "`\"\"` for the account-wide window, else a model family, feature,\nprovider limit id or bucket."
+            "description": "`\"\"` for the account-wide window, else a model family, feature,\nprovider limit id or bucket; `reset_credits` for the banked-reset row\nof a `credits` window (milestone AL27, [`AccountResetCredits`])."
           },
           "source": {
             "type": "string",
@@ -1195,9 +1195,27 @@
               }
             ]
           },
+          "reset_credits": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountResetCredits",
+                "description": "The account's bankable rate-limit resets, one form for every provider\n(milestone AL27; `specs/Account-Limits-Dashboard.md` § \"Banked\nresets\"; Codex's banked count, Claude's usable-now and next-available\ntime): [`AccountResetCredits::of`] over `windows`. Omitted when the\naccount has no banked-reset row: a provider or an account without the\nfeature, an account not observed since AL27, or a server that\npredates it. A count of 0 is served as 0."
+              }
+            ]
+          },
           "signed_in": {
             "type": "string",
             "description": "`signed_in`, `signed_out`, `invalid` or `unknown`, from the newest\ncredential facts of any device."
+          },
+          "vault_credentials": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountVaultCredential"
+            },
+            "description": "The credentials minted in the account, as the vault records them and\nas `ah credentials list --json` shows them under `credentials`\n(`specs/Vault-Account-Credentials-Operations.md` § CLI presentation,\ndecision Q90). Named `vault_credentials` here because `credentials`\nalready carries the per-device credential facts. Omitted when the\nserver reads no registry, or the account has none."
           },
           "windows": {
             "type": "array",
@@ -1686,6 +1704,231 @@
           "trigger": {
             "type": "string",
             "description": "What started it ([`refresh_trigger`])."
+          }
+        }
+      },
+      "AccountResetCredits": {
+        "type": "object",
+        "description": "An account's bankable rate-limit resets, as of the response (milestone\nAL27; `specs/Account-Limits-Dashboard.md` § \"Banked resets\"): one form for\nevery provider that has them, read passively from the usage answer the\naccount's agent or collector already receives. Codex states a count of\nbanked resets (`rate_limit_reset_credits.available_count`); Claude states\nwhether a reset is usable now and when the next one becomes available\n(its usage body's `cedar_ember` / `juniper_tide` members, unconfirmed on\nthe wire). A fact to show; nothing here claims a reset.",
+        "required": [
+          "available_count",
+          "observed_at_ms",
+          "freshness",
+          "source",
+          "device_id"
+        ],
+        "properties": {
+          "available_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many resets are usable now: Codex's banked count (`3 banked`),\nClaude's usable grant count (usually 0 or 1, `1 available`). 0 is a\nreading: the account has the feature and nothing usable now.",
+            "minimum": 0
+          },
+          "confirmed": {
+            "type": "boolean",
+            "description": "Whether the provider's field mapping is confirmed: `true` for Codex,\nwhose client source reads the count exactly as stored; `false` for\nClaude, whose mapping is read from its client bundle and marked U\n(unconfirmed) until a live observation confirms it."
+          },
+          "device_id": {
+            "type": "string",
+            "description": "The device that observed it."
+          },
+          "freshness": {
+            "type": "string",
+            "description": "`fresh`, `stale`, or `rolled_over` when the stated\n`next_available_at` has passed since it was read (a reset is\npresumably available, not observed since); spec § Staleness and\npresumed resets."
+          },
+          "next_available_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the next reset becomes available (Unix milliseconds), when the\nprovider states it and none is usable now (Claude's\n`next_available_at`); `null` otherwise (Codex states none)."
+          },
+          "observed_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it was last observed (Unix milliseconds, skew-corrected): the\nreading's `as_of`."
+          },
+          "source": {
+            "type": "string",
+            "description": "`proxy_body`, `provider_api` or `browser_page`."
+          },
+          "window": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The windows a reset clears, as the provider names them\n(`five_hour`, `five_hour,seven_day`); `null` when it does not say."
+          }
+        }
+      },
+      "AccountVaultCredential": {
+        "type": "object",
+        "description": "One credential minted in an account (decision Q90): never a secret, only\nits label, kind, holder, state and whether its secret is on the device\nthat answers.",
+        "required": [
+          "id",
+          "label",
+          "kind",
+          "state",
+          "secret_here",
+          "active_here",
+          "in_vault"
+        ],
+        "properties": {
+          "active_here": {
+            "type": "boolean",
+            "description": "Whether it is the credential that device would use."
+          },
+          "conflict": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the credential needs the operator: `account_identity_mismatch`\n(its own identity is another provider account than the account's) or\n`concurrent_creation` (recorded under a creation of the name made on\nanother device before it saw the vault's entry); `None` normally."
+          },
+          "credential_kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The recorded credential kind (`rotating-token`, ...), when known."
+          },
+          "holder": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountVaultCredentialHolder",
+                "description": "Its holder; `None` for a reusable credential."
+              }
+            ]
+          },
+          "holder_state": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountVaultCredentialState",
+                "description": "The holder's last report; `None` for a reusable credential or before\nthe first one."
+              }
+            ]
+          },
+          "id": {
+            "type": "string",
+            "description": "The credential id (`c-` and 12 hex digits); empty for one an older\nrelease's entry implies."
+          },
+          "in_vault": {
+            "type": "boolean",
+            "description": "Whether the vault has its entry."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`non-reusable` (a rotating token family, one holder) or `reusable`."
+          },
+          "label": {
+            "type": "string",
+            "description": "Its label, unique within the account."
+          },
+          "local_copy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`retired` when that device keeps a retired copy of it."
+          },
+          "minted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it was minted (RFC 3339)."
+          },
+          "minted_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How (`sign-in`, `device-code`, `import`, `adoption`, `migration`, ...)."
+          },
+          "secret_here": {
+            "type": "boolean",
+            "description": "Whether its secret is on the device that answers."
+          },
+          "state": {
+            "type": "string",
+            "description": "`active`, `retired` or `removed`."
+          }
+        }
+      },
+      "AccountVaultCredentialHolder": {
+        "type": "object",
+        "description": "The holder of a non-reusable credential.",
+        "required": [
+          "device",
+          "this_device",
+          "serves",
+          "custody",
+          "since"
+        ],
+        "properties": {
+          "custody": {
+            "type": "string",
+            "description": "`held` or `handover-pending`."
+          },
+          "device": {
+            "type": "string",
+            "description": "The holder's vault device id."
+          },
+          "device_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The holder's own name for itself."
+          },
+          "handover_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device a pending handover comes from."
+          },
+          "serves": {
+            "type": "string",
+            "description": "`llm-proxy` (the remote LLM proxy serves it) or `device`."
+          },
+          "since": {
+            "type": "string",
+            "description": "When custody started (RFC 3339)."
+          },
+          "this_device": {
+            "type": "boolean",
+            "description": "Whether the holder is the device that answers."
+          }
+        }
+      },
+      "AccountVaultCredentialState": {
+        "type": "object",
+        "description": "A holder's last report of a credential.",
+        "required": [
+          "state",
+          "since",
+          "reported_at"
+        ],
+        "properties": {
+          "reported_at": {
+            "type": "string",
+            "description": "When the holder reported it (RFC 3339)."
+          },
+          "since": {
+            "type": "string",
+            "description": "Since when (RFC 3339)."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok`, `refreshing`, `refresh_unavailable`, `needs_login`,\n`reuse_detected`, `secret_missing`, or a device-used login's registry\nstatus (`active`, `expired`, `error`)."
           }
         }
       },

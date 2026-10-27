@@ -282,7 +282,9 @@ fn info_holds(values: &RateLimitInfo, now_ms: i64) -> bool {
 /// The per-window value of one store row, in the shape the selection policy
 /// reads. Counts come from `used` and `limit_value` (whole numbers when the
 /// provider gave counts); `usage_percent` is the used share rounded and
-/// clamped to 0-100. The store keeps no banked resets (M11), so
+/// clamped to 0-100. The store's banked-reset row (milestone AL27) is a
+/// display fact, not a selection input (AL-AREQ8; `MAS-INV26` counts banked
+/// supply only once a claim is reachable without a human), so
 /// `available_resets` is zero and `reset_expiries` empty.
 pub fn rate_limit_info_from_window(window: &WindowValues) -> RateLimitInfo {
     let count = |value: Option<f64>| {
@@ -424,6 +426,36 @@ mod tests {
             StoreLimitSnapshots::default().account_limits(&account),
             AccountLimits::default()
         );
+    }
+
+    /// AL27 negative control (AL-AREQ8, `MAS-INV26`): a banked-reset row in
+    /// the store changes nothing selection reads. It is no account-wide
+    /// window, no held window, and no reset the M11 planner may spend.
+    #[test]
+    fn test_al27_a_banked_reset_row_is_not_a_selection_input() {
+        let banked = WindowValues {
+            used_percent: None,
+            used: None,
+            limit_value: Some(3.0),
+            unit: Some(ah_account_limits::RESET_CREDITS_UNIT.into()),
+            reset_at_ms: None,
+            window_seconds: None,
+            ..row(
+                WindowKind::Credits,
+                ah_account_limits::RESET_CREDITS_SCOPE,
+                WindowStatus::Ok,
+                0,
+            )
+        };
+        assert_eq!(rate_limit_info_from_window(&banked).available_resets, 0);
+        let source = StoreLimitSnapshots::from_windows([banked]);
+        let account = Account::new("work-a".into(), AgentSoftware::Claude);
+        assert_eq!(source.account_limits(&account), AccountLimits::default());
+        assert_eq!(
+            source.window("claude:work-a", WindowKind::Credits, ""),
+            None
+        );
+        assert_eq!(source.exhausted_window("claude:work-a", NOW), None);
     }
 
     /// Response headers in the shape a Claude subscription returns them, as

@@ -414,8 +414,8 @@ async fn e2e_minted_accounts_materialize_on_a_second_device() {
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
     assert_eq!(
-        report["pushed"].as_array().map(Vec::len),
-        Some(2),
+        credentials_pushed(&report, &mock, dev_a.path()).len(),
+        2,
         "the two shareable minted objects are pushed, the rotating one is not: {out}"
     );
 
@@ -619,6 +619,55 @@ fn write_grok_login(ah_home: &std::path::Path) {
     .expect("write grok auth.json");
 }
 
+/// The objects of a `push --json` report that carry a credential, sorted.
+///
+/// Since the vault is the account registry (VAR-AREQ1,
+/// `specs/Vault-Account-Credentials.md`), a push also uploads, beside the
+/// credentials, the registry's own entries of each account this device
+/// holds: the held entry of a single-holder login (`acct_…` with no
+/// credential), its credential entry (`cred_…`) and its status object
+/// (`credstatus_…`). This opens each of them on the relay with the vault key,
+/// checks that it carries no secret, and leaves it out.
+fn credentials_pushed(
+    report: &Value,
+    mock: &MockVaultRelay,
+    ah_home: &std::path::Path,
+) -> Vec<String> {
+    let mut vault = ah_vault::Vault::open(ah_home.join("credentials"));
+    vault.unlock(PASSPHRASE).expect("unlock to open the pushed objects");
+    let stored = mock.stored_objects();
+    pushed_ids(report)
+        .into_iter()
+        .filter(|id| {
+            let (_, ciphertext) = stored.get(id).expect("a pushed object is on the relay");
+            let object = match ah_vault_sync_client::objectkind::decode(ciphertext).expect("decode")
+            {
+                ah_vault_sync_client::WireObject::Personal(object) => object,
+                ah_vault_sync_client::WireObject::Shared(_) => return true,
+            };
+            let plaintext: Value =
+                serde_json::from_slice(&vault.open_sealed_object(&object).expect("open"))
+                    .expect("json");
+            let registry_entry = id.starts_with("cred_")
+                || id.starts_with("credstatus_")
+                || (plaintext["tombstone"] == true && plaintext["credential"].is_null());
+            if registry_entry {
+                assert!(
+                    plaintext.get("secret").is_none_or(Value::is_null)
+                        && (if id.starts_with("acct_") {
+                            plaintext["credential"].is_null()
+                        } else {
+                            plaintext["format"] == "ah-account-credential/v1"
+                                || plaintext["format"] == "ah-credential-status/v1"
+                        }),
+                    "{id} is an account registry entry and carries no secret: {plaintext}"
+                );
+            }
+            !registry_entry
+        })
+        .collect()
+}
+
 /// The object ids a `push --json` report lists under `pushed`, sorted.
 fn pushed_ids(report: &Value) -> Vec<String> {
     let mut pushed: Vec<String> = report["pushed"]
@@ -729,8 +778,8 @@ async fn e2e_imported_rotating_logins_never_fan_out_without_a_custodian() {
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
     assert_eq!(
-        report["pushed"].as_array().map(Vec::len),
-        Some(0),
+        credentials_pushed(&report, &mock, dev.path()),
+        Vec::<String>::new(),
         "rotating imports must not be uploaded without --include-rotating: {out}"
     );
     let skipped = report["registry"]["skipped"].to_string();
@@ -759,7 +808,7 @@ async fn e2e_imported_rotating_logins_never_fan_out_without_a_custodian() {
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
     assert!(
-        pushed_ids(&report).is_empty(),
+        credentials_pushed(&report, &mock, dev.path()).is_empty(),
         "--include-rotating must never seal a rotating login for every device: {out}"
     );
     let refused = report["registry"]["refused"].to_string();
@@ -769,9 +818,20 @@ async fn e2e_imported_rotating_logins_never_fan_out_without_a_custodian() {
             "{label} must be refused for want of a custodian: {out}"
         );
     }
+    // Nothing but each login's held entry (the vault account registry's
+    // record of it, with no secret) was sealed.
+    let mut vault = ah_vault::Vault::open(&creds);
+    vault.unlock(PASSPHRASE).expect("unlock vault");
     for id in [&codex_id, &grok_id] {
+        let sealed = vault.read_sealed_object(id).expect("read");
+        let held_entry_only = sealed.is_none_or(|object| {
+            let plaintext: Value =
+                serde_json::from_slice(&vault.open_sealed_object(&object).expect("open"))
+                    .expect("json");
+            plaintext["tombstone"] == true && plaintext["credential"].is_null()
+        });
         assert!(
-            ah_vault::Vault::open(&creds).read_sealed_object(id).expect("read").is_none(),
+            held_entry_only,
             "nothing was sealed ({id}); log: {}",
             log.display()
         );
@@ -880,7 +940,7 @@ async fn e2e_imported_google_logins_push_without_include_rotating() {
     let mut expected = vec![agy_id.clone(), gemini_id.clone()];
     expected.sort();
     assert_eq!(
-        pushed_ids(&report),
+        credentials_pushed(&report, &mock, dev.path()),
         expected,
         "a plain push uploads both Google logins: {out}"
     );
@@ -1035,13 +1095,20 @@ async fn e2e_added_or_minted_rotating_logins_stay_on_their_device() {
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
     assert_eq!(
-        pushed_ids(&report),
+        credentials_pushed(&report, &mock, dev.path()),
         vec![claude_id.clone()],
         "a plain push uploads no rotating login: {out}"
     );
+    // Everything on the relay is what this push uploaded, so of credentials
+    // it holds the setup token only.
     let stored: Vec<String> = mock.stored_objects().keys().cloned().collect();
     assert_eq!(
         stored,
+        pushed_ids(&report),
+        "the relay holds what the push uploaded"
+    );
+    assert_eq!(
+        credentials_pushed(&report, &mock, dev.path()),
         vec![claude_id.clone()],
         "the relay holds the setup token only"
     );
@@ -1069,8 +1136,9 @@ async fn e2e_added_or_minted_rotating_logins_stay_on_their_device() {
             "{label} must be refused for want of a custodian: {out}"
         );
     }
+    let on_relay = json!({ "pushed": mock.stored_objects().keys().cloned().collect::<Vec<_>>() });
     assert_eq!(
-        mock.stored_objects().keys().cloned().collect::<Vec<_>>(),
+        credentials_pushed(&on_relay, &mock, dev.path()),
         vec![claude_id.clone()],
         "--include-rotating uploaded nothing more: {out}"
     );
@@ -1198,15 +1266,10 @@ async fn e2e_minted_long_lived_claude_token_syncs_without_include_rotating() {
         ),
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
-    let pushed: Vec<&str> = report["pushed"]
-        .as_array()
-        .expect("pushed")
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
+    let pushed = credentials_pushed(&report, &mock, dev.path());
     assert_eq!(
         pushed,
-        vec![claude_id.as_str()],
+        vec![claude_id.clone()],
         "a plain push must upload the minted long-lived token, and not the rotating import: {out}"
     );
 

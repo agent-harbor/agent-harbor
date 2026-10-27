@@ -14,6 +14,8 @@
 //! `specs/Iterative-Planning.md` ("Workflow-command integration").
 
 pub mod plan_resolver;
+pub mod prompt_program;
+pub mod script;
 
 use ah_repo::VcsRepo;
 use std::collections::HashMap;
@@ -245,56 +247,12 @@ impl WorkflowProcessor {
         script_path: &Path,
         args: &[String],
     ) -> Result<CommandResult, WorkflowError> {
-        #[cfg(windows)]
-        fn deverb_path(path: &Path) -> PathBuf {
-            let raw = path.to_string_lossy();
-            if let Some(stripped) = raw.strip_prefix(r"\\?\UNC\") {
-                PathBuf::from(format!(r"\\{}", stripped))
-            } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
-                PathBuf::from(stripped)
-            } else {
-                path.to_path_buf()
-            }
-        }
-
-        // Make script executable if needed (Unix only)
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let metadata = script_path.metadata()?;
-            let mut permissions = metadata.permissions();
-            if permissions.mode() & 0o111 == 0 {
-                permissions.set_mode(0o755);
-                tokio::fs::set_permissions(script_path, permissions).await?;
-            }
-        }
-
-        #[cfg(windows)]
-        let mut cmd = {
-            let runnable_path = deverb_path(script_path);
-            let ext =
-                script_path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
-            match ext.as_deref() {
-                Some("cmd") | Some("bat") => {
-                    let mut c = Command::new("cmd.exe");
-                    c.arg("/C").arg(runnable_path);
-                    c
-                }
-                Some("ps1") => {
-                    let mut c = Command::new("powershell.exe");
-                    c.arg("-NoProfile")
-                        .arg("-ExecutionPolicy")
-                        .arg("Bypass")
-                        .arg("-File")
-                        .arg(runnable_path);
-                    c
-                }
-                _ => Command::new(runnable_path),
-            }
-        };
-
-        #[cfg(not(windows))]
-        let mut cmd = Command::new(script_path);
+        // Make script executable if needed (Unix only), then start it the way
+        // the workflow contract says each platform starts a script.
+        script::ensure_executable(script_path)?;
+        let invocation = script::script_invocation(script_path);
+        let mut cmd = Command::new(&invocation.program);
+        cmd.args(&invocation.leading_args);
 
         let output = cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped()).output().await?;
 

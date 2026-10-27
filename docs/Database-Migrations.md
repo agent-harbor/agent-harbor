@@ -152,9 +152,10 @@ modified`). Changing a statement, keyword, literal or identifier of a
    keep writing a database that a newer release migrated, so a migration that
    enters the freeze set may only add tables, add nullable or defaulted
    columns, add indexes on new tables or non-unique indexes, add views and
-   triggers that reject nothing the previous schema accepted, and insert seed
-   rows. Anything else (drop, rename, type or constraint change, data rewrite)
-   needs a [flatten](#flattening). The `dev` gate's
+   triggers that reject nothing the previous schema accepted, insert seed
+   rows, and backfill a column the same migration adds (an `UPDATE` that sets
+   only such columns). Anything else (drop, rename, type or constraint change,
+   any other data rewrite) needs a [flatten](#flattening). The `dev` gate's
    [fixture tests](../specs/Database-Promotion-Gates.md#fixture-tests) prove
    it: earlier releases must open and use what your migration produced, and
    every earlier release's data must still be readable.
@@ -164,8 +165,12 @@ modified`). Changing a statement, keyword, literal or identifier of a
    compare it with the tree when a database refuses a build you just made.
 
 The hooks of `scripts/hooks/check-migrations-append-only.py` are the only
-gates on `agents`, which has no CI. `prek install` installs both stages
-(`just reinstall-pre-commit-hooks` does too).
+gates on `agents`, which has no CI. The dev shell installs both stages on
+entry, and `just reinstall-pre-commit-hooks` does too; both wrap the hooks so
+that a commit or push made outside the dev shell enters it first (see
+[How the git hooks are installed](contributors/how-to-fix-pre-commit-issues.md#how-the-git-hooks-are-installed)).
+A bare `prek install` installs both stages as well, but its hooks need the dev
+shell's PATH.
 
 - `migrations-append-only`, on commit, makes static checks only and needs no
   network: file naming and up/down pairing, no duplicate version in the tree,
@@ -212,7 +217,9 @@ python3 scripts/hooks/check-migrations-append-only.py \
 
 The allow-list accepts new tables, nullable or defaulted added columns,
 indexes (unique ones only on new tables), new views, triggers without
-`RAISE`, and seed inserts; objects your migrations create may be changed and
+`RAISE`, seed inserts, and an `UPDATE` that backfills only columns the same
+migration adds (enforced from DBISO-M10; the check refuses it until then);
+objects your migrations create may be changed and
 dropped freely. The exact list is in the spec. The authoritative description is
 [Database-Promotion-Gates.md § The range check](../specs/Database-Promotion-Gates.md#the-range-check).
 

@@ -42,6 +42,7 @@ pub mod network;
 pub mod operations_worker;
 pub mod placement;
 pub mod prewarm;
+pub mod prompt_assembly;
 pub mod reconciler;
 pub mod remote_llm_proxy;
 pub mod repo_llm_policy;

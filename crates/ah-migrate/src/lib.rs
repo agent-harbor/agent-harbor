@@ -571,6 +571,13 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// * `cache_gap_samples`: (idle gap, hit) pairs per surface and model.
 ///
+/// Per-session prompt snapshots (Enabled-Practices.md "Prompt assembly";
+/// migration `20261027000100_session_prompt_snapshots`), written and read by
+/// the local task executor, which a hosted deployment does not run (hosted
+/// sessions are placed on organization executors):
+///
+/// * `session_prompt_snapshots`: the assembled prompt of each session.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -578,7 +585,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 18] = [
+const UNSERVED_TENANT_TABLES: [&str; 19] = [
     "agents",
     "runtimes",
     "operations",
@@ -597,6 +604,7 @@ const UNSERVED_TENANT_TABLES: [&str; 18] = [
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
     "cache_gap_samples",
+    "session_prompt_snapshots",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

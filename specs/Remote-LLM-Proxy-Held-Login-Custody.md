@@ -9,7 +9,7 @@
 > Q67-Q79) turns the holder tombstone into a held entry that every device
 > lists, lets any device hold a login, moves the entry with the handover under
 > journals, lets any device retire or remove a held login, and defines adoption
-> on the custodian (implemented as Q80). ☐ Its proposed revision
+> on the custodian (implemented as Q80). ☐ Its revision, approved 2026-10-27,
 > [Vault-Account-Credentials.md](Vault-Account-Credentials.md) (VAR-AREQ2,
 > Q81-Q92) makes custody a property of each **credential** minted in an
 > account: one account can have a credential on the custodian and others on

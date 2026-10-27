@@ -318,6 +318,8 @@ pub const USAGE_BODY_MARKERS: &[&str] = &[
     "account-fixture-al8-0001",
     "work-a@example.com",
     "fixture-project-al8",
+    // The banked-reset body's upsell banner (AL27): noted, never stored.
+    "fixture-upsell-al27",
 ];
 
 /// An invented `/api/oauth/usage` body: utilization percentages, ISO 8601
@@ -375,6 +377,27 @@ pub fn chatgpt_usage_body() -> Value {
         }],
         "rate_limit_reached_type": null
     })
+}
+
+/// [`chatgpt_usage_body`] with the banked-reset members Codex reads beside
+/// the limits (milestone AL27; `RateLimitStatusWithResetCredits` in
+/// `third-party/codex/codex-rs/backend-client/src/types.rs`):
+/// `rate_limit_reset_credits` set to `reset_credits` and an invented
+/// `rate_limit_upsell` banner.
+pub fn chatgpt_usage_body_with_reset_credits(reset_credits: Value) -> Value {
+    let mut body = chatgpt_usage_body();
+    body["rate_limit_reset_credits"] = reset_credits;
+    body["rate_limit_upsell"] = json!({"kind": "fixture-upsell-al27", "cta": "invented"});
+    body
+}
+
+/// [`anthropic_usage_body`] with Claude Code's limit-reset member `member`
+/// (`juniper_tide` or `cedar_ember`) set to `value` (milestone AL27): the
+/// layout the Claude Code 2.1.300 bundle validates, unconfirmed on the wire.
+pub fn anthropic_usage_body_with_limit_resets(member: &str, value: Value) -> Value {
+    let mut body = anthropic_usage_body();
+    body[member] = value;
+    body
 }
 
 /// An invented `retrieveUserQuota` body: one bucket per model and token type.

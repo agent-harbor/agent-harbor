@@ -2903,9 +2903,23 @@ pub struct AgentStartArgs {
     pub attach_split: Option<crate::session_attach_placement::AttachSplit>,
 
     /// Select this role's system prompt from the registry
-    /// ([`crate::role_prompt`]).
+    /// ([`ah_prompt_assembly::role`]); the session's prompt is assembled from
+    /// the base prompt, the role prompt and the prompt fragments of its
+    /// enabled Extensions ([`ah_prompt_assembly::assemble`]).
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
+
+    /// A prompt snapshot the launching server already assembled for this
+    /// session (`specs/Enabled-Practices.md` § "Prompt assembly"). Its system
+    /// text and task-turn text are delivered verbatim and nothing is
+    /// re-assembled. Internal surface of the REST server's task executor.
+    #[arg(long = "prompt-snapshot", value_name = "PATH", hide = true)]
+    pub prompt_snapshot: Option<PathBuf>,
+
+    /// The session's prompt once resolved: assembled (or read) once per launch
+    /// and shared by every reader (`super::prompt_assembly`). Not a CLI flag.
+    #[arg(skip)]
+    pub resolved_prompt: super::prompt_assembly::ResolvedPrompt,
 
     /// Agent UI style: native (default) or ah
     ///
@@ -5384,6 +5398,14 @@ impl AgentStartArgs {
         if let Some(executor) = local_agent_executor(self.agent) {
             ensure_agent_live_directories(executor.as_ref());
         }
+        // The re-run delivers the prompt this launch already assembled
+        // (`super::prompt_assembly::PROMPT_SNAPSHOT_HANDOFF_ENV`), which it
+        // consumes before it starts anything; set here, as
+        // `reexec_in_bound_view` sets its own context, because this process
+        // starts nothing else before it exits with the re-run's status.
+        if let Some((key, value)) = self.prompt_snapshot_handoff()? {
+            std::env::set_var(key, value);
+        }
         let args = rerun_arguments(std::env::args_os().skip(1).collect(), self.cwd.as_deref());
         crate::branch_context::reexec_in_bound_view(branch_id, exec_path, source_path, args, hold)
             .await
@@ -5426,8 +5448,14 @@ impl AgentStartArgs {
         } else {
             None
         };
+        // A relaunch into the scope re-runs this launch from its argv; the
+        // prompt assembled in `validate_args` is handed to it, so the re-run
+        // delivers that one assembly instead of running every prompt program
+        // a second time.
+        let handoff = self.prompt_snapshot_handoff()?;
         match crate::sandbox::acquire_delegated_scope(
             taken.as_mut().map(|taken| &mut taken.signals),
+            handoff.as_slice(),
         )? {
             crate::sandbox::DelegatedScope::Entered(root) => Ok(root),
             crate::sandbox::DelegatedScope::Relaunched(end) => {
@@ -6983,37 +7011,9 @@ impl AgentStartArgs {
     }
 
     // ---------------------------------------------------------------------
-    // `--role <name>` (M8)
+    // `--role <name>` (M8) and prompt assembly (Enabled-Practices EP2):
+    // `super::prompt_assembly` resolves the session's `PromptSnapshot`.
     // ---------------------------------------------------------------------
-
-    /// Resolve `--role` into the prompt text and the channel that carries it,
-    /// or `None` when no role was selected.
-    ///
-    /// **The** resolution: both delivery sites call this, so the registry
-    /// lookup, the three-layer configuration precedence, the refusal of an
-    /// unknown role and the channel choice happen once as a rule even though
-    /// they are applied at two points in a launch.
-    ///
-    /// The agent passed to the channel resolution is the **effective** agent,
-    /// which is what actually runs. Under `--acp` that is
-    /// [`AgentSoftware::Acp`], a bridge with no system-prompt flag of its own,
-    /// so an ACP launch resolves to `assembly` — correctly, because handing the
-    /// text to a flag the bridge does not pass is the "parsed, printed and
-    /// never delivered" failure this flag exists to avoid.
-    pub(crate) fn resolve_role_prompt(
-        &self,
-    ) -> anyhow::Result<Option<crate::role_prompt::LoadedRolePrompt>> {
-        let Some(role) = self.role.as_deref() else {
-            return Ok(None);
-        };
-        let merged =
-            crate::config::load_config(self.cwd.as_ref().and_then(|cwd| cwd.to_str()), None, None)
-                .map(|resolved| resolved.resolved_json)
-                .unwrap_or_else(|_| serde_json::Value::Null);
-        let selection = crate::role_prompt::resolve_role(role, &merged)
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
-        selection.load(self.agent, &self.ah_lib).map(Some)
-    }
 
     /// Prepend a pending role preamble to `text`, **taking** it so the role is
     /// stated once rather than on every turn.
@@ -7040,16 +7040,13 @@ impl AgentStartArgs {
     /// turn the specification calls "the initial user turn" — which for a
     /// session started empty is the first thing anybody says to it.
     pub(crate) fn role_preamble_for_first_follow_up(&self) -> anyhow::Result<Option<String>> {
-        if self.prompt.is_some() {
+        if self.prompt.is_some() || self.resume_session_file.is_some() {
             return Ok(None);
         }
-        Ok(self.resolve_role_prompt()?.and_then(|role| {
-            matches!(
-                role.delivery,
-                crate::role_prompt::RolePromptDelivery::Assembly
-            )
-            .then_some(role.text)
-        }))
+        match self.resolve_prompt_snapshot()? {
+            Some(snapshot) => snapshot.first_turn_preamble_for(self.agent),
+            None => Ok(None),
+        }
     }
 
     /// Resolve the model string for the remote `AgentChoice`.
@@ -7228,12 +7225,22 @@ impl AgentStartArgs {
             // really is created on the named machine by the mechanism that was
             // already there. Inventing a second field would have given the
             // server two places to look and the two a chance to disagree.
-            labels: match self.executor.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
-                Some(executor_id) => std::collections::HashMap::from([(
-                    crate::executor::discovery::EXECUTOR_PLACEMENT_LABEL.to_string(),
-                    executor_id.to_string(),
-                )]),
-                None => std::collections::HashMap::new(),
+            labels: {
+                let mut labels = std::collections::HashMap::new();
+                if let Some(executor_id) =
+                    self.executor.as_deref().map(str::trim).filter(|id| !id.is_empty())
+                {
+                    labels.insert(
+                        crate::executor::discovery::EXECUTOR_PLACEMENT_LABEL.to_string(),
+                        executor_id.to_string(),
+                    );
+                }
+                // The session's role, which the server assembles its prompt
+                // for (`specs/Enabled-Practices.md` § "Prompt assembly").
+                if let Some(role) = self.role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                    labels.insert("role".to_string(), role.to_string());
+                }
+                labels
             },
             webhooks: vec![],
             fleet: None,
@@ -10936,13 +10943,29 @@ impl AgentStartArgs {
             return Err(anyhow::anyhow!("{refusal}"));
         }
 
-        // `--role`: resolved HERE, among the cheap refusals, and not where it
-        // is delivered. Delivery happens in `build_launch_config`, which runs
-        // after credentials and workspace preparation — so an unknown role
-        // resolved there would be reported only once a workspace had been
-        // provisioned, if the provisioning succeeded at all. A name that is not
-        // a role is a typo, and a typo must cost nothing.
-        self.resolve_role_prompt()?;
+        // `--role`: the session's prompt is assembled HERE, among the cheap
+        // refusals, and not only where it is delivered. Delivery happens in
+        // `build_launch_config`, which runs after credentials and workspace
+        // preparation — so an unknown role, a missing prompt asset, a failing
+        // prompt program or an unresolved option found there would be reported
+        // only once a workspace had been provisioned. The resolution is kept
+        // (`ResolvedPrompt`): delivery, an empty start's first follow-up and
+        // the local snapshot record read this one assembly. A remote launch's server
+        // assembles the prompt from its own configuration (the `role` label of
+        // the task request names the role), so only the name is checked for it.
+        if self.direct_remote_base_url().is_none() {
+            self.resolve_prompt_snapshot()?;
+        } else if let Some(role) = self.role.as_deref() {
+            let merged = crate::config::load_config(
+                self.cwd.as_ref().and_then(|cwd| cwd.to_str()),
+                None,
+                None,
+            )
+            .map(|resolved| resolved.resolved_json)
+            .unwrap_or(serde_json::Value::Null);
+            ah_prompt_assembly::role::resolve_role(role, &merged)
+                .map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
 
         // `--requires`: a requirement only a server's placement can meet. A
         // local launch would run here whatever this machine advertises, so it
@@ -11190,7 +11213,7 @@ impl AgentStartArgs {
     /// and the REMOTE-executor delivery ([`Self::remote_extras_bundle_env`]) so the
     /// two paths never diverge on the security-critical resolve.
     #[allow(clippy::type_complexity)]
-    fn resolve_effective_extras(
+    pub(crate) fn resolve_effective_extras(
         &self,
     ) -> anyhow::Result<
         Option<(
@@ -11554,7 +11577,6 @@ impl AgentStartArgs {
     ) {
         use crate::agent::extras_launch::{self, DirExtraStore};
         use ah_extras::enablement::ExtraFacts;
-        use ah_extras::load_extra;
 
         // Load the merged config to read the role config sources. A load hiccup with
         // no CLI role flags is a strict no-op.
@@ -11615,11 +11637,7 @@ impl AgentStartArgs {
             )),
             None => Box::new(DirExtraStore::new(self.extras_store_roots())),
         };
-        let facts = |name: &str| -> Option<ExtraFacts> {
-            let dir = store.extra_dir(name)?;
-            let extra = load_extra(&dir).ok()?;
-            Some(ExtraFacts::from_manifest(&extra.manifest))
-        };
+        let facts = |name: &str| ExtraFacts::from_store(&*store, name);
 
         let resolved = crate::role_extras::resolve_launch_role_extras(&roles, task_session, facts);
         for (role, out) in &resolved {
@@ -11800,7 +11818,7 @@ impl AgentStartArgs {
     /// Shares one definition with the `ah extras` CLI
     /// ([`crate::extras::extras_store_roots`]) so the store contract does not
     /// diverge between the launch path and the management commands.
-    fn extras_store_roots(&self) -> Vec<PathBuf> {
+    pub(crate) fn extras_store_roots(&self) -> Vec<PathBuf> {
         crate::extras::extras_store_roots()
     }
 
@@ -11895,30 +11913,31 @@ impl AgentStartArgs {
             config = config.prompt(prompt.clone());
         }
 
-        // `--role <name>`: the registry's system prompt for that role, on
-        // whichever channel this agent has. Applied AFTER the prompt, because
-        // the universal `assembly` channel prepends to it.
-        if let Some(role) = self.resolve_role_prompt()? {
-            match role.delivery {
-                crate::role_prompt::RolePromptDelivery::Append => {
-                    config = config.system_prompt(role.text, true);
+        // The session's assembled prompt (`--role`, or the snapshot a server
+        // assembled): the system text on whichever channel this agent has, the
+        // task fragments (and the system text when it has no channel) in
+        // front of the initial user turn. Applied AFTER the prompt, because the
+        // first turn is composed around it. An empty start has no initial turn:
+        // its preamble rides the first follow-up
+        // (`role_preamble_for_first_follow_up`).
+        if let Some(snapshot) = self.resolve_prompt_snapshot()? {
+            if let Some((text, append)) = snapshot.system_prompt_for(self.agent)? {
+                config = config.system_prompt(text, append);
+            }
+            // A continuation (a resumed session, a fork resuming its seeded
+            // native session) already carries its first turn in the restored
+            // session; only the system text is applied again.
+            if self.resume_session_file.is_none() {
+                if let Some(prompt) = config.prompt.take() {
+                    config.prompt = Some(snapshot.compose_first_turn_for(self.agent, &prompt)?);
                 }
-                crate::role_prompt::RolePromptDelivery::Replace => {
-                    config = config.system_prompt(role.text, false);
-                }
-                crate::role_prompt::RolePromptDelivery::Assembly => {
-                    // The specification's universal fallback: "prepends the
-                    // instructions to the initial user turn". For a launch that
-                    // HAS an initial turn, that is here. For an empty start it
-                    // is the first `ah session prompt`, which the ACP dispatch
-                    // loop does with the same text from the same resolution —
-                    // and an empty start reaching this arm with no channel is
-                    // why `role_preamble_for_first_follow_up` exists rather
-                    // than this silently dropping the role.
-                    if let Some(prompt) = config.prompt.take() {
-                        config.prompt = Some(format!("{}\n\n{prompt}", role.text));
-                    }
-                }
+            }
+            if self.prompt_snapshot.is_none() {
+                super::prompt_assembly::record_local_snapshot(
+                    self.session_id.as_deref(),
+                    &snapshot,
+                )
+                .await;
             }
         }
 

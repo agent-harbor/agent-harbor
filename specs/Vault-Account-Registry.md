@@ -14,7 +14,7 @@
 > current code. Decisions Q67-Q79 continue the series indexed in
 > [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 >
-> ☐ **Proposed revision** (2026-10-26, awaiting the operator):
+> ☐ **Revision approved 2026-10-27** (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2):
 > [Vault-Account-Credentials.md](Vault-Account-Credentials.md) separates an
 > **account** from the **credentials** minted in it, so several devices can
 > use one account at once, each with its own credential

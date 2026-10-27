@@ -243,6 +243,10 @@ members = [
   "crates/ah-proc-inspect",
   # Project materializer protocol: client, preparer checks, conformance suite
   "crates/ah-project-materializer",
+  # Enabled-Practices EP2: the one session prompt assembly (base prompt, role
+  # prompt, `[[prompt_fragments]]`) the CLI launchers and the REST server's
+  # spawn paths share.
+  "crates/ah-prompt-assembly",
   # Custody of the LLM proxy CA private keys (RLP-AREQ3)
   "crates/ah-proxy-ca-custody",
   # Recording and replay
@@ -564,6 +568,7 @@ ah-private-desktop = { path = "./crates/ah-private-desktop" }
 ah-proc-contain = { path = "./crates/ah-proc-contain" }
 ah-proc-inspect = { path = "./crates/ah-proc-inspect" }
 ah-project-materializer = { path = "./crates/ah-project-materializer" }
+ah-prompt-assembly = { path = "./crates/ah-prompt-assembly" }
 ah-proxy-ca-custody = { path = "./crates/ah-proxy-ca-custody" }
 ah-recorder = { path = "./crates/ah-recorder" }
 ah-remote-build = { path = "./crates/ah-remote-build" }
@@ -837,9 +842,6 @@ wait-timeout = "0.2"
 
 # Cross-platform file locking (for cargo-test-catalog concurrency control)
 fs2 = "0.4"
-
-# Cross-platform file identity (device+inode, volume serial+file index)
-same-file = "1.0"
 
 # Handle-relative, no-follow filesystem access for untrusted Extra payloads.
 cap-fs-ext = "4.0.3"

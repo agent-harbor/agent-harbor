@@ -65,3 +65,15 @@
    the refusal. The merge was committed as 38cf2f0d73e with =SKIP=migrations-append-only=, and
    its body records the range check. The defect hits every branch that adds a migration and
    later takes upstream, so it recurs on each catch-up merge until the hook understands merges.
+
+** 2026-10-27: enabled-practices merge of origin/agents b3cfddca538
+
+   The branch =enabled-practices= carried EP2's =20261023000100_session_prompt_snapshots=,
+   which clashed with agents' =20261023000100_llm_proxy_service_token_scopes= (same version).
+   The merge renumbers EP2's migration, which has not landed, to
+   =20261025000100_session_prompt_snapshots= (SQLite and PostgreSQL, statements unchanged),
+   as =docs/Database-Migrations.md= rule 6 permits before landing. The pre-commit run of
+   =migrations-append-only= refused agents' =20261022000200= and =20261023000100= files as
+   back-dated against the first parent, and the rename as a deletion of an existing file.
+   =--diff-range origin/agents..<merge>= exits 0. The merge was committed with
+   =SKIP=migrations-append-only=, and its body records the range check.

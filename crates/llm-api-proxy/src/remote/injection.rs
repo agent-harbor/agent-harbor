@@ -120,12 +120,13 @@ use futures::future::BoxFuture;
 
 use super::capture::{AccountEventLine, CaptureSession, CaptureSessionRequest, CaptureSessions};
 use super::selection::{
-    BACKOFF_WITHOUT_RESET, LimitBook, MAX_REPLAYS_PER_REQUEST, OrderInputs, SelectionReason,
-    SelectionSettings, candidate_order,
+    BACKOFF_WITHOUT_RESET, LimitBook, OrderInputs, SelectionReason, SelectionSettings,
+    candidate_order, replay_bound,
 };
 use crate::account_cache::ACCOUNT_BOUND_HEADERS;
 use crate::mitm::{
-    MitmCapture, ReplayDecision, UpstreamHeaders, UpstreamRefusal, UpstreamRequestHooks,
+    MitmCapture, ReplayDecision, ReplayHistory, UpstreamHeaders, UpstreamRefusal,
+    UpstreamRequestHooks,
 };
 use crate::rate_limit_wait::RateLimitWaitPolicy;
 use crate::subscription_mode::ANTHROPIC_OAUTH_BETA_FEATURE;
@@ -1149,6 +1150,20 @@ pub struct SelectedCredential {
     pub reason: SelectionReason,
 }
 
+/// What [`RegistryCredentialSource`] ranked for one selection request.
+enum Ranked {
+    /// The named account, permitted by the policy.
+    Named {
+        config: CredentialsConfig,
+        account: Box<Account>,
+    },
+    /// The accounts to try, in order, each with why.
+    Order {
+        config: CredentialsConfig,
+        order: Vec<(Account, SelectionReason)>,
+    },
+}
+
 /// Resolves a device's account selection to an upstream credential.
 ///
 /// Implementations must fail closed: an error is a refusal, never a reason
@@ -1169,6 +1184,17 @@ pub trait UpstreamCredentialSource: Send + Sync {
         request: &'a SelectionRequest,
         book: &'a LimitBook,
     ) -> BoxFuture<'a, Result<SelectedCredential, InjectionError>>;
+
+    /// Every account an unnamed session of `request`'s agent may use under
+    /// its policy, whatever its load and limits, as (the account's own
+    /// agent, name). The default knows none.
+    fn permitted<'a>(
+        &'a self,
+        _request: &'a SelectionRequest,
+        _book: &'a LimitBook,
+    ) -> BoxFuture<'a, Result<Vec<(AgentSoftware, String)>, InjectionError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 
     /// The proxy host's selection and switching settings, read now.
     fn settings(&self) -> SelectionSettings {
@@ -1332,6 +1358,65 @@ impl RegistryCredentialSource {
         book: &LimitBook,
     ) -> Result<SelectedCredential, InjectionError> {
         let agent = request.agent;
+        let (config, order) = match self.ranked(request, book).await? {
+            Ranked::Named { config, account } => {
+                let credential = self.resolve_account(config, *account).await?;
+                return Ok(SelectedCredential {
+                    credential,
+                    reason: SelectionReason::Named,
+                });
+            }
+            Ranked::Order { config, order } => (config, order),
+        };
+        let mut last_error = None;
+        for (account, reason) in order {
+            let name = account.name.clone();
+            match self.resolve_account(config.clone(), account).await {
+                Ok(credential) => return Ok(SelectedCredential { credential, reason }),
+                Err(error) if error.is_account_specific() => {
+                    tracing::info!(
+                        agent = agent.cli_arg(),
+                        account = %name,
+                        code = error.code(),
+                        "skipped an account the proxy cannot present now"
+                    );
+                    last_error = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(last_error.unwrap_or_else(|| InjectionError::NoAccount {
+            agent: agent.cli_arg().to_string(),
+        }))
+    }
+
+    /// Every account an unnamed session of `request`'s agent under its
+    /// policy may use (any load, limited or not), as (account agent, name).
+    async fn permitted_impl(
+        &self,
+        request: &SelectionRequest,
+        book: &LimitBook,
+    ) -> Result<Vec<(AgentSoftware, String)>, InjectionError> {
+        let unnamed = SelectionRequest {
+            policy: request.policy.clone(),
+            ..SelectionRequest::unnamed(request.agent)
+        };
+        match self.ranked(&unnamed, book).await? {
+            Ranked::Order { order, .. } => {
+                Ok(order.into_iter().map(|(account, _)| (account.agent, account.name)).collect())
+            }
+            Ranked::Named { account, .. } => Ok(vec![(account.agent, account.name)]),
+        }
+    }
+
+    /// The named account of `request` (checked against the policy), else the
+    /// accounts [`super::selection::candidate_order`] ranks for it, in order.
+    async fn ranked(
+        &self,
+        request: &SelectionRequest,
+        book: &LimitBook,
+    ) -> Result<Ranked, InjectionError> {
+        let agent = request.agent;
         let config = self.config_or_unavailable()?;
         let registry = AccountRegistry::new(config.clone());
         registry.load().await.map_err(|_| InjectionError::CredentialStoreUnavailable)?;
@@ -1366,14 +1451,18 @@ impl RegistryCredentialSource {
                 }
                 _ => {}
             }
-            let credential = self.resolve_account(config, account).await?;
-            return Ok(SelectedCredential {
-                credential,
-                reason: SelectionReason::Named,
+            return Ok(Ranked::Named {
+                config,
+                account: Box::new(account),
             });
         }
 
-        let agent_accounts: Vec<Account> = serving;
+        // An account the store lists from the vault without a secret of it
+        // (a metadata entry: every credential is held by another device) is
+        // never a candidate (`specs/Vault-Account-Registry.md` § The vault is
+        // the account registry); named, it is refused as inactive.
+        let agent_accounts: Vec<Account> =
+            serving.into_iter().filter(|account| !account.is_metadata_entry()).collect();
         let no_account = || InjectionError::NoAccount {
             agent: agent.cli_arg().to_string(),
         };
@@ -1420,27 +1509,16 @@ impl RegistryCredentialSource {
             now,
         })
         .map_err(|error| policy_error(error.to_string()))?;
-
-        let mut last_error = None;
-        for (name, reason) in order {
-            let Some(account) = agent_accounts.iter().find(|account| account.name == name) else {
-                continue;
-            };
-            match self.resolve_account(config.clone(), account.clone()).await {
-                Ok(credential) => return Ok(SelectedCredential { credential, reason }),
-                Err(error) if error.is_account_specific() => {
-                    tracing::info!(
-                        agent = agent.cli_arg(),
-                        account = %name,
-                        code = error.code(),
-                        "skipped an account the proxy cannot present now"
-                    );
-                    last_error = Some(error);
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(no_account))
+        let order = order
+            .into_iter()
+            .filter_map(|(name, reason)| {
+                agent_accounts
+                    .iter()
+                    .find(|account| account.name == name)
+                    .map(|account| (account.clone(), reason))
+            })
+            .collect();
+        Ok(Ranked::Order { config, order })
     }
 
     /// The credential of the registry `account`: refusals for its status,
@@ -1453,6 +1531,11 @@ impl RegistryCredentialSource {
     ) -> Result<UpstreamCredential, InjectionError> {
         let this_device = ah_credentials::held::this_host_device_id(&config);
         let held_here = ah_credentials::held::is_held_by(&account, this_device.as_deref());
+        if account.is_metadata_entry() {
+            return Err(InjectionError::AccountInactive {
+                account: account.name,
+            });
+        }
         // A held login whose refresh was rejected is `expired`; its own code
         // says why, rather than "inactive".
         if let Some(failure) = HeldFailure::recorded(&account).filter(|_| held_here) {
@@ -1832,6 +1915,14 @@ impl UpstreamCredentialSource for RegistryCredentialSource {
         Box::pin(self.select_impl(request, book))
     }
 
+    fn permitted<'a>(
+        &'a self,
+        request: &'a SelectionRequest,
+        book: &'a LimitBook,
+    ) -> BoxFuture<'a, Result<Vec<(AgentSoftware, String)>, InjectionError>> {
+        Box::pin(self.permitted_impl(request, book))
+    }
+
     fn settings(&self) -> SelectionSettings {
         self.selection_settings()
     }
@@ -1919,13 +2010,14 @@ impl RemoteAccounts {
         Ok(selected.credential)
     }
 
-    /// A permitted alternate for `session`, away from `current`: the scored
-    /// selection under the session's policy, never a limited account
-    /// (decision Q37). `None` for a named session or when none exists.
+    /// A permitted alternate for `session`, away from every account in
+    /// `tried` (the current one and those this request was sent on): the
+    /// scored selection under the session's policy, never a limited account
+    /// (decisions Q37, Q94). `None` for a named session or when none exists.
     async fn alternate_for(
         &self,
         session: &CaptureSession,
-        current: &str,
+        tried: &[String],
     ) -> Option<SelectedCredential> {
         if session.is_named() {
             return None;
@@ -1934,7 +2026,7 @@ impl RemoteAccounts {
         let request = SelectionRequest {
             policy: session.llm_policy().cloned(),
             live: self.sessions.live_bindings(chrono::Utc::now()),
-            exclude: vec![current.to_string()],
+            exclude: tried.to_vec(),
             alternates_only: true,
             ..SelectionRequest::unnamed(agent)
         };
@@ -1949,6 +2041,27 @@ impl RemoteAccounts {
                 None
             }
         }
+    }
+
+    /// When every account `session` may use is limited at `now_ms`, the
+    /// earliest time (Unix ms) one of them is released; `None` when one is
+    /// not limited, when the session is named (its own account's answer
+    /// stands), or when the accounts cannot be read (decision Q94).
+    async fn earliest_release(&self, session: &CaptureSession, now_ms: i64) -> Option<i64> {
+        if session.is_named() {
+            return None;
+        }
+        let request = SelectionRequest {
+            policy: session.llm_policy().cloned(),
+            ..SelectionRequest::unnamed(session.agent())
+        };
+        let permitted = self.source.permitted(&request, &self.book).await.ok()?;
+        let mut earliest: Option<i64> = None;
+        for (agent, name) in &permitted {
+            let until = self.book.limited_until(*agent, name, now_ms)?;
+            earliest = Some(earliest.map_or(until, |earliest| earliest.min(until)));
+        }
+        earliest
     }
 }
 
@@ -2139,34 +2252,128 @@ impl ConnectionInjection {
         }
     }
 
+    /// Move the session from `from` to the account of `credential`: the
+    /// durable binding, the AH session's affinity record, this connection's
+    /// credential and the `account_switched` event (decision Q37).
+    fn switch_to(&self, credential: UpstreamCredential, from: &str, reason: &str) {
+        let to = credential.account_name().to_string();
+        self.session.rebind(&to, SelectionReason::Switched);
+        self.accounts.sessions.record_affinity(
+            self.session.agent(),
+            self.session.ah_session_id(),
+            &to,
+        );
+        self.set_credential(credential);
+        let mut line = self.event("account_switched", &to, reason);
+        line.from_account = Some(from.to_string());
+        self.session.record_event(&line);
+    }
+
+    /// Decision Q94: `current` is an account the limit book holds as limited
+    /// (a request of this or another session met its limit) and the decision
+    /// rule would switch away from it rather than wait it out: switch to a
+    /// permitted alternate before anything is sent, so the request costs the
+    /// limited account no upstream attempt. Otherwise `current` unchanged (a
+    /// near reset is still waited out on it, and with no alternate its own
+    /// answer decides).
+    async fn skip_known_limited(&self, current: UpstreamCredential) -> UpstreamCredential {
+        use crate::proxy::{RateLimitDecision, decide_rate_limit_action};
+        if self.session.is_named() {
+            return current;
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let account = current.account_name().to_string();
+        let Some(until) = self.accounts.book.limited_until(current.agent(), &account, now) else {
+            return current;
+        };
+        let fault = ah_credentials::UpstreamFault::TimeBoundedLimit(ah_credentials::LimitReset {
+            reset_at_ms: u64::try_from(until).unwrap_or(0),
+            exhausted: Vec::new(),
+            source: ah_credentials::ResetSource::CachedTelemetry,
+        });
+        let settings = self.accounts.source.settings();
+        let policy =
+            RateLimitWaitPolicy::for_agent(Some(self.session.agent()), settings.wait_out_up_to);
+        let now_ms = u64::try_from(now).unwrap_or(0);
+        if !matches!(
+            decide_rate_limit_action(&fault, now_ms, &policy, true),
+            RateLimitDecision::SwitchAccount { .. }
+        ) {
+            return current;
+        }
+        match self.accounts.alternate_for(&self.session, std::slice::from_ref(&account)).await {
+            Some(alternate) => {
+                tracing::info!(
+                    capture_session_id = %self.session.id(),
+                    from = %account,
+                    to = %alternate.credential.account_name(),
+                    "the session's account is known to be limited; switched before sending"
+                );
+                self.switch_to(alternate.credential.clone(), &account, "known_limited");
+                alternate.credential
+            }
+            None => current,
+        }
+    }
+
+    /// The provider's answer passed on to the agent. A `429` when every
+    /// account the session may use is limited names the earliest of their
+    /// resets, the soonest the agent's retry can be served, everywhere the
+    /// agent reads a reset ([`earliest_reset_rewrite`], decision Q94).
+    async fn pass_on(
+        &self,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+        now_ms: u64,
+    ) -> ReplayDecision {
+        if status != 429 {
+            return ReplayDecision::PassOn;
+        }
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        match self.accounts.earliest_release(&self.session, now).await {
+            Some(until) => ReplayDecision::PassOnRewritten(earliest_reset_rewrite(
+                headers,
+                body,
+                now_ms,
+                u64::try_from(until).unwrap_or(0),
+            )),
+            None => ReplayDecision::PassOn,
+        }
+    }
+
     /// The RAR5 decision on a fault the provider answered to `account`
     /// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Runtime switching
-    /// and wait-out).
+    /// and wait-out). `history` is the request's: the accounts it was sent
+    /// on (this one is noted here), its replays and its holds.
+    ///
+    /// Decision Q94: the roll-over continues while an account the session
+    /// may use is neither limited nor tried by this request. Each account
+    /// gets at most one attempt per request (a wait-out hold, on an account
+    /// whose reset is near, is the one replay on the same account), and the
+    /// replays stay within [`replay_bound`] of the accounts tried.
     async fn decide_replay(
         &self,
         status: u16,
         headers: &[(String, String)],
         body: &[u8],
-        attempt: u32,
-        held: std::time::Duration,
+        history: &mut ReplayHistory,
     ) -> ReplayDecision {
         use crate::proxy::{RateLimitDecision, WaitOutCause, decide_rate_limit_action};
         use ah_credentials::UpstreamFault;
-        if attempt >= MAX_REPLAYS_PER_REQUEST {
-            return ReplayDecision::PassOn;
-        }
         let credential = self.credential();
+        // The account's own agent keys its limits: a held login of a family
+        // (decision Q39) is one account whichever agent's session met them.
+        let account_agent = credential.agent();
+        let account = credential.account_name().to_string();
+        history.note(&account);
+        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
         // Q21: a login the proxy refreshes was refreshed by the status
         // observer; its 401 is passed on for the agent to retry.
         if status == 401 && credential.refreshed.is_some() {
             return ReplayDecision::PassOn;
         }
         let agent = self.session.agent();
-        // The account's own agent keys its limits: a held login of a family
-        // (decision Q39) is one account whichever agent's session met them.
-        let account_agent = credential.agent();
-        let account = credential.account_name().to_string();
-        let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
         let header_map: std::collections::HashMap<String, String> =
             headers.iter().cloned().collect();
         let cached = ah_credentials::LimitSnapshotSource::exhausted_window(
@@ -2196,12 +2403,18 @@ impl ConnectionInjection {
                 return ReplayDecision::PassOn;
             }
         }
+        // The safety bound, checked after the account is marked: the mark
+        // keeps concurrent requests off it however this one ends.
+        if history.replays >= replay_bound(history.tried.len()) {
+            return self.pass_on(status, headers, body, now_ms).await;
+        }
         // Another connection of the session switched it away from `account`
         // while this request was in flight: replay on the account the session
         // is bound to now (it was chosen inside the policy), rather than
         // switching a second time and moving the session again.
         let moved_on = self.session.binding().account.is_some_and(|bound| {
             bound != account
+                && !history.tried.contains(&bound)
                 && !ah_credentials::held::account_agents_serving(agent)
                     .into_iter()
                     .any(|serving| self.accounts.book.is_limited(serving, &bound, now_ms as i64))
@@ -2213,7 +2426,7 @@ impl ConnectionInjection {
         }
         let settings = self.accounts.source.settings();
         let policy = RateLimitWaitPolicy::for_agent(Some(agent), settings.wait_out_up_to);
-        let alternate = self.accounts.alternate_for(&self.session, &account).await;
+        let alternate = self.accounts.alternate_for(&self.session, &history.tried).await;
         match decide_rate_limit_action(&fault, now_ms, &policy, alternate.is_some()) {
             RateLimitDecision::WaitOut {
                 wait,
@@ -2221,7 +2434,7 @@ impl ConnectionInjection {
                 cause,
                 ..
             } => {
-                let hold = held.saturating_add(wait) <= policy.client_hold_limit;
+                let hold = history.held.saturating_add(wait) <= policy.client_hold_limit;
                 let reason = match cause {
                     WaitOutCause::WithinThreshold => "within_threshold",
                     WaitOutCause::NoPermittedAlternate => "no_permitted_alternate",
@@ -2233,7 +2446,7 @@ impl ConnectionInjection {
                 if !hold {
                     // The proxy cannot park the device's session (Q37): the
                     // provider's answer goes to the agent.
-                    return ReplayDecision::PassOn;
+                    return self.pass_on(status, headers, body, now_ms).await;
                 }
                 *self.holding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     Some(account);
@@ -2241,29 +2454,22 @@ impl ConnectionInjection {
             }
             RateLimitDecision::SwitchAccount { reason } => {
                 let Some(alternate) = alternate else {
-                    return ReplayDecision::PassOn;
+                    return self.pass_on(status, headers, body, now_ms).await;
                 };
-                let to = alternate.credential.account_name().to_string();
-                self.session.rebind(&to, SelectionReason::Switched);
-                self.accounts.sessions.record_affinity(agent, self.session.ah_session_id(), &to);
-                self.set_credential(alternate.credential);
-                let mut line = self.event(
-                    "account_switched",
-                    &to,
+                self.switch_to(
+                    alternate.credential,
+                    &account,
                     match reason {
                         ah_domain_types::AccountLineageReason::AuthFailure => "auth_failure",
                         _ => "rate_limit",
                     },
                 );
-                line.from_account = Some(account);
-                self.session.record_event(&line);
                 ReplayDecision::Replay {
                     after: std::time::Duration::ZERO,
                 }
             }
-            RateLimitDecision::FailClosed | RateLimitDecision::NotACredentialFault => {
-                ReplayDecision::PassOn
-            }
+            RateLimitDecision::FailClosed => self.pass_on(status, headers, body, now_ms).await,
+            RateLimitDecision::NotACredentialFault => ReplayDecision::PassOn,
         }
     }
 }
@@ -2368,6 +2574,7 @@ impl UpstreamRequestHooks for ConnectionInjection {
                     .to_string(),
             })?;
             let current = self.current_credential().await.map_err(|error| self.refusal(&error))?;
+            let current = self.skip_known_limited(current).await;
             // The listener checked the CONNECT / base-URL host already and
             // the tunnel is bound to it; this re-check keeps the rule local
             // to the credential (and covers a switched account).
@@ -2442,10 +2649,9 @@ impl UpstreamRequestHooks for ConnectionInjection {
         status: u16,
         headers: &'a [(String, String)],
         body: &'a [u8],
-        attempt: u32,
-        held: std::time::Duration,
+        history: &'a mut ReplayHistory,
     ) -> BoxFuture<'a, ReplayDecision> {
-        Box::pin(self.decide_replay(status, headers, body, attempt, held))
+        Box::pin(self.decide_replay(status, headers, body, history))
     }
 
     fn record_exchange(&self, capture: &MitmCapture) {
@@ -2453,10 +2659,170 @@ impl UpstreamRequestHooks for ConnectionInjection {
     }
 }
 
+/// Anthropic's aggregate unified-limit reset (Unix seconds). Claude Code
+/// reads it, with `anthropic-ratelimit-unified-representative-claim`, for the
+/// reset time it shows on a usage limit ("You've hit your limit · resets
+/// …"; `V4n` and `QIs` in its 2.1.300 bundle).
+/// <https://docs.anthropic.com/en/api/rate-limits#response-headers>
+const ANTHROPIC_UNIFIED_RESET: &str = "anthropic-ratelimit-unified-reset";
+
+/// The millisecond `Retry-After` the Anthropic and OpenAI SDKs read before
+/// `Retry-After` itself (`retryRequest` in the Anthropic TypeScript SDK).
+const RETRY_AFTER_MS: &str = "retry-after-ms";
+
+/// Decision Q94: the changes that make a passed-on `429` name `until_ms`
+/// (Unix ms, the earliest reset among the accounts a session may use) as its
+/// reset everywhere an agent reads one, instead of the reset of the account
+/// that answered last. Each is rewritten only where the answer carries it,
+/// so nothing a provider did not send is invented:
+///
+/// - `Retry-After` (RFC 9110 §10.2.3,
+///   <https://www.rfc-editor.org/rfc/rfc9110#section-10.2.3>), always set:
+///   the delay in whole seconds, rounded up and at least one, as a retry
+///   sooner than the reset would only be limited again; `retry-after-ms`
+///   too when present, since the SDKs prefer it;
+/// - [`ANTHROPIC_UNIFIED_RESET`], the reset Claude Code shows;
+/// - the `resets_at` (Unix seconds) and `resets_in_seconds` of OpenAI's
+///   `usage_limit_reached` error body; Codex shows `resets_at`
+///   (`codex-rs/codex-api/src/api_bridge.rs`, `UsageLimitReachedError`).
+///
+/// The per-window headers (`anthropic-ratelimit-unified-<window>-*`,
+/// `x-codex-*`) still describe the windows of the account that answered:
+/// they are that account's usage, not a promise of when a retry is served.
+fn earliest_reset_rewrite(
+    headers: &[(String, String)],
+    body: &[u8],
+    now_ms: u64,
+    until_ms: u64,
+) -> crate::mitm::PassOnRewrite {
+    use http::{HeaderName, HeaderValue};
+    let delay_ms = until_ms.saturating_sub(now_ms);
+    let delay_secs = delay_ms.div_ceil(1000).max(1);
+    let reset_secs = until_ms.div_ceil(1000);
+    let carries =
+        |name: &str| headers.iter().any(|(present, _)| present.eq_ignore_ascii_case(name));
+    let mut rewrite = crate::mitm::PassOnRewrite {
+        headers: vec![(http::header::RETRY_AFTER, HeaderValue::from(delay_secs))],
+        body: usage_limit_body_with_reset(body, reset_secs, delay_secs),
+    };
+    if carries(RETRY_AFTER_MS) {
+        rewrite.headers.push((
+            HeaderName::from_static(RETRY_AFTER_MS),
+            HeaderValue::from(delay_secs.saturating_mul(1000)),
+        ));
+    }
+    if carries(ANTHROPIC_UNIFIED_RESET) {
+        rewrite.headers.push((
+            HeaderName::from_static(ANTHROPIC_UNIFIED_RESET),
+            HeaderValue::from(reset_secs),
+        ));
+    }
+    rewrite
+}
+
+/// OpenAI's `usage_limit_reached` error `body` with its `resets_at` set to
+/// `reset_secs` and its `resets_in_seconds` to `delay_secs`, each only when
+/// present; `None` for any other body or when neither is present.
+fn usage_limit_body_with_reset(body: &[u8], reset_secs: u64, delay_secs: u64) -> Option<Vec<u8>> {
+    let mut document = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    {
+        let error = document.get_mut("error")?.as_object_mut()?;
+        if error.get("type").and_then(serde_json::Value::as_str) != Some("usage_limit_reached") {
+            return None;
+        }
+        let mut changed = false;
+        if error.contains_key("resets_at") {
+            error.insert("resets_at".into(), reset_secs.into());
+            changed = true;
+        }
+        if error.contains_key("resets_in_seconds") {
+            error.insert("resets_in_seconds".into(), delay_secs.into());
+            changed = true;
+        }
+        if !changed {
+            return None;
+        }
+    }
+    serde_json::to_vec(&document).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ah_credentials::provider_headers::CredentialInfo;
+
+    /// Decision Q94: the passed-on `429` names the earliest reset in the
+    /// `Retry-After` always, and in the Anthropic aggregate reset, the
+    /// SDKs' `retry-after-ms` and OpenAI's `usage_limit_reached` body only
+    /// where the answer carries them.
+    #[test]
+    fn the_last_429_names_the_earliest_reset_wherever_the_agent_reads_one() {
+        let now_ms = 1_000_000_000_500;
+        let until_ms = now_ms + 7_199_600; // 7199.6 s ahead
+        let value = |rewrite: &crate::mitm::PassOnRewrite, name: &str| {
+            rewrite
+                .headers
+                .iter()
+                .find(|(present, _)| present.as_str() == name)
+                .map(|(_, value)| value.to_str().expect("ascii").to_string())
+        };
+
+        let anthropic = earliest_reset_rewrite(
+            &headers(&[
+                ("Retry-After", "9000"),
+                ("anthropic-ratelimit-unified-reset", "1000000009500"),
+                ("anthropic-ratelimit-unified-status", "rejected"),
+            ]),
+            br#"{"type":"error","error":{"type":"rate_limit_error"}}"#,
+            now_ms,
+            until_ms,
+        );
+        assert_eq!(value(&anthropic, "retry-after").as_deref(), Some("7200"));
+        assert_eq!(
+            value(&anthropic, ANTHROPIC_UNIFIED_RESET),
+            Some(until_ms.div_ceil(1000).to_string())
+        );
+        assert_eq!(value(&anthropic, RETRY_AFTER_MS), None, "not invented");
+        assert_eq!(anthropic.body, None, "an Anthropic body names no reset");
+
+        let openai = earliest_reset_rewrite(
+            &headers(&[("retry-after-ms", "9000000")]),
+            br#"{"error":{"type":"usage_limit_reached","resets_at":1,"resets_in_seconds":9,"plan_type":"pro"}}"#,
+            now_ms,
+            until_ms,
+        );
+        assert_eq!(value(&openai, RETRY_AFTER_MS).as_deref(), Some("7200000"));
+        assert_eq!(value(&openai, ANTHROPIC_UNIFIED_RESET), None);
+        let body: serde_json::Value =
+            serde_json::from_slice(&openai.body.expect("rewritten body")).expect("json");
+        assert_eq!(body["error"]["resets_at"], until_ms.div_ceil(1000));
+        assert_eq!(body["error"]["resets_in_seconds"], 7_200);
+        assert_eq!(body["error"]["plan_type"], "pro", "the rest is kept");
+
+        let only_in = earliest_reset_rewrite(
+            &[],
+            br#"{"error":{"type":"usage_limit_reached","resets_in_seconds":9}}"#,
+            now_ms,
+            until_ms,
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&only_in.body.expect("rewritten body")).expect("json");
+        assert_eq!(body["error"]["resets_in_seconds"], 7_200);
+        assert!(body["error"].get("resets_at").is_none(), "not invented");
+
+        let other = earliest_reset_rewrite(
+            &[],
+            br#"{"error":{"type":"rate_limit_exceeded","resets_in_seconds":9}}"#,
+            now_ms,
+            now_ms,
+        );
+        assert_eq!(other.body, None, "only a usage limit's body is rewritten");
+        assert_eq!(
+            value(&other, "retry-after").as_deref(),
+            Some("1"),
+            "a reset already passed still asks for a second"
+        );
+    }
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()

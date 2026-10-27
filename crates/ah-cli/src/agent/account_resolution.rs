@@ -133,6 +133,11 @@ fn no_permitted_account(
 /// Refuse a local launch of a login the remote LLM proxy holds, or of a
 /// retired copy of one (`credential_held_by_llm_proxy`, decision Q25).
 pub fn refuse_held_account(account: &Account) -> Result<()> {
+    // An account listed from the vault whose secrets are all on other
+    // devices (a metadata entry, decision Q68) names its holders.
+    if let Some(refusal) = crate::credentials::vault_accounts::metadata_launch_refusal(account) {
+        anyhow::bail!("{refusal}");
+    }
     let Some(holder) = account.holder.as_ref() else {
         return Ok(());
     };
@@ -497,8 +502,9 @@ async fn has_launch_readable_credential_file(
     source: &str,
 ) -> bool {
     // A login the remote LLM proxy holds (or a retired copy of one) is never
-    // launched locally: the agent would refresh it too (decision Q25).
-    if account.holder.is_some() {
+    // launched locally: the agent would refresh it too (decision Q25); nor
+    // is an account whose secrets are all on other devices (Q68).
+    if account.holder.is_some() || account.is_metadata_entry() {
         warn!(
             "Skipping {} account '{}' for {:?}: held by the remote LLM proxy; launch through \
              the proxy instead",

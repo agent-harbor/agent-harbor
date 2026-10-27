@@ -544,6 +544,117 @@ async fn e2e_chatgpt_wham_usage_collector_produces_windows() {
     assert_eq!(fixture.calls_of(OPENAI_OAUTH_TOKEN_CALLS), 0);
 }
 
+/// AL27: the `wham/usage` collector reads the account's banked resets from
+/// the same one answer (no other call: the fixture counts one) as the
+/// banked-reset row, beside the limits, and **never sends Codex's Luna
+/// Reserve opt-in** (`x-openai-codex-luna-reserve`), not even when the
+/// credential's own headers carry it. A reshaped `rate_limit_reset_credits`
+/// drifts alone: the collection succeeds with the limits and names the
+/// member's drift for the breakage report.
+#[tokio::test]
+async fn e2e_al27_chatgpt_wham_usage_collector_reads_banked_resets_and_never_sends_the_reserve_header()
+ {
+    use ah_account_limits::api_collectors::CODEX_LUNA_RESERVE_HEADER;
+    use ah_account_limits::{RESET_CREDITS_SCOPE, RESET_CREDITS_UNIT};
+    use ah_cred_test_server::usage::chatgpt_usage_body_with_reset_credits;
+
+    let fixture = Fixture::start().await;
+    let collector = ChatgptWhamUsageCollector::with_base_url(&fixture.url);
+    let login = chatgpt_account(Some(NOW_MS + 3_600_000));
+    fixture.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Chatgpt,
+        UsageReply::json(chatgpt_usage_body_with_reset_credits(
+            serde_json::json!({"available_count": 3}),
+        )),
+    ));
+    let collected = collector.collect(&login, &ctx()).await.expect("a 200 collects");
+    assert_eq!(
+        fixture.calls_of("chatgpt"),
+        1,
+        "the count rides the one usage call"
+    );
+    assert_eq!(collected.windows.len(), 5, "{:?}", collected.windows);
+    let banked = collected
+        .windows
+        .iter()
+        .find(|window| {
+            window.values.window_kind == WindowKind::Credits
+                && window.values.scope == RESET_CREDITS_SCOPE
+        })
+        .expect("the banked-reset row");
+    assert_eq!(banked.values.limit_value, Some(3.0));
+    assert_eq!(banked.values.unit.as_deref(), Some(RESET_CREDITS_UNIT));
+    assert_eq!(banked.values.status, WindowStatus::Ok);
+    assert_eq!(banked.values.source, LimitSource::ProviderApi);
+    assert!(collected.member_drifts.is_empty());
+    let headers = fixture.headers_of(UsageFixture::Chatgpt);
+    assert_eq!(
+        header_value(&headers, CODEX_LUNA_RESERVE_HEADER),
+        None,
+        "the passive reader never opts in to Luna Reserve: {headers:?}"
+    );
+    assert_sends_only(
+        &headers,
+        CHATGPT_WHAM_USAGE_CLIENT_HEADERS,
+        &["chatgpt-account-id"],
+    );
+
+    // Even a credential whose headers carry the opt-in does not send it.
+    let mut carrying = chatgpt_account(Some(NOW_MS + 3_600_000));
+    carrying.headers = AccountHeaders::new([
+        (
+            "authorization".to_string(),
+            format!("Bearer {CHATGPT_TOKEN}"),
+        ),
+        (
+            "chatgpt-account-id".to_string(),
+            CHATGPT_ACCOUNT_ID.to_string(),
+        ),
+        ("X-OpenAI-Codex-Luna-Reserve".to_string(), "1".to_string()),
+    ]);
+    collector.collect(&carrying, &ctx()).await.expect("a 200 collects");
+    let headers = fixture.headers_of(UsageFixture::Chatgpt);
+    assert_eq!(
+        header_value(&headers, CODEX_LUNA_RESERVE_HEADER),
+        None,
+        "{headers:?}"
+    );
+    // Negative control: the other account-bound header still goes out.
+    assert_eq!(
+        header_value(&headers, "chatgpt-account-id"),
+        Some(Some(CHATGPT_ACCOUNT_ID.to_string()))
+    );
+
+    // A reshaped member drifts alone.
+    fixture.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Chatgpt,
+        UsageReply::json(chatgpt_usage_body_with_reset_credits(
+            serde_json::json!({"available_count": "three"}),
+        )),
+    ));
+    let collected = collector.collect(&login, &ctx()).await.expect("the limits still collect");
+    assert_eq!(collected.windows.len(), 4, "the limits, no banked row");
+    assert!(
+        collected
+            .windows
+            .iter()
+            .all(|window| window.values.scope != RESET_CREDITS_SCOPE)
+    );
+    assert_eq!(collected.member_drifts.len(), 1);
+    match &collected.member_drifts[0] {
+        CollectError::Drift { surface, detail } => {
+            assert_eq!(*surface, "openai_chatgpt.wham_usage");
+            assert_eq!(detail.variant, "v1");
+            assert_eq!(
+                detail.changed_fields[0].path().as_string(),
+                "rate_limit_reset_credits.available_count"
+            );
+        }
+        other => panic!("a drift, not {other:?}"),
+    }
+    assert!(!format!("{:?}", collected.member_drifts).contains("three"));
+}
+
 /// Against the fixture, `loadCodeAssist` resolves the project and the tier,
 /// then one `retrieveUserQuota` POST names that project; each bucket
 /// becomes an `other` window scoped `<modelId>/<tokenType>` with

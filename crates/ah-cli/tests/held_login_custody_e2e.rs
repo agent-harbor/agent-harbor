@@ -599,8 +599,12 @@ async fn a_device_login_moves_to_the_proxy_host_through_push_and_pull() {
         "and skips the handover",
     );
     log.check(
-        other.entry("work", AgentSoftware::Codex).await.is_none(),
-        "it gets nothing",
+        other
+            .entry("work", AgentSoftware::Codex)
+            .await
+            .is_none_or(|entry| entry.is_metadata_entry())
+            && !other.key_file("work", "codex").exists(),
+        "it gets no copy (it lists the account from the vault only)",
     );
 
     // The proxy host's pull takes custody; its verification refresh goes to
@@ -2126,17 +2130,40 @@ fn seal_for_every_device(host: &Host, account: &ah_credentials::Account, login: 
         .expect("seal a copy for every device")
 }
 
-/// The registry accounts of `host` as `name/agent` labels, sorted.
+/// The registry accounts of `host` that store a login on it, as `name/agent`
+/// labels, sorted. The metadata entries it lists from the vault (accounts
+/// whose secrets are on other devices, decision Q68 of
+/// `specs/Vault-Account-Registry.md`) hold no login and are left out.
 async fn account_labels(host: &Host) -> Vec<String> {
     let mut labels: Vec<String> = ah_credentials::storage::load_registry(&host.config())
         .await
         .expect("registry")
         .accounts
         .iter()
+        .filter(|account| !account.is_metadata_entry())
         .map(|account| format!("{}/{}", account.name, account.agent.cli_arg()))
         .collect();
     labels.sort();
     labels
+}
+
+/// The accounts of an `accounts.toml` without the tables of the vault's view
+/// (each account's `credentials` and `vault`, decision Q67 of
+/// `specs/Vault-Account-Registry.md`), which every sync recomputes: what the
+/// operator and custody wrote (a hand-written holder record read as the
+/// registry reads it, whatever its layout).
+fn without_vault_view(registry: &[u8]) -> Vec<ah_credentials::Account> {
+    let registry: ah_credentials::types::AccountRegistry =
+        toml::from_str(std::str::from_utf8(registry).expect("utf8")).expect("toml");
+    registry
+        .accounts
+        .into_iter()
+        .map(|mut account| {
+            account.credentials.clear();
+            account.vault = None;
+            account
+        })
+        .collect()
 }
 
 /// FC8, decisions Q59 and Q60, regression: the LLM proxy's own credential
@@ -2601,8 +2628,9 @@ async fn a_login_stored_before_the_store_was_marked_is_adopted_in_place() {
         "the relay is unchanged",
     );
     log.check(
-        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry")
-            == registry_before,
+        without_vault_view(
+            &std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry"),
+        ) == without_vault_view(&registry_before),
         "the registry is unchanged",
     );
     log.check(sim.grants().is_empty(), "nothing was refreshed");
@@ -2740,13 +2768,22 @@ async fn a_login_stored_before_the_store_was_marked_is_adopted_in_place() {
             format!("{label} is already held: {}", report["adoption"]),
         );
     }
+    // The holder's status objects record the refresh token the verification
+    // refresh obtained (decision Q87); custody and every other object stand.
+    let custody_objects = |contents: std::collections::BTreeMap<String, String>| {
+        contents
+            .into_iter()
+            .filter(|(id, _)| !id.starts_with("credstatus_"))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
     log.check(
-        relay_contents(&fleet) == relay_before,
+        custody_objects(relay_contents(&fleet)) == custody_objects(relay_before),
         "the relay holds the same objects (a push re-puts each at a new version)",
     );
     log.check(
-        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry")
-            == registry_before,
+        without_vault_view(
+            &std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry"),
+        ) == without_vault_view(&registry_before),
         "the registry is unchanged",
     );
     log.check(sim.grants().len() == grants_before, "no further refresh");
@@ -2932,8 +2969,9 @@ async fn adoption_refuses_when_another_copy_is_known_or_unconfirmed() {
         "the relay is unchanged",
     );
     log.check(
-        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry")
-            == registry_before,
+        without_vault_view(
+            &std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry"),
+        ) == without_vault_view(&registry_before),
         "no holder record was written",
     );
     let keys_after: Vec<Vec<u8>> = ["claimed", "pending", "shared", "unconfirmed"]
@@ -3067,7 +3105,8 @@ async fn hand_written_holder_records_are_reported_already_held_and_never_destroy
         format!("broken/codex is reported with its problem: {broken_outcome:?}"),
     );
     log.check(
-        std::fs::read(&registry_path).expect("registry") == registry_written,
+        without_vault_view(&std::fs::read(&registry_path).expect("registry"))
+            == without_vault_view(&registry_written),
         "the hand-written records are unchanged",
     );
     log.check(
@@ -3122,7 +3161,8 @@ async fn hand_written_holder_records_are_reported_already_held_and_never_destroy
         "the relay holds the same objects (a push re-puts each at a new version)",
     );
     log.check(
-        std::fs::read(&registry_path).expect("registry") == registry_written,
+        without_vault_view(&std::fs::read(&registry_path).expect("registry"))
+            == without_vault_view(&registry_written),
         "the records are unchanged",
     );
 }

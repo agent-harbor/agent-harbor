@@ -221,6 +221,7 @@ impl AccountLimitCollector for ScriptedFallback {
             facts: None,
             retry_after: None,
             variant: Some(read.variant),
+            member_drifts: Vec::new(),
         })
     }
 }
@@ -373,6 +374,7 @@ impl AccountLimitCollector for PageFallback {
             facts: None,
             retry_after: None,
             variant: Some(variant),
+            member_drifts: Vec::new(),
         })
     }
 }

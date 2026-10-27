@@ -1,7 +1,7 @@
 ---
 title: Database Migration Rules, the Flatten and Promotion Gates
 status: Draft
-last_updated: 2026-10-26
+last_updated: 2026-10-27
 ---
 
 # Database Migration Rules, the Flatten and Promotion Gates
@@ -60,8 +60,10 @@ Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ11, DBISO-AREQ8, DBISO-AREQ14.
 3. **Backward compatible within a lineage.** A migration that enters the
    freeze set may only add tables, add columns that are nullable or have a default,
    add indexes on new tables or non-unique indexes on existing ones, add views
-   and triggers that do not reject writes valid under the previous schema, and
-   insert seed rows. Anything else needs a flatten. The check is a statement
+   and triggers that do not reject writes valid under the previous schema,
+   insert seed rows, and backfill a column it adds: an `UPDATE` that sets only
+   columns added by the same migration (operator, 2026-10-26). Anything else
+   needs a flatten. The check is a statement
    allow-list over the normalized SQL; a trigger body containing `RAISE` is
    outside the list. The allow-list is necessary, not sufficient: a data
    rewrite expressed with allowed statements is caught by the
@@ -234,10 +236,14 @@ default and is neither `PRIMARY KEY` nor `UNIQUE`; `CREATE INDEX`, and
 existing view); `CREATE TRIGGER` whose body has no `RAISE` and, on
 PostgreSQL, whose function the added migrations create without `RAISE`;
 `CREATE FUNCTION` of a new function; and `INSERT` that rewrites no row (not
-`INSERT OR REPLACE` or `ON CONFLICT ... DO UPDATE`). An object the added
+`INSERT OR REPLACE` or `ON CONFLICT ... DO UPDATE`); and the backfill of
+rule 3, an `UPDATE` of an existing table whose `SET` assigns only columns
+that the same migration file adds to it with `ADD COLUMN` (an earlier
+release never reads or writes them). An object the added
 migrations create is new: every statement on it is accepted, including a
 rename (its new name stays new) and its drop, because no earlier release
-knows it. Everything else (`DROP`, `UPDATE` and `DELETE` of existing data,
+knows it. Everything else (`DROP`, `DELETE` of existing data, any other
+`UPDATE` of it,
 `ALTER TABLE` other than adding a column, `PRAGMA`, PostgreSQL `DO` blocks)
 is refused. A registered flatten's new genesis is exempt; the migrations
 after it are not.
@@ -530,6 +536,12 @@ retired genesis, at least one reset case.
    fixtures or import.** Hosted deployments get no corpus of their own
    (`pg_dump` sets), no rollback test of their own and no import from a
    renamed retired database; they are out of scope.
+4. **Resolved 2026-10-26 (operator, approved): the backfill carve-out of
+   rule 3.** A migration may backfill a column it adds: an `UPDATE` of an
+   existing table that sets only columns added by the same migration is
+   inside the allow-list. Every other `UPDATE` of existing data still needs a
+   flatten. DBISO-M10 relies on it; the range check implements it there
+   (until then it refuses such a backfill, the stricter side).
 
 ## Implementation
 

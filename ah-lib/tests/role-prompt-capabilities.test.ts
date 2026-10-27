@@ -18,8 +18,9 @@
  * with the absence of a pasted copy, so "someone inlined it again" fails too.
  *
  * It deliberately does NOT assert that the expansion works -- `ah-lib` has no
- * TypeScript loader for role prompts at all (`crates/ah-cli/src/role_prompt.rs`
- * is the single reader), so the expansion itself is pinned in that crate by
+ * TypeScript loader for role prompts at all
+ * (`crates/ah-prompt-assembly/src/includes.rs` is the single reader), so the
+ * expansion itself is pinned in that crate by
  * `test_an_include_marker_is_expanded_once_and_refuses_what_it_cannot_resolve`
  * and `test_every_working_role_prompt_states_the_in_session_capabilities`, and
  * end to end off the LLM API Proxy's capture by
@@ -91,7 +92,7 @@ describe('the session-capability fragment', () => {
   it('is carried by every working role prompt, at both tiers, as a marker and not a copy', () => {
     // The premise first: if `roles/` were empty or unreadable, every assertion
     // below would pass over an empty loop. Six is what the registry
-    // (`BUILT_IN_ROLES` in `crates/ah-cli/src/role_prompt.rs`) carries today;
+    // (`BUILT_IN_ROLES` in `crates/ah-prompt-assembly/src/role.rs`) carries today;
     // the bound is `>=` so adding a role is not a test edit, while deleting the
     // directory is caught.
     expect(roles.length).toBeGreaterThanOrEqual(6);

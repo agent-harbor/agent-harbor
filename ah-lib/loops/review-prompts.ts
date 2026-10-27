@@ -454,6 +454,15 @@ export interface ComposeReviewerPromptOptions {
  * and a prompt whose first line is `---` reads as a `--` flag to every agent
  * launcher that receives it positionally; `title:`/`status:` were never
  * instructions to the reviewer anyway.
+ *
+ * This is the reviewer's TASK turn, not its system prompt. The reviewer is
+ * spawned through the SDK with role `reviewer`, and the server's task executor
+ * assembles its system text — the base prompt, the `reviewer` role prompt and
+ * the prompt fragments of the session's enabled Extensions — through the one
+ * assembly function every launch path shares (`crates/ah-prompt-assembly`;
+ * `specs/Enabled-Practices.md` § "Prompt assembly"). Nothing here may repeat
+ * that text: it would put configuration-derived instructions into the
+ * per-review turn, where they defeat the reusable system prefix.
  */
 export function composeReviewerPrompt(options: ComposeReviewerPromptOptions): string {
   // The harness is loaded first, as the Rust caller did, so a missing harness is

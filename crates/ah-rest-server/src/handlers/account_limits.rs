@@ -70,7 +70,7 @@ use ah_rest_api_contract::{
     AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
     AccountLimitCollector, AccountLimitRefusedRequest, AccountLimitWindow,
     AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
-    AccountLimitsSort,
+    AccountLimitsSort, AccountResetCredits,
 };
 use axum::{
     Extension, Json,
@@ -113,6 +113,9 @@ struct AccountRows {
     windows: Vec<LatestWindowRow>,
     facts: Vec<CredentialFacts>,
     collectors: Vec<CollectorStateRow>,
+    /// The credentials minted in the account, from the registry's view of
+    /// the vault (decision Q90).
+    vault_credentials: Vec<ah_rest_api_contract::AccountVaultCredential>,
 }
 
 /// `(agent, name)` of an `<agent>:<name>` id with no registry entry.
@@ -139,6 +142,7 @@ async fn registry_accounts(
             "the credential account registry could not be loaded".to_string(),
         )
     })?;
+    let this_device = ah_credentials::held::this_host_device_id(config);
     for account in &registry.accounts {
         accounts.insert(
             ah_account_limits::account_id(account.agent, &account.name),
@@ -149,11 +153,34 @@ async fn registry_accounts(
                     account.agent,
                     ah_credentials::account_limits::registry_shape(account),
                 )),
+                vault_credentials: vault_credentials_of(config, account, this_device.as_deref()),
                 ..AccountRows::default()
             },
         );
     }
     Ok(accounts)
+}
+
+/// The credentials of `account` as `ah credentials list --json` shows them
+/// ([`ah_credentials::vault_account::credential_list_entries`]), in the
+/// REST shape. Never a secret: the entries carry labels, kinds, device ids
+/// and states only.
+fn vault_credentials_of(
+    config: &ah_credentials::CredentialsConfig,
+    account: &ah_credentials::Account,
+    this_device: Option<&str>,
+) -> Vec<ah_rest_api_contract::AccountVaultCredential> {
+    let legacy_key_present = ah_credentials::storage::credential_file_path(
+        config,
+        &account.name,
+        &account.agent,
+        account.encrypted,
+    )
+    .is_ok_and(|path| path.is_file());
+    ah_credentials::vault_account::credential_list_entries(account, this_device, legacy_key_present)
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(serde_json::to_value(entry).ok()?).ok())
+        .collect()
 }
 
 /// Every account of `org_id` (see [`read_accounts_from`]).
@@ -459,6 +486,11 @@ fn credential_summary(rows: &AccountRows) -> AccountCredentialSummary {
 fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLimits {
     let expected = rows.expected_interval_ms();
     let limit_provider = rows.limit_provider();
+    let windows: Vec<AccountLimitWindow> = rows
+        .windows
+        .iter()
+        .map(|row| window_view(&row.values, now_ms, expected))
+        .collect();
     AccountLimits {
         account_id: account_id.to_string(),
         agent: rows.agent.clone(),
@@ -467,11 +499,10 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
         plan_tier: rows.plan_tier(),
         signed_in: rows.signed_in().as_str().to_string(),
         availability: availability_view(&rows.availability(now_ms)),
-        windows: rows
-            .windows
-            .iter()
-            .map(|row| window_view(&row.values, now_ms, expected))
-            .collect(),
+        // Milestone AL27: the banked resets, by the contract's one rule over
+        // the windows as served.
+        reset_credits: AccountResetCredits::of(limit_provider.as_str(), &windows),
+        windows,
         credentials: rows.facts.iter().map(facts_view).collect(),
         collectors: rows.collectors.iter().map(collector_view).collect(),
         no_limit_source: !limit_provider.has_limit_source(),
@@ -480,6 +511,7 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
         refreshing: None,
         last_refresh: None,
         last_fallback: None,
+        vault_credentials: rows.vault_credentials.clone(),
     }
 }
 
@@ -1281,6 +1313,7 @@ mod tests {
             ],
             facts: vec![facts],
             collectors: Vec::new(),
+            vault_credentials: Vec::new(),
         };
         let before = facts_version(&stored);
         assert_eq!(stored.signed_in(), SignedInState::Invalid, "as stored");
