@@ -1,0 +1,74 @@
+#+TITLE: NEEDS-DECISION: a zero-login browser-session acquisition path for Codex is outside the campaign AUP as framed; the amendment is not drafted
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: codex-refresh @ b72b377f42
+  :area: `specs/Codex-OAuth-Refresh.md` § Scope and AUP Boundary; `specs/Browser-Session-Migration.md`
+  :END:
+
+* Request
+
+  The owner asked for a spec amendment that brings a "zero-login" acquisition path into scope.
+  During onboarding, AH would ride the user's already-authenticated chatgpt.com browser profile to
+  complete the Codex OAuth authorize or device approval automatically, then capture the resulting
+  token set into the vault. The stated goal is one login, ideally zero.
+
+* Why this is not drafted as an amendment
+
+  The campaign brief sets a hard AUP boundary, and this request crosses two of its exclusions as
+  they are written. An amendment that specified the mechanism in implementation detail would be
+  specifying those techniques, which the brief forbids.
+
+  1. *Automated submission to an auth endpoint.* Approving an OAuth grant or device code from a
+     script that operates the page is automated submission of an authorisation to an auth
+     endpoint. The exclusion covers "any automated submission of auth factors to a login form or
+     auth endpoint". Whether the approval counts as a factor or as a credential is not what
+     matters. The act is automated and it is the auth step.
+
+  2. *Credential extraction from a browser session.* Capturing tokens from a logged-in browser
+     profile is browser credential-store extraction. The existing `Browser-Session-Migration`
+     spec is exactly that class, which is why this campaign deferred it. The exclusion is not
+     narrowed by the fact that the user owns the account and the machine.
+
+  The distinction the owner draws, that no password is typed and no security UI is driven, does
+  not remove either exclusion. Both exclusions are about the act and the source, not about typing.
+
+* What the owner's points map to
+
+  1. *How it differs from the excluded classes.* It does not differ on the two counts above. It
+     differs only in that it types nothing. That is not enough to move it out of scope.
+  2. *Product or behind the M7 driver interface.* Either placement still runs the same act. The
+     M7 boundary keeps AH out of the driver, and a driver doing this is still the excluded class.
+  3. *AUP guardrails: operator-authorised, own machine, own accounts, explicit opt-in.* These are
+     necessary and do not make the act permitted. They are the terms under which the existing
+     exclusions would be revisited, and that revisit belongs to whoever owns the AUP, not to this
+     campaign's spec.
+  4. *Fallback to device-code.* This is already the M5 design. Device-code is the in-scope path
+     and needs one human approval.
+  5. *2FA setup automation.* Storing an operator-supplied seed is in scope (M6). Automating the
+     provider's security UI to create or read a factor is excluded. The seed capture an operator
+     does by hand is the in-scope limit.
+
+* What is in scope now, and what it costs
+
+  - Device-code reauth (M5): one operator approval in a browser per recovery.
+  - TOTP seed storage (M6): one manual copy of the seed at setup.
+  - Adoption of an existing login: if the operator has already run `codex login` on this machine,
+    `ah credentials import codex` reads the auth file the operator produced. This is the existing
+    import feature, not browser-store extraction. Whether it is in scope under the AUP is a
+    question for the AUP owner, and it is recorded here rather than assumed.
+
+  "Zero login" is not reachable inside this boundary. The lowest human cost in scope is one
+  approval, either at adoption or at recovery.
+
+* Decision requested
+
+  The AUP owner decides whether (a) the browser-session acquisition is excluded as written, which
+  is the current reading; or (b) the exclusion is narrowed, and by what written criteria. Until
+  that decision, this campaign does not draft the mechanism.
+
+* Repro
+
+  Not applicable: a decision request.
