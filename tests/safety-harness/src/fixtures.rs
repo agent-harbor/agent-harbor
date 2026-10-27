@@ -156,6 +156,65 @@ pub fn stand_in_config_all_layers(
         .require_bounded_cases()
 }
 
+/// Plant a directory that looks exactly like one a **killed** harness run
+/// left behind: the right parent, the right name shape, some content, and an
+/// owner marker written by the *production* writer
+/// ([`crate::stale::write_owner_marker_for_pid`]) naming an owner that
+/// cannot be running.
+///
+/// Returns the planted directory's canonical path. `parent` must be a
+/// directory the caller created — never the real `$HOME` and never the
+/// shared base directory, where a concurrent run's sweep would race it.
+///
+/// The marker comes from the production writer deliberately: a fixture that
+/// rendered its own could drift from the format the sweep accepts, and then
+/// the test would stop proving that the sweep removes what the harness
+/// actually leaves behind.
+#[cfg(target_os = "linux")]
+pub fn plant_stale_owned_dir(
+    parent: &Path,
+    kind: crate::stale::OwnedDirKind,
+    suffix: &str,
+) -> PathBuf {
+    let dir = plant_owned_dir_shell(parent, kind, suffix);
+    crate::stale::write_owner_marker_for_pid(
+        &dir,
+        kind,
+        crate::stale::pid_that_cannot_be_running(),
+    )
+    .expect("write the stale owner marker");
+    dir
+}
+
+/// Plant a **foreign** directory: the same parent and the same name shape as
+/// one of the harness's, with content and *no* owner marker.
+///
+/// This is the other half of every sweep test. The sweep must leave it
+/// completely alone, which is what makes the marker — rather than the name —
+/// the thing that authorises a removal.
+#[cfg(target_os = "linux")]
+pub fn plant_foreign_owned_dir(
+    parent: &Path,
+    kind: crate::stale::OwnedDirKind,
+    suffix: &str,
+) -> PathBuf {
+    plant_owned_dir_shell(parent, kind, suffix)
+}
+
+/// The directory and content both planters share, without any marker.
+#[cfg(target_os = "linux")]
+fn plant_owned_dir_shell(parent: &Path, kind: crate::stale::OwnedDirKind, suffix: &str) -> PathBuf {
+    let dir = parent.join(format!("{}{suffix}", kind.prefix()));
+    std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("plant {}: {e}", dir.display()));
+    std::fs::create_dir(dir.join("rw")).expect("plant content");
+    std::fs::write(
+        dir.join("rw/precious"),
+        b"content a wrong sweep would destroy",
+    )
+    .expect("plant content");
+    std::fs::canonicalize(&dir).expect("canonical planted directory")
+}
+
 /// A `PATH` tail that holds only stand-ins, for a configuration built by
 /// hand.
 pub fn stand_in_path_tail(scratch: &Path) -> OsString {
