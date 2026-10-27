@@ -297,6 +297,20 @@ pub struct CredentialSwitchingConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
     pub wait_out_session_limit_up_to: Option<WaitOutThreshold>,
+    /// How long `401`s to an account must keep coming before the remote LLM
+    /// proxy marks the account unhealthy and moves sessions off it (decision
+    /// Q95 of `specs/Remote-LLM-Proxy-Account-Selection.md` § Account
+    /// health). Same syntax as `wait-out-session-limit-up-to`; default
+    /// `"3m"`, clamped to 30 s - 1 h.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub auth_failure_persists_for: Option<WaitOutThreshold>,
+    /// The fewest `401`s, the first and the last at least
+    /// `auth-failure-persists-for` apart, that mark an account unhealthy
+    /// (decision Q95). Default 2; a smaller value counts as 2, so a single
+    /// `401` never marks an account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_failure_min_count: Option<u32>,
 }
 
 /// `[credentials.selection]`: the scored selection's tunables that an

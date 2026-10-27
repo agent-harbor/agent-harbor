@@ -10,6 +10,7 @@
 //! - Validation routines for account names and agent types
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
+pub mod account_health;
 pub mod account_limits;
 pub mod amp_login;
 pub mod cdp_enrollment;

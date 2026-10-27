@@ -12196,6 +12196,7 @@ dependencies = [
  "anthropic-ai-sdk",
  "anyhow",
  "async-openai",
+ "async-trait",
  "axum 0.8.9",
  "base64 0.22.1",
  "brotli 8.0.3",

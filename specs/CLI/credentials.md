@@ -760,6 +760,16 @@ OUTPUT
   overage window is never a limit: one the provider rejected reads "extra
   usage: not available" under OTHER and leaves AVAILABLE as it is.
 
+  Account health (decision Q95, Remote-LLM-Proxy-Account-Selection.md
+  § Account health): on a host that runs the remote LLM proxy, the proxy's
+  health file in this store (account-health.json) is read too. An account
+  the proxy marked unhealthy (provider 401s persisted past the window, or a
+  second channel confirmed them) reads "unhealthy (401)" under AVAILABLE,
+  whatever its windows say: no session is given it. A suspect one (a 401
+  whose episode has neither persisted nor lapsed) keeps its value with
+  "· 401 suspect" appended ("now · 401 suspect"). A lapsed or recovered
+  episode changes nothing in the table.
+
   CREDENTIAL is the coding agent's credential on the newest device: its kind,
   then the expiry that decides whether it still works, rounded down to one
   unit ("355d", "6h", "45m", "<1m"):
@@ -840,6 +850,26 @@ OUTPUT
         5h               72% ↺1h12m  (proxy, 3m ago)
         weekly           41% ↺3d4h  (proxy, 3m ago)
 
+  An account with a health record of the proxy (decision Q95) has a
+  "Health" block after "Available". Invented example:
+
+      Available          unhealthy (401)
+      Health             unhealthy since 2026-10-27 12:04 UTC
+        why              3 × 401 (authentication_error) over 3m10s, persisting past the 3m window
+        401s             3 from 2026-10-27 12:01 UTC to 2026-10-27 12:04 UTC (window 3m, at least 2)
+        second channel   unavailable via none at 2026-10-27 12:01 UTC: no account-page check is available on this proxy host
+
+  "since" is when it was marked (unhealthy), when its first 401 came
+  (suspect) or when it recovered (healthy). "why" names the rule that
+  decided: the 401s persisting past the window, "confirmed by the second
+  channel (account_page)", "marked unhealthy if 401s persist for 3m (at
+  least 2 of them)" while suspect, "recovered by a successful response" or
+  "by a successful verification", or "did not recur within 3m" for a
+  lapsed episode. The class in parentheses is the provider's error code,
+  never its message. "second channel" is the check's outcome (confirmed,
+  denied, unavailable), its method, its time and its detail, or "not
+  checked yet".
+
   The agent credential's expiries are the newest device's ("refresh token
   not stated" for OAuth with no stated refresh expiry); the soft session is
   the newest device's that holds one; the hard credentials are every factor
@@ -854,7 +884,15 @@ OUTPUT
   ({agent_credential {kind, label, device_id}, soft {present,
   expires_at_ms, device_id}, hard {factor_kinds, factor_count},
   plan_tier_source}), which is what the two badges render
-  (Account-Limits-Dashboard.md § REST API).
+  (Account-Limits-Dashboard.md § REST API). An account with a health record
+  of the proxy (decision Q95) also carries health: the record as the proxy
+  stored it ({account_id, state, first_failure_at_ms, last_failure_at_ms,
+  failures, failure_class, window_ms, min_failures, unhealthy_at_ms?,
+  cause? (persisted | second_channel_confirmed), second_channel? {outcome,
+  at_ms, method, detail?}, recovered? {cause, at_ms}}) with state as of now
+  and why, the human view's explanation. It is added by the command from
+  this host's store, not served by the daemon; --watch --json does not
+  carry it yet.
 
   --history prints one line per stored reading of the window, oldest first.
   Invented example:

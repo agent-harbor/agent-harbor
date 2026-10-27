@@ -1505,6 +1505,11 @@ allowed-accounts  = ["personal"]
 # reset time is more than N minutes away, switch to an alternate account allowed by
 # the session's governed repository set.
 wait-out-session-limit-up-to = "15m"
+# Remote LLM proxy host only (decision Q95): provider 401s must keep coming this
+# long, at least this many of them, before the account is marked unhealthy and
+# sessions move off it. A single 401 never marks an account.
+auth-failure-persists-for = "3m"
+auth-failure-min-count = 2
 
 [credentials.selection]
 # Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
@@ -1549,6 +1554,14 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   (`ah_cli::agent::wait_out::resolve_wait_out_threshold`); a malformed flag or variable
   fails the launch naming its origin. The resolved value reaches the LLM API proxy's
   automated credential switcher in `/prepare-session` (`RAR5`).
+- **`auth-failure-persists-for`** and **`auth-failure-min-count`**
+  (`[credentials.switching]`) are read by the remote LLM proxy host only, from the
+  configuration file given to `serve-remote --credentials-config`, like the cap and the
+  threshold above (decision Q95,
+  [Remote-LLM-Proxy-Account-Selection.md § Account health](Remote-LLM-Proxy-Account-Selection.md#account-health)).
+  The window takes the `wait-out-session-limit-up-to` syntax, default **3 minutes**,
+  clamped to 30 s - 1 h; the count defaults to **2**, and a smaller value counts as 2,
+  so one `401` alone never marks an account.
 - **Enforcement.** The policy above is enforced at session admission
   (`resolve_contract`), launch credential selection, `ah review`, ask-expert and the
   proxy session a launch prepares (provider check, static alternates, dynamic reload

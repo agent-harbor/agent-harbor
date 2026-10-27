@@ -619,6 +619,12 @@ impl RemoteProxyServer {
             sessions: capture_sessions.clone(),
             selection_turn: tokio::sync::Mutex::new(()),
         });
+        // Account health (decision Q95) is kept in the store's health file,
+        // restored here so an unhealthy mark survives a restart, and read by
+        // `ah credentials status` on this host.
+        if let Some(dir) = config.credentials.health_store() {
+            accounts.book.health().attach_store(dir);
+        }
         let generation = Generation::build(ca, &settings).map_err(RemoteProxyError::Tls)?;
         let listener = TcpListener::bind(config.listen_addr).await.map_err(|source| {
             RemoteProxyError::Bind {
@@ -663,6 +669,17 @@ impl RemoteProxyServer {
         reporter: Arc<dyn crate::account_limits::AccountLimitSink>,
     ) -> bool {
         self.shared.accounts.book.set_reporter(reporter)
+    }
+
+    /// Check accounts that answered a `401` through `check`
+    /// (Credential-Automation's account page; decision Q95, § The second
+    /// channel). Without one, the persistence rule alone marks an account
+    /// unhealthy. Set once; a second call is ignored and returns `false`.
+    pub fn set_second_channel_check(
+        &self,
+        check: Arc<dyn ah_credentials::account_health::SecondChannelCheck>,
+    ) -> bool {
+        self.shared.accounts.book.health().set_second_channel(check)
     }
 
     /// Hand every CA the listener serves to `sink`: the current one now, and

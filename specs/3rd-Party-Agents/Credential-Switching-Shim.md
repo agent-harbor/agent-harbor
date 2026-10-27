@@ -78,7 +78,11 @@ or one that leaves that root.
 ## Sequence
 
 For a pending request R of session S that has to move from account A to
-account B:
+account B (A is limited, or A is **unhealthy** under decision Q95: a
+provider `401` that persisted or that a second channel confirmed; a single
+`401` moves nothing and needs no shim order, the proxy detours that one
+request,
+[Remote-LLM-Proxy-Account-Selection.md § Account health](../Remote-LLM-Proxy-Account-Selection.md#account-health)):
 
 1. The coordinator selects B (the selection policy is unchanged), builds B's
    native login document in the agent's format, and sends `switch`.
