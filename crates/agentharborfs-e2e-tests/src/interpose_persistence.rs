@@ -497,6 +497,8 @@ fn store_rows(store: &Path) -> (i64, i64) {
 /// what is measured is the creation, and a shell under the shim would take
 /// minutes to make 20 000 files on a loaded host. The timing bound is loose
 /// (3x plus 100 ms) because the host is shared; the row counts are exact.
+/// Writing the tree takes over a minute on a loaded host, so nextest gives
+/// this test its own slow-timeout (`.config/nextest.toml`, which says why).
 #[test]
 fn interpose_persistent_store_snapshot_and_branch_creation_is_o1() {
     let _lock = guard();
