@@ -498,6 +498,11 @@ Payload capture must be policy-controlled. The event fusion layer needs enough
 semantic structure to correlate events, but raw prompts/responses may contain
 secrets or user data. Redaction and retention policy should be applied before
 writing long-lived AHR records.
+The opt-in full-traffic capture (`[monitoring] record-llm-traffic-in-ahr`,
+[Halt-Discovery.md § LLM traffic capture in AHR](Halt-Discovery.md#llm-traffic-capture-in-ahr))
+is such a record: its bodies are redacted by `ah_credentials::traffic_redaction`
+(which reuses the shielding detectors) in the proxy and again in the recorder,
+bounded per session, and refused for third-party grants.
 
 ### Preflight token-budget gate and exactly-once egress accounting
 

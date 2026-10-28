@@ -2303,6 +2303,10 @@ pub struct LlmApiProxy {
     overload_policy: crate::overload::OverloadPolicy,
     /// Decision Q95: when provider `401`s move a session to another account.
     account_health: Arc<LocalAccountHealth>,
+    /// The session's full LLM traffic capture for its AHR file (HD-AREQ5),
+    /// installed by the launcher when `--record-llm-traffic-in-ahr` resolved
+    /// for a trusted session ([`Self::set_llm_traffic_capture`]).
+    llm_traffic: Option<Arc<crate::traffic_capture::LlmTrafficCapture>>,
 }
 
 impl LlmApiProxy {
@@ -2373,7 +2377,22 @@ impl LlmApiProxy {
             note_injectors: Arc::new(RwLock::new(HashMap::new())),
             overload_policy,
             account_health: Arc::default(),
+            llm_traffic: None,
         })
+    }
+
+    /// Capture this proxy's full LLM traffic into `capture` (HD-AREQ5,
+    /// `specs/Halt-Discovery.md` § "LLM traffic capture in AHR").
+    pub fn set_llm_traffic_capture(
+        &mut self,
+        capture: Arc<crate::traffic_capture::LlmTrafficCapture>,
+    ) {
+        self.llm_traffic = Some(capture);
+    }
+
+    /// The LLM traffic capture, when this proxy has one.
+    pub fn llm_traffic_capture(&self) -> Option<&Arc<crate::traffic_capture::LlmTrafficCapture>> {
+        self.llm_traffic.as_ref()
     }
 
     /// Check if scenario mode is enabled

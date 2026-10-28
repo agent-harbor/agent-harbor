@@ -986,6 +986,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
         SessionEvent::PriorityChanged(_) => "priority_changed",
+        SessionEvent::LlmTraffic(_) => "llm_traffic",
+        SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
     }
 }
 
@@ -7797,6 +7799,7 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::ToolResult(_))
                             | Ok(ExpectedEventRequest::QuestionAsked(_))
                             | Ok(ExpectedEventRequest::RateLimitAbsorbed(_))
+                            | Ok(ExpectedEventRequest::LlmTraffic(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are

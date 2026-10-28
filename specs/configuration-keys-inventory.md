@@ -458,6 +458,28 @@ stricter):
 
 **Subsystem Config Type**: `ScreenActivityConfig`
 
+### 6e. LLM Traffic Capture in AHR (ah-config-types, llm-api-proxy, ah-cli, ah-tui crates)
+
+**Primary Crate**: `ah-config-types` (`MonitoringConfig`, `AhrTrafficCapture::resolve`);
+read through the policy floor by `ah-cli`'s capture launcher, enforced by `llm-api-proxy`
+(`traffic_capture`), written by the recorder (`ah agent record`)
+
+Configuration keys (under `[monitoring]`; both security-critical):
+
+- `monitoring.record-llm-traffic-in-ahr` (boolean, default `false`) - Keep every request and
+  response the agent exchanges through the LLM proxy, redacted, in the session's AHR file,
+  linked to its `LlmRequest` events. Only a trusted scope can turn it on; refused under a
+  third-party grant with `ahr_raw_body_capture_forbidden`
+  - **CLI** (proxy): `--record-llm-traffic-in-ahr`
+  - **Sources**: Halt-Discovery.md §"LLM traffic capture in AHR", Configuration.md
+    §"`[monitoring]` Section"
+- `monitoring.llm-traffic-max-bytes` (byte size, default `"2GiB"`) - Per-session cap on the
+  capture; reaching it stops the capture and records an `LlmTrafficCapReached` notice
+  - **CLI** (proxy): `--llm-traffic-max-bytes`
+  - **Sources**: Halt-Discovery.md §"LLM traffic capture in AHR"
+
+**Subsystem Config Type**: `MonitoringConfig`
+
 ### Fleet Configuration
 
 - `[[fleet]]` entries with name and member arrays

@@ -697,6 +697,25 @@ security_critical_keys! {
         // absent floor: raw body capture is off by default.
         AbsentFloor::SafeValueIsTheDefault,
         GrantFloor::PinBool { required: false, refusal: FloorRefusalKind::ThirdPartyPlaintextArtifactsForbidden };
+    /// The full LLM traffic in the session's AHR file (`specs/Halt-Discovery.md`
+    /// § "LLM traffic capture in AHR"). The same complete payloads as
+    /// `record-llm-bodies`, so the same lattice and the same grant pin.
+    MonitoringRecordLlmTrafficInAhr => "monitoring.record-llm-traffic-in-ahr",
+        Monotonicity::BoolSafe(false),
+        // absent floor: the AHR traffic capture is off by default.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::PinBool { required: false, refusal: FloorRefusalKind::ThirdPartyPlaintextArtifactsForbidden };
+    /// The per-session cap on that capture. A byte size, which the floor's value
+    /// domain renders as text, so it is unordered: reported by
+    /// `--explain-security`, never clamped. Raising it widens nothing a
+    /// lower-trust scope could not already reach, because only a trusted scope
+    /// can turn the capture on (`record-llm-traffic-in-ahr` is `BoolSafe(false)`
+    /// with the safe value as its default).
+    MonitoringLlmTrafficMaxBytes => "monitoring.llm-traffic-max-bytes",
+        Monotonicity::Unordered,
+        // absent floor: the default (2 GiB) is not the smallest size.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// The session trust class — "third-party mode" in the deliverable's list.
     SessionTrustClass => "session.trust-class",
         Monotonicity::Ladder(&[
@@ -2447,8 +2466,9 @@ mod tests {
         // Independently counted from the declaration: 10 sandbox keys
         // (mode, profile, allow-network, debug, containers, vm, allow-kvm,
         // rw-paths, overlay-paths, blacklist-paths), 3 secret-shielding
-        // (mode, patterns, secrets), 3 monitoring (profile, plaintext-artifacts,
-        // record-llm-bodies), 1 session trust class, 2 branch hooks, 3 extensions
+        // (mode, patterns, secrets), 5 monitoring (profile, plaintext-artifacts,
+        // record-llm-bodies, record-llm-traffic-in-ahr, llm-traffic-max-bytes —
+        // the last two Halt Discovery H2), 1 session trust class, 2 branch hooks, 3 extensions
         // (default, trust.unsigned, trust.require-signature), 1 network, 3
         // credentials (storage, broker-isolation, native-projection — TPWI M18),
         // 1 agent-session-user, 5 repo.llm-policy (allowed-providers,
@@ -2465,10 +2485,10 @@ mod tests {
         // AL25) and 3 screen-activity capture keys (paused,
         // exclusions.deny-apps, exclusions.deny-urls — SDS15).
         assert_eq!(
-            10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3,
-            61
+            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3,
+            63
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 61);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 63);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2890,6 +2910,14 @@ mod tests {
                 K::MonitoringRecordLlmBodies,
                 AbsentFloor::SafeValueIsTheDefault,
             ),
+            (
+                K::MonitoringRecordLlmTrafficInAhr,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::MonitoringLlmTrafficMaxBytes,
+                AbsentFloor::LowerScopeStands,
+            ),
             (K::SessionTrustClass, AbsentFloor::LowerScopeStands),
             (K::BranchPreCreate, AbsentFloor::LowerScopeStands),
             (K::BranchPostCreate, AbsentFloor::LowerScopeStands),
@@ -3043,6 +3071,7 @@ mod tests {
                 "sandbox.overlay-paths",
                 "monitoring.plaintext-artifacts",
                 "monitoring.record-llm-bodies",
+                "monitoring.record-llm-traffic-in-ahr",
                 "network.allow-dynamic-domains",
                 "data-sources.*.agent-access",
                 "data-sources.*.masking",

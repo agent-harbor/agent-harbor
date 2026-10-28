@@ -222,6 +222,7 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
             cache_write_1h_tokens: 0,
             cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
             remote_compaction: b"compaction_trigger".to_vec(),
+            exchange_id: b"x-1".to_vec(),
         },
     );
 
@@ -253,6 +254,53 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
     assert_eq!(
         decoded.cache_observation_json.as_slice(),
         br#"{"schemaVersion":1}"#
+    );
+    assert_eq!(decoded.exchange_id.as_slice(), b"x-1");
+}
+
+/// HD-AREQ5: the proxy's LLM traffic notification decodes field for field in
+/// the recorder's mirror (`ah_core::expected_events_client::LlmTrafficData`),
+/// so a chunk, its cap and its exchange size reach the recorder intact.
+#[test]
+fn proxy_llm_traffic_notification_decodes_with_core_client_wire_shape() {
+    use ssz::{Decode, Encode};
+
+    let proxy_event = llm_api_proxy::notification_socket::ExpectedEventRequest::LlmTraffic(
+        llm_api_proxy::notification_socket::LlmTrafficData {
+            session_id: b"sess-1".to_vec(),
+            exchange_id: b"x-1".to_vec(),
+            kind: llm_api_proxy::notification_socket::llm_traffic_kinds::RESPONSE,
+            chunk_index: 2,
+            chunk_count: 3,
+            head_json: br#"{"transport":"http"}"#.to_vec(),
+            body: b"data: {}\n\n".to_vec(),
+            captured_bytes: 11,
+            max_bytes: 4096,
+            exchange_bytes: 1234,
+            received_at_ns: 1_706_400_000_000_000_000,
+        },
+    );
+    let wire = proxy_event.as_ssz_bytes();
+    let decoded = ah_core::expected_events_client::ExpectedEventRequest::from_ssz_bytes(&wire)
+        .expect("ah-core client must decode proxy LlmTraffic notifications");
+    let ah_core::expected_events_client::ExpectedEventRequest::LlmTraffic(decoded) = decoded else {
+        panic!("expected LlmTraffic");
+    };
+    assert_eq!(
+        decoded,
+        ah_core::expected_events_client::LlmTrafficData {
+            session_id: b"sess-1".to_vec(),
+            exchange_id: b"x-1".to_vec(),
+            kind: ah_core::expected_events_client::llm_traffic_kinds::RESPONSE,
+            chunk_index: 2,
+            chunk_count: 3,
+            head_json: br#"{"transport":"http"}"#.to_vec(),
+            body: b"data: {}\n\n".to_vec(),
+            captured_bytes: 11,
+            max_bytes: 4096,
+            exchange_bytes: 1234,
+            received_at_ns: 1_706_400_000_000_000_000,
+        }
     );
 }
 

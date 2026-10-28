@@ -383,6 +383,14 @@ impl ClampedConsumerKeys {
         self.boolean_verdict(SecurityCriticalKey::CredentialsNativeProjection)
     }
 
+    /// The floor's verdict on `monitoring.record-llm-traffic-in-ahr` (HD-AREQ5): the
+    /// session's full LLM traffic in its AHR file. `NoOpinion` is the key's default
+    /// (off); a repository scope cannot turn it on by itself, and a third-party grant
+    /// makes a request for it `Refused`.
+    pub fn llm_traffic_capture(&self) -> FloorVerdict {
+        self.boolean_verdict(SecurityCriticalKey::MonitoringRecordLlmTrafficInAhr)
+    }
+
     /// The five sandbox keys the lattice clamps, substituted into `config`.
     ///
     /// **M17 residual 1.** The sweep is over an explicit list because these five are

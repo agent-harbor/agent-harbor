@@ -1232,6 +1232,8 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
         SessionEvent::PriorityChanged(_) => "priority_changed",
+        SessionEvent::LlmTraffic(_) => "llm_traffic",
+        SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
     }
 }
 
@@ -1390,6 +1392,17 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::PriorityChanged(event) => {
             format!("Priority changed: {} -> {}", event.from, event.to)
         }
+        SessionEvent::LlmTraffic(event) => format!(
+            "LLM traffic: {} {} chunk {}/{}",
+            String::from_utf8_lossy(&event.exchange_id),
+            String::from_utf8_lossy(&event.part),
+            event.chunk_index + 1,
+            event.chunk_count
+        ),
+        SessionEvent::LlmTrafficCapReached(event) => format!(
+            "LLM traffic capture stopped at its cap ({} of {} bytes)",
+            event.captured_bytes, event.max_bytes
+        ),
     }
 }
 

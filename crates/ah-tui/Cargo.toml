@@ -27,7 +27,12 @@ ah-command-trace-proto = { workspace = true }
 # it to the command-trace bridge the shim asks before a destructive exec
 # (`src/session_safety.rs`).
 ah-command-trace-server = { workspace = true }
+# HD-AREQ5: the recorder refuses captured LLM traffic in a third-party-grant
+# session and redacts it again before writing it to the AHR file
+# (`src/record.rs`, `RecorderLlmTrafficPolicy`).
+ah-config-types = { workspace = true }
 ah-core = { workspace = true }
+ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-egress-broker = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
