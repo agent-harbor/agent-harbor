@@ -27,13 +27,18 @@ use ah_fleetctl::{Cli as FleetctlCli, Commands as FleetctlCommands, ExecArgs as 
 use std::path::PathBuf;
 use std::process::Command;
 
-// Helper function for locating workspace binaries.
-// Uses the deprecated `cargo_bin` function because the `cargo_bin!` macro
-// only works for binaries defined in the current crate. Since we need to
-// locate `ah-fleetctl` from a different crate, we must use the function.
-#[allow(deprecated)]
+#[path = "common/workspace_bin.rs"]
+mod workspace_bin;
+
+/// The binary `name`: `ah` is this package's own (Cargo sets
+/// `CARGO_BIN_EXE_ah`); the standalone daemons and `ah-fleetctl` belong to
+/// sibling packages of the same name and are located, or built, by
+/// [`workspace_bin::workspace_bin`].
 fn bin(name: &str) -> std::path::PathBuf {
-    assert_cmd::cargo::cargo_bin(name)
+    match name {
+        "ah" => std::path::PathBuf::from(env!("CARGO_BIN_EXE_ah")),
+        other => workspace_bin::workspace_bin(other, other),
+    }
 }
 
 // =============================================================================

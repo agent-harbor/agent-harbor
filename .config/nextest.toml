@@ -143,6 +143,25 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 filter = 'binary(exec_check) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered)'
 setup = 'build-cmdtrace-shim'
 
+# ── standalone CLI binaries (ah-cli parity tests) ────────────────────────
+# `ah-cli`'s parity tests run `ah-fleetctl`, `ah-followerd` and
+# `ah-access-pointd` next to `ah` and compare their help. Those binaries
+# belong to sibling packages, so `cargo nextest run -p ah-cli` neither builds
+# them nor sets their `CARGO_BIN_EXE_*`. Built here, once per run, in the
+# setup phase and outside the per-test timeout, and only when one of these
+# binaries is selected; the script exports each path as
+# `CARGO_BIN_EXE_<name>` (`-` spelled `_`, as nextest's environment file
+# requires), which the tests' locator
+# (`crates/ah-cli/tests/common/workspace_bin.rs`) prefers over its own
+# fallback build. Same rationale as `build-sbx-helper` above.
+[scripts.setup.build-standalone-cli-binaries]
+command = ['bash', 'scripts/build-standalone-cli-binaries-for-tests.sh']
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+filter = 'package(=ah-cli) & (binary(=standalone_binary_parity_test) | binary(=agent_followers_parity_test) | binary(=agent_enroll_parity_test))'
+setup = 'build-standalone-cli-binaries'
+
 [profile.default]
 fail-fast = false
 
