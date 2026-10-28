@@ -4283,7 +4283,7 @@ Spec amendments (section: what it now says; why):
 
 ** FSA6: Bulk and incremental import from a host
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA4
 :complexity: medium
 :END:
