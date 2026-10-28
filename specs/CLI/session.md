@@ -1115,7 +1115,12 @@ prints the turns of the session around the turns that match QUERY, from the
 server's session index (`GET /api/v1/sessions/{id}/excerpt`,
 [Fleet-Session-Archive.md](../Fleet-Session-Archive.md) §4), `--context`
 turns (default 2) on each side of each match; `--json` prints the excerpt
-as the server answered it. If no prompt input is
+as the server answered it. On this machine's daemon the excerpt is a data
+endpoint of the `session-history` source, so without `--api-key` or
+`--bearer-token` the command presents the same data credential as `ah search
+--sessions` (a session's capability token, else a GUI token minted over the
+control socket for the run); the daemon charges it as one transcript read,
+masks credentials in the turns and audits it. If no prompt input is
 supplied at all, `prompt` reads stdin and posts to
 `POST /api/v1/sessions/{id}/prompt`.
 

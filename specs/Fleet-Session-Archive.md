@@ -816,6 +816,30 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
   each turn names its kind, the matched turn is shortened around the match.
   A session route, so the session team scope applies, and it first brings the
   session's entry up to date.
+- **Access on a single-user server.** Both routes serve the
+  `session-history` source, the full text of every recorded session, which
+  before FSA5 a client read through
+  `/api/v1/chat-history/sessions?kind=coding`. On a single-user server they
+  are therefore data endpoints of that source
+  ([Sensitive-Data-Sources.md § "Daemon authentication as implemented (SDS5)"](Sensitive-Data-Sources.md#daemon-authentication-as-implemented-sds5)),
+  registered for `GET` and `HEAD` on exactly these two paths: they refuse
+  the loopback daemon's unauthenticated tenant-zero path
+  (`401 data-auth-required`) and accept a session capability token that lists
+  `session-history`, a UI credential, or a REST credential when REST
+  authentication is configured. Every read is charged to the principal's
+  read budget, masked and audited
+  ([§ "Step-up, budgets, masking and audit as implemented (SDS6)"](Sensitive-Data-Sources.md#step-up-budgets-masking-and-audit-as-implemented-sds6)):
+  a search as one snippet per hit, an excerpt as one transcript, since
+  repeated excerpts with different `around` text would otherwise read a
+  whole session outside the transcript budget. Masking covers a hit's
+  title, snippet, working directory, native path and pull-request URLs,
+  and an excerpt's title and every turn's text. The session's other routes
+  (`/events`, `/conversation`, `/recording`, …) are not data endpoints and
+  keep the tenant-zero path. A multi-tenant server keeps its tenant
+  authentication and scoping above (as on every data endpoint there, the
+  local daemon's session and UI tokens are refused) and neither charges,
+  masks nor audits these reads: its one REST-credential principal is shared
+  by every tenant, so a budget would let one tenant exhaust another's.
 - **CLI.** `ah search --sessions <query>` (options `--server <name|url>`,
   `--agent`, `--limit`, `--format text|table|json`) asks one server (the one
   `--server` names, else this machine's daemon) and prints a table, one row
@@ -823,7 +847,13 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
   update time, title) followed by where it matched and the snippet, or the
   response as JSON. `ah session show <id> --around <query>` (option
   `--context <n>`) prints the excerpt, as JSON with `--json`. `ah search`
-  without `--sessions` searches documentation as before.
+  without `--sessions` searches documentation as before. Against this
+  machine's daemon, with no `--api-key` or `--bearer-token`, both commands
+  present a data credential the way `ah history` does: inside a session the
+  session's capability token on the daemon's session listener, otherwise a
+  connection-bound GUI token minted over the daemon's control socket, which
+  the daemon revokes when the command exits. A remote server, or an explicit
+  REST credential, is asked with that credential.
 
 ## 5. Resume
 
@@ -1480,7 +1510,13 @@ names what does not exist yet and the milestone that builds it.
   `search_sessions` and `session_excerpt` in `crates/ah-rest-client`. The CLI:
   `ah search --sessions` (`SearchArgs` in `crates/ah-cli/src/search.rs`) and
   `ah session show --around` (`SessionShowArgs` in `session_cmd.rs`), both
-  printing through `crates/ah-cli/src/session_search_cmd.rs`. The server's key
+  printing through `crates/ah-cli/src/session_search_cmd.rs`, which reaches
+  the local daemon through `HistoryClient`
+  (`crates/ah-cli/src/history_cmd/client.rs`). The two routes are classified
+  as `session-history` data endpoints by `is_session_search_route` in
+  `crates/ah-rest-server/src/data_auth.rs`, and charged, masked and audited
+  by `begin_session_history_read`, `mask_hit` and `mask_excerpt` in
+  `handlers/session_search.rs`. The server's key
   source is `AppState::chat_history_keys`; the `events.ahr` readers are in
   `crates/ah-rest-server/src/ahr_events.rs`. _Not there:_ the federated
   fan-out to executors (Federated-Session-Search.md §3.3 item 2) and the

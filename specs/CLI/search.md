@@ -41,7 +41,14 @@ request ahead of sessions that only listed it. The table has one row per hit
 and the snippet; `--format json` prints the server's response, with
 `origin_server` naming the server asked. `--server` takes the
 authentication flags every REST command takes (`--api-key`,
-`--bearer-token`, `--team`, `--remote-server`). `--server all|none`,
+`--bearer-token`, `--team`, `--remote-server`). On this machine's daemon the
+search is a data endpoint of the `session-history` source
+([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § "Daemon
+authentication as implemented (SDS5)"), so without those flags the command
+presents a data credential the way `ah history` does: inside a session the
+session's capability token, otherwise a GUI token minted over the daemon's
+control socket for the run. The daemon charges the read to the caller's read
+budget, masks credentials in titles and snippets and audits it. `--server all|none`,
 `--executor` and `--include-native` need the federated fan-out and are
 planned ([Federated-Session-Search.md](../Federated-Session-Search.md) §8.1).
 

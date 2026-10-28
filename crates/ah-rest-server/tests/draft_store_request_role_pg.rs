@@ -4329,6 +4329,10 @@ async fn hosted_session_index_is_tenant_scoped_under_the_request_role() {
                 Extension(tenant(&org)),
                 Extension(TeamContext::new(tenant(&org), None)),
                 State(state),
+                // What the data-auth layer inserts on a multi-tenant server.
+                Some(Extension(
+                    ah_rest_server::data_auth::DataPrincipal::RestCredential,
+                )),
                 HeaderMap::new(),
                 Query(SessionSearchParams {
                     q: Some(query.to_string()),

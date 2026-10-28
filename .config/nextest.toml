@@ -2025,6 +2025,14 @@ package(ah-cli) & binary(/^(daemon_lifecycle|daemon_discovery|daemon_recording|d
 test-group = 'daemon-spawn-heavy'
 slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
 
+# Fleet-Session-Archive FSA5: the one session-search case that runs `ah`
+# against a real daemon it starts (the rest of the binary drives in-process
+# servers), so it shares the daemon-spawn cap and timeout above.
+[[profile.default.overrides]]
+filter = 'package(=ah-cli) & binary(=session_search_server) & test(=the_cli_reads_the_local_daemons_session_search_with_a_ui_token)'
+test-group = 'daemon-spawn-heavy'
+slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
+
 # Override for matrix, native TUI, and real-agent tests - these need longer timeouts.
 # Real agent tests run 4 agents sequentially (~5-10s each) plus 5s shutdown_timeout.
 # Native TUI tests spawn an LLM API Proxy and an agent process, then wait for session

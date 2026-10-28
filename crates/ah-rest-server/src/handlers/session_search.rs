@@ -23,6 +23,17 @@
 //! caller may address (its tenant and, on a team-scoped server, its team), so
 //! no tenant finds another tenant's sessions.
 //!
+//! On a single-user server both routes are data endpoints of the
+//! `session-history` source (`crate::data_auth::data_endpoint_sources`,
+//! `specs/Sensitive-Data-Sources.md` § "Daemon authentication as implemented
+//! (SDS5)"): the data-auth layer admits only a session capability token that
+//! lists the source, a UI credential or a validated REST credential, and
+//! every read is charged to the principal's read budget, masked and audited
+//! here (`crate::data_access`, SDS6), as the chat-history reads are. A
+//! multi-tenant server keeps its tenant authentication and scoping, with no
+//! per-principal budget, masking or audit, since its `RestCredential`
+//! principal is shared by every tenant.
+//!
 //! Executors are not asked yet: the federated fan-out of §3.3 item 2 is
 //! planned, and a streamed search reports the server as its only node.
 
@@ -46,7 +57,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::config::DeploymentMode;
+use crate::data_access::{ContentRead, ReadKind, ReadRequest, budget::Charge, masking};
+use crate::data_auth::{DataPrincipal, SESSION_SEARCH_PATH, data_endpoint_sources};
 use crate::error::{ServerError, ServerResult};
+use crate::handlers::chat_history::response_bytes;
 use crate::session_index::{self, CATCH_UP_BUDGET, indexes_rowless_recordings};
 use crate::state::AppState;
 
@@ -96,11 +111,83 @@ fn validated_query(raw: Option<&str>, name: &str) -> ServerResult<String> {
     Ok(query.to_string())
 }
 
+/// Begin the SDS6 content read of a session search route on a single-user
+/// server: the principal's budget is checked (and a human's step-up policy
+/// applied) before any content is read, as for the chat-history reads.
+/// `None` on a multi-tenant server, which authenticates and scopes by tenant
+/// and has no per-principal read budget (module docs).
+///
+/// # Errors
+///
+/// What [`crate::data_access::DataAccess::begin_read`] refuses: no data
+/// principal (`401`), a needed step-up or an exhausted budget.
+async fn begin_session_history_read<'a>(
+    state: &'a AppState,
+    org_id: &str,
+    principal: Option<&DataPrincipal>,
+    kind: ReadKind,
+    resource: &str,
+) -> ServerResult<Option<ContentRead<'a>>> {
+    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
+        return Ok(None);
+    }
+    let sources =
+        data_endpoint_sources(&axum::http::Method::GET, SESSION_SEARCH_PATH).unwrap_or_default();
+    state
+        .data_access
+        .begin_read(
+            &state.db,
+            org_id,
+            principal,
+            ReadRequest {
+                sources,
+                kind,
+                resource,
+                search: true,
+            },
+        )
+        .await
+        .map(Some)
+}
+
+/// Mask the content fields of a search hit: the title, the snippet and the
+/// paths and URLs, any of which can carry a credential.
+fn mask_hit(hit: &mut SessionSearchHit, masked: &mut usize) {
+    match hit {
+        SessionSearchHit::AgentHarbor(hit) => {
+            masking::mask_in_place(&mut hit.title, masked);
+            masking::mask_in_place(&mut hit.matched_snippet, masked);
+            masking::mask_option_in_place(&mut hit.native_file_path, masked);
+            masking::mask_option_in_place(&mut hit.working_directory, masked);
+            for url in &mut hit.pull_requests {
+                masking::mask_in_place(url, masked);
+            }
+        }
+        SessionSearchHit::AgentNative(hit) => {
+            masking::mask_in_place(&mut hit.title, masked);
+            masking::mask_in_place(&mut hit.matched_snippet, masked);
+            masking::mask_in_place(&mut hit.native_file_path, masked);
+            masking::mask_option_in_place(&mut hit.working_directory, masked);
+        }
+    }
+}
+
+/// Mask every turn's text and the title of an excerpt.
+fn mask_excerpt(excerpt: &mut SessionExcerptResponse, masked: &mut usize) {
+    masking::mask_in_place(&mut excerpt.title, masked);
+    for window in &mut excerpt.windows {
+        for turn in &mut window.turns {
+            masking::mask_in_place(&mut turn.text, masked);
+        }
+    }
+}
+
 /// `GET /api/v1/search/sessions`.
 pub async fn search_sessions(
     Extension(tenant): Extension<TenantContext>,
     Extension(team): Extension<TeamContext>,
     State(state): State<AppState>,
+    principal: Option<Extension<DataPrincipal>>,
     headers: HeaderMap,
     Query(params): Query<SessionSearchParams>,
 ) -> ServerResult<Response> {
@@ -111,6 +198,14 @@ pub async fn search_sessions(
         .unwrap_or(SESSION_SEARCH_DEFAULT_LIMIT)
         .clamp(1, SESSION_SEARCH_MAX_LIMIT);
     let org_id = tenant.org_id().as_str().to_string();
+    let read = begin_session_history_read(
+        &state,
+        &org_id,
+        principal.as_ref().map(|Extension(principal)| principal),
+        ReadKind::List,
+        "search/sessions",
+    )
+    .await?;
     let store = session_index::index_store(&state).await?;
     session_index::catch_up(&state, &org_id, CATCH_UP_BUDGET).await?;
 
@@ -132,13 +227,28 @@ pub async fn search_sessions(
     tx.commit().await.map_err(ah_local_db::Error::from)?;
 
     let addressable = addressable_sessions(&state, &team, &org_id, &found.hits).await?;
-    let hits: Vec<SessionSearchHit> = found
+    let mut hits: Vec<SessionSearchHit> = found
         .hits
         .into_iter()
         .filter(|hit| addressable.contains(&hit.session_id))
         .take(limit)
         .map(hit_of)
         .collect();
+    if let Some(read) = read {
+        let mut masked = 0usize;
+        if read.masks() {
+            for hit in &mut hits {
+                mask_hit(hit, &mut masked);
+            }
+        }
+        let items: Vec<String> = hits.iter().map(hit_session_id).collect();
+        let charge = Charge {
+            sessions: 0,
+            snippets: items.len() as u64,
+            bytes: response_bytes(&hits)?,
+        };
+        read.commit(charge, items, masked).await?;
+    }
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if params.stream.unwrap_or(false) {
         return Ok(stream_response(
@@ -227,6 +337,14 @@ fn hit_of(hit: SessionIndexHit) -> SessionSearchHit {
     }))
 }
 
+/// The session a hit names, for the audit record.
+fn hit_session_id(hit: &SessionSearchHit) -> String {
+    match hit {
+        SessionSearchHit::AgentHarbor(hit) => hit.session_id.clone(),
+        SessionSearchHit::AgentNative(hit) => hit.session_id.clone(),
+    }
+}
+
 /// The wire name of a turn kind (its serde name).
 fn kind_name(kind: IndexedTurnKind) -> String {
     serde_json::to_value(kind)
@@ -296,9 +414,14 @@ fn to_json(value: &impl Serialize) -> String {
 }
 
 /// `GET /api/v1/sessions/{id}/excerpt`.
+///
+/// On a single-user server an excerpt is charged as one transcript read:
+/// repeated excerpts with different `around` text would otherwise read a
+/// whole session without touching the transcript budget.
 pub async fn session_excerpt(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
+    principal: Option<Extension<DataPrincipal>>,
     Path(session_id): Path<String>,
     Query(params): Query<SessionExcerptParams>,
 ) -> ServerResult<Json<SessionExcerptResponse>> {
@@ -306,6 +429,15 @@ pub async fn session_excerpt(
     let context = params.context.unwrap_or(2).min(MAX_EXCERPT_CONTEXT);
     let max = params.max.unwrap_or(3).clamp(1, MAX_EXCERPT_WINDOWS);
     let org_id = tenant.org_id().as_str().to_string();
+    let resource = format!("sessions/{session_id}/excerpt");
+    let read = begin_session_history_read(
+        &state,
+        &org_id,
+        principal.as_ref().map(|Extension(principal)| principal),
+        ReadKind::Transcript,
+        &resource,
+    )
+    .await?;
     let allow_unscoped = indexes_rowless_recordings(&state);
     let has_row = state
         .session_store
@@ -323,9 +455,21 @@ pub async fn session_excerpt(
     }
     let store = session_index::index_store(&state).await?;
     session_index::refresh_session(&state, &store, &org_id, &session_id, has_row).await?;
-    let excerpt = excerpt_of(&state, &store, &org_id, &session_id, &query, context, max)
+    let mut excerpt = excerpt_of(&state, &store, &org_id, &session_id, &query, context, max)
         .await?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
+    if let Some(read) = read {
+        let mut masked = 0usize;
+        if read.masks() {
+            mask_excerpt(&mut excerpt, &mut masked);
+        }
+        let charge = Charge {
+            sessions: 1,
+            snippets: 0,
+            bytes: response_bytes(&excerpt)?,
+        };
+        read.commit(charge, vec![excerpt.session_id.clone()], masked).await?;
+    }
     Ok(Json(excerpt))
 }
 

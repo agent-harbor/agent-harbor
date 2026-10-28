@@ -28,6 +28,19 @@
 //! * The CLI (`ah search --sessions`, table and JSON, and
 //!   `ah session show --around`) prints what the server found, run as the
 //!   real `ah` binary in an isolated environment.
+//! * On a single-user server without REST authentication (the loopback
+//!   daemon's default) the search and the excerpt are `session-history` data
+//!   endpoints (`specs/Sensitive-Data-Sources.md` § "Daemon authentication as
+//!   implemented (SDS5)"): an unauthenticated caller and an unverifiable
+//!   `ApiKey` are refused, a UI token and a session token listing the source
+//!   are admitted, a token without it is refused, every read is charged to
+//!   the principal's budget and audited, and a credential in a session's
+//!   text is masked in hits and excerpts.
+//! * On Linux, the real `ah` binary runs `ah search --sessions` and `ah
+//!   session show --around` against a real daemon it starts in a namespace of
+//!   its own (`common/private_daemon.rs`), minting a connection-bound GUI
+//!   token over the daemon's real control socket, while a plain request to
+//!   the same daemon is refused.
 //!
 //! The last test runs the store's index operations on PostgreSQL
 //! (`DATABASE_URL`, the ephemeral cluster the test recipes provide; its
@@ -45,10 +58,19 @@
 //! `session_import` tokens minted with the server's own signer (the
 //! gateway's issuing function is tested in `recording_upload_auth`), and
 //! searches use JWTs signed with the server's secret, as FSA4's suite does.
-//! All transcripts are synthetic.
+//! On the server without REST authentication, UI credentials are minted
+//! directly from the server's `UiAuth` store and session tokens from its
+//! issuer, the stores the control socket and the executor mint into (the
+//! control socket's own minting is exercised by the real-daemon test). The
+//! real daemon of the last CLI test keeps its history key in a key file the
+//! test writes, since the test must not touch the host's credential store;
+//! the session bus is absent from its environment, so the loader finds no
+//! Secret Service. All transcripts, keys and credentials are synthetic.
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -58,6 +80,10 @@ use std::time::Duration;
 
 use ah_cli::session_file_cmd::SessionFileAgent;
 use ah_cli::session_import::{ConvertedSession, ImportOptions, convert_native_session};
+use ah_config_types::data_sources::{
+    DataAccessPolicy, HumanAccess, LLM_CHAT_HISTORY_SOURCE, ReadBudget, SESSION_HISTORY_SOURCE,
+    SourceAccessPolicy, SourceAgentPolicy,
+};
 use ah_local_db::{
     ChatHistoryKeySource, ChatHistoryResult, Database, EncryptedChatHistoryStore, IndexedTurnKind,
     PoolConfig, PostgresConfig, SessionIndexAppend, SessionIndexAppendOutcome,
@@ -70,10 +96,12 @@ use ah_rest_api_contract::{
 };
 use ah_rest_server::{
     DeploymentMode, Server, ServerConfig,
+    data_auth::{UiAuth, UiCredentialKind},
     dependencies::DefaultServerDependencies,
     recording_upload_auth::{
         RECORDING_UPLOAD_TOKEN_TTL, RecordingUploadTokens, SessionImportGrant,
     },
+    sdk_auth::SdkTokenIssuer,
 };
 use failure_log::FailureLog;
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -120,6 +148,8 @@ struct Harness {
     handle: JoinHandle<()>,
     client: Client,
     tmp: TempDir,
+    ui_auth: Arc<UiAuth>,
+    sdk_tokens: Arc<SdkTokenIssuer>,
 }
 
 impl Drop for Harness {
@@ -131,6 +161,16 @@ impl Drop for Harness {
 /// A real server on a SQLite file with a recordings directory, the test
 /// session secret, an owner API key and indexing on upload.
 async fn spawn_server(mode: DeploymentMode) -> Harness {
+    spawn_server_with(mode, true, DataAccessPolicy::default()).await
+}
+
+/// [`spawn_server`], with REST authentication (the session secret and the
+/// owner API key) only when `rest_auth`, and the data-access `policy`.
+async fn spawn_server_with(
+    mode: DeploymentMode,
+    rest_auth: bool,
+    policy: DataAccessPolicy,
+) -> Harness {
     let tmp = TempDir::new().expect("tempdir");
     let recordings_dir = tmp.path().join("recordings");
     std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
@@ -141,10 +181,11 @@ async fn spawn_server(mode: DeploymentMode) -> Harness {
         database_path: tmp.path().join("server.sqlite").to_string_lossy().into_owned(),
         recordings_dir: Some(recordings_dir),
         deployment_mode: mode,
-        jwt_secret: Some(TEST_JWT_SECRET.to_string()),
-        api_key: Some(OWNER_KEY.to_string()),
-        api_keys: Some(HashMap::new()),
+        jwt_secret: rest_auth.then(|| TEST_JWT_SECRET.to_string()),
+        api_key: rest_auth.then(|| OWNER_KEY.to_string()),
+        api_keys: rest_auth.then(HashMap::new),
         index_recordings_on_upload: true,
+        data_access_policy: policy,
         ..Default::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone())
@@ -153,6 +194,8 @@ async fn spawn_server(mode: DeploymentMode) -> Harness {
     let (mut state, mut abort_handles) = deps.into_state_with_abort_handles();
     state.chat_history_keys = Arc::new(FixedKeys);
     let db = state.db.clone();
+    let ui_auth = Arc::clone(&state.ui_auth);
+    let sdk_tokens = Arc::clone(&state.sdk_tokens);
     let server = Server::with_state(config, state).await.expect("server");
     let server = server.bind_with_listener(listener).await.expect("listener");
     let base_url = format!("http://{addr}");
@@ -183,6 +226,8 @@ async fn spawn_server(mode: DeploymentMode) -> Harness {
         handle,
         client,
         tmp,
+        ui_auth,
+        sdk_tokens,
     }
 }
 
@@ -191,6 +236,12 @@ enum Auth {
     ApiKey(&'static str),
     Jwt(String),
     Token(String),
+    /// The Electron GUI's (or the CLI's) UI token.
+    Ui(String),
+    /// A launched session's capability token.
+    Session(String),
+    /// No `Authorization` header.
+    None,
 }
 
 impl Auth {
@@ -201,6 +252,11 @@ impl Auth {
             Auth::Token(token) => {
                 request.header("Authorization", format!("AhRecordingToken {token}"))
             }
+            Auth::Ui(token) => request.header("Authorization", format!("AhUiToken {token}")),
+            Auth::Session(token) => {
+                request.header("Authorization", format!("AhSessionToken {token}"))
+            }
+            Auth::None => request,
         }
     }
 }
@@ -410,10 +466,31 @@ async fn append(
     records: &[Record],
     last_seq: u32,
 ) -> (StatusCode, Value) {
+    append_at(
+        &h.client,
+        &h.base_url,
+        auth,
+        session_id,
+        generation,
+        records,
+        last_seq,
+    )
+    .await
+}
+
+/// [`append`] to the server at `base_url`.
+async fn append_at(
+    client: &Client,
+    base_url: &str,
+    auth: &Auth,
+    session_id: &str,
+    generation: Option<u64>,
+    records: &[Record],
+    last_seq: u32,
+) -> (StatusCode, Value) {
     let mut request = auth
-        .apply(h.client.post(format!(
-            "{}/api/v1/sessions/{session_id}/recording/append",
-            h.base_url
+        .apply(client.post(format!(
+            "{base_url}/api/v1/sessions/{session_id}/recording/append"
         )))
         .header("Content-Type", AHR_FRAMES_CONTENT_TYPE)
         .header("X-AH-Last-Event-Seq", last_seq.to_string())
@@ -1298,6 +1375,366 @@ async fn the_cli_prints_the_servers_hits_and_an_excerpt() {
     assert!(!output.status.success(), "{}", combined(&output));
 }
 
+// =============================================================================
+// The session search as a data endpoint (SDS5, SDS6)
+// =============================================================================
+
+/// A synthetic GitHub token in a recorded session's text, and the placeholder
+/// masking replaces it with (`crate::data_access::masking` in the server).
+const FIXTURE_SECRET: &str = "ghp_F5a5Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4";
+const MASKED_SECRET: &str = "[masked: github-token …L5k4]";
+/// The phrase the data-endpoint tests search for; only the turn holding the
+/// secret contains it.
+const WOMBAT_PHRASE: &str = "wombat release";
+
+/// The recorded session of the data-endpoint tests: a user turn holding
+/// [`FIXTURE_SECRET`] next to [`WOMBAT_PHRASE`], and an unrelated reply.
+fn wombat_records() -> Vec<Record> {
+    live_records(
+        1,
+        &[
+            user(&format!(
+                "Deploy the {WOMBAT_PHRASE} with the token {FIXTURE_SECRET} please."
+            )),
+            assistant("Deploying it now."),
+        ],
+    )
+}
+
+/// The policy of the data-endpoint test: `session-history` open to a human
+/// without a step-up, masked, with a budget of one transcript per hour (so a
+/// second excerpt is refused), and offered to agent sessions (SDS7).
+fn session_history_policy() -> DataAccessPolicy {
+    DataAccessPolicy::default()
+        .with_source(
+            SESSION_HISTORY_SOURCE,
+            SourceAccessPolicy {
+                human_access: HumanAccess::Open,
+                masking: true,
+                read_budget: ReadBudget {
+                    sessions_per_hour: 1,
+                    snippets_per_hour: 100,
+                    bytes_per_hour: 16 * 1024 * 1024,
+                },
+            },
+        )
+        .with_agent_policy(SESSION_HISTORY_SOURCE, SourceAgentPolicy::granted())
+}
+
+/// `GET` `path_and_query` on `base_url` with `auth`: the status, the JSON
+/// body (or `Null`), the raw body and the `WWW-Authenticate` header.
+async fn get_at(
+    client: &Client,
+    base_url: &str,
+    auth: &Auth,
+    path_and_query: &str,
+) -> (StatusCode, Value, String, Option<String>) {
+    let response = auth
+        .apply(client.get(format!("{base_url}{path_and_query}")))
+        .send()
+        .await
+        .expect("request");
+    let status = response.status();
+    let challenge = response
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let text = response.text().await.expect("body");
+    let json = serde_json::from_str(&text).unwrap_or(Value::Null);
+    (status, json, text, challenge)
+}
+
+/// The last segment of a problem document's `type`.
+fn problem(body: &Value) -> &str {
+    body["type"]
+        .as_str()
+        .and_then(|kind| kind.rsplit('/').next())
+        .unwrap_or_default()
+}
+
+fn wombat_search_path() -> String {
+    "/api/v1/search/sessions?q=wombat+release".to_string()
+}
+
+fn wombat_excerpt_path(session_id: &str) -> String {
+    format!("/api/v1/sessions/{session_id}/excerpt?around=wombat+release&context=1")
+}
+
+/// Assert that a read was refused as unauthenticated, with the data-endpoint
+/// challenge, and leaked nothing of the session.
+fn assert_data_auth_required(
+    label: &str,
+    (status, body, text, challenge): &(StatusCode, Value, String, Option<String>),
+) {
+    assert_eq!(*status, StatusCode::UNAUTHORIZED, "{label}: {text}");
+    assert_eq!(problem(body), "data-auth-required", "{label}: {text}");
+    assert!(
+        challenge.as_deref().is_some_and(|c| c.contains("AhUiToken")),
+        "{label}: {challenge:?}"
+    );
+    assert!(
+        !text.contains("wombat") && !text.contains(FIXTURE_SECRET),
+        "{label}: {text}"
+    );
+}
+
+/// Assert that a successful read carries the masked secret and not the
+/// secret itself.
+fn assert_masked(label: &str, text: &str) {
+    assert!(!text.contains(FIXTURE_SECRET), "{label}: {text}");
+    assert!(text.contains(MASKED_SECRET), "{label}: {text}");
+}
+
+/// On a single-user server without REST authentication, the session search
+/// and the excerpt are `session-history` data endpoints: an unauthenticated
+/// caller, and an `ApiKey` the server cannot verify, are refused; a UI token
+/// and a session token listing `session-history` read, masked; a token that
+/// does not list it is refused; the excerpt is charged as a transcript, so
+/// the second one over a budget of one is refused; and every read and
+/// refusal is in the verified audit log, which holds no content.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_search_and_excerpt_are_session_history_data_endpoints_on_a_single_user_daemon() {
+    let mut log = FailureLog::new(SUITE, "data-endpoint");
+    let h = spawn_server_with(DeploymentMode::SingleUser, false, session_history_policy()).await;
+    let org = default_org();
+    let recorded = "fsa5-data-1";
+    let agent = "fsa5-agent-1";
+    for id in [recorded, agent] {
+        ah_local_db::test_insert_minimal_session_row(h.db.pool(), id, &org)
+            .await
+            .expect("session row");
+    }
+    // The recording routes are not data endpoints: they keep the loopback
+    // daemon's unauthenticated path.
+    let (status, ack) = append(&h, &Auth::None, recorded, None, &wombat_records(), 2).await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+
+    let base = h.base_url.as_str();
+    for (label, auth) in [
+        ("unauthenticated", Auth::None),
+        ("unverifiable ApiKey", Auth::ApiKey(OWNER_KEY)),
+    ] {
+        let refused = get_at(&h.client, base, &auth, &wombat_search_path()).await;
+        log.note(&format!("{label} search: {} {}", refused.0, refused.2));
+        assert_data_auth_required(&format!("{label} search"), &refused);
+        let refused = get_at(&h.client, base, &auth, &wombat_excerpt_path(recorded)).await;
+        log.note(&format!("{label} excerpt: {} {}", refused.0, refused.2));
+        assert_data_auth_required(&format!("{label} excerpt"), &refused);
+    }
+
+    // A human's UI token reads, masked.
+    let ui = Auth::Ui(h.ui_auth.mint(UiCredentialKind::GuiToken).expect("mint GUI token"));
+    let (status, body, text, _) = get_at(&h.client, base, &ui, &wombat_search_path()).await;
+    log.note(&format!("UI search: {status} {text}"));
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(hit_ids(&body), vec![recorded.to_string()], "{text}");
+    assert_masked("UI search", &text);
+    let (status, body, text, _) =
+        get_at(&h.client, base, &ui, &wombat_excerpt_path(recorded)).await;
+    log.note(&format!("UI excerpt: {status} {text}"));
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(body["total_matches"], 1, "{text}");
+    assert_masked("UI excerpt", &text);
+    // The excerpt was charged as one transcript: a second one is over the
+    // human's budget of one and needs a step-up.
+    let (status, body, text, _) =
+        get_at(&h.client, base, &ui, &wombat_excerpt_path(recorded)).await;
+    log.note(&format!("UI excerpt over budget: {status} {text}"));
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert_eq!(problem(&body), "step-up-required", "{text}");
+    assert!(!text.contains("wombat"), "{text}");
+
+    // An agent session's token reads only when it lists the source.
+    let token = |sources: &[&str]| {
+        let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
+        Auth::Session(
+            h.sdk_tokens
+                .mint_session_capability_token(agent, &sources)
+                .expect("mint session token"),
+        )
+    };
+    let granted = token(&[SESSION_HISTORY_SOURCE]);
+    let (status, body, text, _) = get_at(&h.client, base, &granted, &wombat_search_path()).await;
+    log.note(&format!("session search: {status} {text}"));
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(hit_ids(&body), vec![recorded.to_string()], "{text}");
+    assert_masked("session search", &text);
+    let (status, _, text, _) =
+        get_at(&h.client, base, &granted, &wombat_excerpt_path(recorded)).await;
+    log.note(&format!("session excerpt: {status} {text}"));
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_masked("session excerpt", &text);
+    let other = token(&[LLM_CHAT_HISTORY_SOURCE]);
+    for path in [wombat_search_path(), wombat_excerpt_path(recorded)] {
+        let (status, body, text, _) = get_at(&h.client, base, &other, &path).await;
+        log.note(&format!("ungranted session {path}: {status} {text}"));
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {text}");
+        assert_eq!(problem(&body), "data-source-not-granted", "{path}: {text}");
+        assert!(!text.contains("wombat"), "{path}: {text}");
+    }
+
+    // Every read is audited, with its charge and the secrets it masked.
+    let (status, listing, text, _) = get_at(
+        &h.client,
+        base,
+        &ui,
+        "/api/v1/audit/data-sources?verify=true&limit=1000",
+    )
+    .await;
+    log.note(&format!("audit: {status} {text}"));
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(listing["chain"]["verified"], true, "{text}");
+    assert!(
+        !text.contains(FIXTURE_SECRET) && !text.contains("wombat"),
+        "the audit holds no content: {text}"
+    );
+    let reads: Vec<&Value> = listing["records"]
+        .as_array()
+        .expect("records")
+        .iter()
+        .filter(|record| record["verb"] == "data-source.read")
+        .collect();
+    let find = |resource: &str, kind: &str, decision: &str| -> Vec<&Value> {
+        reads
+            .iter()
+            .copied()
+            .filter(|record| {
+                record["resource"] == resource
+                    && record["detail"]["principal"]["kind"] == kind
+                    && record["decision"] == decision
+            })
+            .collect()
+    };
+    let excerpt_resource = format!("sessions/{recorded}/excerpt");
+    for (resource, kind) in [
+        ("search/sessions", "human-ui"),
+        ("search/sessions", "agent-session"),
+        (excerpt_resource.as_str(), "human-ui"),
+        (excerpt_resource.as_str(), "agent-session"),
+    ] {
+        let allowed = find(resource, kind, "allow");
+        assert_eq!(allowed.len(), 1, "{resource} by {kind}: {text}");
+        let detail = &allowed[0]["detail"];
+        assert_eq!(detail["items"], json!([recorded]), "{resource} by {kind}");
+        assert_eq!(detail["sources"], json!([SESSION_HISTORY_SOURCE]));
+        assert!(detail["masked"].as_u64().unwrap_or(0) >= 1, "{detail}");
+        assert!(detail["bytes"].as_u64().unwrap_or(0) > 0, "{detail}");
+        let (sessions, snippets) = if resource == "search/sessions" {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        assert_eq!(detail["sessions"], sessions, "{resource} by {kind}");
+        assert_eq!(detail["snippets"], snippets, "{resource} by {kind}");
+    }
+    assert_eq!(
+        find(&excerpt_resource, "human-ui", "deny").len(),
+        1,
+        "the over-budget excerpt is audited as a refusal: {text}"
+    );
+}
+
+/// The real `ah` binary against a real daemon it starts in a namespace of
+/// its own, which has no REST authentication: `ah search --sessions` and `ah
+/// session show --around` mint a connection-bound GUI token over the
+/// daemon's control socket and print masked results, while a plain request
+/// to the same daemon is refused.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_reads_the_local_daemons_session_search_with_a_ui_token() {
+    let mut log = FailureLog::new(SUITE, "cli-local-daemon");
+    let env = CliEnv::in_short_dir();
+    let daemon = private_daemon::PrivateDaemon::new(&env.ah_home);
+    let key_file = env.home.join("history.key");
+    // 32 raw bytes: a key file the loader reads as is.
+    std::fs::write(&key_file, [0x6b_u8; 32]).expect("write the history key");
+
+    // The first search starts the daemon; nothing is recorded yet.
+    let output = env
+        .ah_with_daemon(
+            &mut log,
+            "search-before",
+            &["search", "--sessions", "--format", "json", WOMBAT_PHRASE],
+            &daemon,
+            &key_file,
+        )
+        .await;
+    assert!(output.status.success(), "{}", combined(&output));
+    let body: Value = serde_json::from_slice(&output.stdout).expect("JSON output");
+    assert_eq!(hit_ids(&body), Vec::<String>::new(), "{body}");
+
+    let pid: ah_cli::daemon::DaemonPidFile = serde_json::from_str(
+        &std::fs::read_to_string(daemon.pid_file()).expect("the daemon's pid file"),
+    )
+    .expect("pid file JSON");
+    let rest = pid.rest.expect("the daemon serves REST");
+    let base = format!("http://{}:{}", rest.host, rest.port);
+    let client = Client::new();
+
+    // Record a session through the daemon's own recording route.
+    let recorded = "fsa5-daemon-1";
+    let db = Database::open_sqlite_path(&env.ah_home.join("daemon.sqlite"), &PoolConfig::default())
+        .await
+        .expect("open the daemon database");
+    ah_local_db::test_insert_minimal_session_row(db.pool(), recorded, &default_org())
+        .await
+        .expect("session row");
+    let (status, ack) = append_at(
+        &client,
+        &base,
+        &Auth::None,
+        recorded,
+        None,
+        &wombat_records(),
+        2,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+
+    // A plain local caller is refused both routes.
+    let refused = get_at(&client, &base, &Auth::None, &wombat_search_path()).await;
+    log.note(&format!("plain search: {} {}", refused.0, refused.2));
+    assert_data_auth_required("plain search", &refused);
+    let refused = get_at(&client, &base, &Auth::None, &wombat_excerpt_path(recorded)).await;
+    log.note(&format!("plain excerpt: {} {}", refused.0, refused.2));
+    assert_data_auth_required("plain excerpt", &refused);
+
+    let output = env
+        .ah_with_daemon(
+            &mut log,
+            "search-json",
+            &["search", "--sessions", "--format", "json", WOMBAT_PHRASE],
+            &daemon,
+            &key_file,
+        )
+        .await;
+    assert!(output.status.success(), "{}", combined(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let body: Value = serde_json::from_str(&stdout).expect("JSON output");
+    assert_eq!(hit_ids(&body), vec![recorded.to_string()], "{body}");
+    assert_masked("ah search --sessions", &stdout);
+
+    let output = env
+        .ah_with_daemon(
+            &mut log,
+            "show-around",
+            &["session", "show", recorded, "--around", WOMBAT_PHRASE],
+            &daemon,
+            &key_file,
+        )
+        .await;
+    assert!(output.status.success(), "{}", combined(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(stdout.contains("1 match(es)"), "{stdout}");
+    assert_masked("ah session show --around", &stdout);
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains(FIXTURE_SECRET),
+        "{}",
+        combined(&output)
+    );
+}
+
 /// The isolated environment the `ah` binary runs in.
 struct CliEnv {
     _tmp: TempDir,
@@ -1308,7 +1745,17 @@ struct CliEnv {
 
 impl CliEnv {
     fn new() -> Self {
-        let tmp = TempDir::new().expect("cli env");
+        Self::at(TempDir::new().expect("cli env"))
+    }
+
+    /// An environment under `/tmp`, so that the control socket a daemon
+    /// binds inside it fits `SUN_LEN` whatever `TMPDIR` the runner sets.
+    #[cfg(target_os = "linux")]
+    fn in_short_dir() -> Self {
+        Self::at(tempfile::Builder::new().prefix("fsa5-").tempdir_in("/tmp").expect("cli env"))
+    }
+
+    fn at(tmp: TempDir) -> Self {
         let env = Self {
             home: tmp.path().join("home"),
             ah_home: tmp.path().join("ah-home"),
@@ -1321,7 +1768,8 @@ impl CliEnv {
         env
     }
 
-    async fn ah(&self, log: &mut FailureLog, label: &str, args: &[&str]) -> Output {
+    /// The `ah` command with this environment only.
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin!("ah"));
         command
             .args(args)
@@ -1336,6 +1784,37 @@ impl CliEnv {
             .env("TMPDIR", &self.tmpdir)
             .env("RUST_LOG", "warn")
             .env("NO_COLOR", "1");
+        command
+    }
+
+    async fn ah(&self, log: &mut FailureLog, label: &str, args: &[&str]) -> Output {
+        self.run(log, label, args, self.command(args)).await
+    }
+
+    /// Run `ah args` against the daemon of `daemon`'s namespace, whose
+    /// history key is in `key_file`.
+    #[cfg(target_os = "linux")]
+    async fn ah_with_daemon(
+        &self,
+        log: &mut FailureLog,
+        label: &str,
+        args: &[&str],
+        daemon: &private_daemon::PrivateDaemon,
+        key_file: &Path,
+    ) -> Output {
+        let mut command = self.command(args);
+        daemon.configure(&mut command);
+        command.env("AH_CHAT_HISTORY_KEY_FILE", key_file);
+        self.run(log, label, args, command).await
+    }
+
+    async fn run(
+        &self,
+        log: &mut FailureLog,
+        label: &str,
+        args: &[&str],
+        mut command: Command,
+    ) -> Output {
         let output = tokio::task::spawn_blocking(move || command.output())
             .await
             .expect("join")

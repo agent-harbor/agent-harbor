@@ -167,7 +167,11 @@ What exists today, stated plainly so the planned work is measured against it:
   default for a loopback daemon. Since SDS5 the data endpoints refuse that
   path and require a session token, a UI credential or a validated REST
   credential ([as implemented](#daemon-authentication-as-implemented-sds5)).
-  The rest of the loopback REST API still takes it.
+  Since the Fleet-Session-Archive FSA5 follow-up the session search
+  (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`) is a
+  `session-history` data endpoint too. The rest of the loopback REST API still
+  takes it, including a session's `/events`, `/conversation` and `/recording`
+  routes, which serve one recording's events.
 - Since SDS6 every content read through those endpoints is charged to the
   principal's read budget, masked, and recorded in the hash-chained audit log;
   a human over budget, or reading a `human-access = "step-up"` source, steps up
@@ -496,7 +500,18 @@ Account-Limits-Dashboard AL7 they serve the daemon's credential registry
 (account names, credential kinds and expiry, enrolled factor labels,
 browser-session origins and each account's `limits_summary`), the same
 account data as `/api/v1/account-limits`, and a separate source would grant
-the same names twice. A request with any other method on that tree is not a
+the same names twice. The `GET` and `HEAD` requests of the session search,
+`/api/v1/search/sessions` and `/api/v1/sessions/{id}/excerpt` (exactly these
+two paths, so no other route under `/api/v1/sessions/` is classified), are
+data endpoints of the `session-history` source: they serve the full text of
+every recorded session through the session index, the coding-session entries
+of the chat history store
+([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4). Their reads are
+charged, masked and audited as SDS6 describes for the history reads, a search
+as one snippet per hit and an excerpt as one transcript. The session's other
+routes (`/events`, `/conversation`, `/recording`) are not data endpoints yet
+and keep the tenant-zero path (Current state). A request with any other
+method on the credentials tree is not a
 data endpoint: it keeps the owner model of
 [Credential-Automation.md](Credential-Automation.md) M12, and the daemon's
 registry-backed provider refuses every such action (`400`). A data credential
@@ -821,7 +836,13 @@ principal:
 
 A transcript fetch (`GET …/sessions/{id}`) is one session; a list or search
 (`GET …/sessions`) is one snippet per result; bytes are the serialized
-response. The handler builds the response, then charges it in one locked step
+response. The session search of `session-history` is charged the same way:
+`GET /api/v1/search/sessions` one snippet per hit, and
+`GET /api/v1/sessions/{id}/excerpt` one session, because repeated excerpts
+with different `around` text would otherwise read a whole session without
+touching the transcript budget. Only a single-user server charges, masks and
+audits them; a multi-tenant server's one REST-credential ledger would be
+shared by every tenant. The handler builds the response, then charges it in one locked step
 with the check, so concurrent reads cannot together exceed the budget, and a
 response that does not fit is not sent. A cheap check before the store is
 opened refuses a principal whose budget is already spent. A dimension a read
@@ -998,7 +1019,8 @@ accepted:
 - **Restarts.** Budgets, grants and the lockout reset when the daemon
   restarts.
 - **Other data endpoints.** Budgets, masking, `human-access` and the read
-  audit cover the two history sources. The `account-limits` data endpoints
+  audit cover the two history sources, including the session search's two
+  `session-history` routes on a single-user server. The `account-limits` data endpoints
   (`/api/v1/account-limits` and, since Account-Limits-Dashboard AL7, the
   reads of `/api/v1/credentials`), added alongside SDS6, are authenticated
   like every data endpoint (SDS5) but are not yet budgeted, masked or

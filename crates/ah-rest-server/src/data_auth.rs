@@ -6,9 +6,11 @@
 //! A *data endpoint* serves the content of a sensitive data source: today
 //! `/api/v1/chat-history/*`, which serves the `llm-chat-history` and
 //! `session-history` sources, `/api/v1/account-limits/*`, which serves the
-//! `account-limits` source, and the reads (`GET`, `HEAD`) of
+//! `account-limits` source, the reads (`GET`, `HEAD`) of
 //! `/api/v1/credentials/*`, which serve the same source (the credential
-//! registry's accounts). On a single-user daemon every other REST route
+//! registry's accounts), and the reads of the session search
+//! (`/api/v1/search/sessions`, `/api/v1/sessions/{id}/excerpt`), which serve
+//! the `session-history` source. On a single-user daemon every other REST route
 //! still takes the unauthenticated tenant-zero path when no REST credential is
 //! configured; data endpoints never do (SDS-AREQ5). They accept:
 //!
@@ -93,6 +95,37 @@ pub const MAX_OUTSTANDING_UI_SECRETS: usize = 4096;
 
 const BOTH_HISTORY_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
 const ACCOUNT_LIMITS_SOURCES: &[&str] = &[ACCOUNT_LIMITS_SOURCE];
+const SESSION_HISTORY_SOURCES: &[&str] = &[SESSION_HISTORY_SOURCE];
+
+/// The session search (Fleet-Session-Archive FSA5,
+/// `specs/Fleet-Session-Archive.md` §4): ranked hits with matched snippets
+/// from the session index, the coding-session entries of the chat history
+/// store.
+pub const SESSION_SEARCH_PATH: &str = "/api/v1/search/sessions";
+
+/// The last segment of a session's excerpt route,
+/// `/api/v1/sessions/{id}/excerpt` (`ah session show --around`).
+pub const SESSION_EXCERPT_SEGMENT: &str = "excerpt";
+
+/// Whether `path` is exactly `/api/v1/sessions/{id}/excerpt` for one non-empty
+/// `{id}` segment, as the router matches it. Every other route under
+/// `/api/v1/sessions/` keeps its own model, so this never matches a prefix.
+pub fn is_session_excerpt_route(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/sessions/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let session = segments.next().unwrap_or_default();
+    !session.is_empty()
+        && segments.next() == Some(SESSION_EXCERPT_SEGMENT)
+        && segments.next().is_none()
+}
+
+/// Whether `path` is one of the session search's two read routes, which
+/// serve the `session-history` source (see [`data_endpoint_sources`]).
+pub fn is_session_search_route(path: &str) -> bool {
+    path == SESSION_SEARCH_PATH || is_session_excerpt_route(path)
+}
 
 /// The history tree of the conversation model (SDS8): `ah history`, `ah mcp
 /// history` and every per-source history read.
@@ -233,6 +266,14 @@ pub enum IngestCaller {
 /// M12 actions, which keep the tenant middleware's owner model (the daemon's
 /// registry-backed provider refuses them all), so they are not data endpoints.
 ///
+/// The session search's reads (`GET`, `HEAD` of [`SESSION_SEARCH_PATH`] and of
+/// `/api/v1/sessions/{id}/excerpt`, [`is_session_search_route`]) serve the
+/// `session-history` source: the full text of every recorded session, through
+/// the session index, which before FSA5 a client read through
+/// `/api/v1/chat-history/sessions?kind=coding`. Only those two exact routes
+/// are classified; the other `/api/v1/sessions/…` routes are not data
+/// endpoints.
+///
 /// Future source endpoints register here.
 pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'static str]> {
     /// Trees that are data endpoints for every method.
@@ -257,6 +298,9 @@ pub fn data_endpoint_sources(method: &Method, path: &str) -> Option<&'static [&'
         return Some(&[]);
     }
     let read = matches!(*method, Method::GET | Method::HEAD);
+    if read && is_session_search_route(path) {
+        return Some(SESSION_HISTORY_SOURCES);
+    }
     TREES
         .iter()
         .chain(READ_ONLY_TREES.iter().filter(|_| read))
@@ -1725,6 +1769,63 @@ mod tests {
             "/api/v1/credential",
             "/credentials",
             "/api/v2/credentials",
+        ] {
+            assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
+        }
+    }
+
+    /// Fleet-Session-Archive FSA5: the session search and a session's
+    /// excerpt are data endpoints of the `session-history` source for their
+    /// reads, matched exactly, so no other `/api/v1/sessions/…` route is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_session_search_reads_are_data_endpoints_of_the_session_history_source() {
+        let reads = [
+            "/api/v1/search/sessions",
+            "/api/v1/sessions/6c1e0000-0000-4000-8000-000000000001/excerpt",
+            "/api/v1/sessions/coding-fixture/excerpt",
+        ];
+        for method in [Method::GET, Method::HEAD] {
+            for path in reads {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    Some(SESSION_HISTORY_SOURCES),
+                    "{method} {path}"
+                );
+                assert!(requires_every_source(path), "{path}");
+            }
+        }
+        assert_eq!(SESSION_HISTORY_SOURCES, [SESSION_HISTORY_SOURCE]);
+        for method in [Method::POST, Method::DELETE, Method::PUT, Method::PATCH] {
+            for path in reads {
+                assert_eq!(
+                    data_endpoint_sources(&method, path),
+                    None,
+                    "{method} {path}"
+                );
+            }
+        }
+        for path in [
+            "/api/v1/sessions",
+            "/api/v1/sessions/",
+            "/api/v1/sessions//excerpt",
+            "/api/v1/sessions/s1",
+            "/api/v1/sessions/s1/events",
+            "/api/v1/sessions/s1/conversation",
+            "/api/v1/sessions/s1/recording",
+            "/api/v1/sessions/s1/info",
+            "/api/v1/sessions/s1/excerpt/",
+            "/api/v1/sessions/s1/excerpt/x",
+            "/api/v1/sessions/s1/excerpts",
+            "/api/v1/sessions/s1/x/excerpt",
+            "/api/v1/sessions/import",
+            "/api/v1/sessions/excerpt",
+            "/api/v1/search/sessionsx",
+            "/api/v1/search/sessions/",
+            "/api/v1/search",
+            "/api/v2/search/sessions",
+            "/search/sessions",
+            "/api/v2/sessions/s1/excerpt",
         ] {
             assert_eq!(data_endpoint_sources(&Method::GET, path), None, "{path}");
         }

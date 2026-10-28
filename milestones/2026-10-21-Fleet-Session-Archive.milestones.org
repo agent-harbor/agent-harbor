@@ -4029,6 +4029,15 @@ not pick an option, so this choice awaits operator confirmation):
   file: Justfile
   description: Regressions of the CLI's import pipeline, the chat history stores and the CLI flag documentation
   status: passing 2026-10-27 (review re-run); 31 tests (38 with session_search_server's 7, run together: 38 passed); chat_history_account_key_migration_e2e was adapted by FSA5 (its HBR7 fixture copied blind-index rows with SELECT *, and its schema comparison subtracted the numbered migrations' objects, which now include the session index's tables): the test copies the three named columns and opens the migrated store once, as ah does
+- test_name: just test-rust-package-focused ah-cli --test session_search_server the_search_and_excerpt_are_session_history_data_endpoints_on_a_single_user_daemon the_cli_reads_the_local_daemons_session_search_with_a_ui_token
+  file: Justfile
+  description: The session search as a session-history data endpoint (the resolved review issue): on a single-user server without REST auth, an unauthenticated caller and an unverifiable ApiKey get 401 data-auth-required on the search and the excerpt; a UI token and a session token listing session-history read with a synthetic GitHub token masked in hits and excerpts; a token listing only llm-chat-history gets 403 data-source-not-granted; the excerpt is charged as one transcript (the second, over a budget of one, is 403 step-up-required); the verified audit log has each read with its charge and masked count and no content. On Linux, the real ah runs ah search --sessions and ah session show --around against a real daemon it starts in a private namespace, minting a connection-bound GUI token over the control socket, while a plain request to that daemon is refused
+  status: passing 2026-10-28 (gpu-server-002, after fast-forwarding to origin/agents 369f6c5277f): session_search_server 9 of 9 (the 7 existing and these 2), run with history_cli_e2e and chat_history_bundle_e2e, 20 of 20; review re-run 2026-10-28: 20 of 20, both new tests ran (JUnit)
+  falsifying_mutation: disabling the registration in data_endpoint_sources (if false && … on the is_session_search_route branch) failed both tests, the first at the unauthenticated refusal (no data-endpoint challenge), the second at its first ah search --sessions; reverted, data_auth.rs byte-identical (cmp), 2026-10-27
+- test_name: just test-rust-package-focused ah-rest-server --lib --test data_endpoint_auth --test data_access_step_up --test history_delivery --test data_source_governance
+  file: Justfile
+  description: The classifier's unit test the_session_search_reads_are_data_endpoints_of_the_session_history_source (both routes for GET and HEAD only, matched exactly: no other /api/v1/sessions/... path, no trailing segment, no other method), and the SDS5-SDS8 data-endpoint, step-up, governance and history suites on the changed server
+  status: passing 2026-10-28 (gpu-server-002): 1400 of 1400; a first run with fail-fast stopped at one failure the log did not keep, and the --no-fail-fast re-run passed every test. draft_store_request_role_pg calls search_sessions directly and now passes the RestCredential principal the data-auth layer inserts on a multi-tenant server; hosted_session_index_is_tenant_scoped_under_the_request_role passes (1 of 1, the recipe's PostgreSQL); review re-run 2026-10-28 with session_import_api and tenant_isolation added: 1491 of 1491 twice (--no-fail-fast), no failure reproduced; the PostgreSQL test 1 of 1
 
 *** Implementation Details
 The index (Fleet-Session-Archive.md §4) is one sealed =chat_sessions= entry
@@ -4168,7 +4177,50 @@ both dialects (version 20261028000100 after =origin/agents='s newest,
   does, without the SDS budget, masking and audit the chat-history tree has.
   A decision for the SDS and FSA owners, recorded in
   =issues/2026-10-27-session-search-is-not-a-data-endpoint-on-a-single-user-daemon.org=;
-  a multi-tenant server is not affected.
+  a multi-tenant server is not affected. Resolved below.
+
+Resolution of the session-search data-endpoint issue (2026-10-27, decided by
+the manager agent within SDS5's "every future source endpoint registers …"
+rule; the issue file is deleted):
+- =data_endpoint_sources= registers =GET=/=HEAD= of exactly
+  =/api/v1/search/sessions= and =/api/v1/sessions/{id}/excerpt=
+  (=is_session_search_route=, one non-empty id segment, nothing after
+  =excerpt=) as data endpoints of =session-history=, so no other
+  =/api/v1/sessions/…= route is classified. On a single-user daemon they now
+  refuse the tenant-zero fallback (=401 data-auth-required=) and admit a
+  session token listing =session-history= (else =403
+  data-source-not-granted=), a UI credential, or a REST credential when REST
+  auth is configured; the session listener admits them for session tokens.
+- The handlers charge, mask and audit through =crate::data_access= on a
+  single-user server (=begin_session_history_read=): a search one snippet per
+  hit, an excerpt one transcript; =mask_hit= masks a hit's title, snippet,
+  native path, working directory and PR URLs, =mask_excerpt= the title and
+  every turn. A multi-tenant server skips this (its tenant auth and scoping
+  are unchanged): its single =RestClient= budget ledger is shared by every
+  tenant, so charging it would let one tenant exhaust another's.
+- =ah search --sessions= and =ah session show --around= against the local
+  daemon without =--api-key=/=--bearer-token= go through =HistoryClient=
+  (=ah history='s client): the session token on the session listener inside
+  a session, else a connection-bound GUI token minted over the control
+  socket. A remote =--server= or an explicit credential keeps the REST client.
+- The session's =/events=, =/conversation= and =/recording= routes stay
+  outside (SDS "Current state" says so).
+- Falsifying mutation: disabling the registration (=if false && …= on the
+  =is_session_search_route= branch) failed both new tests:
+  =the_search_and_excerpt_are_session_history_data_endpoints_on_a_single_user_daemon=
+  at the unauthenticated refusal (a =401= from the handler's fail-closed
+  =begin_read=, but without the data-endpoint challenge, since the data-auth
+  layer no longer ran) and =the_cli_reads_the_local_daemons_session_search_with_a_ui_token=
+  at the first =ah search --sessions= (the daemon's tenant middleware refused
+  the UI token on a non-data route); reverted, file byte-identical (=cmp=).
+- Spec amendments: Sensitive-Data-Sources.md (SDS5 data-endpoint list,
+  SDS6 charging paragraph and "Other data endpoints", Current state),
+  Fleet-Session-Archive.md §4 (new "Access on a single-user server" bullet,
+  the CLI's credential) and §7 anchors, REST-Service/API.md (both routes),
+  CLI/search.md, CLI/session.md. The review made the multi-tenant sentences
+  of FSA §4, API.md and SDS6 say that a multi-tenant server neither charges,
+  masks nor audits these reads (they had named only the budget), and that it
+  refuses the local daemon's tokens there as on every data endpoint.
 
 Pre-existing failures outside FSA5: =server::tests::branch_maintenance_worker_is_owned_and_aborted_with_server=
 and =server::tests::server_new_owns_and_aborts_dependency_tasks_on_drop=
@@ -4227,7 +4279,7 @@ Spec amendments (section: what it now says; why):
 - crates/ah-rest-server/tests/draft_store_request_role_pg.rs - =hosted_session_index_is_tenant_scoped_under_the_request_role=
 - crates/ah-cli/tests/chat_history_account_key_migration_e2e.rs - adapted: names the blind-index columns it copies, opens the migrated store once before comparing schemas
 - issues/2026-10-27-the-chat-history-blind-index-stops-at-the-first-4096-word-occurrences-of-a-conversation.org - found while building the index
-- issues/2026-10-27-session-search-is-not-a-data-endpoint-on-a-single-user-daemon.org - found by the review: session search on a loopback daemon takes the tenant-zero fallback (decision pending)
+- crates/ah-rest-server/src/data_auth.rs - =is_session_search_route=: the search and excerpt are =session-history= data endpoints (the review's issue, resolved and deleted)
 
 ** FSA6: Bulk and incremental import from a host
 :PROPERTIES:
