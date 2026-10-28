@@ -192,3 +192,91 @@
    compile with a single build job, antivirus scanning of the target
    directory, or the runner's disk. The step printed nothing, and the second
    log is gone.
+
+* 2026-10-28: the shards now fail earlier, and the obvious fix is wrong
+
+  :PROPERTIES:
+  :recorded: 2026-10-28
+  :observed_in: promotion PR #658, runs 40318704437 and 40337148530 (all three shards)
+  :area: `reprobuild-llm-agent-packages` pins, `repro_interface_artifacts`, ci.yml:1512
+  :END:
+
+  The two hangs above are no longer what ends these shards. All three now fail
+  in *step 6*, =Set up the Reprobuild dev environment=, about 16 minutes in and
+  long before Playwright or =yarn=:
+
+  #+begin_example
+  Error: unhandled exception: provisioning contribution interface mismatch for
+  package "claude-code" from "github:metacraft-labs/reprobuild-llm-agent-packages":
+    expected f002b7ee0b2abf023c47367651319e4673dfeecce99bd7c65b9f5f0eb9f3aee8,
+    active   31fbc6e0b04645142f52d7c1237134929e9a015ec9c50ebed5dbe492d5a91c7e
+  ##[error]setup-dev-env: repro exec failed (exit 1)
+  #+end_example
+
+  Same message on every shard, so this is one defect, not three. It is raised by
+  design, in =repro_interface_artifacts.nim= (the =not contribution.developInterface
+  and targetFingerprint.len == 0= branch): a contribution names its target
+  interface by fingerprint and is REFUSED rather than applied to an interface it
+  was never checked against.
+
+  These legs run only on =pull_request= (=choose-windows-runner= carries
+  =if: github.event_name != 'push'=), so they were skipped on every push to
+  =agents= and have never passed on any PR. This is not a regression from the
+  promotion.
+
+** The obvious fix -- bump the pin to the active value -- is WRONG
+
+   =f002b7ee= is *correct*. Measured, not assumed: built the catalog's own
+   =tools/package_interface_fingerprints.nim= and ran it. It prints =f002b7ee=
+   for =claude-code=, and all ten published pins match their packages. The
+   catalog's own =tests/test_llm_agent_catalog.nim= asserts exactly this
+   equality, so writing =31fbc6e0= there would break the catalog and every
+   non-Windows consumer.
+
+   The pin also verifies in the *consuming* context. A probe importing
+   agent-harbor's real =repro.nim= (43 registered packages) and printing
+   =canonicalPackageInterfaceFingerprint= for =claude-code=:
+
+   | Context                                                      | Fingerprint |
+   |--------------------------------------------------------------+-------------|
+   | catalog's own tool                                           | =f002b7ee=  |
+   | interface + vendor module together                           | =f002b7ee=  |
+   | agent-harbor's `repro.nim`, reprobuild 0.2.6                 | =f002b7ee=  |
+   | agent-harbor's `repro.nim`, reprobuild v0.2.3 (what CI pins) | =f002b7ee=  |
+   | the Windows runner                                           | =31fbc6e0=  |
+
+** Hypotheses eliminated with evidence
+
+   - *Envelope-version drift.* =EnvelopeVersion= has been =20= since before the
+     catalog was seeded, under both v0.2.3 and 0.2.6. Not a payload-version change.
+   - *A stale pin.* The =claude-code= interface has not changed since the seed
+     commit that wrote the pin, and the tool still prints that value.
+   - *The reprobuild version.* v0.2.3 (=repro-version= in ci.yml:1514, chosen
+     only as the first release whose Windows archive ships reprobuild's sources)
+     and 0.2.6 both give =f002b7ee=.
+   - *The catalog revision on the runner.* The runner syncs =3987e192= and says
+     "the lock does not pin this repo". Nothing under =packages/= differs between
+     =3987e192= and =dev= head: the interface is byte-identical and the pin is the
+     same value.
+   - *The `toolUses` provisioning fold.* =claude-code= declares no =uses:=, so
+     =toInterfaceToolUse= contributes nothing to its payload.
+   - *`publicResources`.* Folded from a module-global registry, but =resourceType=
+     is declared nowhere in agent-harbor, either catalog, or =repro_dsl_stdlib=.
+   - *`defaultToolProvisioning`.* =NoToolProvisioning = ""=, per-package and
+     compile-time; empty in both contexts.
+   - *Source paths and line numbers.* =interfaceFingerprint= normalises every
+     =SourceLocation= to a sentinel (=forFingerprint = true=).
+
+** Where that leaves it
+
+   Every variable reachable from a developer machine is eliminated, and the
+   divergence is localised to what the Windows runner computes. So this is a
+   reprobuild defect -- a published cross-platform pin that cannot be satisfied
+   there -- and no value written into the catalog fixes it.
+
+   The next step is a diagnostic on the runner rather than another guess:
+   =repro debug artifact .repro/dev-env/default/project-interface.rbsz --format=json=
+   prints the interface the extractor actually built, which separates "the
+   fingerprint is computed differently" from "the comparison is fed the wrong
+   interface". Until that is read, the Windows gate is blocked on reprobuild and
+   not on anything in this repository.
