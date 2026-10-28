@@ -306,6 +306,8 @@ pub async fn run_enroll(
                 args.request_id
             )
         })?;
+    // The OpenAI gate (campaign boundary): refused before any page contract is read.
+    ah_credentials::enrollment::refuse_openai_provider_drivers(&intent)?;
     let wants = |factor: EnrollFactor| intent.enroll.contains(&factor);
     let mints_token = intent.purpose == EnrollPurpose::MintIssuedToken;
     if mints_token && args.consent_url.is_none() {

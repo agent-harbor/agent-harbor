@@ -691,6 +691,15 @@ The end-to-end operator runbook for the campaign, including the one-session live
 statement, is `docs/guides/Codex-Session-Credential-Refresh-Runbook.md`. The unattended-use question is
 still open and is not wired; the runbook says so.
 
+### Boundary gate (applied)
+
+The reconciliation in `issues/2026-10-27-needs-decision-reconcile-m17-enrollment-with-the-codex-hand-made-factor-rule.org` stays the record. No amendment lifts the exclusion. What is in force:
+
+- **Driver gate.** `refuse_openai_provider_drivers` in `crates/ah-credentials/src/enrollment.rs` refuses any automated enrolment (passkey, TOTP, email channel, consent-page token mint) for `chatgpt`, `openai` and `codex`. `perform_enrollment` calls it first, and `ah credentials enroll` calls it right after the intent loads, before any page contract is read.
+- **Capability.** `login_capabilities_for` advertises no automated enrolment for the OpenAI entry, which covers codex and openai. Its notice says the factor is created at the provider by hand and sealed with `2fa add-totp`. The default autonomy is `HumanAlways`. The table keys on the provider, so this also applies to the ChatGPT web product, and that scope is flagged for the owner.
+- **Reachability.** The M7 driver is reachable only from code. The M5 device-code path is reachable and operator-approved. The M6 seed storage is reachable and operator-supplied.
+- **Tests.** `crates/ah-credentials/tests/openai_enrollment_gate_m17.rs` (4 cases, no mocks), and `chatgpt_advertises_no_automated_enrolment` in `crates/ah-rest-server/src/handlers/login.rs`.
+
 ## Consolidated live steps (run once, on the high-mem server, when the branch is ready to land)
 
 1. **M2 adoption and sync.** Set `credentials.codex.host-id` on the high-mem server, run

@@ -652,6 +652,7 @@ pub async fn perform_enrollment(
     intent: &EnrollmentIntent,
     inputs: &EnrollmentInputs,
 ) -> Result<EnrollmentOutcome> {
+    refuse_openai_provider_drivers(intent)?;
     let account = intent.account_name()?;
     check_inputs(intent, inputs)?;
     let mut enrolled = Vec::new();
@@ -1120,5 +1121,49 @@ mod tests {
             enroll: vec![],
         };
         assert!(intent.account_name().is_err());
+    }
+}
+
+/// Whether a provider string names OpenAI or ChatGPT, including the aliases the Codex
+/// login uses. Any such provider is refused by the automated enrolment drivers.
+pub fn is_openai_provider(provider: &str) -> bool {
+    matches!(
+        provider.trim().to_ascii_lowercase().as_str(),
+        "chatgpt" | "openai" | "codex"
+    )
+}
+
+/// Refuses automated enrolment for an OpenAI or ChatGPT account (campaign boundary).
+///
+/// Passkey and authenticator setup, the email channel, and the consent-page token mint all
+/// drive a provider's own pages. For OpenAI accounts that is the excluded act: the operator
+/// creates factors at the provider by hand, and AH seals only what the operator supplies
+/// (`specs/Codex-OAuth-Refresh.md`, § Scope and AUP Boundary). The gate sits here, below every
+/// caller, so no path reaches the drivers for these providers.
+pub fn refuse_openai_provider_drivers(intent: &EnrollmentIntent) -> Result<()> {
+    let drives_pages =
+        !intent.enroll.is_empty() || intent.purpose == EnrollPurpose::MintIssuedToken;
+    if drives_pages && is_openai_provider(&intent.provider) {
+        return Err(Error::Validation(format!(
+            "automated enrolment is not available for OpenAI/ChatGPT accounts ({}): create the \
+             factor at the provider by hand and seal it with `ah credentials 2fa add-totp`",
+            intent.provider
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod openai_gate_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_are_recognised() {
+        for p in ["chatgpt", "openai", "codex", " Codex "] {
+            assert!(is_openai_provider(p), "{p}");
+        }
+        for p in ["claude", "gemini", "grok", "cursor", ""] {
+            assert!(!is_openai_provider(p), "{p}");
+        }
     }
 }

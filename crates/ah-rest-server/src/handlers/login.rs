@@ -990,14 +990,13 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
                 "Projects",
                 "your plan's limits",
             ]),
-            // TOTP is the confirmed unattended factor (Discovery D2). An
-            // AH-managed soft-passkey is NOT offered yet: whether a provider
-            // accepts a non-attested soft-passkey is an unconfirmed M15 open
-            // question, so offering it would mislead (see the Claude case).
+            // OpenAI and ChatGPT accounts (including Codex, which maps here) advertise no
+            // automated factor enrolment. Creating a passkey or authenticator factor at the
+            // provider is the operator's own act, and AH seals only what the operator supplies.
             keep_signed_in: KeepSignedInCapability {
-                available: true,
-                methods: vec![EnrollFactor::Totp],
-                default: Some(EnrollFactor::Totp),
+                available: false,
+                methods: vec![],
+                default: None,
             },
             issued_token: IssuedTokenCapability {
                 available: false,
@@ -1005,8 +1004,11 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
                 lifetime: None,
                 recommended: false,
             },
-            notice: None,
-            default_autonomy: LoginAutonomy::StoredFactors,
+            notice: Some(
+                "Create the sign-in factor at OpenAI yourself, then seal the seed with `ah credentials 2fa add-totp`. Agent Harbor does not set up factors at OpenAI."
+                    .into(),
+            ),
+            default_autonomy: LoginAutonomy::HumanAlways,
         },
         "claude" => LoginCapabilitiesResponse {
             provider: "claude".into(),
@@ -1141,14 +1143,22 @@ mod login_capabilities_tests {
 
     #[test]
     #[serial_test::parallel(env)]
-    fn chatgpt_offers_totp_not_passkey() {
-        // Passkey is withheld until per-provider soft-passkey acceptance is
-        // confirmed (M15); TOTP is the confirmed unattended factor (Discovery D2).
-        let caps = login_capabilities_for("chatgpt");
-        assert!(caps.keep_signed_in.available);
-        assert_eq!(caps.keep_signed_in.methods, vec![EnrollFactor::Totp]);
-        assert!(!caps.keep_signed_in.methods.contains(&EnrollFactor::Passkey));
-        assert!(!caps.issued_token.available);
+    fn chatgpt_advertises_no_automated_enrolment() {
+        // Campaign boundary: creating a factor at OpenAI is the operator's own act. No
+        // passkey, TOTP or token mint is advertised as automated for any OpenAI alias.
+        for p in ["chatgpt", "openai", "codex"] {
+            let caps = login_capabilities_for(p);
+            assert_eq!(caps.provider, "chatgpt", "{p} maps to the OpenAI entry");
+            assert!(!caps.keep_signed_in.available, "{p}");
+            assert!(caps.keep_signed_in.methods.is_empty(), "{p}");
+            assert_eq!(caps.keep_signed_in.default, None, "{p}");
+            assert!(!caps.issued_token.available, "{p}");
+            assert!(
+                caps.notice.is_some(),
+                "{p} says where the factor is created"
+            );
+            assert_eq!(caps.default_autonomy, LoginAutonomy::HumanAlways, "{p}");
+        }
     }
 
     #[test]
