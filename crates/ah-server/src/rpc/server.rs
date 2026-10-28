@@ -11,13 +11,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
-    ControlResponse, GetInitialTasksResponse, GetServerConnectionsResponse, LaunchCommandsResponse,
-    LaunchTaskResponse, MintSessionCapabilityRequest, MintSessionCapabilityResponse,
-    MintUiCredentialRequest, MintUiCredentialResponse, OpenSessionSocketTunnelResponse,
-    PrepareSessionResponse, PrepareWorkspaceResponse, ReconcileFleetResponse,
-    RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
-    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse, TaskEventPush,
-    UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
+    ControlResponse, GetInitialTasksResponse, GetRemoteSessionsResponse,
+    GetServerConnectionsResponse, LaunchCommandsResponse, LaunchTaskResponse,
+    MintSessionCapabilityRequest, MintSessionCapabilityResponse, MintUiCredentialRequest,
+    MintUiCredentialResponse, OpenSessionSocketTunnelResponse, PrepareSessionResponse,
+    PrepareWorkspaceResponse, ReconcileFleetResponse, RegisterExternalSessionResponse,
+    SaveDraftResponse, SendPromptResponse, SessionStreamFramePush, SetMcpConfigPathResponse,
+    StopTaskResponse, SubscribeAckResponse, SubscribeSessionEventsRequest,
+    SubscribeSessionEventsResponse, TaskEventPush, UI_CREDENTIAL_CONNECTION_GUI_TOKEN,
+    UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE, UnsubscribeSessionEventsResponse,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -31,7 +33,9 @@ use ah_domain_types::AgentChoice;
 use ah_ipc::{BoxedIpcStream, IpcStream};
 use ah_rest_client::{RestClient, auth::AuthConfig};
 
-use crate::server_pool::{ServerConnectionPool, ServerConnectionStatus};
+use crate::adaptive_stream::ElevatedFrame;
+use crate::server_pool::ServerConnectionStatus;
+use crate::upstream::{RemoteSessionsSnapshot, UpstreamBroker};
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -772,7 +776,9 @@ fn mint_ui_credential(
 /// The production daemon's control-socket surface: everything
 /// [`serve_control_socket_with_remote_tunnel_and_fleet`] serves, plus SDS5's
 /// `MintUiCredential` for the attested `control_peer`, plus
-/// Federated-Remote-Daemon M1's `GetServerConnections` from `server_pool`.
+/// Federated-Remote-Daemon M1's `GetServerConnections` and M2's
+/// `SubscribeSessionEvents` / `UnsubscribeSessionEvents` / `GetRemoteSessions`
+/// from `upstream`.
 pub async fn serve_daemon_control_socket<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
     stream: impl IpcStream + 'static,
@@ -780,7 +786,7 @@ pub async fn serve_daemon_control_socket<TM: TaskManager + ?Sized + 'static>(
     resolver: Option<SessionSocketResolver>,
     fleet_reconciler: Option<FleetReconciler>,
     control_peer: ControlPeer,
-    server_pool: Option<ServerConnectionPool>,
+    upstream: Option<UpstreamBroker>,
 ) -> Result<()> {
     serve_control_socket_inner(
         task_manager,
@@ -789,7 +795,7 @@ pub async fn serve_daemon_control_socket<TM: TaskManager + ?Sized + 'static>(
         remote_workspace,
         fleet_reconciler,
         control_peer,
-        server_pool,
+        upstream,
     )
     .await
 }
@@ -801,7 +807,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
     remote_workspace: Option<RemoteWorkspaceProxy>,
     fleet_reconciler: Option<FleetReconciler>,
     control_peer: ControlPeer,
-    server_pool: Option<ServerConnectionPool>,
+    upstream: Option<UpstreamBroker>,
 ) -> Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(writer));
@@ -812,6 +818,12 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         control_peer.ui_minter.clone(),
         control_peer.session_minter.clone(),
     );
+    // Federated-Remote-Daemon M2: this connection's elevated session
+    // subscriptions. Dropped with this frame however the loop ends, which
+    // aborts their forwarding tasks and so releases every elevation lease
+    // the peer held: a peer that crashes counts down like one that
+    // unsubscribes.
+    let mut session_subscriptions = SessionSubscriptions::default();
 
     loop {
         let req = match read_request(&mut reader).await {
@@ -838,6 +850,31 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
         if let ControlRequest::MintSessionCapability(r) = &req {
             let response = mint_session_capability(r, &control_peer, &mut bound_credentials);
             send(&writer, ControlResponse::MintSessionCapability(response)).await;
+            continue;
+        }
+        // Federated-Remote-Daemon M2: elevated subscriptions belong to this
+        // connection, so they are handled here, next to its state.
+        if let ControlRequest::SubscribeSessionEvents(r) = &req {
+            let response = subscribe_session_events(
+                r,
+                upstream.as_ref(),
+                &writer,
+                &next_subscription_id,
+                &mut session_subscriptions,
+            );
+            send(&writer, ControlResponse::SubscribeSessionEvents(response)).await;
+            continue;
+        }
+        if let ControlRequest::UnsubscribeSessionEvents(r) = &req {
+            let ok = session_subscriptions.remove(r.subscription_id);
+            send(
+                &writer,
+                ControlResponse::UnsubscribeSessionEvents(UnsubscribeSessionEventsResponse {
+                    request_id: r.request_id,
+                    ok,
+                }),
+            )
+            .await;
             continue;
         }
 
@@ -948,7 +985,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             next_subscription_id.clone(),
             remote_workspace.clone(),
             fleet_reconciler.clone(),
-            server_pool.as_ref(),
+            upstream.as_ref(),
         )
         .await;
     }
@@ -968,7 +1005,7 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
     next_subscription_id: Arc<AtomicU64>,
     remote_workspace: Option<RemoteWorkspaceProxy>,
     fleet_reconciler: Option<FleetReconciler>,
-    server_pool: Option<&ServerConnectionPool>,
+    upstream: Option<&UpstreamBroker>,
 ) {
     match req {
         ControlRequest::Ping(id) => {
@@ -1527,8 +1564,8 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             // Federated-Remote-Daemon M1: the pool's rows carry no credential
             // (`ServerConnectionStatus`), so any local peer may read them.
             let id = r.request_id;
-            let result: Result<Vec<ServerConnectionStatus>, String> = match server_pool {
-                Some(pool) => Ok(pool.status()),
+            let result: Result<Vec<ServerConnectionStatus>, String> = match upstream {
+                Some(upstream) => Ok(upstream.pool().status()),
                 None => Err(SERVER_POOL_UNCONFIGURED.to_string()),
             };
             match serde_json::to_vec(&result) {
@@ -1554,6 +1591,171 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                 }
             }
         }
+        ControlRequest::GetRemoteSessions(r) => {
+            // Federated-Remote-Daemon M2: the index carries session ids,
+            // statuses, agents and credential-free repository URLs only.
+            let id = r.request_id;
+            let result: Result<RemoteSessionsSnapshot, String> = match upstream {
+                Some(upstream) => Ok(upstream.snapshot()),
+                None => Err(SERVER_POOL_UNCONFIGURED.to_string()),
+            };
+            match serde_json::to_vec(&result) {
+                Ok(result_json) => {
+                    send(
+                        &writer,
+                        ControlResponse::GetRemoteSessions(GetRemoteSessionsResponse {
+                            request_id: id,
+                            result_json,
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode GetRemoteSessions result: {e}"),
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
+        // Answered by the connection loop, which holds the state they need;
+        // they never reach here.
+        ControlRequest::SubscribeSessionEvents(r) => {
+            send(
+                &writer,
+                ControlResponse::internal(r.request_id, "SubscribeSessionEvents is per connection"),
+            )
+            .await;
+        }
+        ControlRequest::UnsubscribeSessionEvents(r) => {
+            send(
+                &writer,
+                ControlResponse::internal(
+                    r.request_id,
+                    "UnsubscribeSessionEvents is per connection",
+                ),
+            )
+            .await;
+        }
+    }
+}
+
+/// One connection's elevated session subscriptions, by subscription id. Each
+/// forwarding task owns its [`crate::adaptive_stream::ElevatedSubscription`];
+/// aborting the task drops it, which counts the elevation down.
+#[derive(Default)]
+struct SessionSubscriptions {
+    tasks: std::collections::HashMap<u64, tokio::task::JoinHandle<()>>,
+}
+
+impl SessionSubscriptions {
+    fn insert(&mut self, subscription_id: u64, task: tokio::task::JoinHandle<()>) {
+        // Forget tasks that ended on their own (their peer stopped reading).
+        self.tasks.retain(|_, task| !task.is_finished());
+        self.tasks.insert(subscription_id, task);
+    }
+
+    /// End subscription `subscription_id`; `false` when this connection does
+    /// not hold it.
+    fn remove(&mut self, subscription_id: u64) -> bool {
+        match self.tasks.remove(&subscription_id) {
+            Some(task) => {
+                task.abort();
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+impl Drop for SessionSubscriptions {
+    fn drop(&mut self) {
+        for (_, task) in self.tasks.drain() {
+            task.abort();
+        }
+    }
+}
+
+/// Answer a `SubscribeSessionEvents`: elevate the session and forward its
+/// frames to this connection until it unsubscribes or closes.
+fn subscribe_session_events(
+    request: &SubscribeSessionEventsRequest,
+    upstream: Option<&UpstreamBroker>,
+    writer: &Arc<Mutex<ControlWriter>>,
+    next_subscription_id: &AtomicU64,
+    subscriptions: &mut SessionSubscriptions,
+) -> SubscribeSessionEventsResponse {
+    let refuse = |error: String| SubscribeSessionEventsResponse {
+        request_id: request.request_id,
+        ok: false,
+        subscription_id: 0,
+        server: Vec::new(),
+        error: error.into_bytes(),
+    };
+    let Some(upstream) = upstream else {
+        return refuse(SERVER_POOL_UNCONFIGURED.to_string());
+    };
+    let session_id = String::from_utf8_lossy(&request.session_id).to_string();
+    let server = String::from_utf8_lossy(&request.server).to_string();
+    let subscribed = if server.is_empty() {
+        upstream.streams().subscribe(&session_id)
+    } else {
+        upstream.streams().subscribe_on(&server, &session_id)
+    };
+    let mut subscription = match subscribed {
+        Ok(subscription) => subscription,
+        Err(error) => return refuse(error.to_string()),
+    };
+    let subscription_id = next_subscription_id.fetch_add(1, Ordering::SeqCst);
+    let server = subscription.server().to_string();
+    let writer = Arc::clone(writer);
+    let task = tokio::spawn(async move {
+        loop {
+            let frame = match subscription.recv().await {
+                Ok(frame) => frame,
+                Err(RecvError::Lagged(_)) => {
+                    if !try_send(&writer, ControlResponse::lagged(subscription_id)).await {
+                        return;
+                    }
+                    continue;
+                }
+                Err(RecvError::Closed) => return,
+            };
+            let ended = matches!(frame, ElevatedFrame::Ended { .. });
+            let frame_json = match serde_json::to_vec(&frame) {
+                Ok(json) => json,
+                Err(error) => {
+                    warn!(?error, "encode an elevated session frame failed");
+                    continue;
+                }
+            };
+            if !try_send(
+                &writer,
+                ControlResponse::SessionStreamFrame(SessionStreamFramePush {
+                    subscription_id,
+                    frame_json,
+                }),
+            )
+            .await
+                || ended
+            {
+                // The peer stopped reading, or the session's streams are
+                // over: dropping the subscription counts the elevation down.
+                return;
+            }
+        }
+    });
+    subscriptions.insert(subscription_id, task);
+    SubscribeSessionEventsResponse {
+        request_id: request.request_id,
+        ok: true,
+        subscription_id,
+        server: server.into_bytes(),
+        error: Vec::new(),
     }
 }
 
@@ -1830,63 +2032,7 @@ mod ui_credential_tests {
     /// The task manager of the connection-binding tests. A `MintUiCredential`
     /// is answered by the connection loop and never reaches it.
     #[cfg(target_os = "linux")]
-    pub(super) struct NoTaskManager;
-
-    #[async_trait::async_trait]
-    #[cfg(target_os = "linux")]
-    impl TaskManager for NoTaskManager {
-        fn set_mcp_config_path(&self, _mcp_config_path: Option<String>) {}
-        fn description(&self) -> &str {
-            "none (test)"
-        }
-        async fn launch_task(&self, _params: TaskLaunchParams) -> TaskLaunchResult {
-            TaskLaunchResult::Failure {
-                error: "none".to_string(),
-            }
-        }
-        async fn save_draft_task(
-            &self,
-            _draft_id: &str,
-            _description: &str,
-            _repository: &str,
-            _branch: &str,
-            _models: &[AgentChoice],
-        ) -> SaveDraftResult {
-            SaveDraftResult::Failure {
-                error: "none".to_string(),
-            }
-        }
-        async fn stop_task(&self, _task_id: &str) -> TaskStopResult {
-            TaskStopResult::Failure {
-                error: "none".to_string(),
-            }
-        }
-        async fn clear_task(&self, _task_id: &str) -> TaskStopResult {
-            TaskStopResult::Failure {
-                error: "none".to_string(),
-            }
-        }
-        async fn get_initial_tasks(
-            &self,
-        ) -> (
-            Vec<ah_domain_types::TaskInfo>,
-            Vec<ah_domain_types::TaskExecution>,
-        ) {
-            (Vec::new(), Vec::new())
-        }
-        fn task_events_receiver(
-            &self,
-            _task_id: &str,
-        ) -> tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent> {
-            tokio::sync::broadcast::channel(1).1
-        }
-        fn launch_commands(
-            &self,
-            _params: &TaskLaunchParams,
-        ) -> Vec<ah_core::task_manager::TaskLaunchCommand> {
-            Vec::new()
-        }
-    }
+    pub(super) use crate::test_support::NullTaskManager as NoTaskManager;
 }
 
 #[cfg(all(test, unix))]

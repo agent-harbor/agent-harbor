@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M2: Coarse Lifecycle Sync & Adaptive Event Streaming over the M1 pool
-  :last_updated: 2026-10-25
-  :current_milestone: M2
-  :executive_summary: M1 done: the daemon keeps one HTTP/2 connection per enabled server (probes, jittered backoff, status RPC, tray feed). Architecture and milestone tracking for the Federated Remote Daemon initiative, enabling single persistent upstream connections, adaptive traffic throttling, federated multi-dashboard support, transparent CLI brokering, and federated search.
+  :next_steps: Implement M3: Daemon Session Routing Table & Transparent CLI Brokering over the M2 session index
+  :last_updated: 2026-10-27
+  :current_milestone: M3
+  :executive_summary: M1 and M2 done: the daemon keeps one HTTP/2 connection per enabled server (probes, jittered backoff, status RPC, tray feed), follows each server's session lifecycle feed into an index of remote sessions with cursor-based diff recovery, and elevates a remote session to its event and PTY streams only while a local consumer subscribes. Architecture and milestone tracking for the Federated Remote Daemon initiative, enabling single persistent upstream connections, adaptive traffic throttling, federated multi-dashboard support, transparent CLI brokering, and federated search.
   :status: active
   :END:
 
@@ -165,35 +165,91 @@
 
 ** M2: Coarse Lifecycle Sync & Adaptive Event Streaming
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Implement coarse background subscription: local daemon subscribes to high-level lifecycle events (SessionCreated, SessionStatusChanged, SessionCompleted) from all connected servers.
-    - [ ] Maintain local in-memory session index mapping session_id to originating server, current status, agent, repo, and timestamps.
-    - [ ] Implement dynamic elevation: when a local UI consumer requests session events (SubscribeSessionEvents), daemon opens fine-grained PTY and event streams from the remote server.
-    - [ ] Implement automatic downgrade: when the local subscriber count for a session reaches zero, daemon unsubscribes from the high-rate stream and resumes coarse tracking.
-    - [ ] Carry the coarse subscription and every elevated stream over the M1 pool's pooled client (ServerConnectionPool::client; additional HTTP/2 streams on the same connection, never a new connection), and after a reconnect replay the lifecycle events missed while offline (diff recovery, Remote-Mode.md §3.1), so the session index converges without a full resync.
+    - [x] Implement coarse background subscription: local daemon subscribes to high-level lifecycle events (SessionCreated, SessionStatusChanged, SessionCompleted) from all connected servers.
+    - [x] Maintain local in-memory session index mapping session_id to originating server, current status, agent, repo, and timestamps.
+    - [x] Implement dynamic elevation: when a local UI consumer requests session events (SubscribeSessionEvents), daemon opens fine-grained PTY and event streams from the remote server.
+    - [x] Implement automatic downgrade: when the local subscriber count for a session reaches zero, daemon unsubscribes from the high-rate stream and resumes coarse tracking.
+    - [x] Carry the coarse subscription and every elevated stream over the M1 pool's pooled client (ServerConnectionPool::client; additional HTTP/2 streams on the same connection, never a new connection), and after a reconnect replay the lifecycle events missed while offline (diff recovery, Remote-Mode.md §3.1), so the session index converges without a full resync.
 
 *** Verification
     - test_name: test_coarse_lifecycle_sync_receives_new_remote_sessions
+      file: crates/ah-server/tests/federated_session_sync.rs
       description: Verifies that when a session is launched on an upstream server, the local daemon receives the creation event and updates its in-memory index.
-      status: pending
+      status: passing
+      vacuity_guard: Runs the real ah-rest-server (database session store, API-key auth, real lifecycle feed and session list) behind a loopback relay that counts accepted connections. A session launched with POST /api/v1/tasks must reach the index as an Upserted change of kind SessionCreated with server "hub", status queued, agent claude and timestamps; a status change follows; the sync status must show exactly 1 list resync (the initial view), 2 applied events and 1 feed open, and the relay exactly 1 accepted connection. The relay then cuts every connection; a session launched and a status completed while offline must reach the index after the relay returns with still 1 resync, 2 feed opens, exactly 2 replayed events and 2 accepted connections in all; the API key never reaches the log.
+      falsifying_mutation: Making the sync reopen the feed without its cursor (resume = None) fails it ("a resumable cursor needs no resync": full_resyncs 2, events_replayed 0).
+      allowed_mocks: None on the server side; the relay is a byte-level TCP forwarder standing in for the network, and cutting it stands in for an outage.
 
     - test_name: test_adaptive_streaming_elevates_and_downgrades_on_demand
+      file: crates/ah-server/tests/federated_session_sync.rs
       description: Verifies that fine-grained PTY frames are only requested from the remote server while a local consumer is subscribed, and stops immediately upon detachment.
-      status: pending
+      status: passing
+      vacuity_guard: The upstream stand-in counts, server-side, each event/PTY stream it opens, each one still open (a guard dropped with the response body) and each PTY frame it produces, plus accepted TCP connections. With the session in the index and no consumer, 0 streams are opened and 0 PTY frames produced. Two consumers on the real control-socket loop (SubscribeSessionEvents, one resolved through the index) share 1 event and 1 PTY stream; the first unsubscribing leaves them open; the second consumer's connection being dropped without unsubscribing closes both within 1 s, after which the frame counter stays still for 400 ms; a new consumer reopens them (2nd open) and dropping it closes them; GetRemoteSessions reports the index; an unknown session is refused; and the stand-in accepted exactly 1 connection throughout.
+      falsifying_mutation: Making the last lease's drop keep the elevation's task running (forget instead of abort) fails it ("timed out after 2s waiting for the upstream streams closed").
+      allowed_mocks: The upstream is a loopback axum stand-in for ah server serving the health probe, the lifecycle feed and the two session streams; it is the only way to observe server-side stream opens and closes. The control socket is the real connection loop over an in-memory duplex stream.
 
-*** Modules to Study & Entry Points
-    - crates/ah-server/src/recorder.rs - RecordingAggregator and event fan-out
-    - crates/ah-server/src/uploader.rs - Upstream event pipeline
-    - crates/ah-rest-server/src/handlers/recording.rs - Server-side recording ingestion
+    - test_name: lifecycle_sync_resyncs_from_the_session_list_after_a_server_restart
+      file: crates/ah-server/tests/federated_session_sync.rs
+      description: A server restart (same database, new feed epoch) makes the server answer the daemon's old cursor with resync; the index is rebuilt from the session list, including a session created while the daemon was away, with 0 replayed events and a cursor of the new epoch, and live changes flow again afterwards.
+      status: passing
+
+    - test_name: the_feed_resyncs_without_a_cursor_streams_live_and_replays_exactly_after_one
+      file: crates/ah-rest-server/tests/session_lifecycle_feed.rs
+      description: The real endpoint sends resync(no_cursor) first, then live session_created / session_status_changed frames with cursors; reconnecting with ?after= replays exactly the two changes made meanwhile, then caught_up (replayed 2), then live; Last-Event-ID resumes like the query; a foreign-epoch or malformed cursor gets resync (unknown_epoch / invalid_cursor).
+      status: passing
+
+    - test_name: the_feed_refuses_an_unauthenticated_caller
+      file: crates/ah-rest-server/tests/session_lifecycle_feed.rs
+      description: Without a credential, or with a wrong API key, the feed answers 401.
+      status: passing
+
+    - test_name: test_session_lifecycle_feed_is_scoped_to_authenticated_tenant
+      file: crates/ah-rest-server/tests/tenant_isolation.rs
+      description: In multi-tenant mode each tenant's feed carries only its own sessions' changes, live and in a replay after a cursor.
+      status: passing
+
+    - test_name: the_database_store_records_creation_transitions_and_deletion
+      file: crates/ah-rest-server/src/session_lifecycle.rs
+      description: The database session store records created, status-changed (once, not for a write without a status change), completed (the recorder's terminal publication) and removed; with the journal's numbering, de-duplication, replay window and cursor validation unit tests beside it.
+      status: passing
+
+    - test_name: session_subscription_variants_round_trip_after_get_server_connections
+      file: crates/ah-core/src/control_plane_wire.rs
+      description: SubscribeSessionEvents, UnsubscribeSessionEvents, GetRemoteSessions and the SessionStreamFrame push round-trip and are appended after GetServerConnections.
+      status: passing
+
+*** Implementation Details
+    - Server feed. GET /api/v1/session-lifecycle/events (crates/ah-rest-server/src/handlers/session_lifecycle.rs), next to GET /api/v1/sessions in the authenticated API router, so the same auth and tenant middleware applies. Frames: lifecycle (SessionLifecycleEvent: kind session_created / session_status_changed / session_completed / session_removed, session id, status, previous status, agent, credential-free repo URL, created/updated/ended timestamps), resync {cursor, reason} and caught_up {cursor, replayed}; keep-alive every 15 s. A cursor is <epoch>-<seq>; ?after= (or ?from=, else Last-Event-ID) replays the changes after it, then caught_up. No cursor, a malformed one, another epoch, one older than the window, or a subscriber that lagged past the window get resync first: the client lists sessions and keeps reading the same stream. Scoping: org_matches_tenant (extracted from session_matches_tenant) on each record's org, and for a caller in a team context the record's team scope (org-level or the caller's team), looked up through session_team_scope_for_tenant when the record carries none, failing closed. A store without a journal answers 501. Contract types in crates/ah-rest-api-contract/src/session_lifecycle.rs. SessionFailed is session_completed with status failed (the kind says the session ended; the status says how).
+    - Journal (crates/ah-rest-server/src/session_lifecycle.rs). Per process, in memory: a random epoch, sequence numbers from 1, the last 4096 changes for replay, and the status last published per session (a write that does not change it publishes nothing). Records are appended and broadcast under one lock, so a subscription taken with its replay sees each change exactly once. Fed by SessionStore::session_lifecycle (new trait method, default None) in DatabaseSessionStore (create, insert, cache_persisted, update_session, publish_recorder_terminal_status, a cache refresh that finds a newer durable status, delete; shared with the hosted background store through with_shared_runtime_state_background), InMemorySessionStore and MockControlSessionStore. Limitation by design: a status written to the durable row by another process reaches the feed when this process next reads that session, and a multi-replica deployment gives each replica its own epoch, so switching replicas costs one list resync.
+    - Daemon index (crates/ah-server/src/session_index.rs). RemoteSessionIndex keyed by (server, session_id): get, get_on, server_of (what M3's routing table resolves remote sessions through), sessions, sessions_on, subscribe (IndexChange: Upserted with the lifecycle kind, Removed, Resynced, ServerDropped), and per-server ServerSyncStatus (live, cursor, stream_opens, events_applied, events_replayed, full_resyncs, feed_unsupported, last_error).
+    - Coarse sync (crates/ah-server/src/lifecycle_sync.rs). A supervisor on the pool's events starts one follower per server (Presence/Attempt/RetryScheduled) and stops it on Removed, dropping that server's sessions. A follower takes ServerConnectionPool::client only while online (waiting for the next online presence otherwise), opens the feed with its cursor, applies frames, resyncs from paged GET /api/v1/sessions on resync, and keeps its cursor across reconnects (diff recovery). Feed idle timeout 45 s, retry 2 s; a server without the feed (404/405/501) is refreshed from its list every 60 s while online. Tasks hold the pool through the new WeakServerConnectionPool (ServerConnectionPool::downgrade), so the sync never keeps connections alive.
+    - Elevation (crates/ah-server/src/adaptive_stream.rs). AdaptiveStreamManager::subscribe(session_id) (server from the index) or subscribe_on(server, session_id) returns an ElevatedSubscription holding a Lease. The first subscriber spawns the elevation task, which opens GET /api/v1/sessions/{id}/events and /pty through the pooled client (a PTY answer of 404/405/501 leaves events only; an events 404 ends it) and publishes ElevatedFrame (connected, event with stream events|pty, interrupted, ended) to a broadcast fan-out with a 4096-frame backlog for late joiners, taken atomically with the subscription. Lease::drop counts down and at zero removes the elevation and aborts its task, dropping both response bodies (HTTP/2 RST_STREAM) — so unsubscribe, a closed control connection, a cancelled or panicking forwarder all count down. After a drop the task waits for the server, resumes the event stream from its history cursor (last id plus the id-less live session frames since) and restarts the PTY stream with connected {resumed: true}.
+    - Control socket. New variants appended after GetServerConnections: SubscribeSessionEvents {session_id, server (empty: from the index)} -> SubscribeSessionEvents {ok, subscription_id, server, error} then SessionStreamFrame pushes (ElevatedFrame JSON); UnsubscribeSessionEvents; GetRemoteSessions -> JSON Result<RemoteSessionsSnapshot {sessions, servers, elevations}, String>. Subscriptions are per connection (SessionSubscriptions, dropped with the connection loop, aborting the forwarders). Client helpers in crates/ah-server/src/rpc/client.rs: remote_sessions_on_stream, subscribe_session_events_on_stream, read_session_stream_frame, unsubscribe_session_events_on_stream.
+    - Wiring. UpstreamBroker (crates/ah-server/src/upstream.rs) bundles the pool, the sync and the elevation manager; serve_daemon_control_socket now takes Option<UpstreamBroker> in place of the pool. The daemon runtime starts it right after the pool and shuts it down before the pool. specs/Remote-Mode.md §3.1 and §3.2 describe the implementation; the roadmap rows are updated.
+    - For M3–M5. M3's routing table resolves a remote session through UpstreamBroker::index().server_of and proxies through UpstreamBroker::pool().client. M4 merges RemoteSessionIndex::sessions into get_initial_tasks and follows RemoteSessionIndex::subscribe for live card updates. M5's remote attach view subscribes with SubscribeSessionEvents and renders the pty frames.
+    - Test runs (2026-10-27, loaded host, load average 40–190). just test-rust-package-focused ah-server -E 'binary(federated_session_sync)' 3/3; ah-rest-server new tests (session_lifecycle_feed, the journal unit tests, the tenant-isolation feed test) 10/10; just test-rust-package ah-server 127/127, ah-rest-api-contract 311/311, ah-core 829/829; ah-cli daemon_server_pool, m13c_tray_feed, daemon_metrics and server_catalog 21/21; just test-rust-package ah-rest-server 2819/2823: send_message_retries_timeout_with_stable_transaction_id (twice, Matrix fixtures) and matrix_m1_since_token_persisted failed under load and passed on a focused rerun (10/10), and devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target (a live devcontainer launch) timed out at 180 s as in M1; none touches the changed code. Mutations: the sync resuming without its cursor fails test_coarse_lifecycle_sync_receives_new_remote_sessions (full_resyncs 2, events_replayed 0); the last lease's drop not aborting the elevation fails test_adaptive_streaming_elevates_and_downgrades_on_demand (streams still open after 2 s). Clippy -D warnings clean on ah-rest-api-contract, ah-core, ah-rest-server, ah-server and ah-cli (all targets).
 
 *** Key Source Files
-    - crates/ah-server/src/adaptive_stream.rs - Dynamic telemetry elevation and subscription manager
-    - crates/ah-core/src/local_task_manager.rs - Session event dispatch and subscription tracking
+    - crates/ah-rest-api-contract/src/session_lifecycle.rs - Lifecycle feed contract: events, resync/caught_up frames, cursor
+    - crates/ah-rest-server/src/session_lifecycle.rs - Per-process lifecycle journal (epoch, replay window, de-duplication)
+    - crates/ah-rest-server/src/handlers/session_lifecycle.rs - GET /api/v1/session-lifecycle/events (scoping, replay, resync)
+    - crates/ah-rest-server/src/models.rs - SessionStore::session_lifecycle and the store hooks
+    - crates/ah-rest-server/src/mock_control_store.rs - The mock control plane's hooks
+    - crates/ah-server/src/session_index.rs - RemoteSessionIndex
+    - crates/ah-server/src/lifecycle_sync.rs - Coarse lifecycle sync and diff recovery
+    - crates/ah-server/src/adaptive_stream.rs - Elevation, fan-out and lease-counted downgrade
+    - crates/ah-server/src/upstream.rs - UpstreamBroker
+    - crates/ah-server/src/rpc/server.rs - SubscribeSessionEvents / UnsubscribeSessionEvents / GetRemoteSessions
+    - crates/ah-core/src/control_plane_wire.rs - Wire variants
+    - crates/ah-cli/src/daemon/runtime.rs - Daemon wiring
+    - crates/ah-server/tests/federated_session_sync.rs - Verification tests
+    - crates/ah-rest-server/tests/session_lifecycle_feed.rs - Endpoint tests
 
 ** M3: Daemon Session Routing Table & Transparent CLI Brokering
    :PROPERTIES:
@@ -203,7 +259,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Implement SessionRoutingTable in the daemon mapping session_id to Locality::Local or Locality::Remote(server_name).
+    - [ ] Implement SessionRoutingTable in the daemon mapping session_id to Locality::Local or Locality::Remote(server_name), resolving remote sessions through M2's index (UpstreamBroker::index().server_of; a session the index does not list yet is looked up on each online server before the call fails).
     - [ ] Update daemon control socket handlers to accept session inspection and control RPCs: GetSession, StopSession, SendPrompt, GetSessionDiff, GetSessionTimeline.
     - [ ] When a request targets a remote session, the daemon proxies the call over the persistent connection to the corresponding upstream server (the M1 pool's ServerConnectionPool::client, taken per operation; an offline server answers with its GetServerConnections status rather than a new connection attempt).
     - [ ] Update ah-cli session commands (ah session view, ah session stop, ah session prompt, ah session diff) to route through the local daemon without requiring --server or --api-base-url.
@@ -234,7 +290,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Update LocalTaskManager and RpcTaskManager to merge task records across local database and all connected upstream servers on get_initial_tasks().
+    - [ ] Update LocalTaskManager and RpcTaskManager to merge task records across local database and all connected upstream servers on get_initial_tasks(), reading the remote half from M2's RemoteSessionIndex (GetRemoteSessions) and following RemoteSessionIndex::subscribe for live card updates instead of querying each server.
     - [ ] Extend TaskExecution and TaskExecutionViewModel to carry origin_server: Option<String> metadata.
     - [ ] Render origin badges ([local], [work-server], etc.) on task cards in the "Existing Tasks" feed.
     - [ ] Support concurrent dashboard instances: ensure multiple ah tui windows can connect to the daemon simultaneously without race conditions or duplicated streams.
@@ -267,7 +323,7 @@
 *** Deliverables
     - [ ] In dashboard_model.rs, inspect whether a selected task card is locally spawned or remote/external.
     - [ ] For locally spawned tasks: continue driving the local terminal multiplexer (split/focus tmux pane).
-    - [ ] For remote/external tasks: embed or launch the remote attach viewer widget (leveraging ah session attach PTY streaming over the daemon proxy).
+    - [ ] For remote/external tasks: embed or launch the remote attach viewer widget (leveraging ah session attach PTY streaming over the daemon proxy), fed by M2's SubscribeSessionEvents elevation (its pty frames, redrawing on connected {resumed: true}) and unsubscribing on detach.
     - [ ] Provide seamless detachment (Esc / Ctrl-B d) returning to the main dashboard feed without killing the remote session.
 
 *** Verification

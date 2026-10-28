@@ -1479,6 +1479,12 @@ impl Server {
             .route("/sessions", post(handlers::sessions::create_session))
             // GET /sessions - list sessions
             .route("/sessions", get(handlers::sessions::list_sessions))
+            // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
+            // daemon follows for its index of this server's sessions.
+            .route(
+                "/session-lifecycle/events",
+                get(handlers::session_lifecycle::stream_session_lifecycle),
+            )
             .route(
                 "/sessions/:id/files",
                 get(handlers::sessions::list_session_files),
