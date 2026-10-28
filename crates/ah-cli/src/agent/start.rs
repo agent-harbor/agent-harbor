@@ -512,6 +512,10 @@ pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::A
         AgentSoftware::Grok => AgentType::Grok,
         AgentSoftware::Copilot => AgentType::Copilot,
         AgentSoftware::AntiGravity => AgentType::AntiGravity,
+        // No capability row verifies Muse yet (its question and stream
+        // tiers are campaign M8/M9 work), so every lookup degrades to
+        // "unverified"; the arm keys those lookups by the agent's own name.
+        AgentSoftware::Muse => AgentType::Muse,
         _ => return None,
     })
 }
@@ -4701,7 +4705,11 @@ impl AgentStartArgs {
         // wrapper with an `--out-dir` like the capture wrapper, which the
         // sandbox arms make visible to it.
         if let Some(remote) = &self.remote_llm_proxy {
-            let command = super::remote_llm_proxy::prepare_agent_command(
+            // Boxed: this future is inlined into every caller of this function
+            // and from there into `ah`'s entry future, whose debug-build frame
+            // sits within a few kilobytes of the entrypoint stack
+            // (`ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES`).
+            let command = Box::pin(super::remote_llm_proxy::prepare_agent_command(
                 remote,
                 agent,
                 agent_software,
@@ -4709,9 +4717,18 @@ impl AgentStartArgs {
                 self.session_id.as_deref(),
                 self.account.as_deref(),
                 // The Linux sandbox arm runs this command (the relay) inside
-                // the namespace sandbox.
-                cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local",
-            )
+                // the namespace sandbox; the macOS and Windows sandbox arms
+                // run it inside theirs, where no credential shim runs
+                // (Credential-Switching-Shim.md Q2).
+                match (
+                    self.sandbox,
+                    cfg!(target_os = "linux") && self.sandbox_type == "local",
+                ) {
+                    (false, _) => super::remote_llm_proxy::RelayPlacement::Host,
+                    (true, true) => super::remote_llm_proxy::RelayPlacement::LinuxNamespaceSandbox,
+                    (true, false) => super::remote_llm_proxy::RelayPlacement::OtherSandbox,
+                },
+            ))
             .await?;
             return Ok((command, true));
         }
@@ -7451,27 +7468,44 @@ impl AgentStartArgs {
     /// The directory whose `.agents/config.toml` the policy floor must read.
     ///
     /// Starts at `--cwd` (or the process working directory) and walks up to the
-    /// nearest ancestor holding an `.agents` directory, falling back to the
+    /// nearest version-control root ([`config_core::paths::discover_repo_root`],
+    /// the rule every repository-configuration consumer shares —
+    /// `specs/Configuration.md` §"Repository discovery"), falling back to the
     /// starting directory. The walk is bounded by the filesystem root, so it
-    /// terminates on any path; it touches only directory metadata, so it is cheap
-    /// enough to run before every launch.
-    /// TPWI **M18** moved the walk itself into
-    /// [`config_core::paths::discover_repo_root`], because M18 discharges M17
-    /// residual 2 by giving `ah config --explain-security` the same discovery — and
-    /// two independent copies of "which repository is this" is how the gate and the
-    /// report stop describing the same one.
+    /// terminates on any path; it touches only metadata, so it is cheap enough to
+    /// run before every launch.
+    /// TPWI **M18** moved the walk itself into config-core, because M18 discharges
+    /// M17 residual 2 by giving `ah config --explain-security` the same discovery —
+    /// and two independent copies of "which repository is this" is how the gate and
+    /// the report stop describing the same one.
     ///
     /// The fallback to `start` is kept here and deliberately *not* in the shared
-    /// function: for the gate, `Some(<a directory with no .agents>)` and `None` are
-    /// equivalent (`load_config` finds no layer either way), whereas the report needs
-    /// them distinguished so that "outside any repository" can print
-    /// `(no scope set it)` rather than a scope it invented.
+    /// function: for the gate, `Some(<a directory outside any repository>)` and
+    /// `None` differ only in that the former reads that directory's `.agents` (as
+    /// a launch there always has), whereas the report needs them distinguished so
+    /// that "outside any repository" can print `(no scope set it)` rather than a
+    /// scope it invented.
     fn policy_floor_repo_root(cwd: Option<&Path>) -> Option<PathBuf> {
         let start = match cwd {
             Some(path) => path.to_path_buf(),
             None => std::env::current_dir().ok()?,
         };
         config_core::paths::discover_repo_root(&start).or(Some(start))
+    }
+
+    /// The repository every configuration resolution of this launch reads, as
+    /// the text `load_config` takes: [`Self::policy_floor_repo_root`] of
+    /// `--cwd`.
+    ///
+    /// The policy-floor gate and the session must read the **same** repository
+    /// layers. The session's own resolutions (Extras, role Extras, credential
+    /// projection, the role prompt) used to take `--cwd` literally while the gate
+    /// walked up from it, so a launch from a subdirectory was gated on one
+    /// repository's `.agents/config.toml` and configured by another's (or by
+    /// none).
+    pub(crate) fn session_repo_root(&self) -> Option<String> {
+        Self::policy_floor_repo_root(self.cwd.as_deref())
+            .map(|root| root.to_string_lossy().into_owned())
     }
 
     /// TPWI **M17**: the third-party-grant policy floor, evaluated over the
@@ -7528,9 +7562,9 @@ impl AgentStartArgs {
         // would read no repo layer at all — and the hostile `.agents/config.toml`
         // this milestone exists to contain would never reach it. Resolve from
         // `--cwd`, else the process working directory, walking up to the nearest
-        // ancestor that has an `.agents` directory.
-        let repo = Self::policy_floor_repo_root(self.cwd.as_deref())
-            .map(|p| p.to_string_lossy().into_owned());
+        // version-control root — the repository the session itself is configured
+        // from (`Self::session_repo_root`).
+        let repo = self.session_repo_root();
 
         let mut credential_storage =
             ah_config_types::credential_storage::CredentialStorageRequest::default();
@@ -7802,10 +7836,15 @@ impl AgentStartArgs {
         // Decision Q31: an agent listed in `llm-proxy.direct-agents`, and with
         // `llm-proxy.unserved-agents = "direct"` an agent the proxy serves no
         // account of, launch directly instead; both print a line saying so.
+        //
+        // Decision Q96: the ACP client is served as the agent its
+        // `--acp-agent-cmd` bridges to; that agent's capture session and
+        // account are the launch's.
         let remote_launch = super::remote_llm_proxy::resolve_for_launch(
             self.cwd.as_deref(),
             self.llm_api_proxy_url.as_deref(),
             self.agent,
+            self.acp_agent_cmd.as_deref(),
             self.guest_network().as_ref(),
             true,
         )?;
@@ -7861,7 +7900,6 @@ impl AgentStartArgs {
                 let hint = persisted.and_then(|persisted| persisted.associated_account);
                 let opened = super::remote_llm_proxy::open_capture_session(
                     launch.with_session_context(llm_policy, hint),
-                    self.agent,
                     self.session_id.as_deref(),
                     self.account.as_deref(),
                     true,
@@ -7927,7 +7965,7 @@ impl AgentStartArgs {
                             .record_remote_launch(
                                 record,
                                 account,
-                                self.agent,
+                                remote.served_agent(),
                                 &self.directory_exposure.governance,
                             )
                             .await
@@ -8050,11 +8088,17 @@ impl AgentStartArgs {
         // forwarding. Recorded sessions usually inherit AH_TASK_MANAGER_SOCKET
         // from the outer recorder; those should keep the daemon-mediated event
         // path unless a harness opts into direct forwarding.
+        //
+        // Remote LLM proxy (decision Q96): that path runs the bridged agent in
+        // this process, outside the device relay, so a remote-mode launch takes
+        // the standard path instead, whose `ah tui acp-client` runs under the
+        // relay and carries the same direct route itself
+        // (`ah_agents::acp::AcpAgent::prepare_launch`).
         let is_acp_with_socket = should_use_acp_socket_forwarding(
             agent_software,
             self.task_manager_socket.is_some(),
             self.sandbox,
-        );
+        ) && self.remote_llm_proxy.is_none();
 
         let phase_clock = std::time::Instant::now();
         tracing::info!(
@@ -9464,7 +9508,12 @@ impl AgentStartArgs {
                     delegated_cgroup_root,
                     self.sandbox_mode.into(),
                     agent_harbor_daemon_dir.as_deref(),
-                )?;
+                )?
+                // The agent's sandbox never outlives this launcher, even when
+                // it is `SIGKILL`ed: the setup helper and the PID-namespace
+                // init die with it, and the init's death kills the whole
+                // namespace. Signals stay this launcher's own to handle.
+                .dying_with_launcher();
 
                 tracing::debug!("Linux sandbox: sandbox configuration created successfully");
 
@@ -10969,13 +11018,12 @@ impl AgentStartArgs {
         if self.direct_remote_base_url().is_none() {
             self.resolve_prompt_snapshot()?;
         } else if let Some(role) = self.role.as_deref() {
-            let merged = crate::config::load_config(
-                self.cwd.as_ref().and_then(|cwd| cwd.to_str()),
-                None,
-                None,
-            )
-            .map(|resolved| resolved.resolved_json)
-            .unwrap_or(serde_json::Value::Null);
+            // The role is resolved against the session's repository, as the
+            // local assembly does (`session_repo_root`).
+            let merged =
+                crate::config::load_config(self.session_repo_root().as_deref(), None, None)
+                    .map(|resolved| resolved.resolved_json)
+                    .unwrap_or(serde_json::Value::Null);
             ah_prompt_assembly::role::resolve_role(role, &merged)
                 .map_err(|error| anyhow::anyhow!("{error}"))?;
         }
@@ -11246,7 +11294,7 @@ impl AgentStartArgs {
         // resolver reads; the per-scope `[extensions] default` array history feeds the
         // file→key-model bridge under the monotonic floor. A config-load hiccup
         // must not break a launch that uses no Extras.
-        let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+        let repo_path = self.session_repo_root();
         let config_result = match crate::config::load_config(repo_path.as_deref(), None, None) {
             Ok(result) => result,
             Err(error) => {
@@ -11595,7 +11643,7 @@ impl AgentStartArgs {
         // no CLI role flags is a strict no-op.
         let mut loaded_config = None;
         let (session_loop_roles, review_agents) = {
-            let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+            let repo_path = self.session_repo_root();
             match crate::config::load_config(repo_path.as_deref(), None, None) {
                 Ok(result) => {
                     let roles = (
@@ -12160,7 +12208,7 @@ impl AgentStartArgs {
         // (`enforce_third_party_policy_floor`) has already run and is the place that
         // refuses an unreadable layer under a grant.
         {
-            let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
+            let repo_path = self.session_repo_root();
             if let Ok(result) = crate::config::load_config(repo_path.as_deref(), None, None) {
                 // `permits(true)`: the consumer's own documented default when the floor has
                 // no opinion is "project, unless an LLM proxy is supplying the credential",
@@ -14503,6 +14551,22 @@ impl AgentStartArgs {
                 PathBuf::from(".gemini/antigravity-cli/brain"),
                 PathBuf::from(".gemini/antigravity-cli/history.jsonl"),
             ],
+            AgentSoftware::Muse => {
+                // Muse's session logs and the SQLite index that lists them
+                // (`session/list`, the picker, `resume --last`) go together,
+                // so no index row is left naming a pruned session; Muse
+                // recreates the index on its next start (verified with
+                // 1.4.8, campaign M5). The rewind bookkeeping names sessions
+                // too. The MSP view cache lives inside `sessions/`.
+                let data = PathBuf::from(".local/share/muse");
+                vec![
+                    data.join("sessions"),
+                    data.join("session-index.db"),
+                    data.join("session-index.db-wal"),
+                    data.join("session-index.db-shm"),
+                    data.join("rewind-progress-v2"),
+                ]
+            }
             _ => Vec::new(),
         }
     }

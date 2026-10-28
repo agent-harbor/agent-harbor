@@ -383,6 +383,10 @@ struct State {
     anthropic_backend: Option<String>,
     /// The `scope` of every Claude-style refresh grant received.
     claude_grant_scopes: Vec<String>,
+    /// Families whose model requests are answered with OpenAI's
+    /// `usage_limit_reached`, with the seconds to the reset
+    /// ([`RotatingProviderSim::limit_family`]).
+    limited_families: HashMap<usize, u64>,
 }
 
 /// One request to the simulated OpenCode gateway (`opencode.ai/zen/...`).
@@ -825,6 +829,19 @@ impl RotatingProviderSim {
     /// Inject `failure` into the next refresh grant of `style`.
     pub fn inject(&self, style: Style, failure: Inject) {
         State::lock(&self.state).inject.entry(style).or_default().push_back(failure);
+    }
+
+    /// Answer every model request presenting an access token of `family`
+    /// with a `429` usage limit in OpenAI's shape (`usage_limit_reached`,
+    /// `resets_in_seconds`), as ChatGPT answers a ChatGPT login that hit
+    /// its plan's limit, until [`Self::unlimit_family`].
+    pub fn limit_family(&self, family: usize, resets_in_seconds: u64) {
+        State::lock(&self.state).limited_families.insert(family, resets_in_seconds);
+    }
+
+    /// Serve `family`'s model requests again.
+    pub fn unlimit_family(&self, family: usize) {
+        State::lock(&self.state).limited_families.remove(&family);
     }
 
     /// Answer the next inference request of `style` with `401`.
@@ -1287,14 +1304,19 @@ impl RotatingProviderSim {
         let mut state = State::lock(state);
         let now = chrono::Utc::now().timestamp();
         let mut generation = None;
+        let mut token_family = None;
         // An Amp API key is static: valid while the test accepts it.
         let mut valid = (style == Style::Amp && state.amp_keys.contains(&token))
             || (style == Style::Claude
                 && (state.claude_keys.contains(&token) || state.claude_keys.contains(&api_key)));
-        for family in state.families.iter().filter(|family| family.style == style) {
+        for (index, family) in state.families.iter().enumerate() {
+            if family.style != style {
+                continue;
+            }
             if let Some((issued_generation, exp)) = family.access.get(&token) {
                 generation = Some((*issued_generation, family.generation));
                 valid = !family.revoked && *exp > now;
+                token_family = Some(index);
             }
         }
         // A forced 401 answers the next model request (a POST to a
@@ -1314,8 +1336,13 @@ impl RotatingProviderSim {
                 })
             })
             .flatten();
+        let limited = model_request
+            .then(|| token_family.and_then(|family| state.limited_families.get(&family).copied()))
+            .flatten();
         let status = if upgrade {
             426
+        } else if valid && forced.is_none() && limited.is_some() {
+            429
         } else if valid && forced.is_none() {
             200
         } else {
@@ -1331,6 +1358,18 @@ impl RotatingProviderSim {
             path: path.to_string(),
         });
         match status {
+            429 => (
+                429,
+                "application/json",
+                serde_json::json!({
+                    "error": {
+                        "type": "usage_limit_reached",
+                        "message": "The usage limit has been reached",
+                        "resets_in_seconds": limited.unwrap_or_default(),
+                    }
+                })
+                .to_string(),
+            ),
             200 if style == Style::Amp => {
                 state.serial += 1;
                 let query = request.target().split_once('?').map(|(_, query)| query.to_string());

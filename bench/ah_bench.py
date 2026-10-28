@@ -5,7 +5,7 @@
 """Agent Harbor E2E Performance Benchmark.
 
 Measures the overhead that Agent Harbor (sandbox, AgentHarborFS, session recording)
-adds on top of vanilla agent execution by driving ``ah agent sandbox`` with
+adds on top of vanilla agent execution by driving ``ah sandbox`` with
 various filesystem providers and comparing against a plain git-worktree
 baseline.
 
@@ -1312,7 +1312,7 @@ def run_ah_sandbox(
     config: BenchConfig,
     ah_binary: Path,
 ) -> RunResult:
-    """Run through ``ah agent sandbox`` — capture stderr for phase extraction."""
+    """Run through ``ah sandbox`` — capture stderr for phase extraction."""
     assert config.fs_snapshots is not None
 
     # ah-git creates a worktree (not CoW), so it needs dep setup like vanilla.
@@ -1454,10 +1454,10 @@ def run_custom_script(
     extra_env: dict[str, str] | None = None,
     snapshot_mode: str | None = None,
 ) -> RunResult:
-    """Run a custom user script in a project repo via ah agent sandbox.
+    """Run a custom user script in a project repo via ah sandbox.
 
     For vanilla config, creates a git worktree and runs the script there.
-    For AH configs, runs through ``ah agent sandbox --fs-snapshots <provider>``.
+    For AH configs, runs through ``ah sandbox --fs-snapshots <provider>``.
     The script receives the project repo as its working directory.
 
     ``extra_env`` is merged into the child process environment for every
@@ -1715,7 +1715,7 @@ def run_custom_script(
 
         stderr_text = result.stderr.decode(errors="replace") if result.stderr else ""
         stdout_text = result.stdout.decode(errors="replace") if result.stdout else ""
-        # The harness's coarse phases come from ``ah agent sandbox``'s
+        # The harness's coarse phases come from ``ah sandbox``'s
         # tracing on stderr; the script's fine-grained build phases
         # come from AH_BENCH_PHASE_* markers on stdout. Merge them so
         # a single ``phases`` dict carries both views.
@@ -3883,7 +3883,7 @@ class WarmupVariant:
 #
 # `agentharborfs-winfsp` is the Windows spelling of the kernel-mount transport
 # that `agentharborfs-fuse` names on POSIX (libfuse on Linux, macFUSE on macOS,
-# WinFSP on Windows).  See `ah agent sandbox --help` and
+# WinFSP on Windows).  See `ah sandbox --help` and
 # `crates/ah-cli/src/sandbox.rs::FsProviderArg` for the matching decoder.
 # Both names produce the same cell so a cross-platform matrix
 # invocation can pass either.

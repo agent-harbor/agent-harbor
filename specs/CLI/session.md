@@ -970,8 +970,11 @@ use.
 
 `AGENT` is one of `claude-code`, `codex`, `goose`, `opencode`, `grok`,
 `gemini`, `qwen`, `copilot`, `anti-gravity`, `cursor`, `copilot-chat`,
-`windsurf` and `zed`. Copilot, Cursor, Copilot Chat, Windsurf and Zed are
-read-only formats: they are sources of `convert`, never targets. A `zed`
+`windsurf`, `zed` and `muse`. Copilot, Cursor, Copilot Chat, Windsurf, Zed and
+Muse are read-only formats: they are sources of `convert`, never targets. A
+`muse` source is a Muse Code session log,
+`$XDG_DATA_HOME/muse/sessions/<YYYY>/<MM>/<DD>/<id>/session.jsonl`
+([docs/research/Muse-Session-File-Format.md](../../docs/research/Muse-Session-File-Format.md)). A `zed`
 source is Zed's `threads/threads.db` or its legacy LMDB store
 `threads/threads-db.1.mdb/data.mdb`, each of which holds many threads (the
 most recently updated thread with messages is read), or a text thread

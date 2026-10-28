@@ -2662,7 +2662,11 @@ impl AgentLaunch {
         // than return, so it is told which row to settle first, and is given
         // the stop-signal handling to take over before it re-runs itself.
         adopted.hand_to(&mut args);
-        let result = args.run().await;
+        // Boxed, as `ah agent start`'s dispatch in `main.rs` is: inline, the
+        // launch future sets the debug-build frame of this launcher within
+        // reach of the entrypoint stack
+        // (`ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES`).
+        let result = Box::pin(args.run()).await;
         adopted.settle(&result).await;
         result
     }

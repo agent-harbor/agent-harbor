@@ -508,6 +508,7 @@ impl UnifiedSessionEntryBuilder {
             session_socket_grace_period: self.session_socket_grace_period,
             pty_cols: self.pty_cols,
             pty_rows: self.pty_rows,
+            ah_binary: None,
         };
         let terminal_executor = TerminalCommandExecutor::new(terminal_config);
 

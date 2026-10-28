@@ -1,0 +1,37 @@
+#+TITLE: =ah session new= aborts with a stack overflow on its own =ah-main= thread in a debug build
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor @ d37230d438 (origin/agents) and a707e48a70, debug build, NixOS x86_64
+  :area: crates/ah-cli (`ah session new` launch path); crates/ah-cli/tests/session_new_resolves_agent_from_configuration.rs
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-cli --test
+  session_new_resolves_agent_from_configuration= fails
+  =a_configured_default_agent_is_the_agent_session_new_runs=: the spawned
+  =ah session new --non-interactive --no-viewer --no-monitoring --no-sandbox
+  --working-copy in-place "say something"= exits with status 134 after about
+  40 seconds, printing
+
+  #+begin_example
+  thread 'ah-main' (996068) has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  #+end_example
+
+  The other cell of the file, which stops at agent resolution, passes. The
+  failure reproduces with the tree of d37230d438, so it predates the
+  configuration and sandbox fixes it was found beside.
+
+* Expected
+
+  =specs/CLI/session.md= § =ah session new=: the configured agent runs. The
+  overflow is on the binary's own entrypoint thread, not a test thread, so it
+  is not the parsing-on-a-2-MiB-test-thread defect of
+  =issues/2026-10-22-parsing-the-whole-ah-cli-overflows-a-debug-test-threads-2-mib-stack.org=
+  (the binary parses on a 16 MiB thread). The frame that exhausts it was not
+  identified; a =RUST_BACKTRACE=1= run, or the launch path's largest futures
+  (=Box::pin= candidates), is the next step.

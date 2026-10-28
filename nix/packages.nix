@@ -215,6 +215,11 @@
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.
         ../packaging/macos/com.agent-harbor.server.plist
+        # ah-credentials embeds the credential-switching strategy table with
+        # `include_str!` (crates/ah-credentials/src/switch_strategy.rs). Select
+        # only the table: the per-agent measurement logs beside it are not
+        # build inputs.
+        ../agent-credential-switching/strategy.toml
       ];
 
       # Hermetic in-Nix build of the WebUI CSR bundle (webui/app/dist/client),

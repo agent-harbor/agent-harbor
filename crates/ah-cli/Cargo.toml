@@ -504,6 +504,10 @@ ah-native-root = { workspace = true }
 # session-record resolver that scopes a session id to its own organization).
 ah-notification-routing = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+# Plugin Framework X10: `main` calls `ah_plugin_host::reaper::main_if_requested()`
+# first, so the `ah` binary (daemon and foreground proxy alike) serves as its own
+# plugin hosts' per-generation reaper on Linux / macOS.
+ah-plugin-host = { workspace = true }
 # The private command-supervisor re-exec handled in `main` (Unix), and on Linux
 # `process_tree`: stopping what an agent leaves in its branch view
 # (`branch_context::leftovers`).

@@ -4,9 +4,16 @@
 > agy, OpenCode, Amp, Cursor Agent, Gemini CLI and Goose, with the protocol of
 > [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md)
 > (2026-10-26). ✓ The requirement ACS-AREQ1 (stated by the operator on
-> 2026-10-26) is approved, 2026-10-27. ☐ Proposed — the shim of
-> [Credential-Switching-Shim.md](Credential-Switching-Shim.md), which is
-> specified only: it is implemented after the operator approves it.
+> 2026-10-26) is approved, 2026-10-27. ◐ Partially implemented — the shim of
+> [Credential-Switching-Shim.md](Credential-Switching-Shim.md): phase 1 (the
+> strategy table below as data in `agent-credential-switching/strategy.toml`,
+> the shim's writer and protocol, the remote proxy's switch coordinator with
+> M1 for OpenCode and Goose) and phase 2 for remote mode (the shim in the
+> device relay `ah agent start` runs, its key and link) are implemented:
+> a remote-mode Goose session on a held ChatGPT login is switched by M1;
+> OpenCode stays substituted in remote mode because the launch hands it its
+> login in `OPENCODE_AUTH_CONTENT` (Credential-Switching-Shim.md Q4); local
+> mode, Claude Code's M2 writer and M1′ are deferred.
 >
 > Namespace `ACS` (agent credential switching): requirements `ACS-AREQn`,
 > milestones `ACS-Mn`.
@@ -138,6 +145,17 @@ the measuring host).
 | Cursor Agent | 2026.09.10, 2026.09.28; 2026.10.14                              | M6                  | M6                                                       | [Cursor-CLI.md](Cursor-CLI.md#credential-switching)   |
 | Amp          | 0.0.1785701947 – 0.0.1790820109; 0.0.1782120930, 0.0.1792022479 | M6                  | M6                                                       | [Amp.md](Amp.md#credential-switching)                 |
 
+The table is also data: `agent-credential-switching/strategy.toml` holds
+these rows as inclusive version ranges with the measured method of each
+column, and the switch coordinator reads it
+(`ah_credentials::switch_strategy`). A change of the selection changes that
+file and this table together; `just check-agent-credential-switch-coverage`
+fails when a pinned or recorded version lies in no row, or a row disagrees
+with what the decision rules derive from the version's records. The rows
+record the measured selection, M1′ included; while Q1 is open the
+coordinator applies the next rule instead (Claude Code: M2, with the pending
+request substituted; grok: M6).
+
 ## Relation to the existing switching paths
 
 - The proxy-side switching that is implemented today
@@ -174,7 +192,7 @@ the measuring host).
 | Document                                                                   | Contents                                                                                                   |
 | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md) | The measurement protocol, the probe, the record format, the re-run on a pinned-version change, the results |
-| [Credential-Switching-Shim.md](Credential-Switching-Shim.md)               | ☐ The in-agent shim and its channel to the proxy (proposed design)                                         |
+| [Credential-Switching-Shim.md](Credential-Switching-Shim.md)               | ◐ The in-agent shim and its channel to the proxy (phases 1 and 2 implemented; local mode deferred)         |
 | [CLIProxyAPI-Comparison.md](CLIProxyAPI-Comparison.md)                     | How CLIProxyAPI impersonates and rotates each agent, compared with this design                             |
 | Each agent's `Credential switching` section                                | Measured results per version range, method by method, and the strategy selected for each range             |
 

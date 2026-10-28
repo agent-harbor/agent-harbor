@@ -1078,6 +1078,36 @@ impl<'a> CommandStore<'a> {
         Ok(state)
     }
 
+    /// The verb and payload of the command `command_id`, when it is a command
+    /// for `executor_id` of `org_id`: what the gateway delivered, read back so
+    /// that a later request on the same connection can be checked against it.
+    /// A session-scoped executor identity may redeem only its own session's
+    /// credentials (Executor-Enrollment §3.1.1), and the session a grant is
+    /// for is the session its command's request names. The gateway runs it
+    /// on its own login, whose policy on `commands` is organization-agnostic,
+    /// so the executor and the organization are part of the predicate.
+    pub async fn delivery_of(
+        &self,
+        command_id: &str,
+        executor_id: &str,
+        org_id: &str,
+    ) -> CommandResult<Option<(String, Option<String>)>> {
+        let sql = portable(
+            self.pool,
+            "SELECT verb, payload FROM commands \
+             WHERE command_id = ? AND executor_id = ? AND CAST(org_id AS TEXT) = ?",
+        )
+        .await?;
+        let row = sqlx::query(&sql)
+            .bind(command_id)
+            .bind(executor_id)
+            .bind(org_id)
+            .fetch_optional(self.pool)
+            .await?;
+        row.map(|row| -> CommandResult<_> { Ok((row.try_get("verb")?, row.try_get("payload")?)) })
+            .transpose()
+    }
+
     /// Read a command's recorded result blob.
     pub async fn result_of(&self, command_id: &str) -> CommandResult<Option<String>> {
         let mut tx = self.begin_operation().await?;

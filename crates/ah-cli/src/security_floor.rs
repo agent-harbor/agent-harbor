@@ -29,6 +29,14 @@
 //! `Provenance::changes` — the same input `ah_extensions::floor` consumes for
 //! `extensions.default`. This module reads that and nothing else, so the floor cannot
 //! disagree with `ah config <key> --explain` about who asked for what.
+//!
+//! That history is recorded *after* pins mask values out, so it is complete only
+//! because no untrusted layer can pin a security-critical key: `config-core`
+//! refuses a `repo`/`repo-user` pin on one (`PinRefusal::SecurityCritical`), and
+//! applies such a layer's other pins only to keys it sets
+//! (`specs/Configuration.md` §"Non-overridable pins (generalized)"). A trusted
+//! pin's masking is the pin working; an untrusted one would hide a stricter
+//! request from a higher layer before the floor saw it.
 
 use ah_config_types::policy_floor::{
     Constraint, FloorRefusal, KeyRequest, PolicyFloorReport, ScopeRef, SecurityCriticalKey,
@@ -756,6 +764,76 @@ mod tests {
             report.row(SecurityCriticalKey::SandboxDebug).and_then(|r| r.effective.clone()),
             Some(SecurityValue::Bool(true)),
             "sandbox.debug defaults to true, so a lone repo `true` is honoured"
+        );
+    }
+
+    /// **An untrusted pin cannot weaken the floor** (Plugin Framework X10 slice
+    /// 2a review). The floor reads `Provenance::changes`, which the engine
+    /// records *after* pins mask values out, so a repository pin used to remove
+    /// a stricter request from a higher layer before the floor saw it: here the
+    /// database repository layer's (case 1) or the flags' (case 2)
+    /// `sandbox.debug = false` vanished and the floor honoured the user's
+    /// `true`. Driven through the real resolution, so the engine's pin rule and
+    /// this reader are tested together.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn t_an_untrusted_pin_cannot_hide_a_stricter_request_from_the_floor() {
+        crate::unit_test_log::logged(
+            "t_an_untrusted_pin_cannot_hide_a_stricter_request_from_the_floor",
+            |log| {
+                use config_core::InjectedLayer;
+                let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                let paths = config_core::paths::Paths {
+                    system: dir.path().join("system.toml"),
+                    user: dir.path().join("user.toml"),
+                    repo: None,
+                    repo_user: None,
+                    cli_config: None,
+                };
+                let user = InjectedLayer::new(Scope::User, json!({"sandbox": {"debug": true}}));
+                let cases = [
+                    (
+                        "repo sets and pins the key; db-repo is stricter",
+                        vec![
+                            user.clone(),
+                            InjectedLayer::new(
+                                Scope::Repo,
+                                json!({"enforced": ["sandbox.debug"], "sandbox": {"debug": true}}),
+                            ),
+                            InjectedLayer::new(Scope::DbRepo, json!({"sandbox": {"debug": false}})),
+                        ],
+                        None,
+                    ),
+                    (
+                        "repo pins the table it does not set; flags are stricter",
+                        vec![
+                            user.clone(),
+                            InjectedLayer::new(Scope::Repo, json!({"enforced": ["sandbox"]})),
+                        ],
+                        Some(json!({"sandbox": {"debug": false}})),
+                    ),
+                ];
+                for (what, injected, flags) in cases {
+                    let resolved =
+                        config_core::load_all_with_injected(&paths, flags.as_ref(), &injected)
+                            .map_err(|e| e.to_string())?;
+                    let rows =
+                        explain_rows(&evaluate(&resolved.provenance, SessionPolicy::UNRESTRICTED));
+                    let row = rows
+                        .iter()
+                        .find(|row| row.key == "sandbox.debug")
+                        .ok_or("no sandbox.debug row")?;
+                    log.line(format!("{what}: {row:?}"));
+                    log.ensure(
+                        row.effective.as_deref() == Some("false"),
+                        format!(
+                            "{what}: the floor's effective sandbox.debug is {:?}",
+                            row.effective
+                        ),
+                    )?;
+                }
+                Ok(())
+            },
         );
     }
 

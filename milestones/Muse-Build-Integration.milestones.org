@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4 (ah muse, EnvironmentComplete credential transport for Muse); the only early operator step is the M9 live capture, which blocks nothing before M9
+  :next_steps: M6 (MSP host client); Muse recorder session-file wiring moved to M9; the only early operator step is the M9 live capture, which blocks nothing before M9
   :last_updated: 2026-10-27
-  :current_milestone: M4
-  :executive_summary: M0, M1 done (reviewed); M3 done (AgentSoftware::Muse, adapter, synthetic HOME; real-binary echo tests pass; reviewed); has_direct_launcher stays false until M4 (deviation pending operator approval); M2 done (scenario mock serves real muse exec and serve; all M2 verification tests pass; reviewed)
+  :current_milestone: M6
+  :executive_summary: M0-M5 done (reviewed); M5: session.jsonl watcher with call-id tool ids, read-only session-file/AHR import, real-binary fixtures, ah-snapshot plugin hook, Q9 closed; reviewed, all M5 tests pass; procps hook stall and strict-tools vs subagent_* tracked in M14
   :END:
 
 * Introduction
@@ -650,35 +650,229 @@
 
 ** M5: Session Pipeline — Watcher, Format Doc, Session-File CLI, Hooks
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on: M3
    :END:
+
+   *Implementation note (2026-10-27): implemented; all three M5 verification
+   tests pass against the real =muse= 1.4.8; reviewed and committed (see the
+   review record below).*
+
+   What landed:
+   - =crates/ah-agents/src/session_watchers/muse.rs=: =MuseSessionWatcher= and
+     its stateful =MuseRecordParser=. Transaction frames are unwrapped and
+     their records read in =child_index= order like plain lines. The first
+     =runtime.session.metadata= is the =SessionHeader= (session id, workspace
+     root, build); run events =started= / =assistant_message_committed= /
+     =assistant_tool_calls_committed= / =tool_result_batch_committed= are the
+     conversation. =ToolUse.tool_id= is the provider =call_id= and
+     =ToolResult.tool_id= its =tool_call_id= (the ids =EventFusionBuffer=
+     pairs with the proxied request); a result is an error when its effect
+     ended =failed=, its task ended =failed= / =cancelled= (an aborted
+     approval), or its text says so. Every other 1.4.8 record type converts
+     to no event for a named =IgnoredRecordReason= (=no_event_reason=, also
+     used by the import audit); an unknown type becomes an =Unknown= event.
+     =infer_agent_type_from_path()= and =create_watcher_for_path()= know
+     =…/muse/sessions/…/session.jsonl= (child logs under =subagent/= too).
+   - =ah session-file=: =SessionFileAgent::Muse= (watcher factory, discovery
+     of =session.jsonl=, =$XDG_DATA_HOME/muse/sessions= store for the audit,
+     version from =record.build.semver=, session id from the directory, the
+     audit's ignored reasons, the import's watcher layout). Native → AHR
+     import works (=imports_native_muse_session_file_to_binary_ahr=); Muse is
+     a *read-only* format like Cursor/Zed: =convert --to muse= and AHR export
+     to Muse are refused (frames carry a =content_sha256= whose input is
+     unknown; forks go through MSP, M7). The M3/M4 =None= for Muse in
+     =from_agent_type= is gone.
+   - Fixtures from the real binary, invented content only, tagged in
+     =crates/ah-agents/tests/fixtures/muse/1.4.8/fixtures.json= (version
+     =1.4.8 (1.4.8-R6256.1)=, build =d1d1e4cfeb=, MSP schema fingerprint
+     =sha256:4e3200c3…5069=, exact commands): =echo/session.jsonl= (two echo
+     turns, the second via =exec --session-id=; two frames) and
+     =tools/session.jsonl= (new scenario
+     =tests/scenarios/e2e/muse-session-tools.yaml= against the M2 mock: a
+     =read_file=, a failing =read_file=, a =write_file=). Only the scratch
+     HOME prefix in plain records was rewritten (=/home/muse-fixture=);
+     frames are byte-for-byte.
+   - =docs/research/Muse-Session-File-Format.md=: layout, record and frame
+     envelopes, the full record catalogue with the reader's decision for
+     each, tool-call, approval and question records captured with the mock,
+     AHR fusion mapping, timing, writing/trimming, pruning.
+   - AH-owned Muse plugin =ah-snapshot= (=crates/ah-agents/src/muse.rs=): a
+     launch with a snapshot command in an isolated home writes the bundle
+     (=.muse-plugin/plugin.json=, one =PostToolUse= hook running
+     =sh hooks/post-tool-use.sh=) under =<home>/.ah/muse-plugins/=, then runs
+     the binary's own =muse plugins install --scope user= and
+     =muse plugins approve= (third-party plugin hooks are inactive until
+     approved). Muse scrubs a hook's environment, so the script carries the
+     snapshot command, the recorder socket and the =AH_*= snapshot variables
+     (=AH_SNAPSHOT_PROVIDER=, =AH_SNAPSHOT_CLEANUP_TOKEN=,
+     =AH_BRANCH_EXEC_PATH=, =AH_FS_SNAPSHOTS_DAEMON_SOCKET=). A launch in the
+     caller's own home gets the same hook for that process only, as
+     =-c 'hooks.PostToolUse=[…]'=, so nothing persists in the operator's
+     Muse configuration.
+   - Q9 closed in the spec: Claude-style =hooks= in =settings.json= and
+     =-c 'hooks.<Event>=…'= both run, with no approval; plugin hooks take no
+     =matcher=; hook stdin is a Claude-compatible payload (=tool_use_id= =
+     provider call id). Spec §Hooks, §Session format, Known issues, Q9 row
+     updated.
+   - =specs/AHR-Event-Fusion.md= agent table: Muse row.
+   - =specs/CLI/session.md= (=muse= agent, read-only) and
+     =specs/Native-Session-Migration.md= (R2 rows for Muse, writing Muse logs
+     a non-goal).
+   - M4 open notes: =notification_agent_type= has a Muse arm (no capability
+     row verifies Muse yet, so lookups degrade to "unverified" by the agent's
+     own key). Supervised-run pruning
+     (=agent_home_session_artifact_relative_paths=) now prunes
+     =.local/share/muse/sessions=, =session-index.db= (=-wal=, =-shm=) and
+     =rewind-progress-v2= *together*, so no index row names a pruned session;
+     1.4.8 recreates the index on its next start (verified offline).
+
+   Findings (recorded in the spec):
+   - With nixpkgs' =procps= (=procps-1003.1-2008=, on the dev shell's
+     =PATH=) first on =PATH=, Muse 1.4.8 reports every hook run =timed_out=
+     after the full hook timeout although the hook finished (bisected to
+     that one =PATH= directory; the binary runs =ps -ww= with the =ppid=,
+     =lstart= and =args= columns). A launch from the dev shell therefore stalls each tool call
+     by 30 s; the hook test removes that directory from Muse's =PATH=.
+   - Headless =exec= with an approval mode that asks waits indefinitely for
+     an approval nobody can give (SIGTERM aborts it).
+   - In the log, every record is a session-stream projection; the run/task
+     records =exec --json= prints are not logged. No reasoning record was
+     produced (echo and the mock send none); compaction was not triggered
+     offline (M7).
+   - Muse with =--trust-workspace= declares =subagent_*= tools the M2 tool
+     profile does not list, so =--strict-tools-validation= fails such runs
+     (the fixture run used the mock without it).
+
+   Tests run (inside =nix develop=, =AH_MUSE_BINARY=$HOME/.nix-profile/bin/muse=,
+   invented =META_API_KEY= only, synthetic HOMEs; no tracked skips recorded):
+   - =just test-rust-package-focused ah-agents -E 'test(/muse/)'=: 20 passed
+     (the three verification tests; =a_failed_result_without_its_effect_record_is_still_an_error=,
+     =an_aborted_approval_makes_its_result_an_error=,
+     =unknown_records_surface_and_known_ones_name_their_reason=,
+     =every_fixture_record_converts_or_names_its_reason=,
+     =test_muse_infer_agent_type_from_path=,
+     =muse_snapshot_plugin_bundle_and_host_home_override=, and the M3 Muse
+     tests)
+   - =just test-rust-package-focused ah-agents -E 'test(/session_watchers|session_identity|ahr_import|snapshot/)'=: 377 passed
+   - =just test-rust-package-focused ah-cli --lib -E 'test(/session_file_cmd|session_file_audit|session_import|prunes_|muse|notification/)'=: 134 passed
+     (new: =imports_native_muse_session_file_to_binary_ahr=,
+     =muse_fixture_sessions_audit_clean=,
+     =prunes_muse_session_logs_with_their_index_without_removing_auth=)
+   - =just test-rust-package-focused launcher-commands-e2e -E 'test(/muse|all_agent_launchers|grok_wrappable/)'=:
+     4 passed, with =ah= rebuilt from this tree (=cargo build -p ah-cli --bin ah=),
+     so =launcher_muse_basic_scenario= now installs the snapshot plugin and
+     its =read_file= fires =ah agent fs snapshot=; no =ah= process of this
+     target dir outlived the run and the real =~/Library/Logs/daemon.log= was
+     not written
+   - =cargo clippy --locked --all-targets --no-deps -p ah-agents -p ah-cli -- -D warnings=: clean
+
+   Not run:
+   - Full ah-agents, ah-cli and launcher-commands-e2e packages: not run,
+     reason: disk (free space fell to 14 GB during the run; the debug
+     =incremental= directory was deleted once)
+   - =crates/ah-cli/tests/session_file_audit.rs= (the =ah session-file audit=
+     binary over a planted store): not run, reason: the per-file audit of
+     both Muse fixtures is covered in-process by
+     =muse_fixture_sessions_audit_clean=; adding Muse to that matrix's
+     =ALL_AGENTS= fixture set is left to M14 ("Extended E2E matrices")
+
+   Deferred, with reasons:
+   - Recorder wiring (=recorder_ingest.rs=: =agent_has_recorder_session_watcher=,
+     native watch roots, ownership metadata, the watcher factory) so a
+     recorded =ah muse= run fuses session-file =ToolUse= with the proxied
+     request: moved to M9 (a deliverable was added there). M9 owns event
+     fusion and its =transparent_capture_ahr_muse= test exercises exactly
+     this end to end; M5 delivers the watcher and the tool ids it relies on.
+   - Child (subagent) session logs are read as sessions of their own; linking
+     them to the parent's spawning call (=sub_agent_id=) needs a subagent
+     scenario and is left to M14's matrices.
+
+   Open questions:
+   - The =procps= hook stall affects any Muse launch whose =PATH= starts
+     with nixpkgs' =procps= (developer shells, possibly home-manager
+     profiles): should Agent Harbor put the system =ps= first for Muse on
+     macOS, or should it be reported upstream? Decide in M12 (Nix devshell
+     binary) or M14. Now an M14 deliverable (launch environment).
+   - The snapshot plugin fires after every successful tool (plugin hooks
+     take no matcher), unlike Claude's file-modifying matcher. A filtering
+     settings hook (=-c hooks…= with a matcher) would avoid snapshots after
+     reads, at the price of the plugin path the milestone asked for.
+   - Claude's hook set also reports activity (=Stop= / =UserPromptSubmit=
+     → =ah agent fs snapshot --activity …=); the Muse plugin has only the
+     snapshot hook. Activity reporting belongs with M8/M9.
+   - =--strict-tools-validation= vs =--trust-workspace=: with the workspace
+     trusted, Muse declares =subagent_*= tools the M2 tool profile
+     (=valid_tools= for Muse) does not list, so strict validation fails such
+     runs. Tracked as an M2 follow-up deliverable in M14 (whose matrices run
+     with strict validation).
+
+   Review (2026-10-27, m1, independent re-run inside =nix develop=, real
+   =muse= 1.4.8 via =AH_MUSE_BINARY=, =AH_TEST_MIN_FREE_DISK_GB=15=):
+   - The three verification tests assert what they say: the echo test checks
+     header, the four messages in order, no =Unknown= event, the session
+     stream numbered without a gap with both fixture frames read in place, a
+     synthetic frame's children ordered by =child_index=, and a live echo
+     log written now by the real binary; the tool test checks the three
+     scripted =call_id=s on =ToolUse= and the matching =ToolResult= after
+     each, with the error flag; the hook test runs the real =muse plugins
+     install/approve= and =muse exec= against the scenario mock and requires
+     exactly one snapshot invocation and one completed hook run. "Unknown
+     record → =Unknown= event" and "skipped with a named reason" are tested
+     (=unknown_records_surface_and_known_ones_name_their_reason=,
+     =every_fixture_record_converts_or_names_its_reason=). No =#[ignore]=,
+     no new skip beyond the tracked "muse absent" pattern (no
+     =.ci-skipped-tests= entry in any run), no pre-existing assertion removed.
+   - Fixtures: only =/home/muse-fixture= paths, no usernames, hosts or keys;
+     the =fixtures.json= MSP fingerprint is the one M0 recorded.
+   - Added in review: =host_home_launch_passes_the_snapshot_hook_per_process_and_writes_nothing=
+     (=crates/ah-agents/src/muse.rs=): a launch in the caller's own home
+     (stand-in via =HOME= / =_AH_TEST_HOME=, with and without an existing
+     =settings.json=) gets the hook as one =-c hooks.PostToolUse=…= setting,
+     runs no =muse plugins= step (the binary path cannot run) and leaves the
+     home's tree byte-for-byte unchanged. The hook test's =PATH= workaround
+     now links the spec's known issue and the M14 deliverable.
+   - =just test-rust-package-focused ah-agents -E 'test(/muse/)'=: 21 run,
+     21 passed.
+   - =… ah-agents -E 'test(/session_watchers|session_identity|ahr_import|snapshot/)'=:
+     379 run, 379 passed.
+   - =… ah-cli --lib -E 'test(/session_file_cmd|session_file_audit|session_import|prunes_|muse|notification/)'=:
+     134 run, 134 passed.
+   - =cargo build -p ah-cli=, then =… launcher-commands-e2e -E 'test(/muse|all_agent_launchers|grok_wrappable/)'=:
+     4 run, 4 passed. No process of this target dir outlived the runs; the
+     real =~/Library/Logs/daemon.log= was not written.
+   - =cargo clippy --locked --all-targets --no-deps -p ah-agents -p ah-cli -- -D warnings=: clean.
+   - Deviation accepted: the deliverable's "AHR export" is native → AHR
+     import; AHR → Muse export and =convert --to muse= are refused (Muse is
+     read-only like Cursor/Zed; forks go through MSP in M7).
+   - Not run: the full ah-agents, ah-cli and launcher-commands-e2e packages
+     (disk on this shared host; the subsets cover every changed path).
 
    *Goal.* Offline access to Muse sessions: a watcher over =session.jsonl=
    (plain records and transaction frames), AHR export, tool-id correlation for
    event fusion, and the hook path for Agent Time Travel snapshots.
 
 *** Deliverables
-    - [ ] =docs/research/Muse-Session-File-Format.md=: layout, frame and record envelopes, =payload_type= catalogue including tool-call, approval, question and compaction records captured with the M2 mock
-    - [ ] =crates/ah-agents/src/session_watchers/muse.rs= + =infer_agent_type_from_path()= for =/muse/sessions/<yyyy>/<mm>/<dd>/<uuid>/session.jsonl=
-    - [ ] Tool-id population on =ToolUse= / =ToolResult= from the provider =callId= (or task id) for =EventFusionBuffer=
-    - [ ] =SessionFileAgent::Muse= in =crates/ah-cli/src/session_file_cmd.rs= with watcher factory and AHR export
-    - [ ] Fixtures generated by the real binary (echo provider for lifecycle; M2 mock for tools), invented content only, tagged with version and schema fingerprint
-    - [ ] An AH-owned Muse plugin with a =postToolUse= hook calling the snapshot command; settle whether hooks can also live in =settings.json= (Q9)
-    - [ ] Muse row in =specs/AHR-Event-Fusion.md= agent table
+    - [X] =docs/research/Muse-Session-File-Format.md=: layout, frame and record envelopes, =payload_type= catalogue including tool-call, approval and question records captured with the M2 mock (compaction not producible offline; M7)
+    - [X] =crates/ah-agents/src/session_watchers/muse.rs= + =infer_agent_type_from_path()= for =/muse/sessions/<yyyy>/<mm>/<dd>/<uuid>/session.jsonl=
+    - [X] Tool-id population on =ToolUse= / =ToolResult= from the provider =callId= (or task id) for =EventFusionBuffer=
+    - [X] =SessionFileAgent::Muse= in =crates/ah-cli/src/session_file_cmd.rs= with watcher factory and AHR export
+    - [X] Fixtures generated by the real binary (echo provider for lifecycle; M2 mock for tools), invented content only, tagged with version and schema fingerprint
+    - [X] An AH-owned Muse plugin with a =postToolUse= hook calling the snapshot command; settle whether hooks can also live in =settings.json= (Q9)
+    - [X] Muse row in =specs/AHR-Event-Fusion.md= agent table
 
 *** Verification
     - test_name: test_muse_watcher_parses_echo_session
       description: The watcher turns a real echo-provider session.jsonl into user-message and agent-message events in order, including records nested in transaction frames
-      status: pending
+      status: passing 2026-10-27
       file: crates/ah-agents/src/session_watchers/muse.rs
     - test_name: test_muse_watcher_tool_events_carry_tool_id
       description: Tool-call records from a mock-driven session produce ToolUse/ToolResult with matching tool ids
-      status: pending
+      status: passing 2026-10-27
       file: crates/ah-agents/src/session_watchers/muse.rs
     - test_name: test_muse_snapshot_hook_fires_after_tool_use
       description: With the AH plugin installed in the synthetic home, a scripted tool call triggers exactly one snapshot command invocation
-      status: pending
+      status: passing 2026-10-27
       file: crates/ah-agents/src/muse.rs
       allowed_mocks: LLM only
 
@@ -838,6 +1032,7 @@
     - [ ] CA injection via =SSL_CERT_FILE= and =TBH_CA_CERTIFICATE= in =crates/llm-api-proxy/src/trust_env.rs= (native, no Node shim)
     - [ ] Inference parser + =TokenUsage= in =crates/llm-api-proxy/src/mitm.rs=
     - [ ] =transparent_capture_ahr.rs= and =secret_shield_matrix.rs= muse shapes; =just test-mitm-muse= + =scripts/test_mitm_agent.py= entry
+    - [ ] Recorder session-file wiring for Muse (moved from M5): =agent_has_recorder_session_watcher=, the native watch roots (=$XDG_DATA_HOME/muse/sessions=, the managed home's =.local/share/muse/sessions=), ownership metadata from the first =runtime.session.metadata= / =session.opened.observed= records, and =MuseSessionWatcher= in =crates/ah-agents/src/session_watchers/recorder_ingest.rs=
     - [ ] Settle Q6 (=TBH_DISABLE_TELEMETRY=) against the capture server
 
 *** Verification
@@ -1016,6 +1211,9 @@
     - [ ] Launcher/sandbox matrices (=launcher_recording.rs=, =rest_api_sandbox_matrix.rs=, =sandboxed_matrix_*.rs=), resume/fault (=resume_from_ahr_matrix.rs=, =session_file_ahr_agreement.rs=, =cross_client_resume.rs=), =tests/agent-matrix/stuck-commands/= and =sandbox-modes/=
     - [ ] =live_muse.rs= (=#[ignore]=, operator-run with a real account) mirroring =live_codex.rs=
     - [ ] Windows path facts (Q10) in the spec
+    - [ ] Launch environment vs the Muse 1.4.8 hook stall (found in M5): with nixpkgs' =procps= (=procps-1003.1-2008=) first on =PATH=, Muse runs =ps -ww -o ppid=,lstart=,args= -p <pid>= on a finished hook, misreads it and reports every hook run =timed_out= after the full 30 s hook timeout although the hook ran (bisected in M5 to that single =PATH= directory; =test_muse_snapshot_hook_fires_after_tool_use= passes only with it removed). Every Muse launch path (=ah muse=, REST, =ah task=) must give Muse a =PATH= whose first =ps= is the system one (=/bin/ps=) or drop the =procps= directory for the Muse process, with a test that a hook run completes in under its timeout from the dev shell; report upstream. See =specs/3rd-Party-Agents/Muse.md= "Known issues and quirks"
+    - [ ] Child (subagent) Muse session logs (=<session>/subagent/<child>/session.jsonl=) linked to the parent's spawning call (=sub_agent_id=) in the watcher and AHR import, with a subagent scenario (deferred from M5)
+    - [ ] M2 follow-up: under =--trust-workspace= Muse declares =subagent_*= tools that the Muse tool profile (=crates/llm-api-proxy/src/scenario/tool_profiles.rs=) does not list, so =--strict-tools-validation= fails those runs; add the captured =subagent_*= declarations to the profile (or document why trusted-workspace runs omit strict validation) before the matrices here enable it
 
 *** Verification
     - test_name: test_rest_launch_accepts_muse

@@ -5348,7 +5348,14 @@ As of 2026-05-22, credential selection has four runtime layers:
    configuration, and the proposed in-agent shim that switches a session through the agent's own
    login handling is specified, in
    [3rd-Party-Agents/Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md)
-   (ACS-AREQ1).
+   (ACS-AREQ1). The measured selection per agent and version range is data
+   (`agent-credential-switching/strategy.toml`, read through
+   `ah_credentials::switch_strategy` by the remote proxy's switch
+   coordinator). ☐ `AgentSoftware::credential_switching_capability()` below
+   predates those measurements and has not been reconciled with them: it
+   still classifies Claude Code as a re-reading agent
+   (`DynamicCredentialHelper`, the withdrawn `apiKeyHelper` path), which the
+   2026-10-26 records contradict for a retryable error.
 
 As of 2026-05-21, account-backed proxy sessions also carry a dynamic credential source pointing at
 the resolved Agent Harbor credentials storage directory. The proxy still seeds the session with the
@@ -5845,26 +5852,30 @@ Credential storage configuration follows Agent Harbor's standard [configuration 
 
 ```toml
 [credentials]
-# Storage location (relative to config directory)
+# Registry directory, relative to the configuration directory (see the note
+# below). Unset: $AH_HOME/credentials, else <config dir>/agent-harbor/credentials.
 storage-path = "credentials"
 
-# Global encryption defaults (optional)
-encryption-enabled = false  # Default encryption for new accounts
-encryption-cipher = "xchacha20-poly1305"  # Default committing AEAD (aes-256-gcm supported where AES-NI is guaranteed)
-# Argon2id KDF cost parameters
-argon2-memory-kib = 65536   # 64 MiB
-argon2-iterations = 3
-argon2-parallelism = 1
+# Global encryption defaults (specified, not implemented; see below)
+# encryption-enabled = false  # Default encryption for new accounts
+# encryption-cipher = "xchacha20-poly1305"  # Default committing AEAD (aes-256-gcm supported where AES-NI is guaranteed)
 
-# Auto-verification settings
-auto-verify-interval = "24h"  # Check credential validity periodically
-auto-verify-on-start = true  # Verify credentials when Agent Harbor starts
+# Default account selection: the account used for an agent when none is named.
+default-accounts = { codex = "work", claude = "personal" }
 
-# Default account selection
-default-accounts = [
-  { agent = "codex", account = "work" },
-  { agent = "claude", account = "personal" },
-]
+# default | round-robin | highest-limit | auto
+selection-strategy = "default"
+
+[credentials.crypto]
+# Argon2id KDF cost parameters of an encrypted account's key
+memory-kib = 65536   # 64 MiB
+iterations = 3
+parallelism = 1
+cache-ttl-secs = 900  # how long an unlocked key stays cached
+
+[credentials.auto-verify]
+on-start = true      # Verify credentials when Agent Harbor starts
+interval = 86400     # Seconds between background checks (unset: none)
 
 [credentials.selection]
 # Hard cap on the live sessions one account serves (SelectionStrategy::Auto).
@@ -5900,7 +5911,24 @@ allowed-providers = ["anthropic", "openai"]
 allowed-accounts = ["blocksense"]
 ```
 
-**Note**: Individual accounts can override the global `encryption-enabled` setting with their own `encrypted` field in `accounts.toml`.
+The keys and their shapes are specified in
+[Configuration.md § `[credentials]` Section](Configuration.md#credentials-section),
+and the configuration schema rejects any other key in `[credentials]`, failing the
+whole file.
+
+**Global encryption defaults are specified but not implemented.**
+`encryption-enabled` (default `false`) chooses whether a new account is
+encrypted, and `encryption-cipher` its AEAD; an account overrides them with its
+own `encrypted` field in `accounts.toml`. The configuration schema does not
+accept either key yet, so a file that sets one fails to load. Until they are
+implemented, whether an account is encrypted is only its `encrypted` field, set
+by `ah credentials encrypt` / `decrypt`.
+
+**A relative `storage-path` is not yet resolved against the configuration
+directory.** `ah_credentials::config::CredentialsConfig::storage_dir` uses the
+value as given, so a relative path resolves against the process's working
+directory. Write an absolute path until the reader conforms
+(`issues/2026-10-27-a-relative-credentials-storage-path-resolves-against-the-working-directory.org`).
 
 ### TUI Settings
 

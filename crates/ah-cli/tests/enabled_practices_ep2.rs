@@ -193,8 +193,21 @@ impl LaunchFixture {
 
     /// `ah agent start` with this home; `(succeeded, stderr)`.
     fn launch(&self, log: &mut TestLog, role: &str) -> (bool, String) {
-        let repo = self.repo.to_string_lossy().to_string();
-        let args = [
+        let repo = self.repo.clone();
+        self.launch_from(log, role, &repo, &[])
+    }
+
+    /// [`Self::launch`] with `--cwd <cwd>` (and the process started there)
+    /// and `extra` flags appended.
+    fn launch_from(
+        &self,
+        log: &mut TestLog,
+        role: &str,
+        cwd: &Path,
+        extra: &[&str],
+    ) -> (bool, String) {
+        let repo = cwd.to_string_lossy().to_string();
+        let mut args = vec![
             "agent",
             "start",
             "--agent",
@@ -209,8 +222,9 @@ impl LaunchFixture {
             "--cwd",
             &repo,
         ];
+        args.extend_from_slice(extra);
         let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
-        command.current_dir(&self.repo).env("AH_HOME", &self.home).args(args);
+        command.current_dir(cwd).env("AH_HOME", &self.home).args(&args);
         for key in [
             "AH_API_BASE_URL",
             "AH_REMOTE_SERVER",
@@ -721,6 +735,67 @@ fn e2e_practices_base_prompt_mandatory() {
         !stderr.contains(PAST_ASSEMBLY),
         "refused at assembly: {stderr}"
     );
+}
+
+/// Plugin Framework X10 (`specs/Configuration.md` §"Repository discovery"):
+/// `ah agent start --role` resolves the role from the repository the launch is
+/// in — the nearest version-control root above `--cwd`, the same repository its
+/// policy-floor gate reads — not from `--cwd` taken literally. A role defined
+/// only in the repository's `.agents/config.toml` is known to a launch from a
+/// subdirectory, both where a local launch assembles the prompt and where a
+/// remote (`--server`) launch checks the role before dispatch; an unknown role
+/// is still refused at both. Before, a subdirectory launch read
+/// `<subdirectory>/.agents/config.toml`, which does not exist, and refused the
+/// repository's role as unknown.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn e2e_role_prompt_resolves_from_the_repository_of_a_subdirectory_launch() {
+    let mut log =
+        TestLog::new("e2e_role_prompt_resolves_from_the_repository_of_a_subdirectory_launch");
+    let fixture = LaunchFixture::new();
+    fixture.write_user("");
+    fs::create_dir_all(fixture.repo.join(".git")).expect("the repository's .git");
+    let sub = fixture.repo.join("sub").join("dir");
+    fs::create_dir_all(&sub).expect("a subdirectory");
+    let custom = fixture.repo.join("house-lite.md");
+    fs::write(
+        &custom,
+        "# House role (X10-REPO-ROLE)\n\nFollow the house style.\n",
+    )
+    .expect("the role prompt");
+    fs::write(
+        fixture.repo.join(".agents").join("config.toml"),
+        format!(
+            "[prompts.roles.house]\nlite-prompt = {}\n",
+            toml_string(&custom)
+        ),
+    )
+    .expect("the repository configuration");
+    let remote = ["--server", "http://127.0.0.1:9"];
+
+    let (ok, stderr) = fixture.launch_from(&mut log, "house", &sub, &[]);
+    assert!(
+        !ok && stderr.contains(PAST_ASSEMBLY),
+        "a local launch from {} assembles the repository's role: {stderr}",
+        sub.display()
+    );
+    let (ok, stderr) = fixture.launch_from(&mut log, "house", &sub, &remote);
+    assert!(!ok, "the remote launch has no server to reach: {stderr}");
+    assert!(
+        !stderr.contains("unknown --role"),
+        "a remote launch from {} knows the repository's role: {stderr}",
+        sub.display()
+    );
+
+    for extra in [&[][..], &remote[..]] {
+        let (ok, stderr) = fixture.launch_from(&mut log, "nonesuch", &sub, extra);
+        assert!(
+            !ok && stderr.contains("unknown --role 'nonesuch'"),
+            "an unknown role is refused ({extra:?}): {stderr}"
+        );
+    }
 }
 
 /// A missing fragment file, a failing prompt program and an unresolved option

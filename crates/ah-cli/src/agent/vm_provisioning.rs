@@ -493,6 +493,7 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
         project_id,
         feature_set_hint: cfg.feature_set_hint.to_vec(),
         expires_at: None,
+        session: None,
     };
     let minted = cfg
         .token_issuer

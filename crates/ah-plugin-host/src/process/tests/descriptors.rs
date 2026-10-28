@@ -51,6 +51,12 @@ fn running_out_of_descriptors_is_transient_and_launches_recover() {
             status.is_some_and(|status| status.success()),
             "the owner process failed: {status:?}"
         );
+        let judged = crate::test_reaper::ran_exactly_once(&output, module_path!(), name);
+        ensure!(
+            log,
+            judged.is_ok(),
+            "the re-run did not run exactly `{name}` once: {judged:?}"
+        );
         Ok(())
     });
 }

@@ -28,11 +28,20 @@
 //! address (bypassing `HTTPS_PROXY`) succeeds: what a sandbox lets the agent
 //! reach on its own.
 //!
+//! With `--login-file`, it behaves like an agent that reads its login from a
+//! native login file before every attempt (Goose's `tokens.json` for its
+//! ChatGPT login, `specs/3rd-Party-Agents/Goose.md` § Credential switching):
+//! the file's `access_token` is the bearer and its `account_id` goes in
+//! `--account-id-header`; an answer with `--retry-status` is retried, up to
+//! `--max-attempts` attempts in all, re-reading the file each time. The
+//! report lists every attempt's status and the account id it carried.
+//!
 //! Usage: `remote-proxy-probe-agent --report PATH [--host HOST] [--path PATH]
 //! [--api-key-env NAME] [--api-key-header NAME] [--direct-addr ADDR]
 //! [--tunnel-target HOST:PORT] [--connect-probe ADDR]... [--check-path PATH]...
-//! [--ready-file PATH] [--wait-for PATH] [-- AGENT-ARGS...]`. `--version`
-//! prints a version and exits.
+//! [--ready-file PATH] [--wait-for PATH] [--login-file PATH]
+//! [--account-id-header NAME] [--retry-status CODE] [--max-attempts N]
+//! [-- AGENT-ARGS...]`. `--version` prints a version and exits.
 
 // A test helper binary: it reports on stdout and stderr by design.
 #![allow(clippy::disallowed_methods)]
@@ -69,6 +78,10 @@ struct Options {
     paths_to_check: Vec<PathBuf>,
     ready_file: Option<PathBuf>,
     wait_for: Option<PathBuf>,
+    login_file: Option<PathBuf>,
+    account_id_header: String,
+    retry_status: Option<u16>,
+    max_attempts: u32,
     agent_args: Vec<String>,
 }
 
@@ -87,6 +100,10 @@ fn parse_options() -> Result<Option<Options>, String> {
         paths_to_check: Vec::new(),
         ready_file: None,
         wait_for: None,
+        login_file: None,
+        account_id_header: "chatgpt-account-id".to_string(),
+        retry_status: None,
+        max_attempts: 1,
         agent_args: Vec::new(),
     };
     while let Some(arg) = args.next() {
@@ -107,6 +124,21 @@ fn parse_options() -> Result<Option<Options>, String> {
             "--check-path" => options.paths_to_check.push(PathBuf::from(value("--check-path")?)),
             "--ready-file" => options.ready_file = Some(PathBuf::from(value("--ready-file")?)),
             "--wait-for" => options.wait_for = Some(PathBuf::from(value("--wait-for")?)),
+            "--login-file" => options.login_file = Some(PathBuf::from(value("--login-file")?)),
+            "--account-id-header" => options.account_id_header = value("--account-id-header")?,
+            "--retry-status" => {
+                options.retry_status = Some(
+                    value("--retry-status")?
+                        .parse()
+                        .map_err(|error| format!("--retry-status: {error}"))?,
+                );
+            }
+            "--max-attempts" => {
+                options.max_attempts = value("--max-attempts")?
+                    .parse::<u32>()
+                    .map_err(|error| format!("--max-attempts: {error}"))?
+                    .max(1);
+            }
             "--direct-addr" => {
                 options.direct_addr = Some(
                     value("--direct-addr")?
@@ -132,6 +164,20 @@ struct Outcome {
     status: Option<u16>,
     body: String,
     error: Option<String>,
+    /// The account id the request carried (`--login-file`).
+    account_id: Option<String>,
+}
+
+/// The bearer and account id of the login file, read now.
+fn read_login_file(path: &std::path::Path) -> Result<(String, Option<String>), String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let login: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))?;
+    let token = login["access_token"]
+        .as_str()
+        .ok_or_else(|| format!("{}: no access_token", path.display()))?
+        .to_string();
+    Ok((token, login["account_id"].as_str().map(str::to_string)))
 }
 
 fn main() {
@@ -154,7 +200,21 @@ fn main() {
         .iter()
         .map(|addr| (addr.to_string(), connect_probe(addr)))
         .collect();
-    let outcome = send_request(&options, &mut files_read);
+    // Every attempt, as an agent's own retry loop makes them.
+    let mut attempts = Vec::new();
+    let outcome = loop {
+        let outcome = send_request(&options, &mut files_read);
+        attempts.push(serde_json::json!({
+            "status": outcome.status,
+            "account_id": outcome.account_id,
+            "error": outcome.error,
+        }));
+        let retry = options.retry_status.is_some() && outcome.status == options.retry_status;
+        if !retry || attempts.len() >= options.max_attempts as usize {
+            break outcome;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
     let ancestors = ancestor_processes();
     let env: BTreeMap<String, String> = std::env::vars_os()
         .map(|(key, value)| {
@@ -176,7 +236,9 @@ fn main() {
             "status": outcome.status,
             "body": outcome.body,
             "error": outcome.error,
+            "account_id": outcome.account_id,
         },
+        "attempts": attempts,
         "tunnel": tunnel,
         "connects": connects,
         "paths": options
@@ -253,12 +315,31 @@ fn send_request(options: &Options, files_read: &mut Vec<PathBuf>) -> Outcome {
         let connection = ClientConnection::new(Arc::new(config), server_name)
             .map_err(|error| error.to_string())?;
         let mut tls = StreamOwned::new(connection, tcp);
-        let api_key = std::env::var(&options.api_key_env).unwrap_or_default();
+        let (api_key, account_header) = match &options.login_file {
+            Some(path) => {
+                if !files_read.contains(path) {
+                    files_read.push(path.clone());
+                }
+                let (token, account_id) = read_login_file(path)?;
+                outcome.account_id = account_id.clone();
+                (
+                    format!("Bearer {token}"),
+                    account_id
+                        .map(|id| format!("{}: {id}\r\n", options.account_id_header))
+                        .unwrap_or_default(),
+                )
+            }
+            None => (
+                std::env::var(&options.api_key_env).unwrap_or_default(),
+                String::new(),
+            ),
+        };
         let body =
             r#"{"model":"probe","max_tokens":1,"messages":[{"role":"user","content":"probe"}]}"#;
         let request = format!(
-            "POST {path} HTTP/1.1\r\nHost: {host}\r\n{header}: {api_key}\r\ncontent-type: \
-             application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\n{header}: {api_key}\r\n{account_header}\
+             content-type: application/json\r\ncontent-length: {length}\r\nconnection: \
+             close\r\n\r\n{body}",
             path = options.path,
             host = options.host,
             header = options.api_key_header,

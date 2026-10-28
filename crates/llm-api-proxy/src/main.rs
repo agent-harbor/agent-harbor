@@ -979,6 +979,51 @@ enum Commands {
         )]
         remote_proxy_session_hosts: Vec<String>,
 
+        /// Run the session's credential shim
+        /// (specs/3rd-Party-Agents/Credential-Switching-Shim.md) beside the
+        /// agent, rooted at this directory: the agent's configuration root
+        /// (its session home, or Goose's session `GOOSE_PATH_ROOT`). The shim
+        /// writes the native login the remote proxy orders on its own link to
+        /// the proxy; its key comes on the credential pipe
+        /// (`credential_shim_key`). `ah agent start` sets it only when the
+        /// agent's measured strategy writes a native login.
+        #[arg(
+            long = "remote-proxy-credential-shim-root",
+            value_name = "DIR",
+            requires_all = [
+                "remote_proxy",
+                "remote_proxy_credential_shim_layout",
+                "remote_proxy_credential_shim_agent",
+                "remote_proxy_credential_shim_version",
+            ]
+        )]
+        remote_proxy_credential_shim_root: Option<PathBuf>,
+
+        /// What `--remote-proxy-credential-shim-root` is: `home` (the
+        /// session home) or `goose-path-root` (Goose's `GOOSE_PATH_ROOT`).
+        #[arg(
+            long = "remote-proxy-credential-shim-layout",
+            value_name = "LAYOUT",
+            requires = "remote_proxy_credential_shim_root"
+        )]
+        remote_proxy_credential_shim_layout: Option<String>,
+
+        /// The agent the credential shim runs beside.
+        #[arg(
+            long = "remote-proxy-credential-shim-agent",
+            value_name = "AGENT",
+            requires = "remote_proxy_credential_shim_root"
+        )]
+        remote_proxy_credential_shim_agent: Option<String>,
+
+        /// The version that agent reported to the launch.
+        #[arg(
+            long = "remote-proxy-credential-shim-version",
+            value_name = "VERSION",
+            requires = "remote_proxy_credential_shim_root"
+        )]
+        remote_proxy_credential_shim_version: Option<String>,
+
         /// The local proxy's persistent device CA directory (`ca.pem`,
         /// `ca.json`; the key is in the OS secret store), on macOS
         /// (`specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody).
@@ -1261,6 +1306,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_proxy_credential_fifo,
             remote_proxy_dial,
             remote_proxy_session_hosts,
+            remote_proxy_credential_shim_root,
+            remote_proxy_credential_shim_layout,
+            remote_proxy_credential_shim_agent,
+            remote_proxy_credential_shim_version,
             device_ca_dir,
             command,
             overload,
@@ -1274,6 +1323,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         credential_fifo: remote_proxy_credential_fifo,
                         dial: remote_proxy_dial,
                         session_hosts: remote_proxy_session_hosts,
+                        credential_shim: CredentialShimCliArgs {
+                            root: remote_proxy_credential_shim_root,
+                            layout: remote_proxy_credential_shim_layout,
+                            agent: remote_proxy_credential_shim_agent,
+                            version: remote_proxy_credential_shim_version,
+                        },
                     },
                     host,
                     out_dir,
@@ -2356,6 +2411,51 @@ struct RemoteRelayCliArgs {
     credential_fifo: Option<PathBuf>,
     dial: Option<SocketAddr>,
     session_hosts: Vec<String>,
+    credential_shim: CredentialShimCliArgs,
+}
+
+/// The `--remote-proxy-credential-shim-*` options.
+struct CredentialShimCliArgs {
+    root: Option<PathBuf>,
+    layout: Option<String>,
+    agent: Option<String>,
+    version: Option<String>,
+}
+
+impl CredentialShimCliArgs {
+    /// The shim launch they describe; `None` without a root. Every value is
+    /// checked here, before the credential pipe is read.
+    fn parse(
+        self,
+    ) -> Result<Option<llm_api_proxy::remote::shim_link::CredentialShimLaunch>, String> {
+        use llm_api_proxy::remote::shim_link::{CredentialShimLaunch, parse_layout};
+        let Some(root) = self.root else {
+            return Ok(None);
+        };
+        if !root.is_absolute() {
+            return Err("--remote-proxy-credential-shim-root must be an absolute path".into());
+        }
+        let layout =
+            self.layout.as_deref().and_then(parse_layout).ok_or(
+                "--remote-proxy-credential-shim-layout must be `home` or `goose-path-root`",
+            )?;
+        let agent = self
+            .agent
+            .as_deref()
+            .and_then(|agent| agent.parse::<ah_domain_types::AgentSoftware>().ok())
+            .ok_or("--remote-proxy-credential-shim-agent names no known agent")?;
+        let version = self
+            .version
+            .map(|version| version.trim().to_string())
+            .filter(|version| !version.is_empty() && version.len() <= 128)
+            .ok_or("--remote-proxy-credential-shim-version must be 1-128 characters")?;
+        Ok(Some(CredentialShimLaunch {
+            agent,
+            version,
+            root,
+            layout,
+        }))
+    }
 }
 
 /// `raw-tls-mitm-launch --remote-proxy ...`: the device relay
@@ -2416,6 +2516,7 @@ async fn run_remote_relay_launch(
             ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS.join(", ")
         )));
     }
+    let credential_shim = args.credential_shim.parse().map_err(invalid)?;
     // Validate the templates before reading the credential, so a typo fails
     // without consuming the pipe.
     let placeholder: SocketAddr = SocketAddr::new(listen, 0);
@@ -2453,6 +2554,7 @@ async fn run_remote_relay_launch(
         inherit_child_stdio,
         strip_cmdtrace_skip_guard,
         session_hosts: args.session_hosts,
+        credential_shim,
         command,
     })
     .await?;

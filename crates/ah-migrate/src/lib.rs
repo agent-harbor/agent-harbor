@@ -1346,7 +1346,11 @@ struct RequestDefiner<'a> {
 /// VOLATILE PL/pgSQL resource-ledger clearing function) with a pinned
 /// `search_path`, owned by the NOLOGIN schema owner,
 /// EXECUTE revoked from PUBLIC and every other grantee and granted only to the
-/// request role. This mirrors the platform's `invitation_by_token` resolver.
+/// `request` role passed in: the request role for every product resolver but
+/// the gateway's session-placement predicate
+/// ([`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION`]), which only the
+/// executor-gateway login executes. This mirrors the platform's
+/// `invitation_by_token` resolver.
 ///
 /// Convergence owns every routine of that name in `schema`: it drops them all
 /// (a stale overload, a non-definer variant, a changed body or search path)
@@ -1626,6 +1630,14 @@ async fn converge_org_resource_ledger_clear(
 /// * the presence resolver
 ///   [`ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION`], through
 ///   which a signed request reads its own organization's gateway rows.
+/// * the session-placement predicate
+///   [`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION`], executable
+///   by the gateway alone, through which it learns whether a session is live
+///   on the executor asking for its recording-upload token. Its owner reads
+///   the platform-registered `hosted_executor_assignments` through the
+///   owner-only [`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY`],
+///   which this convergence owns beside the platform's policies there; the
+///   gateway holds nothing on that relation.
 ///
 /// Every gateway policy is `USING (true)` (and `WITH CHECK (true)` where it
 /// applies to writes), and must stay constant. The gateway is deliberately
@@ -1768,6 +1780,39 @@ async fn converge_executor_gateway_control_plane(
             result: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
             search_path: ah_local_db::HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH,
             body: &body,
+            language: "sql",
+            volatility: "STABLE",
+        },
+    )
+    .await?;
+
+    // The gateway's session-placement predicate (recording-upload tokens):
+    // its owner reads `hosted_executor_assignments`, a platform-registered
+    // relation, through an owner-only SELECT policy of its own, which this
+    // convergence owns; the gateway gets EXECUTE on the predicate and nothing
+    // on the relation.
+    let assignments = format!("{schema}.\"hosted_executor_assignments\"");
+    sqlx::raw_sql(&format!(
+        "DROP POLICY IF EXISTS {placement_policy} ON {assignments}; \
+         CREATE POLICY {placement_policy} ON {assignments} \
+           FOR SELECT TO {owner} USING (true); \
+         GRANT SELECT ON TABLE {assignments} TO {owner}",
+        placement_policy = ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY,
+    ))
+    .execute(&mut *connection)
+    .await?;
+    converge_request_definer(
+        connection,
+        schema,
+        owner,
+        gateway,
+        &RequestDefiner {
+            name: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION,
+            parameters: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS,
+            argument_types: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES,
+            result: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT,
+            search_path: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
+            body: ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
             language: "sql",
             volatility: "STABLE",
         },

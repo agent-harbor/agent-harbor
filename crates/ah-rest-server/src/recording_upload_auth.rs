@@ -563,6 +563,12 @@ pub enum RecordingUploadRefusal {
 /// Issue a recording-upload token for `session_id` to the executor of a fleet
 /// connection. `executor_id` and `org_id` MUST be the connection's
 /// SVID-proven identity. Returns the token and its lifetime in seconds.
+///
+/// The session must be placed on that executor. On hosted PostgreSQL the
+/// placement must also be live (`assigned` or `running`): the gateway's
+/// login reads it only through the session-placement predicate
+/// ([`ah_local_db::HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION`]), which answers
+/// that question alone.
 pub async fn issue_recording_upload_token(
     database: Option<&Database>,
     tokens: Option<&RecordingUploadTokens>,
@@ -579,9 +585,24 @@ pub async fn issue_recording_upload_token(
     if !valid_id {
         return Err(RecordingUploadRefusal::InvalidSession);
     }
-    let placed = placed_on(database, org_id, session_id, executor_id)
+    // On hosted PostgreSQL the gateway runs on its own login, which holds no
+    // grant on the placement rows; it asks the session-placement predicate,
+    // which also requires the placement to be live. A SQLite gateway reads
+    // the placement row directly.
+    let placed = if database.backend() == ah_local_db::connection::DatabaseBackend::Postgres {
+        ah_local_db::hosted_gateway_session_placement_is_live(
+            database.pool(),
+            org_id,
+            executor_id,
+            session_id,
+        )
         .await
-        .map_err(|err| RecordingUploadRefusal::Internal(err.to_string()))?;
+        .map_err(|err| RecordingUploadRefusal::Internal(err.to_string()))?
+    } else {
+        placed_on(database, org_id, session_id, executor_id)
+            .await
+            .map_err(|err| RecordingUploadRefusal::Internal(err.to_string()))?
+    };
     if !placed {
         return Err(RecordingUploadRefusal::NotPlacedHere);
     }
@@ -1079,6 +1100,7 @@ mod tests {
                 issued_at: 1,
                 expires_at: i64::MAX / 2,
                 revoked_at: None,
+                session: None,
             })
             .await
             .expect("svid");

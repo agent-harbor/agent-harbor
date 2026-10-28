@@ -247,6 +247,28 @@ const OWNER_SCOPE_PREDICATE: &str = r#"
                            )
 "#;
 
+/// Executor-Enrollment §3.1.1: an executor that holds a live session-scoped
+/// issuance is a per-session VM, never a placement candidate. The enrollment
+/// service never lets one executor id hold live issuances of both scopes, so
+/// this excludes exactly the session VMs. It expects one binding, the org.
+const NOT_A_SESSION_VM_PREDICATE: &str = r#"
+                    AND NOT EXISTS (
+                        SELECT 1 FROM issued_svids x
+                         WHERE x.vm_id = ef.executor_id
+                           AND x.tenant = ?
+                           AND x.revoked_at IS NULL
+                           AND x.scope = 'session'
+                    )
+"#;
+
+/// The candidate side of every scoped enumeration: an executor qualifies for
+/// placement only through an issuance of its organization's fleet, never
+/// through a per-session VM's session-scoped one (Executor-Enrollment
+/// §3.1.1). Appended inside an `issued_svids s` predicate; no bindings.
+const FLEET_SCOPE_PREDICATE: &str = r#"
+                           AND s.scope = 'executor'
+"#;
+
 /// Whether the Fleet Connect M1 (§2.4.5) owner predicate admits `executor_id`
 /// for `requesting_user_id` in `org_id`: the executor has no live
 /// owner-scoped issuance, or one owned by the requesting user, or one widened
@@ -257,7 +279,9 @@ const OWNER_SCOPE_PREDICATE: &str = r#"
 ///
 /// `requesting_user_id = None` admits only executors with no live owner-scoped
 /// issuance: a caller that cannot name a principal cannot borrow someone's
-/// laptop. Runs on `conn`, normally the organization's signed transaction.
+/// laptop. A per-session VM (a live session-scoped issuance) is never
+/// admitted, for anyone (Executor-Enrollment §3.1.1). Runs on `conn`, normally
+/// the organization's signed transaction.
 pub async fn owner_admits_executor_on(
     conn: &mut sqlx::AnyConnection,
     org_id: &str,
@@ -269,6 +293,13 @@ pub async fn owner_admits_executor_on(
         &format!(
             r#"
             SELECT CAST(CASE
+                     WHEN EXISTS (
+                         SELECT 1 FROM issued_svids s
+                          WHERE s.vm_id = ef.executor_id
+                            AND s.tenant = ?
+                            AND s.revoked_at IS NULL
+                            AND s.scope = 'session'
+                     ) THEN 0
                      WHEN NOT EXISTS (
                          SELECT 1 FROM issued_svids s
                           WHERE s.vm_id = ef.executor_id
@@ -290,6 +321,7 @@ pub async fn owner_admits_executor_on(
         ),
     );
     let admitted: i64 = sqlx::query(&sql)
+        .bind(org_id)
         .bind(org_id)
         .bind(org_id)
         .bind(requesting_user_id)
@@ -833,7 +865,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                         r#"
                     SELECT DISTINCT ef.executor_id
                     FROM executor_features ef
-                    WHERE NOT EXISTS (
+                    WHERE (NOT EXISTS (
                         SELECT 1 FROM issued_svids s
                          WHERE s.vm_id = ef.executor_id
                            AND s.tenant = ?
@@ -846,7 +878,8 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                            AND s.tenant = ?
                            AND s.revoked_at IS NULL
                            {OWNER_SCOPE_PREDICATE}
-                    )
+                    ))
+                    {NOT_A_SESSION_VM_PREDICATE}
                     ORDER BY ef.executor_id ASC
                     "#
                     ),
@@ -856,6 +889,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                     .bind(org_id)
                     .bind(requesting_user_id.as_deref())
                     .bind(requesting_user_id.as_deref())
+                    .bind(org_id)
                     .fetch_all(&mut *conn)
                     .await?
             }
@@ -877,6 +911,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                          WHERE s.vm_id = ef.executor_id
                            AND s.tenant = ?
                            AND s.revoked_at IS NULL
+                           {FLEET_SCOPE_PREDICATE}
                            {OWNER_SCOPE_PREDICATE}
                     )
                     ORDER BY ef.executor_id ASC
@@ -909,6 +944,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
                          WHERE s.vm_id = ef.executor_id
                            AND s.tenant = ?
                            AND s.revoked_at IS NULL
+                           {FLEET_SCOPE_PREDICATE}
                            AND (
                                 s.team_id IS NULL
                              OR s.team_id = ?

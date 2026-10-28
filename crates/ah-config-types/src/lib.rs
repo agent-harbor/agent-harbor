@@ -34,6 +34,7 @@ pub mod milestones;
 pub mod monitoring;
 pub mod network;
 pub mod org;
+pub mod plugin_host;
 pub mod policy_floor;
 pub mod project_materializers;
 pub mod rendezvous;

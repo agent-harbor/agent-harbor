@@ -41,7 +41,10 @@ pub mod connection;
 pub mod detection;
 pub mod types;
 
-pub use config::{persist_selections, read_existing_selections, user_config_path};
+pub use config::{
+    PersistedSelections, SELECTION_KEYS, enforced_selection_keys, persist_selections,
+    persist_selections_at, read_existing_selections, user_config_path, user_scope_pins,
+};
 pub use detection::{
     detect_agents, detect_browser_profiles, detect_multiplexers, migrate_browser_cookies,
 };

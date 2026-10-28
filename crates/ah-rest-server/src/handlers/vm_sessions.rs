@@ -413,19 +413,12 @@ pub async fn launch(
         };
 
     let project_id = Some(req.project_id.clone().unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()));
-    let scope = BootstrapTokenScope {
-        // A per-session cloud VM belongs to the fleet, not to a person: there
-        // is no owner binding to carry (Fleet Connect M1 §2.4.5).
-        owner_user_id: None,
-        vm_id: req.vm_name.clone(),
-        org_id: org_id.clone(),
-        // OT5: cloud-VM launch is org-scoped enrollment (team NULL ⇒ org-enrolled).
-        team_id: None,
-        project_id: project_id.clone(),
-        feature_set_hint: vec![],
-        expires_at: None,
-    };
-    let minted = match service.token_issuer.mint(scope) {
+    // The session id is derived from the token's `jti`, and the token names
+    // the session, so the `jti` is chosen first.
+    let jti = uuid::Uuid::new_v4().to_string();
+    let session_id = launch_session_id(&req.vm_name, &jti);
+    let scope = vm_session_bootstrap_scope(&req.vm_name, &org_id, project_id.clone(), &session_id);
+    let minted = match service.token_issuer.mint_with_jti(scope, jti) {
         Ok(m) => m,
         Err(e) => {
             warn!(error = %e, vm_id = %req.vm_name, "mint bootstrap token failed");
@@ -436,7 +429,6 @@ pub async fn launch(
             );
         }
     };
-    let session_id = launch_session_id(&req.vm_name, &minted.jti);
     // (2) Hand the JWT to the pluggable launcher (CLI-side wiring
     //     stages the share + boots the VM).
     let spec = VmLaunchSpec {
@@ -561,6 +553,9 @@ pub async fn launch(
                     "VmSessionLauncher::teardown after mid-launch cancellation failed"
                 );
             }
+            // The concurrent teardown revoked the session's identity before
+            // the VM could have enrolled; revoke whatever it enrolled since.
+            revoke_session_identity(&state, &org_id, &session_id, "launch failure").await;
         } else if let Err(cleanup_err) =
             teardown_active_vm_session_launch(&state, &session_id, "launch failure").await
         {
@@ -618,6 +613,9 @@ pub async fn launch(
                 "VmSessionLauncher::teardown after mid-launch cancellation failed"
             );
         }
+        // As above: the VM may have enrolled after the concurrent teardown
+        // revoked the session's identity.
+        revoke_session_identity(&state, &org_id, &session_id, "mid-launch cancellation").await;
         record_vm_session_state(
             &state,
             &req,
@@ -1019,7 +1017,44 @@ async fn teardown_claimed_vm_session_launch(
     // gone, binding-checked parent cleanup prevents this child from deleting a
     // route that has already been rebound.
     forget_executor_session_route(state, session_id, &spec.vm_name, reason).await;
+    revoke_session_identity(state, &spec.org_id, session_id, reason).await;
     Ok(true)
+}
+
+/// Revoke the session-scoped SVIDs of the session `session_id` of `org_id`
+/// once its VM is gone (Executor-Enrollment §3.1.1: a per-session VM's
+/// identity lives no longer than its session). A failure is logged and
+/// leaves the identity to expire: renewal refuses it once the session is
+/// terminal, so it cannot outlive its certificate.
+async fn revoke_session_identity(state: &AppState, org_id: &str, session_id: &str, reason: &str) {
+    let Some(service) = state.enrollment_service.as_ref() else {
+        return;
+    };
+    let revoked = async {
+        let mut tx = service.db.begin_tenant_tx(org_id).await?;
+        let revoked = ah_local_db::IssuedSvidStore::revoke_by_session_on(
+            &mut tx,
+            org_id,
+            session_id,
+            Utc::now().timestamp(),
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<u64, ah_local_db::Error>(revoked)
+    }
+    .await;
+    match revoked {
+        Ok(revoked) => debug!(
+            session_id,
+            reason, revoked, "revoked the torn-down VM session's identity"
+        ),
+        Err(error) => warn!(
+            session_id,
+            reason,
+            error = %error,
+            "could not revoke the torn-down VM session's identity; it expires unrenewed"
+        ),
+    }
 }
 
 async fn await_lifecycle_task(
@@ -1426,6 +1461,36 @@ fn vm_session_status_from_response(response: &VmSessionLaunchResponse) -> Sessio
         "agent_exited" if response.exit_code == Some(0) => SessionStatus::Completed,
         "ready" => SessionStatus::Running,
         _ => SessionStatus::Failed,
+    }
+}
+
+/// The bootstrap scope `/vm-sessions/launch` mints a per-session VM's token
+/// with.
+///
+/// The VM is a session instance: it runs the one session `session_id` and
+/// holds its own SVID inside it, so the identity is **session-scoped**
+/// (Executor-Enrollment §3.1.1): never a placement candidate, delivered
+/// nothing but that session's work, renewed only while the session is live,
+/// and revoked at teardown. It belongs to no person (Fleet Connect M1
+/// §2.4.5) and to no team (OT5).
+pub fn vm_session_bootstrap_scope(
+    vm_name: &str,
+    org_id: &str,
+    project_id: Option<String>,
+    session_id: &str,
+) -> BootstrapTokenScope {
+    BootstrapTokenScope {
+        owner_user_id: None,
+        vm_id: vm_name.to_string(),
+        org_id: org_id.to_string(),
+        team_id: None,
+        project_id,
+        session: Some(ah_local_db::SvidSessionScope {
+            session_id: session_id.to_string(),
+            lease_id: None,
+        }),
+        feature_set_hint: vec![],
+        expires_at: None,
     }
 }
 

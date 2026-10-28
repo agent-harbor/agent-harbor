@@ -159,7 +159,8 @@ pub use delegated_agents::{
 /// rotation eligibility / revocation table.
 pub use enrollment::{
     BootstrapPickupRow, BootstrapPickupStore, ConsumeJtiOutcome, EnrollmentJtiStore, IssuedSvidRow,
-    IssuedSvidStore, PickupRedeemOutcome,
+    IssuedSvidStore, PickupRedeemOutcome, SVID_SCOPE_EXECUTOR, SVID_SCOPE_SESSION,
+    SvidSessionScope, session_is_live_on,
 };
 
 /// Replay / retry state of the provider-neutral inbound message API.
@@ -486,8 +487,12 @@ pub use executor_gateways::{
     HOSTED_COMMANDS_GATEWAY_POLICY, HOSTED_COMMANDS_GATEWAY_UPDATE_COLUMNS,
     HOSTED_EXECUTOR_GATEWAY_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_FUNCTION,
     HOSTED_EXECUTOR_GATEWAY_PRESENCE_POLICY, HOSTED_EXECUTOR_GATEWAY_PRESENCE_RESULT,
-    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_ISSUED_SVIDS_GATEWAY_POLICY,
-    hosted_executor_gateway_presence_body, hosted_executor_gateway_role,
+    HOSTED_EXECUTOR_GATEWAY_PRESENCE_SEARCH_PATH, HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS, HOSTED_GATEWAY_SESSION_PLACEMENT_BODY,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION, HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY,
+    HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT, HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH,
+    HOSTED_ISSUED_SVIDS_GATEWAY_POLICY, hosted_executor_gateway_presence_body,
+    hosted_executor_gateway_role, hosted_gateway_session_placement_is_live,
     verify_executor_gateway_database,
 };
 pub use executor_team_authorizations::{ExecutorTeamAuthorization, ExecutorTeamAuthorizationStore};

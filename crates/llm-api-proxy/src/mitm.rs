@@ -1456,6 +1456,76 @@ pub(crate) enum ReplayDecision {
         /// The account to send it on.
         account: String,
     },
+    /// Answer the agent with this instead of the upstream answer, which is
+    /// dropped: the credential-switch coordinator's M1 answer, a retryable
+    /// error after the agent's native login was rewritten
+    /// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` § Sequence).
+    Answer(LocalAnswer),
+}
+
+/// A complete answer [`ReplayDecision::Answer`] gives the agent: its status,
+/// `content-type` and body, and no other header (so no `Retry-After`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocalAnswer {
+    /// The HTTP status.
+    pub(crate) status: u16,
+    /// The `content-type`.
+    pub(crate) content_type: &'static str,
+    /// The body.
+    pub(crate) body: Vec<u8>,
+}
+
+impl LocalAnswer {
+    /// The answer as a response to pass on.
+    fn into_response(self) -> Result<reqwest::Response> {
+        let mut built = http::Response::new(reqwest::Body::from(self.body));
+        *built.status_mut() = http::StatusCode::from_u16(self.status)
+            .with_context(|| format!("local answer status {}", self.status))?;
+        built.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(self.content_type),
+        );
+        Ok(reqwest::Response::from(built))
+    }
+}
+
+#[cfg(test)]
+mod local_answer_tests {
+    use super::*;
+
+    /// The M1 answer reaches the agent exactly: its status, its body and a
+    /// JSON content type, and no `Retry-After` (the agent's own back-off
+    /// decides when it retries).
+    #[tokio::test]
+    async fn a_local_answer_is_passed_on_as_built() {
+        let response = LocalAnswer {
+            status: 503,
+            content_type: "application/json",
+            body: br#"{"error":{"code":"server_unavailable"}}"#.to_vec(),
+        }
+        .into_response()
+        .expect("response");
+        assert_eq!(response.status().as_u16(), 503);
+        assert_eq!(
+            response.headers().get(http::header::CONTENT_TYPE).map(HeaderValue::as_bytes),
+            Some(&b"application/json"[..])
+        );
+        assert!(response.headers().get(http::header::RETRY_AFTER).is_none());
+        assert_eq!(response.headers().len(), 1);
+        assert_eq!(
+            response.text().await.expect("body"),
+            r#"{"error":{"code":"server_unavailable"}}"#
+        );
+        assert!(
+            LocalAnswer {
+                status: 42,
+                content_type: "application/json",
+                body: Vec::new(),
+            }
+            .into_response()
+            .is_err()
+        );
+    }
 }
 
 /// The changes [`ReplayDecision::PassOnRewritten`] makes to an upstream
@@ -1601,6 +1671,15 @@ async fn send_upstream_with_replays(
                 let response = rewrite.apply(response);
                 return Ok(UpstreamSend::Response {
                     response,
+                    forwarded_headers,
+                    active_credential,
+                    detour: history.detour.clone(),
+                });
+            }
+            ReplayDecision::Answer(answer) => {
+                drop(response);
+                return Ok(UpstreamSend::Response {
+                    response: answer.into_response()?,
                     forwarded_headers,
                     active_credential,
                     detour: history.detour.clone(),

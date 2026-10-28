@@ -154,9 +154,12 @@ impl AgentStartArgs {
 
     /// Assemble `role`'s prompt from this launch's configuration.
     fn assemble_role_prompt(&self, role: &str) -> anyhow::Result<PromptSnapshot> {
-        let config =
-            crate::config::load_config(self.cwd.as_ref().and_then(|cwd| cwd.to_str()), None, None)
-                .context("loading the configuration the session's prompt is assembled from")?;
+        // The repository the policy-floor gate and every other session
+        // resolution read (`session_repo_root`), not `--cwd` literally: a launch
+        // from a subdirectory must assemble the prompt from the repository's
+        // `.agents/config.toml` (`specs/Configuration.md` §"Repository discovery").
+        let config = crate::config::load_config(self.session_repo_root().as_deref(), None, None)
+            .context("loading the configuration the session's prompt is assembled from")?;
         refuse_extension_base_prompt(&config.provenance)?;
 
         // The task's session set, through the launch's own enablement

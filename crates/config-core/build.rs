@@ -13,6 +13,17 @@ use std::{env, path::Path};
 #[path = "src/schema_gate.rs"]
 mod schema_gate;
 
+// The `[plugin-host]` table (Plugin Framework X10) is included from its one
+// declaration rather than transcribed below: the knob table generates its
+// keys, defaults, bounds and descriptions, so a transcription would be a second
+// table that could drift. The file is self-contained for exactly this use (it
+// needs only `std`, `serde` and `schemars`, all
+// `[build-dependencies]`). `dead_code`: the build script uses only the schema,
+// not the accessors the runtime crates use.
+#[allow(dead_code)]
+#[path = "../ah-config-types/src/plugin_host.rs"]
+mod plugin_host;
+
 // Include minimal schema types directly in the build script
 // (We can't depend on other crates in build scripts, so we duplicate the essentials)
 mod schema {
@@ -819,6 +830,12 @@ mod schema {
         pub llm_proxy: Option<LlmProxy>,
         #[serde(rename = "breakage-reports")]
         pub breakage_reports: Option<BreakageReports>,
+        // Mirrors `SchemaRoot::plugin_host` exactly (attributes included).
+        // `ah-plugin-host`'s `tests/layered_config.rs`
+        // (`the_schema_and_the_specs_cover_exactly_the_knobs`) compares the
+        // generated snapshot's table with the runtime `SchemaRoot`'s.
+        #[serde(default, rename = "plugin-host")]
+        pub plugin_host: Option<super::plugin_host::PluginHostPolicyConfig>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }
@@ -873,6 +890,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/schema.rs");
     println!("cargo:rerun-if-changed=src/schema_gate.rs");
+    println!("cargo:rerun-if-changed=../ah-config-types/src/plugin_host.rs");
     println!("cargo:rerun-if-changed={}", expected_path.display());
     // Without this, toggling the variable would not re-run the build script and
     // `just regen-config-schema` would be a silent no-op on an up-to-date build.

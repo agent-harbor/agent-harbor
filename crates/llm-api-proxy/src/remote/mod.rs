@@ -25,6 +25,9 @@
 //! - [`server`]: the TLS-first `serve-remote` listener.
 //! - [`relay`]: the device relay a remote-proxy launch starts its agent behind
 //!   (`raw-tls-mitm-launch --remote-proxy`).
+//! - [`shim_link`]: the credential shim's link from the device relay to the
+//!   proxy's switch coordinator
+//!   (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`).
 //! - [`server_verifier`]: the Agent Harbor server link — token introspection
 //!   ([`server_verifier::ServerIntrospectionVerifier`]) and the CA fingerprint
 //!   registration push.
@@ -43,7 +46,9 @@ pub mod relay;
 pub mod selection;
 pub mod server;
 pub mod server_verifier;
+pub mod shim_link;
 pub mod state;
+pub(crate) mod switch_coordinator;
 
 pub use auth::{
     AuthenticatedDevice, DeviceIdentity, DeviceToken, DeviceTokenVerifier, StaticTokenVerifier,

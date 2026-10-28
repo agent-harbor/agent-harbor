@@ -2268,6 +2268,39 @@
       agent's screen.
     - The byte-logging stand-in reads with =dd bs=1=, not bash's =read=,
       which turns =ICRNL= back on while it waits.
+    - Package suites (2026-10-27, =just test-rust-package <crate>= in the dev
+      shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=, host load average
+      90-130): ah-agents 1823/1825 (the two known =sandbox_integration=
+      tests); ah-tui 2113/2126, all 13 failing alone on the baseline
+      =origin/agents= too (arena-opponent, default-label, ds030, model
+      viewmodel, PRD mouse and the cursor/gemini/goose snapshot-indicator
+      tests); ah-command-trace-e2e-tests 82/86: the two agy host-home tests
+      and =host_home_launch_composition_matrix= pass alone (load), and
+      =amp_launch_reports_capture_capability_truthfully= is the known
+      baseline failure (HL12); ah-cli 5193/5261. Of the 68 ah-cli failures,
+      two were this change's own stale assertions in =remote_llm_proxy_e2e=
+      (the served agent's and the devcontainer guest's placeholder variable)
+      and one the duplicated test name in this file; all three pass after
+      the fix. Of the rest, 58 are in the families classified under HL4, HL5,
+      HL8, HL11 and HL12 (live anti-halting, ZFS =branch_exec=,
+      AgentHarborFS interpose, SSH remote-agent matrix incl.
+      =e2e_cursor_consent_round_trip=, launched sub-session notifications,
+      review detach, =review_recursive_executable=, single-user executor, VM
+      recipe, milestone-lint docs, =background_proc_cli=,
+      =branch_view_live_ah_state=, =chat_history_backfill_outcomes_e2e=,
+      =complete_rest_m18_cli=, =browser_profile_email_names_e2e=,
+      session-recording, session-new, task-scenario, unsandboxed-stop); the
+      other seven (=account_limits_sync=, =daemon_hot_upgrade_m3=,
+      =daemon_lifecycle=, =daemon_recording=, =daemon_rest=,
+      =sandbox_repository_boundary= and =sandbox_external_git_dir=) pass
+      alone except =sandbox_keeps_gitfile_git_dir_isolated=, which fails
+      cleaning up its ZFS clone ("pool or dataset is busy"), the ZFS family.
+      After rebasing onto =f5e2273c8c2=: ah-agents =llm_credentials|claude=
+      244/244, ah-tui =esc_|live_recording_= 25/25, ah-cli
+      =recorder_terminal_input_e2e= 4/4 and =remote_llm_proxy::tests= pass.
+      Clippy (=-D warnings=, all targets) on ah-tui, ah-agents and ah-cli and
+      rustfmt are clean; the real =~/.grok/config.toml= guard passed every
+      run.
 
 *** Key Source Files
     - crates/ah-tui/src/view_model/session_viewer_model.rs - Passthrough operations.
