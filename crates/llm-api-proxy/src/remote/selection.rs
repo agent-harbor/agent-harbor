@@ -485,6 +485,12 @@ pub fn candidate_order(
     };
     let is_permitted = |name: &str| permitted.iter().any(|c| c.account.name == name);
 
+    // FC10: affinity and the device's hint are preferences; neither binds a
+    // session to an account the limit book holds as limited while a permitted
+    // account is free. Such an account then ranks with the other limited ones
+    // below (a last resort). With no free account, they still lead.
+    let any_free = permitted.iter().any(|c| !inputs.limited.contains(&c.account.name));
+    let hint_applies = |name: &str| !(any_free && inputs.limited.contains(name));
     if !inputs.alternates_only {
         for (hint, reason) in [
             (inputs.session_affinity, SelectionReason::SessionAffinity),
@@ -493,7 +499,7 @@ pub fn candidate_order(
                 SelectionReason::AssociatedAccount,
             ),
         ] {
-            if let Some(name) = hint.filter(|name| is_permitted(name)) {
+            if let Some(name) = hint.filter(|name| is_permitted(name) && hint_applies(name)) {
                 push(&mut order, name, reason);
             }
         }
@@ -699,6 +705,42 @@ mod tests {
         assert_eq!(&names(&order)[..2], &["c", "b"]);
         assert_eq!(order[0].1, SelectionReason::SessionAffinity);
         assert_eq!(order[1].1, SelectionReason::AssociatedAccount);
+    }
+
+    /// FC10, requirement 3: neither the session's affinity record nor the
+    /// device's hint binds a session to an account the limit book holds as
+    /// limited while another account is free; both still lead when the
+    /// account is not limited. With every account limited, the affinity
+    /// account still leads (the order must name one, and a wait-out on it
+    /// keeps the session's prompt cache).
+    #[test]
+    fn affinity_and_the_hint_never_lead_with_a_limited_account() {
+        let mut fixture = Fixture::new(&["a", "b", "c"], 2);
+        fixture.limited.insert("c".into());
+        let mut inputs = fixture.inputs(None, None);
+        inputs.session_affinity = Some("c");
+        let order = candidate_order(&inputs).expect("order");
+        assert_ne!(order[0].0, "c", "{order:?}");
+        assert_eq!(order[0].1, SelectionReason::Policy);
+        assert!(
+            names(&order).contains(&"c"),
+            "still a last resort: {order:?}"
+        );
+
+        let mut inputs = fixture.inputs(None, None);
+        inputs.associated_account = Some("c");
+        let order = candidate_order(&inputs).expect("order");
+        assert_ne!(order[0].0, "c", "{order:?}");
+
+        // Every account limited: the affinity account leads.
+        fixture.limited.extend(["a".to_string(), "b".to_string()]);
+        let mut inputs = fixture.inputs(None, None);
+        inputs.session_affinity = Some("c");
+        let order = candidate_order(&inputs).expect("order");
+        assert_eq!(
+            order[0],
+            ("c".to_string(), SelectionReason::SessionAffinity)
+        );
     }
 
     #[test]

@@ -101,6 +101,10 @@ ah-executor-control-proto = { workspace = true }
 # service + the layered-defaults policy floor (one definition with the CLI).
 ah-extensions = { workspace = true }
 ah-fs-snapshots = { workspace = true }
+# The privileged daemon's client: a dormant resume re-adopts a surviving but
+# unmounted ZFS clone through `clone_zfs_owned` so the daemon re-mounts it
+# (`resume_machinery::ProductionZfsCloneRemounter`).
+ah-fs-snapshots-daemon = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 # SDS9: the history adapters the daemon runs (`history_sync`).
 ah-history-adapters = { workspace = true }

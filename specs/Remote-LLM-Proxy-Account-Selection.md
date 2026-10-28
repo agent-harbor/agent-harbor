@@ -89,7 +89,10 @@ In order; the first that applies wins:
    caller chose it, as `resolve_account` treats `--account` locally.
 2. **The proxy's own affinity record** for `(agent, ah_session_id)`
    ([§ Affinity](#affinity)), when that account is still an active,
-   permitted, servable account of the agent.
+   permitted, servable account of the agent, and is not one the limit book
+   holds as limited while another permitted account is not (decision Q98:
+   affinity is a preference, never a reason to start on a spent account;
+   such an account then ranks with the limited ones after step 4).
 3. **The device's `associated_account` hint**, under the same conditions.
 4. **Scored selection** over the proxy host's accounts of the agent:
    - candidates are the `active`, unencrypted accounts, filtered by the
@@ -753,3 +756,27 @@ The index of every decision is in
   is caught within the window. ☐ Operator questions: whether the detour of
   a suspect account's request is wanted (the alternative is passing the
   `401` to the agent), and the default thresholds (3 minutes, two `401`s).
+- **Q98. An account known to be at a limit is never chosen while another is
+  free; only a named account overrides; a limit met at start moves a local
+  one-shot launch.** _Resolved (2026-10-28, fleet bug FC10; the three rules
+  are the operator's requirements from the fleet report):_ in both modes, an
+  account with a plan window reported at its limit and the reset still ahead
+  is not selected while a permitted account is free; an account with no data
+  is free. A configured default, a task hint, a continuation's affinity, this
+  proxy's affinity record and the device's hint are preferences that yield to
+  this rule; `--account` (step 1 here) does not. With every account at a
+  limit, the one whose limit lifts first is chosen. Locally, a one-shot
+  launch on a chosen account whose agent exits after meeting a limit on its
+  first request is made again on the next account
+  ([Credentials-Management.md § A limit met at start](Credentials-Management.md#a-limit-met-at-start));
+  remote mode keeps Q94's roll-over, which already serves the request on a
+  free account before the agent sees the `429`. Rationale: `ai --ah-lite -p
+hi claude` started on an account `ah credentials status` showed at 100 %
+  of its week while 19 others had no data, and failed; the scored policy
+  read a spent quota as "no telemetry" and the tie fell to the most recently
+  used account, which is the one that just spent its quota. Full rules:
+  [Credentials-Management.md § Accounts known to be at a limit](Credentials-Management.md#accounts-known-to-be-at-a-limit).
+  ☐ Operator questions: whether a re-made launch should also hide the
+  refused attempt's own output (today Claude Code's "You've hit your weekly
+  limit" is shown before the notice and the answer), and whether a launch
+  that registered its own session row should be moved too (it is not yet).

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-10-28, HL16)
   :recorded: 2026-10-14
   :observed_in: agent-harbor @ c7eba8a59 (agents; WA4 review)
   :area: a test that prepares a Git workspace from a directory inside the checkout; `crates/ah-fs-snapshots/src/git.rs` (`GitProvider::prepare_writable_workspace`, `cleanup`)
@@ -89,3 +89,28 @@
   creator. Both worktrees were removed with =git worktree remove= after
   confirming they were clean and no process had its working directory in
   them.
+
+* Resolution (2026-10-28, HL16)
+
+  Creator found with a watcher that, for each new entry of the cache,
+  recorded the creating process (the PID in the name) and its ancestors'
+  command lines and nextest variables during a run of ah-cli's =a*=
+  integration binaries:
+  =account_selection_integration::agent_start_account_not_found_error= runs
+  =ah agent start --agent codex --account nonexistent-account= from the
+  crate directory with the real cache. The launch prepares its Git worktree
+  of the checkout before it resolves the account, and the account error
+  returned from =AgentStartArgs::run= past every cleanup. Nextest schedules
+  that binary just before =acp_*=, which is why the worktrees appeared next
+  to =acp_round_trip_e2e='s directories. The same run also showed four
+  sandbox-availability probes (=ah sandbox -- true=) preparing transient
+  worktrees of the checkout in the real cache; they removed them, but a
+  killed probe would not.
+
+  Fixed: the launch removes its Git worktree on an early return (and the
+  plain non-sandboxed launch no longer =exec=s over it), the test and the
+  probes use a scratch repository or directory and a scratch cache root,
+  and =scripts/check-real-git-worktrees.sh= fails a suite run that leaves a
+  new worktree of the run's checkout in the real cache. The 16 leftovers
+  registered in this checkout were removed. See HL16 in
+  milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org.

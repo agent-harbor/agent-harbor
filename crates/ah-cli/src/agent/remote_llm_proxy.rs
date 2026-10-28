@@ -1404,6 +1404,28 @@ pub async fn prepare_agent_command(
         None => config,
     };
     let mut config = descriptor_config(agent_software, config, relay.placeholder.as_ref());
+    // A placeholder login the agent takes in its environment (OpenCode's
+    // `OPENCODE_AUTH_CONTENT`, Claude Code's `CLAUDE_CODE_OAUTH_TOKEN` on a
+    // static subscription token). Claude Code's is also named in the
+    // launch, so its adapter sees the session's credential: it then
+    // projects nothing else and its non-interactive preflight passes.
+    let env_login = match login_placeholder {
+        Some(descriptor)
+            if held_placeholder::login_is_environment_only(agent_software, descriptor) =>
+        {
+            Some(held_placeholder::placeholder_login_env(
+                agent_software,
+                descriptor,
+                chrono::Utc::now(),
+            )?)
+        }
+        _ => None,
+    };
+    if agent_software == AgentSoftware::Claude {
+        for (var, value) in env_login.iter().flatten() {
+            config = config.env(*var, value.clone());
+        }
+    }
     let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
     // The session home, for an agent whose login lives in it.
     let session_home = config.uses_isolated_home().then(|| config.home_dir.clone());
@@ -1413,7 +1435,7 @@ pub async fn prepare_agent_command(
     // prepared and named in the launch, so the adapter sees the session's
     // login (Q40).
     let early_placeholder_home = match login_placeholder {
-        Some(descriptor) if agent_software == AgentSoftware::Claude => {
+        Some(descriptor) if agent_software == AgentSoftware::Claude && env_login.is_none() => {
             let mut session = std::process::Command::new(agent_software.cli_arg());
             if config.uses_isolated_home() {
                 session.env("HOME", &config.home_dir);
@@ -1445,15 +1467,13 @@ pub async fn prepare_agent_command(
     // prepared agent, or the ACP client's bridged agent.
     let agent_process: &std::process::Command =
         bridged_view.as_ref().unwrap_or_else(|| prepared.as_std());
-    // OpenCode reads its placeholder from `OPENCODE_AUTH_CONTENT`, so it
-    // needs no session-scoped directory (G5); the other agents read theirs
-    // from one.
+    // OpenCode reads its placeholder from `OPENCODE_AUTH_CONTENT` (G5), and
+    // Claude Code on a static subscription token from
+    // `CLAUDE_CODE_OAUTH_TOKEN`, so they need no session-scoped directory;
+    // the other agents read theirs from one.
     let (placeholder_home, placeholder_env) = match login_placeholder {
         Some(_) if early_placeholder_home.is_some() => (early_placeholder_home, Vec::new()),
-        Some(descriptor) if agent_software == AgentSoftware::Opencode => (
-            None,
-            held_placeholder::opencode_placeholder_env(descriptor, chrono::Utc::now())?,
-        ),
+        Some(_) if env_login.is_some() => (None, env_login.unwrap_or_default()),
         Some(descriptor) => (
             Some(held_placeholder::write_placeholder_home(
                 agent_process,
@@ -1528,7 +1548,9 @@ pub async fn prepare_agent_command(
 }
 
 /// Whether the agent of a session with `descriptor` runs with a placeholder
-/// **login** (a file or `OPENCODE_AUTH_CONTENT` written from it). Amp, and
+/// **login** (a file, `OPENCODE_AUTH_CONTENT` or, for Claude Code on a
+/// static subscription token, `CLAUDE_CODE_OAUTH_TOKEN` written from it), in
+/// place of every credential variable. Amp, and
 /// the endpoint-bound keys of Goose, Qwen Code and Copilot (G9), run with
 /// the remote-mode placeholder key in the environment instead; their
 /// descriptor names the provider, endpoint or session-scoped host only.
@@ -2885,6 +2907,11 @@ mod tests {
         }
         assert!(writes_login_placeholder(
             &PlaceholderDescriptor::gemini_google()
+        ));
+        // Q99: Claude Code's static subscription token replaces the
+        // credential variables as a login does (in its environment).
+        assert!(writes_login_placeholder(
+            &PlaceholderDescriptor::ClaudeOauthToken {}
         ));
 
         // Decision Q57: a Goose session on a held ChatGPT or SuperGrok login

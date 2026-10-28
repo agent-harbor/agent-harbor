@@ -653,8 +653,16 @@ const SANDBOXED_ACCOUNT: &str = FIXTURE_ACCOUNT;
 /// the real tool as the repository's other sandboxed-launch tests do.
 #[cfg(target_os = "linux")]
 fn networked_sandbox_available() -> Result<(), String> {
+    // Probed in an empty scratch directory with its own cache root: from
+    // the test's working directory (inside the agent-harbor checkout) the
+    // probe prepared a Git worktree of the checkout in the developer's
+    // `~/.cache/ah/git-worktrees`, which a killed probe left behind.
+    let scratch = tempfile::tempdir().map_err(|error| format!("scratch directory: {error}"))?;
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
         .args(["sandbox", "--allow-network", "true", "--", "true"])
+        .current_dir(scratch.path())
+        .env("AH_CACHE_HOME", scratch.path().join("cache"))
+        .env("XDG_CACHE_HOME", scratch.path().join("cache"))
         .output()
         .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
     if out.status.success() {

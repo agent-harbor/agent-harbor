@@ -6538,6 +6538,152 @@ fn run_test_suite_fails_a_run_that_writes_the_real_grok_config() {
     }
 }
 
+/// `scripts/run-test-suite.sh` fails a run that left a Git worktree in the
+/// real Agent Harbor cache (`scripts/check-real-git-worktrees.sh`). Test
+/// launches prepared Git workspaces of the agent-harbor checkout itself in
+/// the developer's `~/.cache/ah/git-worktrees` and an early return left them
+/// there, ~100 MB each, registered in the checkout's `git worktree list`.
+///
+/// The "real" cache is `.cache` of a scratch home named by `HOME` and
+/// `_AH_TEST_HOME`, so this test never touches the developer's cache. The
+/// wrapper runs in a scratch repository, which is "this checkout" to the
+/// guard.
+#[cfg(unix)]
+#[test]
+fn run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache() {
+    let root = workspace_root();
+    let temp = tempfile::tempdir().expect("create temp root");
+    let fake_repo = temp.path().join("fake-worktree");
+    let other_repo = temp.path().join("other-repository");
+    let temp_base = temp.path().join("tmp-base");
+    fs::create_dir_all(&temp_base).expect("create temp base");
+    for repo in [&fake_repo, &other_repo] {
+        fs::create_dir_all(repo).expect("create repository");
+        for args in [
+            &["init", "-q"][..],
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "base",
+            ],
+        ] {
+            let output =
+                Command::new("git").args(args).current_dir(repo).output().expect("run git");
+            assert!(output.status.success(), "git {args:?} failed: {output:?}");
+        }
+    }
+
+    let run = |label: &str, home: &Path, script: &str| {
+        let output = Command::new(root.join("scripts/run-test-suite.sh"))
+            .args(["bash", "-c", script])
+            .current_dir(&fake_repo)
+            .env("HOME", home)
+            .env("_AH_TEST_HOME", home)
+            .env("OTHER_REPOSITORY", &other_repo)
+            .env("CARGO_TARGET_DIR", fake_repo.join("target"))
+            .env("AH_TEST_TMPDIR_BASE", &temp_base)
+            .env_remove("AH_TEST_TMPDIR")
+            .output()
+            .expect("run test suite wrapper");
+        let log = write_resource_config_log(
+            &root,
+            &format!("run-test-suite-real-git-worktrees-{label}"),
+            format!(
+                "status={}\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        (output, log)
+    };
+    let add = |repo: &str, name: &str| {
+        format!(
+            "git -C \"{repo}\" worktree add -q --detach \
+             \"$HOME/.cache/ah/git-worktrees/{name}\" HEAD"
+        )
+    };
+
+    // An entry that was there before the run is neither reported nor removed.
+    let home = temp.path().join("home");
+    let cache = home.join(".cache/ah/git-worktrees");
+    fs::create_dir_all(&cache).expect("create the stand-in cache");
+    let existing = cache.join("ah_1_1_0_main");
+    let output = Command::new("git")
+        .args(["worktree", "add", "-q", "--detach"])
+        .arg(&existing)
+        .arg("HEAD")
+        .current_dir(&fake_repo)
+        .output()
+        .expect("seed an existing worktree");
+    assert!(output.status.success(), "seed failed: {output:?}");
+
+    // A run that leaves no new entry passes.
+    let (output, log) = run(
+        "quiet",
+        &home,
+        "ls \"$HOME/.cache/ah/git-worktrees\" >/dev/null",
+    );
+    assert!(
+        output.status.success(),
+        "a run that left no worktree must pass; log={}",
+        log.display()
+    );
+
+    // A worktree a concurrent run of another repository left is named but
+    // does not fail this run.
+    let foreign = cache.join("ah_3_3_0_main");
+    let (output, log) = run("foreign", &home, &add("$OTHER_REPOSITORY", "ah_3_3_0_main"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "a worktree registered in another repository must not fail the run; log={}",
+        log.display()
+    );
+    assert!(
+        stderr.contains(&foreign.canonicalize().expect("foreign entry").display().to_string()),
+        "the foreign worktree must be named; log={}",
+        log.display()
+    );
+
+    // A worktree of this checkout the run left behind fails it, named, while
+    // the command itself succeeded; nothing is removed.
+    let leaked = cache.join("ah_2_2_0_main");
+    let (output, log) = run("leaked", &home, &add(".", "ah_2_2_0_main"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "a run that left a worktree of this checkout must fail; log={}",
+        log.display()
+    );
+    let canonical = |path: &Path| path.canonicalize().expect("entry exists").display().to_string();
+    assert!(
+        stderr.contains("ERROR: the test run left Git worktrees")
+            && stderr.contains(&canonical(&leaked)),
+        "the failure must name the leaked worktree; log={}",
+        log.display()
+    );
+    assert!(
+        !stderr.contains(&format!("{} (", canonical(&existing))),
+        "an entry from before the run must not be reported; log={}",
+        log.display()
+    );
+    for entry in [&existing, &leaked, &foreign] {
+        assert!(
+            entry.join(".git").is_file(),
+            "the guard must not remove {}; log={}",
+            entry.display(),
+            log.display()
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn run_test_suite_defaults_isolate_ah_daemon_paths() {

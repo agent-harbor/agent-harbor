@@ -2806,6 +2806,20 @@ pub struct LaunchAffinityState {
     /// (`proxy_session_account_binding_for`); the token stays in this
     /// process and that proxy's memory, never in the agent's environment.
     pub breakage_outbox_lease: Option<crate::breakage_reports_cmd::BreakageOutboxLease>,
+    /// Whether the launch's stored account was chosen rather than named with
+    /// `--account` (selection, a configured default, a task hint, or a
+    /// continuation's affinity): only such a launch is moved to the next
+    /// account when its agent meets a usage limit at start
+    /// ([`crate::agent::limit_rollover`], FC10).
+    pub account_chosen: bool,
+    /// How many times this launch was already moved to another account
+    /// ([`crate::agent::limit_rollover::take_rollover_attempt`]).
+    pub limit_rollover_attempt: u32,
+    /// This process's environment as the launch started with it, before the
+    /// [`INTERNAL_ENV_VARS`] scrub and before the launch set anything on
+    /// itself: a re-made launch gets exactly this
+    /// ([`crate::agent::limit_rollover::LimitRolloverWatch::launch_env`]).
+    pub launch_env: crate::agent::limit_rollover::LaunchEnvironment,
 }
 
 /// Where a launched session's durable row lives.
@@ -4534,6 +4548,8 @@ impl AgentStartArgs {
         agent_home_cleanup: Option<(AgentSoftware, PathBuf)>,
         mut extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
         adopted_session_row: Option<&crate::session_priority::AdoptedRowLocation>,
+        git_worktree: Option<PreparedWorkspace>,
+        limit_rollover: Option<crate::agent::limit_rollover::LimitRolloverWatch>,
     ) -> anyhow::Result<()> {
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             cmd.env(ah_logging::AH_LOG_FILE_ENV, log_path);
@@ -4568,6 +4584,7 @@ impl AgentStartArgs {
         // while the agent starts, and it forwards the launch's stop signals to
         // the agent itself and makes the agent die with it. Any other launch
         // runs the command as its stand-in (below).
+        let started_at_ms = chrono::Utc::now().timestamp_millis(); // FC10, below
         let waited = if adopted_session_row.is_some() {
             let mut wait = LaunchWait::prepare(adopted_session_row)
                 .await
@@ -4628,13 +4645,97 @@ impl AgentStartArgs {
         if let Some(guard) = extras_teardown_guard.as_mut() {
             guard.teardown_now();
         }
+        // The Git worktree this launch prepared ends with the session
+        // (specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup"), however the
+        // agent exited. `process::exit` skips the guard in `run`.
+        let worktree_removed = match git_worktree {
+            Some(workspace) => match cleanup_prepared_workspace(&workspace).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::error!(error = %format!("{error:#}"), "workspace cleanup remains retryable");
+                    false
+                }
+            },
+            None => true,
+        };
         if let Some(waited) = waited {
             // The row this launch registered is settled here because nothing
             // after `process::exit` runs (see `Self::adopted_session_row`).
             waited.settle(adopted_session_row).await;
+            if !worktree_removed {
+                std::process::exit(1);
+            }
             waited.exit()
         }
-        std::process::exit(code);
+        // FC10: an agent that met a usage limit at start on an account the
+        // launch chose is not the launch's answer: the launch is made again,
+        // and the account, now known to be at its limit, is not chosen again.
+        // Only once this launch's own worktree is gone: the re-made launch
+        // prepares its own.
+        if worktree_removed {
+            if let Some(watch) = limit_rollover {
+                if let Some(limit) = watch.limit_to_roll_over(code, started_at_ms).await {
+                    std::process::exit(Self::rerun_after_limit_at_start(&watch, &limit).await?);
+                }
+            }
+        }
+        std::process::exit(if worktree_removed || code != 0 {
+            code
+        } else {
+            1
+        });
+    }
+
+    /// Make the launch again after its agent met `limit` at start
+    /// ([`crate::agent::limit_rollover`]), saying so on stderr, and return the
+    /// re-made launch's exit code. On Linux the re-made launch runs as this
+    /// process's stand-in, as the agent did (signals reach it, it dies with
+    /// this process).
+    #[allow(clippy::disallowed_methods)] // a one-line notice for the caller
+    async fn rerun_after_limit_at_start(
+        watch: &crate::agent::limit_rollover::LimitRolloverWatch,
+        limit: &ah_account_limits::WindowValues,
+    ) -> anyhow::Result<i32> {
+        let resets = limit
+            .reset_at_ms
+            .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            .unwrap_or_else(|| "an unknown time".to_string());
+        eprintln!(
+            "ah: {} account '{}' is at its {} usage limit (resets {resets}); \
+             starting again on the next account",
+            watch.agent.cli_arg(),
+            watch.account,
+            limit.window_kind.as_str(),
+        );
+        tracing::warn!(
+            agent = %watch.agent.cli_arg(),
+            account = %watch.account,
+            window = %limit.window_kind.as_str(),
+            attempt = watch.attempt + 1,
+            "The agent met a usage limit at start; re-making the launch on the next account"
+        );
+        // Only the Linux stand-in borrows it mutably.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+        let mut command = watch.rerun_command()?;
+        #[cfg(target_os = "linux")]
+        {
+            let status = tokio::task::spawn_blocking(move || {
+                ah_proc_contain::forward_signals::run_as_stand_in(&mut command)
+            })
+            .await
+            .context("the launch thread panicked")?
+            .context("Failed to re-make the launch")?;
+            Ok(ah_proc_contain::forward_signals::stand_in_exit_code(status))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let status = tokio::process::Command::from(command)
+                .status()
+                .await
+                .context("Failed to re-make the launch")?;
+            Ok(status.code().unwrap_or(1))
+        }
     }
 
     /// The scoped credential payload of a devcontainer or VM guest session,
@@ -4959,6 +5060,7 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
         extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
+        git_worktree: Option<PreparedWorkspace>,
     ) -> anyhow::Result<()> {
         let agent_home_cleanup = self
             .agent_home_session_cleanup_target(agent_software, &config.home_dir)
@@ -4970,10 +5072,13 @@ impl AgentStartArgs {
         // own session row: it must outlive the agent to settle it.
         let holds_host_home_projection =
             !host_home_projection::homes_held_by_this_process().is_empty();
+        // Nor does a launch in a Git worktree it prepared: it removes the
+        // worktree once the agent has exited.
         if !self.request_capture_should_wrap_agent(agent_software)
             && self.remote_llm_proxy.is_none()
             && !holds_host_home_projection
             && self.adopted_session_row.is_none()
+            && git_worktree.is_none()
         {
             // Raw `exec` replaces the process image, so the materialized Extra
             // artifacts must remain on disk for the agent to read them for the
@@ -4994,6 +5099,11 @@ impl AgentStartArgs {
         let (command, capture_wrapped) = self
             .prepare_agent_command_with_optional_request_capture(agent, agent_software, config)
             .await?;
+        let limit_rollover = if capture_wrapped {
+            self.limit_rollover_watch(agent_software)?
+        } else {
+            None
+        };
 
         Self::run_prepared_command_and_exit(
             command,
@@ -5005,8 +5115,46 @@ impl AgentStartArgs {
             agent_home_cleanup,
             extras_teardown_guard,
             self.adopted_session_row.as_ref(),
+            git_worktree,
+            limit_rollover,
         )
         .await
+    }
+
+    /// What this launch needs to be moved to the next account when its agent
+    /// meets a usage limit at start (FC10, [`crate::agent::limit_rollover`]),
+    /// or `None` when it is not moved: an account named with `--account` or
+    /// no stored account, a remote-mode launch (the proxy host rolls over), an
+    /// interactive launch, a launch that registered its own session row, one
+    /// whose stdin the agent may have read (a pipe or a file, which a re-made
+    /// launch could not give it again), or one whose capture wrapper records
+    /// no limits (nothing would tell it).
+    fn limit_rollover_watch(
+        &self,
+        agent_software: AgentSoftware,
+    ) -> anyhow::Result<Option<crate::agent::limit_rollover::LimitRolloverWatch>> {
+        if !self.launch_affinity.account_chosen
+            || self.remote_llm_proxy.is_some()
+            || self.adopted_session_row.is_some()
+            || !self.launch_is_one_shot(agent_software)
+            || !crate::agent::limit_rollover::stdin_can_be_replayed()
+        {
+            return Ok(None);
+        }
+        let (Some(recording), Some(database)) = (
+            self.launch_affinity.account_limits_recording.as_ref(),
+            self.launch_affinity.daemon_database.clone(),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(crate::agent::limit_rollover::LimitRolloverWatch {
+            agent: recording.agent,
+            account: recording.account.clone(),
+            database,
+            attempt: self.launch_affinity.limit_rollover_attempt,
+            launch_env: self.launch_affinity.launch_env.clone(),
+            prompt_handoff: self.prompt_snapshot_handoff()?,
+        }))
     }
 
     /// Resolve a usable Python interpreter name.
@@ -7706,6 +7854,13 @@ impl AgentStartArgs {
 
     /// Run the agent start command.
     pub async fn run(mut self) -> anyhow::Result<()> {
+        // FC10: what a re-made launch needs if the agent meets a usage limit at
+        // start (`crate::agent::limit_rollover`): the moves made so far, and
+        // the environment before the scrub below and anything the launch sets
+        // on itself.
+        self.launch_affinity.limit_rollover_attempt =
+            crate::agent::limit_rollover::take_rollover_attempt();
+        self.launch_affinity.launch_env = crate::agent::limit_rollover::launch_environment();
         // Capture once: the workload environment deliberately loses AH_HOME and
         // AH_DAEMON_DB_PATH before sandbox construction and lifecycle callbacks.
         let report_store = crate::session_report::launch_reports_dir();
@@ -7824,6 +7979,13 @@ impl AgentStartArgs {
         let delegated_scope: Option<&Path> = None;
         let (prepared_workspace, handed_over_workspace) =
             self.settle_launch_workspace(attached_branch, delegated_scope).await?;
+        // A Git worktree this launch prepared is removed when the session
+        // ends (specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup"). Every
+        // path below that runs the agent removes it itself; this guard
+        // removes it when `run` returns before that, on an error between the
+        // preparation and the agent's exit. Nothing else would: unlike a ZFS
+        // clone, a Git worktree has no owner-liveness reaper.
+        let _git_worktree_guard = GitWorktreeRemovedOnReturn::new(prepared_workspace.as_ref());
 
         // Remote LLM proxy (milestone M5), decided before any account is
         // resolved, a continuation's re-binding below included: in remote
@@ -7981,6 +8143,9 @@ impl AgentStartArgs {
             }
             None => self.resolve_credentials(repo_llm_policy.as_ref()).await?,
         };
+        self.launch_affinity.account_chosen = self.remote_llm_proxy.is_none()
+            && self.account.is_none()
+            && matches!(resolved_credentials, ResolvedCredentials::Account(_));
         // SDS7: fail closed when a granted directory's governance does not
         // admit the launch's LLM account (or the launch runs on ambient
         // credentials, which cannot be checked against it).
@@ -10239,6 +10404,7 @@ impl AgentStartArgs {
                 agent_software,
                 config,
                 extras_teardown_guard.take(),
+                prepared_workspace.filter(is_launch_owned_git_worktree),
             )
             .await?;
             unreachable!("exec() should replace the current process")
@@ -10808,6 +10974,10 @@ impl AgentStartArgs {
             .await
             .context("Failed to load credential registry for proxy alternates")?;
 
+        // FC10: each alternate with until when it is known to be at a usage
+        // limit, so the proxy's switcher, which takes alternates in list
+        // order, tries every free account before one at its limit.
+        let now = chrono::Utc::now();
         let mut alternates = Vec::new();
         for account in registry.active_accounts_for_agent(&primary_account.agent).await {
             if account.name == primary_account.name && account.agent == primary_account.agent {
@@ -10849,11 +11019,19 @@ impl AgentStartArgs {
                         continue;
                     }
 
-                    alternates.push(ProxyCredentialMaterial {
-                        account_name: account.name,
-                        provider_kind,
-                        credential_info,
-                    });
+                    let limited_until = ah_credentials::LimitSnapshotSource::account_limits(
+                        self.launch_affinity.limit_snapshots.as_ref(),
+                        &account,
+                    )
+                    .limited_until(now);
+                    alternates.push((
+                        limited_until,
+                        ProxyCredentialMaterial {
+                            account_name: account.name,
+                            provider_kind,
+                            credential_info,
+                        },
+                    ));
                 }
                 Ok(None) => {
                     tracing::warn!(
@@ -10873,7 +11051,10 @@ impl AgentStartArgs {
             }
         }
 
-        Ok(alternates)
+        // Free accounts first (registry order kept among them), then those at a
+        // limit, the soonest to lift first.
+        alternates.sort_by_key(|(limited_until, _)| (limited_until.is_some(), *limited_until));
+        Ok(alternates.into_iter().map(|(_, material)| material).collect())
     }
 
     fn proxy_alternate_is_compatible(
@@ -17576,6 +17757,61 @@ async fn cleanup_prepared_workspace_with(
         workspace.exec_path.display()
     );
     Ok(())
+}
+
+/// Whether `workspace` is a Git worktree the launch prepared for itself (as
+/// opposed to a reused branch worktree, which outlives the session).
+fn is_launch_owned_git_worktree(workspace: &PreparedWorkspace) -> bool {
+    workspace.provider == ah_fs_snapshots::SnapshotProviderKind::Git
+        && (workspace.cleanup_token.starts_with("git:worktree:")
+            || workspace.cleanup_token.starts_with("git:branch:"))
+}
+
+/// Removes a Git worktree the launch prepared if it is still there when the
+/// guard drops: `AgentStartArgs::run` returned (an error after preparation)
+/// without reaching the cleanup of the path that runs the agent. A path that
+/// already removed it leaves nothing to do; `process::exit` and `exec` skip
+/// the guard, and those paths remove the worktree themselves (or, for `exec`,
+/// are not taken with one).
+struct GitWorktreeRemovedOnReturn {
+    worktree: Option<(String, PathBuf)>,
+}
+
+impl GitWorktreeRemovedOnReturn {
+    fn new(workspace: Option<&PreparedWorkspace>) -> Self {
+        Self {
+            worktree: workspace
+                .filter(|workspace| is_launch_owned_git_worktree(workspace))
+                .map(|workspace| (workspace.cleanup_token.clone(), workspace.exec_path.clone())),
+        }
+    }
+}
+
+impl Drop for GitWorktreeRemovedOnReturn {
+    fn drop(&mut self) {
+        let Some((token, path)) = self.worktree.take() else {
+            return;
+        };
+        if !path.exists() {
+            return;
+        }
+        // The same removal `ah agent fs workspace cleanup` runs for a `git:`
+        // token (`git worktree remove --force`, then `git worktree prune`).
+        match ah_fs_snapshots::FsSnapshotProvider::cleanup(
+            &ah_fs_snapshots::GitProvider::new(),
+            &token,
+        ) {
+            Ok(()) => tracing::info!(
+                worktree = %path.display(),
+                "removed the launch's Git worktree after an early return"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                worktree = %path.display(),
+                "could not remove the launch's Git worktree after an early return"
+            ),
+        }
+    }
 }
 
 /// How a launch that removed the workspace it prepared ends.

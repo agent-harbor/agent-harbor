@@ -2031,12 +2031,33 @@ fn credential_from_payload(
     )?;
     upstream.placeholder = opencode_placeholder(account.agent, provider, audience, payload)
         .or_else(|| amp_placeholder(account.agent, payload))
+        .or_else(|| claude_oauth_token_placeholder(account.agent, provider, credential.auth_mode))
         .or_else(|| {
             // The device's Copilot runs with the placeholder token; the
             // descriptor names the session-scoped host its relay forwards.
             (account.agent == AgentSoftware::Copilot).then_some(PlaceholderDescriptor::Copilot {})
         });
     Ok(upstream)
+}
+
+/// The descriptor of a Claude account that is a static subscription token
+/// (a minted setup token, or a stored key with the OAuth prefix): the
+/// device's Claude Code runs on it in subscription mode, as the token would
+/// put it (`CLAUDE_CODE_OAUTH_TOKEN`), rather than as a third-party API
+/// credential (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the
+/// device's agent sees). A rotating claude.ai login reaches here only when
+/// it is held, and its descriptor then comes from its shape
+/// ([`HeldBinding::current`]); an Anthropic API key gets none, so the device
+/// keeps API-key mode, which is what that account bills as.
+fn claude_oauth_token_placeholder(
+    agent: AgentSoftware,
+    provider: ProviderKind,
+    auth_mode: AuthMode,
+) -> Option<PlaceholderDescriptor> {
+    (agent == AgentSoftware::Claude
+        && provider == ProviderKind::Anthropic
+        && auth_mode == AuthMode::OAuthSubscription)
+        .then_some(PlaceholderDescriptor::ClaudeOauthToken {})
 }
 
 /// The descriptor of an Amp account (`specs/Remote-LLM-Proxy-Coverage.md`
@@ -3858,6 +3879,42 @@ mod tests {
         let debug = format!("{credential:?}");
         assert!(!debug.contains("sk-secret-value"), "{debug}");
         assert!(debug.contains("authorization"), "{debug}");
+    }
+
+    /// Decision Q99: a Claude account that is a static subscription token
+    /// (a minted setup token, or a stored key with the OAuth prefix) is
+    /// described to the device as `claude-oauth-token`, so its Claude Code
+    /// runs in subscription mode; an Anthropic API key is not described, so
+    /// the device keeps API-key mode. The bearer the device sends is replaced
+    /// by the account's token either way.
+    #[test]
+    fn a_claude_setup_token_is_described_as_a_subscription_token() {
+        let mut account = Account::new("setup".to_string(), AgentSoftware::Claude);
+        account.status = AccountStatus::Active;
+        for payload in [
+            serde_json::json!({ "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-fake-setup", "token_kind": "setup-token" }),
+            serde_json::json!({ "api_key": "sk-ant-oat01-fake-prefixed" }),
+        ] {
+            let credential = credential_from_payload(&account, &payload).expect("credential");
+            assert_eq!(
+                credential.placeholder(),
+                Some(&PlaceholderDescriptor::ClaudeOauthToken {}),
+                "{payload}"
+            );
+            let applied = credential.apply(&headers(&[
+                ("authorization", "Bearer ah-proxy-managed"),
+                ("anthropic-beta", "oauth-2025-04-20"),
+            ]));
+            assert!(
+                applied.iter().any(|(name, value)| name == "authorization"
+                    && value.starts_with("Bearer sk-ant-oat01-fake")),
+                "{applied:?}"
+            );
+            assert!(!applied.iter().any(|(_, value)| value.contains("ah-proxy-managed")));
+        }
+        let key = serde_json::json!({ "api_key": "sk-ant-api03-fake-key" });
+        let credential = credential_from_payload(&account, &key).expect("key");
+        assert!(credential.placeholder().is_none());
     }
 
     /// OpenCode's gateway takes its key in the header of the protocol the

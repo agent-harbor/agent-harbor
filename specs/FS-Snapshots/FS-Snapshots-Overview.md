@@ -203,6 +203,10 @@ set and excludes persistent `-ah_branch_` clone datasets unless
 `--include-branch-clones` is set. Session snapshots and branch clone datasets
 may be legitimate persistent/reused anchors, so automated reapers must consult
 the session/snapshot metadata store before deleting them.
+After an `--apply` run, the command also sweeps the temporary mount root for
+empty mount-point directories whose clone dataset no longer exists and removes
+them with `rmdir`; directories that are non-empty, younger than a few minutes,
+or belong to a dataset that still exists are never touched.
 
 ## Git‑Based Snapshots (Summary)
 

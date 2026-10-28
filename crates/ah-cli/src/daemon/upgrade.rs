@@ -6,28 +6,63 @@
 //! `daemon::serve` (which handles the predecessor-drain side when
 //! invoked with `--upgrade-from`).
 //!
-//! The protocol is documented in `Auto-Daemonization.md`; in short, the
-//! successor inherits the advertised socket paths from the predecessor
-//! PID file, waits for the predecessor to drain via SIGTERM, then
-//! rebinds the sockets and republishes the PID file with its own pid.
+//! The protocol is documented in `Daemon-Hot-Upgrades.md` § _Current
+//! implementation_ and `Auto-Daemonization.md`; in short, the successor
+//! inherits the advertised socket paths from the predecessor PID file,
+//! prepares without touching anything the predecessor can observe, commits
+//! (records the commit in the hand-over record and asks the predecessor to
+//! drain via SIGTERM), waits a bounded time for the predecessor to let go —
+//! forcing it out past the deadline — then migrates, rebinds the sockets and
+//! republishes the PID file with its own pid. See `daemon::handover` for the
+//! commit record that keeps the coordinator from killing a committed
+//! successor.
 
 use std::path::Path;
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
 
 use ah_ipc::{ReadinessChannel, ReadinessWaiter, ReadyProbe};
+use ah_server::pidfile::is_zombie;
 use anyhow::{Context, Result, bail};
 use tracing::{info, warn};
 
+use super::handover::{
+    AbortOutcome, HandoverPhase, SuccessorHandover, abort_unless_committed, describe_record,
+    duration_secs_from_env, successor_record,
+};
 use super::{DaemonPidFile, is_pid_alive, read_pid_file_opt};
 
-/// Budget for the hot-upgrade successor daemon to become ready. This is a full
-/// daemon cold start (migrations + socket bind), which under heavy load takes
-/// tens of seconds while still making progress, so it must be generous — a
-/// tight budget aborts an upgrade that would otherwise succeed. Same class as
-/// the client discovery budget.
+/// Default budget for the hot-upgrade successor daemon to reach commit — to
+/// initialise and ask the predecessor to drain. Exceeding it rolls the
+/// hand-over back cleanly (the predecessor was never signalled), so it bounds
+/// only the part of the hand-over that is safe to abandon. Override with
+/// [`ACTIVATION_PREPARE_TIMEOUT_ENV`].
 pub(crate) const ACTIVATION_SUCCESSOR_READY_TIMEOUT: Duration =
     ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+
+/// Seconds the coordinator gives the successor to reach commit.
+pub(crate) const ACTIVATION_PREPARE_TIMEOUT_ENV: &str = "AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS";
+
+/// Default backstop on the coordinator's whole wait once the successor has
+/// committed: the successor's bounded drain plus a cold start under load, with
+/// a wide margin. Reaching it is reported; the committed successor is never
+/// killed. Override with [`ACTIVATION_TAKEOVER_TIMEOUT_ENV`].
+pub(crate) const DEFAULT_ACTIVATION_TAKEOVER_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Seconds the coordinator waits in total for a committed successor.
+pub(crate) const ACTIVATION_TAKEOVER_TIMEOUT_ENV: &str =
+    "AH_DAEMON_ACTIVATION_TAKEOVER_TIMEOUT_SECS";
+
+/// Default bound on how long a committed successor waits for its predecessor
+/// to drain before force-terminating it. Longer than the predecessor's own
+/// shutdown deadline (`daemon::shutdown::DEFAULT_SHUTDOWN_DEADLINE`, 15 s), so
+/// a predecessor with the watchdog always exits on its own first; the force
+/// is for predecessor builds whose shutdown is unbounded. Override with
+/// [`UPGRADE_DRAIN_TIMEOUT_ENV`].
+pub(crate) const DEFAULT_UPGRADE_DRAIN_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Seconds a committed successor waits for the predecessor to drain.
+pub(crate) const UPGRADE_DRAIN_TIMEOUT_ENV: &str = "AH_DAEMON_UPGRADE_DRAIN_TIMEOUT_SECS";
 
 pub(crate) struct ActivationSuccessor<'a> {
     pub runtime_root: &'a Path,
@@ -131,20 +166,59 @@ pub(crate) fn spawn_activation_successor(
         waiter,
         successor.pid_file_path,
         successor.existing.pid,
-        ACTIVATION_SUCCESSOR_READY_TIMEOUT,
+        ActivationBudgets::from_env(),
     )
 }
+
+/// Budgets the coordinator applies while waiting for a successor.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ActivationBudgets {
+    /// How long the successor may take to reach commit (initialise and ask the
+    /// predecessor to drain). Exceeding it aborts cleanly: the successor is
+    /// killed and the predecessor, never signalled, keeps serving.
+    pub prepare: Duration,
+    /// Upper bound on the whole wait once the successor has committed. The
+    /// successor's own drain is bounded and forces the predecessor out, so this
+    /// is a backstop; reaching it is reported, never acted on by killing the
+    /// committed successor.
+    pub takeover: Duration,
+}
+
+impl ActivationBudgets {
+    /// The budgets from the environment, with production defaults.
+    pub(crate) fn from_env() -> Self {
+        Self {
+            prepare: duration_secs_from_env(
+                ACTIVATION_PREPARE_TIMEOUT_ENV,
+                ACTIVATION_SUCCESSOR_READY_TIMEOUT,
+            ),
+            takeover: duration_secs_from_env(
+                ACTIVATION_TAKEOVER_TIMEOUT_ENV,
+                DEFAULT_ACTIVATION_TAKEOVER_TIMEOUT,
+            ),
+        }
+    }
+}
+
+/// How often the coordinator logs that it is still waiting.
+const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
 pub(crate) fn wait_for_activation_successor_ready(
     child: &mut std::process::Child,
     mut readiness: Option<ReadinessWaiter>,
     pid_file_path: &Path,
     old_pid: u32,
-    timeout: Duration,
+    budgets: ActivationBudgets,
 ) -> Result<DaemonPidFile> {
     const POLL_INTERVAL: Duration = Duration::from_millis(50);
     let successor_pid = child.id();
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let prepare_deadline = started + budgets.prepare;
+    let takeover_deadline = started + budgets.takeover.max(budgets.prepare);
+    let mut next_report = started + PROGRESS_REPORT_INTERVAL;
+    // Set once we know the predecessor has been (or may have been) asked to
+    // drain; from then on the successor is never killed.
+    let mut committed = false;
     loop {
         // (1) Crash detection. Authoritative for every successor on every OS,
         //     including a successor too old to signal readiness and the Windows
@@ -155,9 +229,23 @@ pub(crate) fn wait_for_activation_successor_ready(
         if let Some(status) = child.try_wait().with_context(|| {
             format!("waiting for successor daemon pid {successor_pid} to take over")
         })? {
+            let record = successor_record(pid_file_path, successor_pid, old_pid);
+            let after_commit = record.as_ref().is_some_and(|r| r.phase.is_committed())
+                || committed
+                || predecessor_released(pid_file_path, old_pid);
+            if after_commit {
+                bail!(
+                    "successor daemon pid {successor_pid} exited with status {status} after predecessor daemon pid {old_pid} was told to drain, before taking over {} ({}); {}",
+                    pid_file_path.display(),
+                    describe_record(record.as_ref()),
+                    describe_daemon_state(pid_file_path, old_pid)
+                );
+            }
             bail!(
-                "successor daemon pid {successor_pid} exited with status {status} before taking over {}",
-                pid_file_path.display()
+                "successor daemon pid {successor_pid} exited with status {status} before taking over {} ({}); the predecessor was never signalled: {}",
+                pid_file_path.display(),
+                describe_record(record.as_ref()),
+                describe_daemon_state(pid_file_path, old_pid)
             );
         }
 
@@ -185,12 +273,43 @@ pub(crate) fn wait_for_activation_successor_ready(
             }
         }
 
-        if Instant::now() >= deadline {
-            let _ = child.kill();
+        let now = Instant::now();
+        if !committed {
+            if successor_record(pid_file_path, successor_pid, old_pid)
+                .is_some_and(|r| r.phase.is_committed())
+            {
+                committed = true;
+                info!(
+                    successor_pid,
+                    old_pid,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "successor daemon committed the hand-over; waiting for it to take over"
+                );
+            } else if now >= prepare_deadline {
+                committed = abort_or_continue(child, pid_file_path, old_pid, budgets.prepare)?;
+            }
+        }
+        if committed && now >= takeover_deadline {
+            // Never kill a committed successor: the predecessor is already
+            // shutting down, so killing it would leave no daemon at all. It
+            // keeps running and finishes the takeover on its own.
             bail!(
-                "successor daemon pid {successor_pid} did not take over {} within {:?}",
+                "successor daemon pid {successor_pid} committed the hand-over but did not take over {} within {:?} ({}); it was left running to finish the takeover and the activation pointer was not changed; {}",
                 pid_file_path.display(),
-                timeout
+                budgets.takeover,
+                describe_record(successor_record(pid_file_path, successor_pid, old_pid).as_ref()),
+                describe_daemon_state(pid_file_path, old_pid)
+            );
+        }
+        if now >= next_report {
+            next_report = now + PROGRESS_REPORT_INTERVAL;
+            info!(
+                successor_pid,
+                old_pid,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                committed,
+                state = %describe_record(successor_record(pid_file_path, successor_pid, old_pid).as_ref()),
+                "still waiting for the successor daemon to take over"
             );
         }
 
@@ -211,6 +330,102 @@ pub(crate) fn wait_for_activation_successor_ready(
             None => std::thread::sleep(POLL_INTERVAL),
         }
     }
+}
+
+/// The prepare deadline has passed and the successor has not been seen to
+/// commit. Abort atomically unless it commits first. Returns `Ok(true)` when it
+/// turns out to be committed (keep waiting), and an error describing the clean
+/// rollback otherwise.
+fn abort_or_continue(
+    child: &mut std::process::Child,
+    pid_file_path: &Path,
+    old_pid: u32,
+    prepare: Duration,
+) -> Result<bool> {
+    let successor_pid = child.id();
+    // A successor that predates the hand-over record never writes one. The
+    // only evidence of its commit is the predecessor letting go; if it has,
+    // the successor must be left to finish.
+    let speaks_protocol = successor_record(pid_file_path, successor_pid, old_pid).is_some();
+    if !speaks_protocol && predecessor_released(pid_file_path, old_pid) {
+        info!(
+            successor_pid,
+            old_pid, "legacy successor: predecessor already released; waiting for takeover"
+        );
+        return Ok(true);
+    }
+    let outcome = abort_unless_committed(pid_file_path, successor_pid, old_pid, || {
+        let _ = child.kill();
+        let _ = child.wait();
+    })
+    .with_context(|| {
+        format!(
+            "could not abort successor daemon pid {successor_pid} at the prepare deadline; it was left running and may still take over {}",
+            pid_file_path.display()
+        )
+    })?;
+    match outcome {
+        AbortOutcome::AlreadyCommitted(record) => {
+            info!(
+                successor_pid,
+                old_pid,
+                phase = record.phase.as_str(),
+                "successor daemon committed just before the prepare deadline; waiting for takeover"
+            );
+            Ok(true)
+        }
+        AbortOutcome::Aborted { last } => {
+            bail!(
+                "successor daemon pid {successor_pid} did not take over {}: it did not finish preparing within {prepare:?} ({}); the hand-over was rolled back before the predecessor was signalled: {}",
+                pid_file_path.display(),
+                describe_record(last.as_ref()),
+                describe_daemon_state(pid_file_path, old_pid)
+            );
+        }
+    }
+}
+
+/// Whether the predecessor has let go of the PID file: it has exited, or the
+/// PID file no longer names it.
+fn predecessor_released(pid_file_path: &Path, old_pid: u32) -> bool {
+    if !process_running(old_pid) {
+        return true;
+    }
+    read_pid_file_opt(pid_file_path)
+        .ok()
+        .flatten()
+        .is_none_or(|current| current.pid != old_pid)
+}
+
+/// One sentence on who, if anyone, is serving now — for error reports after a
+/// failed hand-over.
+pub(crate) fn describe_daemon_state(pid_file_path: &Path, old_pid: u32) -> String {
+    let current = read_pid_file_opt(pid_file_path).ok().flatten();
+    match current {
+        Some(current) if process_running(current.pid) => {
+            if current.pid == old_pid {
+                format!(
+                    "predecessor daemon pid {old_pid} still owns the PID file {}",
+                    pid_file_path.display()
+                )
+            } else {
+                format!(
+                    "the PID file {} names running daemon pid {}",
+                    pid_file_path.display(),
+                    current.pid
+                )
+            }
+        }
+        _ if process_running(old_pid) => format!(
+            "predecessor daemon pid {old_pid} is still running without a PID file (it is shutting down and exits within its drain deadline); the next `ah` command starts a fresh daemon"
+        ),
+        _ => "no daemon is running; the next `ah` command starts a fresh daemon".to_string(),
+    }
+}
+
+/// Running and not merely awaiting reaping.
+fn process_running(pid: u32) -> bool {
+    is_pid_alive(pid) && !is_zombie(pid)
 }
 
 /// Signal event-driven readiness to whoever spawned us, if they asked for it by
@@ -236,16 +451,11 @@ pub(crate) fn signal_readiness_if_requested() {
     }
 }
 
-pub(crate) async fn request_upgrade_drain(
-    pid: u32,
-    pid_file: &Path,
-    timeout: Duration,
-) -> Result<()> {
-    info!(
-        old_pid = pid,
-        pid_file = %pid_file.display(),
-        "requesting daemon hot-upgrade drain"
-    );
+/// Ask the predecessor to drain: SIGTERM on Unix, `CTRL_BREAK_EVENT` on
+/// Windows. This is the hand-over's point of no return; call it only through
+/// [`SuccessorHandover::commit`].
+pub(crate) fn send_drain_signal(pid: u32) -> Result<()> {
+    info!(old_pid = pid, "requesting daemon hot-upgrade drain");
 
     #[cfg(unix)]
     {
@@ -273,26 +483,211 @@ pub(crate) async fn request_upgrade_drain(
             }
         }
     }
+    Ok(())
+}
 
-    let deadline = tokio::time::Instant::now() + timeout;
+/// The predecessor daemon process, identified by pid *and* start time, so a
+/// recycled pid is never mistaken for it and never signalled.
+#[derive(Debug, Clone, Copy)]
+struct Predecessor {
+    pid: u32,
+    /// The start time the OS reported when the drain wait began; `None` when it
+    /// could not be read, in which case liveness falls back to the pid alone.
+    start_time: Option<u64>,
+}
+
+impl Predecessor {
+    fn identify(pid: u32) -> Self {
+        Self {
+            pid,
+            start_time: crate::detach::process_start_time(pid),
+        }
+    }
+
+    /// Running (not merely awaiting reaping) and still the same process.
+    fn running(&self) -> bool {
+        if !process_running(self.pid) {
+            return false;
+        }
+        match self.start_time {
+            Some(expected) => crate::detach::process_start_time(self.pid) == Some(expected),
+            None => true,
+        }
+    }
+
+    /// Force the predecessor, which overran its drain deadline, to exit. Only
+    /// this one process is terminated (a positive pid, never a process group).
+    /// Runners started outside the daemon reconnect to the successor; sessions
+    /// the predecessor launched itself end with it, as on a graceful exit. A
+    /// pid that no longer names the predecessor is left alone.
+    fn force_terminate(&self) -> Result<()> {
+        if !self.running() {
+            return Ok(());
+        }
+        force_terminate_pid(self.pid)
+    }
+}
+
+fn force_terminate_pid(pid: u32) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if process_running(pid) {
+                return Err(err).with_context(|| format!("force-terminating old daemon pid {pid}"));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+        };
+        // SAFETY: the handle is checked for null and closed on every path.
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if handle.is_null() {
+                if process_running(pid) {
+                    return Err(std::io::Error::last_os_error())
+                        .with_context(|| format!("opening old daemon pid {pid} to terminate it"));
+                }
+                return Ok(());
+            }
+            let ok = TerminateProcess(handle, 1);
+            let err = std::io::Error::last_os_error();
+            CloseHandle(handle);
+            if ok == 0 && process_running(pid) {
+                return Err(err).with_context(|| format!("terminating old daemon pid {pid}"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How long the successor waits after a forced termination for the process
+/// to disappear before reporting failure.
+const FORCED_EXIT_GRACE: Duration = Duration::from_secs(10);
+
+/// Wait, after commit, until the predecessor has released what the successor
+/// needs: it has exited, or it has removed its PID file and released the
+/// instance lock (its listeners close before either). Bounded by
+/// `drain_timeout`; past it the predecessor is force-terminated, which is what
+/// makes the hand-over complete even against a predecessor build whose own
+/// shutdown is unbounded (84e80e76d and the releases before it).
+///
+/// A predecessor that released everything but has not exited (its runtime
+/// teardown is stuck) does not delay the takeover; it is watched in the
+/// background and force-terminated at the same deadline.
+pub(crate) async fn wait_for_predecessor_release(
+    pid: u32,
+    pid_file: &Path,
+    drain_timeout: Duration,
+    handover: &SuccessorHandover,
+) -> Result<()> {
+    let predecessor = Predecessor::identify(pid);
+    let started = tokio::time::Instant::now();
+    let deadline = started + drain_timeout;
+    let mut next_report = started + Duration::from_secs(5);
+    let mut forced = false;
     loop {
-        let live = is_pid_alive(pid);
-        let pid_file_still_refs_old = read_pid_file_opt(pid_file)
+        let running = predecessor.running();
+        let pid_file_names_it = read_pid_file_opt(pid_file)
             .ok()
             .flatten()
             .is_some_and(|current| current.pid == pid);
-        if !live || !pid_file_still_refs_old {
+        let lock_held = ah_server::pidfile::daemon_instance_running(pid_file);
+        if !running {
+            info!(
+                old_pid = pid,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                forced,
+                "predecessor daemon exited"
+            );
             return Ok(());
         }
-        if tokio::time::Instant::now() >= deadline {
-            bail!(
-                "old daemon pid {} did not drain within {:?} for hot upgrade",
-                pid,
-                timeout
+        if !pid_file_names_it && !lock_held {
+            info!(
+                old_pid = pid,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "predecessor daemon released its PID file and instance lock but has not exited; taking over and watching it"
             );
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            tokio::spawn(async move {
+                let until = tokio::time::Instant::now() + remaining;
+                while tokio::time::Instant::now() < until {
+                    if !predecessor.running() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                if predecessor.running() {
+                    warn!(
+                        old_pid = pid,
+                        "predecessor daemon lingered past its drain deadline after releasing the PID file; force-terminating it"
+                    );
+                    if let Err(err) = predecessor.force_terminate() {
+                        warn!(old_pid = pid, error = %err, "could not force-terminate the lingering predecessor");
+                    }
+                }
+            });
+            return Ok(());
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline && !forced {
+            let stage = if pid_file_names_it {
+                "it still names itself in the PID file"
+            } else {
+                "it removed its PID file but still holds the instance lock"
+            };
+            warn!(
+                old_pid = pid,
+                drain_timeout_ms = drain_timeout.as_millis() as u64,
+                stage,
+                "predecessor daemon did not finish draining within its deadline; force-terminating it so the hand-over completes"
+            );
+            handover.record(
+                HandoverPhase::Draining,
+                Some(format!(
+                    "predecessor pid {pid} overran the {drain_timeout:?} drain deadline ({stage}); force-terminating it"
+                )),
+            );
+            predecessor.force_terminate()?;
+            forced = true;
+        }
+        if forced && now >= deadline + FORCED_EXIT_GRACE {
+            bail!(
+                "predecessor daemon pid {pid} is still running {FORCED_EXIT_GRACE:?} after it was force-terminated for overrunning the {drain_timeout:?} drain deadline"
+            );
+        }
+        if now >= next_report {
+            next_report = now + Duration::from_secs(5);
+            let detail = format!(
+                "waiting for predecessor pid {pid} to drain: {}s of {}s; PID file names it: {pid_file_names_it}; instance lock held: {lock_held}",
+                started.elapsed().as_secs(),
+                drain_timeout.as_secs()
+            );
+            info!(old_pid = pid, "{detail}");
+            handover.record(HandoverPhase::Draining, Some(detail));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+/// Test hook: delay the successor's preparation (before commit) by this many
+/// milliseconds, modelling a slow cold start under load.
+pub(crate) async fn test_prepare_delay_if_requested() -> Result<()> {
+    let Ok(raw) = std::env::var("AH_DAEMON_TEST_UPGRADE_PREPARE_DELAY_MS") else {
+        return Ok(());
+    };
+    let delay_ms = raw.parse::<u64>().context("parsing AH_DAEMON_TEST_UPGRADE_PREPARE_DELAY_MS")?;
+    if delay_ms > 0 {
+        info!(delay_ms, "test hook: delaying hot-upgrade preparation");
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+    Ok(())
 }
 
 pub(crate) fn should_fail_upgrade_before_drain() -> bool {

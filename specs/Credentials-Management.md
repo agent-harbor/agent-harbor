@@ -428,6 +428,12 @@ ah agent start --agent codex --account ? task-789
 3. **Agent default**: Use most recently used active account for the agent type
 4. **Interactive selection**: Prompt user if multiple accounts exist and none specified
 
+Steps 2 and 3, and a continuation's re-bound account, are preferences: an
+account known to be at a usage limit is skipped by them while another account
+is free, and every strategy skips it too. Only step 1 (`--account`) uses it,
+with a warning
+([§ Accounts known to be at a limit](#accounts-known-to-be-at-a-limit)).
+
 A launch with `--home-isolation host` and no `--account` never reaches step 4,
 whatever its stdin is: it chooses among the agent's active accounts with the
 selection policy (`auto` unless another strategy is configured) or, with none,
@@ -529,6 +535,18 @@ settings, history and projects away from the session. Therefore:
   `x-api-key` alike) before it adds the account's, so what the provider sees is
   unchanged. This holds for host-home and isolated launches, with request
   capture on or off.
+- **A placeholder for a subscription** is presented as one. When the remote
+  proxy's account is a claude.ai login it holds, the device's Claude Code runs
+  on a placeholder `.credentials.json` in a session-scoped
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR`. When the account is a static subscription
+  token (a setup token, decision Q99), it runs on the placeholder in
+  `CLAUDE_CODE_OAUTH_TOKEN`, with `ANTHROPIC_AUTH_TOKEN` removed. Either way
+  Claude Code runs in subscription mode: no "API Usage Billing" label, and no
+  notice that claude.ai connectors are disabled because another auth source
+  takes precedence over the user's claude.ai login. `ANTHROPIC_AUTH_TOKEN`
+  stays for the placeholders of an API-key account and of a custom
+  `--llm-api` endpoint, whose sessions are API usage
+  ([Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)).
 - **A configured key** (`--llm-api-key`, a preset key, an API-key account) is a
   real Anthropic API key and stays in `ANTHROPIC_API_KEY`. In an isolated launch
   the AH-owned session `.claude.json` approves it the way Claude Code records an
@@ -558,6 +576,11 @@ whose agent has active accounts in the registry uses one of them:
   this choice; a configured `round-robin` or `highest-limit` applies as
   configured. The governed repositories' LLM policy narrows the candidates,
   and when it leaves none the launch is refused with the policy error.
+  An account known to be at a limit is not chosen while another is free,
+  whichever step would have named it, and a limit met at start moves a
+  one-shot launch to the next account
+  ([§ Accounts known to be at a limit](#accounts-known-to-be-at-a-limit),
+  [§ A limit met at start](#a-limit-met-at-start); FC10).
 - It is **never** chosen by prompting. The interactive "Select account" picker
   of [Account Selection](#account-selection-in-ah-agent-start) does not run for
   a host-home launch, whatever its stdin is. A wrapper commonly gives `ah` a
@@ -1367,6 +1390,103 @@ happy" from "policy gave up and we picked the least-bad option".
 
 The single-account fast path (`SelectionReason::OnlyAccount`) short-circuits above the strategy
 dispatch and is unaffected by `Auto`.
+
+<a id="accounts-known-to-be-at-a-limit"></a>
+
+#### ✓ Accounts known to be at a limit (FC10, decision Q98)
+
+An account is **known to be at a limit** when one of its plan windows (any kind and scope except
+`overage`) was reported at its limit (`limited`; for a reading in `RateLimitInfo` form, nothing
+remaining or 100 % used) and that window's reset is still ahead. This is the `held` state of
+[Account-Limits-Dashboard.md § Staleness and presumed resets](Account-Limits-Dashboard.md): a held
+limit does not age, so the freshness budget of decision Q86 (15 minutes, or twice the scheduler's
+interval) never discards it, and a limit whose reset has passed holds nothing (the window rolled
+over). An account nobody has observed ("no data yet" in `ah credentials status`) is **not** known
+to be at a limit: it is usable. The rules, for every local launch path (`ah agent start`, the
+direct launchers, the host-home launch of the dotfiles `ai --ah-lite`) and the remote proxy host:
+
+1. **A launch never starts on an account known to be at a limit while another usable account
+   covers the agent.** Such an account is removed from the candidates before the single-account
+   shortcut and before every strategy (`default`, `round-robin`, `highest-limit`, `auto`), after the
+   repository policy filter (`credential_selection::select_credential_with_load`). The scored
+   policy applies the same rule inside `select_assignments` (`ah_credentials::selection`), so
+   `ah review`, session forks, the resume fallback and the remote proxy's ranking follow it too.
+   When **every** permitted account is at a limit, the launch is not refused: the account whose
+   limit lifts first is chosen (`SelectionReason::AllAtLimit`), and a line on stderr says so and
+   names when its limit lifts.
+2. **A pin is a preference, not an override.** A configured default
+   (`[credentials] default-accounts`), a task's account hint, and a continuation's session affinity
+   (its persisted `associated_account`, re-bound by
+   `session_affinity::rebind_continuation`, which then falls back inside the persisted policy and
+   records `SessionAccountSwitched(resume_account_unavailable)`) are skipped while their account
+   is known to be at a limit and another account is free. On the remote proxy host the affinity
+   record and the device's hint (steps 2 and 3 of
+   [Remote-LLM-Proxy-Account-Selection.md § Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets))
+   follow the same rule.
+3. **Only `--account` overrides.** An account the user names for this launch is used even when it
+   is known to be at a limit (the remote proxy's named account likewise, step 1), with a `warn`
+   saying until when.
+4. **The local proxy's alternates** (`--llm-api-proxy-url` sessions, the automated switcher of
+   `RAR5`) are ordered with every free account before those at a limit, so the switcher, which
+   takes alternates in order, tries free accounts first.
+
+The window component is consistent with this: a spent weekly quota is the floor of
+`weekly_pressure` (`log2` of zero clamped to −2), never the neutral 0 of "no telemetry".
+
+_Before FC10:_ none of this held. The scored policy treated a spent weekly window exactly like an
+unobserved one (`weekly_pressure` returned 0 for zero remaining quota) and broke the tie with the
+rotation hint, which `auto` never advances, so the first candidate in most-recently-used order won
+every time; the other strategies, the configured default, task hints and affinity read no limit
+at all. The account that reached its limit, being the one in use, was the most recently used, and
+a launch started on it again and again (`ai --ah-lite -p hi claude` on a weekly-limited account
+while 19 other accounts had no data).
+
+<a id="a-limit-met-at-start"></a>
+
+#### ✓ A limit met at start moves the launch (FC10, decision Q98)
+
+A **one-shot** local launch (`-p`, `exec`, `--non-interactive`;
+`ah_agents::one_shot::is_one_shot_launch`) on an account the launch **chose** (no `--account`)
+whose agent exits non-zero after meeting a usage limit on its first request is made again, and
+the next selection skips the account (rule 1 above). Detection uses the transparent capture
+wrapper's limit recorder
+([Account-Limits-Dashboard.md § Rank 1](Account-Limits-Dashboard.md), sink (a), which waits for its
+writes before it exits): after the agent exits, the launcher reads the daemon database and moves
+when the account has a plan window at its limit with the reset ahead, observed during this
+launch, and the first observation of that window during this launch was already the limit (no
+request on the account succeeded first). For Claude Code that is the `429` whose
+`anthropic-ratelimit-unified-7d-status` (or `-5h-`) is `rejected`. "First" has to be provable, so
+the launch is not moved when another window of the account was observed earlier in the launch,
+when the window had a reading under its limit within the store's 10-minute deduplication period
+before the refusal (an answered request repeating that reading leaves no history row of its own),
+or when the account's `overage` window was seen open in the launch (extra usage answered the
+requests, Claude Code's `isUsingOverage`).
+
+The launch is made again from its own argv, with exactly the environment it started with (nothing
+the first attempt set on the launcher's own environment reaches it) and its assembled prompt
+handed over, as a re-run in a branch view is; a line on stderr names the account,
+the window and its reset. A continuation with the same session id re-binds through rule 2, so the
+switch is on the session row. The moves end with the registry (each needs an account newly known
+to be at a limit) and are capped at 10. Implementation: `crates/ah-cli/src/agent/limit_rollover.rs`
+and `AgentStartArgs::run_prepared_command_and_exit`.
+
+Why the launch and not the proxy: on the capture path the agent sends its own login and the
+wrapper never substitutes another account's credential; moving a running agent to another login
+is the credential-switching shim's job, whose local mode is deferred
+([3rd-Party-Agents/Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md); M1′ waits on
+its Q1). A limit met before the agent produced anything loses nothing when the launch is made
+again. Sessions through the local LLM API proxy (`--llm-api-proxy-url`) keep the proxy's own
+`RAR5` switching, and remote mode the proxy host's roll-over (Q94).
+
+Not moved: an account named with `--account`; an interactive launch (the agent shows the limit to
+the person at it and keeps running); a limit met after the agent was answered, or one that cannot
+be shown to have come first; a launch whose agent shares a stdin that is a pipe, a socket or a
+file (the first agent may have read it, and a re-made launch could not give it again; under the
+session recorder the agent's stdin is the recorder's terminal); a launch whose
+capture wrapper records no limits (no daemon database, no device id, or a devcontainer or VM); a
+launch that registered its own session row (`adopted_session_row`). The refused attempt's own
+output (Claude Code's "You've hit your weekly limit") has already reached stdout when the move
+starts.
 
 ### Weekly-Limit Resets and Capacity Planning (provider-gated)
 

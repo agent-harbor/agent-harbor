@@ -183,6 +183,7 @@ _inherited_daemon_control_sock="${AH_DAEMON_CONTROL_SOCK:-}"
 _inherited_webui_pid_file="${AH_WEBUI_PID_FILE:-}"
 _inherited_socket_dir="${AH_SOCKET_DIR:-}"
 _inherited_chroot_staging="${AH_SANDBOX_CHROOT_STAGING:-}"
+_inherited_log_file="${AH_LOG_FILE:-}"
 
 # ── Worktree-specific tmux test socket ────────────────────────────────────
 # Derive a unique TMUX_TEST_SOCKET per git worktree to prevent cross-fire
@@ -321,6 +322,13 @@ cleanup_test_suite() {
   if [[ -n "${_real_agent_homes_state+set}" ]]; then
     if ! printf '%s\n' "$_real_agent_homes_state" |
       "$(dirname "$0")/check-real-agent-homes.sh" verify &&
+      [[ "$status" -eq 0 ]]; then
+      status=1
+    fi
+  fi
+  if [[ -n "${_real_git_worktrees_state+set}" ]]; then
+    if ! printf '%s\n' "$_real_git_worktrees_state" |
+      "$(dirname "$0")/check-real-git-worktrees.sh" verify &&
       [[ "$status" -eq 0 ]]; then
       status=1
     fi
@@ -553,17 +561,31 @@ if [[ -n "${_wt_root:-}" ]]; then
     "$_inherited_chroot_staging" == "$_inherited_test_tmpdir/ah-sandbox-chroot") ]]; then
     export AH_SANDBOX_CHROOT_STAGING="$AH_TEST_TMPDIR/ah-sandbox-chroot"
   fi
+  # Every `ah` a test starts (the CLI, the daemon it auto-starts, a recorder)
+  # and the mock agent log to `AH_LOG_FILE` when it is set, and otherwise to
+  # their standard per-user path, which `AH_HOME` does not move:
+  # `%APPDATA%\agent-harbor\{agent-harbor,daemon}.log` on Windows,
+  # `~/.local/share/agent-harbor/` on Linux, `~/Library/Logs/` on macOS. Test
+  # runs appended to the developer's real logs that way. Tests that need a
+  # log of their own still set `AH_LOG_FILE` on the child.
+  if [[ -z "${AH_LOG_FILE:-}" ||
+    (-n "$_inherited_suite_run_id" && -n "$_inherited_test_tmpdir" &&
+    "$_inherited_log_file" == "$_inherited_test_tmpdir/ah-logs/agent-harbor.log") ]]; then
+    export AH_LOG_FILE="$AH_TEST_TMPDIR/ah-logs/agent-harbor.log"
+  fi
   mkdir -p \
     "$AH_HOME" \
     "$(dirname "$AH_DAEMON_CONTROL_SOCK")" \
     "$AH_SOCKET_DIR" \
-    "$AH_SANDBOX_CHROOT_STAGING"
+    "$AH_SANDBOX_CHROOT_STAGING" \
+    "$(dirname "$AH_LOG_FILE")"
   echo "AH_HOME=$AH_HOME"
   echo "AH_DAEMON_PID_FILE=$AH_DAEMON_PID_FILE"
   echo "AH_DAEMON_CONTROL_SOCK=$AH_DAEMON_CONTROL_SOCK"
   echo "AH_DAEMON_DB_PATH=$AH_DAEMON_DB_PATH"
   echo "AH_SOCKET_DIR=$AH_SOCKET_DIR"
   echo "AH_SANDBOX_CHROOT_STAGING=$AH_SANDBOX_CHROOT_STAGING"
+  echo "AH_LOG_FILE=$AH_LOG_FILE"
 fi
 
 # ── Guard env var ─────────────────────────────────────────────────────────
@@ -874,6 +896,12 @@ fi
 # See scripts/check-real-agent-homes.sh for why this is checked here, around
 # the whole run, rather than inside individual tests.
 _real_agent_homes_state="$("$(dirname "$0")/check-real-agent-homes.sh" snapshot)"
+
+# ── Real Git worktree cache ───────────────────────────────────────────────
+# Record the entries of the developer's real `~/.cache/ah/git-worktrees`
+# before the suite; `cleanup_test_suite` fails the run if a test of this run
+# left a new one there. See scripts/check-real-git-worktrees.sh.
+_real_git_worktrees_state="$("$(dirname "$0")/check-real-git-worktrees.sh" snapshot)"
 
 # ── Resource limits via cgroups ───────────────────────────────────────────
 # Wrap execution in a systemd transient scope to cap memory.  Gracefully

@@ -392,3 +392,11 @@
     =only_persistent_workspace_intents_are_protected_from_every_tier=, and the
     real-ZFS =an_old_unattributed_closure_is_reported_and_never_destroyed=
     (replacing =..._kept_while_held_and_destroyed_once_free=).
+
+* Status 2026-10-27 (pointer): real sandboxes outliving a SIGKILLed =ah=
+
+  Real (non-test) sandboxes and their workspaces that outlive a =SIGKILL=ed
+  =ah= belong to the db-isolation campaign, whose brief requires age-based
+  garbage collection of such leftovers. This issue covers the test harness;
+  the test-side Git worktree leak is HL16 in
+  milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org.
