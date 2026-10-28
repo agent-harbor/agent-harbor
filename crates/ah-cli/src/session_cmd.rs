@@ -4651,12 +4651,18 @@ fn session_file_content_path(session_id: &str, path: &str, snapshot_id: Option<&
 /// One `ah session list` row: id, status, the agent's reported `outcome:`
 /// once its report states one, and whether it awaits input.
 ///
+/// The status is the `Display` word (`running`, not `Running`): the one
+/// `ah session show` prints, the JSON `status` field carries and
+/// `--status <STATUS>` accepts (`specs/CLI/session.md` § "ah session list":
+/// `ah session list --status running`), so a listed status feeds straight
+/// back as a filter.
+///
 /// The outcome is there so a coordinator can triage twenty sessions from this
 /// list without opening twenty reports (`specs/Sub-Session-Reporting.md` §
 /// "How the result reaches the parent").
 fn format_session_list_row(session: &Session) -> String {
     format!(
-        "{}\t{:?}{}{}",
+        "{}\t{}{}{}",
         session.id,
         session.status,
         session
@@ -5383,9 +5389,53 @@ mod tests {
         session.activity.reported_outcome = Some("partial".to_string());
         assert_eq!(
             format_session_list_row(&session),
-            format!("demo-repo/feature\t{:?}\toutcome: partial", session.status)
+            "demo-repo/feature\trunning\toutcome: partial"
         );
         assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
+    }
+
+    /// `ah session list` and `ah session show` print one status vocabulary:
+    /// the `Display` word, which is also the JSON `status` value and what
+    /// `--status <STATUS>` takes (`specs/CLI/session.md` § "ah session list":
+    /// `ah session list --status running`). `list` used to render the status
+    /// with `{:?}` (`Running`) while `show` rendered it with `Display`
+    /// (`running`), so the same state read as two words.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_and_show_render_a_status_with_one_vocabulary() {
+        use SessionStatus::*;
+        for status in [
+            Queued,
+            Provisioning,
+            Running,
+            Pausing,
+            Paused,
+            Resuming,
+            Stopping,
+            Stopped,
+            Completed,
+            Failed,
+            Cancelled,
+            Finished,
+            Reclaimed,
+        ] {
+            let mut session = sample_session();
+            session.status = status.clone();
+            let row = format_session_list_row(&session);
+            let listed = row.split('\t').nth(1).expect("the row has a status column");
+            let detail = format_session_detail(&session);
+            let shown = detail
+                .lines()
+                .find_map(|line| line.strip_prefix("Status:"))
+                .map(str::trim)
+                .expect("the detail has a Status: line");
+            assert_eq!(listed, shown, "list and show disagree:\n{row}\n{detail}");
+            assert_eq!(
+                serde_json::to_value(&status).unwrap(),
+                serde_json::Value::String(listed.to_string()),
+                "the listed word is not the wire/--status word"
+            );
+        }
     }
 
     /// `ah session show` surfaces a restore by prompt replay with its
