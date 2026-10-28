@@ -3570,6 +3570,7 @@ dependencies = [
  "ah-extensions",
  "ah-followerd",
  "ah-fs-snapshots",
+ "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-history-adapters",
  "ah-ipc",
