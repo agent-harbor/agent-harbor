@@ -10,6 +10,7 @@
 //! dropped or defaulted.
 
 pub mod classified;
+pub mod coding_plan;
 pub mod model;
 
 pub use classified::{Classified, Vocabulary};
