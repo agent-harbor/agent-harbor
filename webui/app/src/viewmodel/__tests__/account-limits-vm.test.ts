@@ -55,6 +55,7 @@ import {
   parseSortPreference,
   formatResetCountdown,
   peakUsedPercentAt,
+  providerHasBankableResets,
   REFRESH_RESULT_TIMEOUT_MS,
   refreshAccepted,
   refreshFailed,
@@ -2029,6 +2030,34 @@ describe('account-limits view model shows bankable resets apart from the meters 
       NOW,
     );
     expect(codex.bankableResets).toBeNull();
+  });
+
+  it('tells "not observed yet" from "no such feature" (R13)', () => {
+    // Claude and Codex have the feature: no reading yet is "not observed".
+    const claude = toAccountCardModel(account('claude:work-a'), NOW);
+    expect(claude.bankableResets).toBeNull();
+    expect(claude.bankableSupported).toBe(true);
+    const codex = toAccountCardModel(account('codex:work-b'), NOW);
+    expect(codex.bankableResets).toBeNull();
+    expect(codex.bankableSupported).toBe(true);
+    expect(providerHasBankableResets('anthropic')).toBe(true);
+    expect(providerHasBankableResets('openai-chatgpt')).toBe(true);
+    // A provider without the feature (negative control).
+    const copilot = toAccountCardModel(
+      account('copilot:work-a', { limit_provider: 'github-copilot' }),
+      NOW,
+    );
+    expect(copilot.bankableResets).toBeNull();
+    expect(copilot.bankableSupported).toBe(false);
+    expect(providerHasBankableResets('github-copilot')).toBe(false);
+    expect(providerHasBankableResets('anthropic-api')).toBe(false);
+    // A reading decides over the provider list.
+    const reported = toAccountCardModel(
+      account('copilot:work-b', { limit_provider: 'github-copilot' }, [bankedRow(1)]),
+      NOW,
+    );
+    expect(reported.bankableResets?.count).toBe(1);
+    expect(reported.bankableSupported).toBe(true);
   });
 
   it('follows a window_updated event of the row', () => {

@@ -3632,7 +3632,11 @@ length × 100`. The fill is green at or left of the marker (under ideal burn) an
      the clock time on hover.
   5. **Bankable**: the card field `bankableResets` (AL27) by its `label` (`3 banked`, `0 banked`,
      `1 available`, `next: 18:00`). An unconfirmed mapping (Claude, U) is marked `?`, and a stale
-     reading `stale`. A provider or account without the feature shows a greyed dash.
+     reading `stale`. With no reading the column tells two cases apart (the card field
+     `bankableSupported`): a provider without the feature (any but Claude and Codex) shows a
+     greyed dash titled "This provider reports no bankable resets", and a Claude or Codex account
+     whose count was not observed yet shows a plain dash titled "No reset count observed yet"
+     (the feature is there; the reading is not yet).
   6. **Data**: freshness, age and source of the newest reading (`fresh · 3m ago · proxy`), or
      "Refreshing…" with a pulsing dot while a refresh is in flight (AL25/AL26, from the stream).
 
@@ -3659,9 +3663,10 @@ length × 100`. The fill is green at or left of the marker (under ideal burn) an
     reported bankable resets, never a meter: `3 banked` (Codex), `1 available` or
     `next: 18:00` (Claude), with the as-of age, `stale`, and `unconfirmed` for the Claude
     mapping (U). The view model's card field `bankableResets` (`{count, nextAvailableAtMs,
-window, label, confirmed, stale, age, source}`, or `null` when the provider or account has
-    no such feature) is the one the AL-WEBUI-DENSE table's "Bankable resets" column renders,
-    by its `label`; it is read from the banked-reset row so that a `window_updated` moves it.
+window, label, confirmed, stale, age, source}`, or `null` when there is no reading, with
+    `bankableSupported` saying whether the provider has the feature at all) is the one the
+    AL-WEBUI-DENSE table's "Bankable resets" column renders, by its `label`; it is read from
+    the banked-reset row so that a `window_updated` moves it.
     A rolled-over window shows "reset — not observed since" with a dashed
     presumed-0 bar.
   - **Credential expiry**: access, refresh, issued-token and session expiry,
