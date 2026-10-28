@@ -14346,10 +14346,13 @@ mod tests {
         assert!(no_slot.args.windows(2).any(|pair| pair == ["--home-isolation", "isolated"]));
         assert_eq!(
             no_slot.env,
-            vec![(
-                "AH_SUPERVISOR_SESSION_ID".to_string(),
-                "ses_parent".to_string()
-            )]
+            vec![
+                ("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()),
+                (
+                    "AH_SUPERVISOR_SESSION_ID".to_string(),
+                    "ses_parent".to_string()
+                ),
+            ]
         );
         let slotted = plan(1);
         assert!(slotted.args.windows(2).any(|pair| pair == ["--account", "work"]));
@@ -14617,10 +14620,13 @@ mod tests {
             }
             assert_eq!(
                 plan.env,
-                vec![(
-                    "AH_SUPERVISOR_SESSION_ID".to_string(),
-                    "ses_parent".to_string()
-                )],
+                vec![
+                    ("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()),
+                    (
+                        "AH_SUPERVISOR_SESSION_ID".to_string(),
+                        "ses_parent".to_string()
+                    ),
+                ],
                 "the supervisor channel comes from the task row"
             );
         }
@@ -15311,6 +15317,11 @@ mod tests {
         );
         assert!(launcher.windows(2).any(|pair| pair == ["--home-isolation", "isolated"]));
         assert!(launcher.windows(2).any(|pair| pair == ["--account", "work"]));
+        assert!(
+            inputs
+                .env_vars
+                .contains(&("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()))
+        );
         assert!(inputs.env_vars.contains(&(
             "AH_SUPERVISOR_SESSION_ID".to_string(),
             "ses_parent".to_string()

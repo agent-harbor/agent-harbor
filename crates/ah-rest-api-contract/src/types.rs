@@ -11611,7 +11611,8 @@ pub struct SubSessionLaunchEnvelope {
     /// the command — and the daemon database holding its notification queue.
     ///
     /// A sub-session's launcher hands it on as the supervisor channel
-    /// (`AH_SUPERVISOR_SESSION_ID` / `AH_SUPERVISOR_DAEMON_DB_PATH`,
+    /// (`AH_NOTIFY_SESSION_ID`, with its deprecated alias
+    /// `AH_SUPERVISOR_SESSION_ID`, and `AH_SUPERVISOR_DAEMON_DB_PATH`,
     /// `specs/Agent-Notification-Channel.md` § "Whose queue a producer
     /// publishes to"), so a finding a sub-session confirms mid-run reaches the
     /// agent waiting on the command rather than the sub-session's own recording
@@ -11636,9 +11637,13 @@ pub struct SubSessionSupervisor {
 }
 
 impl SubSessionSupervisor {
-    /// The variable naming the supervising session (`ah-cli`'s
+    /// The variable naming the notification recipient (`ah-cli`'s
+    /// `session_progress::ENV_NOTIFY_SESSION_ID`).
+    pub const SESSION_ENV: &'static str = "AH_NOTIFY_SESSION_ID";
+    /// Its deprecated alias, exported beside it with the same value for
+    /// launchers that predate the split (`ah-cli`'s
     /// `session_progress::ENV_SUPERVISOR_SESSION_ID`).
-    pub const SESSION_ENV: &'static str = "AH_SUPERVISOR_SESSION_ID";
+    pub const LEGACY_SESSION_ENV: &'static str = "AH_SUPERVISOR_SESSION_ID";
     /// The variable naming its daemon database (`ah-cli`'s
     /// `session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH`).
     pub const DATABASE_ENV: &'static str = "AH_SUPERVISOR_DAEMON_DB_PATH";
@@ -11646,7 +11651,13 @@ impl SubSessionSupervisor {
     /// The environment a sub-session's launcher is started with.
     #[must_use]
     pub fn launcher_env(&self) -> Vec<(String, String)> {
-        let mut env = vec![(Self::SESSION_ENV.to_string(), self.session_id.clone())];
+        let mut env = vec![
+            (Self::SESSION_ENV.to_string(), self.session_id.clone()),
+            (
+                Self::LEGACY_SESSION_ENV.to_string(),
+                self.session_id.clone(),
+            ),
+        ];
         if let Some(database) = &self.database {
             env.push((Self::DATABASE_ENV.to_string(), database.clone()));
         }
@@ -15058,6 +15069,7 @@ mod tests {
         assert_eq!(
             envelope.supervisor.as_ref().map(SubSessionSupervisor::launcher_env),
             Some(vec![
+                ("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()),
                 (
                     "AH_SUPERVISOR_SESSION_ID".to_string(),
                     "ses_parent".to_string()
@@ -15072,6 +15084,6 @@ mod tests {
             session_id: "ses_parent".into(),
             database: None,
         };
-        assert_eq!(bare.launcher_env().len(), 1);
+        assert_eq!(bare.launcher_env().len(), 2);
     }
 }

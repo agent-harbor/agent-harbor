@@ -601,7 +601,7 @@ fn recording_infrastructure_env_vars_for_session(session_id: &str) -> Vec<String
     // empty snapshot distinguishes a top-level recorder re-exec from a fresh
     // `ah agent start` invoked inside an existing session.
     let enclosing = std::env::var("AH_SESSION_ID").ok();
-    let supervisor = std::env::var("AH_SUPERVISOR_SESSION_ID").ok();
+    let supervisor = crate::session_progress::notify_session_from_env();
     let inherited = std::env::var("AH_LAUNCH_REPORTING_CONTEXT")
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -4894,6 +4894,7 @@ mod tests {
         );
         let _context = EnvGuard::unset("AH_LAUNCH_REPORTING_CONTEXT");
         let _supervisor = EnvGuard::unset("AH_SUPERVISOR_SESSION_ID");
+        let _notify = EnvGuard::unset("AH_NOTIFY_SESSION_ID");
         let _parent = EnvGuard::unset("AH_SESSION_ID");
         let read = || {
             let env = recording_infrastructure_env_vars_for_session("new-child");
@@ -4915,7 +4916,14 @@ mod tests {
         let _supervisor = EnvGuard::set("AH_SUPERVISOR_SESSION_ID", "supervising");
         assert_eq!(
             read()["parent_session_ids"],
-            serde_json::json!(["supervising"])
+            serde_json::json!(["supervising"]),
+            "the deprecated alias still names the recipient"
+        );
+        let _notify = EnvGuard::set("AH_NOTIFY_SESSION_ID", "notified");
+        assert_eq!(
+            read()["parent_session_ids"],
+            serde_json::json!(["notified"]),
+            "AH_NOTIFY_SESSION_ID outranks its deprecated alias"
         );
         assert_eq!(read()["session_id"], "new-child");
     }
@@ -4933,7 +4941,8 @@ mod tests {
     /// sub-session publish to itself, in a database nobody had open
     /// (issue `2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor`, fixed in `99ed7203c0`).
     /// So the displaced value is asserted to survive under
-    /// `AH_SUPERVISOR_SESSION_ID`, with the database that holds its queue
+    /// `AH_NOTIFY_SESSION_ID` (and its deprecated alias
+    /// `AH_SUPERVISOR_SESSION_ID`), with the database that holds its queue
     /// beside it — "not lost" and "not the session id" are different claims and
     /// both are made here.
     ///
@@ -4951,6 +4960,7 @@ mod tests {
         let home = tempfile::tempdir().expect("temp AH_HOME");
         let _stale = EnvGuard::set("AH_SESSION_ID", "stale-parent-session");
         let _supervisor = EnvGuard::unset("AH_SUPERVISOR_SESSION_ID");
+        let _notify = EnvGuard::unset("AH_NOTIFY_SESSION_ID");
         let _supervisor_db = EnvGuard::unset("AH_SUPERVISOR_DAEMON_DB_PATH");
         let _db = EnvGuard::unset("AH_DAEMON_DB_PATH");
         let _home = EnvGuard::set("AH_HOME", &home.path().to_string_lossy());
@@ -4968,7 +4978,8 @@ mod tests {
             log_failure_hint(&log)
         );
         assert!(
-            env_vars.contains(&"AH_SUPERVISOR_SESSION_ID=stale-parent-session".to_string()),
+            env_vars.contains(&"AH_NOTIFY_SESSION_ID=stale-parent-session".to_string())
+                && env_vars.contains(&"AH_SUPERVISOR_SESSION_ID=stale-parent-session".to_string()),
             "the session the recorder-owned id displaced is the notification recipient, so it \
              must survive under its own name rather than being dropped; {}\n{env_vars:#?}",
             log_failure_hint(&log)

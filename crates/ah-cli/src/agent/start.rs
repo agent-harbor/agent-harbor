@@ -9214,7 +9214,7 @@ impl AgentStartArgs {
                 // M6: the append-only channel a sandboxed sub-session reaches
                 // its supervisor through.
                 //
-                // `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`
+                // `AH_NOTIFY_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`
                 // reach a child that inherits an environment and **not** one
                 // this function launches, because
                 // `build_sandbox_process_environment` admits only
@@ -14466,6 +14466,15 @@ impl AgentStartArgs {
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
             recipient_session: supervisor.session_id,
+            // The direct parent sub-session reporting resolved for this launch,
+            // read from the agent's command environment where it was put —
+            // never from this process's own, which may name an ancestor.
+            parent_session: config
+                .env_vars
+                .iter()
+                .find(|(key, _)| key == crate::session_progress::ENV_PARENT_SESSION_ID)
+                .map(|(_, value)| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
             database,
             org_id: std::env::var(crate::session_progress::ENV_TENANT_ID)
                 .ok()

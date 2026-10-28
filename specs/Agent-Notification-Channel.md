@@ -1192,11 +1192,13 @@ to open and reaches it through an append-only endpoint instead, which decides
 neither the recipient nor the database. See §_A launched sub-session and its
 supervisor_.
 
-1. `AH_SUPERVISOR_SESSION_ID`, the enclosing session a **launcher displaced**.
-   Set only by the component that takes the next source away from a child — see
-   §_A launched sub-session and its supervisor_ — and otherwise absent, so for
-   every process a session bootstrap starts directly this source does not exist
-   and source 2 is the first.
+1. `AH_NOTIFY_SESSION_ID`, the **notification recipient** a launcher carried
+   past the `AH_SESSION_ID` it displaced (read under the deprecated alias
+   `AH_SUPERVISOR_SESSION_ID` when the new name is absent — §_The parent and the
+   notification recipient are two variables_). Set only by the component that
+   takes the next source away from a child — see §_A launched sub-session and its
+   supervisor_ — and otherwise absent, so for every process a session bootstrap
+   starts directly this source does not exist and source 2 is the first.
 2. `AH_SESSION_ID`, exported by the session bootstrap into every process it
    launches. A child publishes to the agent that is waiting on it: that reader
    cannot poll, it has a turn to finish, and its monitor is attached to **its
@@ -1261,7 +1263,7 @@ child resolving a file no supervisor monitor has ever opened, and an event
 nobody can read is the same silence as no event.
 
 So the recipient and its database travel **as a pair** —
-`AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH` — exported
+`AH_NOTIFY_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH` — exported
 together by whichever component displaces the child's inheritance, with the
 database resolved in that component, whose view of it is still the
 supervisor's. A child cannot resolve it: by the time it runs, the answer has
@@ -1280,6 +1282,39 @@ be reached instead of the one that can.
 Neither variable is ever set by a person, and a caller's claim about which
 session supervises it is not something the channel accepts from a command line —
 for the same reason `AH_TENANT_ID` has no flag.
+
+##### The parent and the notification recipient are two variables
+
+`AH_SUPERVISOR_SESSION_ID` used to answer two questions, and for a reviewer
+they have different answers:
+
+- _who launched me?_ — the **direct parent**: the session a blocker message is
+  addressed to and the first entry of the sub-session's `parent_session_ids`.
+  For a reviewer that is its review run's node (for example the
+  `m6-supervisor.security` run), not the agent that ran `ah review`.
+- _whose monitor is waiting for my events?_ — the **notification recipient**:
+  the outermost session with an `ah agent monitor` attached. For a reviewer
+  that is the agent that ran `ah review`, carried in the launch envelope.
+
+When sub-session reporting exported the direct parent under the shared name, a
+reviewer's `issue.confirmed` was keyed by the review-run node — a queue no
+monitor reads — and the two `launched_sub_session_notifications` reviewer cells
+failed. Exporting the notification recipient under the shared name instead
+would have broken the other meaning, so the variable is split:
+
+| Variable                   | Meaning                                                                 | Set by                                                                                                                                                  | Inherited by a further launch                                                     |
+| -------------------------- | ----------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| `AH_PARENT_SESSION_ID`     | the direct parent: blocker messages, the endpoint's message recipient   | sub-session reporting, per launch, from the resolved `parent_session_ids[0]`, through the agent's command environment so the sandbox allowlist keeps it | no — every sub-session launch sets its own                                        |
+| `AH_NOTIFY_SESSION_ID`     | the notification recipient (paired with `AH_SUPERVISOR_DAEMON_DB_PATH`) | the component that displaces `AH_SESSION_ID` (`supervisor_channel_env_for_children`) or declares it (`ah review`'s envelope)                            | yes, unchanged — the first exporter wins unless a launch explicitly re-targets it |
+| `AH_SUPERVISOR_SESSION_ID` | **deprecated alias of `AH_NOTIFY_SESSION_ID`**                          | exported beside it with the same value, for binaries that predate the split                                                                             | as `AH_NOTIFY_SESSION_ID`                                                         |
+
+Readers resolve the recipient from `AH_NOTIFY_SESSION_ID`, then the alias, then
+`AH_SESSION_ID`, then the run's own registration. Nothing reads the alias as the
+direct parent, and `AH_PARENT_SESSION_ID` is never a notification recipient:
+sub-session reporting never writes either recipient variable, so a reviewer's
+parent cannot re-target its notifications. A component that has to re-target
+the recipient on purpose sets `AH_NOTIFY_SESSION_ID` (and the alias) explicitly;
+nothing else does.
 
 ##### A sandboxed sub-session cannot be handed a path, so it is handed a capability
 
@@ -1305,9 +1340,10 @@ the organization, the session a confirmation is attributed to, and the workspace
 the artifact is looked for in. A request may narrow the workspace to a
 descendant of the launch's own and no further. The holder of such an endpoint
 can append one `issue.confirmed`, retract one, or send a message to its fixed
-supervisor. The message operation forwards through the host's existing cross-agent
+parent. The message operation forwards through the host's existing cross-agent
 messaging handler, retaining its authorization and delivery policy. Its sender,
-recipient and upstream URL are fixed at bind time; a request may repeat the sender
+recipient (the launch's `AH_PARENT_SESSION_ID`, falling back to the notification
+recipient when the launch has none) and upstream URL are fixed at bind time; a request may repeat the sender
 and recipient but cannot change them. It does not grant access to arbitrary HTTP
 URLs or to host loopback. It cannot read an event, address another session, reach
 another database, or attribute a finding to a sibling. Parent messages use this

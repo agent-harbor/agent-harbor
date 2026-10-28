@@ -19594,7 +19594,7 @@
               },
               {
                 "$ref": "#/components/schemas/SubSessionSupervisor",
-                "description": "The session supervising this task's sub-sessions — the agent that ran\nthe command — and the daemon database holding its notification queue.\n\nA sub-session's launcher hands it on as the supervisor channel\n(`AH_SUPERVISOR_SESSION_ID` / `AH_SUPERVISOR_DAEMON_DB_PATH`,\n`specs/Agent-Notification-Channel.md` § \"Whose queue a producer\npublishes to\"), so a finding a sub-session confirms mid-run reaches the\nagent waiting on the command rather than the sub-session's own recording\nid. Declared by the command, because only the command's process still\nsees the supervisor: the daemon that launches the sub-session was started\nby whoever started it first."
+                "description": "The session supervising this task's sub-sessions — the agent that ran\nthe command — and the daemon database holding its notification queue.\n\nA sub-session's launcher hands it on as the supervisor channel\n(`AH_NOTIFY_SESSION_ID`, with its deprecated alias\n`AH_SUPERVISOR_SESSION_ID`, and `AH_SUPERVISOR_DAEMON_DB_PATH`,\n`specs/Agent-Notification-Channel.md` § \"Whose queue a producer\npublishes to\"), so a finding a sub-session confirms mid-run reaches the\nagent waiting on the command rather than the sub-session's own recording\nid. Declared by the command, because only the command's process still\nsees the supervisor: the daemon that launches the sub-session was started\nby whoever started it first."
               }
             ]
           },
