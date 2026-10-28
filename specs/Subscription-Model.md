@@ -66,7 +66,8 @@ Subscription
   billing            Option<Classified<BillingSystem>>
   status             Option<Classified<SubscriptionStatus>>
   current_period_end Option<DateTime>
-  surfaces           map<Classified<Surface>, SurfaceGrant>
+  surfaces           map<String, SurfaceGrant>   keyed by the provider's surface name, verbatim;
+                                                 classify on read (Classified<Surface>)
   observations       list<Observation>  one per (account, browser/profile) that reported it
   reported_at        DateTime          when the provider last answered this subscription
 

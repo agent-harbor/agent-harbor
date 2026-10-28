@@ -35,6 +35,7 @@ members = [
   # Account limits dashboard pure model (Account-Limits-Dashboard.md, AL1).
   # It must never depend on ah-credentials, which holds the login drivers.
   "crates/ah-account-limits",
+  "crates/ah-subscriptions",
   "crates/ah-acp-bridge",
   "crates/ah-activation-store",
   # Active Proxy provider-neutral logical items and the item-scoped JSON/SSE
