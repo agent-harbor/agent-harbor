@@ -320,11 +320,12 @@ pub async fn start_guest_relay(
     };
     // The placeholders of an ordinary remote-mode launch (Q12); a held login
     // runs with no credential variable at all, so none outranks its login
-    // file.
+    // file, and neither does Claude Code's placeholder subscription token
+    // (`ANTHROPIC_AUTH_TOKEN` would take precedence over it).
     for (name, value) in super::agent_environment_overrides(agent) {
         let Some(value) = value else { continue };
         if name == "AH_REQUEST_CAPTURE_ACTIVE"
-            || (login.file.is_some()
+            || ((login.file.is_some() || login.replaces_credential_env)
                 && ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS.contains(&name))
         {
             continue;
@@ -369,9 +370,13 @@ pub async fn start_guest_relay(
 struct GuestLogin {
     file: Option<(String, Vec<u8>)>,
     env: Vec<(&'static str, String)>,
+    /// Whether `env` stands in for every credential variable (Claude Code's
+    /// placeholder subscription token), as a login file does.
+    replaces_credential_env: bool,
 }
 
-/// [`GuestLogin`] for `descriptor`: OpenCode's in its variable, Amp's in the
+/// [`GuestLogin`] for `descriptor`: OpenCode's in its variable, Claude Code's
+/// static subscription token in `CLAUDE_CODE_OAUTH_TOKEN`, Amp's in the
 /// placeholder key every launch sets, the others in their login file
 /// ([`super::held_placeholder::guest_login_file`]).
 fn guest_login(
@@ -390,12 +395,25 @@ fn guest_login(
         _ if agent == AgentSoftware::Opencode => Ok(GuestLogin {
             file: None,
             env: super::held_placeholder::opencode_placeholder_env(descriptor, now)?,
+            replaces_credential_env: false,
         }),
+        PlaceholderDescriptor::ClaudeOauthToken {} => {
+            descriptor.validate_for(agent).context(
+                "the remote LLM proxy described a login this agent cannot use; the launch is \
+                 refused",
+            )?;
+            Ok(GuestLogin {
+                file: None,
+                env: super::held_placeholder::claude_oauth_token_env(descriptor)?,
+                replaces_credential_env: true,
+            })
+        }
         _ => Ok(GuestLogin {
             file: Some(super::held_placeholder::guest_login_file(
                 agent, descriptor, now,
             )?),
             env: Vec::new(),
+            replaces_credential_env: false,
         }),
     }
 }
@@ -482,6 +500,33 @@ mod tests {
             .expect_err("refused");
         assert!(refusal.to_string().contains("tart"), "{refusal}");
         assert!(GuestNetwork::HostNetwork.require_reachable("https://p:1").is_ok());
+    }
+
+    /// Decision Q99: a guest's Claude Code on a static subscription token
+    /// gets the placeholder in `CLAUDE_CODE_OAUTH_TOKEN` and no login file,
+    /// and the remote-mode credential placeholders are left out, as for a
+    /// login file (`ANTHROPIC_AUTH_TOKEN` would outrank the token).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_guest_claude_on_a_setup_token_gets_the_placeholder_token_alone() {
+        let login = guest_login(
+            AgentSoftware::Claude,
+            &PlaceholderDescriptor::ClaudeOauthToken {},
+        )
+        .expect("guest login");
+        assert!(login.file.is_none());
+        assert!(login.replaces_credential_env);
+        assert_eq!(
+            login.env,
+            vec![("CLAUDE_CODE_OAUTH_TOKEN", "ah-proxy-managed".to_string())]
+        );
+        assert!(
+            guest_login(
+                AgentSoftware::Codex,
+                &PlaceholderDescriptor::ClaudeOauthToken {}
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -535,6 +535,18 @@ settings, history and projects away from the session. Therefore:
   `x-api-key` alike) before it adds the account's, so what the provider sees is
   unchanged. This holds for host-home and isolated launches, with request
   capture on or off.
+- **A placeholder for a subscription** is presented as one. When the remote
+  proxy's account is a claude.ai login it holds, the device's Claude Code runs
+  on a placeholder `.credentials.json` in a session-scoped
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR`. When the account is a static subscription
+  token (a setup token, decision Q99), it runs on the placeholder in
+  `CLAUDE_CODE_OAUTH_TOKEN`, with `ANTHROPIC_AUTH_TOKEN` removed. Either way
+  Claude Code runs in subscription mode: no "API Usage Billing" label, and no
+  notice that claude.ai connectors are disabled because another auth source
+  takes precedence over the user's claude.ai login. `ANTHROPIC_AUTH_TOKEN`
+  stays for the placeholders of an API-key account and of a custom
+  `--llm-api` endpoint, whose sessions are API usage
+  ([Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)).
 - **A configured key** (`--llm-api-key`, a preset key, an API-key account) is a
   real Anthropic API key and stays in `ANTHROPIC_API_KEY`. In an isolated launch
   the AH-owned session `.claude.json` approves it the way Claude Code records an

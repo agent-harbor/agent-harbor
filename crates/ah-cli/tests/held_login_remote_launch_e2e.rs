@@ -3993,18 +3993,74 @@ async fn real_claude_runs_on_a_held_login(device_refresh: bool) {
     );
 }
 
+/// The credential variables a device's Claude Code may read, as the
+/// wrapper of [`claude_env_reporter`] records them.
+const CLAUDE_REPORTED_VARS: [&str; 3] = [
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+];
+
+/// A wrapper around the real Claude Code that appends, per run, which of
+/// [`CLAUDE_REPORTED_VARS`] its environment holds and their values (the
+/// remote-mode placeholders, or nothing: a remote-mode device never holds
+/// the account's credential, which the checks below also assert) to a
+/// report, then `exec`s the real binary with its arguments unchanged, so
+/// what runs is the real Claude Code. Justification: the property under
+/// test includes which variable carries the placeholder, which the process
+/// environment alone shows. Returns the wrapper and the report.
+fn claude_env_reporter(dir: &Path, claude: &Path) -> (PathBuf, PathBuf) {
+    let report = dir.join("claude-env-report.txt");
+    let script = dir.join("claude-env-reporter");
+    let mut lines = String::from("#!/bin/sh\n");
+    lines.push_str(&format!(
+        "case \"$1\" in --version|-v) exec {claude} \"$@\" ;; esac\n",
+        claude = shell_words::quote(&claude.to_string_lossy())
+    ));
+    lines.push_str(&format!(
+        "echo run >> {report}\n",
+        report = shell_words::quote(&report.to_string_lossy())
+    ));
+    for var in CLAUDE_REPORTED_VARS {
+        lines.push_str(&format!(
+            "if [ \"${{{var}+set}}\" = set ]; then echo \"{var}=${var}\" >> {report}; fi\n",
+            report = shell_words::quote(&report.to_string_lossy())
+        ));
+    }
+    lines.push_str(&format!(
+        "exec {claude} \"$@\"\n",
+        claude = shell_words::quote(&claude.to_string_lossy())
+    ));
+    ah_test_process_tree::write_executable(&script, lines).expect("claude wrapper");
+    (script, report)
+}
+
+/// The credential variables of the last run [`claude_env_reporter`]
+/// recorded, by name.
+fn reported_claude_env(report: &Path) -> HashMap<String, String> {
+    let text = std::fs::read_to_string(report).unwrap_or_default();
+    let last = text.rsplit("run\n").next().unwrap_or_default();
+    last.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
 /// Run the real Claude Code on the static `account` (an API key or a setup
-/// token whose value is `secret`) and check its turn: the device's
-/// Claude Code runs in API-key mode with the remote-mode placeholder key,
-/// the proxy presents the account's credential, nothing refreshes, and the
-/// credential never reaches the device.
+/// token whose value is `secret`) and check its turn: the proxy presents the
+/// account's credential, nothing refreshes, and the credential never reaches
+/// the device. On the API key the device's Claude Code runs in API-key mode
+/// with the remote-mode placeholder in `ANTHROPIC_AUTH_TOKEN`; on the setup
+/// token in subscription mode with the placeholder in
+/// `CLAUDE_CODE_OAUTH_TOKEN` and no other credential variable (Q99).
 async fn run_real_claude_static(account: &str, run: &str, secret: &str) {
-    let Some((claude, version)) = real_claude() else {
+    let Some((real, version)) = real_claude() else {
         return;
     };
     let mut log = TestLog::new(&format!("e2e_real_claude_{run}"));
-    log.line(format!("claude: {} ({version})", claude.display()));
+    log.line(format!("claude: {} ({version})", real.display()));
     let work = tempfile::tempdir().expect("work");
+    let (claude, env_report) = claude_env_reporter(work.path(), &real);
     let server = Server::start().await;
     let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
     let backend =
@@ -4047,6 +4103,40 @@ async fn run_real_claude_static(account: &str, run: &str, secret: &str) {
             .all(|(_, _, authorization)| !authorization.contains("fake-operator-exported")),
         "the operator's exported credentials never reached the API",
     );
+    // Which variable carried the placeholder (Q99): the setup token's is a
+    // subscription token, the API key's a third-party API credential.
+    let agent_env = reported_claude_env(&env_report);
+    log.line(format!(
+        "{run}: the device's Claude Code credential variables: {agent_env:?}"
+    ));
+    let subscription = secret == CLAUDE_SETUP_TOKEN;
+    let expected: HashMap<String, String> = [(
+        if subscription {
+            "CLAUDE_CODE_OAUTH_TOKEN"
+        } else {
+            "ANTHROPIC_AUTH_TOKEN"
+        }
+        .to_string(),
+        PLACEHOLDER.to_string(),
+    )]
+    .into_iter()
+    .collect();
+    log.check(
+        agent_env == expected,
+        format!(
+            "{run}: Claude Code ran with the placeholder in {:?} and no other credential \
+             variable: {agent_env:?}",
+            expected.keys().collect::<Vec<_>>()
+        ),
+    );
+    if subscription {
+        log.check(
+            requests.iter().any(|(status, _, authorization)| {
+                *status == 200 && authorization == &format!("Bearer {CLAUDE_SETUP_TOKEN}")
+            }),
+            format!("{run}: the proxy swapped the placeholder for the setup token: {requests:?}"),
+        );
+    }
     let dirs: [&Path; 4] = [
         &device.relay_out,
         &device.home,
@@ -4104,6 +4194,447 @@ async fn e2e_macos_real_claude_code_runs_on_a_proxy_setup_token_account() {
         CLAUDE_SETUP_TOKEN,
     )
     .await;
+}
+
+// ---------------------------------------------------------------------------
+// The real Claude Code TUI on a static account, with the caller's HOME
+// ---------------------------------------------------------------------------
+
+/// A private tmux server for one real-TUI run: its own socket name
+/// (`tmux -L <unique>`), its own `TMUX_TMPDIR`, no configuration, killed on
+/// drop. Never the default socket.
+struct PrivateTmux {
+    socket: String,
+    tmpdir: PathBuf,
+}
+
+impl PrivateTmux {
+    fn command(&self) -> Command {
+        let mut command = Command::new("tmux");
+        command
+            .env("TMUX_TMPDIR", &self.tmpdir)
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .args(["-L", &self.socket, "-f", "/dev/null"]);
+        command
+    }
+
+    /// `short_dir` holds the server's socket, whose path must stay within
+    /// the `sun_path` limit (a short directory under `/tmp`).
+    fn start(short_dir: &Path, script: &Path) -> Self {
+        let tmpdir = short_dir.join("tmux");
+        std::fs::create_dir_all(&tmpdir).expect("tmux dir");
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let tmux = Self {
+            socket: format!("ahq98-{}", &unique[..12]),
+            tmpdir,
+        };
+        let output = tmux
+            .command()
+            .args([
+                "new-session",
+                "-d",
+                "-s",
+                "t",
+                "-x",
+                "160",
+                "-y",
+                "45",
+                "bash",
+            ])
+            .arg(script)
+            .output()
+            .expect("run tmux new-session");
+        assert!(
+            output.status.success(),
+            "start the private tmux server: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        tmux
+    }
+
+    fn screen(&self) -> String {
+        let output = self
+            .command()
+            .args(["capture-pane", "-p", "-t", "t"])
+            .output()
+            .expect("tmux capture-pane");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn keys(&self, keys: &[&str]) {
+        let status = self
+            .command()
+            .args(["send-keys", "-t", "t"])
+            .args(keys)
+            .status()
+            .expect("tmux send-keys");
+        assert!(status.success(), "tmux send-keys {keys:?}");
+    }
+
+    /// The screen once `done` holds for it, within `limit`; `None` after it.
+    /// Every screen seen goes to `seen`.
+    async fn wait_for(
+        &self,
+        seen: &mut String,
+        limit: Duration,
+        done: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let screen = self.screen();
+            seen.push_str(&screen);
+            if done(&screen) {
+                return Some(screen);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            sleep(Duration::from_millis(250)).await;
+        }
+    }
+}
+
+impl Drop for PrivateTmux {
+    fn drop(&mut self) {
+        let _ = self.command().arg("kill-server").status();
+    }
+}
+
+/// Claude Code's banner label for a session it does not count as a claude.ai
+/// subscriber (Claude Code 2.1.300).
+const API_BILLING_LABEL: &str = "API Usage Billing";
+/// The start of Claude Code's notice when another auth source takes
+/// precedence over a claude.ai login whose scopes include
+/// `user:mcp_servers`.
+const CONNECTORS_DISABLED_NOTICE: &str = "connectors are disabled";
+
+/// The user's own claude.ai login on the device, as Claude Code stores it:
+/// a fake test value with `user:mcp_servers`, so Claude Code would warn that
+/// its connectors are disabled if another auth source outranked it. It is
+/// never presented upstream as itself: every request is the account's.
+fn seed_device_claude_login(device: &Device) {
+    let expires_ms = (chrono::Utc::now() + chrono::Duration::days(365)).timestamp_millis();
+    let claude_dir = device.home.join(".claude");
+    std::fs::create_dir_all(&claude_dir).expect("claude dir");
+    std::fs::write(
+        claude_dir.join(".credentials.json"),
+        json!({ "claudeAiOauth": {
+            "accessToken": "sk-ant-oat01-fake-device-users-own-login",
+            "refreshToken": "sk-ant-ort01-fake-device-users-own-refresh",
+            "expiresAt": expires_ms,
+            "scopes": ["user:inference", "user:profile", "user:sessions:claude_code",
+                       "user:mcp_servers", "user:file_upload"],
+            "subscriptionType": "max",
+        }})
+        .to_string(),
+    )
+    .expect("device login");
+    let mut projects = serde_json::Map::new();
+    projects.insert(
+        device.work.to_string_lossy().into_owned(),
+        json!({ "hasTrustDialogAccepted": true, "hasCompletedProjectOnboarding": true }),
+    );
+    std::fs::write(
+        device.home.join(".claude.json"),
+        json!({
+            "numStartups": 3,
+            "hasCompletedOnboarding": true,
+            "lastOnboardingVersion": "2.1.300",
+            "theme": "dark",
+            "bypassPermissionsModeAccepted": true,
+            "autoUpdates": false,
+            "fullscreenUpsellSeenCount": 3,
+            "fullscreenDownsellSeenCount": 5,
+            "projects": projects,
+        })
+        .to_string(),
+    )
+    .expect("device .claude.json");
+}
+
+/// The `ai --ah-lite claude` composition, interactive, with the caller's
+/// HOME (`--home-isolation host`; `_AH_TEST_HOME` makes the device's
+/// temporary HOME the caller's, never the real one), on `account`, as a
+/// script for the private tmux pane. Only the variables named here reach
+/// it (`env -i`).
+fn host_home_tui_script(
+    device: &Device,
+    root: &Path,
+    claude: &Path,
+    account: &str,
+    runtime: &Path,
+) -> PathBuf {
+    let quote = |value: &str| shell_words::quote(value).into_owned();
+    let path = |value: &Path| quote(&value.to_string_lossy());
+    let mut vars: Vec<(String, String)> = vec![
+        ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+        ("TERM".into(), "xterm-256color".into()),
+        ("HOME".into(), device.home.display().to_string()),
+        ("_AH_TEST_HOME".into(), device.home.display().to_string()),
+        (
+            "XDG_CONFIG_HOME".into(),
+            device.home.join(".config").display().to_string(),
+        ),
+        (
+            "XDG_DATA_HOME".into(),
+            device.home.join(".local/share").display().to_string(),
+        ),
+        (
+            "XDG_CACHE_HOME".into(),
+            device.home.join(".cache").display().to_string(),
+        ),
+        ("XDG_STATE_HOME".into(), device.state.display().to_string()),
+        ("XDG_RUNTIME_DIR".into(), runtime.display().to_string()),
+        ("AH_HOME".into(), device.ah_home.display().to_string()),
+        (
+            "AH_LLM_API_PROXY_BIN".into(),
+            ah_test_paths::require_executable("llm-api-proxy").display().to_string(),
+        ),
+        (
+            "AH_REQUEST_CAPTURE_OUT_DIR".into(),
+            device.relay_out.display().to_string(),
+        ),
+        ("AH_CLAUDE_BINARY".into(), claude.display().to_string()),
+        ("AH_LOG_LEVEL".into(), "info".into()),
+    ];
+    for name in ["USER", "LOGNAME", "AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"] {
+        if let Ok(value) = std::env::var(name) {
+            vars.push((name.into(), value));
+        }
+    }
+    if let Some(shim) = ah_test_paths::find_shared_library("ah_command_trace_shim") {
+        vars.push(("AH_CMDTRACE_SHIM_PATH".into(), shim.display().to_string()));
+    }
+    vars.extend(
+        CLAUDE_HERMETIC_ENV
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string())),
+    );
+    let assignments: Vec<String> =
+        vars.iter().map(|(name, value)| format!("{name}={}", quote(value))).collect();
+    let script = format!(
+        "#!/usr/bin/env bash\ncd {work}\nenv -i {vars} {ah} claude --no-sandbox --working-copy \
+         in-place --fs-snapshots disable --home-isolation host --account {account} -- \
+         --dangerously-skip-permissions 2>{stderr}\necho \"AH-EXITED $?\"\nsleep 600\n",
+        work = path(&device.work),
+        vars = assignments.join(" "),
+        ah = path(Path::new(env!("CARGO_BIN_EXE_ah"))),
+        account = quote(account),
+        stderr = path(&root.join(format!("{account}-ah.stderr"))),
+    );
+    let file = root.join(format!("{account}-tui.sh"));
+    std::fs::write(&file, script).expect("tui script");
+    file
+}
+
+/// What a real-TUI run on one account showed.
+struct TuiRun {
+    /// The screen once Claude Code's composer was up.
+    banner: String,
+    /// Every screen captured during the run.
+    seen: String,
+    /// The credential variables Claude Code ran with.
+    agent_env: HashMap<String, String>,
+}
+
+/// Run the real Claude Code TUI through `ah claude` (the `ai --ah-lite`
+/// composition) in a private tmux pane on `account`, with the device's
+/// temporary HOME as the caller's HOME and the user's own claude.ai login in
+/// it; wait for the composer and watch the screen for `settle`. With
+/// `prompt`, submit it and wait for the simulated answer.
+#[allow(clippy::too_many_arguments)]
+async fn run_real_claude_tui(
+    log: &mut TestLog,
+    work: &Path,
+    real: &Path,
+    server: &Server,
+    proxy: &Proxy,
+    account: &str,
+    prompt: Option<&str>,
+) -> TuiRun {
+    let device = Device::new(server, proxy);
+    seed_device_claude_login(&device);
+    let root = work.join(format!("tui-{account}"));
+    std::fs::create_dir_all(&root).expect("tui root");
+    let (claude, env_report) = claude_env_reporter(&root, real);
+    let runtime = tempfile::Builder::new().prefix("ahq98").tempdir_in("/tmp").expect("runtime");
+    let script = host_home_tui_script(&device, &root, &claude, account, runtime.path());
+    let tmux = PrivateTmux::start(runtime.path(), &script);
+    let mut seen = String::new();
+    let composer =
+        |screen: &str| screen.contains("bypass permissions") || screen.contains("AH-EXITED");
+    let Some(banner) = tmux.wait_for(&mut seen, STEP_TIMEOUT, composer).await else {
+        log.fail(format!(
+            "{account}: Claude Code's composer never appeared; screen:\n{}\nah stderr:\n{}",
+            tmux.screen(),
+            std::fs::read_to_string(root.join(format!("{account}-ah.stderr"))).unwrap_or_default()
+        ));
+    };
+    log.line(format!("== {account}: the banner\n{banner}"));
+    // The evidence a reviewer reads in the run's output: the banner as the
+    // terminal showed it.
+    eprintln!("== {account}: the banner\n{banner}");
+    log.check(
+        !banner.contains("AH-EXITED"),
+        format!("{account}: the session is running"),
+    );
+    // Startup notices (the connectors one among them) arrive after the first
+    // screen; watch for a while.
+    let _ = tmux.wait_for(&mut seen, Duration::from_secs(8), |_| false).await;
+    if let Some(prompt) = prompt {
+        tmux.keys(&["-l", prompt]);
+        sleep(Duration::from_millis(500)).await;
+        tmux.keys(&["Enter"]);
+        let answered = tmux
+            .wait_for(&mut seen, STEP_TIMEOUT, |screen| {
+                screen.contains(CLAUDE_ANSWER_TEXT)
+            })
+            .await;
+        log.line(format!("== {account}: after the prompt\n{}", tmux.screen()));
+        log.check(
+            answered.is_some(),
+            format!("{account}: the simulated answer reached the TUI"),
+        );
+    }
+    let agent_env = reported_claude_env(&env_report);
+    log.line(format!(
+        "{account}: Claude Code's credential variables: {agent_env:?}"
+    ));
+    TuiRun {
+        banner,
+        seen,
+        agent_env,
+    }
+}
+
+/// Decision Q99, with the real Claude Code TUI (FC4 UXFIX 4): `ah claude
+/// --no-sandbox --working-copy in-place --fs-snapshots disable
+/// --home-isolation host` in remote mode, interactive in a private tmux
+/// pane, the caller's HOME holding the user's own claude.ai login (with
+/// `user:mcp_servers`).
+///
+/// - On the proxy host's **setup token** Claude Code runs in subscription
+///   mode on the placeholder `CLAUDE_CODE_OAUTH_TOKEN`: its banner never
+///   says "API Usage Billing", no "claude.ai connectors are disabled" notice
+///   appears, and a submitted prompt is answered through the proxy, whose
+///   upstream request carries the setup token, never the placeholder or the
+///   user's own login.
+/// - On the proxy host's **API key** the session is API usage: the banner
+///   says "API Usage Billing" (the placeholder stays in
+///   `ANTHROPIC_AUTH_TOKEN`), and the notice appears, which shows that the
+///   setup-token checks above would see it.
+///
+/// Mocks: as for every test of this file (the rotating provider and the
+/// test server behind it); the agent and `ah` are real.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session() {
+    let name = "e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session";
+    let Some((real, version)) = real_claude() else {
+        return;
+    };
+    if !Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        missing_agent(&format!("{name}: tmux is not installed"));
+        return;
+    }
+    let mut log = TestLog::new(name);
+    log.line(format!("claude: {} ({version})", real.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let backend =
+        CloudCodeBackend::start_for(work.path(), &mut log, "claude", CLAUDE_ANSWER_TEXT, 8).await;
+    sim.set_anthropic_backend(&backend.url());
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+
+    let subscription = run_real_claude_tui(
+        &mut log,
+        work.path(),
+        &real,
+        &server,
+        &proxy,
+        CLAUDE_SETUP_ACCOUNT,
+        Some("Reply with one short sentence."),
+    )
+    .await;
+    log.check(
+        !subscription.seen.contains(API_BILLING_LABEL),
+        "setup token: the banner never says \"API Usage Billing\"",
+    );
+    log.check(
+        !subscription.seen.contains(CONNECTORS_DISABLED_NOTICE),
+        "setup token: no \"claude.ai connectors are disabled\" notice",
+    );
+    log.check(
+        subscription.banner.contains("Claude API"),
+        "setup token: the banner names the subscription token's plan as Claude Code does for a \
+         setup token (\"Claude API\")",
+    );
+    log.check(
+        subscription.agent_env
+            == [(
+                "CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                PLACEHOLDER.to_string(),
+            )]
+            .into_iter()
+            .collect::<HashMap<_, _>>(),
+        format!(
+            "setup token: Claude Code ran on the placeholder subscription token alone: {:?}",
+            subscription.agent_env
+        ),
+    );
+    let requests = claude_model_requests(&sim, 0);
+    log.line(format!(
+        "setup token: model requests upstream: {requests:?}"
+    ));
+    log.check(
+        !requests.is_empty()
+            && requests.iter().all(|(status, _, authorization)| {
+                *status == 200 && authorization == &format!("Bearer {CLAUDE_SETUP_TOKEN}")
+            }),
+        "setup token: every model request reached the provider with the setup token, never the \
+         placeholder or the user's own login",
+    );
+    let sent = sim.inferences().len();
+
+    let api_key = run_real_claude_tui(
+        &mut log,
+        work.path(),
+        &real,
+        &server,
+        &proxy,
+        CLAUDE_KEY_ACCOUNT,
+        None,
+    )
+    .await;
+    log.check(
+        api_key.banner.contains(API_BILLING_LABEL),
+        "API key: the banner says \"API Usage Billing\"",
+    );
+    log.check(
+        api_key.seen.contains(CONNECTORS_DISABLED_NOTICE),
+        "API key: the connectors notice appears (the setup-token check is not vacuous)",
+    );
+    log.check(
+        api_key.agent_env.get("ANTHROPIC_AUTH_TOKEN").map(String::as_str) == Some(PLACEHOLDER)
+            && !api_key.agent_env.contains_key("CLAUDE_CODE_OAUTH_TOKEN"),
+        format!(
+            "API key: Claude Code ran on the placeholder API credential: {:?}",
+            api_key.agent_env
+        ),
+    );
+    log.check(
+        sim.inferences().iter().skip(sent).all(|record| {
+            !record.authorization.contains("fake-device-users-own-login")
+                && !record.authorization.contains(PLACEHOLDER)
+        }),
+        "API key: nothing upstream carried the user's own login or the placeholder",
+    );
 }
 
 // ---------------------------------------------------------------------------

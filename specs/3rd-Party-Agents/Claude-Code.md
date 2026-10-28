@@ -372,7 +372,22 @@ with the real binary; the basis of decision Q40 in
 
 Through the remote LLM proxy the login is held by the proxy host and the device's Claude Code runs
 on a placeholder `.credentials.json` in a session-scoped `CLAUDE_SECURESTORAGE_CONFIG_DIR`
-([Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md) G2).
+([Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md) G2). A setup token the proxy
+host presents runs the device's Claude Code on a placeholder `CLAUDE_CODE_OAUTH_TOKEN`, so it stays
+in subscription mode (decision Q99,
+[Remote-LLM-Proxy-Placeholder-Logins.md](../Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)).
+
+**Billing label and claude.ai connectors** (read from the bundle of Claude Code 2.1.300). The
+banner's billing segment is the plan name (`Claude Max`, `Claude Pro`, …, else `Claude API`) when
+Claude Code counts the session as a claude.ai subscriber, and `API Usage Billing` otherwise. It does
+not count it as one when `ANTHROPIC_AUTH_TOKEN` is set, when an `ANTHROPIC_API_KEY` it uses or an
+`apiKeyHelper` is set, or on a third-party provider. A login from `CLAUDE_CODE_OAUTH_TOKEN` counts
+when its scopes (`CLAUDE_CODE_OAUTH_SCOPES`, else `user:inference`) include `user:inference`. Its plan
+and tier come from `CLAUDE_CODE_SUBSCRIPTION_TYPE` / `CLAUDE_CODE_RATE_LIMIT_TIER`, and it has no
+refresh token. When the session is not a subscriber but a stored claude.ai login has
+`user:mcp_servers`, Claude Code shows "claude.ai connectors are disabled because ANTHROPIC_API_KEY
+or another auth source is set and takes precedence over your claude.ai login" and loads none. A
+subscriber whose token lacks `user:mcp_servers` (a setup token) loads none either, and shows nothing.
 
 **Subscription-backed headless credential (AH).** `claude setup-token` mints a **~1-year**
 `CLAUDE_CODE_OAUTH_TOKEN` on a Pro/Max/Team/Enterprise subscription — the reference case for AH's
