@@ -1,7 +1,7 @@
 ---
 title: Local State Build Channels and State Roots
 status: Draft
-last_updated: 2026-10-25
+last_updated: 2026-10-28
 ---
 
 # Local State Build Channels and State Roots
@@ -98,6 +98,8 @@ commit, if anyone makes one, must use the default output, which is `dev`.
 
 ### Rollout order
 
+<!-- cspell:ignore realise -->
+
 Serves: DBISO-AREQ1, DBISO-AREQ5, DBISO-AREQ17.
 
 Fleet hosts build the default Nix outputs (`ah`, and `agent-harbor` or
@@ -127,10 +129,62 @@ one is complete:
    CLI is built from the same source with the same release channel, cargo
    profile and version (it is not the same derivation: the bundle needs a
    relocatable, unwrapped CLI). `just test-nix-package-channel` checks all
-   of this. The step is complete when `ah --version` reports
-   `channel release` on every host, both for the home CLI and for the
-   daemon's `ah` (the `agent-harbor-release` package's, or the app's
-   bundled one), recorded in the milestone file.
+   of this. The step is complete when, on every host, `ah --version`
+   reports `channel release` for the home CLI and every per-user daemon
+   runs a release build, recorded in the milestone file.
+
+   A daemon is checked as the running process, not the installed package:
+   one still running from the old store path after the switch does not
+   count. Either its PID file (`server.pid` in the AH state directory, or
+   `$AH_HOME/server.pid`;
+   [`ah-server/src/paths.rs`](../crates/ah-server/src/paths.rs); the
+   `daemon.pid` beside it is a copy the daemon writes for older clients) has
+   `"channel": "release"`, which the daemon writes about itself (a file
+   without `channel` comes from a daemon older than step 1), or the
+   daemon's executable (`/proc/<pid>/exe` on Linux) reports
+   `channel release` to `--version`. A host with no daemon running is
+   complete once its activation pointer (`current.json` in the activation
+   store) names the release package. A daemon with its own explicit
+   `AH_HOME` or `AH_DAEMON_DB_PATH`, such as the fleet hub's (its module
+   sets `AH_HOME`), is isolated, because
+   [explicit overrides](#explicit-overrides) keep their meaning: it is
+   outside step 2, though its package moves with the pin. So are system
+   services that do not open AH's per-user state, such as the
+   `ah-fs-snapshots-daemon` units.
+
+   Switching the pin does not replace a running daemon; it keeps running
+   from the old store path
+   ([Daemon-Hot-Upgrades.md § Nix](Daemon-Hot-Upgrades.md#nix)). The
+   handover is that section's external-immutable activation, GC root
+   first:
+
+   ```text
+   nix-store --add-root <pin> --indirect --realise <release package>
+   <release package>/bin/ah server activate-installed-version \
+     --installed-version-dir <release package> \
+     --storage-mode external-immutable --runtime-channel nix \
+     --activation-store <store> --runtime-pin <pin>
+   ```
+
+   The Home Manager, NixOS user-daemon and nix-darwin modules
+   (`nix/home-manager-module.nix`, `nix/nixos-modules/ah-user-daemon.nix`,
+   `nix/darwin-module.nix`) run both on every switch; a fleet that installs
+   the packages without them runs both itself after each pin switch.
+   Running sessions survive the handover: the successor adopts them
+   ([Daemon-Hot-Upgrades.md § Phase 4](Daemon-Hot-Upgrades.md#phase-4-session-adoption)),
+   and the old store path must not be garbage-collected while sessions
+   started from it run. The fallback is to stop the old daemon and let the
+   next `ah` start the release one; agents are not killed, and their
+   recorders reconnect to it
+   ([Auto-Daemonization.md § Graceful shutdown](Auto-Daemonization.md#graceful-shutdown),
+   [§ Foreground reconnection](Auto-Daemonization.md#foreground-reconnection-daemon-restart)).
+   A handover defect under load is open (see the plan).
+
+   The handover follows the pin switch promptly, because a release pin can
+   add a migration the old daemon lacks (the pin `54db4b6ed` adds
+   `20261028000200_issued_svids_session_scope`, which the earlier
+   `84e80e76d` lacks). Once a release `ah` migrates the shared database, an
+   old daemon that restarts refuses it, which is the DBISO-AREQ1 failure.
 
 3. **DBISO-M2 lands.** Dev builds move to their own roots. A host that missed
    step 2 now runs a packaged dev build: it prints the
