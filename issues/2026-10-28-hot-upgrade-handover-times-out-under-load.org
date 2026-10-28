@@ -1,0 +1,192 @@
+#+TITLE: A daemon hot-upgrade handover times out under load and leaves the old daemon draining without a PID file
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-10-28, on agents after 2a6e1475d)
+  :recorded: 2026-10-28
+  :observed_in: the DBISO-M1 fleet switch: predecessor a dev build of 84e80e76d, successor the release build of 54db4b6ed, on a busy fleet host
+  :area: crates/ah-cli/src/daemon/upgrade.rs (wait_for_activation_successor_ready, request_upgrade_drain), crates/ah-cli/src/daemon/runtime.rs (the --upgrade-from path and the shutdown sequence of run_unified_server), crates/ah-cli/src/main.rs (runtime teardown)
+  :END:
+
+* Observed
+
+  During the DBISO-M1 rollout step 2 the fleet manager handed a running
+  Nix-installed per-user daemon over to the release build with
+
+  #+begin_example
+  ah server activate-installed-version --installed-version-dir <agent-harbor-release store path> \
+    --storage-mode external-immutable --runtime-channel nix \
+    --activation-store ~/.local/state/agent-harbor/activation-store --runtime-pin <gc root>
+  #+end_example
+
+  The old daemon was a dev build of =84e80e76d=; the new one =54db4b6ed=. On
+  three hosts the handover succeeded, on three no daemon was running. On a
+  busy fleet host (about 60 tmux windows, many live =ah= sessions) it failed:
+
+  #+begin_example
+  successor daemon pid <successor> did not take over <state dir>/server.pid within 120s
+  #+end_example
+
+  The successor exited. The old daemon kept running, and afterwards no
+  =server.pid= was present. A further SIGTERM from the manager did nothing
+  visible: 60 s later the old daemon was still draining.
+
+* Expected
+
+  [[file:../specs/Daemon-Hot-Upgrades.md][Daemon-Hot-Upgrades.md]] § Phase 7: rollback is allowed until commit, and
+  a failed hand-over before commit leaves the old daemon serving with its PID
+  file. After commit the hand-over completes. The old daemon "exits before the
+  drain deadline". [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] § _Graceful shutdown_ bounds the
+  drain (5 s for RPCs, then close recordings, unlink the PID file, exit).
+  A running daemon never lacks a PID file.
+
+* Root cause
+
+  Three defects, all present in both builds involved (the predecessor side
+  of =84e80e76d= and =2a6e1475d= differ only in the upstream broker).
+
+** The coordinator killed a successor that had already committed
+
+   =wait_for_activation_successor_ready= (upgrade.rs:147-195 at 2a6e1475d)
+   counted =ACTIVATION_SUCCESSOR_READY_TIMEOUT= (120 s, the client discovery
+   budget) from the successor's spawn and on expiry ran =child.kill()=
+   (upgrade.rs:189). The successor's own sequence inside that budget was:
+   adoption validation; open (and so migrate) the daemon database to publish
+   the salvage extension (runtime.rs:763); SIGTERM the predecessor and wait
+   up to *another* 120 s for it to release the PID file
+   (=request_upgrade_drain=, runtime.rs:810-813, upgrade.rs:284-289); take the
+   instance lock (up to 120 s more, runtime.rs:850); then the whole cold start.
+   The coordinator's single budget was therefore shorter than the successor's
+   worst case by construction, and it expired at the worst moment: after the
+   successor had signalled the predecessor. Killing it then cannot roll
+   anything back, because a SIGTERM'd daemon never resumes serving.
+
+** The predecessor's shutdown had no bound
+
+   On SIGTERM =run_unified_server= (84e80e76d runtime.rs:2809-2884) aborts the
+   accept loop (the Unix sockets are unlinked at once) and then awaits, one
+   after another and with no overall deadline: the fleet goodbyes and pool
+   shutdown, the upstream and server pools, the credential-sync driver, both
+   account-limits workers, the recording uploader (the only step with a
+   bound, 5 s) and the REST server. Only then does it drop the PID-file
+   guard (2884) and, on return, the instance lock. After that =main= drops
+   the Tokio runtime (main.rs:191 at 84e80e76d, 212 now; "No shutdown_timeout"
+   on purpose), which waits without bound for every running =spawn_blocking=
+   task. Tokio's SIGTERM handler stays installed, so a second SIGTERM is
+   ignored. With many live sessions any of these can take minutes.
+
+** The missing server.pid
+
+   The PID file is removed by the predecessor itself, by its scopeguard at the
+   end of the shutdown sequence (or by the successor's
+   =let _ = fs::remove_file(&pid_file_path)= at runtime.rs:842 once the
+   predecessor no longer owned it). The state seen on the host (old daemon
+   alive, no PID file, a later SIGTERM ineffective) is a predecessor that
+   had passed =drop(cleanup)= and was stuck in the remaining shutdown or in
+   runtime teardown after the coordinator had already killed the successor.
+   Which subsystem stalled on that host was not captured; the fix bounds all
+   of them rather than one.
+
+* Shared database after a rolled-back handover
+
+  Before the fix the successor opened the shared =daemon.sqlite= with
+  =Database::open= (runtime.rs:763) *before* it signalled the predecessor, to
+  publish the salvage-window extension. That applies every migration the
+  successor embeds. =54db4b6ed= adds =20261028000200_issued_svids_session_scope=,
+  which =84e80e76d= does not embed, and the migration runner refuses a
+  database with an applied migration it does not know ("previously applied
+  but is missing in the resolved migrations",
+  =crates/ah-db-migrations/src/plan.rs=). So a handover that was rolled back
+  before commit could still leave the database migrated past what the
+  surviving old daemon accepts: it kept running on its open pool, but could
+  no longer restart (the DBISO-AREQ1 failure class). On the host above the
+  successor certainly reached commit, so the database was migrated; the old
+  build cannot reopen it, and the host needs the new build (or =ah db repair=)
+  once the old daemon is gone.
+
+* Fixed (2026-10-28)
+
+  - *Commit record.* =crates/ah-cli/src/daemon/handover.rs=: the successor
+    records =committed= in =<pid file>.handover= and signals the predecessor
+    under an exclusive =flock=; the coordinator's abort is recorded under the
+    same lock. Before commit the coordinator may abort (it kills the
+    successor; the predecessor was never signalled and keeps its PID file).
+    After commit it never kills the successor and waits for the takeover,
+    with a reported 600 s backstop. Errors name the phase that stalled and
+    who is serving.
+  - *Nothing observable before commit.* The salvage-extension publish (and
+    with it the first database open and migration) moved after the drain, so
+    a rolled-back handover no longer migrates the shared database.
+  - *Bounded successor drain.* After commit the successor waits up to
+    =AH_DAEMON_UPGRADE_DRAIN_TIMEOUT_SECS= (45 s) and then force-terminates
+    the predecessor daemon process, by pid after re-checking its start time
+    (never a process group). A predecessor
+    that has released its PID file and instance lock but lingers does not
+    delay the takeover and is force-terminated at the same deadline. This
+    makes the handover complete against =84e80e76d= and other builds without
+    the watchdog.
+  - *Bounded, reported predecessor shutdown.* =crates/ah-cli/src/daemon/shutdown.rs=:
+    a watchdog thread armed when shutdown starts logs every phase with its
+    duration and, past =AH_DAEMON_SHUTDOWN_DEADLINE_SECS= (15 s), logs the
+    stalled phase, releases the PID files and sockets the daemon still owns
+    and exits 0. The PID file and then the instance lock are released before
+    runtime teardown.
+  - Specs: Daemon-Hot-Upgrades.md § _Current implementation: signal-based
+    hand-over_; Auto-Daemonization.md § _Graceful shutdown_.
+  - Regression tests: =crates/ah-cli/tests/daemon_hot_upgrade_handover.rs=
+    (slow predecessor drain past the coordinator budget, a predecessor that
+    never drains, a predecessor lingering after releasing its PID file, a slow
+    successor rolled back before commit, the SIGTERM watchdog), plus unit
+    tests in =handover.rs= and =shutdown.rs=.
+
+  - *Review hardening.* The hand-over record counts only for the
+    (successor, predecessor) pid pair it names, so a stale record of an
+    earlier attempt cannot make a new successor look committed or aborted.
+    The successor takes the released instance lock before opening the
+    database, so a client that finds no PID file during the migration sees a
+    running daemon instead of starting a second one. The watchdog exits 0
+    only for a requested shutdown and 1 when a failure caused it, so a
+    supervisor still restarts after a failure. Regression tests added: the
+    shared database (applied migrations, =server_nodes=, the salvage
+    extension) is unchanged after a rolled-back hand-over, and a recorded
+    session runner started outside the daemon survives the predecessor's
+    force-termination and its recorder reconnects to the successor.
+
+* Sessions across a forced hand-over
+
+  Neither the SIGKILL of an overrunning predecessor nor the watchdog's exit
+  signals anything but the daemon process itself. Session runners started
+  from a terminal (the tmux windows on the affected host) are in their own
+  process groups, not bound to the daemon's lifetime, and reconnect to the
+  successor. Sessions the daemon itself launched through its REST executor
+  (=ah agent record --task-manager-socket ...=, a child of the daemon) stop
+  their tree when their parent exits (the recorder's parent-lifetime watch,
+  and the executor's process-group kill on a graceful exit). They ended with
+  the predecessor before this change as well, on every hand-over; keeping
+  them would need runner adoption by the successor.
+
+* Still open
+
+  - REST-executor-launched sessions end on every hot upgrade (see above).
+    Carrying them across needs the successor to adopt them (event
+    forwarding to its task-manager socket, process monitoring of a
+    non-child, no parent-lifetime bind), which is a feature, not part of
+    this fix.
+  - If the per-user daemon runs as a systemd unit with
+    =Restart=on-failure=, a predecessor force-terminated by SIGKILL counts as
+    a failure to systemd. The fleet's per-user daemons are auto-spawned
+    (=setsid=), not units, so this does not apply to the affected host.
+
+  - The host in the observation is still in the failed state until its old
+    daemon exits or is killed. It runs =84e80e76d=, whose shutdown has no
+    bound, so it may not exit on its own; once it is gone, rerun the
+    activation (the next =ah= command would otherwise start a daemon from
+    whichever build it is).
+  - Before commit the successor validates runner adoption only. It does not
+    check that the database can be migrated, so a migration failure surfaces
+    after commit, as =failed-after-commit=, with no daemon serving until the
+    next =ah= command starts one. A read-only migration-plan preflight before
+    commit would move that failure before commit.
+  - The salvage-window extension is now published after the drain. While the
+    predecessor drains, its own reconciler runs with the configured salvage
+    window only.

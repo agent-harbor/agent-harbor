@@ -231,7 +231,8 @@ sandbox the host daemon's pid does not exist. A daemon therefore holds an exclus
 advisory lock on `<pid file>.instance-lock` (`server.pid.instance-lock`) for its whole
 life, taking it before it touches the PID file or any socket, and refuses to start
 ("another daemon is already running") while another process holds it. A hot-upgrade
-successor takes it after its predecessor drains.
+successor takes it after its predecessor drains (bounded, see
+[Daemon-Hot-Upgrades.md](Daemon-Hot-Upgrades.md) § _Current implementation: signal-based hand-over_).
 
 Clients treat a held instance lock as a running daemon whatever the pid probe says:
 they never delete the PID file or sockets of a daemon holding it, never spawn a second
@@ -399,6 +400,26 @@ On `SIGTERM` / `SIGINT` (or idle-timeout expiry):
 5. Foreground agent processes are **not killed**. They keep running
    attached to the user's terminal; they will reconnect to the next
    daemon spawned for them. (See _Foreground reconnection_ below.)
+
+The whole sequence, including the process's runtime teardown, is bounded by
+a watchdog on its own OS thread (`crates/ah-cli/src/daemon/shutdown.rs`):
+`AH_DAEMON_SHUTDOWN_DEADLINE_SECS`, default 15 s (the 5 s drain, the
+recording uploader's 5 s flush, and slack). Each phase (`stop-accepting`,
+`fleet-goodbye`, `upstream-shutdown`, `background-workers-stop`,
+`recording-upload-flush`, `rest-stop`, `release-pid-file`,
+`runtime-teardown`) is logged with its duration. Past the deadline the
+watchdog logs the phase that stalled, removes the PID files and sockets the
+daemon still owns (sockets only while the PID file still names it, since a
+hot-upgrade successor may already be bound at the same paths), and exits
+with status 0 when the shutdown was requested (a signal), so a restarting
+supervisor does not start a second daemon, and with status 1 when a failure
+caused it. The
+PID file is removed before the instance lock is released, and both before
+runtime teardown, so a hot-upgrade successor is never held up by a daemon
+that has finished draining but not yet exited. Step 5 concerns agents launched
+from a terminal; sessions the daemon launched itself through its REST
+executor are bound to its lifetime and end with any daemon exit, graceful,
+watchdog-cut or forced.
 
 ## Foreground agents and the executor-enrollment analogy
 
