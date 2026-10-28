@@ -1875,7 +1875,7 @@ async fn resolve_rest_slot(
     let resolved = expand_unless_resolvable(id, probe_rest_target(&target, id), async {
         let mut candidates = list_rest_target(&target).await;
         if local {
-            candidates.extend(report_store_ids());
+            candidates.ids.extend(report_store_ids());
         }
         candidates
     })
@@ -1893,6 +1893,7 @@ async fn resolve_rest_slot(
 async fn resolve_session_id_prefixes(cmd: &mut SessionCommands, config: &Config) -> Result<()> {
     use crate::session_id_resolve::{
         OriginalLookup, is_full_session_id, list_rest_target, match_session_id, probe_report_store,
+        resolve_against,
     };
     for (rest, slot, id) in session_id_slots(cmd) {
         if is_full_session_id(id.trim()) {
@@ -1923,11 +1924,7 @@ async fn resolve_session_id_prefixes(cmd: &mut SessionCommands, config: &Config)
                     // full name. Never starts a daemon, and bounded by the
                     // lookup timeout.
                     None => match slot_rest_target(&rest, config, false).await {
-                        Some(target) => {
-                            let listed = list_rest_target(&target).await;
-                            match_session_id(id, listed.iter().map(String::as_str))?
-                                .unwrap_or_else(|| id.clone())
-                        }
+                        Some(target) => resolve_against(id, &list_rest_target(&target).await)?,
                         None => id.clone(),
                     },
                 }

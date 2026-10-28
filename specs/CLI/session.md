@@ -192,7 +192,14 @@ Where candidates come from:
 - `ah agent monitor --session` resolves against the session records of the
   authenticated organization only.
 - Every candidate lookup is bounded by a short timeout, so an unreachable server
-  cannot stall a command before its normal path.
+  cannot stall a command before its normal path. When the session listing times
+  out or fails and the prefix then matches nothing, the command says so on
+  stderr before its ordinary not-found error, so a transient outage is not
+  mistaken for an unknown id:
+
+  ```text
+  warning: could not resolve session prefix `a7342e21` within 3s (the session store is busy); pass the full id or retry
+  ```
 
 An argument that is already a full id (a canonical UUID, optionally with a
 `.<suffix>`) is used as given, with no lookup — so the suffix after a full

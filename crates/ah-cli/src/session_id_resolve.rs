@@ -21,7 +21,9 @@
 //!   moment another one is created.
 //! - **No match** leaves the argument untouched, so the command's own
 //!   not-found error — which names the store or endpoint it consulted — is
-//!   what the user sees.
+//!   what the user sees. When the candidate listing itself did not answer
+//!   (it timed out or failed), a one-line warning on stderr says so first
+//!   ([`unresolved_prefix_hint`]): a busy store must not read as an unknown id.
 //!
 //! A child session id is `<parent>.<suffix>` (an `ah review` reviewer is
 //! `<uuid>.corner-cases`). An argument containing `.` is matched segment by
@@ -284,7 +286,7 @@ pub async fn expand_unless_resolvable<P, L>(
 ) -> Result<String, SessionIdMatchError>
 where
     P: std::future::Future<Output = OriginalLookup>,
-    L: std::future::Future<Output = Vec<String>>,
+    L: std::future::Future<Output = CandidateListing>,
 {
     if is_full_session_id(arg.trim()) {
         return Ok(arg.to_string());
@@ -292,14 +294,91 @@ where
     if probe.await != OriginalLookup::NotFound {
         return Ok(arg.to_string());
     }
-    let candidates = candidates.await;
-    let resolved = match_session_id(arg, candidates.iter().map(String::as_str))?;
-    if let Some(full) = &resolved {
-        if full != arg {
-            tracing::debug!("resolved session id prefix `{arg}` to `{full}`");
+    resolve_against(arg, &candidates.await)
+}
+
+/// The ids a prefix is matched against, together with whether the listing
+/// that gathered them answered at all.
+///
+/// An answered listing with no ids means the prefix is genuinely unknown; a
+/// listing that timed out or failed means only that nothing could be checked.
+/// The two are kept apart so the command can tell the user which it was
+/// ([`unresolved_prefix_hint`]) instead of letting a transient outage surface
+/// as its ordinary not-found error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CandidateListing {
+    /// Every id gathered; a source that did not answer contributes none.
+    pub ids: Vec<String>,
+    /// Why the listing did not answer, when it did not.
+    pub failure: Option<ListingFailure>,
+}
+
+impl CandidateListing {
+    /// A listing that answered with `ids` (possibly none).
+    #[must_use]
+    pub fn answered(ids: Vec<String>) -> Self {
+        Self { ids, failure: None }
+    }
+
+    /// A listing that did not answer.
+    #[must_use]
+    pub fn failed(failure: ListingFailure) -> Self {
+        Self {
+            ids: Vec::new(),
+            failure: Some(failure),
         }
     }
-    Ok(resolved.unwrap_or_else(|| arg.to_string()))
+}
+
+/// Why a candidate listing did not answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListingFailure {
+    /// It was abandoned after [`CANDIDATE_LOOKUP_TIMEOUT`].
+    TimedOut,
+    /// It failed outright; the rendered error.
+    Failed(String),
+}
+
+/// The one-line stderr warning for an argument kept as given because the
+/// candidate listing did not answer — as distinct from answering that nothing
+/// matches, when the command's own not-found error is the whole story and
+/// this is `None`.
+#[must_use]
+pub fn unresolved_prefix_hint(arg: &str, listing: &CandidateListing) -> Option<String> {
+    let hint = match listing.failure.as_ref()? {
+        ListingFailure::TimedOut => format!(
+            "could not resolve session prefix `{arg}` within {}s (the session store is busy)",
+            CANDIDATE_LOOKUP_TIMEOUT.as_secs()
+        ),
+        ListingFailure::Failed(error) => {
+            format!("could not resolve session prefix `{arg}`: listing sessions failed: {error}")
+        }
+    };
+    Some(format!("warning: {hint}; pass the full id or retry"))
+}
+
+/// Match `arg` against `listing`: the full id it names, or `arg` itself when
+/// nothing matches — preceded on stderr by [`unresolved_prefix_hint`] when
+/// that is because the listing did not answer.
+#[allow(clippy::disallowed_methods)] // The hint is user-facing CLI output, not a log line.
+pub fn resolve_against(
+    arg: &str,
+    listing: &CandidateListing,
+) -> Result<String, SessionIdMatchError> {
+    match match_session_id(arg, listing.ids.iter().map(String::as_str))? {
+        Some(full) => {
+            if full != arg {
+                tracing::debug!("resolved session id prefix `{arg}` to `{full}`");
+            }
+            Ok(full)
+        }
+        None => {
+            if let Some(hint) = unresolved_prefix_hint(arg, listing) {
+                eprintln!("{hint}");
+            }
+            Ok(arg.to_string())
+        }
+    }
 }
 
 /// Whether the report store at `dir` holds a report for `id` exactly.
@@ -343,22 +422,23 @@ pub async fn probe_rest_target(target: &RestTarget, id: &str) -> OriginalLookup 
 }
 
 /// Every session id `target` lists, bounded by [`CANDIDATE_LOOKUP_TIMEOUT`].
-/// A failure or timeout yields no candidates rather than an error.
-pub async fn list_rest_target(target: &RestTarget) -> Vec<String> {
+/// A failure or timeout yields no candidates rather than an error, but is
+/// recorded so that it is not mistaken for an unknown prefix.
+pub async fn list_rest_target(target: &RestTarget) -> CandidateListing {
     match tokio::time::timeout(
         CANDIDATE_LOOKUP_TIMEOUT,
         crate::session_cmd::list_all_session_ids(target),
     )
     .await
     {
-        Ok(Ok(ids)) => ids,
+        Ok(Ok(ids)) => CandidateListing::answered(ids),
         Ok(Err(error)) => {
             tracing::debug!("could not list sessions to resolve a session id prefix: {error:#}");
-            Vec::new()
+            CandidateListing::failed(ListingFailure::Failed(format!("{error:#}")))
         }
         Err(_) => {
             tracing::debug!("listing sessions to resolve a session id prefix timed out");
-            Vec::new()
+            CandidateListing::failed(ListingFailure::TimedOut)
         }
     }
 }
@@ -593,14 +673,22 @@ mod tests {
         // Only a definitive not-found expands.
         let expanded =
             expand_unless_resolvable("ses_1", async { OriginalLookup::NotFound }, async {
-                vec!["ses_12".to_string()]
+                CandidateListing::answered(vec!["ses_12".to_string()])
             })
             .await
             .expect("expanded");
         assert_eq!(expanded, "ses_12");
-        // A failed listing (no candidates) leaves the argument as given.
+        // A listing that names nothing leaves the argument as given.
         let kept = expand_unless_resolvable("ses_1", async { OriginalLookup::NotFound }, async {
-            vec![]
+            CandidateListing::answered(vec![])
+        })
+        .await
+        .expect("kept");
+        assert_eq!(kept, "ses_1");
+        // So does one that did not answer: the command still meets the server
+        // on its own path (the warning that says why is tested below).
+        let kept = expand_unless_resolvable("ses_1", async { OriginalLookup::NotFound }, async {
+            CandidateListing::failed(ListingFailure::TimedOut)
         })
         .await
         .expect("kept");
@@ -608,6 +696,50 @@ mod tests {
         // A full id runs neither lookup.
         let kept = expand_unless_resolvable(PARENT, never(), never()).await.expect("full");
         assert_eq!(kept, PARENT);
+    }
+
+    /// A listing that did not answer is told apart from one that answered
+    /// "nothing matches": only the former earns the stderr warning, and only
+    /// when the prefix then stays unresolved.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_listing_that_did_not_answer_is_told_apart_from_no_match() {
+        let none = CandidateListing::answered(vec![]);
+        assert_eq!(unresolved_prefix_hint("a7342e21", &none), None);
+        assert_eq!(
+            resolve_against("a7342e21", &none).expect("kept"),
+            "a7342e21"
+        );
+
+        let timed_out = CandidateListing::failed(ListingFailure::TimedOut);
+        let hint = unresolved_prefix_hint("a7342e21", &timed_out).expect("a timeout is explained");
+        assert!(hint.starts_with("warning: "), "{hint}");
+        assert!(hint.contains("`a7342e21`"), "{hint}");
+        assert!(
+            hint.contains(&format!("within {}s", CANDIDATE_LOOKUP_TIMEOUT.as_secs())),
+            "{hint}"
+        );
+        assert!(hint.contains("pass the full id or retry"), "{hint}");
+        assert!(!hint.contains('\n'), "one line: {hint}");
+        assert_eq!(
+            resolve_against("a7342e21", &timed_out).expect("kept"),
+            "a7342e21"
+        );
+
+        let failed = CandidateListing::failed(ListingFailure::Failed("403 Forbidden".into()));
+        let hint = unresolved_prefix_hint("a7342e21", &failed).expect("a failure is explained");
+        assert!(hint.contains("403 Forbidden"), "{hint}");
+
+        // Candidates from another source still resolve a prefix even when the
+        // listing itself did not answer.
+        let partial = CandidateListing {
+            ids: ids(),
+            failure: Some(ListingFailure::TimedOut),
+        };
+        assert_eq!(
+            resolve_against("a7342e21", &partial).expect("resolved"),
+            PARENT
+        );
     }
 
     #[test]
