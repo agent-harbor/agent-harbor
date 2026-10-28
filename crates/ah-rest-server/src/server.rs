@@ -1778,9 +1778,15 @@ impl Server {
                 post(handlers::session_continuation::resume_native_session),
             )
             // M10 — AHR upstream streaming
+            // The default 2 MiB body limit would refuse a single large frame
+            // (an imported tool output of several MiB); the route's own bound
+            // is `RECORDING_APPEND_MAX_BODY_BYTES` (Fleet-Session-Archive.md
+            // §3 "Upload format").
             .route(
                 "/sessions/:id/recording/append",
-                post(handlers::recording::append_recording),
+                post(handlers::recording::append_recording).layer(DefaultBodyLimit::max(
+                    ah_rest_api_contract::RECORDING_APPEND_MAX_BODY_BYTES,
+                )),
             )
             .route(
                 "/sessions/:id/recording/finalize",

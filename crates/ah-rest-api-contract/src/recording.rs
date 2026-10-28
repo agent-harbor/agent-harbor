@@ -195,6 +195,16 @@ pub struct SessionImportResponse {
 /// `recording/append` and `recording/finalize` requests.
 pub const RECORDING_GENERATION_HEADER: &str = "x-ah-recording-generation";
 
+/// The largest request body `POST /api/v1/sessions/{id}/recording/append`
+/// accepts: 64 MiB (`specs/Fleet-Session-Archive.md` §3 "Upload format").
+///
+/// The AHR record format bounds a frame only by its `u32` length, so the
+/// route sets the bound. It is twice the largest frame an import writes
+/// (`ah session import`'s `MAX_FRAME_PAYLOAD_BYTES`, 32 MiB), so a frame of
+/// that size always fits in an append of its own; uploaders batch smaller
+/// frames into far smaller appends (1 MiB for the import).
+pub const RECORDING_APPEND_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// Body of `POST /api/v1/sessions/{id}/continuations`: register the
 /// continuation of a recorded session (imported or live) that an executor ran
 /// by resuming the session's archived recording in an agent

@@ -61,7 +61,8 @@ use ah_agents::session_watchers::{
 use ah_agents::windsurf_session;
 use ah_agents::zed_session::{self, ZedStoreFile};
 
-use super::session_audit::{AuditJob, SessionAudit, SessionOutcome};
+pub(crate) use super::session_audit::SessionOutcome;
+use super::session_audit::{AuditJob, SessionAudit};
 use super::structure::{self, UNRECORDED_VERSION, file_extension};
 use crate::session_file_cmd::{
     DiscoveredSessionFile, LazyAgyRoots, SessionFileAgent, discover_session_files_with,
@@ -261,6 +262,13 @@ pub(crate) struct PlanContext<'a> {
     pub(crate) now: SystemTime,
     /// For sessions settled here rather than by a worker.
     pub(crate) roots: &'a PollutionRoots,
+    /// Canonical directories discovery never enters: a store directory
+    /// whose canonical path lies under one is left out as
+    /// `agent-harbor-home`. The import passes Agent Harbor's own agent homes
+    /// (`$AH_HOME/agents`), whose sessions the recorder already uploaded
+    /// (`specs/Fleet-Session-Archive.md` §3 "Exclusions"); the audit passes
+    /// none.
+    pub(crate) excluded_roots: &'a [PathBuf],
 }
 
 /// Find every session of `agents` under `locations`.
@@ -286,6 +294,11 @@ pub(crate) fn plan(
         // VS Code Copilot Chat's, kept one per session across its copies.
         let mut copilot_chat_files: Vec<PathBuf> = Vec::new();
         for dir in distinct_existing_dirs(locations.store_dirs(agent)) {
+            let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if context.excluded_roots.iter().any(|root| canonical.starts_with(root)) {
+                plan.skip(agent, "agent-harbor-home");
+                continue;
+            }
             *plan.store_dirs_present.entry(agent).or_default() += 1;
             census_store_files(&mut plan, agent, &dir);
             if agent == SessionFileAgent::Grok {
@@ -969,6 +982,7 @@ mod tests {
             timeout_secs: 5,
             now,
             roots: ROOTS.get_or_init(PollutionRoots::for_current_host),
+            excluded_roots: &[],
         }
     }
 

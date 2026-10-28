@@ -1007,14 +1007,46 @@ pub struct ExportArgs {
 
 #[derive(Args)]
 pub struct ImportArgs {
-    /// Path to the native session file to import.
-    pub session_file: PathBuf,
+    /// Path to the native session file to import. Required unless
+    /// `--upload`, which discovers this host's stores without it.
+    #[arg(required_unless_present = "upload")]
+    pub session_file: Option<PathBuf>,
     /// Agent type (auto-detected if omitted).
     #[arg(long)]
     pub agent: Option<String>,
     /// Output AHR file path.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "upload")]
     pub output: Option<PathBuf>,
+    /// Upload to a central server what it lacks: every native session of
+    /// this host (or the session file given), converted and registered as
+    /// an imported session (Fleet-Session-Archive.md §3). A re-run uploads
+    /// only grown or rewritten sessions.
+    #[arg(long)]
+    pub upload: bool,
+    /// The server to upload to: a `[servers.<name>]` name or an http(s) URL.
+    /// Default: `[import] server`, else the default enrollment's server.
+    #[arg(long, value_name = "NAME|URL", requires = "upload")]
+    pub server: Option<String>,
+    /// Consider every session, not only those changed since the last
+    /// completed upload run.
+    #[arg(long, requires = "upload", conflicts_with = "since")]
+    pub all: bool,
+    /// Consider only sessions changed at or after this time (RFC 3339, or
+    /// YYYY-MM-DD for midnight UTC).
+    #[arg(long, value_name = "DATE", requires = "upload", value_parser = crate::session_import_upload::parse_since)]
+    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    /// Only these agent formats (comma-separated or repeated). Default:
+    /// every format.
+    #[arg(
+        long = "agents",
+        value_enum,
+        value_delimiter = ',',
+        requires = "upload"
+    )]
+    pub agents: Vec<SessionFileAgent>,
+    /// Report what would be uploaded; contact no server and write nothing.
+    #[arg(long, requires = "upload")]
+    pub dry_run: bool,
 }
 
 pub async fn handle_session_command(
@@ -1640,7 +1672,6 @@ pub async fn handle_session_command(
         }
         SessionCommands::Migrate(args) => args.run(json).await,
         SessionCommands::Import(args) => {
-            tracing::info!("Importing {}", args.session_file.display());
             let agent = if let Some(agent) = &args.agent {
                 tracing::info!("Agent type: {}", agent);
                 Some(SessionFileAgent::from_export_format(agent)?)
@@ -1648,12 +1679,27 @@ pub async fn handle_session_command(
                 tracing::info!("Agent type: auto-detect");
                 None
             };
-            let result = import_native_session_file_to_ahr(
-                &args.session_file,
-                agent,
-                args.output.as_deref(),
-            )
-            .await?;
+            if args.upload {
+                return crate::session_import_upload::run(
+                    crate::session_import_upload::UploadArgs {
+                        session_file: args.session_file,
+                        agent,
+                        server: args.server,
+                        all: args.all,
+                        since: args.since,
+                        agents: args.agents,
+                        dry_run: args.dry_run,
+                    },
+                    json,
+                )
+                .await;
+            }
+            let session_file =
+                args.session_file.context("a session file is required without --upload")?;
+            tracing::info!("Importing {}", session_file.display());
+            let result =
+                import_native_session_file_to_ahr(&session_file, agent, args.output.as_deref())
+                    .await?;
             if json {
                 print_json(&result)
             } else {

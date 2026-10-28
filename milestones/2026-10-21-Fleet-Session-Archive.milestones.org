@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
-:last_updated: 2026-10-27
-:current_milestone: FSA6
+:next_steps: FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
+:last_updated: 2026-10-28
+:current_milestone: FSA8
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
 :END:
 
@@ -4283,13 +4283,13 @@ Spec amendments (section: what it now says; why):
 
 ** FSA6: Bulk and incremental import from a host
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: FSA4
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] =ah session import --upload [--server <name>] [--all] [--since <date>]
+- [x] =ah session import --upload [--server <name>] [--all] [--since <date>]
   [--agents …] [--dry-run]= discovers the stores, imports what the server
   lacks, and keeps per-file state, so a re-run uploads only grown or
   rewritten sessions.
@@ -4299,14 +4299,288 @@ Spec amendments (section: what it now says; why):
   - Uploads are resumable.
   - Bandwidth and IO are bounded, so it does not starve the agents running
     on the host.
-- [ ] An =[import]= config section (=upload=, =server=, =exclude=),
+- [x] An =[import]= config section (=upload=, =server=, =exclude=),
   documented in the config reference.
+- [x] Assigned by FSA0/FSA4: the enrollment daemon's =import-token= control
+  request (=IssueSessionImportToken= over the fleet connection), and the
+  recorder's =recorded-native-sessions.jsonl= ledger.
 
 *** Verification
 - test_name: just test-rust-package-focused ah-cli --test session_import_upload
   file: Justfile
-  description: Against a test server: a first run uploads every synthetic session, a second uploads nothing, an appended transcript uploads only its new events, a mock-agent rollout and an AH-recorded session are excluded, a killed run resumes, and a Windows-style cwd round-trips
-  status: pending
+  description: Against a test server: a first run uploads every synthetic session, a second uploads nothing, an appended transcript uploads only its new events, a mock-agent rollout and an AH-recorded session are excluded, a killed run resumes, and a Windows-style cwd round-trips; also a rewritten file re-imports, the quiet rule, [import] exclude, the FSA7b in-place exception through the real recorder watcher, the stale-generation 409, --dry-run, the rate limit, and the import-token path over a real hub and enrolled executor; a tool output over the server's default 2 MiB body limit imports, round-trips and is searchable; a configured credential a multi-tenant server refuses with 403 switches the run once to the token of the enrollment connecting this host to that server, and the refusal stands without one
+  status: passing 2026-10-28, review (gpu-server-002, session-archive at 579ae6683bc plus the FSA6 changes and the review's fixes): 10 tests run, 10 passed, 0 skipped (the import-token e2e ran), the tenth being a_refused_configured_credential_falls_back_to_the_enrollments_token (a multi-tenant server refuses the stored ah login session with 403; with no enrollment of that server both sessions fail with the 403 and no token is asked for; with one, the run asks the enrollment daemon's control protocol for one token and both sessions upload, each recording equal to its conversion), the ninth being a_tool_output_over_the_default_body_limit_imports_and_is_searchable (one 3.4 MiB tool output frame uploaded alone, recording equal to the conversion, found by the session search by its first word and its last URL). Implementation round: 8 tests run, 8 passed: first run uploads every session (Claude Code, a Windows-cwd Claude Code session, Codex) with each recording equal to its conversion, a mock-agent rollout, a ledger-listed session, an [import] exclude path and a 60-second-fresh file left out, a second --all run with the server stopped uploads nothing, the fresh file uploaded once quiet; appended (only the new frames, past the ack) and rewritten (re-imported in full); killed after its first append (AH_SESSION_IMPORT_FAULT) then resumed past ack 256 with every event once; --dry-run registers and writes nothing, then reports nothing left; the rate limit's wall-time floor; a stale-generation 409 re-registers and completes; the real recorder watcher lists an installed resume and not an in-place one, and the import follows; the import-token path over a real hub and enrolled executor, keyed under the executor
+  falsifying_mutation: ignoring the per-file state (prior always None in process_job) failed a_dry_run_uploads_nothing_and_then_reports_nothing_left (would-upload 1 instead of 0); skipping both ledger checks failed a_first_run_uploads_every_session_and_a_second_uploads_nothing (created 4 instead of 3) and the_recorder_lists_installed_resumes_but_not_in_place_ones_and_the_import_follows (the installed resume uploaded); reverted, mod.rs byte-identical (sha256sum -c) (2026-10-28). Review: the append route's body limit put back to the 2 MiB default (2 * 1024 * 1024 in place of RECORDING_APPEND_MAX_BODY_BYTES in server.rs) failed a_tool_output_over_the_default_body_limit_imports_and_is_searchable (the upload refused with 413 Payload Too Large); the fallback's trigger changed from 403 to a status no server sends failed a_refused_configured_credential_falls_back_to_the_enrollments_token (the run failed with the 403); both reverted, server.rs and mod.rs byte-identical (sha256sum -c) (2026-10-28)
+
+- test_name: just test-rust-package-focused ah-cli --lib session_import_upload control_protocol session_file_audit server_access session_import
+  file: Justfile
+  description: The upload's units (token bucket arithmetic and its rate floor, the state journal's last-line-wins, torn lines, run lock, compaction and conversion markers, append batching, the 409 kinds, --since parsing, exclude patterns, the ledger agent names equal SessionFileAgent::as_str), the import-token verb's wire form and redacted Debug, and the audit's discovery with the new excluded_roots
+  status: passing 2026-10-28; 78 tests run, 78 passed
+- test_name: just test-rust-package-focused ah-agents --lib recorded_native_sessions recorder_ingest
+  file: Justfile
+  description: The ledger's round trip, torn line, owner-only mode and concurrent writers; the recorder watcher's tests with the ledger hook in place
+  status: passing 2026-10-28; 66 tests run, 66 passed
+- test_name: just test-rust-package-focused ah-config-types
+  file: Justfile
+  description: ImportConfig defaults, every key, refusals (unknown key, concurrency out of range, a non-array exclude)
+  status: passing 2026-10-28; 305 tests run, 305 passed (config-core 120/120 with the regenerated schema)
+
+Regressions run 2026-10-28 (all passing): ah-cli =session_import_fidelity= 15/15,
+=session_search_server= 9/9, =session_file_audit= 21/21, =session_migration_cli= 52/52,
+=cli_doc_flag_parity= 3/3, =cli_help_snapshots= 2/2; ah-rest-server =session_import_api=
+20/20, =recording_m3_contract= 13/13, =recording_append_m4= 3/3; ah-rest-client =--lib=
+24/24; ah-tui =session_metadata_tests= 12/12; =cargo clippy -D warnings --all-targets= on
+ah-cli, ah-agents, ah-rest-client, ah-config-types, config-core and ah-tui clean; after
+the clippy and format fixes the FSA6 suite was rerun (8/8), with =cli_doc_flag_parity= 3/3;
+=just lint-specs= exit 0 and =ah lint --check-tests= on this file clean. Review round,
+2026-10-28: ah-cli =fm1_recorder_fusion_e2e= 4/4; =native_resume_on_executor= 4/4 and
+=archived_resume_on_executor= 2/2 with =AH_TEST_REQUIRE_REAL_CLAUDE=1= and
+=AH_TEST_REQUIRE_REAL_CODEX=1= (the real =claude= and =codex=, synthetic tasks, none
+skipped); =cargo clippy -D warnings --all-targets= on ah-cli, ah-rest-server,
+ah-rest-client, ah-tui, config-core, ah-agents, ah-rest-api-contract and ah-config-types
+clean. The import's =throttle.rs= and =state.rs=, unmodified, compile with =cargo check=
+for =x86_64-pc-windows-msvc= and =x86_64-pc-windows-gnu= (windows-sys 0.60.2), so the
+=cfg(windows)= priority call is type-checked; it was not run on Windows.
+*** Implementation Details
+The command (=crates/ah-cli/src/session_import_upload/=):
+- =ah session import --upload= resolves the server (=--server=, else
+  =[import] server=, else the default enrollment's) and the credential: the
+  server's own (an =ah login= session or the =[servers.<name>]= API key, with
+  the device id), else a =session_import= token from the enrollment daemon
+  (=credentials.rs=). A =403= on the configured credential (a multi-tenant
+  server) switches the run, once, to an enrollment of the same server.
+- Discovery is the audit's (=session_file_audit::discovery::plan=, now
+  =pub(crate)=) with a new =PlanContext::excluded_roots=: the import passes
+  =$AH_HOME/agents= (the agent-home rule); the audit passes none. Jobs are
+  then filtered by =[import] exclude= (paths and globs), a canonical path in
+  an agent home, and the scope cut-off.
+- Scope: by default the sessions changed since the last run that completed
+  without an upload failure started, less two minutes; =--all= every session;
+  =--since= a date. A file named on the command line is imported alone.
+- Per session: the per-file state skips it without a request when its
+  fingerprint (length and mtime, plus the WAL for SQLite) is unchanged;
+  otherwise it is converted (=session_import::convert_planned_session=, which
+  covers every layout, including the reader-converted read-only sources), the
+  test-pollution filter runs on the covered records, and the ledger is
+  consulted (by path for a file of its own, by id for every session). Equal
+  covered bytes and hash skip the request too.
+- =engine.rs= registers and uploads (=upload_converted_session=): =verify= →
+  register with =native_prefix=; =created=/=reimport= upload every frame;
+  =append=/=unchanged= the frames past =acknowledged_seq=; then finalize at
+  the high-water mark, every request naming the generation. A stale
+  generation =409= re-registers from =verify=; a lost compare-and-set =409= is
+  retried; an older converter's =409= is final; eight registrations at most.
+  Appends carry at most 256 frames and 1 MiB.
+- State (=state.rs=): =$AH_HOME/session-import/<sha256(url)[..16]>/=, a
+  synced JSONL journal (last line per key wins, torn lines ignored,
+  compacted by a completed run), a =run.lock= refusing a concurrent writer,
+  and =converting/= markers: release builds abort on a converter panic, so a
+  session whose conversion an earlier run never finished is reported
+  =unconvertible= and skipped until it changes or =--all=. The registration's
+  stored values are recorded before the upload, so a killed run's next run is
+  answered =unchanged= and resumes past the ack.
+- Limits (=throttle.rs=): a token bucket shared by all sessions (one second's
+  capacity, debt allowed, so B bytes take at least (B - rate)/rate seconds),
+  =concurrency=, and =lower_process_priority= (Linux idle IO class + nice 10,
+  macOS =setiopolicy_np= throttle + nice 10, Windows
+  =PROCESS_MODE_BACKGROUND_BEGIN=).
+- =--dry-run= contacts no server and writes nothing (=ImportState::read_only=).
+- Report: =ah.session-import-upload.v1= (=--json=) or text; exit status
+  non-zero only when an upload failed.
+- Test seam: =AH_SESSION_IMPORT_FAULT=abort-after-appends:<n>= aborts the
+  process after n acknowledged appends (as =AH_SESSION_AUDIT_FAULT= does for
+  the audit), so the killed-run test is deterministic.
+
+Authentication pieces:
+- =ControlRequest::ImportToken= (wire =import-token=, optional =name=) and
+  =ControlResponse::ImportToken= (=enrollment=, =remote_server=, =token= with a
+  redacting =Debug=, =expires_in_secs=) in =enroll/control_protocol.rs=; the
+  daemon answers with =recording_credentials::request_session_import_token=
+  over the enrollment's live connection (three transport attempts, refusal
+  final). The client renews through the daemon on a 401
+  (=DaemonTokenRenewal=).
+- =ah-rest-client=: =import_session=, =imported_recording_append= and
+  =imported_recording_finalize= (the =X-AH-Recording-Generation= header).
+
+The ledger:
+- =ah_agents::recorded_native_sessions=: =RecordedNativeSessionsLedger::record=
+  appends one JSON line (agent as the import's name, native id, canonical
+  path, AH session id, time) in one write under an exclusive =fs2= lock, file
+  mode 0600; =RecordedNativeSessions::load= reads it (torn lines counted, not
+  listed).
+- The watcher (=recorder_ingest.rs=) lists each discovered file it pins and
+  the resumed transcript unless =resumed_in_place=
+  (=NativeSessionWatchPlan::listing_sessions_in=); the recorder
+  (=ah-tui/src/record.rs=) attaches the ledger under its =--session-id= and
+  takes the new hidden =--follow-native-session-in-place=, which
+  =run_launch_under_record= passes when =RecordLaunch::follow_in_place= (set by
+  the FSA7b native resume executor, not by the archived resume).
+
+Configuration: =ah_config_types::import::ImportConfig= (=upload=, =server=,
+=exclude=, =concurrency= 1–16 default 2, =max-upload-bytes-per-second= default
+4 MiB/s with 0 unlimited, =low-priority= default true), in =config-core='s
+schema and its mirror; =specs/config.schema.expected.json= regenerated.
+
+Covered bytes: =ConvertedSession= now carries =covered: CoveredBytes= (the
+bytes the registration hashes; =prefix_sha256_hex=). For the read-only
+sources converted from their readers' events the covered bytes are the
+frames' payloads as JSON Lines (a Cursor =state.vscdb= holds many
+conversations, so its file bytes would re-import every conversation on any
+change).
+
+Spec amendments (section: what it now says; why):
+- Fleet-Session-Archive.md Implementation Status: the FSA6 row is ✓.
+- §3 Native-file check: where the per-file state lives and how (journal, run
+  lock, fingerprint incl. WAL; OpenCode =storage/= not fingerprint-skippable;
+  the hash-equal skip; the stored values recorded before the upload). Why:
+  the spec only said "a cache"; resumability depends on the last point.
+- §3 Native-file check, read-only sources: their covered bytes are the
+  frames' payloads. Why: the spec defined covered bytes only for JSONL files
+  and store records.
+- §3 Authentication: the =import-token= response's wire shape and the
+  daemon's retry rule; server resolution order (=--server=, =[import]
+  server=, default enrollment); "configured credential" includes an =ah login=
+  session; the one-time =403= fallback to an enrollment of the same server;
+  the Milestones bullet now says built. Why: the spec named only "the
+  configured API key", which would make a hosted user's =ah login= session
+  fail every import with =403=, and gave no rule for which server.
+- §3 Exclusions: the agent-home rule also applies to a session file whose
+  canonical path lies in a home; the ledger path rule applies to files of
+  their own (a shared SQLite store is matched by id only), the agent name,
+  owner-only mode, written on every launch; the in-place launcher passes
+  =--follow-native-session-in-place=; the quiet rule counts a WAL write;
+  =[import] exclude= is paths or globs, never read. Why: implementation
+  decisions the spec left open; the store-path rule as written would exclude
+  every session of a shared store.
+- §3 new item "Bulk import": the run's steps, scope (=--all=, =--since=,
+  default cut-off), =--dry-run=, limits, the conversion markers, the report
+  and exit status, the fault-injection variable. Why: the spec named the
+  command but not its behaviour.
+- §6: the upload, not the audit, applies the "recorded by Agent Harbor"
+  rules; =--upload= is built. §7: the new anchors; the three "Not there"
+  items removed.
+- Configuration.md: new "=[import]= Section"; configuration-keys-inventory.md
+  new 4b-import. Why: the deliverable.
+- CLI/session.md: new "ah session import" section. Why: undocumented command.
+- Self-Hosted-Fleet.md (the =session_import= scope): obtained through the
+  daemon's =import-token= request. AHR-Event-Fusion.md (Native Session
+  Ownership Invariant item 4): the in-place flag and the ledger.
+  Federated-Session-Search.md status row: FSA6 ✓. Why: each names the new
+  surface.
+
+**** Review (2026-10-28)
+A strict review closed the three items the implementation left open and
+fixed four defects it found; the two judgement calls the manager accepted
+(the one-time =403= fallback to an enrollment token, the conversion
+markers) are stated in §3 "Authentication" and "Bulk import" as built (the
+second refined below).
+
+/Large frames (open item 2)./ The append route kept axum's default 2 MiB body
+limit, so one native record over about 2 MiB (a large tool output) was
+refused with =413= and the session reported =failed=, whatever the batching.
+The AHR format bounds a frame only by its =u32= length, and the chat-history
+store's 64 MiB (=MAX_UNCOMPRESSED_PAYLOAD_BYTES=) bounds index entries, not
+frames, so the route needed a bound of its own:
+- =RECORDING_APPEND_MAX_BODY_BYTES= (64 MiB, =ah-rest-api-contract=) on
+  =POST …/recording/append= (=server.rs=); the live uploader benefits too.
+- The converter bounds a frame's payload at =MAX_FRAME_PAYLOAD_BYTES=
+  (32 MiB, half the route's bound) at its one chokepoint
+  (=FrameBuilder::push_event=): a payload over it keeps its event, with its
+  longest strings cut at a character boundary and ending in a note, and
+  =ah_import.truncated= (=original_bytes=, =original_sha256=, =fields=); one
+  that sixteen cuts cannot fit becomes a marked raw record
+  (=oversized_payload=). A warning is reported. Nothing below 32 MiB in one
+  record changes, and no server can hold a frame over the old 2 MiB limit,
+  so =converter_version= stays 1.
+- The engine refuses (rather than sends) an append body over the route's
+  bound; it cannot occur after the converter's bound.
+- Tests: =a_tool_output_over_the_default_body_limit_imports_and_is_searchable=
+  (a 3.4 MiB synthetic Claude Code tool output: one frame over 3 MiB,
+  uploaded alone, recording equal to the conversion, the output byte for
+  byte, found by the session search by its first word and by the URL at its
+  very end; the test server now indexes uploads with a fixed index key), and
+  three unit tests in =session_import::frame_bound_tests= (a payload cut to
+  its bound keeps its event and marks the cut; one of many small values
+  becomes a marked raw record; a real 33 MiB Claude Code record converts to
+  bounded frames).
+
+/Real-ledger writes (open item 1)./ The real =~/.agent-harbor/= on this host
+holds no =recorded-native-sessions.jsonl=: no synthetic line was appended
+there. Three tests could have appended one: =fm1_recorder_fusion_e2e.rs='s
+=e2e_recorded_session_ahr_carries_fused_tool_events=,
+=e2e_passthrough_recorded_session_ahr_carries_fused_tool_events= (Codex,
+only =CODEX_HOME= isolated) and
+=e2e_local_claude_recording_excludes_ambient_same_workspace_session= (its
+=AH_HOME= went to the child through =--env= only, not to the recorder).
+They (and the fourth, whose watcher is off) now run the recorder with a
+temporary =AH_HOME=. Every other test that reaches the write (an audit of
+every =ah agent record= / direct-launcher / resume spawn) isolates
+=AH_HOME=, =_AH_TEST_HOME= or =HOME=. A guard keeps it so:
+=ledger_is_isolated_for_tests= (=recorded_native_sessions.rs=) — inside a
+cargo-nextest run (=NEXTEST=) the recorder writes the ledger only when
+=AH_HOME= or =_AH_TEST_HOME= names the root, like =ah-mux='s tmux socket
+guard; unit-tested.
+
+/Windows priority (open item 3)./ Type-checked as FSA4 did: a scratch crate
+including the real =throttle.rs= by path (unmodified), against
+=windows-sys= =0.60.2= (=Win32_System_Threading=, which =ah-cli='s
+=Cargo.toml= enables), passes =cargo clippy --all-targets -D warnings= for
+=x86_64-pc-windows-msvc= and =x86_64-pc-windows-gnu= (rust-overlay 1.94.1
+with the Windows std); a copy with a type error injected into the
+=SetPriorityClass= call fails there and not on Linux, so the =cfg(windows)=
+branch is compiled. Not run on Windows. The whole of =ah-cli= still cannot be
+cross-checked (the Windows build breaks FSA4 recorded).
+
+/Defects found and fixed./
+- Linux priority was per thread: =setpriority(PRIO_PROCESS, 0)= and
+  =ioprio_set(IOPRIO_WHO_PROCESS, 0)= set the calling thread only, and the
+  runtime's worker and blocking threads (where the conversion and IO run)
+  already existed, so the import ran at normal priority. Every thread
+  (=/proc/self/task=) is now lowered, twice over for threads started
+  meanwhile; =every_thread_of_the_process_is_lowered= checks a thread started
+  before and one after.
+- A run killed while it converted a session (Ctrl-C, reboot) left a marker
+  that made every later default run skip that session as =unconvertible=;
+  once such a run completed, the cut-off moved past it and it was never
+  imported without =--all=. A marker now counts the attempts on the file as
+  it is; one is retried, two are skipped.
+- A torn last journal line (a killed run) swallowed the next run's first
+  line; the next writing run now ends it first. The ledger likewise.
+- =specs/REST-Service/API.md= gained the append route's body bound and its
+  =413=.
+
+/Spec amendments (review)./
+- Fleet-Session-Archive.md §3 "Upload format": the route's 64 MiB bound and
+  the 32 MiB frame bound with the truncation rule and its marker, and why
+  =converter_version= stays 1. Why: a single large frame was refused.
+- §3 "Bulk import": a larger frame goes alone, which the bound admits; the
+  converter-dies rule retries once; Linux priority covers every thread.
+  Why: the defects above.
+- §3 "Native-file check": a torn journal line is ended by the next run.
+  §3 "Exclusions": the ledger's torn line and its test-run guard.
+  §7: the new anchors.
+- REST-Service/API.md =recording/append=: the 64 MiB body bound and =413=.
+
+*** Key Source Files
+- crates/ah-cli/src/session_import_upload/mod.rs - =ah session import --upload=: scope, exclusions, per-session flow, report
+- crates/ah-cli/src/session_import_upload/engine.rs - =upload_converted_session=: registration actions, uploads, generation 409s
+- crates/ah-cli/src/session_import_upload/state.rs - per-file state journal, run lock, conversion markers
+- crates/ah-cli/src/session_import_upload/credentials.rs - server and credential resolution, the daemon's import token
+- crates/ah-cli/src/session_import_upload/throttle.rs - rate limit and process priority
+- crates/ah-cli/src/session_import.rs - =CoveredBytes=, =convert_planned_session=, the frame bound (=MAX_FRAME_PAYLOAD_BYTES=, =bound_payload_to=)
+- crates/ah-rest-api-contract/src/recording.rs, crates/ah-rest-server/src/server.rs - =RECORDING_APPEND_MAX_BODY_BYTES= on the append route
+- crates/ah-cli/tests/fm1_recorder_fusion_e2e.rs - the recorder under a temporary =AH_HOME=
+- crates/ah-cli/src/session_cmd.rs - the =--upload= flags of =ah session import=
+- crates/ah-cli/src/session_file_audit/discovery.rs - =PlanContext::excluded_roots=
+- crates/ah-cli/src/enroll/control_protocol.rs - the =import-token= control request
+- crates/ah-cli/src/server/recording_credentials.rs - =request_session_import_token=
+- crates/ah-agents/src/recorded_native_sessions.rs - the ledger
+- crates/ah-agents/src/session_watchers/recorder_ingest.rs - =listing_sessions_in=, the ledger lines
+- crates/ah-tui/src/record.rs - =--follow-native-session-in-place=, =listing_recorded_native_sessions=
+- crates/ah-cli/src/session_resume_archived.rs, crates/ah-cli/src/server/native_resume_executor.rs - =RecordLaunch::follow_in_place=
+- crates/ah-rest-client/src/client.rs - =import_session=, =imported_recording_append= / =_finalize=
+- crates/ah-config-types/src/import.rs - =ImportConfig=
+- crates/ah-cli/tests/session_import_upload.rs - FSA6 verification
 
 ** FSA7: Resume an archived session on any executor
 :PROPERTIES:

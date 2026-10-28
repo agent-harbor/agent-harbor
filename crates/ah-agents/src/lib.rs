@@ -228,6 +228,10 @@ pub mod session_live_state;
 // (specs/Fleet-Session-Archive.md §6, §7)
 pub mod session_pollution;
 
+// The ledger of native sessions Agent Harbor recorded, which the import skips
+// (specs/Fleet-Session-Archive.md §3 "Exclusions", FSA6)
+pub mod recorded_native_sessions;
+
 // Whether a live process owns a native session, before it is resumed in place
 // (specs/Fleet-Session-Archive.md §5, FSA7b)
 pub mod native_session_owner;

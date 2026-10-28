@@ -1,7 +1,7 @@
 ---
 title: Fleet Session Archive — Importing Native Sessions into the Central Server
 status: Draft
-last_updated: 2026-10-27
+last_updated: 2026-10-28
 ---
 
 # Fleet Session Archive: Importing Native Sessions into the Central Server
@@ -44,7 +44,7 @@ so the body is in the session that opened the PR.
 | Faithful import: provenance metadata, sub-agents, original timestamps  | ✓      | FSA3                                                        |
 | Server: imported-session registration + recording upload               | ✓      | FSA4                                                        |
 | Server: full-content session index and `GET /api/v1/search/sessions`   | ✓      | FSA5; see §4                                                |
-| Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                              |
+| Bulk and incremental import from a host (`ah session import --upload`) | ✓      | FSA6; see §3 "Bulk import"                                  |
 | Resume an archived session on any executor (`resume-ahr`)              | ✓      | FSA7: this machine or an enrolled executor; see §5          |
 | Resume a native session in place on the executor that holds it         | ✓      | FSA7b: `--native <agent>:<id> --executor <e>`; see §5       |
 | Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                              |
@@ -340,7 +340,11 @@ for each session file:
       a pre-0.4x Gemini CLI session (one JSON document) are converted from the events their readers hand on, which include every
       record they do not convert as an `Unknown` event with its raw record
       (Native-Session-Migration.md R2); those are carried raw. Such a
-      conversion is not prefix-stable either.
+      conversion is not prefix-stable either. Its covered bytes are its
+      frames' payloads as JSON Lines: the conversion reads no record bytes
+      in order, and a store such as the Cursor IDE's `state.vscdb` holds
+      many conversations, so the file's bytes would change with every other
+      conversation's. A change re-imports the session in full.
   - The registration request carries `native_len` (u64, the length in bytes
     of the covered bytes now) and `native_sha256` (lowercase hex SHA-256 of
     them). When the client knows the length the server stored for this key
@@ -402,6 +406,27 @@ for each session file:
     modification time. A file whose length and modification time are
     unchanged is skipped without a request; the server's stored values are
     authoritative whenever the two disagree.
+    - It lives in `$AH_HOME/session-import/<server key>/` (the first 16 hex
+      digits of the SHA-256 of the server's base URL): a journal,
+      `state.jsonl`, with a line per change, appended and synced as each
+      happens, the last line of a key winning. A torn last line (a run
+      killed mid-write) is ignored, and the next writing run ends it with a
+      newline before it appends, so its own first line is kept. A run that
+      completed compacts it. A run lock (`run.lock`) refuses a second writing
+      run to the same server, so two imports never race their registrations.
+    - The fingerprint is the file's length and modification time, and for a
+      SQLite store also its write-ahead log's. It proves nothing for an
+      OpenCode `storage/` session, whose message and part files change beside
+      the session file: such a session is converted every time it is in
+      scope. After a conversion, covered bytes equal to the cached
+      `native_len` and `native_sha256` (same converter) are skipped without a
+      request too; this is what spares the sessions of a SQLite store that
+      changed elsewhere.
+    - The values the server stored at registration are written to the
+      state at once, before the upload, so a run killed during the upload
+      sends the right `native_prefix` next time, is answered `unchanged`, and
+      uploads the missing frames past `acknowledged_seq` instead of having the
+      session re-imported.
 
 - **Recording generation.** A re-import or an append supersedes an upload
   that may still be running: a client that registered before it (or that
@@ -446,6 +471,24 @@ for each session file:
   standard routes bind it:
   - Frame sequence numbers start at 1. The server drops every frame whose
     sequence is at or below `acknowledged_seq`, which starts at 0.
+  - The append route accepts a request body of up to 64 MiB
+    (`RECORDING_APPEND_MAX_BODY_BYTES`), not the server's 2 MiB default: the
+    AHR record format bounds a frame only by its `u32` length, and one native
+    record (a tool output of several MiB) is one frame. An import's frame
+    payload is at most 32 MiB (`MAX_FRAME_PAYLOAD_BYTES`), half the route's
+    bound, so a frame always fits in an append of its own. A payload over it
+    keeps its event: its longest string values (the tool output, the message,
+    the raw native line) are cut at a character boundary and end with a note
+    saying so, until it fits, and the extension object (`ah_import`, below)
+    gets the key `truncated` with the payload's `original_bytes`, its
+    `original_sha256` and the JSON pointers of the cut values (`fields`). A
+    payload that shortening sixteen strings does not bring under the bound
+    becomes a raw record (`native_type` `oversized_payload`, reason
+    `not_understood`) of its first 16 MiB less 4 KiB, marked the same way.
+    The conversion reports each cut as a warning. This is the only place the
+    import drops native bytes, and only past 32 MiB in one record. It changes
+    no frame a server can already hold (no append of a frame over the old
+    2 MiB limit ever succeeded), so `converter_version` stays 1.
   - The recording's `AgentEvent` payloads are `SessionEvent` JSON
     (`ah_rest_api_contract::SessionEvent`), the type every reader of
     `events.ahr` on the server decodes. A payload of another type is skipped
@@ -559,23 +602,32 @@ for each session file:
     the daemon holds (`FleetRecordingCredentials`), so the import asks the
     daemon over its control socket, which is owner-only (mode 0600):
     - a new `ControlRequest` variant, `ImportToken`, on the wire
-      `{"verb": "import-token", "name": <enrollment name, optional>}` (an
-      explicit serde rename); the default enrollment when the name is
-      absent;
-    - answered by a new `ControlResponse` variant carrying the token, its
-      `expires_in_secs` and the enrollment's `remote_server`, or by `Error`
-      when the enrollment is not connected or the server refused;
+      `{"verb": "import-token", "name": <optional>}` (an explicit serde
+      rename), where `name` is the enrollment, the default one when absent;
+    - answered by a new `ControlResponse` variant, `ImportToken`, on the
+      wire with `kind` `import-token` and the fields `enrollment`,
+      `remote_server`, `token` and `expires_in_secs`, or by `Error` when
+      there is no such enrollment, it is not connected, or the server
+      refused. The daemon asks over the enrollment's live connection,
+      trying a transport failure three times; a refusal is final. The token
+      is never printed (its `Debug` is redacted);
     - the client asks again when the server refuses an expired token, as
       the uploader does through `CredentialRenewal`.
-
-    The client uses the configured API key when it has one, and the
-    daemon's token otherwise.
-
-  - Milestones: FSA4 builds the server side, which is the scope and its
+  - The client uses the server's configured credential when it has one, as
+    every `--server` command resolves it (the session `ah login` stored for
+    it, else its `[servers.<name>]` API key), with the device id; otherwise
+    the daemon's token, of the enrollment whose `remote_server` is the
+    server's URL. With no server named (`--server`, `[import] server`), the
+    server is the default enrollment's, with its token. A multi-tenant
+    server refuses a user's credential with `403`; when the configured
+    credential is refused that way and an enrollment of the host connects
+    to the same server, the run continues with that enrollment's token.
+  - Milestones: FSA4 built the server side, which is the scope and its
     claims, `IssueSessionImportToken` in the gateway, and acceptance in
-    both modes. Its test mints tokens with `RecordingUploadTokens` directly.
-    FSA6 builds the control-socket request and its use by
-    `ah session import --upload`.
+    both modes; its test mints tokens with `RecordingUploadTokens` directly.
+    FSA6 built the control-socket request and its use by
+    `ah session import --upload`, tested over a real hub and enrolled
+    executor.
 
 - **Exclusions.**
   - Agent Harbor's own test sessions written into real stores (Codex
@@ -613,7 +665,8 @@ for each session file:
       (`$AH_HOME/agents/<agent>/`), and skips a store root whose canonical
       path lies under one. The recorder discovers the native session file
       there unless the launch names another home, so this covers most AH
-      recordings.
+      recordings. A session file whose canonical path lies under one (a
+      symbolic link into it) is left out too.
     - A launch that names a home inside a store that discovery scans (an
       explicit `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, child `HOME` and the
       like) leaves an AH-recorded session among the user's own. When the
@@ -623,7 +676,19 @@ for each session file:
       `native_session_id`, the canonical `native_path`, the AH
       `session_id` and `recorded_at`. Each line is written in one append,
       under an advisory lock. The import skips a session whose
-      `(agent, native_session_id)` or canonical path is listed there.
+      `(agent, native_session_id)` or canonical path is listed there. The
+      path rule applies to a session that is a file of its own; a shared
+      SQLite store (Goose, OpenCode) is listed by its database's path,
+      which holds the user's own sessions too, so its sessions are matched
+      by id only. `agent` is the import's agent name (`claude-code`,
+      `codex`, …; `ledger_agent_name`), and the file is owner-only on Unix.
+      The recorder writes the line when it pins a file, for every launch:
+      it cannot tell which stores an import will scan. A torn last line is
+      ignored, and the next writer starts its line on a new one. Inside a
+      `cargo nextest` run (`NEXTEST` set), the recorder writes the ledger
+      only when `AH_HOME` or `_AH_TEST_HOME` names the state root, so a test
+      that starts `ah agent record` without isolating it never appends to
+      the real user's ledger.
       A transcript followed for an in-place resume of a native session
       (§5, "Native session in place") is not listed: only the turns
       appended during the resume were recorded, and its earlier history
@@ -631,18 +696,87 @@ for each session file:
       launcher installed from an archived recording (§5, "Archived
       session on any executor") is listed, since all of it is on the server
       already. The launcher says which of the two it names when it passes
-      `--follow-native-session`.
+      `--follow-native-session`: an in-place resume also passes
+      `--follow-native-session-in-place`.
     - The recording itself cannot serve: `ah agent record` lowers the
       native session header, which holds the native session id, to no
       `SessionEvent` (`fusion_feed_from_session_file_event` in
       `crates/ah-tui/src/record.rs`), so the server does not know which
       native session a recording came from. A session that both rules miss is uploaded a
       second time as an imported session. That is a duplicate, never a loss.
-      FSA6 builds the ledger line in the recorder and both rules in the
+      FSA6 built the ledger line in the recorder and both rules in the
       import.
   - Files written to within the last 60 seconds; the next run picks them
-    up.
-  - Paths listed in `[import] exclude`.
+    up. For a SQLite store, a write to its write-ahead log counts.
+  - Paths listed in `[import] exclude` (Configuration.md): a path and
+    everything under it, or a glob pattern over the whole path. An excluded
+    file is never read.
+
+- **Bulk import** (`ah session import --upload`, FSA6).
+  - **Steps.** One run:
+    1. resolves the server and its credential (Authentication above);
+    2. discovers the native stores as the audit does (§6; Federated-Session-Search.md §4),
+       applying the exclusions above that need no conversion: the quiet
+       period, Agent Harbor's agent homes, `[import] exclude`, and a file the
+       ledger lists by path;
+    3. skips without a request a session whose per-file state says the server
+       holds it as it is now (Native-file check above);
+    4. converts every other session, and leaves out Agent Harbor's own test
+       sessions (judged from the covered records and the working directory the
+       conversion or the store row found) and sessions the ledger lists by id;
+    5. registers it and follows the action: `verify` registers again with
+       `native_prefix`; `created` and `reimport` upload every frame; `append`
+       and `unchanged` upload the frames past `acknowledged_seq` (for
+       `unchanged`, the rest of an upload a killed run left). It then
+       finalizes at the server's high-water mark. Appends carry at most 256
+       frames and 1 MiB of frames each; a larger frame goes alone, which the
+       append route's 64 MiB bound always admits (Upload format above). A `409` naming
+       another recording generation stops the upload, and the session is
+       registered again from the start, without a prefix, so that the server's
+       stored values decide; a `409` of a lost compare-and-set is registered
+       again too; an older converter's `409` is final. At most eight
+       registrations per session.
+  - **Scope.** By default, the sessions whose file changed since the last
+    run that completed without an upload failure started, less two
+    minutes (the quiet period and clock slack); every session when there
+    was no such run. `--all` takes every session; `--since <date>` those
+    changed at or after the date. A session file named on the command line
+    is imported alone, whatever its time. `--agents` limits the formats.
+  - **`--dry-run`** contacts no server and writes nothing: it reports each
+    session in scope as `would-upload` (`new` or `changed`) or `unchanged`
+    by the per-file state, after the same exclusions. After a complete run
+    it therefore reports nothing left to import.
+  - **Limits.** `[import]` (Configuration.md) sets the sessions converted
+    and uploaded at once (`concurrency`, default 2), the upload rate shared
+    by all of them (`max-upload-bytes-per-second`, default 4 MiB/s, as a
+    token bucket holding one second's worth), and whether the process runs
+    at a low IO and CPU priority (`low-priority`, default on: Linux's idle
+    IO class and nice 10, macOS's throttled disk IO policy and nice 10,
+    Windows' background processing mode). On Linux both are per thread, so
+    every thread of the process is set (`/proc/self/task`), and threads
+    started later inherit them. `[import] upload = false` turns uploading off
+    on the host.
+  - **A converter that dies.** Release builds abort on a panic. A marker
+    names each session while it is converted (`converting/` in the state
+    directory), with the file's fingerprint and how many conversions of the
+    file as it is now have started, and is removed when the conversion
+    returns. A run can also die of a kill or a reboot while it converts a
+    session that converts fine, so a marker left once is retried; a session
+    whose conversion two runs started and never finished is reported
+    `unconvertible` and skipped until its file changes, or `--all` retries
+    it, so one bad session cannot end every later run (it ends two).
+  - **Report.** Per session: the action (`created`, `appended`,
+    `reimported`, `resumed`, `unchanged`, `would-upload`, `excluded` with
+    its reason, `unconvertible`, `failed`), the server's session, the frames
+    and bytes sent and the high-water mark before them; and counts per
+    action, exclusion and left-out reason (JSON schema
+    `ah.session-import-upload.v1`). The exit status is non-zero when an
+    upload failed; a session the converter refuses does not fail the run,
+    and is not retried before its file changes or `--all`.
+  - **Fault injection.** `AH_SESSION_IMPORT_FAULT=abort-after-appends:<n>`
+    aborts the process once `n` appends were acknowledged, as a `SIGKILL`
+    would end it, so a test kills a run at a deterministic point. Inert
+    unless set.
 
 ## 4. Index
 
@@ -1299,8 +1433,8 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     legacy LMDB store, one session per thread; a draft conversation, a CLI
     `store.db` without a message, a Copilot Chat session with no request, and
     a Zed thread or text thread without a message are `empty`. The
-    audit does not yet apply the "recorded by Agent Harbor" rules, which
-    FSA6 builds with the upload.
+    audit does not apply the "recorded by Agent Harbor" rules; the upload
+    does (§3 "Bulk import").
   - **Store files that are no sessions** (Federated-Session-Search.md §4)
     are never read as sessions and never counted as failures. Each is
     counted with the files left out, under the reason
@@ -1331,11 +1465,10 @@ type=assistant`), plus its key paths down to two levels; tool payloads
     `read:transcript-missing`. A summary that cannot be read is the failure
     `read:summary-unreadable`, because it cannot say which of the two the
     session is.
-- `ah session import <file> [--agent <a>] [--output <ahr>]` exists today and
-  converts one native file to a local AHR file
-  (`import_native_session_file_to_ahr`). `--upload` (FSA6) extends that
-  command; the file argument becomes optional when it discovers the stores
-  itself.
+- `ah session import <file> [--agent <a>] [--output <ahr>]` converts one
+  native file to a local AHR file (`import_native_session_file_to_ahr`).
+  `--upload` (FSA6) extends that command (§3 "Bulk import"); the file
+  argument is optional with it, which then discovers the stores itself.
 - Each failure is reduced to its essence and recreated as a minimal,
   anonymized synthetic test before it is fixed.
 
@@ -1422,8 +1555,15 @@ names what does not exist yet and the milestone that builds it.
   `session_import_route`, `issue_session_import_token` and the imported
   half of `authorize_recording_upload` in `recording_upload_auth.rs`;
   `ControlMessage::IssueSessionImportToken` in `control_messages.rs`; the
-  gateway's `issue_session_import_token` in `access_point.rs`. _Not there:_
-  the `import-token` control request (FSA6).
+  gateway's `issue_session_import_token` in `access_point.rs`. The
+  `import-token` control request (FSA6): `ControlRequest::ImportToken` and
+  `ControlResponse::ImportToken` in `control_protocol.rs`, answered with
+  `request_session_import_token` in
+  `crates/ah-cli/src/server/recording_credentials.rs`; the import's side in
+  `crates/ah-cli/src/session_import_upload/credentials.rs`
+  (`EnrollmentDaemon`, `resolve_target`, `DaemonTokenRenewal`), with
+  `RestClient::import_session`, `imported_recording_append` and
+  `imported_recording_finalize` in `crates/ah-rest-client`.
 - **Conversion (§3, §6).** The import pipeline is
   `crates/ah-cli/src/session_import.rs` (FSA3): `convert_native_session`
   returns a `ConvertedSession` (frames, `ImportProvenance`, `ImportStats`,
@@ -1477,9 +1617,30 @@ names what does not exist yet and the milestone that builds it.
   transcript are recognized in
   `crates/ah-agents/src/session_watchers/store_layout.rs` (FSA2 round D);
   the pollution filter is `crates/ah-agents/src/session_pollution.rs` (FSA1).
-  _Not there:_ `[import]` configuration and the
-  `recorded-native-sessions.jsonl` ledger, written by the recorder
-  (`crates/ah-tui/src/record.rs`, `recorder_ingest`) (FSA6).
+  The ledger (FSA6): `crates/ah-agents/src/recorded_native_sessions.rs`
+  (`RecordedNativeSessionsLedger`, `RecordedNativeSessions`,
+  `ledger_agent_name`), written by the watcher
+  (`NativeSessionWatchPlan::listing_sessions_in` in `recorder_ingest.rs`)
+  of the recorder (`listing_recorded_native_sessions` and
+  `--follow-native-session-in-place` in `crates/ah-tui/src/record.rs`;
+  `RecordLaunch::follow_in_place` in `session_resume_archived.rs`). The
+  agent-home rule is `PlanContext::excluded_roots` in `discovery.rs`.
+- **Bulk import (§3, FSA6).** `crates/ah-cli/src/session_import_upload/`:
+  the run, scope, exclusions and report in `mod.rs` (`run_upload`,
+  `UploadArgs`, `UploadReport`); registration and upload of one session in
+  `engine.rs` (`upload_converted_session`, `UploadHooks`); the per-file
+  state, run lock and conversion markers in `state.rs` (`ImportState`);
+  the rate limit and process priority in `throttle.rs` (`TokenBucket`,
+  `lower_process_priority`); the conversion entry point
+  `convert_planned_session`, the covered bytes (`CoveredBytes`) and the
+  frame bound (`MAX_FRAME_PAYLOAD_BYTES`, `bound_payload_to`) in
+  `session_import.rs`; the append route's bound,
+  `RECORDING_APPEND_MAX_BODY_BYTES`, in `crates/ah-rest-api-contract/src/recording.rs`,
+  applied to the route in `crates/ah-rest-server/src/server.rs`. The ledger's
+  test-run guard is `ledger_is_isolated_for_tests` in
+  `recorded_native_sessions.rs`. `[import]` is
+  `ah_config_types::import::ImportConfig`.
+  Verified by `crates/ah-cli/tests/session_import_upload.rs`.
 - **Index (§4).** `EncryptedChatHistoryStore` and
   `MAX_UNCOMPRESSED_PAYLOAD_BYTES` in
   `crates/ah-local-db/src/chat_history.rs`; the session index's storage,

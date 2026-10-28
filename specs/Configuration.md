@@ -1173,6 +1173,45 @@ key-storage = "os-store"   # default; or "file"
 Typed as `ah_config_types::history::HistoryConfig`. The daemon reads it at
 startup and the `ah chat-history` commands on each run.
 
+### `[import]` Section
+
+How `ah session import --upload` imports this host's native agent sessions
+into a central server
+([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+"Bulk import").
+
+```toml
+[import]
+upload = true                          # default; false: this host uploads nothing
+server = "hub"                         # a [servers.<name>] name or an http(s) URL
+exclude = ["~/scratch", "~/.claude/projects/*-private-*/**"]
+concurrency = 2                        # default; 1 to 16
+max-upload-bytes-per-second = 4194304  # default (4 MiB/s); 0 is unlimited
+low-priority = true                    # default
+```
+
+- `upload`: `false` makes `ah session import --upload` upload nothing and
+  say so (exit status 0), so a periodic import installed fleet-wide can be
+  turned off on one host. `--dry-run` still reports.
+- `server`: the server to import into, as `--server` takes it; `--server`
+  overrides it. Default: the server of this host's default enrollment.
+- `exclude`: native session paths never imported. An entry without `*`, `?`
+  or `[` is a path, and excludes it and everything under it; any other entry
+  is a glob pattern matched against the whole path (`**` crosses
+  directories). A leading `~/` is the home directory. Excluded files are
+  never read.
+- `concurrency`: sessions converted and uploaded at once.
+- `max-upload-bytes-per-second`: the rate limit, shared by every session of
+  the run, over the bytes of the recording frames sent; one second's worth
+  may go at once.
+- `low-priority`: run the import at the idle IO scheduling class and nice 10
+  on Linux, throttled disk IO and nice 10 on macOS, and the background
+  processing mode on Windows, so it does not starve the agents running on
+  the host.
+
+Typed as `ah_config_types::import::ImportConfig`; `ah session import` reads
+it on each run.
+
 ### `[screen-activity]` Section
 
 What the screen capture building blocks never capture

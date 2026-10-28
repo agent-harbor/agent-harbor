@@ -289,7 +289,9 @@ executor's native agent sessions as recorded sessions
 (no fields); it names no session and carries the SVID's `owner_user_id`. Single-user
 and multi-tenant servers accept it on `POST /api/v1/sessions/import` and on
 the recording routes of the sessions that executor imported, and nowhere
-else.
+else. `ah session import --upload`, which runs as the user, obtains it from
+the enrollment daemon over its control socket (`{"verb": "import-token"}`),
+which asks over the enrollment's live connection.
 
 So the credential can append to and finalize the recordings of sessions
 placed on that executor and nothing else, it lives at most an hour, and no

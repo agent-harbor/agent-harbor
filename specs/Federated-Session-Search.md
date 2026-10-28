@@ -17,20 +17,20 @@ All native search hits delivered—whether originating from the local workstatio
 
 ## Implementation Status
 
-| Component                                                 | Status | Notes                                                                                            |
-| --------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------ |
-| Native Format Watchers & Parsers (`ah-agents`)            | ✓      | Watchers exist for Claude Code, Codex, OpenCode, Gemini, Goose, Grok, Qwen, Copilot, AntiGravity |
-| Native Session File CLI (`ah session-file`)               | ✓      | Inspect, list, convert, `ah session migrate` ([spec](Native-Session-Migration.md))               |
-| Local Node Native Session Scanner                         | ☐      | Planned (Ripgrep/metadata indexer over local `~/.claude`, `~/.codex`, etc.)                      |
-| Server-to-Executor Fan-out RPC                            | ☐      | Planned (`SearchNativeSessionsRequest` over executor QUIC/gRPC)                                  |
-| Executor Native Session Scanner                           | ☐      | Planned (Reuses local scanner across enrolled fleet executors)                                   |
-| Search Hit Classification (`session_kind`)                | ✓      | FSA5: `SessionSearchHit` (`ah-rest-api-contract`); the server returns `agent_harbor` hits        |
-| On-the-Fly AHR / `SessionEvent` Streaming                 | ☐      | Planned (Local or executor streams converted timeline events on demand)                          |
-| Snapshotless Forking with Disclaimers                     | ☐      | Planned (CLI prompt banner and TUI/WebUI warning modal)                                          |
-| Unified CLI (`ah search --sessions`, `ah session search`) | ☐      | `ah search --sessions` asks one server (FSA5); fan-out, merge and `ah session search` planned    |
-| Federated TUI & WebUI Search Integration                  | ☐      | Planned (Federated result feed with origin and native badges)                                    |
-| Import of native sessions as recorded sessions            | ☐      | FSA3–FSA5 ✓ (indexed, searchable); bulk upload FSA6 planned ([spec](Fleet-Session-Archive.md))   |
-| Native resume in place on an executor (§7.1)              | ✓      | FSA7b: `ah session resume --native <agent>:<id> --executor <e>` (Claude Code, Codex)             |
+| Component                                                 | Status | Notes                                                                                                                           |
+| --------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| Native Format Watchers & Parsers (`ah-agents`)            | ✓      | Watchers exist for Claude Code, Codex, OpenCode, Gemini, Goose, Grok, Qwen, Copilot, AntiGravity                                |
+| Native Session File CLI (`ah session-file`)               | ✓      | Inspect, list, convert, `ah session migrate` ([spec](Native-Session-Migration.md))                                              |
+| Local Node Native Session Scanner                         | ☐      | Planned (Ripgrep/metadata indexer over local `~/.claude`, `~/.codex`, etc.)                                                     |
+| Server-to-Executor Fan-out RPC                            | ☐      | Planned (`SearchNativeSessionsRequest` over executor QUIC/gRPC)                                                                 |
+| Executor Native Session Scanner                           | ☐      | Planned (Reuses local scanner across enrolled fleet executors)                                                                  |
+| Search Hit Classification (`session_kind`)                | ✓      | FSA5: `SessionSearchHit` (`ah-rest-api-contract`); the server returns `agent_harbor` hits                                       |
+| On-the-Fly AHR / `SessionEvent` Streaming                 | ☐      | Planned (Local or executor streams converted timeline events on demand)                                                         |
+| Snapshotless Forking with Disclaimers                     | ☐      | Planned (CLI prompt banner and TUI/WebUI warning modal)                                                                         |
+| Unified CLI (`ah search --sessions`, `ah session search`) | ☐      | `ah search --sessions` asks one server (FSA5); fan-out, merge and `ah session search` planned                                   |
+| Federated TUI & WebUI Search Integration                  | ☐      | Planned (Federated result feed with origin and native badges)                                                                   |
+| Import of native sessions as recorded sessions            | ☐      | FSA3–FSA6 ✓ (indexed, searchable, `ah session import --upload`); fleet backfill FSA8 planned ([spec](Fleet-Session-Archive.md)) |
+| Native resume in place on an executor (§7.1)              | ✓      | FSA7b: `ah session resume --native <agent>:<id> --executor <e>` (Claude Code, Codex)                                            |
 
 ---
 

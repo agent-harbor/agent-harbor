@@ -156,6 +156,27 @@ pub const SESSION_INFO_RECORD: &str = "session_info";
 /// `record` of the extension object of a native record carried raw.
 pub const NATIVE_RECORD: &str = "native";
 
+/// The largest frame payload a conversion writes: 32 MiB
+/// (`specs/Fleet-Session-Archive.md` §3 "Upload format").
+///
+/// One native record makes one frame of about its own size, and the AHR
+/// format bounds a frame only by its `u32` length, so without a bound a
+/// single huge record (a tool output of hundreds of MiB) could not be
+/// uploaded at all: the recording append route accepts at most
+/// [`ah_rest_api_contract::RECORDING_APPEND_MAX_BODY_BYTES`] (64 MiB), twice
+/// this bound. A payload over it is cut down by [`bound_frame_payload`], and
+/// says so in its extension object ([`TRUNCATED_FIELD`]).
+pub const MAX_FRAME_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+
+/// The key, in the extension object, that marks a payload cut down to
+/// [`MAX_FRAME_PAYLOAD_BYTES`]: `{"original_bytes", "original_sha256",
+/// "fields"}` (the payload's length and SHA-256 before the cut, and the JSON
+/// pointers of the string values that were shortened).
+pub const TRUNCATED_FIELD: &str = "truncated";
+
+/// The text that ends a string value [`bound_frame_payload`] shortened.
+const TRUNCATION_NOTE: &str = "\n[ah session import: the rest of this value was cut: the record exceeded the 32 MiB frame bound]";
+
 /// The reasoning marker of a `Thought` that is thinking text, as the live
 /// recorder writes it (`fusion_feed_from_session_file_event` in
 /// `crates/ah-tui/src/record.rs`).
@@ -311,6 +332,61 @@ pub struct ConvertedSession {
     /// Problems that did not stop the conversion (an unreadable AntiGravity
     /// database, say).
     pub warnings: Vec<String>,
+    /// The bytes the session was converted from, whose length and SHA-256
+    /// the registration carries (`specs/Fleet-Session-Archive.md` §3
+    /// "Native-file check").
+    pub covered: CoveredBytes,
+}
+
+/// The _covered bytes_ of a converted session (`specs/Fleet-Session-Archive.md`
+/// §3 "Native-file check"): a JSONL session file up to and including its last
+/// newline ([`ConversionMode::Lines`]); a store session's records as JSON Lines
+/// ([`ConversionMode::StoreRecords`]); and for a session converted from its
+/// reader's events ([`ConversionMode::Watcher`]), which has no record bytes the
+/// conversion reads in order, its frames' payloads as JSON Lines. The last two
+/// are not prefix-stable, so only their equality matters: a change re-imports
+/// the session in full.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CoveredBytes(Vec<u8>);
+
+impl CoveredBytes {
+    /// The bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Their length (`native_len`).
+    pub fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Lowercase hex SHA-256 of all of them (`native_sha256`).
+    pub fn sha256_hex(&self) -> String {
+        sha256_hex(&self.0)
+    }
+
+    /// Lowercase hex SHA-256 of the first `len` of them, or of all of them
+    /// when there are fewer (`native_prefix.sha256`).
+    pub fn prefix_sha256_hex(&self, len: u64) -> String {
+        let end = usize::try_from(len).map_or(self.0.len(), |len| len.min(self.0.len()));
+        sha256_hex(&self.0[..end])
+    }
+}
+
+impl std::fmt::Debug for CoveredBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CoveredBytes({} bytes)", self.0.len())
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    hex::encode(Sha256::digest(bytes))
 }
 
 /// Convert the native session file at `path` without writing anything.
@@ -372,6 +448,41 @@ pub(crate) fn convert_native_read(
     )
 }
 
+/// Convert the session `store_session_id` of the store at `path` (or the
+/// session file at `path` when `None`) without writing anything, whatever
+/// its layout: what `ah session import --upload` converts for each session
+/// discovery plans (`crate::session_file_audit` discovery, as the audit
+/// plans them).
+///
+/// Refuses what [`convert_native_session`] refuses.
+pub async fn convert_planned_session(
+    agent: SessionFileAgent,
+    path: &Path,
+    store_session_id: Option<&str>,
+    origin_host: String,
+) -> Result<ConvertedSession> {
+    if source_layout(agent, path) == SourceLayout::Watcher {
+        let session = read_native_session(
+            path,
+            NativeReadOptions {
+                source_agent: Some(agent),
+                sqlite_session_id: store_session_id,
+                ..NativeReadOptions::default()
+            },
+        )
+        .await?;
+        let converted = convert_watcher_read(&session, origin_host);
+        return require_conversation_events(converted, agent, path);
+    }
+    let path = path.to_path_buf();
+    let store_session_id = store_session_id.map(str::to_string);
+    tokio::task::spawn_blocking(move || {
+        convert_source(agent, &path, store_session_id.as_deref(), origin_host)
+    })
+    .await
+    .context("the conversion task failed")?
+}
+
 /// Convert the session at `path` (in a SQLite store, the session
 /// `store_session_id`, else the store's most recently updated one).
 fn convert_source(
@@ -403,11 +514,13 @@ fn convert_file_lines(
     origin_host: String,
 ) -> Result<ConvertedSession> {
     scan_jsonl_input(path, agent, &[])?;
-    let bytes = std::fs::read(path)
+    let mut bytes = std::fs::read(path)
         .with_context(|| format!("failed to read session file {}", path.display()))?;
     let (header, format, warnings) = line_header(agent, format, path, origin_host);
     let mut converted = convert_lines(&header, format, &bytes);
     converted.warnings.extend(warnings);
+    bytes.truncate(usize::try_from(converted.stats.covered_bytes).unwrap_or(bytes.len()));
+    converted.covered = CoveredBytes(bytes);
     Ok(converted)
 }
 
@@ -647,6 +760,9 @@ struct FrameBuilder {
     /// Tool names by call ID, so a result names its call's tool.
     tool_names: HashMap<String, String>,
     header_pending: Option<Map<String, Value>>,
+    /// Problems the conversion went on past (a frame cut down to
+    /// [`MAX_FRAME_PAYLOAD_BYTES`]).
+    warnings: Vec<String>,
 }
 
 impl FrameBuilder {
@@ -682,6 +798,7 @@ impl FrameBuilder {
             last_record_at: None,
             tool_names: HashMap::new(),
             header_pending: Some(extension),
+            warnings: Vec::new(),
         }
     }
 
@@ -787,10 +904,32 @@ impl FrameBuilder {
     ) {
         let payload = session_event_payload(event, extension);
         let seq = u32::try_from(self.frames.len() + 1).unwrap_or(u32::MAX);
+        let mut kind_tag = session_event_kind_tag(event);
+        let payload = if payload.len() <= MAX_FRAME_PAYLOAD_BYTES {
+            payload
+        } else {
+            self.warnings.push(format!(
+                "frame {seq} was {} bytes, over the {MAX_FRAME_PAYLOAD_BYTES}-byte frame bound: \
+                 cut down, and marked `{IMPORT_EXTENSION_FIELD}.{TRUNCATED_FIELD}`",
+                payload.len()
+            ));
+            match bound_payload_to(&payload, MAX_FRAME_PAYLOAD_BYTES) {
+                Some(bounded) => bounded,
+                None => {
+                    // Not cut down by shortening its strings (a payload of
+                    // many small values): carried as a raw record of its own
+                    // first bytes instead.
+                    let (fallback, bounded) =
+                        oversized_payload_record(&payload, timestamp, MAX_FRAME_PAYLOAD_BYTES);
+                    kind_tag = session_event_kind_tag(&fallback);
+                    bounded
+                }
+            }
+        };
         self.frames.push(ImportFrame {
             seq,
             timestamp_ns: timestamp_ns(timestamp),
-            kind_tag: session_event_kind_tag(event),
+            kind_tag,
             payload,
         });
     }
@@ -905,7 +1044,8 @@ impl FrameBuilder {
             prefix_stable,
             frames: self.frames,
             stats: self.stats,
-            warnings: Vec::new(),
+            warnings: self.warnings,
+            covered: CoveredBytes::default(),
         }
     }
 }
@@ -918,6 +1058,131 @@ fn session_event_payload(event: &SessionEvent, extension: Option<Map<String, Val
     }
     // Serializing a `Value` cannot fail: its map keys are strings.
     serde_json::to_vec(&value).unwrap_or_default()
+}
+
+/// The most string values [`bound_payload_to`] shortens before it gives up
+/// on a payload (each round shortens the longest one).
+const MAX_TRUNCATION_ROUNDS: usize = 16;
+
+/// `payload` (a `SessionEvent` JSON object) cut down to at most `limit` bytes,
+/// keeping its event: the longest string values are shortened, at a character
+/// boundary, and end with [`TRUNCATION_NOTE`], until the payload fits; the
+/// extension object then records the cut ([`TRUNCATED_FIELD`]). A tool output,
+/// message or raw record of any size so becomes a frame of the same event
+/// with the start of its text. `None` when shortening
+/// [`MAX_TRUNCATION_ROUNDS`] strings does not make it fit (or it is not a
+/// JSON object); [`oversized_payload_record`] then carries it.
+fn bound_payload_to(payload: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut value: Value = serde_json::from_slice(payload).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let original_sha256 = sha256_hex(payload);
+    let mut fields: Vec<String> = Vec::new();
+    for _ in 0..=MAX_TRUNCATION_ROUNDS {
+        if !fields.is_empty() {
+            let marker = json!({
+                "original_bytes": payload.len(),
+                "original_sha256": original_sha256,
+                "fields": fields,
+            });
+            let object = value.as_object_mut()?;
+            let extension = object
+                .entry(IMPORT_EXTENSION_FIELD)
+                .or_insert_with(|| Value::Object(Map::new()));
+            extension.as_object_mut()?.insert(TRUNCATED_FIELD.into(), marker);
+            let bytes = serde_json::to_vec(&value).ok()?;
+            if bytes.len() <= limit {
+                return Some(bytes);
+            }
+        }
+        if fields.len() == MAX_TRUNCATION_ROUNDS {
+            break;
+        }
+        let size = serde_json::to_vec(&value).ok()?.len();
+        let (pointer, longest) = longest_string(&value, "")?;
+        // Cutting `n` bytes of a string shortens its JSON by at least `n`
+        // (escapes only lengthen it); the marker's growth is covered by the
+        // next round.
+        let excess = size.saturating_sub(limit) + TRUNCATION_NOTE.len() + 256;
+        let text = value.pointer_mut(&pointer)?;
+        let Value::String(text) = text else {
+            return None;
+        };
+        if longest == 0 {
+            return None;
+        }
+        let mut keep = text.len().saturating_sub(excess);
+        while !text.is_char_boundary(keep) {
+            keep -= 1;
+        }
+        text.truncate(keep);
+        text.push_str(TRUNCATION_NOTE);
+        if !fields.contains(&pointer) {
+            fields.push(pointer);
+        }
+    }
+    None
+}
+
+/// The JSON pointer and length of the longest string value in `value` (the
+/// import's own extension object excluded), if any.
+fn longest_string(value: &Value, pointer: &str) -> Option<(String, usize)> {
+    match value {
+        Value::String(text) => Some((pointer.to_string(), text.len())),
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| longest_string(item, &format!("{pointer}/{index}")))
+            .max_by_key(|(_, len)| *len),
+        Value::Object(map) => map
+            .iter()
+            .filter(|(key, _)| !(pointer.is_empty() && key.as_str() == IMPORT_EXTENSION_FIELD))
+            .filter_map(|(key, item)| {
+                let escaped = key.replace('~', "~0").replace('/', "~1");
+                longest_string(item, &format!("{pointer}/{escaped}"))
+            })
+            .max_by_key(|(_, len)| *len),
+        _ => None,
+    }
+}
+
+/// A payload [`bound_payload_to`] could not cut down, as a raw record: a
+/// `debug` `Log` event whose message is the payload's first bytes (at most
+/// half of `limit`, less 4 KiB, at a character boundary: JSON escaping at most
+/// doubles them, and the 4 KiB hold the rest), with the extension object of a
+/// raw record (`"native_type": "oversized_payload"`, `"reason":
+/// "not_understood"`) and [`TRUNCATED_FIELD`].
+fn oversized_payload_record(
+    payload: &[u8],
+    timestamp: Option<DateTime<Utc>>,
+    limit: usize,
+) -> (SessionEvent, Vec<u8>) {
+    let text = String::from_utf8_lossy(payload);
+    let mut keep = (limit / 2).saturating_sub(4096).min(text.len());
+    while !text.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    let event = SessionEvent::log(
+        SessionLogLevel::Debug,
+        format!("{}{TRUNCATION_NOTE}", &text[..keep]),
+        None,
+        timestamp_ms(timestamp),
+    );
+    let mut extension = Map::new();
+    extension.insert("record".into(), json!(NATIVE_RECORD));
+    extension.insert("native_type".into(), json!("oversized_payload"));
+    extension.insert("reason".into(), json!(RawRecordReason::NotUnderstood));
+    extension.insert(
+        TRUNCATED_FIELD.into(),
+        json!({
+            "original_bytes": payload.len(),
+            "original_sha256": sha256_hex(payload),
+            "fields": ["/message"],
+        }),
+    );
+    let bytes = session_event_payload(&event, Some(extension));
+    (event, bytes)
 }
 
 fn timestamp_ms(timestamp: Option<DateTime<Utc>>) -> u64 {
@@ -1228,6 +1493,12 @@ fn convert_store(
     builder.stats.covered_bytes = offset;
     let mut converted = builder.finish(&header, ConversionMode::StoreRecords, false);
     converted.warnings = warnings;
+    let mut covered = Vec::with_capacity(usize::try_from(offset).unwrap_or_default());
+    for record in &records {
+        covered.extend_from_slice(record.as_bytes());
+        covered.push(b'\n');
+    }
+    converted.covered = CoveredBytes(covered);
     Ok(converted)
 }
 
@@ -1888,6 +2159,12 @@ fn convert_watcher_read(session: &NativeSessionRead, origin_host: String) -> Con
     }
     let mut converted = builder.finish(&header, ConversionMode::Watcher, false);
     converted.warnings.extend(session.identity.warnings.clone());
+    let mut covered = Vec::new();
+    for frame in &converted.frames {
+        covered.extend_from_slice(&frame.payload);
+        covered.push(b'\n');
+    }
+    converted.covered = CoveredBytes(covered);
     converted
 }
 
@@ -1975,5 +2252,126 @@ mod tests {
             Some("main")
         );
         assert!(current.take_changes(&observed).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod frame_bound_tests {
+    //! The frame bound ([`MAX_FRAME_PAYLOAD_BYTES`],
+    //! `specs/Fleet-Session-Archive.md` §3 "Upload format").
+    use super::*;
+
+    fn tool_result_payload(output: &str) -> Vec<u8> {
+        let event = SessionEvent::tool_result(
+            "Bash".to_string(),
+            output.to_string(),
+            "toolu_1".to_string(),
+            SessionToolStatus::Completed,
+            1_000,
+        );
+        session_event_payload(&event, None)
+    }
+
+    #[test]
+    fn an_oversized_payload_keeps_its_event_and_the_start_of_its_text() {
+        let output = format!("BEGIN-{}-END", "é".repeat(5_000));
+        let payload = tool_result_payload(&output);
+        let limit = 4_096;
+        let bounded = bound_payload_to(&payload, limit).expect("bounded");
+        assert!(bounded.len() <= limit, "{} > {limit}", bounded.len());
+        let event: SessionEvent = serde_json::from_slice(&bounded).expect("a SessionEvent");
+        let SessionEvent::ToolResult(result) = event else {
+            panic!("still the tool result");
+        };
+        let text = String::from_utf8(result.tool_output).expect("cut at a char boundary");
+        assert!(text.starts_with("BEGIN-é"), "{text:.40}");
+        assert!(text.ends_with(TRUNCATION_NOTE));
+        assert_eq!(result.tool_execution_id, b"toolu_1");
+        let raw: Value = serde_json::from_slice(&bounded).expect("JSON");
+        let marker = &raw[IMPORT_EXTENSION_FIELD][TRUNCATED_FIELD];
+        assert_eq!(marker["original_bytes"], payload.len());
+        assert_eq!(marker["original_sha256"], sha256_hex(&payload));
+        assert_eq!(
+            marker["fields"].as_array().map(Vec::len),
+            Some(1),
+            "{marker}"
+        );
+        // A payload within the bound is not touched by the builder.
+        assert!(bound_payload_to(&tool_result_payload("short"), limit).is_some());
+    }
+
+    #[test]
+    fn a_payload_of_many_small_values_becomes_a_marked_raw_record() {
+        let many: Vec<String> = (0..2_000).map(|n| format!("v{n:05}")).collect();
+        let event = SessionEvent::tool_use(
+            "Bash".to_string(),
+            serde_json::to_string(&many).expect("json"),
+            "toolu_2".to_string(),
+            SessionToolStatus::Started,
+            1_000,
+        );
+        let mut extension = Map::new();
+        extension.insert("values".into(), json!(many));
+        let payload = session_event_payload(&event, Some(extension));
+        let limit = 8_192;
+        // The tool's arguments are one long string: shortened. The extension's
+        // many values are never touched, so the payload cannot fit.
+        assert!(bound_payload_to(&payload, limit).is_none());
+        let (fallback, bytes) = oversized_payload_record(&payload, None, limit);
+        assert!(bytes.len() <= limit, "{} > {limit}", bytes.len());
+        assert!(matches!(fallback, SessionEvent::Log(_)));
+        let raw: Value = serde_json::from_slice(&bytes).expect("JSON");
+        assert_eq!(raw[IMPORT_EXTENSION_FIELD]["record"], NATIVE_RECORD);
+        assert_eq!(
+            raw[IMPORT_EXTENSION_FIELD][TRUNCATED_FIELD]["original_bytes"],
+            payload.len()
+        );
+        let message = raw["message"].as_str().expect("message");
+        assert!(message.starts_with(&String::from_utf8_lossy(&payload[..64]).into_owned()));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_record_over_the_frame_bound_converts_to_bounded_frames() {
+        // A Claude Code tool result of 33 MiB: one native record whose frame
+        // would exceed the bound.
+        let output = format!("{}https://example.invalid/fsa6-tail", "y".repeat(33 << 20));
+        let line = json!({
+            "type": "user", "uuid": "u1", "sessionId": "s1", "cwd": "/home/dev/fsa6",
+            "timestamp": "2026-10-02T08:00:00.000Z",
+            "message": {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_9", "content": output}
+            ]}
+        })
+        .to_string();
+        let converted = convert_lines(
+            &ImportHeader {
+                agent: SessionFileAgent::ClaudeCode,
+                native_path: PathBuf::from("/home/dev/.claude/projects/p/s1.jsonl"),
+                origin_host: "fsa6-host".into(),
+                path_session_id: Some("s1".into()),
+                known: SessionFields::default(),
+                start_timestamp: None,
+            },
+            RecordFormat::ClaudeCode { sub_agent: false },
+            format!("{line}\n").as_bytes(),
+        );
+        assert!(
+            converted
+                .frames
+                .iter()
+                .all(|frame| frame.payload.len() <= MAX_FRAME_PAYLOAD_BYTES),
+            "every frame is within the bound"
+        );
+        let cut: Vec<&ImportFrame> = converted
+            .frames
+            .iter()
+            .filter(|frame| frame.payload.len() > MAX_FRAME_PAYLOAD_BYTES / 2)
+            .collect();
+        assert_eq!(cut.len(), 1, "the tool result alone was large");
+        let event: SessionEvent = serde_json::from_slice(&cut[0].payload).expect("event");
+        assert!(matches!(event, SessionEvent::ToolResult(_)), "{event:?}");
+        assert_eq!(cut[0].kind_tag, session_event_kind_tag(&event));
+        assert_eq!(converted.warnings.len(), 1, "{:?}", converted.warnings);
     }
 }

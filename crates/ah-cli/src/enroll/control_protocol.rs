@@ -36,9 +36,24 @@ const MAX_FRAME_LEN: u32 = 1 << 20; // 1 MiB; M9 payloads are tiny.
 pub enum ControlRequest {
     Reload,
     Status,
-    Pause { name: String },
-    Resume { name: String },
+    Pause {
+        name: String,
+    },
+    Resume {
+        name: String,
+    },
     Shutdown,
+    /// Ask for a recording-upload token with the `session_import` scope, for
+    /// `ah session import --upload` (Fleet-Session-Archive.md §3
+    /// "Authentication"). The daemon obtains it over the enrollment's fleet
+    /// connection (`IssueSessionImportToken`); `name` is the enrollment, the
+    /// default one when absent. Wire form:
+    /// `{"verb": "import-token", "name": <optional>}`.
+    #[serde(rename = "import-token")]
+    ImportToken {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +71,29 @@ pub enum ControlResponse {
     Error {
         message: String,
     },
+    /// The answer to [`ControlRequest::ImportToken`]: the token (presented as
+    /// `Authorization: AhRecordingToken <token>`), its lifetime, and the
+    /// enrollment's `remote_server`, the server the token is valid on. Wire
+    /// form: `{"kind": "import-token", ...}`.
+    #[serde(rename = "import-token")]
+    ImportToken {
+        enrollment: String,
+        remote_server: String,
+        token: ImportTokenSecret,
+        expires_in_secs: u64,
+    },
+}
+
+/// A token on the control socket: serialized as the plain string, and never
+/// printed by `Debug` (an unexpected response is reported with `{:?}`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ImportTokenSecret(pub String);
+
+impl std::fmt::Debug for ImportTokenSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,10 +285,53 @@ async fn handle_connection(
             shutdown.notify_waiters();
             ControlResponse::Ok
         }
+        ControlRequest::ImportToken { name } => import_token(&state, name.as_deref()).await,
     };
 
     write_frame(&mut stream, &response).await?;
     Ok(())
+}
+
+/// Answer [`ControlRequest::ImportToken`]: the enrollment `name` (else the
+/// default one) asks its hub for a `session_import` token over its live
+/// connection. `Error` when there is no such enrollment, it is not connected,
+/// or the hub refused.
+async fn import_token(state: &DaemonState, name: Option<&str>) -> ControlResponse {
+    let name = match name {
+        Some(name) => name.to_string(),
+        None => match state.pool.current_default().await {
+            Some(name) => name,
+            None => {
+                return ControlResponse::Error {
+                    message: "no default enrollment; name one".to_string(),
+                };
+            }
+        },
+    };
+    let handle = state.pool.list().await.into_iter().find(|(entry, _)| *entry == name);
+    let Some((_, handle)) = handle else {
+        return ControlResponse::Error {
+            message: format!("enrollment '{name}' not found"),
+        };
+    };
+    match crate::server::recording_credentials::request_session_import_token(&handle.live).await {
+        Ok(issued) => {
+            info!(
+                component = "ah-enrollment-daemon",
+                enrollment = %name,
+                "issued a session-import token to a local client"
+            );
+            ControlResponse::ImportToken {
+                enrollment: name,
+                remote_server: handle.entry.remote_server.clone(),
+                token: ImportTokenSecret(issued.token),
+                expires_in_secs: issued.expires_in_secs,
+            }
+        }
+        Err(message) => ControlResponse::Error {
+            message: format!("enrollment '{name}': {message}"),
+        },
+    }
 }
 
 /// Client-side single round-trip. Connects, sends the request, reads
@@ -288,4 +369,42 @@ async fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut BoxedIpcStream)
     stream.read_exact(&mut payload).await.context("read frame payload")?;
     let parsed = serde_json::from_slice(&payload).context("parse control frame")?;
     Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_import_token_verb_has_its_spec_wire_form() {
+        let named = serde_json::to_value(ControlRequest::ImportToken {
+            name: Some("hub".to_string()),
+        })
+        .unwrap();
+        assert_eq!(
+            named,
+            serde_json::json!({"verb": "import-token", "name": "hub"})
+        );
+        let default = serde_json::to_value(ControlRequest::ImportToken { name: None }).unwrap();
+        assert_eq!(default, serde_json::json!({"verb": "import-token"}));
+        let parsed: ControlRequest =
+            serde_json::from_value(serde_json::json!({"verb": "import-token"})).unwrap();
+        assert!(matches!(parsed, ControlRequest::ImportToken { name: None }));
+
+        let answer = serde_json::to_value(ControlResponse::ImportToken {
+            enrollment: "hub".to_string(),
+            remote_server: "http://127.0.0.1:1".to_string(),
+            token: ImportTokenSecret("t0ken".to_string()),
+            expires_in_secs: 3600,
+        })
+        .unwrap();
+        assert_eq!(answer["kind"], "import-token");
+        assert_eq!(answer["token"], "t0ken");
+        assert_eq!(answer["expires_in_secs"], 3600);
+        let parsed: ControlResponse = serde_json::from_value(answer).unwrap();
+        assert!(
+            !format!("{parsed:?}").contains("t0ken"),
+            "Debug redacts the token"
+        );
+    }
 }

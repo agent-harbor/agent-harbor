@@ -1927,6 +1927,8 @@ them identically:
   { "acknowledgedSeq": 4287 }
   ```
 
+  The body may be up to 64 MiB (`RECORDING_APPEND_MAX_BODY_BYTES`), above the server's 2 MiB default for other routes: one frame is one record, and the AHR format bounds a frame only by its `u32` length, so a single large record (an imported tool output of several MiB) must fit in an append of its own. A larger body is `413 Payload Too Large`. Clients batch ordinary frames into much smaller appends; the import bounds its frames at 32 MiB ([Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Upload format").
+
   Response `400 Bad Request` for malformed frames (truncated length prefix, mismatched record bytes, frame-count mismatch). Response `415 Unsupported Media Type` if the body's content type is neither `application/vnd.ah.ahr-frames` nor `application/json`. Response `501 Not Implemented` when the server has no AHR event writer configured for this deployment (e.g., a stateless gateway).
 
 - `POST /api/v1/sessions/{id}/recording/finalize`

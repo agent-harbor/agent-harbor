@@ -119,6 +119,14 @@ pub struct SchemaRoot {
     #[serde(default)]
     pub history: Option<ah_config_types::history::HistoryConfig>,
 
+    /// Importing this host's native agent sessions into a central server
+    /// (`[import]`: `upload`, `server`, `exclude`, `concurrency`,
+    /// `max-upload-bytes-per-second`, `low-priority`). See
+    /// `specs/Fleet-Session-Archive.md` §3 and `specs/Configuration.md`
+    /// § "`[import]` Section".
+    #[serde(default)]
+    pub import: Option<ah_config_types::import::ImportConfig>,
+
     /// `[data-sources.<kind>[:<partition>]]`: a sensitive data source's policy
     /// for agents (`agent-access`, `allowed-providers`, `allowed-accounts`) and
     /// human UIs (`human-access`, `masking`, `read-budget`), and a directory

@@ -2151,7 +2151,7 @@ impl RestClient {
         body: &RecordingAppendRequest,
     ) -> RestClientResult<RecordingAppendResponse> {
         let url = format!("/api/v1/sessions/{}/recording/append", session_id);
-        match self.recording_append_binary(&url, body).await {
+        match self.recording_append_binary(&url, body, None).await {
             Err(RestClientError::ServerError { status, .. })
                 if status == StatusCode::UNSUPPORTED_MEDIA_TYPE =>
             {
@@ -2169,6 +2169,57 @@ impl RestClient {
     ) -> RestClientResult<RecordingFinalizeResponse> {
         let url = format!("/api/v1/sessions/{}/recording/finalize", session_id);
         self.post(&url, body).await
+    }
+
+    /// Register an agent-native session converted on this host as an
+    /// imported session (`POST /api/v1/sessions/import`,
+    /// Fleet-Session-Archive.md §3 "Registration").
+    pub async fn import_session(
+        &self,
+        body: &SessionImportRequest,
+    ) -> RestClientResult<SessionImportResponse> {
+        self.post("/api/v1/sessions/import", body).await
+    }
+
+    /// [`Self::recording_append`] for an imported session: the request names
+    /// the recording generation of the registration it uploads for
+    /// ([`RECORDING_GENERATION_HEADER`]), which the server requires for an
+    /// imported session and refuses with `409` when a later registration
+    /// superseded it (Fleet-Session-Archive.md §3 "Recording generation").
+    /// Sent in the binary frame encoding only; the server that has the import
+    /// route has it.
+    pub async fn imported_recording_append(
+        &self,
+        session_id: &str,
+        body: &RecordingAppendRequest,
+        recording_generation: u64,
+    ) -> RestClientResult<RecordingAppendResponse> {
+        let url = format!("/api/v1/sessions/{}/recording/append", session_id);
+        self.recording_append_binary(&url, body, Some(recording_generation)).await
+    }
+
+    /// [`Self::recording_finalize`] for an imported session, naming its
+    /// recording generation (see [`Self::imported_recording_append`]).
+    pub async fn imported_recording_finalize(
+        &self,
+        session_id: &str,
+        body: &RecordingFinalizeRequest,
+        recording_generation: u64,
+    ) -> RestClientResult<RecordingFinalizeResponse> {
+        let url = self.base_url.join(&format!(
+            "/api/v1/sessions/{}/recording/finalize",
+            session_id
+        ))?;
+        let request = self
+            .http_client
+            .post(url)
+            .header(
+                RECORDING_GENERATION_HEADER,
+                recording_generation.to_string(),
+            )
+            .json(body);
+        let response = self.send_authenticated(request).await?;
+        self.handle_response(response).await
     }
 
     /// Get session info (fleet and endpoints)
@@ -2711,6 +2762,7 @@ impl RestClient {
         &self,
         path: &str,
         body: &RecordingAppendRequest,
+        recording_generation: Option<u64>,
     ) -> RestClientResult<RecordingAppendResponse> {
         let url = if path.starts_with("http") {
             path.to_string()
@@ -2726,6 +2778,9 @@ impl RestClient {
             .body(body.frames.clone());
         if let Some(frame_count) = count_length_prefixed_frames(&body.frames) {
             request = request.header(HEADER_FRAME_COUNT, frame_count.to_string());
+        }
+        if let Some(generation) = recording_generation {
+            request = request.header(RECORDING_GENERATION_HEADER, generation.to_string());
         }
         // The uploader's credential is renewed the same way as every other
         // request's: once, then the server's answer stands.

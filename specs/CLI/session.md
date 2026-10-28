@@ -947,6 +947,55 @@ BEHAVIOR:
 - Shows snapshot metadata including size, creation time, and usability for branching
 - Provides detailed information for snapshot management and cleanup
 
+### ah session import
+
+```text
+ah session import <SESSION_FILE> [--agent <AGENT>] [--output <AHR>] [--json]
+ah session import --upload [<SESSION_FILE>] [--agent <AGENT>] [--server <NAME|URL>]
+                  [--all | --since <DATE>] [--agents <AGENT,...>] [--dry-run] [--json]
+```
+
+DESCRIPTION
+Without `--upload`, converts one native session file to a local AHR file
+(Fleet-Session-Archive.md §3, "Upload format"), with its Claude Code
+sub-agents beside it.
+
+With `--upload`, imports this host's native sessions into a central server as
+imported sessions (Fleet-Session-Archive.md §3, "Bulk import"): it discovers
+the stores as `ah session-file audit` does, converts each session the server
+lacks, registers it (`POST /api/v1/sessions/import`) and uploads the frames
+past the server's acknowledged sequence. Per-file state under
+`$AH_HOME/session-import/` makes a re-run upload only grown or rewritten
+sessions, and a killed run resumes. Left out: files written within the last
+60 seconds, Agent Harbor's own agent homes, `[import] exclude`, Agent
+Harbor's own test sessions, and sessions the recorder listed as recorded by
+Agent Harbor. A `SESSION_FILE` given with `--upload` is imported alone.
+
+```text
+OPTIONS
+  --upload               Upload to a central server what it lacks
+  --server <NAME|URL>    The server (default: [import] server, else the
+                         default enrollment's server); its API key or ah
+                         login session authenticates, else the enrollment
+                         daemon's session-import token
+  --all                  Every session, not only those changed since the
+                         last completed run
+  --since <DATE>         Only sessions changed at or after DATE (RFC 3339,
+                         or YYYY-MM-DD for midnight UTC)
+  --agents <AGENT,...>   Only these formats (default: all)
+  --dry-run              Report what would be uploaded; contact no server
+                         and write nothing
+  --json                 (global) The report as JSON
+                         (schema ah.session-import-upload.v1)
+```
+
+The report counts sessions per action (`created`, `appended`, `reimported`,
+`resumed`, `unchanged`, `would-upload`, `excluded`, `unconvertible`,
+`failed`), exclusions per reason and files left out per reason. The exit
+status is non-zero when a session failed to upload; a session the converter
+refuses does not fail the run. Bandwidth, concurrency and IO priority are
+the `[import]` section's (Configuration.md).
+
 ### ah session-file
 
 ```text

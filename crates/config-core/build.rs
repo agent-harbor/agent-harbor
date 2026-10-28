@@ -465,6 +465,29 @@ mod schema {
         File,
     }
 
+    /// Minimal import section for schema generation
+    /// (mirrors `ah_config_types::import::ImportConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct Import {
+        /// Whether this host uploads its native sessions with `ah session
+        /// import --upload` (default true; false uploads nothing).
+        pub upload: Option<bool>,
+        /// The server to import into: a [servers.<name>] name or an http(s)
+        /// URL (default: the default enrollment's server).
+        pub server: Option<String>,
+        /// Native session paths never imported: a path (and everything under
+        /// it) or a glob pattern; a leading ~/ is the home directory.
+        pub exclude: Option<Vec<String>>,
+        /// Sessions converted and uploaded at once, 1 to 16 (default 2).
+        pub concurrency: Option<u32>,
+        /// Upload rate limit in bytes per second (default 4194304; 0 is
+        /// unlimited).
+        pub max_upload_bytes_per_second: Option<u64>,
+        /// Run at the idle IO priority and a lowered CPU priority (default true).
+        pub low_priority: Option<bool>,
+    }
+
     /// Minimal history section for schema generation
     /// (mirrors `ah_config_types::history::HistoryConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -816,6 +839,7 @@ mod schema {
         #[serde(rename = "inbound-email")]
         pub inbound_email: Option<InboundEmail>,
         pub history: Option<History>,
+        pub import: Option<Import>,
         #[serde(rename = "data-sources")]
         pub data_sources: Option<std::collections::BTreeMap<String, DataSourceAccess>>,
         #[serde(rename = "history-accounts")]

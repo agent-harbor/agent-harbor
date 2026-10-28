@@ -851,6 +851,35 @@ fn prepare_native_session_lease(
     }
 }
 
+/// Have the watcher of `plan` list each native session file it pins in the
+/// ledger `ah session import --upload` skips
+/// (`$AH_HOME/recorded-native-sessions.jsonl`,
+/// `specs/Fleet-Session-Archive.md` §3 "Exclusions"), under this recording's
+/// session id; a transcript followed for an in-place resume is not listed
+/// (`--follow-native-session-in-place`). Without a home directory, or in a
+/// test run whose `AH_HOME` is not isolated
+/// (`recorded_native_sessions::ledger_is_isolated_for_tests`), there is no
+/// ledger, and the recording goes on without one (a later import may upload
+/// the session a second time: a duplicate, never a loss).
+fn listing_recorded_native_sessions(
+    plan: ah_agents::NativeSessionWatchPlan,
+    args: &RecordArgs,
+) -> ah_agents::NativeSessionWatchPlan {
+    match ah_agents::recorded_native_sessions::RecordedNativeSessionsLedger::for_session(
+        args.session_id.clone().unwrap_or_default(),
+    ) {
+        Some(ledger) => plan.listing_sessions_in(ledger, args.follow_native_session_in_place),
+        None => {
+            tracing::warn!(
+                "no ledger of recorded native sessions (no home directory, or a test run \
+                 without an isolated AH_HOME); a later `ah session import --upload` may upload \
+                 this session a second time"
+            );
+            plan
+        }
+    }
+}
+
 /// Lower one watcher-parsed [`SessionFileEvent`] into the durable contract
 /// [`SessionEvent`] the recorder persists as a `RecAgentEvent` payload, plus the
 /// fusion routing metadata (`event_kind_tag`, correlation `tool_use_id`, and
@@ -1417,6 +1446,7 @@ mod session_metadata_tests {
             agent_software: None,
             agent_model: None,
             follow_native_session: None,
+            follow_native_session_in_place: false,
             process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
@@ -4104,6 +4134,20 @@ pub struct RecordArgs {
     )]
     pub follow_native_session: Option<PathBuf>,
 
+    /// The `--follow-native-session` transcript is a native session resumed
+    /// in place (`ah session resume --native`), not one installed from an
+    /// archived recording. Its history before the resume is not in this
+    /// recording, so the transcript is not listed in the ledger of recorded
+    /// native sessions that `ah session import --upload` skips
+    /// (`specs/Fleet-Session-Archive.md` §3 "Exclusions"). Hidden: plumbing
+    /// between a launcher and the recorder.
+    #[arg(
+        long = "follow-native-session-in-place",
+        hide = true,
+        requires = "follow_native_session"
+    )]
+    pub follow_native_session_in_place: bool,
+
     /// How a stalled command is delivered to the agent: `auto` (the agent's
     /// capability record decides), `monitor` (on the session's notification
     /// queue, with backoff reminders) or `auto_background`. Overrides
@@ -6780,7 +6824,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             &watcher_env,
             &expected_native_session_workspace(args.repo.as_deref())?,
             args.follow_native_session.as_deref(),
-        )?,
+        )?
+        .map(|plan| listing_recorded_native_sessions(plan, &args)),
         None => None,
     };
     // M10: the session's live Anti-Halting Monitor. This path has no
@@ -8591,7 +8636,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 &session_watcher_env,
                 &expected_native_session_workspace(args.repo.as_deref())?,
                 args.follow_native_session.as_deref(),
-            )?,
+            )?
+            .map(|plan| listing_recorded_native_sessions(plan, &args)),
             None => None,
         };
 

@@ -878,6 +878,65 @@
         "null"
       ]
     },
+    "import": {
+      "additionalProperties": false,
+      "description": "Minimal import section for schema generation (mirrors `ah_config_types::import::ImportConfig`).",
+      "properties": {
+        "concurrency": {
+          "description": "Sessions converted and uploaded at once, 1 to 16 (default 2).",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "exclude": {
+          "description": "Native session paths never imported: a path (and everything under it) or a glob pattern; a leading ~/ is the home directory.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "low-priority": {
+          "description": "Run at the idle IO priority and a lowered CPU priority (default true).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "max-upload-bytes-per-second": {
+          "description": "Upload rate limit in bytes per second (default 4194304; 0 is unlimited).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "server": {
+          "description": "The server to import into: a [servers.<name>] name or an http(s) URL (default: the default enrollment's server).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "upload": {
+          "description": "Whether this host uploads its native sessions with `ah session import --upload` (default true; false uploads nothing).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    },
     "inbound-email": {
       "additionalProperties": false,
       "description": "Minimal inbound-email section for schema generation (mirrors `ah_config_types::inbound_email::InboundEmailConfig`).",

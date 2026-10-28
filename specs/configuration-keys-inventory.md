@@ -185,6 +185,23 @@ the layer that holds an invalid level.
 
 **Subsystem Config Type**: `InboxConfig`
 
+### 4b-import. Session Import Configuration (ah-config-types, ah-cli crates)
+
+**Primary Crates**: `ah-config-types`, `ah-cli`
+
+Configuration keys (under the `[import]` section), read by `ah session import --upload`:
+
+- `import.upload` (bool, default `true`) - `false`: this host uploads nothing.
+- `import.server` (string) - The server to import into (`[servers.<name>]` name or URL).
+  - **CLI**: `--server` overrides it. **Default**: the default enrollment's server.
+- `import.exclude` (array of strings) - Native session paths (and what is under them) or glob patterns never imported; `~/` is the home directory.
+- `import.concurrency` (integer 1-16, default 2) - Sessions converted and uploaded at once.
+- `import.max-upload-bytes-per-second` (integer, default 4194304; 0 unlimited) - The upload rate limit.
+- `import.low-priority` (bool, default `true`) - Idle IO class and lowered CPU priority.
+- **Sources**: Configuration.md ("`[import]` Section"), Fleet-Session-Archive.md (§3 "Bulk import")
+
+**Subsystem Config Type**: `ImportConfig`
+
 ### 4c. Extensions Configuration (ah-config-types, ah-cli, ah-extensions crates)
 
 **Primary Crates**: `ah-config-types`, `ah-cli`, `ah-extensions`
