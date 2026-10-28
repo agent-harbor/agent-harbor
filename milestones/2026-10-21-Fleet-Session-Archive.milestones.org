@@ -5635,7 +5635,7 @@ the archived resume).
 
 ** FSA8: Fleet backfill and periodic import
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA2 FSA2m FSA2w FSA5 FSA6
 :complexity: medium
 :END:
