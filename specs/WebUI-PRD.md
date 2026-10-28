@@ -1,5 +1,7 @@
 ## WebUI — Product Requirements and UI Specification
 
+<!-- cspell:words underutilization -->
+
 ### Product Summary
 
 The WebUI provides a browser-based experience for creating, monitoring, and managing agent coding sessions backed by the agent-harbor REST Service. It targets:
@@ -1707,19 +1709,37 @@ command is shown only if it has exactly the `ah credentials enroll --request <id
 > § WebUI dashboard. Implemented by the `AccountLimitsDashboard` component over
 > the framework-free view model
 > [account-limits-vm.ts](../webui/shared/src/viewmodel/account-limits-vm.ts)
-> (Account-Limits-Dashboard AL5, AL11b). Nav label: **Account limits**.
+> (Account-Limits-Dashboard AL5, AL11b, AL28). Nav label: **Account limits**.
 
-One card per account of the credential registry, with every usage-limit window
-the account's provider enforces and the account's credential expiry. It is not
-a tab of the Credentials page, and it is unrelated to `/portal/usage` (Agent
-Harbor's own billing usage).
+A dense table with one row per account of the credential registry, and behind
+each row a detail with every usage-limit window the account's provider enforces
+and the account's credential expiry. It is not a tab of the Credentials page,
+and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
 
-- **Order and filters.** Accounts are grouped by limit provider and listed by
-  account id. A **Soonest available** toggle lists every account flat in the
-  four-group availability order (available now and fresh, lowest peak usage
-  first; available now but stale; available at a known time, earliest first;
-  unknown). Filters by provider and by state (available, limited, signed out,
-  stale).
+- **Order and filters (AL28).** A **Sort** control orders the accounts. The
+  default is **5h underutilization**: the accounts whose rolling 5-hour limit
+  is used most slowly compared with linear pacing first, then the accounts with
+  no 5-hour reading, then the depleted ones
+  ([Account-Limits-Dashboard.md § Pacing and the underutilization score](Account-Limits-Dashboard.md#pacing-and-the-underutilization-score)).
+  The other orders are nearest reset, alphabetical, account age (oldest first),
+  soonest available (the four-group availability order: available now and
+  fresh, lowest peak usage first; available now but stale; available at a
+  known time, earliest first; unknown) and by provider, the only order that
+  groups the accounts, one table per limit provider. The "Account", "5h limit"
+  and "Resets in" column headers select their orders too. The choice is kept
+  in the browser (`localStorage`). Filters by provider and by state
+  (available, limited, signed out, stale).
+- **Dense table (AL28).** One compact row per account
+  ([Account-Limits-Dashboard.md § WebUI dashboard](Account-Limits-Dashboard.md#webui-dashboard),
+  "Dense table"): the account with its agent, provider and plan; a 5-hour and
+  a weekly bar, each with the percentage and an ideal-burn marker at the
+  elapsed share of the window (green under it, amber over it, red and full
+  when depleted); the compact times to the resets; the bankable resets (a
+  greyed dash for a provider without them, a plain dash for a count not
+  observed yet); and the freshness, age and source of the newest reading, or
+  "Refreshing…" while a refresh runs. The least important columns collapse
+  first on narrow screens. The account's name opens its **row detail**, one at
+  a time (`aria-expanded`, Enter or Space), which holds everything below.
 - **Meters.** One per window (5-hour, weekly, scoped windows such as
   `Weekly · opus`, …): label, percent bar (`role="meter"`), used/limit when the
   provider gives counts, and a reset countdown that ticks every second against
@@ -1745,7 +1765,7 @@ Harbor's own billing usage).
   yet".
 - **States.** "No limit source" for a provider that exposes no limits (a state,
   not an error); "No limit observed yet" for an account nothing has observed.
-- **Refresh (AL11b).** Each card with a limit source has a **Refresh** button
+- **Refresh (AL11b).** Each row detail with a limit source has a **Refresh** button
   (`POST /api/v1/account-limits/{account_id}/refresh`) and the toolbar a
   **Refresh all** (`POST /api/v1/account-limits/refresh`); both send
   `X-AH-Requested-With: webui`, which the daemon requires before it accepts the
@@ -1775,7 +1795,7 @@ Harbor's own billing usage).
   limits" naming `ah webui --open`, never an empty list. The Electron app's GUI
   window sends its `AhUiToken` to `/api/v1/account-limits*`
   (`electron-app/src/main/daemon-ui-token.ts`).
-- **Never a secret.** The cards render only the view model's whitelist
+- **Never a secret.** The rows render only the view model's whitelist
   projection (`toAccountCardModel`), so a token, cookie or seed field on a
   response cannot reach the DOM.
 
