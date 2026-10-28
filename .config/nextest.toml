@@ -1170,9 +1170,10 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # creations, one FUSE create per file. That set-up, not the creation being
 # measured, is what the wall clock pays for: 66-84s run alone on a host at
 # load ~100, and 135s under nextest at load ~140 (2026-10-27), past the
-# default 60s kill. The assertion itself is relative (the 20 000-file
-# creation against the 20-file one, plus exact metadata row counts), so the
-# host's speed does not decide pass or fail; only this budget did. 60s x 5 =
+# default 60s kill. The assertion itself is relative (the fastest creation
+# at 2 000 and 20 000 files against the fastest at 20, plus exact metadata row
+# counts), so the host's speed does not decide pass or fail; only this budget
+# did. The 2 000-file point adds about a tenth to the set-up. 60s x 5 =
 # 300s gives ~2x headroom over the slowest observed run and still kills a
 # wedged mount well before the suite stalls.
 filter = 'package(=agentharborfs-e2e-tests) & test(=interpose_persistence::interpose_persistent_store_snapshot_and_branch_creation_is_o1)'
