@@ -1221,6 +1221,7 @@ impl DetachedChildSettlement {
             outcome,
             failure,
             conclusion,
+            conclusion_truncated,
             background_terminated,
         } = settle_detached_run(result, self.run_dir.as_deref(), self.final_message);
         publish_terminal_state(
@@ -1234,6 +1235,7 @@ impl DetachedChildSettlement {
                 failure: failure.as_deref(),
                 run_dir: self.run_dir.as_deref(),
                 conclusion: conclusion.as_deref(),
+                conclusion_truncated,
                 background_terminated,
                 report_store: self.report_store.as_deref(),
                 report_path: self.report_path.as_deref(),
@@ -1261,6 +1263,8 @@ struct TerminalDetail<'a> {
     run_dir: Option<&'a Path>,
     /// The agent's own final message, read from the log. External content.
     conclusion: Option<&'a str>,
+    /// Whether the conclusion is only the tail of that message.
+    conclusion_truncated: bool,
     /// Whether the agent said it terminated background work as its turn ended.
     background_terminated: bool,
 }
@@ -1347,6 +1351,10 @@ struct SettledRun {
     /// stored report, under the `--detail` banner, and never into the
     /// `session.finished` event.
     conclusion: Option<String>,
+    /// Whether the conclusion is only the tail of the final message: it was
+    /// longer than [`FINAL_MESSAGE_LINES`] lines or [`FINAL_MESSAGE_BYTES`]
+    /// bytes.
+    conclusion_truncated: bool,
     /// Whether the failure is the agent terminating background work as its
     /// turn ended.
     background_terminated: bool,
@@ -1376,7 +1384,7 @@ fn settle_detached_run(
             let failure = tail.and_then(background_wait_termination);
             let conclusion = final_message
                 .zip(tail)
-                .and_then(|(format, tail)| parse_final_message(tail, format));
+                .and_then(|(format, tail)| recover_final_message(tail, format));
             (failure, conclusion)
         }
         // A provider usage limit is the cause when the agent's output names
@@ -1401,10 +1409,14 @@ fn settle_detached_run(
         TerminalOutcome::Succeeded
     };
     let background_terminated = failure.as_deref().is_some_and(is_background_wait_termination);
+    let (conclusion, conclusion_truncated) = conclusion.map_or((None, false), |message| {
+        (Some(message.text), message.truncated)
+    });
     SettledRun {
         outcome,
         failure,
         conclusion,
+        conclusion_truncated,
         background_terminated,
     }
 }
@@ -1514,7 +1526,11 @@ fn finish_detached_report(
             *truncated,
         ),
         _ => match detail.conclusion {
-            Some(message) => (Some(message), Some(ConclusionSource::FinalMessage), false),
+            Some(message) => (
+                Some(message),
+                Some(ConclusionSource::FinalMessage),
+                detail.conclusion_truncated,
+            ),
             None => match earlier.as_ref().filter(|report| report.conclusion.is_some()) {
                 Some(report) => (
                     report.conclusion.as_deref(),
@@ -1661,16 +1677,53 @@ const FINAL_MESSAGE_LINES: usize = 200;
 /// How many bytes of a final message the report keeps, however few its lines.
 const FINAL_MESSAGE_BYTES: usize = 16 * 1024;
 
+/// The agent's final message as the report keeps it.
+#[derive(Debug, PartialEq, Eq)]
+struct FinalMessage {
+    /// The message, or its tail. It has been through
+    /// [`crate::session_report::inert_text`].
+    text: String,
+    /// Whether `text` is only the tail: the message was longer than
+    /// [`FINAL_MESSAGE_LINES`] lines or [`FINAL_MESSAGE_BYTES`] bytes.
+    truncated: bool,
+}
+
 /// The agent's own final message in `text`, the end of a detached run's log,
-/// or `None` when it holds none in the shape `format` names.
+/// bounded to what the report keeps — or `None` when the log holds none in the
+/// shape `format` names.
+///
+/// A message longer than [`FINAL_MESSAGE_LINES`] lines or
+/// [`FINAL_MESSAGE_BYTES`] bytes keeps its tail, which is where an agent says
+/// what is left, and says so: the report-file capture is bounded the same way
+/// and flags its cut ([`crate::session_settle::read_report_file`]), and a
+/// reader is not to be shown a cut conclusion as a whole one whichever way it
+/// was recovered (`specs/Sub-Session-Reporting.md` § "How the result reaches
+/// the parent"). The whole of it stays in the log, an artifact of the same
+/// report.
+fn recover_final_message(text: &str, format: FinalMessageFormat) -> Option<FinalMessage> {
+    let message = parse_final_message(text, format)?;
+    let lines: Vec<&str> = message.lines().collect();
+    let dropped = lines.len().saturating_sub(FINAL_MESSAGE_LINES);
+    let message = lines[dropped..].join("\n");
+    let mut cut = message.len().saturating_sub(FINAL_MESSAGE_BYTES);
+    while !message.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let text = non_empty(Some(message[cut..].to_string()))?;
+    Some(FinalMessage {
+        text,
+        truncated: dropped > 0 || cut > 0,
+    })
+}
+
+/// The whole of the agent's own final message in `text`, the end of a
+/// detached run's log, or `None` when it holds none in the shape `format`
+/// names.
 ///
 /// The log is a recorded terminal — `\r\n` line ends, colour escapes, the
 /// terminal reset the recorder writes as it exits — so each line is cleaned
 /// before it is read. Only the log's last [`FINAL_MESSAGE_LOG_TAIL`] bytes are
-/// read ([`settle_detached_run`]), and a message longer than
-/// [`FINAL_MESSAGE_LINES`] lines or [`FINAL_MESSAGE_BYTES`] bytes keeps its
-/// tail, which is where an agent says what is left; the whole of it stays in
-/// the log, an artifact of the same report. What is returned has been through
+/// read ([`settle_detached_run`]). What is returned has been through
 /// [`crate::session_report::inert_text`].
 fn parse_final_message(text: &str, format: FinalMessageFormat) -> Option<String> {
     let raw: Vec<&str> = text.lines().collect();
@@ -1685,8 +1738,7 @@ fn parse_final_message(text: &str, format: FinalMessageFormat) -> Option<String>
             let start = (0..raw.len()).rev().find(|&index| header(index) == Some("codex"))? + 1;
             let end =
                 (start..raw.len()).find(|&index| header(index).is_some()).unwrap_or(raw.len());
-            let message = &lines[start..end];
-            message[message.len().saturating_sub(FINAL_MESSAGE_LINES)..].join("\n")
+            lines[start..end].join("\n")
         }
         FinalMessageFormat::ClaudePrintText => {
             // Stdout is the message. What else reaches the log is Agent
@@ -1704,29 +1756,21 @@ fn parse_final_message(text: &str, format: FinalMessageFormat) -> Option<String>
                         && !is_ah_oneshot_notice(line)
                 })
                 .collect();
-            message[message.len().saturating_sub(FINAL_MESSAGE_LINES)..].join("\n")
+            message.join("\n")
         }
         FinalMessageFormat::ClaudePrintJson => {
             // The result object is the message, and the last one is the run's.
             // Its string is JSON-decoded, so an escape written as `\u001b` is
             // a raw control character here; `inert_text` below removes it.
-            let result = lines.iter().rev().find_map(|line| {
+            lines.iter().rev().find_map(|line| {
                 let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
                 (value.get("type")?.as_str()? == "result")
                     .then(|| value.get("result")?.as_str().map(str::to_string))
                     .flatten()
-            })?;
-            let result = crate::session_report::inert_text(&result);
-            let message: Vec<&str> = result.lines().collect();
-            message[message.len().saturating_sub(FINAL_MESSAGE_LINES)..].join("\n")
+            })?
         }
     };
-    let message = crate::session_report::inert_text(&message);
-    let mut cut = message.len().saturating_sub(FINAL_MESSAGE_BYTES);
-    while !message.is_char_boundary(cut) {
-        cut += 1;
-    }
-    non_empty(Some(message[cut..].to_string()))
+    non_empty(Some(crate::session_report::inert_text(&message)))
 }
 
 /// The `codex exec` section header `raw` is — `codex`, `exec`, `user`,
@@ -2217,30 +2261,99 @@ mod tests {
     }
 
     /// A message longer than the report keeps is cut from the front: the end is
-    /// where an agent says what is left. Both caps — lines and bytes — and both
-    /// sources — text and JSON.
+    /// where an agent says what is left, and is marked truncated — as a cut
+    /// report file is — so the tail is not taken for the whole. Both caps —
+    /// lines and bytes — and both sources — text and JSON. One within the
+    /// caps is kept whole and not marked.
     #[test]
     #[serial_test::parallel(env)]
     fn a_long_final_message_keeps_its_tail() {
         let log: String = (0..FINAL_MESSAGE_LINES + 50).map(|i| format!("line {i}\r\n")).collect();
-        let message =
-            parse_final_message(&log, FinalMessageFormat::ClaudePrintText).expect("a message");
-        assert_eq!(message.lines().count(), FINAL_MESSAGE_LINES);
-        assert!(message.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        let FinalMessage { text, truncated } =
+            recover_final_message(&log, FinalMessageFormat::ClaudePrintText).expect("a message");
+        assert_eq!(text.lines().count(), FINAL_MESSAGE_LINES);
+        assert!(text.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        assert!(truncated);
 
         let long: String = (0..FINAL_MESSAGE_LINES + 50).map(|i| format!("line {i}\n")).collect();
         let json = serde_json::json!({"type": "result", "result": long}).to_string();
-        let message =
-            parse_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
-        assert_eq!(message.lines().count(), FINAL_MESSAGE_LINES);
-        assert!(message.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        let FinalMessage { text, truncated } =
+            recover_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
+        assert_eq!(text.lines().count(), FINAL_MESSAGE_LINES);
+        assert!(text.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+        assert!(truncated);
 
         let wide = format!("{}é tail", "x".repeat(FINAL_MESSAGE_BYTES * 2));
         let json = serde_json::json!({"type": "result", "result": wide}).to_string();
-        let message =
-            parse_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
-        assert!(message.len() <= FINAL_MESSAGE_BYTES, "{}", message.len());
-        assert!(message.ends_with("é tail"));
+        let FinalMessage { text, truncated } =
+            recover_final_message(&json, FinalMessageFormat::ClaudePrintJson).expect("a message");
+        assert!(text.len() <= FINAL_MESSAGE_BYTES, "{}", text.len());
+        assert!(text.ends_with("é tail"));
+        assert!(truncated);
+
+        let short: String = (0..FINAL_MESSAGE_LINES).map(|i| format!("line {i}\r\n")).collect();
+        let FinalMessage { text, truncated } =
+            recover_final_message(&short, FinalMessageFormat::ClaudePrintText).expect("a message");
+        assert_eq!(text.lines().count(), FINAL_MESSAGE_LINES);
+        assert!(text.starts_with("line 0\n"));
+        assert!(!truncated);
+    }
+
+    /// The cut reaches the stored report, which is what `ah session report`
+    /// reads: a settlement whose final message was cut marks its conclusion
+    /// truncated the way the report-file capture does, and one whose message
+    /// fit does not (issue
+    /// `2026-10-27-ah-session-report-presents-a-truncated-final-message-conclusion-as-complete`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_cut_final_message_settles_as_a_truncated_conclusion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log = dir.path().join(DETACHED_LOG_NAME);
+        let format = Some(FinalMessageFormat::ClaudePrintText);
+        let settle = || settle_detached_run(&Ok(()), Some(dir.path()), format);
+        std::fs::write(&log, "All done.\r\n").expect("write");
+        let whole = settle();
+        assert_eq!(whole.conclusion.as_deref(), Some("All done."));
+        assert!(!whole.conclusion_truncated);
+
+        let long: String = (0..FINAL_MESSAGE_LINES + 1).map(|i| format!("line {i}\r\n")).collect();
+        std::fs::write(&log, long).expect("write");
+        let cut = settle();
+        assert_eq!(
+            cut.conclusion.as_deref().map(|text| text.lines().count()),
+            Some(FINAL_MESSAGE_LINES)
+        );
+        assert!(cut.conclusion_truncated);
+
+        let store = tempfile::tempdir().expect("store");
+        let run = FinishedRun::session(
+            "ses_cut",
+            "claude",
+            TerminalOutcome::Succeeded,
+            Duration::ZERO,
+        );
+        let report = |settled: &SettledRun| {
+            finish_detached_report(
+                store.path(),
+                &run,
+                TerminalDetail {
+                    conclusion: settled.conclusion.as_deref(),
+                    conclusion_truncated: settled.conclusion_truncated,
+                    ..TerminalDetail::default()
+                },
+                None,
+                false,
+            )
+            .expect("store the report");
+            crate::session_report::load_report(store.path(), "ses_cut").expect("load")
+        };
+        let report_of_cut = report(&cut);
+        assert!(report_of_cut.conclusion_truncated);
+        let rendered = crate::session_report::render(&report_of_cut, true, false);
+        assert!(rendered.contains("(cut to its last"), "{rendered}");
+        let report_of_whole = report(&whole);
+        assert_eq!(report_of_whole.conclusion.as_deref(), Some("All done."));
+        assert!(!report_of_whole.conclusion_truncated);
     }
 
     /// Only the end of a long log is read, and a line cut by where that read
@@ -2292,6 +2405,7 @@ mod tests {
                      I'll pick up once it reports."
                         .to_string()
                 ),
+                conclusion_truncated: false,
                 background_terminated: true,
             }
         );
