@@ -1692,11 +1692,17 @@ fn parse_final_message(text: &str, format: FinalMessageFormat) -> Option<String>
             // Stdout is the message. What else reaches the log is Agent
             // Harbor's own diagnostics and Claude Code's background-wait
             // termination (the report's failure), which are not the agent's
-            // words.
+            // words — including AH's one-shot no-output notice, which `ah`
+            // prints into the agent's stdout but which is AH speaking, not the
+            // agent.
             let message: Vec<&str> = lines
                 .iter()
                 .map(String::as_str)
-                .filter(|line| !is_ah_log_line(line) && !is_background_wait_termination(line))
+                .filter(|line| {
+                    !is_ah_log_line(line)
+                        && !is_background_wait_termination(line)
+                        && !is_ah_oneshot_notice(line)
+                })
                 .collect();
             message[message.len().saturating_sub(FINAL_MESSAGE_LINES)..].join("\n")
         }
@@ -1784,6 +1790,21 @@ fn is_ah_log_line(line: &str) -> bool {
         && stamp.as_bytes()[..4].iter().all(u8::is_ascii_digit)
         && stamp.as_bytes()[10] == b'T'
         && ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"].contains(&level)
+}
+
+/// Agent Harbor's own one-shot no-output notice, printed into the agent's
+/// stdout by `ah` when a one-shot launch goes quiet (`ah-agents`
+/// `one_shot::OneShotTracker::silence`): e.g. "ah: claude has printed nothing
+/// for 120 s in a one-shot launch; …". It is AH's words, not the agent's, so it
+/// must not be carried into the agent's final message. Unlike [`is_ah_log_line`]
+/// it has no timestamp/level prefix, so it needs its own matcher. Matched by the
+/// stable `"ah: "` prefix plus the notice's two invariant phrases, narrow enough
+/// not to catch an agent line that merely begins with "ah:".
+fn is_ah_oneshot_notice(line: &str) -> bool {
+    let line = line.trim_start();
+    line.starts_with("ah: ")
+        && line.contains("printed nothing for ")
+        && line.contains("one-shot launch")
 }
 
 /// One recorded terminal line as text: every escape sequence removed (CSI,
@@ -2133,11 +2154,16 @@ mod tests {
     fn a_claude_print_text_log_yields_its_output() {
         let text = "\u{1b}]0;\u{2733} Claude Code\u{7}\
                     \u{1b}[2m2026-10-12T05:14:37Z\u{1b}[0m  WARN ah_cli::agent: slow start\r\n\
+                    ah: claude has printed nothing for 120 s in a one-shot launch; it may be \
+                    waiting on the network, a login or input it cannot get. Agent Harbor keeps \
+                    it running; stop it with Ctrl-C or a signal to `ah`.\r\n\
                     Fixed the parser.\r\n\r\nThe Windows leg is still unverified.\r\n\
                     \u{1b}[?25h\u{1b}7\u{1b}8";
         assert_eq!(
             parse_final_message(text, FinalMessageFormat::ClaudePrintText).as_deref(),
-            Some("Fixed the parser.\n\nThe Windows leg is still unverified.")
+            Some("Fixed the parser.\n\nThe Windows leg is still unverified."),
+            "Agent Harbor's one-shot no-output notice is AH's words, not the agent's, \
+             and must not bleed into the final message"
         );
         assert_eq!(
             parse_final_message("\u{1b}[?25h\r\n\r\n", FinalMessageFormat::ClaudePrintText),
