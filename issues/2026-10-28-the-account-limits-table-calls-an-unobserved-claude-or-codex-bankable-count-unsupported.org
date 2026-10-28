@@ -1,0 +1,65 @@
+#+TITLE: The account limits table calls an unobserved Claude or Codex bankable count unsupported
+
+* Issue
+  :PROPERTIES:
+  :status: in-progress (fixed in the AL28 review follow-up of 2026-10-28, milestones/2026-10-21-Account-Limits-Dashboard.milestones.org; the fixing commit deletes this file)
+  :recorded: 2026-10-28
+  :observed_in: agent-harbor @ 0dac57104d (account-limits, merged with origin/agents), by reading the code; review finding R13 of AL28
+  :area: webui/shared/src/viewmodel/account-limits-vm.ts (bankedResetsOf, toAccountCardModel), webui/app/src/components/portal/AccountLimitsDashboard.tsx (BankableCell)
+  :END:
+
+* Observed
+
+  The dense table's Bankable column (=BankableCell=) renders its
+  fallback whenever the card field =bankableResets= is =null=: a greyed
+  dash (=opacity-60=) titled "This provider reports no bankable resets",
+  with =data-supported="false"=. =bankedResetsOf= returns =null= for any
+  account without a banked-reset row or a served =reset_credits=. A
+  Claude (=limit_provider= =anthropic=) or Codex (=openai-chatgpt=)
+  account whose usage body was not read yet, or was read before the
+  collector learned the reset-credit fields, has no such row. Its cell
+  therefore says the provider has no bankable resets, which is false:
+  the provider has them, and the count has not been observed.
+
+* Expected
+
+  specs/Account-Limits-Dashboard.md § Banked resets: "Two providers let
+  an account bank rate-limit resets", Codex and Claude, and § WebUI dashboard,
+  "Dense table", item 5 ("Bankable") reserves the greyed dash for "a
+  provider or account without the feature". An account whose provider
+  has the feature but whose count was not observed is not that case: it
+  is missing data, and AL-AREQ9 holds that a guessed reading "misleads
+  selection and the operator more than no reading does". The item did
+  not state the distinction outright; it now does.
+
+* Evidence
+
+  - =bankedResetsOf= ends =if (count === null || ...) return null= with
+    no reference to the provider, and =toAccountCardModel= copies the
+    result into =bankableResets= with nothing beside it.
+  - =BankableCell=: =<Show when={props.card.bankableResets} fallback={...
+    title="This provider reports no bankable resets" ... data-supported="false"}>=.
+  - The view-model and component tests added with the fix (below) fail
+    on the code above: =bankableSupported= is =undefined=, and the
+    Claude and Codex cells carry =data-supported="false"=.
+
+* Fix
+
+  The view model exports =providerHasBankableResets= (Claude and Codex)
+  and gives every card =bankableSupported=: =true= when the account has
+  a reading or its provider has the feature. =BankableCell= keeps the
+  greyed, "This provider reports no bankable resets" dash for
+  =bankableSupported= =false=, and otherwise shows a plain dash titled
+  "No reset count observed yet", with =data-supported="true"= and
+  =data-observed="false"=. The spec's "Bankable" item states both cases.
+  Tests: =account-limits-vm.test.ts= "tells \"not observed yet\" from
+  \"no such feature\" (R13)", and =AccountLimitsDashboard.test.tsx=
+  "shows a Claude or Codex account without a reading as not observed
+  yet, not unsupported (R13)".
+
+* Related
+
+  - specs/Account-Limits-Dashboard.md § Banked resets, § WebUI dashboard
+    (Dense table, Row detail).
+  - milestones/2026-10-21-Account-Limits-Dashboard.milestones.org AL27
+    (the =bankableResets= field) and AL28 (the dense table).
