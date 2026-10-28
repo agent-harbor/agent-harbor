@@ -24,18 +24,18 @@ A **build channel** is a compile-time constant of every AH binary
 `AH_BUILD_CHANNEL` by the `ah-domain-types` build script. It is never read
 from the environment, the working directory or the git state at run time.
 
-| Channel   | Which builds                                                                                                                                                           | How it is set                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `release` | Packaged builds of a clean commit on a [release ref](#release-refs): the release workflow's installers and archives, and the Nix output `packages.<system>.ah-release` | `.github/workflows/release.yml` first checks, with full history, that the commit is an ancestor of a release ref and that the checkout is clean; only then do its build jobs run with `AH_BUILD_CHANNEL=release` (Cargo `just build-*` and Nix alike). `publish-release.yml` checks the same for the run it publishes. The `ah-release` derivation sets `AH_BUILD_CHANNEL=release` and refuses to evaluate for a dirty tree (`self.dirtyRev`) |
-| `dev`     | Every other build: `cargo build`, `just`, IDE builds, CI test builds, test binaries, the default Nix outputs (`packages.<system>.ah` and those built from it)          | Default when `AH_BUILD_CHANNEL` is unset; the default Nix derivations set `dev`                                                                                                                                                                                                                                                                                                                                                               |
+| Channel   | Which builds                                                                                                                                                                                                                                                                   | How it is set                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `release` | Packaged builds of a clean commit on a [release ref](#release-refs): the release workflow's installers and archives, and the Nix release outputs (`packages.<system>.ah-release`, `agent-harbor-release`, `agent-harbor-macos-app-release`; [§ Rollout order](#rollout-order)) | `.github/workflows/release.yml` first checks, with full history, that the commit is an ancestor of a release ref and that the checkout is clean; only then do its build jobs run with `AH_BUILD_CHANNEL=release` (Cargo `just build-*` and Nix alike). `publish-release.yml` checks the same for the run it publishes. The Nix release outputs build every binary that links `ah-domain-types` with `AH_BUILD_CHANNEL=release` and refuse to evaluate for a dirty tree (`self.dirtyRev`) or for a source with no committed revision (no `self.rev`: a `path:` flake, a tarball) |
+| `dev`     | Every other build: `cargo build`, `just`, IDE builds, CI test builds, test binaries, the default Nix outputs (`packages.<system>.ah`, `agent-harbor`, `agent-harbor-macos-app` and those built from them)                                                                      | Default when `AH_BUILD_CHANNEL` is unset; the default Nix derivations set `dev`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 The build script fails on any other value and emits
 `cargo:rerun-if-env-changed=AH_BUILD_CHANNEL`. The defaults lean the safe way:
 a mis-packaged build is `dev` and starts on empty dev state, and says so
 ([dev state notice](Local-State-Messages.md#dev-state-notice)). Fleets pin
-the `ah-release` output, and switch to it before dev builds get roots of
+the release outputs, and switch to them before dev builds get roots of
 their own ([§ Rollout order](#rollout-order)). A Nix build cannot see
-git history, so selecting `ah-release` is the pinner's statement that the
+git history, so selecting a release output is the pinner's statement that the
 revision is on a release ref; the release workflows check it themselves. The
 one other release-channel build of a commit not yet on a release ref is the
 promotion gate's candidate build, which is never published
@@ -83,10 +83,10 @@ The **release refs** are the branches whose commits may be released. They are
 listed once, in the tracked file `release-refs.toml`, which the release
 workflows, the migration hooks and the promotion gate read:
 
-| Phase                            | Release refs              | Frozen migrations ([the freeze set](Database-Promotion-Gates.md#the-freeze-set))                                                                                                                                                  | Where tags and fleet pins come from                     |
-| -------------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| **Interim** (now, see the plan)  | `agents`, `dev`, `stable` | those at the tip of `origin/dev`; none on `agents`, where a rewrite that affects a released build ships with a flatten ([§ Release refs outside the `dev` gates](Database-Promotion-Gates.md#release-refs-outside-the-dev-gates)) | `agents`; fleets pin `ah-release` of an `agents` commit |
-| **Steady state** (after it ends) | `dev`, `stable`           | those at the tip of `origin/dev` (DBISO-AREQ9)                                                                                                                                                                                    | `dev` and `stable`                                      |
+| Phase                            | Release refs              | Frozen migrations ([the freeze set](Database-Promotion-Gates.md#the-freeze-set))                                                                                                                                                  | Where tags and fleet pins come from                            |
+| -------------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| **Interim** (now, see the plan)  | `agents`, `dev`, `stable` | those at the tip of `origin/dev`; none on `agents`, where a rewrite that affects a released build ships with a flatten ([§ Release refs outside the `dev` gates](Database-Promotion-Gates.md#release-refs-outside-the-dev-gates)) | `agents`; fleets pin the release outputs of an `agents` commit |
+| **Steady state** (after it ends) | `dev`, `stable`           | those at the tip of `origin/dev` (DBISO-AREQ9)                                                                                                                                                                                    | `dev` and `stable`                                             |
 
 The interim is a constraint of the current campaign: the operator's
 decision, the facts it rests on and the conditions for ending it are in the
@@ -100,8 +100,9 @@ commit, if anyone makes one, must use the default output, which is `dev`.
 
 Serves: DBISO-AREQ1, DBISO-AREQ5, DBISO-AREQ17.
 
-Fleet hosts build the default Nix output `ah` today, and from DBISO-M1 on
-that output is `dev`. A host still building it once dev builds have roots of
+Fleet hosts build the default Nix outputs (`ah`, and `agent-harbor` or
+`agent-harbor-macos-app`) today, and from DBISO-M1 on those outputs are
+`dev`. A host still building them once dev builds have roots of
 their own (DBISO-M2) would start on empty dev state while its history sits in
 the release roots. So the steps land in this order, each after the previous
 one is complete:
@@ -109,9 +110,28 @@ one is complete:
 1. **DBISO-M1 lands on `agents`.** `ah-release` exists and the channel is
    compiled in and printed by `--version`, but no resolver reads it yet:
    both outputs still use the release roots.
-2. **Every fleet switches its pin to `ah-release`** of a step-1 commit or
-   later. The step is complete when `ah --version` reports
-   `channel release` on every host, recorded in the milestone file.
+2. **Every fleet switches its pins to the release outputs** of a step-1
+   commit or later, every component together and all from one revision,
+   since a component left on its default output keeps running a dev
+   build:
+
+   | Component                                                                                                                                                                                                                | Default (dev) output                             | Release output pinned                                    |
+   | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------ | -------------------------------------------------------- |
+   | The home CLI (`ah`, `llm-api-proxy`), every system                                                                                                                                                                       | `packages.<system>.ah`                           | `packages.<system>.ah-release`                           |
+   | The Linux daemon package: the `package` of the NixOS modules that run `ah`, such as the fleet hub's `services.agent-harbor.fleet-hub.package` (`nix/nixos-modules/ah-fleet-hub.nix`, default `agent-harbor`), Linux only | `packages.<system>.agent-harbor`                 | `packages.<system>.agent-harbor-release`                 |
+   | The macOS app, with its bundled CLI and daemon, `aarch64-darwin` only                                                                                                                                                    | `packages.aarch64-darwin.agent-harbor-macos-app` | `packages.aarch64-darwin.agent-harbor-macos-app-release` |
+
+   `agent-harbor-release` contains the `ah-release` build itself, so the
+   daemon and the hub run the very binary of the home CLI. The app records
+   `ah-release` of `aarch64-darwin` as its same-build CLI, and its bundled
+   CLI is built from the same source with the same release channel, cargo
+   profile and version (it is not the same derivation: the bundle needs a
+   relocatable, unwrapped CLI). `just test-nix-package-channel` checks all
+   of this. The step is complete when `ah --version` reports
+   `channel release` on every host, both for the home CLI and for the
+   daemon's `ah` (the `agent-harbor-release` package's, or the app's
+   bundled one), recorded in the milestone file.
+
 3. **DBISO-M2 lands.** Dev builds move to their own roots. A host that missed
    step 2 now runs a packaged dev build: it prints the
    [dev state notice](Local-State-Messages.md#dev-state-notice) on every

@@ -4602,10 +4602,13 @@ test-sweep-cargo-target:
 test-nix-flake-output-contract:
     @"{{root-dir}}/tests/nix-flake-output-contract-test"
 
-# DBISO-M1: from a committed snapshot of the working tree, the default `ah`
-# package reports `channel dev` with a checkout id derived from the flake
-# revision and `ah-release` reports `channel release`; from a dirty tree
-# `ah-release` fails to evaluate. Builds the CLI twice with Nix.
+# DBISO-M1: from a committed snapshot of the working tree, `ah` and
+# `agent-harbor` report `channel dev` with a checkout id derived from the flake
+# revision and `ah-release` and `agent-harbor-release` report `channel release`;
+# every Cargo build in each release output's closure (also the aarch64-darwin
+# `agent-harbor-macos-app-release`, by evaluation) is release-channel; from a
+# dirty tree or a `path:` source every release output fails to evaluate.
+# Builds the CLI twice with Nix, plus the release daemons.
 test-nix-package-channel:
     @"{{root-dir}}/tests/nix-package-channel-test"
 
