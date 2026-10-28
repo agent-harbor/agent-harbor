@@ -394,7 +394,7 @@ answer it automatically), the question must reach a human:
   **blocked (agent stopped)** bucket, ahead of async feedback requests. Answering it from the
   inbox delivers through the same `Session::deliver` path (resuming the session if dormant).
 
-☐ When a draft exists ([The answering timeline](#the-answering-timeline)), the card
+☐ When a draft exists ([The answering timeline](Manager-Agent.md#the-answering-timeline)), the card
 shows it pre-selected or pre-filled, marked as the manager's draft with its
 rationale and confidence, and a **Send draft** button beside **Submit**.
 

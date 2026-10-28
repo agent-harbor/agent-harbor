@@ -22,7 +22,7 @@ Check the developer's message against these three destinations **in strict order
    - **When it applies**: The developer stated a product requirement, architectural invariant,
      UX rule, security constraint, or engineering requirement for one or more projects in the
      workspace.
-   - **Where to write**: The governing specification file under `{{SPEC_ROOT}}` (as a
+   - **Where to write**: The governing specification file under `SPEC_ROOT` (as a
      `### <NS>-AREQ<n>: <Title>` section marked `<!-- provenance: developer -->` / `:origin:
 developer`, or in `Authoritative-Requirements.md`), first reading the target spec file to
      check whether an existing `AREQ` already covers or should be amended by the statement.
@@ -37,9 +37,9 @@ developer`, or in `Authoritative-Requirements.md`), first reading the target spe
        procedures or workspace-wide agent behavior.
 3. **Host-Specific Memory Files (RARE EXCEPTION ONLY)**
    - **When it applies**: The developer stated a fact that is **strictly specific to the
-     current physical or virtual machine** (`{{HOSTNAME}}`), such as local hardware/RAM
+     current physical or virtual machine** (`HOSTNAME`), such as local hardware/RAM
      ceilings, GPU/driver quirks, or host-only filesystem paths.
-   - **Where to write**: `.ah/host-memory/{{HOSTNAME}}.md`.
+   - **Where to write**: `.ah/host-memory/<HOSTNAME>.md`.
    - **HARD PROHIBITION**: **NEVER** write project-specific or workspace-specific information
      into `.ah/host-memory/`. If a rule applies to a codebase, repository, or workspace
      workflow, it MUST go into Destination 1 (`AREQs`) or Destination 2 (Manager/Workspace
@@ -53,10 +53,10 @@ developer`, or in `Authoritative-Requirements.md`), first reading the target spe
    Output `NO_DISTILLATION_NEEDED` and exit immediately.
 2. **Read before editing (`FM-AREQ26`)**: Before modifying any spec or behavior file, read the
    relevant section of that file to preserve its structure, numbering, and surrounding context.
-3. **Respect the distillation governance policy (`{{DISTILLATION_APPROVAL_MODE}}`)**:
+3. **Respect the distillation governance policy (`DISTILLATION_APPROVAL_MODE`)**:
    - When `post-hoc-review` (default, `FM-AREQ29`): Apply the edit directly, write a short
      (2–4 line) Org-mode Manager Journal entry in
-     `{{MANAGER_JOURNAL_DIR}}/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-distill-<slug>.org` citing the
+     `<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-distill-<slug>.org` citing the
      exact file path and `<NS>-AREQ<n>` or section updated in `:REFS:`, and notify the active
      Manager session (`ah agent command message`) so both the Manager and the developer's
      **Spec Changes** review sidebar see the update at a glance (with 1-click Undo / Request

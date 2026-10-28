@@ -31,7 +31,7 @@ Procedure:
    session is live or has gone dormant (in which case it is resumed). This continuation keeps
    the session from waiting on the user — it is recorded as a Manager continuation.
 5. Write a short (2–6 line) pointer-rich Org-mode entry to
-   `{{MANAGER_JOURNAL_DIR}}/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` citing the session ID,
+   `<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` citing the session ID,
    the spec/file path relied on in `:REFS:`, and the decision (`FM-AREQ26`).
 
 Pick the answer that best advances the goals while honoring any choice the user has already

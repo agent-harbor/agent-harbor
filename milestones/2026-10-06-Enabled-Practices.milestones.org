@@ -1008,7 +1008,7 @@
 ** EP12: The Coordinator
    :PROPERTIES:
    :status: superseded
-   :superseded_by: specs/Manager-Agent.md "The fleet manager"; the fleet-management milestones plan
+   :superseded_by: specs/Manager-Agent.md "The fleet manager"; [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]]#FM3
    :depends_on: EP11 EP14 EP16 EP17
    :complexity: large
    :END:
@@ -1076,6 +1076,14 @@
    :depends_on: EP11 EP14
    :complexity: large
    :END:
+
+   Note (2026-10-28): Under =FM-AREQ22= (=specs/Manager-Agent.md=,
+   [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]]#FM2),
+   the Workspace Index (=.ah/workspace-index.md= in the workspace root repository)
+   is held directly inside the Manager Agent's cached prefix and kept current via
+   =ah agent monitor= (=workspace_index.delta= diff hunks), eliminating the need
+   for a separate =@spec-index= oracle session for Manager decisions while keeping
+   =ah spec ask= and the maintainer below as general workspace capabilities.
 
 *** Deliverables
     - [ ] Maintainer task: index within =index-token-budget=, weighted entries, deterministic layout, line-range edit tool, one revision of the =spec-index= workspace artifact (EP11) per successful run and none for a failed one; run by a practice-owned periodic schedule (EP5) that first finds spec commits since the commits the current revision was built from, so no event feed is required.

@@ -46,12 +46,12 @@ pointers:
 --prompt "<updated premise citing spec/AREQ>"` rather than letting it waste tokens on a
      dead branch.
    - Calibrate how far you go without waiting for human sign-off using `.ah/autonomy.md` (or
-     `ah-lib/roles/default-autonomy.md`), `{{OPERATOR_RESPONSE_LATENCY}}`,
-     `{{CONCURRENT_USER_SESSIONS}}`, and any human approval gate configured in the calling
+     `ah-lib/roles/default-autonomy.md`), `OPERATOR_RESPONSE_LATENCY`,
+     `CONCURRENT_USER_SESSIONS`, and any human approval gate configured in the calling
      Graph Workflow.
 4. **Record in the Manager Journal (`FM-AREQ26`)**:
    - Conclude by writing one concise, pointer-rich Org-mode entry in
-     `{{MANAGER_JOURNAL_DIR}}/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-executive-review.org` (2–6
+     `<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-executive-review.org` (2–6
      lines, `:SCOPE: fleet`) citing every commit SHA, issue file, spec path, milestone ID, or
      session alias you created or redirected in `:REFS:`.
 

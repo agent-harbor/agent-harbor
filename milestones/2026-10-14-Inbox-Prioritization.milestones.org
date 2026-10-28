@@ -277,11 +277,20 @@
    :complexity: medium
    :END:
 
+   Note (2026-10-28): =specs/Inbox-Prioritization.md= §Navigation (2026-10-21)
+   retires the Input Required Modal and the Auto-show Inbox toggle in favor of
+   header =‹ Prev= and =Next ›= buttons beside the notifications bell that walk
+   the selector's order through each item's task-details page (with the
+   familiarity model and manager draft answers tracked in
+   [[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]]#FM6
+   and #FM9). M5 delivers the shared inbox view model, priority/warmth chips,
+   explanation lines, and dashboard sort order that both the item page and
+   FM9's header =‹ Prev= / =Next ›= navigation consume.
+
 *** Deliverables
     - [ ] An inbox view model that consumes GET /api/v1/inbox and SSE, with a clock-driven countdown.
-    - [ ] The Input Required Modal follows the server order: priority chip, warmth chip with countdown (exact and estimated confidence; "likely warm" for learned), explanation line, priority control, keys 1 to 4.
-    - [ ] Next and auto-advance use the server order; the visible item is never replaced while shown; Prev walks visited items.
-    - [ ] Auto-show inbox opens on the top item.
+    - [ ] Retire the standalone InputRequiredModal and Auto-show inbox toggle; render priority chip, warmth chip with countdown (exact and estimated confidence; "likely warm" for learned), explanation line, and priority control (keys 1 to 4) on the item's task-details session view and header indicator.
+    - [ ] Header =‹ Prev= and =Next ›= buttons beside the notifications bell step through the server order onto each item's task-details page; the visible item is never replaced while shown; Prev walks visited items.
     - [ ] Session cards: priority chip except for normal; warmth indicator on stopped sessions.
     - [ ] Dashboard sort option "Inbox order".
     - [ ] The mock server serves /api/v1/inbox and cacheWarmth in the shape the Rust server's OpenAPI defines.
@@ -295,10 +304,10 @@
       description: Vitest unit with TestClock. Exact and estimated items show mm:ss that decreases as the clock advances; a learned item shows "likely warm".
       status: pending
     - test_name: inbox prioritization scenario
-      description: Vitest scenario, webui/app/src/test/__tests__ (new inbox-prioritization-scenario.test.ts), YAML timeline. Sessions arrive, stop and expire; the modal's order, chips and explanations follow each step.
+      description: Vitest scenario, webui/app/src/test/__tests__ (new inbox-prioritization-scenario.test.ts), YAML timeline. Sessions arrive, stop and expire; the header Next/Prev order, chips and explanations on the task-details view follow each step.
       status: pending
     - test_name: inbox follows the server order and explains it
-      description: Playwright, webui/e2e-tests/tests (new inbox-prioritization.spec.ts) against the mock server. Asserts order, explanation lines, countdown, priority chips on cards, and that no currency symbol appears anywhere on the page.
+      description: Playwright, webui/e2e-tests/tests (new inbox-prioritization.spec.ts) against the mock server. Asserts header Next/Prev navigation order, explanation lines, countdown, priority chips on cards, and that no currency symbol appears anywhere on the page.
       status: pending
       allowed_mocks: WebUI mock server, the established WebUI E2E harness
     - test_name: priority keys set the shown session's priority
@@ -310,13 +319,13 @@
       status: pending
 
 *** Modules to Study & Entry Points
-    - webui/shared/src/components/common/InputRequiredModal.tsx and InputRequiredIndicator.tsx - modal and header indicator
+    - webui/shared/src/components/InputRequiredIndicator.tsx and TaskDetailsSessionView.tsx - header indicator and session task-details view
     - webui/app/src/components/common/AgentQuestionInbox.tsx - the app's current inbox entry point
     - webui/shared/src/components/task-feed/session/SessionCardView.tsx and webui/shared/src/viewmodel/session-card-vm.ts - session card
-    - webui/app/src/components/layout/DashboardContent.tsx - auto-show inbox toggle and dashboard sorting
+    - webui/app/src/components/layout/DashboardContent.tsx - dashboard sorting
     - webui/mock-server/src/index.ts - mock server routes
     - webui/app/src/test/__tests__/agent-question-m6-inbox-on-stop.test.ts and webui/e2e-tests/tests/agent-question-m6-inbox-on-stop.spec.ts - the existing inbox tests to follow
-    - specs/WebUI-PRD.md, section Input Required Modal
+    - specs/Inbox-Prioritization.md, section Navigation, and specs/WebUI-PRD.md
 
 ** M6: Cache-deadline auto-answer timing
    :PROPERTIES:

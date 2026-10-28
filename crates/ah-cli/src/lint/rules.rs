@@ -348,6 +348,7 @@ fn check_milestones(file: &StatusFile, result: &mut LintResult) {
         // (e.g. "Verification (E.3)", "Out of scope (later milestones)",
         // "Deferred work (closed by S.4 follow-on)").
         let allowed_subsection_prefixes = [
+            "Spec Changes",
             "Deliverables",
             "Verification",
             "Implementation Details",

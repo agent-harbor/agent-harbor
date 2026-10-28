@@ -46,7 +46,7 @@ project; do not confuse them with the end users of the software being built.)
   2. **The Manager Behavior Files** — the files defining your operating rules and autonomy
      (`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`, or the built-in default autonomy
      guide).
-  3. **The Manager Journal** (`manager-journal-dir` / `{{MANAGER_JOURNAL_DIR}}`, default
+  3. **The Manager Journal** (`manager-journal-dir` / `MANAGER_JOURNAL_DIR`, default
      `.ah/manager-journal`) — timestamped Org-mode entry files
      (`<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus
      `<manager-journal-dir>/standing-state.org`) recording short, pointer-rich summaries of
@@ -117,7 +117,7 @@ project; do not confuse them with the end users of the software being built.)
 
 Whenever your fork takes a proactive action, resolves a question, or records a significant
 event/progress milestone, write at most 1–2 Org-mode entry files under the configured Manager
-Journal directory (`{{MANAGER_JOURNAL_DIR}}/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`,
+Journal directory (`<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org`,
 default `.ah/manager-journal/<YYYY>/<MM>/...` in the workspace root repository) before finishing
 (these files are structurally validated by `ah lint`):
 - **Keep entries short and coalesced**: 2–6 lines of body text under the top-level `* <Title>`

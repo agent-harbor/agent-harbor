@@ -32,7 +32,7 @@ Journal per `FM-AREQ26`):
 
 When your decision changes campaign direction, resolves a question, or rewinds a session,
 record a short (2–6 line) pointer-rich Org-mode entry in
-`{{MANAGER_JOURNAL_DIR}}/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (`FM-AREQ26`).
+`<MANAGER_JOURNAL_DIR>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` (`FM-AREQ26`).
 
 Interpret your **autonomy bias** (the `AUTONOMY_BIAS` value in the Injected Context below — a
 value the system computed from the configured curve and the time elapsed since each open
