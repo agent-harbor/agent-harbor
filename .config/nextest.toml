@@ -162,6 +162,24 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 filter = 'package(=ah-cli) & (binary(=standalone_binary_parity_test) | binary(=agent_followers_parity_test) | binary(=agent_enroll_parity_test))'
 setup = 'build-standalone-cli-binaries'
 
+# ── nested-cargo catalog targets (cargo-test-catalog e2e_* checks) ───────
+# Four `cargo-test-catalog` checks resolve nextest groups against real test
+# binaries through a nested `cargo nextest list` / `show-config`, which first
+# builds whatever of those binaries is stale. A full `just test-rust` has built
+# them already; `cargo nextest run -p cargo-test-catalog` has not, and the
+# cold `ah-cli` test build then ran inside one test's budget (two were killed
+# at 600s on 2026-10-27, load ~140). Built here instead, by running the same
+# invocations once in the setup phase. A cold build of these targets is real
+# work, so the budget is 120s x 30 = 60 minutes; a warm one is a fingerprint
+# check of a few seconds per invocation.
+[scripts.setup.prebuild-nested-cargo-catalog-targets]
+command = ['bash', 'scripts/prebuild-nested-cargo-catalog-targets-for-tests.sh']
+slow-timeout = { period = "120s", terminate-after = 30 }
+
+[[profile.default.scripts]]
+filter = 'package(cargo-test-catalog) & test(/^e2e_/)'
+setup = 'prebuild-nested-cargo-catalog-targets'
+
 [profile.default]
 fail-fast = false
 
@@ -274,7 +292,11 @@ host-interactive-e2e = { max-threads = 2 }
 # pipelines but do NOT allocate host PTY devices. Each test isolates ports,
 # socket paths, and AH_HOME, so several can run concurrently without colliding
 # - we just cap parallelism so the host is not flooded with proxy/agent forks
-# during the full-workspace run.
+# during the full-workspace run. A few real-agent binaries here DO drive a PTY
+# (the claude_safety_* catalogues, the launcher's tmux checks); they stay here
+# because they run for up to 80 minutes, and this group's one slot bounds the
+# PTY load they add beside host-interactive-e2e's two
+# (`PTY_SOURCES_IN_SERIALIZED_GROUPS` in nextest_resource_config_tests.rs).
 acp-spawn-heavy = { max-threads = 1 }
 # `ah review` conformance runs: each test already fans out to several
 # concurrent review runs of its own (see the override below).
@@ -394,12 +416,6 @@ filter = 'package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_
 threads-required = "num-test-threads"
 
 [[profile.default.overrides]]
-# See the `hang-diagnosis-fixtures` group: every test that classifies a real
-# stuck fixture process. `profile.single` falls through to this entry.
-filter = '(package(=ah-hang-diag) & test(/^(macos::tests|engine::tests_macos)::/)) | (package(=ah-command-trace-server) & test(/^anti_halting::tests::test_(monitor_runs_real_hang_diagnostic_engine|a_progressing_command|an_exhausted_ladder|anti_halt_triggers|a_vanished_process)/)) | (package(=ah-notification-routing) & binary(=agent_session_anti_halting))'
-test-group = 'hang-diagnosis-fixtures'
-
-[[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
 # PostgreSQL layer all mutate the singleton `ah_crypto_executor` membership.
 # Keep this exact allowlist aligned with the dedicated platform nextest config.
@@ -421,6 +437,15 @@ filter = '''
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
 '''
 test-group = 'shared-pgcrypto-authority'
+
+[[profile.default.overrides]]
+# See the `hang-diagnosis-fixtures` group: every test that classifies a real
+# stuck fixture process. `profile.single` falls through to this entry. It
+# follows the shared-pgcrypto authority override, which must be the first to
+# set a test-group (the packages do not overlap, so the order changes nothing
+# for these tests).
+filter = '(package(=ah-hang-diag) & test(/^(macos::tests|engine::tests_macos)::/)) | (package(=ah-command-trace-server) & test(/^anti_halting::tests::test_(monitor_runs_real_hang_diagnostic_engine|a_progressing_command|an_exhausted_ladder|anti_halt_triggers|a_vanished_process)/)) | (package(=ah-notification-routing) & binary(=agent_session_anti_halting))'
+test-group = 'hang-diagnosis-fixtures'
 
 [[profile.default.overrides]]
 # Fleet-Connect M13's two-machine walk. It signs in on two real machines over
@@ -1459,7 +1484,7 @@ slow-timeout = { period = "60s", terminate-after = 9, grace-period = "10s" }
 [[profile.default.overrides]]
 # Command trace shim E2E tests are process-heavy and can exceed the default
 # 60-second timeout under workspace-wide contention.
-filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke) & not binary(passthrough_recorder)'
+filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke) & not binary(passthrough_recorder) & not binary(host_home_credential_capture)'
 test-group = 'command-trace-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
@@ -1599,6 +1624,10 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 filter = 'all()'
 setup = 'resource-guard'
 
+[[profile.single.scripts]]
+filter = 'package(cargo-test-catalog) & test(/^e2e_/)'
+setup = 'prebuild-nested-cargo-catalog-targets'
+
 # NOTE: the resource-guard script definition in [scripts.setup.resource-guard]
 # is shared across all profiles.
 
@@ -1728,7 +1757,7 @@ test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 
 [[profile.single.overrides]]
-filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke) & not binary(passthrough_recorder)'
+filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke) & not binary(passthrough_recorder) & not binary(host_home_credential_capture)'
 test-group = 'command-trace-e2e'
 
 [[profile.single.overrides]]
@@ -1853,6 +1882,9 @@ package(ah-mux) & (
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
+  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(direct_session_activity) & test(passthrough_claude_stop_hook_projects_awaiting_input_into_session_show)
+  | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
 | package(ah-cli) & binary(remote_agent_matrix)
 | package(ah-fs-snapshots-daemon) & binary(run_elevated)
@@ -1861,7 +1893,10 @@ package(ah-mux) & (
   | test(/terminal_interceptor::tests::/)
   | test(/acp_session::tests::terminal_/)
   | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
+  | test(/command_trace_bridge::live_anti_halting::tests::test_a_takeover_on_a_terminal_/)
 )
+| package(ah-background-proc) & test(/^manager::tests::test_takeover_terminal_/)
+| package(sandbox-seccomp) & binary(deny_risky_filter_enforcement)
 | package(ah-remote-session)
 | package(mock-agent) & binary(acp_integration)
 | package(acp-client-runs-scenario) & (
@@ -1875,6 +1910,7 @@ package(ah-mux) & (
 | package(ah-server) & binary(session_socket_tunnel_cross_machine)
 | package(ah-remote-session-daemon) & binary(m3_command_exec)
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
+| package(ah-command-trace-e2e-tests) & binary(host_home_credential_capture)
 '''
 test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
@@ -2307,6 +2343,9 @@ package(ah-mux) & (
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
+  | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
+  | binary(direct_session_activity) & test(passthrough_claude_stop_hook_projects_awaiting_input_into_session_show)
+  | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
 | package(ah-cli) & binary(remote_agent_matrix)
 | package(ah-fs-snapshots-daemon) & binary(run_elevated)
@@ -2315,7 +2354,10 @@ package(ah-mux) & (
   | test(/terminal_interceptor::tests::/)
   | test(/acp_session::tests::terminal_/)
   | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
+  | test(/command_trace_bridge::live_anti_halting::tests::test_a_takeover_on_a_terminal_/)
 )
+| package(ah-background-proc) & test(/^manager::tests::test_takeover_terminal_/)
+| package(sandbox-seccomp) & binary(deny_risky_filter_enforcement)
 | package(ah-remote-session)
 | package(mock-agent) & binary(acp_integration)
 | package(acp-client-runs-scenario) & (
@@ -2329,6 +2371,7 @@ package(ah-mux) & (
 | package(ah-server) & binary(session_socket_tunnel_cross_machine)
 | package(ah-remote-session-daemon) & binary(m3_command_exec)
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
+| package(ah-command-trace-e2e-tests) & binary(host_home_credential_capture)
 '''
 test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
