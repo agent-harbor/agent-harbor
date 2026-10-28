@@ -4715,6 +4715,8 @@ impl AgentStartArgs {
             attempt = watch.attempt + 1,
             "The agent met a usage limit at start; re-making the launch on the next account"
         );
+        // Only the Linux stand-in borrows it mutably.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut command = watch.rerun_command()?;
         #[cfg(target_os = "linux")]
         {
