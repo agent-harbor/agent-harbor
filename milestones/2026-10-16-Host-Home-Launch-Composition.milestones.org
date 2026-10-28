@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :next_steps: Verify HL15 on a fleet host (interactive `ai --ah-lite --no-tmux claude`/`codex`), then the rest of HL9 (the viewer status row on a terminal and the direct-launcher flag documentation). HL10 waits until a launch needs an explicit encrypted --account or a daemon-synced account.
-  :last_updated: 2026-10-27
-  :current_milestone: HL15
-  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?".
+  :last_updated: 2026-10-28
+  :current_milestone: HL16
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection. HL14 keeps tests and host-home Grok launches off the real ~/.grok/config.toml. HL15 (UXFIX, an interactive fleet test) and HL7: Enter and ESC typed into the session's own terminal reach the agent (the live viewer had claimed Enter; a single ESC killed an idle agent), and Claude Code gets a placeholder credential as ANTHROPIC_AUTH_TOKEN, so an interactive launch no longer asks "Do you want to use this API key?". HL16 (WTLEAK, from FC4): a launch that fails after preparing its Git worktree removes it, the test that leaked one checkout-sized worktree per ah-cli run uses a scratch repository and cache, and the suite fails a run that leaves a new worktree of its checkout in the real ~/.cache/ah/git-worktrees.
   :END:
 
 * Introduction
@@ -2322,3 +2322,222 @@
     - [ ] First-run Claude Code onboarding under default capture fails its
       =platform.claude.com= preflight (certificate alt name); investigate
       separately.
+
+** HL16: Test runs leave no Git worktree of the checkout in the real cache, and a failed launch removes its worktree (WTLEAK, from FC4)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL14
+   :complexity: small
+   :END:
+
+   Found in FC4: =~/.cache/ah/git-worktrees= on a workstation held 41
+   =ah_<pid>_<nanos>_0_main= entries (about 2.1 GB). 16 of them (1.7 GB) were
+   full checkouts of this agent-harbor checkout, registered in its =git
+   worktree list=, detached at this campaign's old commits (HL3, HL6,
+   MATRIXFIX and later), clean and unlocked, about one per full ah-cli test
+   run since 2026-10-15. =issues/2026-10-14-a-full-suite-run-leaves-a-git-worktree-of-the-agent-harbor-checkout-in-the-users-cache.org=
+   had recorded the same leak twice without finding the creator. No new
+   flag, subcommand or environment variable (=AH_CACHE_HOME= and
+   =XDG_CACHE_HOME= are the existing cache overrides).
+
+   Creator, with evidence. The name is the Git snapshot provider's
+   (=GitProvider::prepare_writable_workspace=, =git worktree add --detach=,
+   =crates/ah-fs-snapshots/src/git.rs=; the cache root is =AH_CACHE_HOME=,
+   else =XDG_CACHE_HOME=, else =~/.cache=). A watcher recorded, for every
+   new entry of the real cache, the creating process (the PID in the name),
+   its ancestors' command lines and their nextest variables, during
+   =just test-rust-package-focused ah-cli -E 'kind(test) & binary(/^a/)'=
+   on an unmodified tree (origin/agents 9f0b6d0e4f3). It caught
+   =account_selection_integration::agent_start_account_not_found_error=:
+   the test runs =ah agent start --agent codex --account nonexistent-account=
+   from the crate directory with the real cache, the launch prepares a
+   worktree of the checkout (=ah branch create=) before it resolves the
+   account, and the account error returns from =AgentStartArgs::run= past
+   every cleanup. Its worktree (=ah_594839_…_0_main=) stayed after the run,
+   and the test is scheduled just before the =acp_*= binaries, which is why
+   the issue saw the leaks next to =acp_round_trip_e2e='s directories. The
+   same watcher also caught four sandbox-availability probes
+   (=ah sandbox -- true= in =account_limits_capture_launch=,
+   =agent_launch_developer_caches=, =remote_llm_proxy_e2e= and
+   =common/host_names.rs=) preparing a transient worktree of the checkout in
+   the real cache; they removed it, but a killed probe would not have.
+
+   Production leaks too, so the launch was fixed, not only the test.
+   specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup" removes the
+   worktrees a session created when it ends, and
+   specs/FS-Snapshots/FS-Snapshots-Overview.md ("the CLI ensures cleanup on
+   normal exit and on SIGINT") and specs/CLI/gc.md (=ah/git-worktrees= holds
+   live session worktrees) keep none for later inspection. A real
+   =ah <agent> --working-copy worktree= (or =--fs-snapshots git=, or the
+   default =isolated= falling back to Git) left its worktree in two ways:
+   any error after the workspace was prepared (an unknown =--account=, a
+   refused data-source grant, a sandbox that cannot be built, …) returned
+   without removing it, and the plain non-sandboxed launch =exec=ed the
+   agent over the process that owned it, so it stayed even after a clean
+   exit. Unlike a ZFS clone, a Git worktree has no owner-liveness reaper.
+
+*** Deliverables
+    - [X] =ah <agent>= / =ah agent start= removes the Git worktree it
+      prepared on every exit of =AgentStartArgs::run=: a drop guard
+      (=GitWorktreeRemovedOnReturn=) runs the provider's cleanup
+      (=git worktree remove --force=, then =git worktree prune=) when the
+      function returns before the path that runs the agent removed it, and
+      the plain non-sandboxed launch with such a worktree waits for the agent
+      as the launcher's stand-in (signals forwarded, the agent's exit code
+      kept) instead of =exec=ing, then removes it. Reused branch worktrees
+      (=git:reuse:=) and other providers are unchanged.
+    - [X] The leaking test runs in a scratch repository with its cache root
+      (=AH_CACHE_HOME=, =XDG_CACHE_HOME=) in the same temporary directory,
+      which removes both on any exit, a panic included, so its worktree is
+      never registered in the checkout; it now also asserts that the failed
+      launch left no worktree. The four probes run in an empty scratch
+      directory (no repository, so no worktree) with a scratch cache root.
+    - [X] =task::tests::integration_test_codex_git_isolation= asserted the
+      opposite of the spec: that a completed =ah agent start --working-copy
+      isolated --fs-snapshots git= kept its worktree registered. The session
+      now records, while it runs, its working directory, that directory's
+      Git common directory and the file it wrote (a =runCmd= step of its
+      scenario), and the test asserts it ran in a worktree of the source
+      repository under the cache root and that the worktree and its
+      registration are gone afterwards.
+    - [X] Suite guard: =scripts/check-real-git-worktrees.sh=, run by
+      =scripts/run-test-suite.sh= next to the HL14 guard, records the entries
+      of =.cache/ah/git-worktrees= under every home a test could take for the
+      real one (the passwd entry, =$HOME=, =_AH_TEST_HOME=) and
+      =$XDG_CACHE_HOME= before the run, and fails the run, naming each new
+      entry and the repository it is registered in, when one is left that is
+      registered in the run's checkout or in a repository under the run's
+      temp root, or has no registration. It never removes anything. A new
+      entry registered in another repository (another checkout's concurrent
+      run, whose live worktree can exist at that moment) is listed as a
+      warning and does not fail the run.
+    - [X] The 16 leftovers registered in this checkout were removed (below);
+      the 2026-10-14 issue is marked fixed; the 2026-10-24 sandbox issue
+      points real sandboxes outliving a =SIGKILL=ed =ah= to the db-isolation
+      campaign.
+
+*** Verification
+    - Guard design. As for HL14, the writer is an =ah= child of a test, so
+      only a comparison around the whole run sees it, and the wrapper's
+      EXIT trap is where that sits. Unlike the Grok config, a worktree names
+      the repository it belongs to (its =.git= file), so the guard can tell
+      this run's leftovers from another run's live worktree instead of
+      failing on both. The snapshot is taken after the wrapper exports the
+      run's =AH_TEST_TMPDIR=, which is how fixture repositories of this run
+      are attributed.
+    - Mutation proof (scratch stand-in only). The new
+      =run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache=
+      fails with the wrapper's verify call replaced by =true= ("the foreign
+      worktree must be named") and with the guard's failing =exit 1= made
+      =exit 0= ("a run that left a worktree of this checkout must fail"); it
+      passes unmutated. End to end with a real =ah= child: the wrapper run
+      from a scratch repository with =HOME= and =_AH_TEST_HOME= naming a
+      scratch home ran =ah branch create --json --fs-snapshots git
+      --working-copy worktree= (which hands its worktree to its caller), and
+      the run failed with "ERROR: the test run left Git worktrees in the real
+      Agent Harbor cache: <scratch home>/.cache/ah/git-worktrees/ah_…_0_main
+      (registered in <scratch repo>/.git)", the entry left in place.
+    - Production fix. On the unmodified tree the test's launch left
+      =ah_594839_…_0_main= registered in the checkout (the watcher run
+      above). With the fix, the same command by hand in a scratch repository
+      with a scratch cache showed the worktree created
+      (=ah_3017241_…_0_main=), the launch failing with "Account
+      'nonexistent-account' not found", and the cache and =git worktree
+      list= empty afterwards.
+    - Cleanup of the existing leftovers (2026-10-27). Of 41 entries, 16 were
+      registered in this checkout's =git worktree list=, detached, unlocked
+      and clean, and no process had its working directory in them
+      (=/proc/*/cwd=); each was removed with =git worktree remove --force=,
+      then =git worktree prune= (1.7 GB). Left in place: 5 registered in
+      other checkouts (=history-backfill=, =credential-automation=,
+      =inbound-email=, =safety-prompts=, =dev='s =.repo= project), and 20
+      small entries whose =.git= points into removed temporary fixture
+      repositories under =~/.aht-*/run-*= (2026-09-30 to 2026-10-09; not
+      registered here). The baseline run's own =ah_594839_…= was removed the
+      same way after the fix was verified.
+    - test_name: agent_start_account_not_found_error
+      description: `ah agent start --agent codex --account nonexistent-account --fs-snapshots git --working-copy worktree` in a scratch repository with a scratch cache root fails with "not found", and leaves no entry in the cache and no worktree registered in the repository.
+      file: crates/ah-cli/tests/account_selection_integration.rs
+      status: passing 2026-10-28
+    - test_name: integration_test_codex_git_isolation
+      description: A non-sandboxed `ah agent start --agent codex --working-copy isolated --fs-snapshots git` session writes test.txt in a Git worktree of the source repository under the test's cache root (recorded by the session itself), never in the source checkout, and the worktree and its registration are gone when the launch exits.
+      file: crates/ah-cli/src/task.rs
+      status: passing 2026-10-28; its previous form ("expected exactly one Git-isolated workspace ... found []") fails once the launch removes its worktree
+    - test_name: run_test_suite_fails_a_run_that_leaves_a_worktree_in_the_real_cache
+      description: `scripts/run-test-suite.sh` around a command, with `HOME` and `_AH_TEST_HOME` naming a scratch home and a scratch repository as the checkout: a run that leaves no new entry passes; a new worktree registered in another repository is named but passes; a new worktree of the checkout fails the run although the command succeeded, named with its repository; an entry from before the run is not reported; nothing is removed.
+      file: crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs
+      status: passing 2026-10-28; fails with the wrapper's verify disabled or the guard's exit status forced to 0
+
+*** Implementation Details
+    Run: =just test-rust-package-focused ah-cli -E 'binary(account_selection_integration)'=
+    and =just test-rust-package-focused cargo-test-catalog -E 'test(/run_test_suite_fails_a_run_that/)'=.
+
+    - =crates/ah-cli/src/agent/start.rs=: =GitWorktreeRemovedOnReturn=
+      (armed right after =settle_launch_workspace=, a no-op when the
+      worktree is already gone), =is_launch_owned_git_worktree=, and the
+      worktree passed through =exec_agent_with_optional_request_capture= to
+      =run_prepared_command_and_exit=, which removes it after the agent
+      exits (a failed removal turns a successful exit into 1, as the
+      desktop path does).
+    - =crates/ah-cli/tests/account_selection_integration.rs=: the scratch
+      repository and cache root, and the no-leftover assertion.
+    - =crates/ah-cli/src/task.rs=: =integration_test_codex_git_isolation=.
+    - =crates/ah-cli/tests/{account_limits_capture_launch,agent_launch_developer_caches,remote_llm_proxy_e2e}.rs=,
+      =crates/ah-cli/tests/common/host_names.rs=: the probes' scratch
+      directory and cache root.
+    - =scripts/check-real-git-worktrees.sh= (new), =scripts/run-test-suite.sh=.
+    - Suites (2026-10-28, dev shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=,
+      every run through the new guard, which passed every time; the watcher
+      saw no new entry of this checkout in the real cache after the fix).
+      Baseline, unmodified tree: ah-cli =kind(test) & binary(/^a/)= 217/219,
+      =account_limits_capture_launch ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wrapper=
+      failing ("a proxy_header row …: []", the 2026-10-23 capture-launch
+      issue's test) and =acp_models_merge access_point_merges_models_with_prefixes=
+      timing out at 720 s under a host load of about 150. With the change:
+      ah-cli =binary(/^a/)= (which also selects the =ah-cli= lib and =ah= bin
+      unit tests), =remote_llm_proxy_e2e=, =held_login_remote_launch_e2e=,
+      3693/3699. Of the six failures, =tool_probe::tests::a_hung_tool_is_unavailable_within_the_limit=
+      passed rerun alone (load); the capture-wrapper test fails on the
+      baseline too; =vm::recipe::tests::layer3_cache_key_uses_stable_ah_source_identity_across_rebuilds=
+      (a source-line scan of =ah-vm/src/backends/lima.rs=) and
+      =vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget=
+      (=issues/2026-10-18-the-layer4-dockerfile-budget-test-fails-when-agent-harbor-public-is-not-checked-out.org=)
+      do not involve the launch; =task::tests::integration_test_dirty_starting_point_preserves_staged_changes=
+      fails alone in =ah task create='s dirty-tree refusal, before any launch
+      (=issues/2026-10-10-an-explicit-dirty-starting-point-is-refused-under-default-flags.org=);
+      =task::tests::integration_test_codex_git_isolation= failed because it
+      asserted the leak, and was rewritten (above). After that:
+      =integration_test_codex_*=, =account_selection_integration= and the
+      =agent::start= unit tests 315/315. cargo-test-catalog 821/824: the three
+      HL14 failures (=detected_pty_test_sources_are_accounted_for_by_resource_group=,
+      =e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group=,
+      and the 600 s timeout of
+      =e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout=).
+      Clippy (=-D warnings=, all targets) on ah-cli and cargo-test-catalog
+      and rustfmt are clean.
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/start.rs - The launch's worktree removal.
+    - crates/ah-cli/tests/account_selection_integration.rs - The leaking test and its regression assertion.
+    - crates/ah-cli/src/task.rs - The Git-isolation test, now asserting removal at session end.
+    - scripts/check-real-git-worktrees.sh - The suite guard.
+    - scripts/run-test-suite.sh - Snapshot and verify around every run.
+    - crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs - The guard's own test.
+
+*** Outstanding Tasks
+    - [ ] Other production paths still leave a Git worktree (found while
+      auditing; not changed here): =ah sandbox= returns early without
+      cleanup at two =?= on Linux (=directory_exposure=, =create_sandbox=)
+      and at several on macOS/Windows, and its macOS =execv= fallback never
+      cleans up; the Linux delegated-scope relaunch =SIGKILL=s the inner =ah=
+      250 ms after a stop signal, before a Git cleanup can finish; a stop
+      signal before the agent spawns (=stop_before_spawn=) exits without
+      cleanup; the local task manager never removes a Git task session's
+      worktree (=cleanup_arena_workspace= has no production caller); the
+      REST executor's in-memory cleanup map is lost on a daemon restart. A
+      =SIGKILL=ed =ah= leaves its worktree on every path; with
+      =AH_BRANCH_EPHEMERAL_OWNER= the worktree is not in the branch catalog,
+      so =ah branch rm= cannot reclaim it either. Age-based collection of such
+      leftovers belongs with the db-isolation campaign's GC.
+    - [ ] The 20 orphaned fixture worktrees and the 5 registered in other
+      checkouts remain in the shared cache for their owners.
