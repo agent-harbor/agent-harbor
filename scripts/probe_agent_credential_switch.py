@@ -2852,7 +2852,28 @@ def netns_command(argv: list[str]) -> list[str]:
         "exec unshare -U "
         f"--map-user={uid} --map-group={gid} -- {inner}"
     )
-    return ["unshare", "-rnm", "--", "sh", "-c", script]
+    # A PID namespace as well, so nothing the agent starts outlives the run.
+    # Agents fork detached helpers (`codex app-server --managed-daemon`, a
+    # D-Bus session bus, a keyring daemon) that escape the process group the
+    # caller signals. Without it they reparent to the host's init and live on,
+    # and every one of them holds a copy of the host mount table from the
+    # moment the namespace was made: a container root filesystem mounted then
+    # stays referenced, so the container's storage can no longer be destroyed.
+    # With the run as PID 1 of its own namespace, the kernel kills every
+    # remaining process when it exits; --kill-child forwards the death of the
+    # outer `unshare` as SIGTERM, which the inner run handles to clean up.
+    return [
+        "unshare",
+        "-rnm",
+        "--pid",
+        "--fork",
+        "--mount-proc",
+        "--kill-child=SIGTERM",
+        "--",
+        "sh",
+        "-c",
+        script,
+    ]
 
 
 def scrubbed_env() -> dict[str, str]:

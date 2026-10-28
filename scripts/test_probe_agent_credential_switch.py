@@ -6,15 +6,20 @@ classification of a measured run, retry-versus-side-request detection, the
 pinned-version parsing and coverage gate, and the rendering of version ranges.
 
 The measurement itself runs real agents and is exercised by
-`just probe-agent-credential-switch`; these tests need no agent, network or
-namespace.
+`just probe-agent-credential-switch`; these tests need no agent or network.
+One isolation test creates real user, mount and PID namespaces (skipped where
+the host forbids them) to prove no detached child outlives a run. No mocks.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -402,11 +407,34 @@ spec = "x"
 class IsolationTests(unittest.TestCase):
     def test_netns_command_maps_back_to_the_caller(self) -> None:
         command = probe.netns_command(["python3", "x.py"])
-        self.assertEqual(command[:3], ["unshare", "-rnm", "--"])
+        self.assertEqual(command[:2], ["unshare", "-rnm"])
+        self.assertIn("--pid", command)
+        self.assertIn("--fork", command)
         script = command[-1]
         self.assertIn("ip link set lo up", script)
         self.assertIn("--map-user=", script)
         self.assertIn("mount -t tmpfs", script)
+
+    @unittest.skipUnless(shutil.which("unshare"), "needs util-linux unshare")
+    def test_netns_command_leaves_no_detached_process_behind(self) -> None:
+        # Agents fork detached daemons; none may outlive the namespace, or it
+        # keeps a copy of the host mount table (and every mount in it) alive.
+        marker = f"{4000 + os.getpid() % 1000}.{os.getpid()}"
+        command = probe.netns_command(
+            ["sh", "-c", f"setsid sleep {marker} </dev/null >/dev/null 2>&1 & echo started"]
+        )
+        try:
+            completed = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        except OSError as error:
+            self.skipTest(f"cannot create namespaces here: {error}")
+        if completed.returncode != 0:
+            self.skipTest(f"cannot create namespaces here: {completed.stderr.strip()}")
+        self.assertIn("started", completed.stdout)
+        time.sleep(0.5)
+        survivors = subprocess.run(["pgrep", "-f", f"^sleep {marker}$"], capture_output=True, text=True)
+        if survivors.stdout.strip():
+            subprocess.run(["pkill", "-f", f"^sleep {marker}$"], check=False)
+        self.assertEqual(survivors.stdout.strip(), "", "a detached child outlived the namespace")
 
     def test_scrubbed_env_drops_credentials_and_proxies(self) -> None:
         saved = dict(probe.os.environ)
