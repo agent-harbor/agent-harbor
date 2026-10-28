@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-27
+  :resolved: 2026-10-29
   :observed_in: surfaced live by a sandboxed `ah claude` investigation session (ceacdfac, build `ah-fixed-9a1e7945673`); source read at `origin/agents` f5e2273c8c2 (worktree FF'd to it; the three files below are byte-identical between 72caa6f10f1 and f5e2273c8c2)
   :area: `crates/ah-cli/src/detach.rs` (`settle_detached_run` / `parse_final_message` / `finish_detached_report`), `crates/ah-cli/src/session_settle.rs` (report-file truncation, for contrast), `crates/ah-cli/src/session_report.rs` (the `(truncated)` render), specs/Sub-Session-Reporting.md
   :END:
@@ -118,3 +119,19 @@
     no-output notice reaching the =[external]= final message) is a distinct
     fidelity defect in the same function; see the field-test impressions and the
     =fix/ah-report-warning-bleed= work.
+
+* Resolution
+
+  Fixed on =agents= in =f318d8ae43d= ("fix(cli): mark a final-message
+  conclusion the report cut as truncated"). A =FinalMessage { text, truncated }=
+  and =recover_final_message= apply the 200-line / 16-KiB tail cut once and
+  report whether it cut; the bit is threaded through =SettledRun=,
+  =settle_detached_run=, =DetachedChildSettlement::settle= and =TerminalDetail=
+  so =finish_detached_report='s final-message branch sets =conclusion_truncated=
+  from =detail.conclusion_truncated= instead of the literal =false= (the
+  report-file branch is unchanged). =session_report.rs='s marker now says
+  "last" lines / "detached log" for the final-message source. Tests:
+  =a_long_final_message_keeps_its_tail= asserts =truncated= on over-cap cases
+  and =!truncated= exactly at the cap, and =a_cut_final_message_settles_as_a_truncated_conclusion=
+  checks the flag reaches the stored report and renders the marker (40 detach +
+  14 session_report lib tests green on the host at the landed tip).
