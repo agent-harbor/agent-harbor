@@ -38,6 +38,7 @@ pub mod auth;
 pub mod auth_host;
 pub mod ca;
 pub mod capture;
+pub mod credential_pipe;
 pub mod custody;
 pub mod health;
 pub mod injection;

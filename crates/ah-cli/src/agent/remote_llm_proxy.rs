@@ -403,6 +403,48 @@ pub fn macos_seatbelt_refusal(sandboxed: bool, allow_network: bool) -> Option<St
     })
 }
 
+/// Why a remote-mode launch cannot run in the default Windows sandbox, if it
+/// cannot (decision Q97). The job-object launcher injects the interpose
+/// shim into the relay, the first process of the session tree, and without
+/// `--allow-network` its policy is `loopback_only`: the relay could listen
+/// for the agent but never reach the proxy, nor tunnel the agent's other
+/// hosts, and the shim's policy has no per-destination allowlist that could
+/// admit the proxy alone (`specs/Sandboxing/Local-Sandboxing-on-Windows.md`
+/// §7.1). Refusing up front replaces the relay's `502` with what to do.
+/// Platform-independent so it is tested everywhere; only the Windows launch
+/// calls it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_job_object_refusal(sandboxed: bool, allow_network: bool) -> Option<String> {
+    (sandboxed && !allow_network).then(|| {
+        "remote mode cannot run in the default Windows sandbox: its network policy without \
+         --allow-network admits the loopback only, so the device relay could not reach the \
+         remote LLM proxy, and the policy has no egress allowlist that could admit the proxy \
+         alone. Launch with --allow-network true (the sandbox then allows all network) or \
+         with --no-sandbox"
+            .to_string()
+    })
+}
+
+/// Why remote mode cannot serve `agent` on a native Windows device, if it
+/// cannot (decision Q97). An agent that verifies TLS only against the
+/// operating system's trust store (`agy`'s Go frontend: Go's platform
+/// verifier on Windows ignores `SSL_CERT_FILE`) would need the proxy's CA in
+/// the Windows certificate store, which neither a launch nor, today,
+/// installation puts there (RLP-AREQ2 covers macOS only). Every other agent
+/// takes the CA per process, as on Linux. `windows` is whether this is a
+/// Windows host; the launch passes `cfg!(windows)`.
+pub fn windows_agent_refusal(agent: AgentSoftware, windows: bool) -> Option<String> {
+    (windows && verifies_only_against_system_trust(agent)).then(|| {
+        format!(
+            "`{agent}` verifies TLS only against the Windows certificate store, and nothing on \
+             Windows makes the LLM proxy's CA trusted there yet (RLP-AREQ2 covers macOS only); \
+             the launch is refused rather than sent to the provider directly. List `{agent}` in \
+             llm-proxy.direct-agents to launch it with this device's own login",
+            agent = agent.cli_arg()
+        )
+    })
+}
+
 impl std::fmt::Debug for RemoteLlmProxyLaunch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteLlmProxyLaunch")
@@ -592,6 +634,15 @@ pub fn resolve_for_launch(
         return Ok(None);
     };
     refuse_bridge_in_guest(guest.is_some(), bridge.as_ref())?;
+    // Decision Q97: on a Windows host, an agent that trusts only the
+    // system's certificate store is refused before anything is opened. A
+    // guest's agent runs on Linux and is not this host's.
+    let served_agent = bridge.as_ref().map_or(agent, |bridge| bridge.agent);
+    if guest.is_none() {
+        if let Some(refusal) = windows_agent_refusal(served_agent, cfg!(windows)) {
+            anyhow::bail!(refusal);
+        }
+    }
     if let Some(network) = guest {
         let url = proxy.url.origin().to_string();
         network.require_reachable(&url)?;
@@ -604,7 +655,7 @@ pub fn resolve_for_launch(
     let unserved = section.map(|section| section.unserved_agents).unwrap_or_default();
     Ok(Some(RemoteLlmProxyLaunch {
         proxy,
-        served_agent: bridge.as_ref().map_or(agent, |bridge| bridge.agent),
+        served_agent,
         bridge,
         config: std::sync::Arc::new(config),
         unserved,
@@ -904,6 +955,38 @@ pub enum RelayPlacement {
     /// `specs/3rd-Party-Agents/Credential-Switching-Shim.md`: no shim, the
     /// session's switches are substituted.
     OtherSandbox,
+    /// On a native Windows host without a sandbox (decision Q97). Q2 is open
+    /// for Windows as a whole, so no shim runs here either: the session's
+    /// switches are substituted.
+    WindowsHost,
+}
+
+impl RelayPlacement {
+    /// Where the relay of a launch runs: `sandboxed` is the launch's
+    /// sandbox, `linux_namespace_sandbox` whether that sandbox is the Linux
+    /// namespace sandbox (`--sandbox-type local` on Linux), and `windows`
+    /// whether this is a native Windows host. Platform-independent so every
+    /// platform's answer is tested everywhere; the launch passes
+    /// `cfg!(windows)`.
+    pub fn for_launch(sandboxed: bool, linux_namespace_sandbox: bool, windows: bool) -> Self {
+        match (sandboxed, linux_namespace_sandbox) {
+            (false, _) if windows => Self::WindowsHost,
+            (false, _) => Self::Host,
+            (true, true) => Self::LinuxNamespaceSandbox,
+            (true, false) => Self::OtherSandbox,
+        }
+    }
+
+    /// Why the credential shim cannot run beside the relay here, if it
+    /// cannot (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`
+    /// § Sandboxes and Q2).
+    const fn shim_refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Host | Self::LinuxNamespaceSandbox => None,
+            Self::OtherSandbox => Some("sandbox_placement_unsupported"),
+            Self::WindowsHost => Some("windows_placement_unsupported"),
+        }
+    }
 }
 
 /// How the agent of a session holds its placeholder login, as the
@@ -961,7 +1044,7 @@ fn may_run_credential_shim(
     login: Option<&ShimLogin<'_>>,
 ) -> bool {
     ah_credentials::switch_strategy::StrategyTable::measured().may_write_native_login(agent)
-        && placement != RelayPlacement::OtherSandbox
+        && placement.shim_refusal().is_none()
         && login.is_some()
 }
 
@@ -983,8 +1066,8 @@ pub(crate) fn plan_credential_shim(
     if !table.may_write_native_login(agent) {
         return Err("strategy_substitution");
     }
-    if placement == RelayPlacement::OtherSandbox {
-        return Err("sandbox_placement_unsupported");
+    if let Some(refusal) = placement.shim_refusal() {
+        return Err(refusal);
     }
     let login = login.ok_or("no_placeholder_login")?;
     // The proxy accepts only 1-128 printable characters without whitespace
@@ -1860,9 +1943,9 @@ fn cursor_session_config_dir(
 pub(crate) const GROK_EXTRA_CA_BUNDLE_ENV: &str = "GROK_EXTRA_CA_BUNDLE";
 
 /// Build the relay command around the prepared agent command.
-// Off Unix the credential hand-off refuses the launch before the relay is
-// built, so everything after it is unreachable there.
-#[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
+// Off Unix and Windows the credential hand-off refuses the launch before the
+// relay is built, so everything after it is unreachable there.
+#[cfg_attr(not(any(unix, windows)), allow(unreachable_code, unused_variables))]
 fn wrap_in_relay(
     prepared: &tokio::process::Command,
     agent: AgentSoftware,
@@ -1889,23 +1972,35 @@ fn wrap_in_relay(
     // The shim's per-session key goes to the relay on the same pipe as the
     // device token, never to the agent's environment; the relay hands it to
     // the shim and, on its authenticated link, to the proxy.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let shim_key = credential_shim.map(|_| ah_credentials::switch_shim::ShimKey::generate());
     #[cfg(unix)]
-    let fifo = llm_api_proxy::remote::relay::create_credential_fifo_with_shim_key(
-        out_dir,
+    let fifo: std::ffi::OsString =
+        llm_api_proxy::remote::relay::create_credential_fifo_with_shim_key(
+            out_dir,
+            &relay.capture_session_id,
+            relay.token.expose(),
+            shim_key.as_ref(),
+        )
+        .context("hand the device token to the relay")?
+        .into();
+    // Windows (decision Q97): a named pipe with an owner-only DACL that this
+    // process serves once; its name takes the FIFO's place.
+    #[cfg(windows)]
+    let fifo: std::ffi::OsString = llm_api_proxy::remote::relay::create_credential_pipe(
         &relay.capture_session_id,
         relay.token.expose(),
         shim_key.as_ref(),
     )
-    .context("hand the device token to the relay")?;
-    #[cfg(not(unix))]
-    let fifo: PathBuf = {
+    .context("hand the device token to the relay")?
+    .into();
+    #[cfg(not(any(unix, windows)))]
+    let fifo: std::ffi::OsString = {
         let _ = (&relay.token, &relay.capture_session_id);
         anyhow::bail!(
             "remote LLM proxy mode hands the device token to its relay on a named pipe, which \
-             this build supports on Unix only; the launch is refused rather than sent to the \
-             provider directly"
+             this build supports on Unix and Windows only; the launch is refused rather than \
+             sent to the provider directly"
         );
     };
 
@@ -1922,7 +2017,7 @@ fn wrap_in_relay(
         "--remote-proxy-ca-sha256".into(),
         relay.ca_sha256.clone().into(),
         "--remote-proxy-credential-fifo".into(),
-        fifo.into(),
+        fifo,
     ];
     if let Some(dial) = dial {
         args.push("--remote-proxy-dial".into());
@@ -3021,6 +3116,99 @@ mod tests {
         assert_eq!(macos_seatbelt_refusal(false, false), None);
     }
 
+    /// Decision Q97: the default Windows sandbox's `loopback_only` policy
+    /// leaves the relay no route to the proxy, so a sandboxed launch
+    /// without `--allow-network` is refused naming both ways out; with
+    /// `--allow-network` or without the sandbox it is not.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn windows_job_object_refuses_only_a_sandboxed_launch_without_network() {
+        let refusal = windows_job_object_refusal(true, false).expect("refused");
+        assert!(
+            refusal.contains("Windows sandbox")
+                && refusal.contains("--allow-network")
+                && refusal.contains("--no-sandbox"),
+            "{refusal}"
+        );
+        assert_eq!(windows_job_object_refusal(true, true), None);
+        assert_eq!(windows_job_object_refusal(false, false), None);
+    }
+
+    /// Decision Q97: on Windows only the agents that trust nothing but the
+    /// system's certificate store (agy) are refused, naming the agent and
+    /// `direct-agents`; every agent that takes the CA per process is served,
+    /// and nothing is refused on another platform.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn windows_refuses_only_the_agents_that_trust_only_the_system_store() {
+        let refusal = windows_agent_refusal(AgentSoftware::AntiGravity, true).expect("refused");
+        assert!(
+            refusal.contains("`agy`")
+                && refusal.contains("Windows certificate store")
+                && refusal.contains("llm-proxy.direct-agents"),
+            "{refusal}"
+        );
+        for agent in AgentSoftware::all() {
+            assert_eq!(
+                windows_agent_refusal(*agent, false),
+                None,
+                "{agent:?} is never refused off Windows here"
+            );
+            assert_eq!(
+                windows_agent_refusal(*agent, true).is_some(),
+                verifies_only_against_system_trust(*agent),
+                "{agent:?}"
+            );
+        }
+        for served in [
+            AgentSoftware::Claude,
+            AgentSoftware::Codex,
+            AgentSoftware::Grok,
+            AgentSoftware::Opencode,
+            AgentSoftware::Goose,
+        ] {
+            assert_eq!(windows_agent_refusal(served, true), None, "{served:?}");
+        }
+    }
+
+    /// Decision Q97: where the relay runs, per platform and sandbox, and
+    /// that no credential shim runs on Windows with or without a sandbox
+    /// (Credential-Switching-Shim.md Q2 is open for Windows).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn relay_placement_runs_no_shim_on_windows() {
+        assert_eq!(
+            RelayPlacement::for_launch(false, false, false),
+            RelayPlacement::Host
+        );
+        assert_eq!(
+            RelayPlacement::for_launch(true, true, false),
+            RelayPlacement::LinuxNamespaceSandbox
+        );
+        assert_eq!(
+            RelayPlacement::for_launch(true, false, false),
+            RelayPlacement::OtherSandbox
+        );
+        assert_eq!(
+            RelayPlacement::for_launch(false, false, true),
+            RelayPlacement::WindowsHost
+        );
+        assert_eq!(
+            RelayPlacement::for_launch(true, false, true),
+            RelayPlacement::OtherSandbox
+        );
+        assert_eq!(RelayPlacement::Host.shim_refusal(), None);
+        assert_eq!(RelayPlacement::LinuxNamespaceSandbox.shim_refusal(), None);
+        assert_eq!(
+            RelayPlacement::OtherSandbox.shim_refusal(),
+            Some("sandbox_placement_unsupported")
+        );
+        assert_eq!(
+            RelayPlacement::WindowsHost.shim_refusal(),
+            Some("windows_placement_unsupported")
+        );
+    }
+
     /// RLP-AREQ6 and decision Q34: the capture-session request carries the
     /// session's restricting policy and its affinity hint (a session under a
     /// policy is no longer refused); blank names and a policy that restricts
@@ -3115,6 +3303,34 @@ mod tests {
                 assert_eq!(launch.root, PathBuf::from("/session/root"));
                 assert_eq!(launch.layout, ConfigRoot::GoosePathRoot);
             }
+        }
+
+        /// Decision Q97: a Windows host without a sandbox runs no shim
+        /// either (Q2 of the shim spec is open for Windows as a whole); the
+        /// agent whose shim would run on Linux is substituted.
+        #[test]
+        fn a_windows_host_falls_back_to_substitution() {
+            let descriptor = chatgpt();
+            let goose = login(
+                &descriptor,
+                LoginDelivery::NativeFile,
+                ConfigRoot::GoosePathRoot,
+            );
+            assert!(!may_run_credential_shim(
+                AgentSoftware::Goose,
+                RelayPlacement::WindowsHost,
+                Some(&goose),
+            ));
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    RelayPlacement::WindowsHost,
+                    Some(goose),
+                )
+                .unwrap_err(),
+                "windows_placement_unsupported"
+            );
         }
 
         /// Q2 of the shim spec: a sandbox whose shim placement is not

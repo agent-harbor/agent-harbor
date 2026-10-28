@@ -266,6 +266,10 @@ The shim's channel in remote mode
 - **Every other sandbox** (macOS Seatbelt, a Windows job object): no shim
   (`sandbox_placement_unsupported`), the session is substituted. Q2 stays
   open for these.
+- **A native Windows host without a sandbox** (remote-mode decision Q97 of
+  [Remote-LLM-Proxy-Launch.md](../Remote-LLM-Proxy-Launch.md#-native-windows-devices-decision-q97)):
+  no shim either (`windows_placement_unsupported`), the session is
+  substituted, because Q2 is open for Windows as a whole.
 - **Devcontainer and VM guests**: no shim (guest relays have no link),
   substituted.
 

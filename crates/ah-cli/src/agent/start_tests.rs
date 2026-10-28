@@ -1211,7 +1211,8 @@ fn sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries
 /// Three claims the M6 socket design rests on, each of which was a measured
 /// surprise rather than a guess:
 ///
-///   1. `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH` are
+///   1. `AH_NOTIFY_SESSION_ID` (with its deprecated alias
+///      `AH_SUPERVISOR_SESSION_ID`) and `AH_SUPERVISOR_DAEMON_DB_PATH` are
 ///      dropped by the allowlist. That is the defect
 ///      `issues/2026-10-04-...-sandbox-env-allowlist.md` recorded, and it is
 ///      asserted as *intended* here: the fix narrowed the capability instead
@@ -1236,6 +1237,10 @@ fn sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries
 fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
     let parent = vec![
         (
+            crate::session_progress::ENV_NOTIFY_SESSION_ID.to_string(),
+            "ses_super".to_string(),
+        ),
+        (
             crate::session_progress::ENV_SUPERVISOR_SESSION_ID.to_string(),
             "ses_super".to_string(),
         ),
@@ -1252,6 +1257,7 @@ fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
     let environment = build_sandbox_process_environment(parent, std::iter::empty());
     let as_map: BTreeMap<_, _> = environment.into_iter().collect();
     for dropped in [
+        crate::session_progress::ENV_NOTIFY_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
         crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET,
@@ -1264,6 +1270,7 @@ fn the_sandbox_env_carries_a_capability_and_not_the_supervisors_ledger() {
     }
 
     for carried in [
+        crate::session_progress::ENV_NOTIFY_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_SESSION_ID,
         crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
     ] {
@@ -2748,7 +2755,10 @@ async fn sub_session_reporting_launch_contract() {
     let _real_home = EnvVarGuard::set_path("_AH_TEST_HOME", home.path());
     let _db = EnvVarGuard::set_path("AH_DAEMON_DB_PATH", &home.path().join("daemon.db"));
     let _recordings = EnvVarGuard::set_path("AH_RECORDINGS_DIR", &home.path().join("recordings"));
+    // The deprecated alias as the only recipient input: it must still name
+    // the waiting parent.
     let _parent = EnvVarGuard::set("AH_SUPERVISOR_SESSION_ID", "waiting-parent");
+    let _notify = EnvVarGuard::remove("AH_NOTIFY_SESSION_ID");
     let _enclosing = EnvVarGuard::remove("AH_SESSION_ID");
     let _runner = EnvVarGuard::remove("AH_TASK_MANAGER_SOCKET");
     let _launch_context = EnvVarGuard::remove("AH_LAUNCH_REPORTING_CONTEXT");
@@ -2860,6 +2870,7 @@ async fn sub_session_reporting_launch_contract() {
         );
     }
     let _no_parent = EnvVarGuard::remove("AH_SUPERVISOR_SESSION_ID");
+    let _no_notify = EnvVarGuard::remove("AH_NOTIFY_SESSION_ID");
     for &software in AgentSoftware::all() {
         for id in [None, Some("child-claude")] {
             let mut config = AgentLaunchConfig::new(home.path()).prompt("unchanged");

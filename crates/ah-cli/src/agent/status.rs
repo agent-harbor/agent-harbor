@@ -557,6 +557,24 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.by)
                 );
             }
+            SessionEvent::LlmTraffic(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] LLM_TRAFFIC: {} {} chunk {}/{}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.exchange_id),
+                    String::from_utf8_lossy(&e.part),
+                    e.chunk_index + 1,
+                    e.chunk_count
+                );
+            }
+            SessionEvent::LlmTrafficCapReached(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] LLM_TRAFFIC_CAP_REACHED: {} of {} bytes captured",
+                    timestamp, e.captured_bytes, e.max_bytes
+                );
+            }
         }
     }
 }

@@ -458,6 +458,8 @@ for line in sys.stdin:
             .env("AH_CLAUDE_BINARY", bin.join("claude"))
             .env_remove("AH_SESSION_ID")
             .env_remove("AH_SUPERVISOR_SESSION_ID")
+            .env_remove("AH_NOTIFY_SESSION_ID")
+            .env_remove("AH_PARENT_SESSION_ID")
             .env_remove("IN_AGENT_SHELL")
             .args(args);
         let mut command = tokio::process::Command::from(command);

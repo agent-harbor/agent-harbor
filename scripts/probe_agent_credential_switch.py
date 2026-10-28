@@ -2877,9 +2877,17 @@ def netns_command(argv: list[str]) -> list[str]:
     # With the run as PID 1 of its own namespace, the kernel kills every
     # remaining process when it exits; --kill-child forwards the death of the
     # outer `unshare` as SIGTERM, which the inner run handles to clean up.
+    #
+    # Slave propagation, not unshare's default private: the namespace then
+    # still receives the host's unmounts, so even while a run is alive it holds
+    # only the mounts the host currently has. A private copy keeps every mount
+    # that existed when it was made, which pins a container stopped meanwhile.
+    # The tmpfs over /run/user/<uid> stays private: slave mounts never
+    # propagate back to the host.
     return [
         "unshare",
         "-rnm",
+        "--propagation=slave",
         "--pid",
         "--fork",
         "--mount-proc",

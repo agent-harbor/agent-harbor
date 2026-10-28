@@ -4533,6 +4533,145 @@ pub struct SessionLlmRequestCapture {
         deserialize_with = "session_event_json::deserialize_option_json_bytes"
     )]
     pub cache_observation: Option<Vec<u8>>,
+    /// The captured exchange this request is (`specs/Halt-Discovery.md` §
+    /// "LLM traffic capture in AHR"): the `exchangeId` of the
+    /// [`SessionLlmTrafficEvent`]s that hold its full request and response,
+    /// when the session captured its LLM traffic. `None` otherwise.
+    #[serde(
+        rename = "exchangeId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub exchange_id: Option<Vec<u8>>,
+}
+
+/// The `part` of a [`SessionLlmTrafficEvent`] that carries a request.
+pub const LLM_TRAFFIC_PART_REQUEST: &str = "request";
+/// The `part` of a [`SessionLlmTrafficEvent`] that carries a response.
+pub const LLM_TRAFFIC_PART_RESPONSE: &str = "response";
+
+/// One chunk of one part (the request or the response) of one LLM exchange
+/// the proxy captured (`specs/Halt-Discovery.md` § "LLM traffic capture in
+/// AHR", HD-AREQ5).
+///
+/// A part is split into chunks so that no single notification or AHR record
+/// has to hold a whole multi-megabyte body; the chunks of a part share its
+/// `exchangeId` and `part`, are numbered from 0, and concatenate to the
+/// redacted body. Chunk 0 also carries the part's [`LlmTrafficHead`] as JSON.
+/// A streamed response is its event sequence: the SSE text, or the WebSocket
+/// frames one per line.
+///
+/// Everything here was redacted before it was written: credential headers
+/// lose their values and credential material in bodies is replaced by
+/// `[REDACTED:<detector>]` markers.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionLlmTrafficEvent {
+    /// The exchange this chunk belongs to; the `exchangeId` of the linked
+    /// `LlmRequest`, when there is one. UTF-8.
+    #[serde(
+        rename = "exchangeId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub exchange_id: Vec<u8>,
+    /// [`LLM_TRAFFIC_PART_REQUEST`] or [`LLM_TRAFFIC_PART_RESPONSE`]. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub part: Vec<u8>,
+    /// This chunk's position in its part, from 0.
+    #[serde(rename = "chunkIndex")]
+    pub chunk_index: u32,
+    /// How many chunks the part has.
+    #[serde(rename = "chunkCount")]
+    pub chunk_count: u32,
+    /// On chunk 0, the part's [`LlmTrafficHead`] as JSON; empty on the others.
+    #[serde(
+        default,
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub head: Vec<u8>,
+    /// This chunk of the redacted body. UTF-8.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub body: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// The head of one captured request or response: what a reader needs besides
+/// the body. Carried as JSON in [`SessionLlmTrafficEvent::head`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmTrafficHead {
+    /// `http` or `websocket`.
+    pub transport: String,
+    /// The request method (`POST`, or `GET` for a WebSocket upgrade).
+    #[serde(default)]
+    pub method: String,
+    /// The provider host the agent addressed.
+    #[serde(default)]
+    pub host: String,
+    /// The request path.
+    #[serde(default)]
+    pub path: String,
+    /// The response status; absent on a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// The headers, in order, values redacted.
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    /// Whether the exchange is an LLM inference call (the proxy also routes
+    /// the provider's other endpoints: model lists, telemetry, …).
+    #[serde(default)]
+    pub inference: bool,
+    /// Length of the whole redacted body, in bytes.
+    #[serde(default)]
+    pub body_bytes: u64,
+    /// How many values the redaction replaced in this part.
+    #[serde(default)]
+    pub redactions: u32,
+    /// The body is not the whole exchange: the response ended before it
+    /// completed (the stream broke, or the agent went away).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
+    /// The body was not text and was not stored; `body` says what it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub body_omitted: bool,
+}
+
+/// The session's LLM traffic reached `monitoring.llm-traffic-max-bytes`: the
+/// capture stopped, and no later exchange of the session is in the AHR file
+/// (`specs/Halt-Discovery.md` § "LLM traffic capture in AHR"). Recorded once.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionLlmTrafficCapReachedEvent {
+    /// Traffic captured before the cap, in bytes.
+    #[serde(rename = "capturedBytes")]
+    pub captured_bytes: u64,
+    /// The configured cap, in bytes.
+    #[serde(rename = "maxBytes")]
+    pub max_bytes: u64,
+    /// The first exchange that was not captured. UTF-8.
+    #[serde(
+        rename = "droppedExchangeId",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub dropped_exchange_id: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
 }
 
 /// Context files tracking event — reports which files are in the agent's context.
@@ -5572,6 +5711,12 @@ pub enum SessionEvent {
     /// union indices of every earlier variant are unchanged. See
     /// `specs/Inbox-Prioritization.md`.
     PriorityChanged(SessionPriorityChangedEvent),
+    /// One chunk of a captured LLM request or response (HD-AREQ5,
+    /// `specs/Halt-Discovery.md` § "LLM traffic capture in AHR"). Appended
+    /// after every earlier variant so their SSZ union indices are unchanged.
+    LlmTraffic(SessionLlmTrafficEvent),
+    /// The session's LLM traffic capture reached its size cap and stopped.
+    LlmTrafficCapReached(SessionLlmTrafficCapReachedEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -5684,6 +5829,8 @@ impl SessionEvent {
             SessionEvent::SessionRateLimitWaitCompleted(event) => event.timestamp,
             SessionEvent::SessionAccountSwitched(event) => event.timestamp,
             SessionEvent::PriorityChanged(event) => event.timestamp,
+            SessionEvent::LlmTraffic(event) => event.timestamp,
+            SessionEvent::LlmTrafficCapReached(event) => event.timestamp,
         }
     }
 
@@ -11611,7 +11758,8 @@ pub struct SubSessionLaunchEnvelope {
     /// the command — and the daemon database holding its notification queue.
     ///
     /// A sub-session's launcher hands it on as the supervisor channel
-    /// (`AH_SUPERVISOR_SESSION_ID` / `AH_SUPERVISOR_DAEMON_DB_PATH`,
+    /// (`AH_NOTIFY_SESSION_ID`, with its deprecated alias
+    /// `AH_SUPERVISOR_SESSION_ID`, and `AH_SUPERVISOR_DAEMON_DB_PATH`,
     /// `specs/Agent-Notification-Channel.md` § "Whose queue a producer
     /// publishes to"), so a finding a sub-session confirms mid-run reaches the
     /// agent waiting on the command rather than the sub-session's own recording
@@ -11636,9 +11784,13 @@ pub struct SubSessionSupervisor {
 }
 
 impl SubSessionSupervisor {
-    /// The variable naming the supervising session (`ah-cli`'s
+    /// The variable naming the notification recipient (`ah-cli`'s
+    /// `session_progress::ENV_NOTIFY_SESSION_ID`).
+    pub const SESSION_ENV: &'static str = "AH_NOTIFY_SESSION_ID";
+    /// Its deprecated alias, exported beside it with the same value for
+    /// launchers that predate the split (`ah-cli`'s
     /// `session_progress::ENV_SUPERVISOR_SESSION_ID`).
-    pub const SESSION_ENV: &'static str = "AH_SUPERVISOR_SESSION_ID";
+    pub const LEGACY_SESSION_ENV: &'static str = "AH_SUPERVISOR_SESSION_ID";
     /// The variable naming its daemon database (`ah-cli`'s
     /// `session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH`).
     pub const DATABASE_ENV: &'static str = "AH_SUPERVISOR_DAEMON_DB_PATH";
@@ -11646,7 +11798,13 @@ impl SubSessionSupervisor {
     /// The environment a sub-session's launcher is started with.
     #[must_use]
     pub fn launcher_env(&self) -> Vec<(String, String)> {
-        let mut env = vec![(Self::SESSION_ENV.to_string(), self.session_id.clone())];
+        let mut env = vec![
+            (Self::SESSION_ENV.to_string(), self.session_id.clone()),
+            (
+                Self::LEGACY_SESSION_ENV.to_string(),
+                self.session_id.clone(),
+            ),
+        ];
         if let Some(database) = &self.database {
             env.push((Self::DATABASE_ENV.to_string(), database.clone()));
         }
@@ -15058,6 +15216,7 @@ mod tests {
         assert_eq!(
             envelope.supervisor.as_ref().map(SubSessionSupervisor::launcher_env),
             Some(vec![
+                ("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()),
                 (
                     "AH_SUPERVISOR_SESSION_ID".to_string(),
                     "ses_parent".to_string()
@@ -15072,6 +15231,6 @@ mod tests {
             session_id: "ses_parent".into(),
             database: None,
         };
-        assert_eq!(bare.launcher_env().len(), 1);
+        assert_eq!(bare.launcher_env().len(), 2);
     }
 }

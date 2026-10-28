@@ -986,6 +986,8 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
         SessionEvent::PriorityChanged(_) => "priority_changed",
+        SessionEvent::LlmTraffic(_) => "llm_traffic",
+        SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
     }
 }
 
@@ -7797,6 +7799,7 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::ToolResult(_))
                             | Ok(ExpectedEventRequest::QuestionAsked(_))
                             | Ok(ExpectedEventRequest::RateLimitAbsorbed(_))
+                            | Ok(ExpectedEventRequest::LlmTraffic(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are
@@ -14346,10 +14349,13 @@ mod tests {
         assert!(no_slot.args.windows(2).any(|pair| pair == ["--home-isolation", "isolated"]));
         assert_eq!(
             no_slot.env,
-            vec![(
-                "AH_SUPERVISOR_SESSION_ID".to_string(),
-                "ses_parent".to_string()
-            )]
+            vec![
+                ("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()),
+                (
+                    "AH_SUPERVISOR_SESSION_ID".to_string(),
+                    "ses_parent".to_string()
+                ),
+            ]
         );
         let slotted = plan(1);
         assert!(slotted.args.windows(2).any(|pair| pair == ["--account", "work"]));
@@ -14617,10 +14623,13 @@ mod tests {
             }
             assert_eq!(
                 plan.env,
-                vec![(
-                    "AH_SUPERVISOR_SESSION_ID".to_string(),
-                    "ses_parent".to_string()
-                )],
+                vec![
+                    ("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()),
+                    (
+                        "AH_SUPERVISOR_SESSION_ID".to_string(),
+                        "ses_parent".to_string()
+                    ),
+                ],
                 "the supervisor channel comes from the task row"
             );
         }
@@ -15311,6 +15320,11 @@ mod tests {
         );
         assert!(launcher.windows(2).any(|pair| pair == ["--home-isolation", "isolated"]));
         assert!(launcher.windows(2).any(|pair| pair == ["--account", "work"]));
+        assert!(
+            inputs
+                .env_vars
+                .contains(&("AH_NOTIFY_SESSION_ID".to_string(), "ses_parent".to_string()))
+        );
         assert!(inputs.env_vars.contains(&(
             "AH_SUPERVISOR_SESSION_ID".to_string(),
             "ses_parent".to_string()

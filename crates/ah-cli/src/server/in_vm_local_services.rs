@@ -4393,7 +4393,9 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::SessionWaitingForRateLimitReset(_)
         | RestSessionEvent::SessionRateLimitWaitCompleted(_)
         | RestSessionEvent::SessionAccountSwitched(_)
-        | RestSessionEvent::PriorityChanged(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::PriorityChanged(_)
+        | RestSessionEvent::LlmTrafficCapReached(_) => EVENT_TAG_SESSION_INFO,
+        RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
@@ -6762,6 +6764,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
             profile: None,
             plaintext_artifacts: Some(true),
             record_llm_bodies: None,
+            ..Default::default()
         },
         ca_dir.join("plaintext"),
         Some("the in-VM local MITM capture service"),

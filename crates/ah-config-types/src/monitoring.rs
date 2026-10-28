@@ -16,6 +16,12 @@
 //! Both sections are **security-critical in their entirety**: every key in them
 //! appears in the security-critical set, so they are resolved by the monotonic
 //! lattice rather than by ordinary precedence.
+//!
+//! Halt Discovery (HD-AREQ5) added `monitoring.record-llm-traffic-in-ahr` and
+//! `monitoring.llm-traffic-max-bytes`: the opt-in to keep a session's full,
+//! redacted LLM traffic in its AHR file, and its per-session cap
+//! ([`AhrTrafficCapture`]; `specs/Halt-Discovery.md` § "LLM traffic capture in
+//! AHR").
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -61,6 +67,109 @@ pub struct MonitoringConfig {
     /// Key: `monitoring.record-llm-bodies`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub record_llm_bodies: Option<bool>,
+
+    /// Whether the session's AHR file keeps the full LLM proxy traffic: every
+    /// request body and every response (a streamed response as its event
+    /// sequence), redacted, linked to the `LlmRequest` events.
+    ///
+    /// Opt-in (off by default), and refused under a third-party grant with
+    /// [`RAW_BODY_CAPTURE_FORBIDDEN_ID`], the same rule that refuses raw body
+    /// capture. See `specs/Halt-Discovery.md` § "LLM traffic capture in AHR"
+    /// and [`AhrTrafficCapture::resolve`].
+    ///
+    /// Key: `monitoring.record-llm-traffic-in-ahr`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_llm_traffic_in_ahr: Option<bool>,
+
+    /// The most captured LLM traffic one session's AHR file may hold. When the
+    /// next exchange would pass it, the capture stops and a notice is recorded
+    /// in the AHR file instead.
+    ///
+    /// A byte size: an integer number of bytes, or a string with a binary or
+    /// decimal unit (`"2GiB"`, `"512MiB"`, `"100MB"`). Default
+    /// [`DEFAULT_LLM_TRAFFIC_MAX_BYTES`] (2 GiB).
+    ///
+    /// Key: `monitoring.llm-traffic-max-bytes`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm_traffic_max_bytes: Option<ByteSize>,
+}
+
+impl MonitoringConfig {
+    /// A section that asks only for the AHR traffic capture, as a launcher's
+    /// `--record-llm-traffic-in-ahr` / `--llm-traffic-max-bytes` flags spell it.
+    pub fn llm_traffic_request(record: bool, max_bytes: Option<ByteSize>) -> Self {
+        Self {
+            record_llm_traffic_in_ahr: Some(record),
+            llm_traffic_max_bytes: max_bytes,
+            ..Self::default()
+        }
+    }
+}
+
+/// The default of `monitoring.llm-traffic-max-bytes`: 2 GiB per session.
+pub const DEFAULT_LLM_TRAFFIC_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// A configured byte size: an integer number of bytes, or a string with a unit.
+///
+/// Both spellings are accepted because TOML has both, and a key whose type is
+/// wrong fails the whole configuration file (`config-core`'s root is
+/// `deny_unknown_fields` and fully typed): `llm-traffic-max-bytes = 1048576`
+/// must not stop every other key from loading.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum ByteSize {
+    /// A plain number of bytes.
+    Bytes(u64),
+    /// A number with a unit: `B`, `KB`/`MB`/`GB`/`TB` (powers of 1000) or
+    /// `KiB`/`MiB`/`GiB`/`TiB` (powers of 1024), case-insensitive, optional
+    /// whitespace between number and unit. A string without a unit is bytes.
+    Text(String),
+}
+
+impl ByteSize {
+    /// The size in bytes, or a description of why the spelling is not one.
+    pub fn bytes(&self) -> Result<u64, String> {
+        match self {
+            ByteSize::Bytes(bytes) => Ok(*bytes),
+            ByteSize::Text(text) => parse_byte_size(text),
+        }
+    }
+}
+
+/// Parse a byte-size spelling ([`ByteSize::Text`]).
+pub fn parse_byte_size(text: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    let split = trimmed.find(|c: char| !c.is_ascii_digit()).unwrap_or(trimmed.len());
+    let (number, unit) = trimmed.split_at(split);
+    if number.is_empty() {
+        return Err(format!(
+            "{text:?} is not a byte size: it does not start with a number"
+        ));
+    }
+    let number: u64 = number
+        .parse()
+        .map_err(|error| format!("{text:?} is not a byte size: {error}"))?;
+    let multiplier: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "kb" => 1_000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "tb" => 1_000_000_000_000,
+        "kib" => 1 << 10,
+        "mib" => 1 << 20,
+        "gib" => 1 << 30,
+        "tib" => 1 << 40,
+        other => {
+            return Err(format!(
+                "{text:?} is not a byte size: unknown unit {other:?} (use B, KB, MB, GB, TB, \
+                 KiB, MiB, GiB or TiB)"
+            ));
+        }
+    };
+    number
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("{text:?} is not a byte size: it overflows 64 bits"))
 }
 
 /// The `[session]` section.
@@ -274,6 +383,12 @@ pub const RAW_BODY_CAPTURE_FORBIDDEN_ID: &str = "ahr_raw_body_capture_forbidden"
 /// session whose trust class forbids it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RawBodyCaptureForbidden {
+    /// The configuration key that asked for raw bodies:
+    /// [`RECORD_LLM_BODIES_KEY`] (the `requests.jsonl` sink) or
+    /// [`RECORD_LLM_TRAFFIC_IN_AHR_KEY`] (the AHR traffic capture). One rule
+    /// and one id refuse both (`specs/Halt-Discovery.md` § "LLM traffic
+    /// capture in AHR").
+    pub key: &'static str,
     /// The trust class of the session that asked, by its stable id.
     pub trust_class: &'static str,
     /// What asked, when the caller knows.
@@ -292,8 +407,9 @@ impl fmt::Display for RawBodyCaptureForbidden {
         write!(
             f,
             "{id}: refusing to launch — raw LLM request-body capture \
-             (`monitoring.record-llm-bodies`) was requested",
-            id = RAW_BODY_CAPTURE_FORBIDDEN_ID
+             (`{key}`) was requested",
+            id = RAW_BODY_CAPTURE_FORBIDDEN_ID,
+            key = self.key
         )?;
         if let Some(by) = &self.requested_by {
             write!(f, " by {by}")?;
@@ -389,6 +505,7 @@ impl RawBodyCaptureSink {
                 Ok(Some(Self::for_trusted_local(witness, path)))
             }
             SessionTrustClass::ThirdPartyNoStore(_) => Err(RawBodyCaptureForbidden {
+                key: RECORD_LLM_BODIES_KEY,
                 trust_class: trust.id(),
                 requested_by: requested_by.map(ToOwned::to_owned),
             }),
@@ -398,6 +515,110 @@ impl RawBodyCaptureSink {
     /// The sink path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+/// The dotted key of [`MonitoringConfig::record_llm_bodies`].
+pub const RECORD_LLM_BODIES_KEY: &str = "monitoring.record-llm-bodies";
+
+/// The dotted key of [`MonitoringConfig::record_llm_traffic_in_ahr`].
+pub const RECORD_LLM_TRAFFIC_IN_AHR_KEY: &str = "monitoring.record-llm-traffic-in-ahr";
+
+/// The dotted key of [`MonitoringConfig::llm_traffic_max_bytes`].
+pub const LLM_TRAFFIC_MAX_BYTES_KEY: &str = "monitoring.llm-traffic-max-bytes";
+
+// ---------------------------------------------------------------------------
+// Halt Discovery (HD-AREQ5): the full LLM traffic in the session's AHR file
+// ---------------------------------------------------------------------------
+
+/// Why a `[monitoring]` traffic-capture configuration cannot be honoured.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AhrTrafficCaptureError {
+    /// The session is under a third-party grant: refused with the raw-body
+    /// rule and id ([`RAW_BODY_CAPTURE_FORBIDDEN_ID`]).
+    Forbidden(RawBodyCaptureForbidden),
+    /// `llm-traffic-max-bytes` is not a byte size.
+    InvalidMaxBytes(String),
+}
+
+impl fmt::Display for AhrTrafficCaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Forbidden(refusal) => refusal.fmt(f),
+            Self::InvalidMaxBytes(reason) => {
+                write!(f, "`{LLM_TRAFFIC_MAX_BYTES_KEY}`: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AhrTrafficCaptureError {}
+
+/// Permission to write a session's full LLM traffic into its AHR file, with
+/// the per-session size cap.
+///
+/// Shaped like [`RawBodyCaptureSink`] and for the same reason: the traffic is
+/// the complete request and response payloads, which a `third_party_no_store`
+/// session must not store, so the value's only constructor takes the
+/// trusted-local witness and a third-party session holds nothing to capture
+/// with. `specs/Halt-Discovery.md` § "LLM traffic capture in AHR": *"Sessions
+/// under a third-party grant are refused, with the same rule and error that
+/// already refuse raw body capture (`ahr_raw_body_capture_forbidden`)."*
+#[derive(Debug)]
+pub struct AhrTrafficCapture {
+    max_bytes: u64,
+    _sealed: (),
+}
+
+impl AhrTrafficCapture {
+    /// The only constructor.
+    pub fn for_trusted_local(_witness: &TrustedLocalWitness, max_bytes: u64) -> Self {
+        Self {
+            max_bytes,
+            _sealed: (),
+        }
+    }
+
+    /// Decide whether the capture runs.
+    ///
+    /// | `record-llm-traffic-in-ahr` | trust class | result |
+    /// |---|---|---|
+    /// | `Some(true)` | `trusted-local` | `Ok(Some(capture))` |
+    /// | `Some(true)` | `third-party-no-store` | **`Err(Forbidden)`** |
+    /// | `Some(false)` / absent | either | `Ok(None)`: the key's default is off |
+    ///
+    /// A malformed `llm-traffic-max-bytes` is an error only when the capture
+    /// would run: it is the capture's own setting, and a session that does not
+    /// capture has nothing to bound.
+    pub fn resolve(
+        trust: &SessionTrustClass,
+        monitoring: &MonitoringConfig,
+        requested_by: Option<&str>,
+    ) -> Result<Option<Self>, AhrTrafficCaptureError> {
+        if monitoring.record_llm_traffic_in_ahr != Some(true) {
+            return Ok(None);
+        }
+        match trust {
+            SessionTrustClass::TrustedLocal(witness) => {
+                let max_bytes = match &monitoring.llm_traffic_max_bytes {
+                    Some(size) => size.bytes().map_err(AhrTrafficCaptureError::InvalidMaxBytes)?,
+                    None => DEFAULT_LLM_TRAFFIC_MAX_BYTES,
+                };
+                Ok(Some(Self::for_trusted_local(witness, max_bytes)))
+            }
+            SessionTrustClass::ThirdPartyNoStore(_) => {
+                Err(AhrTrafficCaptureError::Forbidden(RawBodyCaptureForbidden {
+                    key: RECORD_LLM_TRAFFIC_IN_AHR_KEY,
+                    trust_class: trust.id(),
+                    requested_by: requested_by.map(ToOwned::to_owned),
+                }))
+            }
+        }
+    }
+
+    /// The per-session cap on captured traffic, in bytes.
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
     }
 }
 
@@ -421,12 +642,20 @@ mod tests {
             profile: Some(THIRD_PARTY_MONITORING_PROFILE.to_string()),
             plaintext_artifacts: Some(false),
             record_llm_bodies: Some(false),
+            record_llm_traffic_in_ahr: Some(false),
+            llm_traffic_max_bytes: Some(ByteSize::Text("2GiB".to_string())),
         };
         let json = serde_json::to_value(&monitoring).expect("serializes");
         let object = json.as_object().expect("an object");
-        // Three keys, all present, all spelled as the floor's dotted suffixes.
-        assert_eq!(object.len(), 3);
-        for suffix in ["profile", "plaintext-artifacts", "record-llm-bodies"] {
+        // Five keys, all present, all spelled as the floor's dotted suffixes.
+        assert_eq!(object.len(), 5);
+        for suffix in [
+            "profile",
+            "plaintext-artifacts",
+            "record-llm-bodies",
+            "record-llm-traffic-in-ahr",
+            "llm-traffic-max-bytes",
+        ] {
             assert!(object.contains_key(suffix), "missing {suffix}: {json}");
             let dotted = format!("monitoring.{suffix}");
             assert!(
@@ -473,7 +702,7 @@ mod tests {
         MonitoringConfig {
             profile: None,
             plaintext_artifacts,
-            record_llm_bodies: None,
+            ..MonitoringConfig::default()
         }
     }
 
@@ -667,8 +896,8 @@ mod tests {
         fn monitoring(record_llm_bodies: Option<bool>) -> MonitoringConfig {
             MonitoringConfig {
                 profile: None,
-                plaintext_artifacts: None,
                 record_llm_bodies,
+                ..MonitoringConfig::default()
             }
         }
 
@@ -750,6 +979,147 @@ mod tests {
         assert!(
             SecurityCriticalKey::from_dotted("monitoring.record-llm-bodies").is_some(),
             "the key this control names must be in the security-critical set"
+        );
+    }
+
+    fn traffic(record: Option<bool>, max_bytes: Option<ByteSize>) -> MonitoringConfig {
+        MonitoringConfig {
+            record_llm_traffic_in_ahr: record,
+            llm_traffic_max_bytes: max_bytes,
+            ..MonitoringConfig::default()
+        }
+    }
+
+    /// HD-AREQ5's decision table, swept over (record × trust class): the
+    /// capture runs only when asked for in a trusted-local session, and a
+    /// third-party session that asks is refused with the raw-body id rather
+    /// than silently not captured.
+    #[test]
+    fn t_ahr_traffic_capture_is_opt_in_and_refused_under_a_grant() {
+        #[derive(Debug, Eq, PartialEq)]
+        enum Expect {
+            Captures,
+            Absent,
+            Forbidden,
+        }
+        use Expect::*;
+        let rows: &[(&str, Option<bool>, Expect)] = &[
+            ("trusted-local", Some(true), Captures),
+            ("trusted-local", Some(false), Absent),
+            ("trusted-local", None, Absent),
+            ("third-party-no-store", Some(true), Forbidden),
+            ("third-party-no-store", Some(false), Absent),
+            ("third-party-no-store", None, Absent),
+        ];
+        for (class_id, record, expect) in rows {
+            let trust = SessionTrustClass::from_id(class_id).expect("canonical class id");
+            let actual = match AhrTrafficCapture::resolve(&trust, &traffic(*record, None), None) {
+                Ok(Some(capture)) => {
+                    assert_eq!(capture.max_bytes(), DEFAULT_LLM_TRAFFIC_MAX_BYTES);
+                    Captures
+                }
+                Ok(None) => Absent,
+                Err(AhrTrafficCaptureError::Forbidden(_)) => Forbidden,
+                Err(other) => panic!("unexpected {other:?}"),
+            };
+            assert_eq!(&actual, expect, "class={class_id} record={record:?}");
+        }
+        assert_eq!(rows.len(), 2 * 3);
+
+        // The refusal is the raw-body rule's, naming this key.
+        let refusal = AhrTrafficCapture::resolve(
+            &third_party(),
+            &traffic(Some(true), None),
+            Some("--record-llm-traffic-in-ahr"),
+        )
+        .expect_err("a granted session asking for the capture must be refused");
+        let AhrTrafficCaptureError::Forbidden(forbidden) = &refusal else {
+            panic!("expected the raw-body refusal, got {refusal:?}");
+        };
+        assert_eq!(forbidden.id(), "ahr_raw_body_capture_forbidden");
+        let rendered = refusal.to_string();
+        for fragment in [
+            "ahr_raw_body_capture_forbidden",
+            "monitoring.record-llm-traffic-in-ahr",
+            "third-party-no-store",
+            "--record-llm-traffic-in-ahr",
+        ] {
+            assert!(
+                rendered.contains(fragment),
+                "{fragment} missing: {rendered}"
+            );
+        }
+        assert!(
+            SecurityCriticalKey::from_dotted(RECORD_LLM_TRAFFIC_IN_AHR_KEY).is_some()
+                && SecurityCriticalKey::from_dotted(LLM_TRAFFIC_MAX_BYTES_KEY).is_some(),
+            "both traffic keys must be in the security-critical set"
+        );
+    }
+
+    /// The cap is read from the configuration, and a malformed cap fails the
+    /// capture rather than silently falling back to the default.
+    #[test]
+    fn t_ahr_traffic_capture_reads_and_validates_its_cap() {
+        let capture = AhrTrafficCapture::resolve(
+            &trusted(),
+            &traffic(Some(true), Some(ByteSize::Text("64KiB".to_string()))),
+            None,
+        )
+        .expect("valid")
+        .expect("captures");
+        assert_eq!(capture.max_bytes(), 64 * 1024);
+        let error = AhrTrafficCapture::resolve(
+            &trusted(),
+            &traffic(Some(true), Some(ByteSize::Text("lots".to_string()))),
+            None,
+        )
+        .expect_err("a malformed cap is refused");
+        assert!(
+            matches!(error, AhrTrafficCaptureError::InvalidMaxBytes(_)),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().contains("monitoring.llm-traffic-max-bytes"),
+            "{error}"
+        );
+        // Not capturing: the cap is not consulted.
+        assert!(
+            AhrTrafficCapture::resolve(
+                &trusted(),
+                &traffic(Some(false), Some(ByteSize::Text("lots".to_string()))),
+                None,
+            )
+            .expect("not capturing")
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn t_byte_sizes_parse_both_spellings() {
+        for (text, bytes) in [
+            ("2GiB", 2 * 1024 * 1024 * 1024),
+            ("512 MiB", 512 * 1024 * 1024),
+            ("100MB", 100_000_000),
+            ("1kb", 1_000),
+            ("4096", 4096),
+            ("10B", 10),
+        ] {
+            assert_eq!(parse_byte_size(text), Ok(bytes), "{text}");
+        }
+        for bad in ["", "GiB", "2 parsecs", "-1", "99999999999999999999TiB"] {
+            assert!(parse_byte_size(bad).is_err(), "{bad} must be refused");
+        }
+        // Both TOML spellings deserialize.
+        let config: MonitoringConfig =
+            serde_json::from_value(serde_json::json!({"llm-traffic-max-bytes": 1024}))
+                .expect("integer");
+        assert_eq!(config.llm_traffic_max_bytes, Some(ByteSize::Bytes(1024)));
+        let config: MonitoringConfig =
+            serde_json::from_value(serde_json::json!({"llm-traffic-max-bytes": "1KiB"}))
+                .expect("string");
+        assert_eq!(
+            config.llm_traffic_max_bytes.map(|size| size.bytes()),
+            Some(Ok(1024))
         );
     }
 }

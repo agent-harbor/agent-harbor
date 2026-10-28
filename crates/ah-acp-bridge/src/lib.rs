@@ -214,6 +214,17 @@ pub fn session_event_to_notification(
             evt.to,
             bytes_to_string(&evt.by)
         )),
+        ApiSessionEvent::LlmTraffic(evt) => agent_chunk(&format!(
+            "[llm traffic] {} {} chunk {}/{}",
+            bytes_to_string(&evt.exchange_id),
+            bytes_to_string(&evt.part),
+            evt.chunk_index + 1,
+            evt.chunk_count
+        )),
+        ApiSessionEvent::LlmTrafficCapReached(evt) => agent_chunk(&format!(
+            "[llm traffic cap reached] {} of {} bytes captured",
+            evt.captured_bytes, evt.max_bytes
+        )),
     };
 
     SessionNotification {
@@ -1287,6 +1298,20 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "from": evt.from,
             "to": evt.to,
             "by": bytes_to_string(&evt.by),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmTraffic(evt) => json!({
+            "type": "llm_traffic",
+            "exchangeId": bytes_to_string(&evt.exchange_id),
+            "part": bytes_to_string(&evt.part),
+            "chunkIndex": evt.chunk_index,
+            "chunkCount": evt.chunk_count,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmTrafficCapReached(evt) => json!({
+            "type": "llm_traffic_cap_reached",
+            "capturedBytes": evt.captured_bytes,
+            "maxBytes": evt.max_bytes,
             "timestamp": evt.timestamp,
         }),
     }

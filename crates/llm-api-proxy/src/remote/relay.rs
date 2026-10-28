@@ -52,7 +52,10 @@
 //! readable by every process of the same user (`/proc/<pid>/cmdline`,
 //! `/proc/<pid>/environ`), the agent included. The relay drains the pipe and
 //! unlinks it before the agent starts, so the agent can neither open nor read
-//! it.
+//! it. On Windows the pipe is a named pipe with an owner-only DACL that `ah`
+//! serves once (`create_credential_pipe`, `read_credential_pipe`;
+//! decision Q97, [`super::credential_pipe`]); both carry the same payload
+//! ([`credential_payload_line`]).
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
@@ -71,6 +74,8 @@ use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 use super::ca::{self, PublicName};
+#[cfg(windows)]
+pub use super::credential_pipe::{create_credential_pipe, read_credential_pipe};
 
 /// The largest credential payload accepted on the credential pipe.
 pub const MAX_CREDENTIAL_BYTES: usize = 4096;
@@ -243,15 +248,94 @@ impl RelayCredential {
     }
 }
 
+/// The credential pipe's payload for `capture_session_id`, `token` and an
+/// optional shim key: one JSON line,
+/// `{"capture_session_id", "token"[, "credential_shim_key"]}` and `\n`, which
+/// [`RelayCredential::parse`] reads back. Every value is validated first, so
+/// an invalid credential fails before any pipe is created.
+///
+/// Shared by every platform's hand-off (the Unix FIFO,
+/// [`create_credential_fifo`]; the Windows named pipe,
+/// [`super::credential_pipe`]), so both carry the same bytes. The line is
+/// zeroed when dropped.
+pub fn credential_payload_line(
+    capture_session_id: &str,
+    token: &str,
+    shim_key: Option<&ah_credentials::switch_shim::ShimKey>,
+) -> Result<zeroize::Zeroizing<String>, RelayError> {
+    // The key's text, as the payload carries it.
+    let shim_key = shim_key
+        .map(|key| match serde_json::to_value(key) {
+            Ok(serde_json::Value::String(text)) => Ok(zeroize::Zeroizing::new(text)),
+            _ => Err(RelayError::Credential(
+                "the credential shim key is not text".to_string(),
+            )),
+        })
+        .transpose()?;
+    let credential = RelayCredential::new(capture_session_id.to_string(), token.to_string())?;
+    if let Some(key) = &shim_key {
+        credential.with_shim_key(key.to_string())?;
+    }
+    // Rendered piece by piece rather than through a `serde_json::Value`,
+    // whose copies of the token could not be scrubbed; each quoted piece is
+    // zeroed in turn.
+    let quoted = |value: &str| -> Result<zeroize::Zeroizing<String>, RelayError> {
+        serde_json::to_string(value)
+            .map(zeroize::Zeroizing::new)
+            .map_err(|_| RelayError::Credential("the credential is not JSON text".to_string()))
+    };
+    let mut line = zeroize::Zeroizing::new(String::with_capacity(MAX_CREDENTIAL_BYTES + 1));
+    line.push_str("{\"capture_session_id\":");
+    line.push_str(&quoted(capture_session_id)?);
+    line.push_str(",\"token\":");
+    line.push_str(&quoted(token)?);
+    if let Some(key) = &shim_key {
+        line.push_str(",\"credential_shim_key\":");
+        line.push_str(&quoted(key)?);
+    }
+    line.push('}');
+    if line.len() > MAX_CREDENTIAL_BYTES {
+        return Err(RelayError::Credential(format!(
+            "the payload exceeds {MAX_CREDENTIAL_BYTES} bytes"
+        )));
+    }
+    line.push('\n');
+    Ok(line)
+}
+
+/// What the bytes read from a credential pipe so far amount to.
+#[derive(Debug)]
+pub enum CredentialLine {
+    /// No newline yet, and within [`MAX_CREDENTIAL_BYTES`]: read more.
+    Incomplete,
+    /// The first line, parsed.
+    Complete(Result<RelayCredential, RelayError>),
+    /// More than [`MAX_CREDENTIAL_BYTES`] without a newline.
+    TooLarge,
+}
+
+/// Classify `payload`, the bytes read from a credential pipe so far: the
+/// framing every platform's reader shares. Only the first line counts.
+pub fn credential_line(payload: &[u8]) -> CredentialLine {
+    if let Some(end) = payload.iter().position(|byte| *byte == b'\n') {
+        return CredentialLine::Complete(RelayCredential::parse(&payload[..end]));
+    }
+    if payload.len() > MAX_CREDENTIAL_BYTES {
+        return CredentialLine::TooLarge;
+    }
+    CredentialLine::Incomplete
+}
+
 /// The prefix of the private directory a credential FIFO is created in.
 pub const CREDENTIAL_FIFO_DIR_PREFIX: &str = ".relay-credential-";
 
 /// The FIFO's file name inside that directory.
 pub const CREDENTIAL_FIFO_NAME: &str = "credential";
 
-/// How long the relay waits for the credential to arrive in the FIFO.
-#[cfg(unix)]
-const CREDENTIAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the relay waits for the credential to arrive on its pipe (the
+/// Unix FIFO, the Windows named pipe).
+#[cfg(any(unix, windows))]
+pub(crate) const CREDENTIAL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The launcher's half of the credential hand-off: a named pipe (FIFO),
 /// already holding the payload, that the relay drains and unlinks before it
@@ -310,25 +394,11 @@ pub fn create_credential_fifo_with_shim_key(
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::DirBuilderExt as _;
 
-    let invalid = |error: RelayError| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
-    };
-    // The key's text, as the payload carries it.
-    let shim_key = shim_key
-        .map(|key| match serde_json::to_value(key) {
-            Ok(serde_json::Value::String(text)) => Ok(text),
-            _ => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "the credential shim key is not text",
-            )),
-        })
-        .transpose()?;
-    // Validate before anything is created.
-    let credential =
-        RelayCredential::new(capture_session_id.to_string(), token.to_string()).map_err(invalid)?;
-    if let Some(key) = &shim_key {
-        credential.with_shim_key(key.clone()).map_err(invalid)?;
-    }
+    // Validated and rendered before anything is created.
+    let payload =
+        credential_payload_line(capture_session_id, token, shim_key).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
+        })?;
     std::fs::create_dir_all(parent)?;
     let dir = parent.join(format!(
         "{CREDENTIAL_FIFO_DIR_PREFIX}{}",
@@ -354,21 +424,8 @@ pub fn create_credential_fifo_with_shim_key(
     }
     // SAFETY: `raw` was just opened and is owned here.
     let mut holder = unsafe { std::fs::File::from_raw_fd(raw) };
-    let mut payload_json =
-        serde_json::json!({ "capture_session_id": capture_session_id, "token": token });
-    if let Some(key) = shim_key {
-        payload_json["credential_shim_key"] = serde_json::Value::String(key);
-    }
-    let mut payload = payload_json.to_string();
-    // The JSON value held the secrets too; it is dropped here, and its
-    // rendering scrubbed below.
-    drop(payload_json);
-    payload.push('\n');
-    let written = holder.write_all(payload.as_bytes());
-    // SAFETY: zeros keep the string valid UTF-8; this scrubs the copy of the
-    // token before it is freed.
-    unsafe { payload.as_bytes_mut() }.iter_mut().for_each(|byte| *byte = 0);
-    written?;
+    // `payload` is zeroed when it is dropped.
+    holder.write_all(payload.as_bytes())?;
     // Kept open for this process's lifetime (see above).
     let _ = holder.into_raw_fd();
     Ok(fifo)
@@ -437,11 +494,10 @@ pub async fn read_credential_fifo(path: &Path) -> Result<RelayCredential, RelayE
     let mut payload = Vec::new();
     let mut chunk = [0_u8; 512];
     let result = loop {
-        if let Some(end) = payload.iter().position(|byte| *byte == b'\n') {
-            break RelayCredential::parse(&payload[..end]);
-        }
-        if payload.len() > MAX_CREDENTIAL_BYTES {
-            break Err(refuse("the payload is too large"));
+        match credential_line(&payload) {
+            CredentialLine::Complete(credential) => break credential,
+            CredentialLine::TooLarge => break Err(refuse("the payload is too large")),
+            CredentialLine::Incomplete => {}
         }
         match fifo.read(&mut chunk) {
             Ok(0) => break Err(refuse("the pipe ended before the credential was complete")),
@@ -1685,6 +1741,81 @@ mod tests {
         assert!(env.contains(&("HTTPS_PROXY", "http://127.0.0.1:4321".to_string())));
         assert!(env.contains(&("https_proxy", "http://127.0.0.1:4321".to_string())));
         assert!(env.contains(&("NO_PROXY", NO_PROXY_HOSTS.to_string())));
+    }
+
+    /// The payload every platform's hand-off carries (the Unix FIFO, the
+    /// Windows named pipe of decision Q97): one JSON line that parses back
+    /// to the same credential, the shim key included, with values that need
+    /// JSON escaping kept intact.
+    #[test]
+    fn credential_payload_line_round_trips() {
+        let line = credential_payload_line(ID, "ahpx_\"quoted\\token", None).expect("line");
+        assert!(
+            line.ends_with('\n') && line.matches('\n').count() == 1,
+            "one line"
+        );
+        let credential = RelayCredential::parse(line.trim_end().as_bytes()).expect("parses");
+        assert_eq!(credential.capture_session_id(), ID);
+        assert_eq!(credential.token, "ahpx_\"quoted\\token");
+        assert!(credential.shim_key().is_none());
+
+        let key = ah_credentials::switch_shim::ShimKey::generate();
+        let line = credential_payload_line(ID, "ahpx_fake", Some(&key)).expect("line");
+        let credential = RelayCredential::parse(line.trim_end().as_bytes()).expect("parses");
+        assert!(credential.shim_key().expect("the key").matches(&key));
+    }
+
+    /// An invalid credential is refused before any pipe exists, without
+    /// echoing the token.
+    #[test]
+    fn credential_payload_line_refuses_invalid_credentials() {
+        for (id, token) in [
+            ("a:b", "ahpx_fake"),
+            (ID, "has space"),
+            (ID, ""),
+            ("", "ahpx"),
+        ] {
+            let error = credential_payload_line(id, token, None).expect_err("refused");
+            assert!(
+                matches!(error, RelayError::Credential(_)) && !error.to_string().contains("ahpx"),
+                "{error}"
+            );
+        }
+        let long = "a".repeat(MAX_TOKEN_BYTES + 1);
+        assert!(credential_payload_line(ID, &long, None).is_err());
+    }
+
+    /// The framing the readers share: nothing until a newline, the first
+    /// line only, and a cap on a line that never ends.
+    #[test]
+    fn credential_line_frames_the_first_line() {
+        let line = credential_payload_line(ID, "ahpx_fake", None).expect("line");
+        let bytes = line.as_bytes();
+        assert!(matches!(
+            credential_line(&bytes[..bytes.len() - 1]),
+            CredentialLine::Incomplete
+        ));
+        assert!(matches!(credential_line(b""), CredentialLine::Incomplete));
+        let mut two_lines = bytes.to_vec();
+        two_lines.extend_from_slice(b"garbage that is never parsed\n");
+        match credential_line(&two_lines) {
+            CredentialLine::Complete(Ok(credential)) => {
+                assert_eq!(credential.capture_session_id(), ID);
+            }
+            other => panic!("expected the first line, got {other:?}"),
+        }
+        assert!(matches!(
+            credential_line(b"not json\n"),
+            CredentialLine::Complete(Err(RelayError::Credential(_)))
+        ));
+        assert!(matches!(
+            credential_line(&vec![b'x'; MAX_CREDENTIAL_BYTES + 1]),
+            CredentialLine::TooLarge
+        ));
+        assert!(matches!(
+            credential_line(&vec![b'x'; MAX_CREDENTIAL_BYTES]),
+            CredentialLine::Incomplete
+        ));
     }
 
     #[cfg(unix)]

@@ -816,6 +816,7 @@ impl MitmInterceptor {
                 upstream_hooks: None,
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
+                llm_traffic: None,
             },
         })
     }
@@ -832,6 +833,16 @@ impl MitmInterceptor {
     #[must_use]
     pub(crate) fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
         self.context.overload_policy = policy;
+        self
+    }
+
+    /// Capture the session's full LLM traffic into `capture` (HD-AREQ5).
+    #[must_use]
+    pub(crate) fn with_llm_traffic_capture(
+        mut self,
+        capture: Arc<crate::traffic_capture::LlmTrafficCapture>,
+    ) -> Self {
+        self.context.llm_traffic = Some(capture);
         self
     }
 
@@ -955,6 +966,19 @@ impl TlsMitmProxy {
     #[must_use]
     pub fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
         self.interceptor = self.interceptor.with_overload_policy(policy);
+        self
+    }
+
+    /// Publish every exchange of this listener, redacted, as LLM traffic for
+    /// the session's AHR file (`specs/Halt-Discovery.md` § "LLM traffic
+    /// capture in AHR"). Needs the notification socket's event channel; without
+    /// one there is nobody to publish to and nothing is captured.
+    #[must_use]
+    pub fn with_llm_traffic_capture(
+        mut self,
+        capture: Arc<crate::traffic_capture::LlmTrafficCapture>,
+    ) -> Self {
+        self.interceptor = self.interceptor.with_llm_traffic_capture(capture);
         self
     }
 
@@ -1257,6 +1281,10 @@ struct MitmProxyContext {
     /// ([`crate::overload`]; `specs/Halt-Discovery.md` § "Provider overload
     /// absorption").
     overload_policy: crate::overload::OverloadPolicy,
+    /// The session's full LLM traffic capture (HD-AREQ5,
+    /// `specs/Halt-Discovery.md` § "LLM traffic capture in AHR"). `None` unless
+    /// `[monitoring] record-llm-traffic-in-ahr` is on for a trusted session.
+    llm_traffic: Option<Arc<crate::traffic_capture::LlmTrafficCapture>>,
 }
 
 /// Per-connection rewriting of what an intercepted request presents upstream,
@@ -2321,6 +2349,48 @@ async fn observe_upstream_status(
     }
 }
 
+/// Open the AHR traffic capture of one exchange (HD-AREQ5), when the session
+/// captures its LLM traffic and a recorder can be told. `body` is the request
+/// as it goes upstream, after the proxy's own request stages (a shielded body
+/// is captured shielded).
+#[allow(clippy::too_many_arguments)]
+fn begin_traffic_exchange(
+    context: &MitmProxyContext,
+    transport: crate::traffic_capture::TrafficTransport,
+    method: &str,
+    host: &str,
+    path: &str,
+    inference: bool,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Option<crate::traffic_capture::TrafficExchange> {
+    let capture = context.llm_traffic.as_ref()?;
+    let tx = context.event_tx.as_ref()?;
+    capture.begin(
+        tx,
+        crate::traffic_capture::ExchangeStart {
+            transport,
+            method,
+            host,
+            path,
+            inference,
+            request_headers: headers.to_vec(),
+            request_body: body.to_vec(),
+        },
+    )
+}
+
+/// The response head of a reqwest response, for the traffic capture.
+fn traffic_response_head(
+    traffic: &mut Option<crate::traffic_capture::TrafficExchange>,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) {
+    if let Some(traffic) = traffic.as_mut() {
+        traffic.set_response_head(status.as_u16(), header_pairs(headers));
+    }
+}
+
 /// Hand a finished exchange to the capture channel and to the connection's
 /// upstream hooks; `detour` is the account a detoured last attempt was
 /// sent on ([`ReplayDecision::Detour`]), which the hooks log it against.
@@ -2533,6 +2603,17 @@ where
                 return Ok(());
             }
         };
+    // HD-AREQ5: the exchange as the agent made it, for the session's AHR file.
+    let mut traffic = begin_traffic_exchange(
+        &context,
+        crate::traffic_capture::TrafficTransport::Http,
+        &request.method,
+        &origin_host,
+        &request.target,
+        inference_endpoint,
+        &request.headers,
+        &request_body,
+    );
     let plaintext_exchange = match &context.plaintext_recorder {
         Some(recorder) => Some(
             recorder
@@ -2625,6 +2706,7 @@ where
         ),
         None => None,
     };
+    traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
     let (response_body_bytes, response_summary) = write_http11_upstream_response_stream(
         stream,
@@ -2632,6 +2714,7 @@ where
         &headers,
         response,
         plaintext_response_body.as_mut(),
+        traffic.as_mut(),
         note_stage,
         inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
@@ -2679,6 +2762,7 @@ where
             &request_body,
             &response_summary,
             Some(&context.cost_capture),
+            traffic.as_ref().map(crate::traffic_capture::TrafficExchange::exchange_id),
         );
     }
     record_account_cache_exchange(
@@ -2702,6 +2786,9 @@ where
         &capture.origin_host,
         &request_body,
     );
+    if let Some(traffic) = traffic {
+        traffic.complete();
+    }
 
     Ok(())
 }
@@ -2876,6 +2963,17 @@ async fn handle_h2_request(
                 return Ok(());
             }
         };
+    // HD-AREQ5: see the HTTP/1.1 path.
+    let mut traffic = begin_traffic_exchange(
+        &context,
+        crate::traffic_capture::TrafficTransport::Http,
+        &method,
+        &origin_host,
+        target,
+        inference_endpoint,
+        &request_headers,
+        &request_body,
+    );
     let plaintext_exchange = match &context.plaintext_recorder {
         Some(recorder) => Some(
             recorder
@@ -2974,11 +3072,13 @@ async fn handle_h2_request(
         ),
         None => None,
     };
+    traffic_response_head(&mut traffic, status, &headers);
     let note_stage = note_stage_for(&context, note_wire, status, &headers);
     let (response_body_bytes, response_summary) = send_h2_upstream_response_stream(
         &mut send_stream,
         response,
         plaintext_response_body.as_mut(),
+        traffic.as_mut(),
         note_stage,
         inference_endpoint && response_is_event_stream(&headers),
         rehydrator_for(&context, inference_endpoint),
@@ -3024,6 +3124,7 @@ async fn handle_h2_request(
             &request_body,
             &response_summary,
             Some(&context.cost_capture),
+            traffic.as_ref().map(crate::traffic_capture::TrafficExchange::exchange_id),
         );
     }
     record_account_cache_exchange(
@@ -3048,6 +3149,9 @@ async fn handle_h2_request(
         &capture.origin_host,
         &request_body,
     );
+    if let Some(traffic) = traffic {
+        traffic.complete();
+    }
 
     Ok(())
 }
@@ -3239,6 +3343,9 @@ where
     let mut ws_turn_create: Option<WsMessage> = None;
     let mut ws_absorbed: u32 = 0;
     let mut ws_waited = std::time::Duration::ZERO;
+    // HD-AREQ5: the turn in flight, captured as one exchange (its
+    // `response.create` and the server frames up to its terminal event).
+    let mut ws_traffic: Option<crate::traffic_capture::TrafficExchange> = None;
 
     'relay: loop {
         tokio::select! {
@@ -3275,6 +3382,25 @@ where
                 );
                 if websocket_response_create(&message) {
                     latest_request_payload = websocket_payload_bytes(&message);
+                    // A turn that never reached its terminal event is published
+                    // incomplete when the next one starts.
+                    drop(ws_traffic.take());
+                    ws_traffic = begin_traffic_exchange(
+                        &context,
+                        crate::traffic_capture::TrafficTransport::WebSocket,
+                        &request.method,
+                        &origin_host,
+                        &path,
+                        inference_endpoint,
+                        &request.headers,
+                        &latest_request_payload,
+                    );
+                    if let Some(traffic) = ws_traffic.as_mut() {
+                        traffic.set_response_head(
+                            reqwest::StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+                            std::iter::empty(),
+                        );
+                    }
                     if inference_endpoint {
                         ws_turn_create = Some(message.clone());
                         ws_hold_back.start_turn();
@@ -3398,6 +3524,9 @@ where
                     );
                 }
                 for message in frames {
+                    if let Some(traffic) = ws_traffic.as_mut() {
+                        traffic.push_response_frame(&websocket_payload_bytes(&message));
+                    }
                     write_websocket_plaintext_payload(&mut plaintext_response_body, &message)
                         .await
                         .context("write plaintext WebSocket response frame")?;
@@ -3456,6 +3585,9 @@ where
                                 turn_request,
                                 &completed_payload,
                                 Some(&context.cost_capture),
+                                ws_traffic
+                                    .as_ref()
+                                    .map(crate::traffic_capture::TrafficExchange::exchange_id),
                             );
                             // One `response.completed` is one served turn: ledger
                             // it as a 200 exchange of this socket.
@@ -3482,10 +3614,16 @@ where
                             );
                         }
                     }
+                    let turn_ended = ws_traffic.is_some() && websocket_turn_ended(&message);
                     let is_close = message.is_close();
                     if let Err(err) = downstream_ws.send(message).await {
                         tracing::debug!(error = %err, "downstream websocket write ended");
                         break 'relay;
+                    }
+                    if turn_ended {
+                        if let Some(traffic) = ws_traffic.take() {
+                            traffic.complete();
+                        }
                     }
                     if is_close {
                         break 'relay;
@@ -3731,6 +3869,26 @@ fn emit_websocket_response_events(
     }
 }
 
+/// Whether `message` is the event a Responses WebSocket turn ends on: the
+/// turn's response completed, failed or was cut short, or the server sent an
+/// error. The traffic capture closes the turn's exchange on it.
+fn websocket_turn_ended(message: &WsMessage) -> bool {
+    websocket_payload_json(message)
+        .as_ref()
+        .and_then(|payload| payload.get("type"))
+        .and_then(|value| value.as_str())
+        .is_some_and(|event_type| {
+            matches!(
+                event_type,
+                "response.completed"
+                    | "response.done"
+                    | "response.failed"
+                    | "response.incomplete"
+                    | "error"
+            )
+        })
+}
+
 fn websocket_response_completed(message: &WsMessage) -> bool {
     websocket_payload_json(message)
         .as_ref()
@@ -3750,6 +3908,7 @@ fn emit_websocket_llm_api_call(
     request_summary: &[u8],
     response_summary: &[u8],
     cost_capture: Option<&CostCapture>,
+    exchange_id: Option<&str>,
 ) {
     let Some(tx) = tx else {
         return;
@@ -3766,12 +3925,11 @@ fn emit_websocket_llm_api_call(
         // (the exchange is a long-lived stream), so timing defaults to zero.
         timing: RequestTiming::default(),
     };
-    let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data_with(
-        &capture,
-        request_summary,
-        response_summary,
-        cost_capture,
-    )));
+    let mut call =
+        llm_api_call_data_with(&capture, request_summary, response_summary, cost_capture);
+    // HD-AREQ5: link the AHR `LlmRequest` to the captured turn.
+    call.exchange_id = exchange_id.map(|id| id.as_bytes().to_vec()).unwrap_or_default();
+    let _ = tx.send(ExpectedEventRequest::LlmApiCall(call));
 }
 
 pub(crate) async fn read_http11_request<R>(reader: &mut R) -> Result<RawHttpRequest>
@@ -4348,6 +4506,7 @@ async fn write_http11_upstream_response_stream<W>(
     headers: &reqwest::header::HeaderMap,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
+    mut traffic: Option<&mut crate::traffic_capture::TrafficExchange>,
     note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
@@ -4401,6 +4560,9 @@ where
             file.write_all(&chunk).await?;
             file.flush().await?;
         }
+        if let Some(traffic) = traffic.as_deref_mut() {
+            traffic.push_response_bytes(&chunk);
+        }
         let outbound = transform.push(&chunk).await;
         if !outbound.is_empty() {
             writer.write_all(format!("{:x}\r\n", outbound.len()).as_bytes()).await?;
@@ -4432,6 +4594,7 @@ async fn send_h2_upstream_response_stream(
     send_stream: &mut h2::SendStream<Bytes>,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
+    mut traffic: Option<&mut crate::traffic_capture::TrafficExchange>,
     note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
@@ -4481,6 +4644,9 @@ async fn send_h2_upstream_response_stream(
         if let Some(file) = plaintext_body.as_deref_mut() {
             file.write_all(&chunk).await?;
             file.flush().await?;
+        }
+        if let Some(traffic) = traffic.as_deref_mut() {
+            traffic.push_response_bytes(&chunk);
         }
         let outbound = transform.push(&chunk).await;
         let chunk_has_sse_terminal =
@@ -5134,7 +5300,7 @@ impl SseTerminalDetector {
     }
 }
 
-fn sse_text_has_terminal_event(text: &str) -> bool {
+pub(crate) fn sse_text_has_terminal_event(text: &str) -> bool {
     text.lines().any(|line| {
         let line = line.trim_end_matches('\r');
         let Some(data) = line.strip_prefix("data:").map(str::trim) else {
@@ -5703,7 +5869,35 @@ fn llm_api_call_data_with(
             .and_then(|body| crate::compaction::remote_compaction(Some(&capture.path), body))
             .map(|kind| kind.label().as_bytes().to_vec())
             .unwrap_or_default(),
+        // Set by the caller when the exchange was captured (HD-AREQ5).
+        exchange_id: Vec::new(),
     }
+}
+
+/// The `LlmApiCall` of one exchange the AHR traffic capture holds, for a
+/// proxy path that emits none of its own (HD-AREQ5: the forwarding proxy's
+/// Responses traffic). The same reading of the request and response as the
+/// MITM's own calls ([`llm_api_call_data_with`]), so the `LlmRequest` the
+/// recorder writes looks the same whichever path served the call.
+pub(crate) fn llm_api_call_for_exchange(
+    origin_host: &str,
+    method: &str,
+    path: &str,
+    status: u16,
+    request_body: &[u8],
+    response_body: &[u8],
+) -> LlmApiCallData {
+    let capture = MitmCapture {
+        origin_host: origin_host.to_string(),
+        upstream_url: String::new(),
+        method: method.to_string(),
+        path: path.to_string(),
+        status,
+        request_body_bytes: request_body.len(),
+        response_body_bytes: response_body.len(),
+        timing: RequestTiming::default(),
+    };
+    llm_api_call_data_with(&capture, request_body, response_body, None)
 }
 
 fn model_from_request_path(path: &str) -> Option<String> {
@@ -5728,7 +5922,7 @@ enum OutboundShieldResult {
 /// (identity, unknown, or a compound list we do not recognize) is left as-is and
 /// scanned verbatim — the entropy backstop is the only line of defense there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BodyCodec {
+pub(crate) enum BodyCodec {
     Gzip,
     Deflate,
 }
@@ -5738,7 +5932,7 @@ impl BodyCodec {
     /// codecs we can round-trip are recognized; `identity`, an empty header, a
     /// compound list (e.g. `gzip, br`), or any unknown token returns `None` so
     /// the body is scanned as-is.
-    fn from_header(value: Option<&str>) -> Option<Self> {
+    pub(crate) fn from_header(value: Option<&str>) -> Option<Self> {
         let raw = value?.trim();
         if raw.is_empty() {
             return None;
@@ -5753,7 +5947,7 @@ impl BodyCodec {
     /// Decompress `body`. Returns `None` when decompression fails (truncated /
     /// corrupt stream), so the caller can decide (block in strict, scan-as-is in
     /// `on`).
-    fn decode(self, body: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn decode(self, body: &[u8]) -> Option<Vec<u8>> {
         use std::io::Read as _;
         let mut out = Vec::new();
         let ok = match self {
@@ -6531,6 +6725,7 @@ fn emit_mitm_events_with_state(
     request_body: &[u8],
     response_body: &[u8],
     cost_capture: Option<&CostCapture>,
+    exchange_id: Option<&str>,
 ) {
     let session_id = capture.origin_host.as_str();
     let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
@@ -6589,12 +6784,10 @@ fn emit_mitm_events_with_state(
     }
 
     if should_emit_llm_api_call(capture, request_body) {
-        let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data_with(
-            capture,
-            request_body,
-            response_body,
-            cost_capture,
-        )));
+        let mut call = llm_api_call_data_with(capture, request_body, response_body, cost_capture);
+        // HD-AREQ5: link the AHR `LlmRequest` to the captured exchange.
+        call.exchange_id = exchange_id.map(|id| id.as_bytes().to_vec()).unwrap_or_default();
+        let _ = tx.send(ExpectedEventRequest::LlmApiCall(call));
     }
 }
 
@@ -6616,6 +6809,7 @@ fn emit_mitm_events(
         capture,
         request_body,
         response_body,
+        None,
         None,
     );
 }
@@ -7629,6 +7823,7 @@ mod tests {
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
+            llm_traffic: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -7868,6 +8063,7 @@ mod tests {
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
+            llm_traffic: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -8264,6 +8460,7 @@ mod tests {
             &serde_json::to_vec(&post_interrupt_request)
                 .expect("serialize request that declares interrupt response"),
             &serde_json::to_vec(&interrupt_response).expect("serialize interrupt response"),
+            None,
             None,
         );
         let response_events = drain_notifications(&mut rx);
@@ -10310,6 +10507,7 @@ data: [DONE]
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
+            llm_traffic: None,
         }
     }
 

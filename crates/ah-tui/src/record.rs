@@ -2163,6 +2163,8 @@ fn llm_api_call_data_from_capture(
         // A remote compaction (EP16) is a Responses request to the compaction
         // endpoint, or one whose input carries a `compaction_trigger` item.
         remote_compaction: remote_compaction_label(&capture.path, request_json.as_ref()),
+        // Reconstructed from plaintext artifacts, not from a captured exchange.
+        exchange_id: Vec::new(),
     })
 }
 
@@ -2527,6 +2529,143 @@ fn session_event_from_rate_limit_absorbed(
     )
 }
 
+/// What the recorder does with the proxy's LLM traffic notifications
+/// (HD-AREQ5, `specs/Halt-Discovery.md` § "LLM traffic capture in AHR").
+///
+/// The proxy decides whether traffic is captured and redacts it before it
+/// sends it. The recorder is the last process before the AHR file, and the
+/// only one that lives for the whole recorded session, so it holds the
+/// properties that must hold whatever the proxy did:
+///
+/// - **No traffic of a third-party-grant session is written.** The proxy
+///   refuses the capture under a grant; a recorder that nevertheless receives
+///   traffic in such a session (a mis-launched or older proxy) drops it.
+/// - **Credential material is redacted** by the same detectors again, as
+///   defence in depth: a second pass over already-redacted text changes
+///   nothing (`ah_credentials::traffic_redaction` is idempotent).
+/// - **The size cap is the session's.** The proxy enforces
+///   `llm-traffic-max-bytes` over its own lifetime; a proxy that restarts
+///   within the session starts counting again. The recorder charges every
+///   exchange against one session ledger with the size and cap each chunk
+///   carries, drops whole exchanges past the cap, and writes exactly one
+///   `LlmTrafficCapReached` for the session.
+#[derive(Debug, Clone)]
+struct RecorderLlmTrafficPolicy {
+    third_party_grant: bool,
+    redactor: ah_credentials::traffic_redaction::TrafficRedactor,
+    ledger: SessionTrafficLedger,
+}
+
+/// The recorder's per-session account of captured LLM traffic.
+#[derive(Debug, Clone, Default)]
+struct SessionTrafficLedger {
+    /// Bytes of the exchanges written so far.
+    captured_bytes: u64,
+    /// The capture stopped: nothing more is written.
+    cap_reached: bool,
+    /// Exchanges admitted under the cap, whose remaining chunks are written.
+    admitted: std::collections::HashSet<Vec<u8>>,
+}
+
+impl RecorderLlmTrafficPolicy {
+    fn new(third_party_grant: bool) -> Self {
+        Self {
+            third_party_grant,
+            redactor: ah_credentials::traffic_redaction::TrafficRedactor::new(),
+            ledger: SessionTrafficLedger::default(),
+        }
+    }
+
+    fn from_env() -> Self {
+        Self::new(
+            ah_config_types::session_trust::third_party_grant_presence_from_env()
+                == ah_config_types::session_trust::ThirdPartyGrantPresence::Present,
+        )
+    }
+
+    /// The AHR event for one traffic notification, or `None` when it must not
+    /// be written.
+    fn session_event(
+        &mut self,
+        data: &ah_core::expected_events_client::LlmTrafficData,
+    ) -> Option<SessionEvent> {
+        use ah_core::expected_events_client::llm_traffic_kinds as kinds;
+        if self.third_party_grant {
+            warn!(
+                "Dropping LLM traffic from the notification socket: this session runs under a \
+                 third-party grant, which must not store it (ahr_raw_body_capture_forbidden)"
+            );
+            return None;
+        }
+        let timestamp = data.received_at_ns / 1_000_000_000;
+        let part = match data.kind {
+            kinds::REQUEST => ah_rest_api_contract::LLM_TRAFFIC_PART_REQUEST,
+            kinds::RESPONSE => ah_rest_api_contract::LLM_TRAFFIC_PART_RESPONSE,
+            // The proxy reached the cap over its own lifetime: the session's
+            // capture stops, and the notice is written once.
+            kinds::CAP_REACHED => {
+                return self.reach_cap(data.max_bytes, &data.exchange_id, timestamp);
+            }
+            other => {
+                warn!(
+                    kind = other,
+                    "Ignoring LLM traffic notification of an unknown kind"
+                );
+                return None;
+            }
+        };
+        if self.ledger.cap_reached {
+            return None;
+        }
+        if !self.ledger.admitted.contains(&data.exchange_id) {
+            // The first chunk of an exchange charges the whole exchange
+            // against the session cap. A proxy that reports no cap (zero) is
+            // bounded by its own count alone.
+            let charged = self.ledger.captured_bytes.checked_add(data.exchange_bytes);
+            let fits = data.max_bytes == 0 || charged.is_some_and(|total| total <= data.max_bytes);
+            if !fits {
+                return self.reach_cap(data.max_bytes, &data.exchange_id, timestamp);
+            }
+            self.ledger.captured_bytes = charged.unwrap_or(u64::MAX);
+            self.ledger.admitted.insert(data.exchange_id.clone());
+        }
+        let redact = |bytes: &[u8]| {
+            self.redactor.redact_body(&String::from_utf8_lossy(bytes)).text.into_bytes()
+        };
+        Some(SessionEvent::LlmTraffic(
+            ah_rest_api_contract::SessionLlmTrafficEvent {
+                exchange_id: data.exchange_id.clone(),
+                part: part.as_bytes().to_vec(),
+                chunk_index: data.chunk_index,
+                chunk_count: data.chunk_count,
+                head: redact(&data.head_json),
+                body: redact(&data.body),
+                timestamp,
+            },
+        ))
+    }
+
+    /// Stop the session's capture; the notice the first time only.
+    fn reach_cap(
+        &mut self,
+        max_bytes: u64,
+        dropped_exchange_id: &[u8],
+        timestamp: u64,
+    ) -> Option<SessionEvent> {
+        if std::mem::replace(&mut self.ledger.cap_reached, true) {
+            return None;
+        }
+        Some(SessionEvent::LlmTrafficCapReached(
+            ah_rest_api_contract::SessionLlmTrafficCapReachedEvent {
+                captured_bytes: self.ledger.captured_bytes,
+                max_bytes,
+                dropped_exchange_id: dropped_exchange_id.to_vec(),
+                timestamp,
+            },
+        ))
+    }
+}
+
 /// The AHR `LlmRequest` for one captured LLM API call.
 ///
 /// `recorder_session_id` is the session this recorder is recording. EP14
@@ -2566,6 +2705,7 @@ fn session_event_from_llm_api_call(
                 task_id: non_empty(&data.task_id),
                 provider_host: non_empty(&data.provider_host),
                 cache_observation: non_empty(&data.cache_observation_json),
+                exchange_id: non_empty(&data.exchange_id),
             },
         )),
     })
@@ -2574,6 +2714,178 @@ fn session_event_from_llm_api_call(
 #[cfg(test)]
 mod request_capture_record_tests {
     use super::*;
+
+    fn traffic_chunk(kind: u8, body: &str) -> ah_core::expected_events_client::LlmTrafficData {
+        ah_core::expected_events_client::LlmTrafficData {
+            session_id: b"sess".to_vec(),
+            exchange_id: b"x-1".to_vec(),
+            kind,
+            chunk_index: 0,
+            chunk_count: 1,
+            head_json:
+                br#"{"transport":"http","headers":[["x-api-key","[REDACTED:credential-header]"]]}"#
+                    .to_vec(),
+            body: body.as_bytes().to_vec(),
+            captured_bytes: 10,
+            max_bytes: 20,
+            exchange_bytes: if kind == 2 { 0 } else { 8 },
+            received_at_ns: 42_000_000_000,
+        }
+    }
+
+    /// HD-AREQ5: a traffic chunk becomes an AHR `LlmTraffic` event, redacted a
+    /// second time on the way in, so a credential the proxy missed (an older
+    /// proxy, or one launched without redaction) still does not reach the file.
+    #[test]
+    fn llm_traffic_chunks_become_redacted_ahr_events() {
+        use ah_core::expected_events_client::llm_traffic_kinds as kinds;
+        let mut policy = RecorderLlmTrafficPolicy::new(false);
+        let key = "sk-ant-api03-Zk7Qp2Lm9Xr4Tn8Vb6Wc1Yd3Fg5Hj0As";
+        let event = policy
+            .session_event(&traffic_chunk(
+                kinds::REQUEST,
+                &format!(r#"{{"input":"{key}"}}"#),
+            ))
+            .expect("written");
+        let SessionEvent::LlmTraffic(chunk) = event else {
+            panic!("expected LlmTraffic, got {event:?}");
+        };
+        assert_eq!(chunk.part, b"request");
+        assert_eq!(chunk.exchange_id, b"x-1");
+        assert_eq!(chunk.timestamp, 42);
+        let body = String::from_utf8(chunk.body).expect("utf8");
+        assert!(!body.contains(key), "{body}");
+        assert!(body.contains("[REDACTED:anthropic-api-key]"), "{body}");
+        assert!(
+            policy.session_event(&traffic_chunk(9, "")).is_none(),
+            "unknown kinds are dropped"
+        );
+
+        // The proxy's notice is written with the session's own count (one
+        // exchange of 8 bytes), and nothing is written after it.
+        match policy.session_event(&traffic_chunk(kinds::CAP_REACHED, "")) {
+            Some(SessionEvent::LlmTrafficCapReached(notice)) => {
+                assert_eq!((notice.captured_bytes, notice.max_bytes), (8, 20));
+            }
+            other => panic!("expected the cap notice, got {other:?}"),
+        }
+        assert!(policy.session_event(&traffic_chunk(kinds::RESPONSE, "{}")).is_none());
+        assert!(
+            policy.session_event(&traffic_chunk(kinds::CAP_REACHED, "")).is_none(),
+            "one notice per session"
+        );
+    }
+
+    /// HD-AREQ5: `llm-traffic-max-bytes` bounds the **session**, not one proxy
+    /// process. Two proxy processes in one session (a restart) each stay under
+    /// the cap by their own count; together they pass it, and the recorder
+    /// stops at the session's cap: whole exchanges are admitted or dropped,
+    /// one notice is written, and nothing is written after it.
+    #[test]
+    fn the_traffic_cap_holds_for_the_session_across_proxy_restarts() {
+        use ah_core::expected_events_client::llm_traffic_kinds as kinds;
+        const CAP: u64 = 1_000;
+        // One exchange of `bytes`, as its two parts' chunks, from one proxy.
+        let exchange =
+            |id: &str, bytes: u64| -> Vec<ah_core::expected_events_client::LlmTrafficData> {
+                [kinds::REQUEST, kinds::RESPONSE]
+                    .into_iter()
+                    .map(|kind| ah_core::expected_events_client::LlmTrafficData {
+                        exchange_id: id.as_bytes().to_vec(),
+                        kind,
+                        chunk_index: 0,
+                        chunk_count: 1,
+                        head_json: br#"{"transport":"http"}"#.to_vec(),
+                        body: b"{}".to_vec(),
+                        max_bytes: CAP,
+                        exchange_bytes: bytes,
+                        ..Default::default()
+                    })
+                    .collect()
+            };
+        let mut policy = RecorderLlmTrafficPolicy::new(false);
+        let mut written = Vec::new();
+        // Proxy A: 600 bytes, under the cap by its own count. Proxy B (the
+        // restart, a fresh count): 300 bytes fits the session, 300 more
+        // would pass it (1 200 > 1 000) though B has counted only 600.
+        for chunk in exchange("xA-1", 600)
+            .into_iter()
+            .chain(exchange("xB-1", 300))
+            .chain(exchange("xB-2", 300))
+            .chain(exchange("xB-3", 50))
+        {
+            if let Some(event) = policy.session_event(&chunk) {
+                written.push(event);
+            }
+        }
+        let stored: Vec<String> = written
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::LlmTraffic(chunk) => Some(format!(
+                    "{}/{}",
+                    String::from_utf8_lossy(&chunk.exchange_id),
+                    String::from_utf8_lossy(&chunk.part)
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stored,
+            [
+                "xA-1/request",
+                "xA-1/response",
+                "xB-1/request",
+                "xB-1/response"
+            ],
+            "whole exchanges under the session cap, nothing past it"
+        );
+        let notices: Vec<_> = written
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::LlmTrafficCapReached(notice) => Some(notice),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(notices.len(), 1, "{written:?}");
+        assert_eq!(notices[0].captured_bytes, 900);
+        assert_eq!(notices[0].max_bytes, CAP);
+        assert_eq!(notices[0].dropped_exchange_id, b"xB-2");
+    }
+
+    /// HD-AREQ5: in a third-party-grant session the recorder writes no
+    /// traffic at all, whatever the proxy sends — the backstop behind the
+    /// proxy's own `ahr_raw_body_capture_forbidden` refusal. The control is
+    /// the same chunk in a trusted session, which is written.
+    #[test]
+    fn llm_traffic_is_never_written_in_a_third_party_session() {
+        use ah_core::expected_events_client::llm_traffic_kinds as kinds;
+        let mut granted = RecorderLlmTrafficPolicy::new(true);
+        for kind in [kinds::REQUEST, kinds::RESPONSE, kinds::CAP_REACHED] {
+            assert!(
+                granted.session_event(&traffic_chunk(kind, "{}")).is_none(),
+                "kind {kind}"
+            );
+        }
+        let mut trusted = RecorderLlmTrafficPolicy::new(false);
+        assert!(trusted.session_event(&traffic_chunk(kinds::REQUEST, "{}")).is_some());
+    }
+
+    /// HD-AREQ5: the `LlmRequest` names the captured exchange it is.
+    #[test]
+    fn llm_request_links_its_captured_exchange() {
+        let data = ah_core::expected_events_client::LlmApiCallData {
+            exchange_id: b"x-7".to_vec(),
+            ..Default::default()
+        };
+        let SessionEvent::LlmRequest(event) = session_event_from_llm_api_call(data, Some("s"))
+        else {
+            panic!("expected LlmRequest");
+        };
+        assert_eq!(
+            event.capture.as_ref().and_then(|capture| capture.exchange_id.clone()),
+            Some(b"x-7".to_vec())
+        );
+    }
 
     /// HD-AREQ1: the proxy's absorbed-overload notification becomes the AHR
     /// `ProxyRateLimitAbsorbed` event the prevented-halts metric counts, with
@@ -7949,6 +8261,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let llm_request_event_tx = llm_request_event_tx.clone();
         let llm_request_session_id = args.session_id.clone();
         let question_content_tx = question_content_tx.clone();
+        let mut llm_traffic_policy = RecorderLlmTrafficPolicy::from_env();
         let secret_shielding_degraded = secret_shielding_degraded.clone();
         let notification_capture_attached = notification_capture_attached.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
@@ -8223,6 +8536,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
                             let _ = llm_request_event_tx
                                 .send(session_event_from_rate_limit_absorbed(&data));
+                        }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::LlmTraffic(data)) => {
+                            if let Some(event) = llm_traffic_policy.session_event(&data) {
+                                let _ = llm_request_event_tx.send(event);
+                            }
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::Shielding(data)) => {
                             use ah_core::expected_events_client::shielding_event_kinds as kinds;

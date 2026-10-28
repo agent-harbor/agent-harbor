@@ -601,7 +601,7 @@ fn recording_infrastructure_env_vars_for_session(session_id: &str) -> Vec<String
     // empty snapshot distinguishes a top-level recorder re-exec from a fresh
     // `ah agent start` invoked inside an existing session.
     let enclosing = std::env::var("AH_SESSION_ID").ok();
-    let supervisor = std::env::var("AH_SUPERVISOR_SESSION_ID").ok();
+    let supervisor = crate::session_progress::notify_session_from_env();
     let inherited = std::env::var("AH_LAUNCH_REPORTING_CONTEXT")
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
@@ -972,6 +972,58 @@ fn secret_shielding_launch_args() -> Vec<String> {
         .unwrap_or(false)
     {
         args.push("--shield-patterns".to_string());
+    }
+    args
+}
+
+/// The capture proxy's flags for `[monitoring] record-llm-traffic-in-ahr` and
+/// `llm-traffic-max-bytes` (HD-AREQ5, `specs/Halt-Discovery.md` § "LLM
+/// traffic capture in AHR"), from the configuration of the directory the
+/// launch runs in.
+///
+/// A configuration that will not load captures nothing: the key's default is
+/// off, and a launch is not refused over a layer the floor reports elsewhere.
+fn llm_traffic_capture_launch_args() -> Vec<String> {
+    match crate::config::load_config(None, None, None) {
+        Ok(resolved) => llm_traffic_capture_args_from(&resolved),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "Failed to load the configuration; the LLM traffic is not captured in the AHR file"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// [`llm_traffic_capture_launch_args`] for an already-resolved configuration.
+///
+/// The switch is read through the policy floor, never from the merged
+/// document, so a repository scope cannot turn the capture on by itself. A
+/// **refused** verdict (the session runs under a third-party grant) still
+/// passes the flag: the proxy then refuses the launch with
+/// `ahr_raw_body_capture_forbidden`, the spec's error, instead of the session
+/// running silently uncaptured. The size cap is unordered in the floor and
+/// is passed as configured; the proxy validates it.
+pub(crate) fn llm_traffic_capture_args_from(resolved: &crate::config::ConfigResult) -> Vec<String> {
+    use crate::security_floor::FloorVerdict;
+    match resolved.clamped_keys.llm_traffic_capture() {
+        FloorVerdict::Decided(true) | FloorVerdict::Refused => {}
+        FloorVerdict::Decided(false) | FloorVerdict::NoOpinion => return Vec::new(),
+    }
+    let mut args = vec!["--record-llm-traffic-in-ahr".to_string()];
+    let max_bytes =
+        resolved
+            .resolved_json
+            .pointer("/monitoring/llm-traffic-max-bytes")
+            .and_then(|value| match value {
+                serde_json::Value::String(text) => Some(text.clone()),
+                serde_json::Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            });
+    if let Some(max_bytes) = max_bytes {
+        args.push("--llm-traffic-max-bytes".to_string());
+        args.push(max_bytes);
     }
     args
 }
@@ -1481,9 +1533,14 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         agent_version,
         None,
         CodexCaptureAuth::ScenarioKey,
+        false,
     )
 }
 
+// Each argument is an independent launch fact the caller resolved; bundling
+// them into a struct for this one internal builder would add a type without
+// removing any of them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     agent: AgentSoftware,
     command: String,
@@ -1492,6 +1549,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     agent_version: Option<&str>,
     backend_override: Option<&str>,
     codex_auth: CodexCaptureAuth,
+    inside_local_sandbox: bool,
 ) -> Option<(String, Vec<String>, String)> {
     // Whether to wrap at all is decided by the caller, through the one shared
     // predicate (`ah_agents::request_capture::transparent_request_capture_enabled`,
@@ -1577,7 +1635,26 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     if !capture_dir_is_writable(&out_dir) {
         return None;
     }
-    let notification_socket = match std::env::var_os("AH_NOTIFICATION_SOCKET") {
+    // A wrapper the Linux local sandbox runs cannot bind the recorder's
+    // socket: its directory is an Agent Harbor endpoint directory, sealed
+    // read-only inside the sandbox so a sandboxed process can never put a
+    // listener where an unsandboxed client connects
+    // (specs/Sandboxing/Local-Sandboxing-on-Linux.md §5.4.1). Binding it
+    // there failed the whole launch with EROFS before the agent started. The
+    // wrapper binds its own socket in the sandbox's private temp directory
+    // instead, and the recorder reports the degraded capture capability, as
+    // it does for every launch whose capture never attaches.
+    let inherited = std::env::var_os("AH_NOTIFICATION_SOCKET").filter(|_| {
+        if inside_local_sandbox {
+            tracing::info!(
+                "request capture runs inside the local sandbox, which seals the recorder's \
+                 notification socket directory read-only; the capture binds its own socket \
+                 and the recorder will not receive captured requests"
+            );
+        }
+        !inside_local_sandbox
+    });
+    let notification_socket = match inherited {
         Some(socket) => PathBuf::from(socket),
         None => {
             let socket = request_capture_notification_socket(session_id);
@@ -1640,6 +1717,9 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     {
         wrapper_args.push("--plaintext-artifacts".to_string());
     }
+    // HD-AREQ5: the session's full LLM traffic in its AHR file, when
+    // `[monitoring] record-llm-traffic-in-ahr` says so.
+    wrapper_args.extend(llm_traffic_capture_launch_args());
     // Consolidated request-recorder tee (Agent-Request-Fixtures "single
     // request-capture mechanism"): a LIVE transparent-capture session stamps the
     // agent identity + resolved version onto every served inference request and
@@ -4894,6 +4974,7 @@ mod tests {
         );
         let _context = EnvGuard::unset("AH_LAUNCH_REPORTING_CONTEXT");
         let _supervisor = EnvGuard::unset("AH_SUPERVISOR_SESSION_ID");
+        let _notify = EnvGuard::unset("AH_NOTIFY_SESSION_ID");
         let _parent = EnvGuard::unset("AH_SESSION_ID");
         let read = || {
             let env = recording_infrastructure_env_vars_for_session("new-child");
@@ -4915,7 +4996,14 @@ mod tests {
         let _supervisor = EnvGuard::set("AH_SUPERVISOR_SESSION_ID", "supervising");
         assert_eq!(
             read()["parent_session_ids"],
-            serde_json::json!(["supervising"])
+            serde_json::json!(["supervising"]),
+            "the deprecated alias still names the recipient"
+        );
+        let _notify = EnvGuard::set("AH_NOTIFY_SESSION_ID", "notified");
+        assert_eq!(
+            read()["parent_session_ids"],
+            serde_json::json!(["notified"]),
+            "AH_NOTIFY_SESSION_ID outranks its deprecated alias"
         );
         assert_eq!(read()["session_id"], "new-child");
     }
@@ -4933,7 +5021,8 @@ mod tests {
     /// sub-session publish to itself, in a database nobody had open
     /// (issue `2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor`, fixed in `99ed7203c0`).
     /// So the displaced value is asserted to survive under
-    /// `AH_SUPERVISOR_SESSION_ID`, with the database that holds its queue
+    /// `AH_NOTIFY_SESSION_ID` (and its deprecated alias
+    /// `AH_SUPERVISOR_SESSION_ID`), with the database that holds its queue
     /// beside it — "not lost" and "not the session id" are different claims and
     /// both are made here.
     ///
@@ -4951,6 +5040,7 @@ mod tests {
         let home = tempfile::tempdir().expect("temp AH_HOME");
         let _stale = EnvGuard::set("AH_SESSION_ID", "stale-parent-session");
         let _supervisor = EnvGuard::unset("AH_SUPERVISOR_SESSION_ID");
+        let _notify = EnvGuard::unset("AH_NOTIFY_SESSION_ID");
         let _supervisor_db = EnvGuard::unset("AH_SUPERVISOR_DAEMON_DB_PATH");
         let _db = EnvGuard::unset("AH_DAEMON_DB_PATH");
         let _home = EnvGuard::set("AH_HOME", &home.path().to_string_lossy());
@@ -4968,7 +5058,8 @@ mod tests {
             log_failure_hint(&log)
         );
         assert!(
-            env_vars.contains(&"AH_SUPERVISOR_SESSION_ID=stale-parent-session".to_string()),
+            env_vars.contains(&"AH_NOTIFY_SESSION_ID=stale-parent-session".to_string())
+                && env_vars.contains(&"AH_SUPERVISOR_SESSION_ID=stale-parent-session".to_string()),
             "the session the recorder-owned id displaced is the notification recipient, so it \
              must survive under its own name rather than being dropped; {}\n{env_vars:#?}",
             log_failure_hint(&log)
@@ -5415,6 +5506,32 @@ mod tests {
         .expect("wrapper should be configured");
 
         assert_eq!(used_socket, socket);
+
+        // The same launch run by the Linux local sandbox: the recorder's
+        // socket lives in an endpoint directory the sandbox seals read-only,
+        // so the wrapper inside must bind one of its own rather than fail the
+        // launch with EROFS (specs/Sandboxing/Local-Sandboxing-on-Linux.md
+        // §5.4.1).
+        let (_program, sandboxed_args, sandboxed_socket) =
+            wrap_command_with_transparent_request_capture_backend(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                None,
+                None,
+                CodexCaptureAuth::ScenarioKey,
+                true,
+            )
+            .expect("wrapper should be configured");
+        assert_ne!(
+            sandboxed_socket, socket,
+            "a sandboxed wrapper must not bind the recorder's socket"
+        );
+        assert!(
+            !sandboxed_args.iter().any(|arg| arg == &socket),
+            "nor be handed it: {sandboxed_args:?}"
+        );
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--notification-socket" && pair[1] == used_socket })
@@ -5677,6 +5794,7 @@ mod tests {
             None,
             None,
             CodexCaptureAuth::Native,
+            false,
         )
         .expect("wrapper should be configured");
 
@@ -6509,6 +6627,67 @@ mod tests {
         std::fs::create_dir_all(&agents_dir).expect("create .agents");
         std::fs::write(agents_dir.join("config.toml"), toml_body).expect("write repo config");
         repo
+    }
+
+    /// HD-AREQ5: `[monitoring] record-llm-traffic-in-ahr` reaches the capture
+    /// proxy as `--record-llm-traffic-in-ahr` (with the cap), read through the
+    /// policy floor: a trusted (user) scope turns it on, a repository scope
+    /// alone cannot, and the absent key is the default, off.
+    #[test]
+    #[serial_test::serial(env)]
+    fn llm_traffic_capture_flags_follow_the_floored_monitoring_config() {
+        let flags = |user: &str, repo: &str| {
+            let (home, _guard) = isolated_config_home();
+            std::fs::write(home.path().join("config.toml"), user).expect("write user config");
+            let repo = write_repo_secret_shielding(repo);
+            let resolved = crate::config::load_config(repo.path().to_str(), None, None)
+                .expect("configuration loads");
+            llm_traffic_capture_args_from(&resolved)
+        };
+        let on =
+            "[monitoring]\nrecord-llm-traffic-in-ahr = true\nllm-traffic-max-bytes = \"64MiB\"\n";
+
+        assert_eq!(
+            flags(on, ""),
+            vec![
+                "--record-llm-traffic-in-ahr",
+                "--llm-traffic-max-bytes",
+                "64MiB"
+            ],
+            "a user-scope opt-in is honoured, with its cap"
+        );
+        assert_eq!(
+            flags(
+                "[monitoring]\nrecord-llm-traffic-in-ahr = true\nllm-traffic-max-bytes = 1048576\n",
+                ""
+            ),
+            vec![
+                "--record-llm-traffic-in-ahr",
+                "--llm-traffic-max-bytes",
+                "1048576"
+            ],
+            "an integer cap is passed as bytes"
+        );
+        assert!(
+            flags("", on).is_empty(),
+            "a repository cannot turn the capture on by itself (the floor keeps the default)"
+        );
+        assert!(flags("", "").is_empty(), "absent: off");
+        assert!(
+            flags("[monitoring]\nrecord-llm-traffic-in-ahr = false\n", "").is_empty(),
+            "explicitly off"
+        );
+
+        // Under a third-party grant the floor refuses the key, and the flag is
+        // still passed so the proxy refuses the launch with the spec's id
+        // instead of the session running silently uncaptured.
+        let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", "1");
+        assert_eq!(
+            flags("[monitoring]\nrecord-llm-traffic-in-ahr = true\n", "")
+                .first()
+                .map(String::as_str),
+            Some("--record-llm-traffic-in-ahr")
+        );
     }
 
     /// Config-file-only (NO CLI flags) must activate shielding: a project-level

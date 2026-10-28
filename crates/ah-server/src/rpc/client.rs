@@ -203,6 +203,12 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::MintUiCredential(r) => r.request_id,
                 ControlResponse::MintSessionCapability(r) => r.request_id,
                 ControlResponse::GetServerConnections(r) => r.request_id,
+                ControlResponse::SubscribeSessionEvents(r) => r.request_id,
+                ControlResponse::UnsubscribeSessionEvents(r) => r.request_id,
+                ControlResponse::GetRemoteSessions(r) => r.request_id,
+                // This client opens no elevated subscription, so a frame of
+                // one is no reply to anything it waits for.
+                ControlResponse::SessionStreamFrame(_) => return,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -858,6 +864,150 @@ pub async fn server_connections_on_stream(
         other => Err(format!(
             "unexpected reply to GetServerConnections: {other:?}"
         )),
+    }
+}
+
+/// Federated-Remote-Daemon M2: ask a running daemon, on an already-connected
+/// control stream, for its index of remote sessions. A daemon without a
+/// connection pool, or one that predates the request, answers `Err`.
+pub async fn remote_sessions_on_stream(
+    stream: &mut BoxedIpcStream,
+) -> std::result::Result<crate::upstream::RemoteSessionsSnapshot, String> {
+    let request_id: u64 = 1;
+    let req =
+        ControlRequest::GetRemoteSessions(ah_core::control_plane_wire::GetRemoteSessionsRequest {
+            request_id,
+        });
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write GetRemoteSessions: {e}"))?;
+    let resp = ControlResponse::read_from(stream)
+        .await
+        .map_err(|e| format!("read GetRemoteSessions response: {e}"))?;
+    match resp {
+        ControlResponse::GetRemoteSessions(r) if r.request_id == request_id => {
+            serde_json::from_slice::<
+                std::result::Result<crate::upstream::RemoteSessionsSnapshot, String>,
+            >(&r.result_json)
+            .unwrap_or_else(|e| Err(format!("decode GetRemoteSessions result: {e}")))
+        }
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!("unexpected reply to GetRemoteSessions: {other:?}")),
+    }
+}
+
+/// Federated-Remote-Daemon M2: subscribe, on an already-connected control
+/// stream, to a remote session's elevated streams (`server` empty: the
+/// daemon resolves it from its index). Returns the subscription id and the
+/// server; the frames then arrive on the stream ([`read_session_stream_frame`]).
+/// The subscription lasts until [`unsubscribe_session_events_on_stream`] or
+/// until the stream closes.
+pub async fn subscribe_session_events_on_stream(
+    stream: &mut BoxedIpcStream,
+    request_id: u64,
+    session_id: &str,
+    server: &str,
+) -> std::result::Result<(u64, String), String> {
+    let req = ControlRequest::SubscribeSessionEvents(
+        ah_core::control_plane_wire::SubscribeSessionEventsRequest {
+            request_id,
+            session_id: session_id.as_bytes().to_vec(),
+            server: server.as_bytes().to_vec(),
+        },
+    );
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write SubscribeSessionEvents: {e}"))?;
+    loop {
+        let resp = ControlResponse::read_from(stream)
+            .await
+            .map_err(|e| format!("read SubscribeSessionEvents response: {e}"))?;
+        match resp {
+            ControlResponse::SubscribeSessionEvents(r) if r.request_id == request_id => {
+                return if r.ok {
+                    Ok((
+                        r.subscription_id,
+                        String::from_utf8_lossy(&r.server).to_string(),
+                    ))
+                } else {
+                    Err(String::from_utf8_lossy(&r.error).to_string())
+                };
+            }
+            // Frames of an earlier subscription on this stream.
+            ControlResponse::SessionStreamFrame(_) => continue,
+            ControlResponse::Error(e) => {
+                return Err(format!(
+                    "daemon error (kind={}): {}",
+                    e.kind,
+                    String::from_utf8_lossy(&e.message)
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "unexpected reply to SubscribeSessionEvents: {other:?}"
+                ));
+            }
+        }
+    }
+}
+
+/// Read the next elevated-session frame pushed on `stream`, with the id of
+/// the subscription it belongs to. Replies to other requests are skipped.
+pub async fn read_session_stream_frame(
+    stream: &mut BoxedIpcStream,
+) -> std::result::Result<(u64, crate::adaptive_stream::ElevatedFrame), String> {
+    loop {
+        let resp = ControlResponse::read_from(stream)
+            .await
+            .map_err(|e| format!("read a session stream frame: {e}"))?;
+        if let ControlResponse::SessionStreamFrame(push) = resp {
+            let frame = serde_json::from_slice(&push.frame_json)
+                .map_err(|e| format!("decode a session stream frame: {e}"))?;
+            return Ok((push.subscription_id, frame));
+        }
+    }
+}
+
+/// End an elevated subscription opened on `stream`. Frames still in flight
+/// are skipped while waiting for the reply.
+pub async fn unsubscribe_session_events_on_stream(
+    stream: &mut BoxedIpcStream,
+    request_id: u64,
+    subscription_id: u64,
+) -> std::result::Result<bool, String> {
+    let req = ControlRequest::UnsubscribeSessionEvents(
+        ah_core::control_plane_wire::UnsubscribeSessionEventsRequest {
+            request_id,
+            subscription_id,
+        },
+    );
+    req.write_to(stream)
+        .await
+        .map_err(|e| format!("write UnsubscribeSessionEvents: {e}"))?;
+    loop {
+        let resp = ControlResponse::read_from(stream)
+            .await
+            .map_err(|e| format!("read UnsubscribeSessionEvents response: {e}"))?;
+        match resp {
+            ControlResponse::UnsubscribeSessionEvents(r) if r.request_id == request_id => {
+                return Ok(r.ok);
+            }
+            ControlResponse::SessionStreamFrame(_) => continue,
+            ControlResponse::Error(e)
+                if e.kind == ah_core::control_plane_wire::ERROR_KIND_LAGGED =>
+            {
+                continue;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected reply to UnsubscribeSessionEvents: {other:?}"
+                ));
+            }
+        }
     }
 }
 

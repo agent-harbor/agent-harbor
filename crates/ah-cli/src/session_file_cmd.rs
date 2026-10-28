@@ -1668,7 +1668,9 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SessionWaitingForRateLimitReset(_)
         | SessionEvent::SessionRateLimitWaitCompleted(_)
         | SessionEvent::SessionAccountSwitched(_)
-        | SessionEvent::PriorityChanged(_) => None,
+        | SessionEvent::PriorityChanged(_)
+        | SessionEvent::LlmTraffic(_)
+        | SessionEvent::LlmTrafficCapReached(_) => None,
     }
 }
 

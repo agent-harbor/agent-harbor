@@ -23,6 +23,7 @@ pub mod org;
 pub mod recording;
 pub mod redaction;
 pub mod sandbox_jobs;
+pub mod session_lifecycle;
 pub mod session_search;
 pub mod sharing;
 pub mod speculation;
@@ -58,6 +59,7 @@ pub use login_mailboxes::{
     login_mailbox_problem,
 };
 pub use recording::*;
+pub use session_lifecycle::*;
 pub use session_search::*;
 pub use speculation::*;
 pub use sudo::*;
@@ -183,6 +185,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAgentQuestionEvent,
             SessionLoginRequiredEvent,
             SessionPriorityChangedEvent,
+            SessionLlmTrafficEvent,
+            SessionLlmTrafficCapReachedEvent,
             ah_domain_types::SessionPriority,
             UpdateSessionRequest,
             CacheWarmthState,

@@ -203,3 +203,16 @@ ah-credential-broker = { workspace = true }
 # hand two directories to two different uids inside a user namespace. Unix-only
 # for the same reason the line above is.
 libc = { workspace = true }
+
+# Decision Q97: the device relay's credential hand-off on Windows, a named
+# pipe with an owner-only DACL (`src/remote/credential_pipe.rs`): the user's
+# SID, the pipe's security descriptor in SDDL and its check. The same
+# version `ah-cli` and `ah-sandbox-windows` already link.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+] }

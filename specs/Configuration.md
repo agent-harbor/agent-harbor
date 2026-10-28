@@ -627,7 +627,8 @@ layered-default floor consumes that same mapping.
 
 Three sections exist primarily so the floor has keys to constrain:
 `sandbox.profile` (the named, versioned confinement profile), `[monitoring]`
-(`profile`, `plaintext-artifacts`, `record-llm-bodies`) and `[session]`
+(`profile`, `plaintext-artifacts`, `record-llm-bodies`, and the
+[LLM traffic capture](#monitoring-section) keys) and `[session]`
 (`trust-class`). Every key in the latter two is security-critical.
 
 **Scope trust is three-valued, and the grant is not a scope.** Untrusted workspace
@@ -2363,6 +2364,31 @@ allow-plain-http = true   # the hub is reached over an encrypted overlay only
 `experimental.plugins` (boolean, off) — master gate for the Plugin Framework
 (`ExperimentalConfig`, `crates/ah-config-types/src/experimental.rs`;
 `deny_unknown_fields`).
+
+### `[monitoring]` Section
+
+The request-capture profile (`MonitoringConfig`,
+`crates/ah-config-types/src/monitoring.rs`; `deny_unknown_fields`). Besides the
+third-party-floor keys above, it holds the opt-in that keeps a session's full
+LLM traffic in its AHR file
+([Halt-Discovery.md § LLM traffic capture in AHR](Halt-Discovery.md#llm-traffic-capture-in-ahr)).
+
+| Key                                    | Type                                                    | Purpose                                                                                     | Default  |
+| -------------------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------------------------------- | -------- |
+| `monitoring.record-llm-traffic-in-ahr` | boolean                                                 | Write every request and response exchanged through the LLM proxy, redacted, to the AHR file | `false`  |
+| `monitoring.llm-traffic-max-bytes`     | byte size (integer, or `"2GiB"`, `"512MiB"`, `"100MB"`) | Per-session cap on that capture; a notice is recorded when it is reached                    | `"2GiB"` |
+
+Both are **security-critical** keys
+([monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)):
+`record-llm-traffic-in-ahr` is `BoolSafe(false)` with the safe value as the
+default, so only a trusted scope (user, system) can turn it on and a
+repository's `.agents/config.toml` can only turn it off; under a third-party
+grant the floor pins it `false` and the capture proxy refuses the launch with
+`ahr_raw_body_capture_forbidden`. `llm-traffic-max-bytes` is unordered
+(reported by `ah config --explain-security`, not clamped). The launcher passes
+the floored value to the capture proxy as `--record-llm-traffic-in-ahr` and
+`--llm-traffic-max-bytes`; `ah agent replay --print-llm-traffic` prints what
+was captured.
 
 ### `[breakage-reports]` Section
 

@@ -1869,6 +1869,18 @@ Query parameters for events endpoint:
 - `page`, `perPage`: Pagination (default: 50, max: 200)
 - `sort`: Sort order (`asc`, `desc`) (default: desc for newest first)
 
+#### Session Lifecycle Feed (Federated-Remote-Daemon M2)
+
+- `GET /api/v1/session-lifecycle/events[?after=<cursor>]` (SSE) → every lifecycle change of the sessions the caller may list (same authentication and tenant/team scoping as `GET /api/v1/sessions`). A local daemon follows it per connected server to keep its index of remote sessions (`specs/Remote-Mode.md` §3.2).
+
+Frames:
+
+- `event: lifecycle`, `id: <epoch>-<seq>`, `data`: `{"kind": "session_created" | "session_status_changed" | "session_completed" | "session_removed", "sessionId", "status", "previousStatus"?, "agent"?, "repo"?, "createdAt"?, "updatedAt"?, "endedAt"?, "at"}`. `session_completed` covers every terminal status; `status` says which.
+- `event: resync`, `data`: `{"cursor", "reason": "no_cursor" | "invalid_cursor" | "unknown_epoch" | "cursor_expired" | "lagged"}` — sent first when the cursor cannot be replayed (none, malformed, from before a server restart, older than the server's window of 4096 changes). The client rebuilds its view from `GET /api/v1/sessions` and keeps reading: the stream continues with the changes after `cursor`.
+- `event: caught_up`, `data`: `{"cursor", "replayed"}` — after the replay that follows a valid cursor; later frames are live.
+
+The cursor can also be passed as `?from=` or the `Last-Event-ID` header (the query wins). A server whose session store keeps no journal answers `501`.
+
 #### Session Recording Upstream (M10)
 
 Lets a recording-producing process stream Agent Harbor Recording

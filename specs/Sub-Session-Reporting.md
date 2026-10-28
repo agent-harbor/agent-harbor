@@ -49,13 +49,21 @@ A launch is a **sub-session launch** when, at the moment the launcher assembles
 the agent's prompt (outside any sandbox), either holds:
 
 - the launching environment names a session waiting on it —
-  `AH_SUPERVISOR_SESSION_ID`, else an enclosing `AH_SESSION_ID` (the order of
+  `AH_NOTIFY_SESSION_ID` (deprecated alias `AH_SUPERVISOR_SESSION_ID`), else an
+  enclosing `AH_SESSION_ID` (the order of
   `session_progress::resolve_recipient_session`); or
 - the session row is created with non-empty `parent_session_ids` (SDK
   `create_sub_session`, `ah review` reviewers, ah-lib fan-outs).
 
 Every sub-session launch records its parent in `parent_session_ids`, so the
-session tree and this decision come from the same fact. "Is a sub-session" is a
+session tree and this decision come from the same fact. The launch exports the
+first of those parents to the agent as `AH_PARENT_SESSION_ID` — the session a
+blocker message names — and does **not** write the notification recipient
+(`AH_NOTIFY_SESSION_ID`), which keeps the value the launch inherited: a
+reviewer's parent is its review-run node, while its notifications belong to the
+agent that ran `ah review`
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md) § "The parent
+and the notification recipient are two variables"). "Is a sub-session" is a
 resolved launch fact, not task input; the fragment below is therefore selected
 the way any configuration-conditioned fragment is (Enabled-Practices.md: system
 text is "a function of the resolved configuration"). A fork inherits its
@@ -85,7 +93,7 @@ fixtures), otherwise prepended to the first user turn. In substance:
    can provide (credentials, identity, a decision, a dependency you cannot
    fetch), raise it while you are running — a question, or `ah agent issue`
    for a confirmed defect — and wait rather than ending. With an upstream
-   server, use `ah agent command message "$AH_SUPERVISOR_SESSION_ID" --message "<blocker>"`.
+   server, use `ah agent command message "$AH_PARENT_SESSION_ID" --message "<blocker>"`.
    In a local sandbox this command uses the launch's carried Unix endpoint;
    its host forwards only to the fixed parent through the existing server handler.
    Peer replies are asynchronous; `--await` does not park for a parent agent.

@@ -1131,7 +1131,8 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
 /// the working copy and what was already uncommitted there, and the session the
 /// launching environment names as waiting on this one
 /// (`specs/Sub-Session-Reporting.md` § "Which launches are sub-session
-/// launches": `AH_SUPERVISOR_SESSION_ID`, else an enclosing `AH_SESSION_ID`).
+/// launches": `AH_NOTIFY_SESSION_ID` (deprecated alias
+/// `AH_SUPERVISOR_SESSION_ID`), else an enclosing `AH_SESSION_ID`).
 ///
 /// Taken here, in the launcher, because this is the last process whose
 /// environment is the caller's: under the recorder `AH_SESSION_ID` names the
@@ -1146,9 +1147,7 @@ pub fn record_launch_facts(report_store: Option<&Path>, session_id: &str, worksp
     let parent = crate::session_progress::resolve_recipient_session(
         None,
         std::env::var(crate::session_progress::ENV_SESSION_ID).ok().as_deref(),
-        std::env::var(crate::session_progress::ENV_SUPERVISOR_SESSION_ID)
-            .ok()
-            .as_deref(),
+        crate::session_progress::notify_session_from_env().as_deref(),
     )
     .map(|recipient| recipient.session_id)
     .filter(|parent| parent != session_id);

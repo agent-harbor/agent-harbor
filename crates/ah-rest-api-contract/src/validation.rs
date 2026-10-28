@@ -200,7 +200,8 @@ pub fn validate_launch_value(name: &str, value: &str) -> Result<(), String> {
 }
 
 /// `subSessionLaunch.supervisor.sessionId` — handed to a launcher as
-/// `AH_SUPERVISOR_SESSION_ID`, so a session id's own charset and nothing else.
+/// `AH_NOTIFY_SESSION_ID` (and its alias `AH_SUPERVISOR_SESSION_ID`), so a
+/// session id's own charset and nothing else.
 pub fn validate_supervisor_session_id(id: &str) -> Result<(), String> {
     if id.is_empty()
         || id.len() > 200

@@ -498,6 +498,11 @@ Payload capture must be policy-controlled. The event fusion layer needs enough
 semantic structure to correlate events, but raw prompts/responses may contain
 secrets or user data. Redaction and retention policy should be applied before
 writing long-lived AHR records.
+The opt-in full-traffic capture (`[monitoring] record-llm-traffic-in-ahr`,
+[Halt-Discovery.md § LLM traffic capture in AHR](Halt-Discovery.md#llm-traffic-capture-in-ahr))
+is such a record: its bodies are redacted by `ah_credentials::traffic_redaction`
+(which reuses the shielding detectors) in the proxy and again in the recorder,
+bounded per session, and refused for third-party grants.
 
 ### Preflight token-budget gate and exactly-once egress accounting
 
@@ -810,6 +815,18 @@ The first production integration is in place:
   receives there as an `LlmRequest` event, into the recording and to the
   session's task-manager socket, as the foreground recorder does; the event's
   timestamp is the request's start where the capture measured it.
+  **A wrapper the Linux local sandbox runs does not bind the advertised
+  socket.** The recorder's socket lives in an Agent Harbor endpoint directory,
+  which the sandbox seals read-only so that no sandboxed process can put a
+  listener where an unsandboxed client connects
+  ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+  §5.4.1); binding it there failed the whole launch with `EROFS` before the
+  agent started (a daemon-launched sandboxed reviewer never ran). Such a wrapper
+  binds a socket of its own in the sandbox's private temporary directory
+  instead, so the launch proceeds and the recorder records the degraded
+  capability, as for any capture that never attaches. Delivering a sandboxed
+  wrapper's captures to the recorder needs a channel whose listener is outside
+  the sandbox; that is not built yet.
 - Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
   binary, redirect shim, routes, or connect origins cannot be resolved, or the
   capture directory or socket directory cannot be written (a read-only static
@@ -1404,7 +1421,9 @@ sandbox can still read the device's token cache
 or attach to the relay process; keeping the token out of the agent's own
 inputs prevents it from being disclosed through the agent's logs,
 transcripts and tool output, not from a hostile agent with the user's full
-privileges.
+privileges. On Windows the FIFO is a named pipe with an owner-only DACL that
+`ah` serves once, and the relay is passed its name (decision Q97,
+[Remote-LLM-Proxy-Launch.md § Native Windows devices](Remote-LLM-Proxy-Launch.md#-native-windows-devices-decision-q97)).
 
 **Under the Linux namespace sandbox** (the default for `ah claude` and the
 other direct launchers), the relay runs inside the sandbox with the agent,
@@ -1444,7 +1463,7 @@ and the browser-automation agents (no local agent process the relay could
 attribute); devcontainer and VM executors (the guest starts the
 agent outside this device's relay) other than a host-network devcontainer
 and a local QEMU VM, which a guest relay on the host serves (RLP-AREQ5,
-[Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests)); non-Unix hosts (no credential pipe); and a launch whose
+[Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests)); on a native Windows device, `agy` (it trusts only the Windows certificate store) and a default-sandboxed launch without `--allow-network` (Q97); hosts that are neither Unix nor Windows (no credential pipe); and a launch whose
 configuration cannot say whether `[llm-proxy]` is set because
 the configuration did not load, or a layer was dropped as invalid, while one of
 the sources it could not use mentions `llm-proxy`. When none of them does,

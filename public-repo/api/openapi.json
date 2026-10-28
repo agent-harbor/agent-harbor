@@ -16359,6 +16359,52 @@
               }
             ],
             "description": "The session's user-set priority changed. Appended last so the SSZ\nunion indices of every earlier variant are unchanged. See\n`specs/Inbox-Prioritization.md`."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionLlmTrafficEvent",
+                "description": "One chunk of a captured LLM request or response (HD-AREQ5,\n`specs/Halt-Discovery.md` § \"LLM traffic capture in AHR\"). Appended\nafter every earlier variant so their SSZ union indices are unchanged."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "llm_traffic"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "One chunk of a captured LLM request or response (HD-AREQ5,\n`specs/Halt-Discovery.md` § \"LLM traffic capture in AHR\"). Appended\nafter every earlier variant so their SSZ union indices are unchanged."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionLlmTrafficCapReachedEvent",
+                "description": "The session's LLM traffic capture reached its size cap and stopped."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "llm_traffic_cap_reached"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The session's LLM traffic capture reached its size cap and stopped."
           }
         ]
       },
@@ -17174,6 +17220,18 @@
             },
             "description": "Request-side prompt-cache facts (EP14): the cache directives the request\ncarried and its prefix fingerprint chain, as the JSON of\n`ah_llm_cost::CacheObservation`. Carried as JSON because the observation\nis versioned by its own `schemaVersion` and read by the cost reports,\nnot by the wire contract."
           },
+          "exchangeId": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The captured exchange this request is (`specs/Halt-Discovery.md` §\n\"LLM traffic capture in AHR\"): the `exchangeId` of the\n[`SessionLlmTrafficEvent`]s that hold its full request and response,\nwhen the session captured its LLM traffic. `None` otherwise."
+          },
           "providerHost": {
             "type": [
               "array",
@@ -17289,6 +17347,113 @@
                 "description": "Behind an `Arc`: the usage superset is the bulk of this event, and\n`SessionEvent` is sized by its largest variant (EP14 grew it past\n`clippy::large_enum_variant`). SSZ encodes `Arc<T>` exactly as `T`."
               }
             ]
+          }
+        }
+      },
+      "SessionLlmTrafficCapReachedEvent": {
+        "type": "object",
+        "description": "The session's LLM traffic reached `monitoring.llm-traffic-max-bytes`: the\ncapture stopped, and no later exchange of the session is in the AHR file\n(`specs/Halt-Discovery.md` § \"LLM traffic capture in AHR\"). Recorded once.",
+        "required": [
+          "capturedBytes",
+          "maxBytes",
+          "droppedExchangeId",
+          "timestamp"
+        ],
+        "properties": {
+          "capturedBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Traffic captured before the cap, in bytes.",
+            "minimum": 0
+          },
+          "droppedExchangeId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The first exchange that was not captured. UTF-8."
+          },
+          "maxBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The configured cap, in bytes.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionLlmTrafficEvent": {
+        "type": "object",
+        "description": "One chunk of one part (the request or the response) of one LLM exchange\nthe proxy captured (`specs/Halt-Discovery.md` § \"LLM traffic capture in\nAHR\", HD-AREQ5).\n\nA part is split into chunks so that no single notification or AHR record\nhas to hold a whole multi-megabyte body; the chunks of a part share its\n`exchangeId` and `part`, are numbered from 0, and concatenate to the\nredacted body. Chunk 0 also carries the part's [`LlmTrafficHead`] as JSON.\nA streamed response is its event sequence: the SSE text, or the WebSocket\nframes one per line.\n\nEverything here was redacted before it was written: credential headers\nlose their values and credential material in bodies is replaced by\n`[REDACTED:<detector>]` markers.",
+        "required": [
+          "exchangeId",
+          "part",
+          "chunkIndex",
+          "chunkCount",
+          "body",
+          "timestamp"
+        ],
+        "properties": {
+          "body": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "This chunk of the redacted body. UTF-8."
+          },
+          "chunkCount": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many chunks the part has.",
+            "minimum": 0
+          },
+          "chunkIndex": {
+            "type": "integer",
+            "format": "int32",
+            "description": "This chunk's position in its part, from 0.",
+            "minimum": 0
+          },
+          "exchangeId": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The exchange this chunk belongs to; the `exchangeId` of the linked\n`LlmRequest`, when there is one. UTF-8."
+          },
+          "head": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "On chunk 0, the part's [`LlmTrafficHead`] as JSON; empty on the others."
+          },
+          "part": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "[`LLM_TRAFFIC_PART_REQUEST`] or [`LLM_TRAFFIC_PART_RESPONSE`]. UTF-8."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
           }
         }
       },
@@ -19594,7 +19759,7 @@
               },
               {
                 "$ref": "#/components/schemas/SubSessionSupervisor",
-                "description": "The session supervising this task's sub-sessions — the agent that ran\nthe command — and the daemon database holding its notification queue.\n\nA sub-session's launcher hands it on as the supervisor channel\n(`AH_SUPERVISOR_SESSION_ID` / `AH_SUPERVISOR_DAEMON_DB_PATH`,\n`specs/Agent-Notification-Channel.md` § \"Whose queue a producer\npublishes to\"), so a finding a sub-session confirms mid-run reaches the\nagent waiting on the command rather than the sub-session's own recording\nid. Declared by the command, because only the command's process still\nsees the supervisor: the daemon that launches the sub-session was started\nby whoever started it first."
+                "description": "The session supervising this task's sub-sessions — the agent that ran\nthe command — and the daemon database holding its notification queue.\n\nA sub-session's launcher hands it on as the supervisor channel\n(`AH_NOTIFY_SESSION_ID`, with its deprecated alias\n`AH_SUPERVISOR_SESSION_ID`, and `AH_SUPERVISOR_DAEMON_DB_PATH`,\n`specs/Agent-Notification-Channel.md` § \"Whose queue a producer\npublishes to\"), so a finding a sub-session confirms mid-run reaches the\nagent waiting on the command rather than the sub-session's own recording\nid. Declared by the command, because only the command's process still\nsees the supervisor: the daemon that launches the sub-session was started\nby whoever started it first."
               }
             ]
           },

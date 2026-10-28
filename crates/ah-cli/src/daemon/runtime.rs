@@ -2370,6 +2370,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
 
     // Federated-Remote-Daemon M1: every observer is attached; connect.
     crate::daemon::server_pool::start(&server_pool, servers_catalog_path.clone());
+    // Federated-Remote-Daemon M2: follow every server's coarse lifecycle feed
+    // into the index of remote sessions, and elevate a remote session to its
+    // full event and PTY streams while a local surface subscribes to it. Both
+    // ride the pool's one connection per server.
+    let upstream = ah_server::upstream::UpstreamBroker::start(server_pool.clone());
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
@@ -2420,8 +2425,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // cross-machine leg (executor CONNECT over QUIC, M13e2) stays the documented
     // stub in `control_plane_wire`; this resolver only serves local sessions.
     let session_socket_resolver = build_session_socket_resolver();
-    // The handler closure below is `move`; keep `server_pool` for shutdown.
-    let server_pool_for_control = server_pool.clone();
+    // The handler closure below is `move`; keep `upstream` for shutdown.
+    let upstream_for_control = upstream.clone();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -2432,7 +2437,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 let remote_workspace = remote_workspace_for_loop.clone();
                 let resolver = session_socket_resolver.clone();
                 let fleet = fleet_reconciler.clone();
-                let pool = server_pool_for_control.clone();
+                let upstream = upstream_for_control.clone();
                 let (ui_credential_minter, session_capability_minter) =
                     credential_minters.clone().unzip();
                 let control_peer =
@@ -2446,7 +2451,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         Some(resolver),
                         fleet,
                         control_peer,
-                        Some(pool),
+                        Some(upstream),
                     )
                     .await
                     {
@@ -2845,6 +2850,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // stop the catalog watch now, rather than whenever the last clone of the
     // pool happens to drop (AppState and in-flight control-socket sessions
     // hold clones and may outlive this function in an embedding process).
+    // The elevated streams and the lifecycle feeds ride those connections;
+    // stop them first.
+    upstream.shutdown();
     server_pool.shutdown();
 
     // M14: stop the background credential-sync driver cleanly so its in-flight

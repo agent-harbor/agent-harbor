@@ -101,6 +101,8 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         | SessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
         SessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         SessionEvent::PriorityChanged(_) => EVENT_TAG_SESSION_INFO,
+        SessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
+        SessionEvent::LlmTrafficCapReached(_) => EVENT_TAG_SESSION_INFO,
     }
 }
 

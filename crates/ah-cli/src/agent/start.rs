@@ -4719,15 +4719,13 @@ impl AgentStartArgs {
                 // The Linux sandbox arm runs this command (the relay) inside
                 // the namespace sandbox; the macOS and Windows sandbox arms
                 // run it inside theirs, where no credential shim runs
-                // (Credential-Switching-Shim.md Q2).
-                match (
+                // (Credential-Switching-Shim.md Q2), nor on a Windows host
+                // without a sandbox (decision Q97).
+                super::remote_llm_proxy::RelayPlacement::for_launch(
                     self.sandbox,
                     cfg!(target_os = "linux") && self.sandbox_type == "local",
-                ) {
-                    (false, _) => super::remote_llm_proxy::RelayPlacement::Host,
-                    (true, true) => super::remote_llm_proxy::RelayPlacement::LinuxNamespaceSandbox,
-                    (true, false) => super::remote_llm_proxy::RelayPlacement::OtherSandbox,
-                },
+                    cfg!(windows),
+                ),
             ))
             .await?;
             return Ok((command, true));
@@ -4849,6 +4847,9 @@ impl AgentStartArgs {
             agent_version.as_deref(),
             self.custom_llm_api_capture_backend(agent_software),
             codex_auth,
+            // The Linux sandbox arm runs this command (the wrapper) inside the
+            // namespace sandbox, as it does the remote relay above.
+            cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local",
         );
         let Some((proxy_program, proxy_args, notification_socket)) = wrapped else {
             // Fail open: a trusted session still launches, without capture.
@@ -9216,7 +9217,7 @@ impl AgentStartArgs {
                 // M6: the append-only channel a sandboxed sub-session reaches
                 // its supervisor through.
                 //
-                // `AH_SUPERVISOR_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`
+                // `AH_NOTIFY_SESSION_ID` and `AH_SUPERVISOR_DAEMON_DB_PATH`
                 // reach a child that inherits an environment and **not** one
                 // this function launches, because
                 // `build_sandbox_process_environment` admits only
@@ -9898,6 +9899,19 @@ impl AgentStartArgs {
                 // This mirrors the macOS/Linux paths by using prepare_launch() to
                 // obtain the full command and environment, then delegating to the
                 // Windows sandbox launcher instead of exec'ing directly.
+
+                // Remote mode: the relay runs in the job object with the
+                // interpose shim, whose network policy without
+                // --allow-network admits the loopback only (decision Q97).
+                // Refuse before the relay command is prepared.
+                if self.remote_llm_proxy.is_some() {
+                    if let Some(refusal) = super::remote_llm_proxy::windows_job_object_refusal(
+                        true,
+                        extras_effective_allow_network,
+                    ) {
+                        anyhow::bail!(refusal);
+                    }
+                }
 
                 tracing::debug!("Windows sandbox: preparing agent launch command");
                 let (cmd, _) = self
@@ -14455,6 +14469,15 @@ impl AgentStartArgs {
                 .ok()
                 .filter(|value| !value.trim().is_empty()),
             recipient_session: supervisor.session_id,
+            // The direct parent sub-session reporting resolved for this launch,
+            // read from the agent's command environment where it was put —
+            // never from this process's own, which may name an ancestor.
+            parent_session: config
+                .env_vars
+                .iter()
+                .find(|(key, _)| key == crate::session_progress::ENV_PARENT_SESSION_ID)
+                .map(|(_, value)| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
             database,
             org_id: std::env::var(crate::session_progress::ENV_TENANT_ID)
                 .ok()

@@ -128,6 +128,7 @@ pub mod services;
 pub mod session_delivery;
 pub mod session_git;
 pub mod session_index;
+pub mod session_lifecycle;
 pub(crate) mod session_prompt;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
