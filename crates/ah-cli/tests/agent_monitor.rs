@@ -333,6 +333,9 @@ async fn test_monitor_writes_no_diagnostics_to_stdout() {
     std::fs::create_dir_all(&log_dir).expect("create log dir");
 
     let mut command = fixture.command(ORG_A);
+    // An inherited `AH_LOG_FILE` (the suite runner exports one) is an absolute
+    // log file, which wins over `--log-dir`; this test is about `--log-dir`.
+    command.env_remove("AH_LOG_FILE");
     command.args(["--log-level", "debug"]).arg("--log-dir").arg(&log_dir).args([
         "agent",
         "monitor",
