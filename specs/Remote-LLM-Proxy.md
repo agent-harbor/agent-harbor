@@ -412,6 +412,7 @@ in the file named.
 | Q94 | Roll-over tries each free permitted account once; known-limited ones cost no attempt; the agent's `429` names the earliest reset          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q95 | A `401` marks an account unhealthy only when it persists (3m, two or more) or a second channel confirms it; shown in `status`             | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q96 | The ACP client is served as the agent `--acp-agent-cmd` bridges to (Claude, Codex, OpenCode, grok); other bridges are refused             | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q97 | Windows relays take the token on an owner-only named pipe `ah` serves once; `agy`, sandbox without `--allow-network` refused              | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 
 ## Open Questions
 

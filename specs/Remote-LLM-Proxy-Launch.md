@@ -264,7 +264,7 @@ client in the agent's place:
   `OPENCODE_AUTH_CONTENT`;
 - the default Linux namespace sandbox runs the relay and the client inside
   it, with the egress allowlist of Q93; the macOS Seatbelt refusal (G16) and
-  the Windows refusal (G13) apply unchanged;
+  the Windows rules of Q97 apply unchanged;
 - the credential shim (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`)
   follows the strategy table for the served agent at its version. The
   version is asked of the agent's own CLI when the bridge runs it directly
@@ -345,6 +345,136 @@ no token the provider issued reaches the device
 `direct_agents_apply_to_the_bridged_agent`,
 `the_acp_client_is_refused_in_a_guest`.
 
+## 🚧 Native Windows devices (decision Q97)
+
+🚧 Implemented, not yet run on Windows (gap G13 of
+[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps); the
+verification is listed there, E36). Before Q97 every remote-mode launch on a
+native Windows device was refused, because the device token reached the
+relay only through a Unix FIFO.
+
+**The hand-off.** The relay takes its credential (the capture session id,
+the device token and, when a credential shim runs, the shim key) on a
+**named pipe** that `ah` serves, in place of the FIFO:
+
+- `ah` creates `\\.\pipe\agent-harbor-relay-credential-<32 hex digits, a
+v4 UUID>` with `FILE_FLAG_FIRST_PIPE_INSTANCE` (a process that created the name
+  first fails the launch instead of receiving the token),
+  `PIPE_REJECT_REMOTE_CLIENTS`, one instance (a second client is refused
+  `ERROR_PIPE_BUSY` while the first is connected, and the pipe is closed
+  once served) and the security descriptor
+  `O:<user SID>D:P(A;;GA;;;<user SID>)`: owned by the launching user, with a
+  protected DACL that grants that user alone access. No handle of the pipe
+  is inheritable. `ah` serves it from a thread of its own, writes the
+  payload once to the first client, waits for it to close, and closes the
+  pipe; a pipe no relay connected to in five minutes is closed unread.
+- The relay is passed only the name, in the option that carries the FIFO's
+  path on Unix (`--remote-proxy-credential-fifo`). It refuses any other
+  name (a remote `\\server\pipe\` one included), opens the pipe read-only
+  with identification-level quality of service (the pipe's server cannot
+  impersonate it), checks that the pipe is owned by its own user and that
+  its DACL is protected and allows that user alone, reads one JSON line
+  within 30 seconds, and closes it before the agent starts.
+- The payload is the FIFO's, byte for byte
+  (`{"capture_session_id", "token"[, "credential_shim_key"]}` and a
+  newline; `relay::credential_payload_line`), and the readers share its
+  framing. The shim key would travel the same way, but no shim runs on
+  Windows (below).
+
+As on Unix, the token is never in the relay's or the agent's argv or
+environment, nor in a file: a pipe's contents exist only in the kernel's
+buffer. The name, which is in the relay's argv, is not a secret: a process of
+the same user that reads it and connects before the relay takes the
+credential, and the relay then fails the launch (`another process is
+connected` or `does not exist`) rather than running without it. That is the
+FIFO's exposure on Unix, where a same-user process can open the FIFO by its
+path; neither guards against a hostile process with the user's full
+privileges, which can read the device's token cache or the relay's memory
+(§ Remote-mode launch in [LLM-Request-Capture.md](LLM-Request-Capture.md#remote-mode-launch-device-relay)).
+
+**Why a named pipe and not an inherited handle.** `std::process::Command`
+starts every child with `bInheritHandles = TRUE` and has no stable way to
+pass `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, so an inheritable handle would reach
+every process `ah` starts while it exists, and the relay would have to
+un-inherit it before starting the agent. The relay is also started by more
+than one substrate (`tokio::process` without a sandbox, the job-object
+launcher with the default sandbox), each of which would need its own handle
+list. A name survives every substrate unchanged, which is why Unix chose a
+FIFO path over a descriptor too.
+
+**Trust.** The agent trusts the proxy's CA per process, exactly as on Linux:
+the relay sets the same trust variables (`NODE_EXTRA_CA_CERTS`,
+`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `CODEX_CA_CERTIFICATE`,
+`GROK_EXTRA_CA_BUNDLE`, `GOOSE_CA_CERT_PATH`, per `TrustEnvFlags::for_agent`)
+to the verified CA in the launch's directory. The research of Q41 found each
+of those loaders platform-independent (Node and Bun's extra CA, Codex's
+`CODEX_CA_CERTIFICATE`, grok's and Goose's own loaders); none has been run on
+Windows. Nothing makes the proxy CA trusted in the Windows certificate store:
+RLP-AREQ2 and [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md) cover
+macOS only, and that is a gap. An agent that verifies only against the
+system's trust store is therefore refused on Windows (below).
+
+**Agents.** Served: every agent remote mode serves on Linux whose trust is
+per process, among them Claude Code, Codex, grok, OpenCode, Amp, Goose,
+Gemini CLI, Qwen Code, Copilot CLI, cursor-agent and the ACP client bridged
+to Claude Code, Codex, OpenCode or grok. Refused before anything is opened:
+
+- `agy` (and the ACP client is never bridged to it), whose Go frontend
+  verifies only against the Windows certificate store, as on macOS (Q11):
+  `` `agy` verifies TLS only against the Windows certificate store, and
+nothing on Windows makes the LLM proxy's CA trusted there yet (RLP-AREQ2
+covers macOS only); the launch is refused rather than sent to the provider
+directly. List `agy` in llm-proxy.direct-agents to launch it with this
+device's own login``;
+- the launches refused on every platform (the Cursor and Antigravity GUIs,
+  `cloud-*`, an ACP client without a served bridge).
+
+A held login's session-scoped configuration directory (`CODEX_HOME`,
+`GROK_HOME`, Gemini CLI's and cursor-agent's directories) holds the
+placeholder login, but on Windows the agent's other configuration entries are
+not linked into it (the links are symbolic links, which Windows grants only
+with Developer Mode or a privilege): the agent runs with its default settings
+for that session.
+
+**Sandbox.** The default Windows sandbox runs the relay as the first process
+of its job object, with the interpose shim injected; without
+`--allow-network` the shim's policy is `loopback_only`, under which the relay
+could listen for the agent but never reach the proxy, and the policy has no
+egress allowlist that could admit the proxy alone. Such a launch is refused
+before the relay is prepared, naming `--allow-network` and `--no-sandbox`
+(`windows_job_object_refusal`), as the macOS Seatbelt launch is (G16). With
+`--allow-network` the relay runs in the job object and the pipe is opened
+from inside it: the relay keeps the user's token there (the launcher uses no
+AppContainer), so the owner-only DACL admits it. An AppContainer placement
+would need the container's SID in the DACL and is not built.
+
+**Credential shim.** Where the shim runs on Windows is the open Q2 of
+[3rd-Party-Agents/Credential-Switching-Shim.md](3rd-Party-Agents/Credential-Switching-Shim.md#open-questions),
+with or without the sandbox, so no shim runs on Windows
+(`windows_placement_unsupported` without a sandbox,
+`sandbox_placement_unsupported` in the job object) and the session's account
+switches are substituted, as for an agent of unknown version.
+
+**Tests.** Platform-neutral, run on Linux: `credential_pipe::tests` (the
+pipe name and its refusals, the security descriptor and every way a
+descriptor fails the owner-only check, SIDs compared in canonical form so
+an SDDL alias such as `LA` matches), `relay::tests`
+`credential_payload_line_round_trips`,
+`credential_payload_line_refuses_invalid_credentials` and
+`credential_line_frames_the_first_line` (the payload and framing both
+platforms share), and in `ah-cli`
+`windows_job_object_refuses_only_a_sandboxed_launch_without_network`,
+`windows_refuses_only_the_agents_that_trust_only_the_system_store`,
+`relay_placement_runs_no_shim_on_windows` and
+`a_windows_host_falls_back_to_substitution`. Windows only
+(`credential_pipe::windows_impl::tests`, compiled for
+`x86_64-pc-windows-gnu`, not yet run): a round trip with the shim key, after
+which the pipe is gone; a second server instance of the same name refused; a
+second client refused while the first is connected; neither end inheritable
+and the created pipe passing the owner-only check; `cmd.exe` unable to read
+the pipe once the relay has; and a pipe that grants Everyone access refused
+by the relay.
+
 ## Failure behaviour
 
 An unreachable proxy, a fingerprint mismatch, or a rejected token fails the
@@ -359,7 +489,9 @@ channel to the host's loopback, or running an agent a guest is not yet
 served for (RLP-AREQ5,
 [§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)), an ACP
 client whose bridged command names no agent it serves (Q96,
-[§ The ACP client](#the-acp-client-decision-q96)), browser-automation agents
+[§ The ACP client](#the-acp-client-decision-q96)), on a native Windows device
+`agy` and a default-sandboxed launch without `--allow-network` (Q97,
+[§ Native Windows devices](#-native-windows-devices-decision-q97)), browser-automation agents
 and the Cursor GUI, whose window belongs to
 the running Cursor application (Q47,
 [Remote-LLM-Proxy-Cursor.md § The Cursor GUI](Remote-LLM-Proxy-Cursor.md#the-cursor-gui-decision-q47)),
@@ -527,7 +659,7 @@ into a failure instead of a recorded skip.
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q96) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q97) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **Agents the proxy cannot serve.** With `[llm-proxy] url` set fleet-wide,
   every agent the proxy has no account for failed its launch, so remote mode
@@ -639,3 +771,28 @@ ah-guest:<key>`, required on every request (`407`
   Running the bridged agent's own adapter inside the ACP client was rejected:
   it would move each agent's launch preparation into the client, for agents
   `ah <agent>` already serves.
+
+- **How a Windows device hands the token to the relay.** Every remote-mode
+  launch on a native Windows device was refused: the device token reached
+  the relay only on a Unix FIFO (gap G13).
+
+  _Resolved (Q97, 2026-10-28):_ a named pipe `ah` serves once, named
+  `\\.\pipe\agent-harbor-relay-credential-<v4 UUID as 32 hex digits>`, created with
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, one
+  instance, no inheritable handle and a protected DACL granting the
+  launching user alone access (who also owns it). The relay gets only the
+  name (`--remote-proxy-credential-fifo`), opens it read-only with
+  identification-level quality of service, checks the owner and DACL, and
+  reads the FIFO's payload, the shim key included, before the agent starts.
+  The agents trust the CA per process as on Linux; `agy`, which trusts only
+  the Windows certificate store, is refused, because nothing trusts the CA
+  there yet (RLP-AREQ2 is macOS-only). A default-sandboxed launch without
+  `--allow-network` is refused naming `--allow-network` and `--no-sandbox`
+  (the job object's `loopback_only` policy cannot reach the proxy), and no
+  credential shim runs on Windows (shim Q2), so switches are substituted
+  ([§ Native Windows devices](#-native-windows-devices-decision-q97)). No
+  flag is added. An inherited anonymous pipe with
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` was rejected: `std::process` cannot
+  pass a handle list, so the handle would be inheritable by every process
+  `ah` starts meanwhile, and each launch substrate (no sandbox, the job
+  object) would need a handle list of its own.

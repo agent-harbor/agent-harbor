@@ -4719,15 +4719,13 @@ impl AgentStartArgs {
                 // The Linux sandbox arm runs this command (the relay) inside
                 // the namespace sandbox; the macOS and Windows sandbox arms
                 // run it inside theirs, where no credential shim runs
-                // (Credential-Switching-Shim.md Q2).
-                match (
+                // (Credential-Switching-Shim.md Q2), nor on a Windows host
+                // without a sandbox (decision Q97).
+                super::remote_llm_proxy::RelayPlacement::for_launch(
                     self.sandbox,
                     cfg!(target_os = "linux") && self.sandbox_type == "local",
-                ) {
-                    (false, _) => super::remote_llm_proxy::RelayPlacement::Host,
-                    (true, true) => super::remote_llm_proxy::RelayPlacement::LinuxNamespaceSandbox,
-                    (true, false) => super::remote_llm_proxy::RelayPlacement::OtherSandbox,
-                },
+                    cfg!(windows),
+                ),
             ))
             .await?;
             return Ok((command, true));
@@ -9898,6 +9896,19 @@ impl AgentStartArgs {
                 // This mirrors the macOS/Linux paths by using prepare_launch() to
                 // obtain the full command and environment, then delegating to the
                 // Windows sandbox launcher instead of exec'ing directly.
+
+                // Remote mode: the relay runs in the job object with the
+                // interpose shim, whose network policy without
+                // --allow-network admits the loopback only (decision Q97).
+                // Refuse before the relay command is prepared.
+                if self.remote_llm_proxy.is_some() {
+                    if let Some(refusal) = super::remote_llm_proxy::windows_job_object_refusal(
+                        true,
+                        extras_effective_allow_network,
+                    ) {
+                        anyhow::bail!(refusal);
+                    }
+                }
 
                 tracing::debug!("Windows sandbox: preparing agent launch command");
                 let (cmd, _) = self

@@ -32,6 +32,8 @@
 > An agy launched with its `--app_data_dir` (as `ai --ah-lite` launches it) reads the
 > placeholder from that directory since Q58
 > ([Remote-LLM-Proxy-Google-Logins.md § What the device's agy sees](Remote-LLM-Proxy-Google-Logins.md#what-the-devices-agy-sees), E33).
+> G13 (native Windows devices) follows decision Q97 and is implemented, with its
+> Windows-only tests compiled for Windows from Linux; it awaits its run on Windows (E36).
 > Requirement ([RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered)): credential
 > management, account selection and rollover work for **every** provider and
 > agent that `ah` launches. Every case the remote
@@ -90,7 +92,7 @@ which have not been run on a Mac yet.
 | Devcontainer executor                              | Served on the host's network (the default): a per-session guest relay on the host's loopback, the guest key in the guest's proxy URL, placeholders only (RLP-AREQ5, Q63-Q66); bridged networks refused; claude, codex, grok, opencode, amp | E14      |
 | VM executors                                       | Served for a local QEMU guest (user-mode networking, `10.0.2.2`), as the devcontainer executor; Tart, remote and cloud VMs refused (no channel to the host's loopback)                                                                     | E14      |
 | Sessions under a repository LLM policy             | Served: the capture session carries the portable policy and the proxy host selects, switches and waits out within it; refused only when no proxy-host account satisfies it (RLP-AREQ6, Q35-Q36)                                            | E15      |
-| Native Windows devices                             | **Refused** for every agent: the device token reaches the relay on a Unix FIFO; no test                                                                                                                                                    | E16      |
+| Native Windows devices                             | Implemented, not yet run on Windows (Q97): the token reaches the relay on an owner-only named pipe `ah` serves once; per-process trust; `agy` refused; no shim; sandbox refused without `--allow-network`                                  | E16, E36 |
 | Linux namespace sandbox (the default `ah <agent>`) | Served: the relay runs inside the sandbox, its egress allowlist admits the proxy at the address `ah` resolved the proxy's host to on this host, for the proxy's port only (Q93); IPv4 only                                                 | E6, E34  |
 | macOS Seatbelt sandbox (the default `ah <agent>`)  | **Refused** without `--allow-network`, naming it and `--no-sandbox` (G16); not yet run on a Mac                                                                                                                                            | E34      |
 | Recorded launches                                  | Served: the recorder and the launch it records share one capture session (Q15)                                                                                                                                                             | E6       |
@@ -534,9 +536,24 @@ stdio`) or through a package runner (`npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dl
   own accounts and holds selection, runtime switching, wait-out and
   auxiliary calls to it, refusing with `disjoint-repository-llm-policy`
   only when no account of its own satisfies it (E15).
-- **G13. Native Windows devices.** Missing: refused, untested (E16).
-  _Fix direction:_ a Windows hand-off of the device token to the relay (an
-  inherited handle or a named pipe with an owner-only ACL).
+- **G13. Native Windows devices.** 🚧 Implemented, not yet run on Windows
+  (decision Q97, E36). Before: every remote-mode launch was refused, because
+  the device token reached the relay only on a Unix FIFO (E16). Now `ah`
+  serves the credential (and a shim key, though none runs on Windows) once
+  on a named pipe with a random name, `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+  `PIPE_REJECT_REMOTE_CLIENTS`, one instance and a protected owner-only
+  DACL; the relay is given only the name, checks the pipe's owner and DACL,
+  and reads the FIFO's payload before the agent starts. Agents trust the CA
+  per process, as on Linux; `agy` (Go, Windows certificate store only) is
+  refused naming `direct-agents`, because nothing trusts the proxy CA in the
+  Windows store yet (RLP-AREQ2 is macOS-only; a gap of its own). The default
+  Windows sandbox is refused without `--allow-network` (its `loopback_only`
+  policy cannot reach the proxy), and no credential shim runs on Windows
+  (shim Q2), so switches are substituted. A held login's session directory
+  does not link the agent's other configuration on Windows (no symbolic
+  links). The platform-neutral rules are tested on Linux; the Windows-only
+  tests compile for `x86_64-pc-windows-gnu` from Linux but have not run.
+  The gap closes when the operator's run on Windows (E36) passes.
 - **G14. `cloud-*` agents.** Refused: browser automation has no provider
   traffic on the device (E10). Not a proxy gap: their sessions belong to
   browser-profile management.
@@ -704,8 +721,9 @@ ip "localhost:PORT"))`), as the Linux sandbox admits its gateway port.
   `a_named_account_wins_but_not_outside_the_policy`
   (`crates/llm-api-proxy/tests/remote_account_selection.rs`),
   `portable_policy_evaluates_like_the_local_resolver`.
-- **E16** `agent::remote_llm_proxy::wrap_in_relay` (`#[cfg(not(unix))]`
-  refusal). No test.
+- **E16** Before Q97: `agent::remote_llm_proxy::wrap_in_relay` (`#[cfg(not(unix))]`
+  refusal), no test. Since Q97 the refusal remains only for hosts that are
+  neither Unix nor Windows; Windows is E36.
 - **E17** `llm_api_proxy::remote::selection` (choice order, limit book),
   `RegistryCredentialSource::select`, the durable binding in
   `llm_api_proxy::remote::capture`, and `ConnectionInjection`'s replay
@@ -1017,3 +1035,53 @@ ip "localhost:PORT"))`), as the Linux sandbox admits its gateway port.
   `e2e_real_grok_behind_the_acp_client_runs_on_a_held_login` (the real grok 1.0.52 in its
   ACP mode on the proxy host's held SuperGrok login; `AH_TEST_REQUIRE_REAL_AGENTS=1` turns a
   missing grok into a failure).
+- **E36** Q97 (G13, native Windows devices): `llm-api-proxy`
+  `remote::credential_pipe` (the pipe's name and its validation, the owner-only security
+  descriptor `owner_only_sddl` and the relay's check of it `check_owner_only_sddl`, and
+  under `#[cfg(windows)]` `create_credential_pipe`, which `ah` serves from a thread of its
+  own, and `read_credential_pipe`, which the relay calls from `raw-tls-mitm-launch`);
+  `remote::relay::credential_payload_line` and `credential_line` (the payload and framing the
+  Unix FIFO and the Windows pipe share); `ah-cli` `agent::remote_llm_proxy::wrap_in_relay`
+  (the pipe's name in `--remote-proxy-credential-fifo`), `windows_agent_refusal` (called by
+  `resolve_for_launch` for the served agent on a Windows host), `windows_job_object_refusal`
+  (called by the Windows sandbox arm of `agent::start`) and `RelayPlacement::for_launch`
+  (`WindowsHost`: no credential shim). Tests run on Linux: `credential_pipe::tests` (5),
+  `relay::tests` `credential_payload_line_round_trips`,
+  `credential_payload_line_refuses_invalid_credentials`,
+  `credential_line_frames_the_first_line`, and in `ah-cli`
+  `windows_job_object_refuses_only_a_sandboxed_launch_without_network`,
+  `windows_refuses_only_the_agents_that_trust_only_the_system_store`,
+  `relay_placement_runs_no_shim_on_windows`, `a_windows_host_falls_back_to_substitution`.
+  Windows-only tests, `credential_pipe::windows_impl::tests` (7: a round trip with the shim
+  key after which the pipe is gone; a second server instance refused; a second client
+  refused while the first is connected; neither end inheritable and the created pipe
+  owner-only; `cmd.exe` unable to read the pipe after the relay; a pipe granting Everyone
+  refused; non-credential names refused before opening), compile for
+  `x86_64-pc-windows-gnu` from Linux (`cargo check --target x86_64-pc-windows-gnu -p
+llm-api-proxy -p ah-cli --lib --bins --profile test`, with a Rust toolchain carrying that
+  target's standard library and a MinGW-w64 C compiler) but have **not run**: no Windows
+  machine was available. Verification the operator runs on a native Windows device, in this
+  repository and then on an enrolled device whose `[llm-proxy]` names a working proxy and
+  server:
+  1. `just test-rust-package-focused llm-api-proxy credential_pipe`: 12 tests pass (5
+     platform-neutral, 7 Windows-only), and
+     `just test-rust-package-focused llm-api-proxy credential_` passes the three payload
+     tests too.
+  2. `just test-rust-package-focused ah-cli windows_` and
+     `just test-rust-package-focused ah-cli relay_placement_runs_no_shim_on_windows`: all
+     pass.
+  3. `ah claude --no-sandbox --non-interactive "say hi"`: the turn completes; the proxy host's capture log
+     records it under the launch's capture session. While it runs,
+     `Get-CimInstance Win32_Process -Filter "Name like 'llm-api-proxy%'" | Select-Object CommandLine`
+     shows `--remote-proxy-credential-fifo \\.\pipe\agent-harbor-relay-credential-` and 32
+     hex digits, and no `ahpx_` token; the agent's environment (Process Explorer,
+     Environment tab) holds `HTTPS_PROXY` at the loopback relay and no device token.
+  4. `ah claude --non-interactive hi` (the default sandbox, no `--allow-network`): fails before the agent
+     starts with `remote mode cannot run in the default Windows sandbox`, naming
+     `--allow-network` and `--no-sandbox`.
+  5. `ah claude --allow-network true --non-interactive hi`: the turn completes with the relay inside the
+     job object (the owner-only pipe admits it).
+  6. One turn each of `ah codex --no-sandbox --non-interactive hi` and `ah grok --no-sandbox --non-interactive hi`: both complete on
+     the proxy host's accounts.
+  7. `ah agy --no-sandbox --non-interactive hi`: fails before anything is opened with `` `agy` verifies TLS only against the
+Windows certificate store``, naming `llm-proxy.direct-agents`.

@@ -942,7 +942,9 @@ enum Commands {
         /// JSON line (`{"capture_session_id", "token"}`); it is drained and
         /// unlinked before the agent starts. The credential is never taken from
         /// the command line or the environment, which every process of the same
-        /// user can read. Unix only.
+        /// user can read. On Windows it is the name of the owner-only named pipe
+        /// `ah` serves the line on (`\\.\pipe\agent-harbor-relay-credential-…`,
+        /// decision Q97).
         #[arg(
             long = "remote-proxy-credential-fifo",
             value_name = "PATH",
@@ -2463,9 +2465,9 @@ impl CredentialShimCliArgs {
 /// Proxy milestones). Every refusal happens before the relay binds or the
 /// agent starts.
 #[allow(clippy::too_many_arguments)]
-// Off Unix the credential hand-off refuses the launch before the relay is
-// built, so everything after it is unreachable there.
-#[cfg_attr(not(unix), allow(unreachable_code, unused_variables))]
+// Off Unix and Windows the credential hand-off refuses the launch before the
+// relay is built, so everything after it is unreachable there.
+#[cfg_attr(not(any(unix, windows)), allow(unreachable_code, unused_variables))]
 async fn run_remote_relay_launch(
     args: RemoteRelayCliArgs,
     host: String,
@@ -2529,13 +2531,23 @@ async fn run_remote_relay_launch(
             .ok_or_else(|| invalid("--remote-proxy-credential-fifo is required".into()))?,
     )
     .await?;
-    #[cfg(not(unix))]
+    // Windows (decision Q97): the "FIFO" is the name of the named pipe `ah`
+    // serves the credential on, `\\.\pipe\agent-harbor-relay-credential-…`.
+    #[cfg(windows)]
+    let credential = relay::read_credential_pipe(
+        args.credential_fifo
+            .as_deref()
+            .and_then(std::path::Path::to_str)
+            .ok_or_else(|| invalid("--remote-proxy-credential-fifo is required".into()))?,
+    )
+    .await?;
+    #[cfg(not(any(unix, windows)))]
     let credential: relay::RelayCredential = {
         let _ = args.credential_fifo;
         return Err(Box::new(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "remote_relay_unsupported_on_platform: the device relay takes its credential on a \
-             named pipe, which this build supports on Unix only",
+             named pipe, which this build supports on Unix and Windows only",
         )));
     };
 

@@ -1404,7 +1404,9 @@ sandbox can still read the device's token cache
 or attach to the relay process; keeping the token out of the agent's own
 inputs prevents it from being disclosed through the agent's logs,
 transcripts and tool output, not from a hostile agent with the user's full
-privileges.
+privileges. On Windows the FIFO is a named pipe with an owner-only DACL that
+`ah` serves once, and the relay is passed its name (decision Q97,
+[Remote-LLM-Proxy-Launch.md § Native Windows devices](Remote-LLM-Proxy-Launch.md#-native-windows-devices-decision-q97)).
 
 **Under the Linux namespace sandbox** (the default for `ah claude` and the
 other direct launchers), the relay runs inside the sandbox with the agent,
@@ -1444,7 +1446,7 @@ and the browser-automation agents (no local agent process the relay could
 attribute); devcontainer and VM executors (the guest starts the
 agent outside this device's relay) other than a host-network devcontainer
 and a local QEMU VM, which a guest relay on the host serves (RLP-AREQ5,
-[Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests)); non-Unix hosts (no credential pipe); and a launch whose
+[Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests)); on a native Windows device, `agy` (it trusts only the Windows certificate store) and a default-sandboxed launch without `--allow-network` (Q97); hosts that are neither Unix nor Windows (no credential pipe); and a launch whose
 configuration cannot say whether `[llm-proxy]` is set because
 the configuration did not load, or a layer was dropped as invalid, while one of
 the sources it could not use mentions `llm-proxy`. When none of them does,
