@@ -674,6 +674,18 @@ labelled as the agent's claim; and Agent Harbor's own annotation labels. It must
 quotes the repository under review, so it is attacker-influenceable whenever the
 reviewed content is; inlining it would put external text behind a substrate label.
 
+The summary may also end with the report's **shape clause**
+([CLI/session.md § "The shape line"](CLI/session.md#the-shape-line)): the sizes
+and counts Agent Harbor measured at settle that tell a reader how deep to pull —
+files changed, insertions and deletions when recorded, turns, retries, and
+whether a stall warning fired. Every number in it is a measurement Agent Harbor
+made; none is parsed from or quoted out of agent text, and a count that could not
+be observed reads `n/a` rather than `0`. It travels as text inside `summary`, not
+as a field of the event, on purpose: a hook-side notice refuses unknown keys
+(§ "Event shape"), so a new field is a protocol-version change that an older
+`ah` build under a running session would reject, while a clause is not. A
+structured `shape` field is admissible only with that version bump.
+
 It follows that `ah session report` output is **not** substrate-authored. It contains
 agent-written sections that quote reviewed material, and it says so, for the same
 reason class 3 hands over a pointer rather than a stranger's words.
@@ -720,7 +732,10 @@ orphaning a resource nothing else names.
   single one, and the parent can read the branch when it cares. This is the
   nearest miss on the list, and the judgement is that it is still spam.
 - Per-tool-call or per-command activity, phase transitions, percent-complete,
-  heartbeats, "still working" of any kind.
+  heartbeats, "still working" of any kind. The turn and tool-call **counts** on
+  the shape clause of `session.finished` are not this: they are a settle-time
+  aggregate on one event that was already due, not an event per call, and the
+  session's silence while it runs is unchanged by them.
 
 A session that is progressing normally produces **no** events. Silence means
 healthy, and class 1 plus `session.slow` are what make that silence trustworthy —

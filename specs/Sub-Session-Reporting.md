@@ -209,7 +209,16 @@ a launched session that raises a blocker is waiting for you.
   no outcome — and printed in Agent Harbor's spelling
   as what the agent reports ("the agent reports outcome partial"), so no agent prose reaches a
   substrate-labelled summary. Agent Harbor's annotations travel there too, as
-  short labels ("Agent Harbor notes: 3 uncommitted files in /repo").
+  short labels ("Agent Harbor notes: 3 uncommitted files in /repo"). The same
+  summary ends with the report's shape clause, and the concise report carries
+  the full shape line ([CLI/session.md § "The shape line"](CLI/session.md#the-shape-line)):
+  how long the agent-written section is and whether the capture cut it, how
+  many files the session changed, how many turns, tool calls, retries and
+  stall warnings it cost, and how large its log is. These extend the triage
+  from one word to a few numbers, so the parent chooses between the concise
+  report, `--detail`, the diff and the log without fetching any of them. Every
+  number is Agent Harbor's own measurement, made at settle and stored with the
+  report; a count it could not observe for that launch reads `n/a`, never `0`.
 
 ## Tests
 
@@ -224,3 +233,7 @@ a launched session that raises a blocker is waiting for you.
 - A sub-session that ends with uncommitted changes, or without a report file,
   gets the corresponding Agent Harbor annotation; one that fails at a provider
   limit names it in `session.finished`.
+- The shape line and the `session.finished` shape clause contain no agent text
+  for any report content (the mutation test that pins the summary against prose
+  covers both); a launch with no event record prints `n/a`, not `0`, for turns
+  and tool calls; a cut final message is marked truncated with its kept length.
