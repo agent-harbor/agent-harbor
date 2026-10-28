@@ -1,6 +1,6 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
-<!-- cspell:words unenroll -->
+<!-- cspell:words unenroll underutilization -->
 <!-- cspell:ignore Awork -->
 
 ### Purpose
@@ -5523,8 +5523,18 @@ types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
 window, observed_at_ms, freshness, source, device_id, confirmed}` (omitted
   otherwise; 0 is served): Codex's banked count, or Claude's usable-now
   count and next availability (`confirmed: false`), derived from the
-  account's `credits` / `reset_credits` window, which stays in `windows`. Freshness (`held`, `rolled_over`, `fresh`, `stale`) and availability
-  are computed at `now_ms`; a `rolled_over` window is served as surfaces show
+  account's `credits` / `reset_credits` window, which stays in `windows`.
+  From milestone AL28 every account also carries `pacing {state, score,
+used_fraction, expected_fraction, depleted_window, nearest_reset_at_ms}`:
+  the 5-hour underutilization score and its inputs at `now_ms` (`state` is
+  `paced`, `unknown` or `depleted`; `score` is `null` unless `paced`, since
+  JSON has no infinity), and a registry account `created_at_ms` (when it was
+  added to the registry; omitted for an account known only from stored rows).
+  Both are optional on the wire (a server before AL28 omits them) and are in
+  the list, the one-account route and the SSE `snapshot`
+  ([Account-Limits-Dashboard.md § Pacing and the underutilization score](../Account-Limits-Dashboard.md#pacing-and-the-underutilization-score),
+  [§ REST API](../Account-Limits-Dashboard.md#rest-api)). Freshness (`held`,
+  `rolled_over`, `fresh`, `stale`) and availability are computed at `now_ms`; a `rolled_over` window is served as surfaces show
   it, `used_percent` the presumed 0 and `status` `unknown`. `sort=availability`
   (the default) is the spec's four-group order. `changed_since` keeps the
   accounts with a row written after it. An unknown `sort` is `400`; other
