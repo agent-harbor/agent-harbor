@@ -28,6 +28,12 @@ pub enum ProviderFamily {
     Meta,
     /// Google (Gemini CLI, Code Assist, Antigravity, AI plans).
     Google,
+    /// Moonshot AI's Kimi Code coding plan (`CredentialFamily::Moonshot`).
+    Moonshot,
+    /// Z.ai's GLM Coding Plan (`CredentialFamily::Zai`).
+    Zai,
+    /// MiniMax Token Plan (coding and multimodal quota).
+    MiniMax,
 }
 
 impl Vocabulary for ProviderFamily {
@@ -38,6 +44,49 @@ impl Vocabulary for ProviderFamily {
         (Self::Muse, &["muse"]),
         (Self::Meta, &["meta"]),
         (Self::Google, &["google"]),
+        (Self::Moonshot, &["moonshot", "kimi"]),
+        (Self::Zai, &["zai", "z.ai", "glm"]),
+        (Self::MiniMax, &["minimax"]),
+    ];
+}
+
+/// How a subscription's credential authenticates. A property of the stored
+/// credential, not of the subscription: one subscription can be reached by a
+/// static key and by a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AuthMode {
+    /// A long-lived static API key (Z.ai GLM key, MiniMax Token Plan key, Kimi API key).
+    StaticKey,
+    /// An OAuth or web session cookie/token that the provider refreshes or expires.
+    OAuthSession,
+}
+
+impl Vocabulary for AuthMode {
+    const TABLE: &'static [(Self, &'static [&'static str])] = &[
+        (Self::StaticKey, &["static_key", "api_key"]),
+        (Self::OAuthSession, &["oauth_session", "oauth", "session"]),
+    ];
+}
+
+/// The unit a windowed quota is counted in. Coding plans meter tokens, prompts or requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LimitUnit {
+    /// Model requests (Grok query windows, Kimi API calls per window).
+    Requests,
+    /// Prompts, as Z.ai counts its 5-hour and weekly coding-plan quota.
+    Prompts,
+    /// Tokens (Kimi weekly quota, MiniMax Token Plan pools).
+    Tokens,
+    /// Provider credits (Cursor pool, Google AI credits).
+    Credits,
+}
+
+impl Vocabulary for LimitUnit {
+    const TABLE: &'static [(Self, &'static [&'static str])] = &[
+        (Self::Requests, &["requests", "query", "queries"]),
+        (Self::Prompts, &["prompts"]),
+        (Self::Tokens, &["tokens"]),
+        (Self::Credits, &["credits"]),
     ];
 }
 
@@ -175,14 +224,20 @@ pub enum AuthState {
 }
 
 /// A windowed limit as the provider publishes it. Every field is optional.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+///
+/// `unit` says what `remaining` and `total` count. Token and prompt quotas
+/// (Kimi weekly tokens, Z.ai 5-hour prompts, MiniMax pools) use the same shape
+/// as Grok's query window; only the unit differs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LimitShape {
     /// Length of the window in seconds (observed: 7200 for the Grok query window).
     pub window_seconds: Option<u64>,
-    /// Requests left in the window.
+    /// Units left in the window.
     pub remaining: Option<u64>,
-    /// Requests allowed in the window.
+    /// Units allowed in the window.
     pub total: Option<u64>,
+    /// What the counts measure, kept verbatim when the vocabulary does not know it.
+    pub unit: Option<Classified<LimitUnit>>,
 }
 
 /// What one surface grants.
@@ -281,6 +336,8 @@ mod tests {
         check::<SubscriptionStatus>();
         check::<Surface>();
         check::<KnownTier>();
+        check::<AuthMode>();
+        check::<LimitUnit>();
     }
 
     /// A label must belong to one variant only, or classification would be ambiguous.
@@ -300,6 +357,8 @@ mod tests {
         check::<SubscriptionStatus>();
         check::<Surface>();
         check::<KnownTier>();
+        check::<AuthMode>();
+        check::<LimitUnit>();
     }
 
     #[test]
@@ -361,6 +420,51 @@ mod tests {
             Classified::Unknown("SURFACE_FUTURE_THING".to_string())
         );
         assert_eq!(grant.granted, Some(true));
+    }
+
+    #[test]
+    fn token_plan_families_classify_from_their_provider_names() {
+        assert_eq!(
+            Classified::<ProviderFamily>::from_raw("Kimi"),
+            Classified::Known(ProviderFamily::Moonshot)
+        );
+        assert_eq!(
+            Classified::<ProviderFamily>::from_raw("z.ai"),
+            Classified::Known(ProviderFamily::Zai)
+        );
+        assert_eq!(
+            Classified::<ProviderFamily>::from_raw("glm"),
+            Classified::Known(ProviderFamily::Zai)
+        );
+        assert_eq!(
+            Classified::<ProviderFamily>::from_raw("MiniMax"),
+            Classified::Known(ProviderFamily::MiniMax)
+        );
+    }
+
+    #[test]
+    fn token_quota_keeps_an_unknown_unit_verbatim() {
+        let shape = LimitShape {
+            window_seconds: Some(18_000),
+            remaining: Some(42),
+            total: Some(400),
+            unit: Some(Classified::Unknown("cu_tokens_v2".to_string())),
+        };
+        let json = serde_json::to_string(&shape).unwrap();
+        let back: LimitShape = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, shape);
+        assert_eq!(
+            back.unit,
+            Some(Classified::Unknown("cu_tokens_v2".to_string()))
+        );
+    }
+
+    #[test]
+    fn known_quota_unit_and_auth_mode_serialise_canonically() {
+        let unit: Classified<LimitUnit> = serde_json::from_str("\"Prompts\"").unwrap();
+        assert_eq!(serde_json::to_string(&unit).unwrap(), "\"prompts\"");
+        let auth: Classified<AuthMode> = serde_json::from_str("\"api_key\"").unwrap();
+        assert_eq!(auth, Classified::Known(AuthMode::StaticKey));
     }
 
     #[test]
