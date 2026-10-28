@@ -968,6 +968,13 @@ prefix, so parenthetical qualifiers like `Verification (E.3)` or
 
 The `ah lint` command validates milestone files (dispatched by the `.milestones.org` extension). It is also run automatically by the pre-commit hook.
 
+### Declarative Org-Document Schema (`ah-lib/specs/milestones-file.schema.toml`)
+
+Rather than hardcoding structural lint arrays separately in Rust (`crates/ah-cli/src/lint/rules.rs`) and TypeScript (`js-libs/milestones-file/src/parser.ts`), Agent Harbor defines the structural grammar of `.milestones.org` files (inline plans, indexed wiki roots, split detail pages, and refinement ledgers) declaratively in `ah-lib/specs/milestones-file.schema.toml` alongside `ah-lib/specs/manager-journal.schema.toml` (for `.ah/manager-journal/**/*.org`). Both schemas are evaluated by the shared generic Org-document schema engine in `crates/ah-domain-types/src/org_schema.rs` (for `ah lint`, `ah milestone validate`, and `ah-notification-routing`) and loaded by `@agent-harbor/milestones-file` (`js-libs/milestones-file/src/parser.ts`) in TypeScript:
+
+- **Single source of truth across Rust and TypeScript**: Title suffixes, required/allowed top-level sections (`* Document`, `* Introduction`, `* Milestones`, `* Milestone Index`, `* Milestone Groups`, `* References`), required/optional `:PROPERTIES:` drawer keys and value patterns/enums (`:status:` in `planned | in_progress | partially_completed | completed | blocked`, `:last_updated:` `YYYY-MM-DD`, `:manager:` `@<alias>`), required milestone subsections (`Deliverables`, `Verification`), allowed subsection prefixes (`Spec Changes`, `Implementation Details`, `Key Source Files`, `Outstanding Tasks`, `Modules to Study`, `Goal`, `Current Reality`, `Out of scope`, `References`, `Notes`, `Follow-up Tasks`, `Deferred work`, `Deferred`, `Deviations`, `Manual steps required`, `Supplementary verification`), prohibited section names (`Overview`, `Approach`, `Timeline`, `Dependencies`, `Future Work`), and structured list-entry schemas (`*** Verification` and `*** Spec Changes` fields) are declared once in `ah-lib/specs/milestones-file.schema.toml`.
+- **Workspace extensibility without recompiling Rust**: Because `ah-lib/specs/milestones-file.schema.toml` is loaded through `ah-lib-loader`, a workspace or `--ah-lib-overlay` can declare additional project-specific properties or subsection prefixes without modifying or recompiling `ah-cli`.
+
 ### Validation Rules
 
 #### Property Syntax Validation

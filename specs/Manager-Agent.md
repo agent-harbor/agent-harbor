@@ -526,8 +526,12 @@ Cross-refs; Keywords`), superseding the separate `@spec-index` session.
      `:PROPERTIES:` drawer (`:SCOPE: fleet | campaign | repo`, `:CAMPAIGN: <plan-slug>`,
      `:REPOS: <repo-list>`, `:REFS: <artifact-coordinates>`) and a short (2–6 line)
      pointer-rich summary of a significant event, decision, milestone transition, or
-     resolved blocker. Automated `ah lint` checks enforce valid property keys, line-count
-     bounds, and required artifact coordinates (`:REFS:`).
+     resolved blocker. Just like `.milestones.org` files (`ah-lib/specs/milestones-file.schema.toml`),
+     the structural schema for Manager Journal entries is declared in
+     `ah-lib/specs/manager-journal.schema.toml` (loaded via `ah-lib-loader` and
+     overridable via `--ah-lib-overlay`) and enforced by the shared generic Rust
+     Org-document schema engine (`crates/ah-domain-types/src/org_schema.rs`) in `ah lint`
+     and `ah-notification-routing`.
 
 #### Live Delta Delivery via `ah agent monitor` and Scoped Routing (`FM-AREQ23`)
 
