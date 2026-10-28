@@ -1481,9 +1481,14 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
         agent_version,
         None,
         CodexCaptureAuth::ScenarioKey,
+        false,
     )
 }
 
+// Each argument is an independent launch fact the caller resolved; bundling
+// them into a struct for this one internal builder would add a type without
+// removing any of them.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     agent: AgentSoftware,
     command: String,
@@ -1492,6 +1497,7 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     agent_version: Option<&str>,
     backend_override: Option<&str>,
     codex_auth: CodexCaptureAuth,
+    inside_local_sandbox: bool,
 ) -> Option<(String, Vec<String>, String)> {
     // Whether to wrap at all is decided by the caller, through the one shared
     // predicate (`ah_agents::request_capture::transparent_request_capture_enabled`,
@@ -1577,7 +1583,26 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     if !capture_dir_is_writable(&out_dir) {
         return None;
     }
-    let notification_socket = match std::env::var_os("AH_NOTIFICATION_SOCKET") {
+    // A wrapper the Linux local sandbox runs cannot bind the recorder's
+    // socket: its directory is an Agent Harbor endpoint directory, sealed
+    // read-only inside the sandbox so a sandboxed process can never put a
+    // listener where an unsandboxed client connects
+    // (specs/Sandboxing/Local-Sandboxing-on-Linux.md §5.4.1). Binding it
+    // there failed the whole launch with EROFS before the agent started. The
+    // wrapper binds its own socket in the sandbox's private temp directory
+    // instead, and the recorder reports the degraded capture capability, as
+    // it does for every launch whose capture never attaches.
+    let inherited = std::env::var_os("AH_NOTIFICATION_SOCKET").filter(|_| {
+        if inside_local_sandbox {
+            tracing::info!(
+                "request capture runs inside the local sandbox, which seals the recorder's \
+                 notification socket directory read-only; the capture binds its own socket \
+                 and the recorder will not receive captured requests"
+            );
+        }
+        !inside_local_sandbox
+    });
+    let notification_socket = match inherited {
         Some(socket) => PathBuf::from(socket),
         None => {
             let socket = request_capture_notification_socket(session_id);
@@ -5426,6 +5451,32 @@ mod tests {
         .expect("wrapper should be configured");
 
         assert_eq!(used_socket, socket);
+
+        // The same launch run by the Linux local sandbox: the recorder's
+        // socket lives in an endpoint directory the sandbox seals read-only,
+        // so the wrapper inside must bind one of its own rather than fail the
+        // launch with EROFS (specs/Sandboxing/Local-Sandboxing-on-Linux.md
+        // §5.4.1).
+        let (_program, sandboxed_args, sandboxed_socket) =
+            wrap_command_with_transparent_request_capture_backend(
+                AgentSoftware::Codex,
+                "codex".to_string(),
+                vec!["exec".to_string(), "say hi".to_string()],
+                "session",
+                None,
+                None,
+                CodexCaptureAuth::ScenarioKey,
+                true,
+            )
+            .expect("wrapper should be configured");
+        assert_ne!(
+            sandboxed_socket, socket,
+            "a sandboxed wrapper must not bind the recorder's socket"
+        );
+        assert!(
+            !sandboxed_args.iter().any(|arg| arg == &socket),
+            "nor be handed it: {sandboxed_args:?}"
+        );
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--notification-socket" && pair[1] == used_socket })
@@ -5688,6 +5739,7 @@ mod tests {
             None,
             None,
             CodexCaptureAuth::Native,
+            false,
         )
         .expect("wrapper should be configured");
 

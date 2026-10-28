@@ -4847,6 +4847,9 @@ impl AgentStartArgs {
             agent_version.as_deref(),
             self.custom_llm_api_capture_backend(agent_software),
             codex_auth,
+            // The Linux sandbox arm runs this command (the wrapper) inside the
+            // namespace sandbox, as it does the remote relay above.
+            cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local",
         );
         let Some((proxy_program, proxy_args, notification_socket)) = wrapped else {
             // Fail open: a trusted session still launches, without capture.

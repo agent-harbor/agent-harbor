@@ -810,6 +810,18 @@ The first production integration is in place:
   receives there as an `LlmRequest` event, into the recording and to the
   session's task-manager socket, as the foreground recorder does; the event's
   timestamp is the request's start where the capture measured it.
+  **A wrapper the Linux local sandbox runs does not bind the advertised
+  socket.** The recorder's socket lives in an Agent Harbor endpoint directory,
+  which the sandbox seals read-only so that no sandboxed process can put a
+  listener where an unsandboxed client connects
+  ([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+  §5.4.1); binding it there failed the whole launch with `EROFS` before the
+  agent started (a daemon-launched sandboxed reviewer never ran). Such a wrapper
+  binds a socket of its own in the sandbox's private temporary directory
+  instead, so the launch proceeds and the recorder records the degraded
+  capability, as for any capture that never attaches. Delivering a sandboxed
+  wrapper's captures to the recorder needs a channel whose listener is outside
+  the sandbox; that is not built yet.
 - Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
   binary, redirect shim, routes, or connect origins cannot be resolved, or the
   capture directory or socket directory cannot be written (a read-only static
