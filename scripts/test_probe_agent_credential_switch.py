@@ -409,6 +409,7 @@ class IsolationTests(unittest.TestCase):
         command = probe.netns_command(["python3", "x.py"])
         self.assertEqual(command[:2], ["unshare", "-rnm"])
         self.assertIn("--pid", command)
+        self.assertIn("--propagation=slave", command)
         self.assertIn("--fork", command)
         script = command[-1]
         self.assertIn("ip link set lo up", script)
