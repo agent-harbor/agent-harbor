@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: M7 credentials on every executor; desktop interface M13-M17
-  :last_updated: 2026-10-25
+  :last_updated: 2026-10-27
   :current_milestone: M7
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: ah login enrolls executors against an OSS (API-key) server; a durable OSS hub identity; session placement on chosen executors of a SingleUser server; session commands that authenticate to OSS servers; remote sessions attached to and driven from any supported terminal multiplexer through ah session attach; credentials available on every executor without plaintext on the server; a consistent user-config location and lossless configuration writes on every OS; a desktop workstation (tray, desktop app, WebUI) as the graphical interface to the whole fleet.
-  :related_specs: [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/Credential-Threat-Model.md][Credential-Threat-Model.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/CLI/login.md][CLI/login.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
+  :related_specs: [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]], [[file:../specs/Credential-Threat-Model.md][Credential-Threat-Model.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/CLI/login.md][CLI/login.md]], [[file:../specs/Remote-Mode.md][Remote-Mode.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]]
   :END:
 
   Most milestones are OS-independent and are developed and tested on Linux;
@@ -1361,3 +1361,46 @@
 
 *** Outstanding Tasks
     - None.
+
+** M20: Direct launches on an enrolled host reach the hub (FC4 HUBREG)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M3 M5
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   A session launched directly on a fleet host (=ah claude ...=) registered
+   with that host's daemon only, so no other machine could list, show, diff or
+   attach to it through the hub (issue
+   =issues/2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org=).
+   The requirements are AD-AREQ1 to AD-AREQ5 of specs/Auto-Daemonization.md
+   § Authoritative Requirements (operator decision 2026-10-27); the design is
+   § Daemon as local proxy and fleet connection broker (items 1, 5 and 6) and
+   § AHR streaming upstream of that spec, and the routes are
+   =PUT /api/v1/sessions/{id}/direct=, =GET /api/v1/daemon-channel= and
+   =POST /api/v1/daemon-channel/{requestId}= in specs/REST-Service/API.md.
+   Related, not prerequisites: Federated-Remote-Daemon M2/M3
+   (milestones/2026-09-25-Federated-Remote-Daemon.milestones.org) follow the
+   hub's lifecycle feed and broker view/attach from a workstation; this
+   milestone is what puts a direct launch into the hub that feed reads from.
+
+*** Deliverables
+    - [ ] Spec: AD-AREQ1 to AD-AREQ5, the per-server upstream steps of § AHR streaming upstream, the reverse stream (broker item 6) and the three routes.
+    - [ ] Hub: the direct-session registration route with a durable origin record (=direct_sessions=, both dialects), the origin check on the recording routes of a direct session, and the reverse stream serving attach and diff of a direct session.
+    - [ ] Daemon: per enabled =[servers.*]= entry, a persisted outbox of owed registrations, the session's =events.ahr= uploaded from the server's last acknowledged record over the pool connection (paused while it is down, resumed on reconnect and after a daemon restart), a bounded re-registration on an unknown-session answer, finalize at the end; the reverse stream served from the daemon's own terminal and diff. No =ah login= requirement.
+    - [ ] Executor =get_session_diff= no longer answers the default workspace's diff for a session it did not launch.
+
+*** Verification
+    - test_name: direct_launch_is_listed_shown_logged_diffed_and_attached_through_the_hub
+      description: A direct launch on a daemon whose catalog names a real `ah server start` hub (no `ah login`) is listed, shown, diffed, attached to and logged through the hub from another machine, without its working directory.
+      file: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs
+      status: pending
+    - test_name: sessions_reach_every_hub_across_outages_and_restarts
+      description: Two hubs, one down at launch and one restarted mid-session: both end up with recordings equal to the host's, and the launch is not slowed.
+      file: crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs
+      status: pending
+
+*** Outstanding Tasks
+    - Implement the deliverables above and their tests.
+    - The fleet end-to-end check (FC11): from another machine, list, show, logs, diff and attach of a session launched directly on a fleet host, against the fleet hub.
