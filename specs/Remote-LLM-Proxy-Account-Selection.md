@@ -384,7 +384,11 @@ Not counted, because the proxy caused them or the provider did not send them:
   on `CONNECT` or a base-URL request, a guest relay's key mismatch, a refused
   capture session; these are answered before any upstream request;
 - the `401` a switch coordinator sends to an agent (M1′ of
-  [Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md));
+  [Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md),
+  approved 2026-10-28): it replaces the provider's answer to the request
+  (the limit that switched the session) and is never an upstream status, so
+  no health hook sees it (`held_login_remote_launch_e2e`'s M1′ checks find
+  no health record and no `account_suspect` after it);
 - a `403`: an account-level `403` (suspension, billing) keeps its five-minute
   back-off ([§ Telemetry and health](#telemetry-and-health)), a request-level
   one is passed on.

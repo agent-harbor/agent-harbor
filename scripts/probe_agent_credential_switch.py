@@ -4081,6 +4081,27 @@ def strategy_problems(
                     f"{agent} {version}: the records were faulted with retryable status {measured_status}, "
                     f"the row {row.get('first')}..{row.get('last')} says {row.get('retryable_status')}"
                 )
+            # The status M1' answers with (decision Q1) is the credential
+            # error the agent was measured re-reading its login on, and only
+            # a row that selects M1' may name one.
+            selects_m1_prime = "M1'" in (row.get("pending_turn"), row.get("next_turn"))
+            credential_status = row.get("credential_status")
+            measured_credential = (by_version.get(version, {}).get("401") or {}).get("fault_status")
+            if selects_m1_prime and credential_status is None:
+                problems.append(
+                    f"{agent} {version}: the row {row.get('first')}..{row.get('last')} selects M1' "
+                    "but names no credential_status"
+                )
+            elif not selects_m1_prime and credential_status is not None:
+                problems.append(
+                    f"{agent} {version}: the row {row.get('first')}..{row.get('last')} names "
+                    f"credential_status {credential_status} without selecting M1'"
+                )
+            elif selects_m1_prime and measured_credential and measured_credential != credential_status:
+                problems.append(
+                    f"{agent} {version}: the records were faulted with credential status {measured_credential}, "
+                    f"the row {row.get('first')}..{row.get('last')} says {credential_status}"
+                )
     return problems
 
 

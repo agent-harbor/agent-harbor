@@ -117,10 +117,11 @@ pub struct CredentialShimLaunch {
     pub agent: AgentSoftware,
     /// The version the agent reported.
     pub version: String,
-    /// The agent's configuration root on this device: the session home, or
-    /// Goose's session-scoped `GOOSE_PATH_ROOT`.
+    /// The agent's configuration root on this device: the session home,
+    /// Goose's session-scoped `GOOSE_PATH_ROOT`, grok's `GROK_HOME` or
+    /// Claude Code's secure-storage directory.
     pub root: PathBuf,
-    /// Which of the two `root` is.
+    /// Which of these `root` is.
     pub layout: ConfigRoot,
 }
 
@@ -141,6 +142,8 @@ pub fn parse_layout(text: &str) -> Option<ConfigRoot> {
     match text.trim() {
         "home" => Some(ConfigRoot::Home),
         "goose-path-root" => Some(ConfigRoot::GoosePathRoot),
+        "grok-home" => Some(ConfigRoot::GrokHome),
+        "claude-secure-storage" => Some(ConfigRoot::ClaudeSecureStorage),
         _ => None,
     }
 }
@@ -150,6 +153,8 @@ pub fn layout_arg(layout: ConfigRoot) -> &'static str {
     match layout {
         ConfigRoot::Home => "home",
         ConfigRoot::GoosePathRoot => "goose-path-root",
+        ConfigRoot::GrokHome => "grok-home",
+        ConfigRoot::ClaudeSecureStorage => "claude-secure-storage",
     }
 }
 
@@ -207,7 +212,12 @@ mod tests {
 
     #[test]
     fn layouts_round_trip_and_final_refusals_are_classified() {
-        for layout in [ConfigRoot::Home, ConfigRoot::GoosePathRoot] {
+        for layout in [
+            ConfigRoot::Home,
+            ConfigRoot::GoosePathRoot,
+            ConfigRoot::GrokHome,
+            ConfigRoot::ClaudeSecureStorage,
+        ] {
             assert_eq!(parse_layout(layout_arg(layout)), Some(layout));
         }
         assert_eq!(parse_layout("elsewhere"), None);

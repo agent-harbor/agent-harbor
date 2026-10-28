@@ -13,8 +13,15 @@
 > and the real-agent verification. Remote-mode Goose sessions on a held
 > ChatGPT login are switched by M1; remote-mode OpenCode stays substituted
 > (M6), because the launch hands it its login in `OPENCODE_AUTH_CONTENT`,
-> which OpenCode prefers to its file (Q4, measured). ☐ Deferred: local mode,
-> Claude Code's M2 writer, M1′ (Credential-Switching.md Q1), and the
+> which OpenCode prefers to its file (Q4, measured). ✓ M1′ (remote mode),
+> 2026-10-28, after the operator approved it ("Approve M1′",
+> [Credential-Switching.md § Decisions](Credential-Switching.md#decisions)
+> Q1): remote-mode Claude Code and grok sessions on held logins, on Linux,
+> are switched by rewriting their placeholder login and answering the
+> pending request with the measured `401` only after the shim's `switched`
+> acknowledgement; checked with the real Claude Code 2.1.300 and grok
+> 1.0.52 ([§ Implementation](#m1-implemented-2026-10-28-remote-mode)).
+> ☐ Deferred: local mode, a switch without a pending request (Q5), and the
 > placements of Q2 ([§ Implementation](#implementation)). _Serves:_
 > [ACS-AREQ1](Credential-Switching.md#acs-areq1-rotation-does-not-depend-on-impersonating-a-closed-source-agent-where-its-measured-behaviour-allows).
 > Strategy per agent and version:
@@ -107,11 +114,22 @@ root and opens each directory without following a link, and the path is
 walked that way again when the file is written, so a link swapped in after
 the check fails the write instead of redirecting it. The root is never the
 user's real home (the passwd entry's, which a redirected `HOME` does not
-change) or a directory containing it: the shim refuses to start on one.
+change) or a directory containing it, nor inside one of that home's own agent
+login directories (`.claude`, `.grok`, `.codex`, `.gemini`, `.config/goose`,
+`.config/opencode`, `.local/share/opencode`): the shim refuses to start on
+one.
 `mode` applies to a file that does not exist yet; an existing file keeps its
 own. `merge` is `replace` (the default: the document is the whole file) or
 `entries` (the document's top-level entries replace the file's entries of
-those names, and the others are kept). `reason` starts with a stable code
+those names, and the others are kept). `lock`, when present, names the
+agent's lock file beside the login file (a plain name in the same
+directory, grok's `auth.json.lock`): the shim holds it with an exclusive
+`flock` while it merges and replaces the file, waiting up to 1.5 s for the
+agent to release it, and merges an `entries` file again under the lock (the
+agent may have rewritten it since the order was checked); a lock that is
+not a plain name or not a regular file is refused before anything is
+written. A shim that predates `lock` refuses such an order (`bad_message`),
+so it is substituted. `reason` starts with a stable code
 (`wrong_session`, `bad_key`, `stale_generation`, `unsupported_method`,
 `no_files`, `invalid_path`, `path_escapes_root`, `not_a_regular_file`,
 `invalid_mode`, `not_an_object`, `io`, `bad_message`) and names paths only.
@@ -134,19 +152,40 @@ request,
 3. By the agent's strategy:
    - **M1**: it answers R with the agent's retryable status (`529` for Claude
      Code's API shape, `503` otherwise), no `Retry-After`.
-   - **M1′**: it answers R with `401` in the provider's error shape, and
-     only after `switched`. A `401` while the agent's file still holds A
-     makes Claude Code and grok refresh A's login, spending A's rotating
-     refresh token
-     ([Credential-Switching.md Q1](Credential-Switching.md#open-questions)),
-     so on `failed` or a passed deadline M1′ never sends the `401` (step 5).
+   - **M1′** (approved 2026-10-28,
+     [Credential-Switching.md § Decisions](Credential-Switching.md#decisions)
+     Q1): it answers R with `401` in the provider's error shape, and only
+     after `switched`. A `401` while the agent's file still holds A makes
+     Claude Code and grok refresh A's login, spending A's rotating refresh
+     token, so on `failed` or a passed deadline M1′ never sends the `401`
+     (step 5). The bodies are the ones the measurements faulted with:
+     Anthropic's `{"type": "error", "error": {"type":
+"authentication_error", "message": "OAuth token has expired."}}` for
+     Claude Code, `{"error": {"message": "Your authentication token has
+expired.", "type": "invalid_request_error", "code": "token_expired"}}`
+     for grok.
+   - Another request of S pending on A when the session moved (grok sends a
+     title request beside its turn) is answered the same way (M1's
+     retryable status or M1′'s `401`) without a second order, once the
+     first order is acknowledged (event `switch_answered`): a second write
+     would replace the token the agent may be re-reading.
    - **M2**: it serves R itself with B's credential (M6 for this one request);
      the next turn carries B.
 4. It checks the retry (or the next turn's first request): when it carries
    B's credential the switch is **adopted**; when it still carries A's, it
    serves that request by substitution, records `switch_not_adopted` with the
    agent and version, and stops using the shim strategy for that version
-   until it is measured again.
+   until it is measured again. Only requests the agent sent are checked,
+   never the proxy's own replay of an earlier one. Claude Code's and grok's
+   placeholders name no account, so B's credential there is the fresh
+   placeholder token the order wrote (it carries a random `jti`). After M1′
+   only the retry of a request the `401` answered is judged, recognised by
+   the measurement probe's key (the model, the number of messages and the
+   last one): grok 1.0.52 re-reads its login on a `401` to its turn, but
+   sends the next title request with the old token after a `401` to its
+   title request (observed with the real grok), so another request says
+   nothing about the switch. A `401` the agent does not retry leaves the
+   switch undecided, the session substituted, and the version not demoted.
 5. On `failed` or the deadline, it serves R by substitution and records the
    reason.
 
@@ -167,7 +206,12 @@ launch embeds Codex that way today; until one does, Codex is M6.
   OpenCode's `auth.json`, another scope in grok's `auth.json`) are kept.
 - Where the agent locks its login file (grok's `auth.json.lock`, Amp's OAuth
   lock), the shim takes the lock the agent takes, with the agent's own lock
-  protocol, before it writes.
+  protocol, before it writes. Implemented for grok: grok 1.0.52 holds a
+  blocking `flock` on `auth.json.lock` (the strings "auth lock: acquired via
+  blocking flock" and `xai-grok-login/src/manager/lock/flock_wait.rs` in its
+  binary), and the order names that lock ([§ Protocol](#protocol), `lock`).
+  Claude Code's `.credentials.json` is replaced by entry (`claudeAiOauth`),
+  so an MCP server's login it keeps in the same file stays.
 - The shim never deletes a login file and never writes outside the agent's
   configuration root.
 
@@ -196,13 +240,18 @@ The shim's channel in remote mode
    native-login plan), for the way the launch delivers its login
    (`StrategyTable::lookup_for_delivery`), must write a native login; the
    shim must have a writer for the agent's login
-   (`placeholder_switch_files`: OpenCode's and Goose's ChatGPT logins); the
-   agent's configuration root must be one the launch made (Goose's
-   session-scoped `GOOSE_PATH_ROOT`); and the relay must run where the shim
-   may ([§ Sandboxes](#sandboxes)). Any other launch runs no shim, logs why
-   (`strategy_substitution`, `login_in_environment`, `unmeasured_version`,
-   `unknown_version`, `no_placeholder_login`, `no_native_login_writer`,
-   `no_configuration_root`, `sandbox_placement_unsupported`), and its
+   (`placeholder_switch_files`: OpenCode's and Goose's ChatGPT logins,
+   Claude Code's claude.ai and grok's OIDC login); the agent's
+   configuration root must be one the launch made (Goose's session-scoped
+   `GOOSE_PATH_ROOT`, grok's session-scoped `GROK_HOME`, Claude Code's
+   secure-storage directory); the relay must run where the shim may
+   ([§ Sandboxes](#sandboxes)); and an M1′ plan runs on Linux only. Any
+   other launch runs no shim, logs why (`strategy_substitution`,
+   `login_in_environment`, `unmeasured_version`, `unknown_version`,
+   `no_placeholder_login`, `no_native_login_writer`,
+   `no_configuration_root`, `sandbox_placement_unsupported`,
+   `windows_placement_unsupported`,
+   `credential_error_platform_unsupported`), and its
    switches are substituted. A remote-mode OpenCode launch is
    `login_in_environment`: it is handed its placeholder in
    `OPENCODE_AUTH_CONTENT` (G5), which OpenCode prefers to a rewritten
@@ -212,7 +261,8 @@ The shim's channel in remote mode
    the credential pipe the relay drains for the device token
    (`credential_shim_key`, beside `capture_session_id` and `token`), never in
    an argument, an environment variable or a file. The relay's options name
-   the root, its layout (`home` or `goose-path-root`), the agent and its
+   the root, its layout (`home`, `goose-path-root`, `grok-home` or
+   `claude-secure-storage`), the agent and its
    version (`--remote-proxy-credential-shim-*`).
 3. **The link.** As it starts the agent, the relay opens a TLS
    connection to the proxy, trusting only the verified CA, and sends
@@ -266,6 +316,13 @@ The shim's channel in remote mode
 - **Every other sandbox** (macOS Seatbelt, a Windows job object): no shim
   (`sandbox_placement_unsupported`), the session is substituted. Q2 stays
   open for these.
+- **macOS without a sandbox**: M1 runs as on Linux, but M1′ is not planned
+  (`credential_error_platform_unsupported`): every M1′ measurement ran on
+  Linux, and on macOS Claude Code reads the Keychain item named after its
+  secure-storage directory before the file (decision Q40 of
+  [Remote-LLM-Proxy-Placeholder-Logins.md](../Remote-LLM-Proxy-Placeholder-Logins.md)),
+  so the file the shim rewrites is not what it re-reads on the `401`.
+  Claude Code and grok are substituted there.
 - **A native Windows host without a sandbox** (remote-mode decision Q97 of
   [Remote-LLM-Proxy-Launch.md](../Remote-LLM-Proxy-Launch.md#-native-windows-devices-decision-q97)):
   no shim either (`windows_placement_unsupported`), the session is
@@ -327,7 +384,9 @@ namespace ([§ Implementation](#implementation), Phase 2 tests):
     [Credential-Switching.md Q1](Credential-Switching.md#open-questions) is
     open. The next decision rule applies: M2 with the pending request
     substituted where the next turn adopts the login (Claude Code), M6
-    otherwise (grok). The plan type has no variant that sends a `401`;
+    otherwise (grok). The plan type has no variant that sends a `401`
+    (superseded on 2026-10-28 by the operator's approval of M1′:
+    [§ M1′](#m1-implemented-2026-10-28-remote-mode));
   - M6 rows (Codex, Gemini CLI, agy, Cursor Agent, Amp), and any agent or
     version no row covers (or an unknown version): substitution.
 - **The shim's writer and protocol** (`ah_credentials::switch_shim`):
@@ -378,7 +437,8 @@ no secret in a log line, a `Debug` or an answer, the channel over a socket
 pair);
 `llm-api-proxy` `switch_coordinator` (M1 with a real shim over a socket
 pair, adoption and non-adoption, Claude Code and grok never answered with
-a `401` or a retryable error, the substitution cases), injection.rs
+a `401` or a retryable error (replaced by the M1′ tests of 2026-10-28), the
+substitution cases), injection.rs
 `a_switched_session_with_a_shim_is_answered_by_m1_and_its_adoption_logged`,
 mitm.rs `a_local_answer_is_passed_on_as_built`; the probe's
 `scripts/test_probe_agent_credential_switch.py` for the gate.
@@ -441,7 +501,10 @@ is deferred.
     path first, and a socket between the shim and that proxy.
   - **Claude Code's M2 writer** (`oauthAccount` in `~/.claude.json`): Claude
     Code runs no shim (`no_native_login_writer`) and stays substituted.
-  - **M1′** (Credential-Switching.md Q1), Amp (out of scope).
+    _Superseded by [§ M1′](#m1-implemented-2026-10-28-remote-mode)._
+  - **M1′** (Credential-Switching.md Q1; _implemented 2026-10-28 after its
+    approval, [§ M1′](#m1-implemented-2026-10-28-remote-mode)_), Amp (out
+    of scope).
   - **Q3** (the not-adopted mark is still per proxy process), **Q5**
     (a switch before the request is sent is substituted), **Q2** for the
     sandboxes other than the Linux namespace sandbox.
@@ -490,9 +553,133 @@ Tests:
     (the production remote launch: no shim, no `503`, the turn completed on
     the other account) and
     `e2e_real_grok_is_never_answered_with_m1_prime_on_a_switch` (no shim,
-    no `401` or `503` to grok, the turn completed on the other account).
+    no `401` or `503` to grok, the turn completed on the other account;
+    replaced on 2026-10-28 by `e2e_real_grok_is_switched_by_m1_prime`).
   - Goose is not installed on the measuring host; its M1 path is covered by
     the stand-in and the fake login stores above.
+
+### M1′ (implemented 2026-10-28, remote mode)
+
+After the operator approved M1′ on 2026-10-28 ("Approve M1′",
+[Credential-Switching.md § Decisions](Credential-Switching.md#decisions)
+Q1):
+
+- **The strategy.** `strategy.toml` names a `credential_status` (`401`) on
+  the M1′ rows (Claude Code 2.1.140-2.1.300, grok 0.2.82-1.0.52) and on no
+  other; the embedded table refuses a credential status on any row that does
+  not select M1′, an M1′ row without one or with another than `401`, and a
+  `401` as any row's `retryable_status`
+  (`StrategyTableError::CredentialStatus`, `::Status`). The lookup plans
+  `PendingTurnPlan::NativeFileCredentialError { status: 401 }` for those
+  versions and substitution outside them. The coverage gate checks the
+  row's credential status against the status the version's `401` records
+  were faulted with, as it checks `retryable_status`.
+- **The writers** (`switch_shim::placeholder_switch_login`): Claude Code's
+  `claudeAiOauth` entry of `.credentials.json` in its secure-storage
+  directory (layout `claude-secure-storage`, the directory
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR` names; merged by entry), and grok's
+  `https://auth.x.ai::<client>` entry of `auth.json` in its session
+  `GROK_HOME` (layout `grok-home`; merged by entry, under grok's `flock` on
+  `auth.json.lock`). Both write B's placeholder, never a credential, with a
+  fresh access token carrying a random `jti`: the token is the switch's
+  identity (`SwitchIdentity::Bearer`), since neither placeholder names an
+  account (Q27, Q40). `oauthAccount` in `~/.claude.json` is not written:
+  the placeholder has no account identity to put there, and the measured
+  switch rewrote `.credentials.json` alone (Claude Code re-read it on the
+  `401` whatever `~/.claude.json` said).
+- **The plan per launch** (`plan_credential_shim`): Claude Code and grok on
+  a held login run a shim rooted at the directory the launch wrote their
+  placeholder into, on Linux only (`credential_error_platform_unsupported`
+  elsewhere, [§ Sandboxes](#sandboxes)).
+- **The coordinator** (`switch_coordinator`): for an M1′ plan it orders the
+  write, waits for `switched` for that very order (an answer to another
+  generation is not one), and only then answers the request with the
+  measured `401` (`credential_error_answer`; event `switch_ordered`, reason
+  `native_file_credential_error`). Any other outcome substitutes the
+  request (`shim_failed`, `shim_channel_failed`, `shim_deadline`) and sends
+  no `401`. Orders of a session are serialized; another request switched to
+  the same account while the order is pending is answered the same way
+  without a second order (`switch_answered`). The adoption check judges the
+  retry of each answered request ([§ Sequence](#sequence) step 4) as the
+  agent sent it: the hook runs once per agent request
+  (`UpstreamRequestHooks::observe_agent_request`), never on a replay.
+  An acknowledgement answers only the switch it was given for: the pending
+  switch is cleared before every new order, so once a later order replaced
+  the file (even one the shim refused or did not answer in time) a switch
+  back to the first account orders again, and its `401` waits for that new
+  acknowledgement.
+- **The shared secure-storage directory.** Claude Code sessions on the same
+  placeholder share its secure-storage directory (Q43 of
+  [Remote-LLM-Proxy-Placeholder-Logins.md](../Remote-LLM-Proxy-Placeholder-Logins.md)),
+  so one session's switch rewrites the file another session's Claude Code
+  reads. That does not move the other session to account B: every
+  placeholder is served with its own session's account, so which
+  placeholder an agent carries never decides the account it is sent on
+  (Q94, Q95 and Q98 select per session). It could only mislead the adoption
+  check, when another session's switch or a launch replaces the login
+  between this session's order and its agent's re-read. The coordinator
+  therefore remembers (as SHA-256 digests) the bearer tokens the session's
+  agent presented before the order: a retry carrying one of them did not
+  re-read its login (not adopted); a retry carrying the token the order
+  wrote, or one the session never presented, re-read the file (adopted),
+  so another writer never demotes a version.
+- **Q95.** The `401` replaces the provider's answer to the faulted request
+  inside the proxy (`ReplayDecision::Answer`); no hook that records health
+  sees it, so it is never evidence about any account's health.
+- **The agent's refresh.** Should the agent refresh after the `401` (it does
+  not while the placeholder in the file is a year from expiry), the remote
+  proxy's held-login refresh answers it for the session's current account,
+  B (`auth_host`), with a placeholder; nothing reaches the provider.
+
+Tests:
+
+- `ah-credentials` `switch_strategy`:
+  `claude_code_and_grok_get_m1_prime_only_in_their_measured_ranges`,
+  `no_other_agent_is_planned_a_credential_error`,
+  `only_an_m1_prime_row_may_carry_the_401`; `switch_shim`:
+  `claude_m1_prime_rewrites_its_oauth_entry_atomically_and_keeps_the_rest`,
+  `grok_m1_prime_rewrites_its_entry_under_groks_lock`,
+  `the_shim_waits_for_groks_lock_and_merges_what_grok_wrote_under_it`,
+  `a_lock_outside_the_files_directory_or_not_a_file_is_refused`,
+  `m1_prime_logins_are_written_only_for_their_agent_and_layout`,
+  `the_m1_prime_answer_has_the_measured_shape`,
+  `retries_share_a_fingerprint_and_side_requests_do_not`.
+- `llm-api-proxy` `switch_coordinator`:
+  `claude_code_and_grok_are_switched_by_m1_prime_and_adopt_it`,
+  `the_401_waits_for_the_shims_acknowledgement`,
+  `without_the_acknowledgement_m1_prime_substitutes_and_sends_no_401`,
+  `a_second_request_of_the_same_switch_is_answered_without_a_new_order`,
+  `an_m1_prime_switch_is_judged_on_the_retry_of_the_answered_request`,
+  `a_stale_acknowledgement_never_answers_a_later_switch`,
+  `a_login_another_writer_put_in_the_file_is_no_evidence_against_adoption`,
+  `unmeasured_claude_code_and_grok_versions_get_no_401`.
+- `ah-cli` unit tests (`remote_llm_proxy::tests::credential_shim`):
+  `claude_code_and_grok_run_a_shim_for_m1_prime_on_linux`,
+  `m1_prime_is_substituted_off_linux_and_outside_the_measured_versions`.
+- `ah-cli` `held_login_remote_launch_e2e` (the real `ah agent start`, the
+  real relay, shim and `serve-remote`):
+  `e2e_a_switched_claude_code_session_adopts_its_new_login_by_m1_prime` and
+  `e2e_a_switched_grok_session_adopts_its_new_login_by_m1_prime` (stand-ins
+  reporting 2.1.300 and 1.0.52 that read their login file before every
+  attempt: the shim attached at the placeholder directory, the login
+  rewritten, the `401` with the measured body, the retry on the new
+  placeholder adopted and served on the other account, no health record,
+  grok's refresh after the `401` answered by the proxy for the new account
+  and never forwarded, no issued token on the device).
+- Real agents (gated by `AH_TEST_REQUIRE_REAL_AGENTS=1`, inside
+  `unshare -rn` with only `lo` up and an inner `unshare -U` mapping back to
+  the caller's ids; every home and configuration variable the agent gets
+  checked to be under the test's temporary directory before it starts;
+  vanilla settings; the simulated provider only): run 2026-10-28 with
+  grok 1.0.52 (`e2e_real_grok_is_switched_by_m1_prime`) and Claude Code
+  2.1.300 (`e2e_real_claude_code_is_switched_by_m1_prime`): the turn's
+  request met the limit, the agent got the `401`, retried the turn about a
+  second later with the placeholder the shim wrote (`switch_adopted`) and
+  completed it on the other account; no health record, nothing tunnelled
+  around the proxy. The checks limit only the turn's request (it carries
+  one of the agent's tool names): when grok's title request met the limit
+  instead, grok did not re-read its login for it, which is what made the
+  adoption check judge retries only.
 
 ## Open questions
 
@@ -500,6 +687,8 @@ Tests:
   _Answered 2026-10-27_: the operator asked for the shim to be implemented
   following the measured per-agent strategy, without M1′ (Credential-Switching.md
   Q1 stays open) and without Amp.
+  _M1′ approved 2026-10-28_ (Credential-Switching.md Q1, "Approve M1′"):
+  implemented for remote mode, [§ M1′](#m1-implemented-2026-10-28-remote-mode).
 - **Q2:** where the shim runs inside the sandbox profiles that make the
   agent's home read-only to anything but the agent (the session home is
   writable by the agent's user today, so the shim as the same user can write

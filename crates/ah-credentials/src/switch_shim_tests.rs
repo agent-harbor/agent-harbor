@@ -225,6 +225,7 @@ fn refused_orders_change_no_file() {
         path: path.to_string(),
         mode: "0600".to_string(),
         merge: FileMerge::Entries,
+        lock: None,
         document: json!({"openai": {"type": "oauth", "access": FAKE_SECRET}}),
     };
     let mut writer = NativeLoginWriter::new(home.path(), SESSION, key()).expect("writer");
@@ -363,6 +364,7 @@ fn no_secret_reaches_a_log_line_a_debug_or_an_answer() {
         path: ".local/share/opencode/auth.json".to_string(),
         mode: "0600".to_string(),
         merge: FileMerge::Entries,
+        lock: None,
         document: json!({"openai": {"type": "oauth", "access": FAKE_SECRET, "refresh": FAKE_SECRET}}),
     };
     let accepted = order(1, vec![secret_file.clone()]);
@@ -493,6 +495,27 @@ async fn the_shim_answers_a_line_that_is_no_order_without_writing() {
             "{answer:?}"
         );
     }
+    // An order whose file has a field this shim does not know (as an older
+    // shim sees grok's `lock`) is refused as a whole and writes nothing, so
+    // the proxy substitutes the request instead of sending M1′'s `401`.
+    let files = placeholder_switch_files(
+        AgentSoftware::Opencode,
+        ConfigRoot::Home,
+        &chatgpt("acct-b"),
+        now(),
+    )
+    .expect("files");
+    let mut unknown = serde_json::to_value(ShimMessage::Switch(order(1, files))).expect("an order");
+    unknown["files"][0]["a_field_from_a_newer_proxy"] = serde_json::json!("auth.json.lock");
+    let line = format!("{unknown}\n");
+    writer.write_all(line.as_bytes()).await.expect("send");
+    let mut answer = String::new();
+    lines.read_line(&mut answer).await.expect("answer");
+    let answer: ShimMessage = serde_json::from_str(&answer).expect("an answer");
+    assert!(
+        matches!(&answer, ShimMessage::Failed { generation: 0, reason, .. } if reason.starts_with("bad_message")),
+        "{answer:?}"
+    );
     assert_eq!(fs::read(&auth).expect("read"), before);
     drop(writer);
     drop(lines);
@@ -615,6 +638,7 @@ fn a_refused_order_creates_no_directory() {
         path: path.to_string(),
         mode: "0600".to_string(),
         merge: FileMerge::Entries,
+        lock: None,
         document,
     };
     let mut writer = NativeLoginWriter::new(home.path(), SESSION, key()).expect("writer");
@@ -670,6 +694,7 @@ fn a_link_in_the_path_is_refused_even_when_it_stays_inside_the_root() {
             path: "share-link/opencode/auth.json".to_string(),
             mode: "0600".to_string(),
             merge: FileMerge::Entries,
+            lock: None,
             document: json!({"openai": {"type": "oauth"}}),
         }],
     ));
@@ -722,11 +747,26 @@ fn the_real_home_or_an_ancestor_is_never_a_root() {
     let real_home = base.path().join("users/someone");
     let isolated = real_home.join(".local/share/agent-harbor/sessions/s1/home");
     fs::create_dir_all(&isolated).expect("dirs");
-    for root in [
+    // The real home's own agent login directories (a `GROK_HOME` or a
+    // Claude Code secure-storage root pointed at the real login) are
+    // refused too.
+    let mut roots = vec![
         real_home.clone(),
         base.path().join("users"),
         base.path().to_path_buf(),
+    ];
+    for dir in [
+        ".claude",
+        ".grok",
+        ".grok/sub",
+        ".config/goose",
+        ".local/share/opencode",
     ] {
+        let login_dir = real_home.join(dir);
+        fs::create_dir_all(&login_dir).expect("login dir");
+        roots.push(login_dir);
+    }
+    for root in roots {
         let refused = NativeLoginWriter::with_host_home(&root, SESSION, key(), Some(&real_home))
             .expect_err("refused");
         assert_eq!(
@@ -748,4 +788,460 @@ fn the_real_home_or_an_ancestor_is_never_a_root() {
         let refused = NativeLoginWriter::new(&home, SESSION, key()).expect_err("refused");
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
     }
+}
+
+fn claude_placeholder() -> PlaceholderDescriptor {
+    PlaceholderDescriptor::ClaudeAiOauth {
+        scopes: vec!["user:inference".to_string(), "user:profile".to_string()],
+        subscription_type: Some("max".to_string()),
+        rate_limit_tier: Some("default_claude_max_20x".to_string()),
+    }
+}
+
+fn grok_placeholder() -> PlaceholderDescriptor {
+    PlaceholderDescriptor::GrokOidc {
+        issuer: "https://auth.x.ai".to_string(),
+        client_id: "fake-grok-client".to_string(),
+    }
+}
+
+/// The bearer a request built from `token` carries.
+fn bearer(token: &str) -> Vec<(String, String)> {
+    vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        ("Authorization".to_string(), format!("Bearer {token}")),
+    ]
+}
+
+/// M1′ for Claude Code (decision Q1): the order rewrites only the
+/// `claudeAiOauth` entry of `.credentials.json` in the secure-storage
+/// directory, atomically (a new inode, no temporary file left), keeping the
+/// file's mode and its other entries (an MCP server's login). The written
+/// access token is a fresh placeholder, which is the switch's identity: the
+/// old token is not it, the new one is.
+#[test]
+fn claude_m1_prime_rewrites_its_oauth_entry_atomically_and_keeps_the_rest() {
+    let dir = tempfile::tempdir().expect("secure storage");
+    let credentials = dir.path().join(".credentials.json");
+    let old_token = crate::held_placeholder::placeholder_access_token(now());
+    write_file(
+        &credentials,
+        &json!({
+            "claudeAiOauth": {"accessToken": old_token, "refreshToken": "ah-proxy-managed",
+                              "expiresAt": 1, "scopes": ["user:inference"]},
+            "mcpOAuth": {"server|fake": {"accessToken": "fake-mcp-token"}},
+        })
+        .to_string(),
+        0o640,
+    );
+    let inode_before = fs::metadata(&credentials).expect("metadata").ino();
+    let login = placeholder_switch_login(
+        AgentSoftware::Claude,
+        ConfigRoot::ClaudeSecureStorage,
+        &claude_placeholder(),
+        now(),
+    )
+    .expect("Claude Code's claude.ai login has an M1′ writer");
+    assert_eq!(login.files.len(), 1);
+    assert_eq!(login.files[0].path, ".credentials.json");
+    assert_eq!(login.files[0].merge, FileMerge::Entries);
+    let mut writer = NativeLoginWriter::new(dir.path(), SESSION, key()).expect("writer");
+    let answer = writer.apply(&order(1, login.files.clone()));
+    assert!(
+        matches!(answer, ShimMessage::Switched { generation: 1, .. }),
+        "{answer:?}"
+    );
+
+    let stored = read_json(&credentials);
+    let oauth = &stored["claudeAiOauth"];
+    let token = oauth["accessToken"].as_str().expect("accessToken");
+    assert!(crate::held_placeholder::is_placeholder_token(token));
+    assert_ne!(token, old_token);
+    assert_eq!(oauth["refreshToken"], "ah-proxy-managed");
+    assert_eq!(oauth["subscriptionType"], "max");
+    assert_eq!(oauth["rateLimitTier"], "default_claude_max_20x");
+    assert_eq!(oauth["scopes"], json!(["user:inference", "user:profile"]));
+    assert!(
+        oauth["expiresAt"].as_i64().expect("expiresAt")
+            > now().timestamp_millis() + 300 * 24 * 3600 * 1000,
+        "the placeholder is far from expiry, so Claude Code does not refresh it"
+    );
+    assert_eq!(
+        stored["mcpOAuth"]["server|fake"]["accessToken"], "fake-mcp-token",
+        "another entry of the file is kept"
+    );
+    assert_eq!(mode_of(&credentials), 0o640, "the file keeps its mode");
+    assert_ne!(
+        fs::metadata(&credentials).expect("metadata").ino(),
+        inode_before,
+        "replaced by a rename, never rewritten in place"
+    );
+    assert!(temp_files(dir.path()).is_empty());
+
+    assert_eq!(login.identity.carried_by(&bearer(token)), Some(true));
+    assert_eq!(login.identity.carried_by(&bearer(&old_token)), Some(false));
+    assert_eq!(
+        login.identity.carried_by(&[("accept".to_string(), "*/*".to_string())]),
+        None
+    );
+    assert!(!format!("{:?}", login.identity).contains(token));
+    // A login of a home places the file in `.claude`.
+    let home = placeholder_switch_login(
+        AgentSoftware::Claude,
+        ConfigRoot::Home,
+        &claude_placeholder(),
+        now(),
+    )
+    .expect("home layout");
+    assert_eq!(home.files[0].path, ".claude/.credentials.json");
+    // A missing file is created with the order's mode.
+    let fresh = tempfile::tempdir().expect("fresh");
+    let mut writer = NativeLoginWriter::new(fresh.path(), SESSION, key()).expect("writer");
+    assert!(matches!(
+        writer.apply(&order(1, login.files)),
+        ShimMessage::Switched { .. }
+    ));
+    assert_eq!(mode_of(&fresh.path().join(".credentials.json")), 0o600);
+}
+
+/// M1′ for grok (decision Q1): the order rewrites only its client's entry of
+/// `auth.json` in `GROK_HOME` (another client's entry is kept), with the
+/// file's mode, atomically, holding grok's own `flock` on `auth.json.lock`.
+/// The written `key` is a fresh placeholder (the switch's identity) and the
+/// entry keeps the placeholder refresh token and `user_id`.
+#[test]
+fn grok_m1_prime_rewrites_its_entry_under_groks_lock() {
+    let dir = tempfile::tempdir().expect("grok home");
+    let auth = dir.path().join("auth.json");
+    let old_token = crate::held_placeholder::placeholder_access_token(now());
+    write_file(
+        &auth,
+        &json!({
+            "https://auth.x.ai::fake-grok-client": {"auth_mode": "oidc", "key": old_token,
+                "refresh_token": "ah-proxy-managed", "user_id": "ah-proxy-managed"},
+            "https://auth.x.ai::another-client": {"auth_mode": "oidc", "key": "fake-other-key",
+                "refresh_token": "fake-other-refresh", "user_id": "fake-other-user"},
+        })
+        .to_string(),
+        0o600,
+    );
+    let login = placeholder_switch_login(
+        AgentSoftware::Grok,
+        ConfigRoot::GrokHome,
+        &grok_placeholder(),
+        now(),
+    )
+    .expect("grok's OIDC login has an M1′ writer");
+    assert_eq!(login.files[0].path, "auth.json");
+    assert_eq!(login.files[0].lock.as_deref(), Some(GROK_AUTH_LOCK));
+    let mut writer = NativeLoginWriter::new(dir.path(), SESSION, key()).expect("writer");
+    let answer = writer.apply(&order(1, login.files.clone()));
+    assert!(matches!(answer, ShimMessage::Switched { .. }), "{answer:?}");
+    let stored = read_json(&auth);
+    let entry = &stored["https://auth.x.ai::fake-grok-client"];
+    let token = entry["key"].as_str().expect("key");
+    assert!(crate::held_placeholder::is_placeholder_token(token));
+    assert_ne!(token, old_token);
+    assert_eq!(entry["refresh_token"], "ah-proxy-managed");
+    assert_eq!(
+        entry["user_id"],
+        crate::held_placeholder::GROK_PLACEHOLDER_USER_ID
+    );
+    assert_eq!(entry["oidc_client_id"], "fake-grok-client");
+    assert_eq!(
+        stored["https://auth.x.ai::another-client"]["key"], "fake-other-key",
+        "another client's entry is kept"
+    );
+    assert_eq!(mode_of(&auth), 0o600);
+    assert!(
+        dir.path().join(GROK_AUTH_LOCK).is_file(),
+        "grok's lock file exists"
+    );
+    assert!(temp_files(dir.path()).is_empty());
+    assert_eq!(login.identity.carried_by(&bearer(token)), Some(true));
+    assert_eq!(login.identity.carried_by(&bearer(&old_token)), Some(false));
+    assert_eq!(
+        placeholder_switch_login(
+            AgentSoftware::Grok,
+            ConfigRoot::Home,
+            &grok_placeholder(),
+            now()
+        )
+        .expect("home layout")
+        .files[0]
+            .path,
+        ".grok/auth.json"
+    );
+}
+
+/// While grok holds its lock (here a separate open file description holding
+/// `flock`, as grok's own process would), the shim waits for it and writes
+/// once it is released, merging the file as it is then: an entry grok wrote
+/// under its lock is kept. A lock held past the wait fails the order
+/// (`io`) and changes nothing.
+#[test]
+fn the_shim_waits_for_groks_lock_and_merges_what_grok_wrote_under_it() {
+    use fs2::FileExt as _;
+    let dir = tempfile::tempdir().expect("grok home");
+    let auth = dir.path().join("auth.json");
+    write_file(&auth, "{}", 0o600);
+    let files = placeholder_switch_files(
+        AgentSoftware::Grok,
+        ConfigRoot::GrokHome,
+        &grok_placeholder(),
+        now(),
+    )
+    .expect("files");
+    let lock_path = dir.path().join(GROK_AUTH_LOCK);
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("lock");
+    held.lock_exclusive().expect("grok holds its lock");
+
+    // Held past the wait: refused, nothing written.
+    let mut writer = NativeLoginWriter::new(dir.path(), SESSION, key()).expect("writer");
+    let answer = writer.apply(&order(1, files.clone()));
+    assert!(
+        matches!(&answer, ShimMessage::Failed { reason, .. } if reason.starts_with("io:")),
+        "{answer:?}"
+    );
+    assert_eq!(fs::read_to_string(&auth).expect("auth"), "{}");
+    assert!(temp_files(dir.path()).is_empty());
+
+    // Released after grok wrote another entry under the lock.
+    let auth_for_grok = auth.clone();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        fs::write(
+            &auth_for_grok,
+            json!({"https://auth.x.ai::another-client": {"key": "fake-other-key"}}).to_string(),
+        )
+        .expect("grok's write");
+        let released = std::time::Instant::now();
+        fs2::FileExt::unlock(&held).expect("unlock");
+        released
+    });
+    let answer = writer.apply(&order(2, files));
+    let written_at = std::time::Instant::now();
+    let released = releaser.join().expect("releaser");
+    assert!(
+        matches!(answer, ShimMessage::Switched { generation: 2, .. }),
+        "{answer:?}"
+    );
+    assert!(
+        written_at >= released,
+        "the shim wrote only after grok released its lock"
+    );
+    let stored = read_json(&auth);
+    assert_eq!(
+        stored["https://auth.x.ai::another-client"]["key"],
+        "fake-other-key"
+    );
+    assert!(stored["https://auth.x.ai::fake-grok-client"]["key"].is_string());
+}
+
+/// The lock of an order is a plain name beside the file, and an existing
+/// lock must be a regular file: anything else is refused before any file
+/// is written.
+#[test]
+fn a_lock_outside_the_files_directory_or_not_a_file_is_refused() {
+    let dir = tempfile::tempdir().expect("grok home");
+    let auth = dir.path().join("auth.json");
+    write_file(&auth, "{}", 0o600);
+    let mut file = placeholder_switch_files(
+        AgentSoftware::Grok,
+        ConfigRoot::GrokHome,
+        &grok_placeholder(),
+        now(),
+    )
+    .expect("files")
+    .remove(0);
+    let mut writer = NativeLoginWriter::new(dir.path(), SESSION, key()).expect("writer");
+    for (generation, lock, code) in [
+        (1, "../auth.json.lock", "invalid_path"),
+        (2, "sub/auth.json.lock", "invalid_path"),
+        (3, "/tmp/auth.json.lock", "invalid_path"),
+        (4, "auth.json", "invalid_path"),
+    ] {
+        file.lock = Some(lock.to_string());
+        let answer = writer.apply(&order(generation, vec![file.clone()]));
+        assert!(
+            matches!(&answer, ShimMessage::Failed { reason, .. } if reason.starts_with(code)),
+            "{lock}: {answer:?}"
+        );
+    }
+    let outside = tempfile::tempdir().expect("outside");
+    std::os::unix::fs::symlink(outside.path().join("lock"), dir.path().join(GROK_AUTH_LOCK))
+        .expect("symlink");
+    file.lock = Some(GROK_AUTH_LOCK.to_string());
+    let answer = writer.apply(&order(5, vec![file]));
+    assert!(
+        matches!(&answer, ShimMessage::Failed { reason, .. } if reason.starts_with("not_a_regular_file")),
+        "{answer:?}"
+    );
+    assert_eq!(fs::read_to_string(&auth).expect("auth"), "{}");
+    assert!(
+        !outside.path().join("lock").exists(),
+        "nothing created through the link"
+    );
+}
+
+/// Each M1′ login is written only for its own agent and layout.
+#[test]
+fn m1_prime_logins_are_written_only_for_their_agent_and_layout() {
+    for (agent, descriptor, layouts) in [
+        (
+            AgentSoftware::Claude,
+            claude_placeholder(),
+            [ConfigRoot::GoosePathRoot, ConfigRoot::GrokHome],
+        ),
+        (
+            AgentSoftware::Grok,
+            grok_placeholder(),
+            [ConfigRoot::GoosePathRoot, ConfigRoot::ClaudeSecureStorage],
+        ),
+    ] {
+        for layout in layouts {
+            assert!(
+                placeholder_switch_login(agent, layout, &descriptor, now()).is_none(),
+                "{agent:?} {layout:?}"
+            );
+        }
+    }
+    // Another agent's descriptor, or another agent, has no M1′ login.
+    assert!(
+        placeholder_switch_login(
+            AgentSoftware::Claude,
+            ConfigRoot::ClaudeSecureStorage,
+            &grok_placeholder(),
+            now()
+        )
+        .is_none()
+    );
+    assert!(
+        placeholder_switch_login(
+            AgentSoftware::Goose,
+            ConfigRoot::Home,
+            &grok_placeholder(),
+            now()
+        )
+        .is_none()
+    );
+    for agent in [
+        AgentSoftware::Codex,
+        AgentSoftware::Gemini,
+        AgentSoftware::Amp,
+    ] {
+        assert!(
+            placeholder_switch_login(agent, ConfigRoot::Home, &claude_placeholder(), now())
+                .is_none()
+        );
+    }
+    // Two switches write two different tokens.
+    let token = |login: SwitchLogin| match login.identity {
+        SwitchIdentity::Bearer(token) => token,
+        SwitchIdentity::Header { .. } => panic!("a bearer identity"),
+    };
+    let first = placeholder_switch_login(
+        AgentSoftware::Grok,
+        ConfigRoot::GrokHome,
+        &grok_placeholder(),
+        now(),
+    )
+    .expect("login");
+    let second = placeholder_switch_login(
+        AgentSoftware::Grok,
+        ConfigRoot::GrokHome,
+        &grok_placeholder(),
+        now(),
+    )
+    .expect("login");
+    assert_ne!(token(first), token(second));
+}
+
+/// M1′'s answer is the credential error each agent was measured re-reading
+/// its login on (the probe's `fault_exchange` with `--fault-status 401`),
+/// and no other agent gets one.
+#[test]
+fn the_m1_prime_answer_has_the_measured_shape() {
+    let claude = credential_error_answer(AgentSoftware::Claude, 401).expect("Claude Code");
+    assert_eq!(claude.status, 401);
+    assert_eq!(claude.content_type, "application/json");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&claude.body).expect("json"),
+        json!({"type": "error", "error": {"type": "authentication_error",
+                                           "message": "OAuth token has expired."}})
+    );
+    let grok = credential_error_answer(AgentSoftware::Grok, 401).expect("grok");
+    assert_eq!(grok.status, 401);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&grok.body).expect("json"),
+        json!({"error": {"message": "Your authentication token has expired.",
+                         "type": "invalid_request_error", "code": "token_expired"}})
+    );
+    for agent in [
+        AgentSoftware::Codex,
+        AgentSoftware::Gemini,
+        AgentSoftware::AntiGravity,
+        AgentSoftware::Opencode,
+        AgentSoftware::Goose,
+        AgentSoftware::CursorCli,
+        AgentSoftware::Amp,
+    ] {
+        assert_eq!(credential_error_answer(agent, 401), None, "{agent:?}");
+    }
+}
+
+/// A request and its retry share a fingerprint even when the system prompt
+/// differs (Claude Code signs each request there); a side request (another
+/// model or other messages) does not. Anthropic `messages`, OpenAI
+/// Responses `input`, Google `contents` inside `request`, and a non-JSON
+/// body (its bytes) are all recognised.
+#[test]
+fn retries_share_a_fingerprint_and_side_requests_do_not() {
+    let anthropic = |system: &str, last: &str| {
+        json!({"model": "claude-x", "system": system,
+               "messages": [{"role": "user", "content": "a"}, {"role": "user", "content": last}]})
+        .to_string()
+    };
+    assert_eq!(
+        retry_fingerprint(anthropic("cch=1", "go").as_bytes()),
+        retry_fingerprint(anthropic("cch=2", "go").as_bytes())
+    );
+    assert_ne!(
+        retry_fingerprint(anthropic("cch=1", "go").as_bytes()),
+        retry_fingerprint(anthropic("cch=1", "title?").as_bytes())
+    );
+    let responses = |model: &str| {
+        json!({"model": model, "instructions": "i", "input": [{"role": "user", "content": "x"}]})
+            .to_string()
+    };
+    assert_eq!(
+        retry_fingerprint(responses("grok-build").as_bytes()),
+        retry_fingerprint(responses("grok-build").as_bytes())
+    );
+    assert_ne!(
+        retry_fingerprint(responses("grok-build").as_bytes()),
+        retry_fingerprint(responses("grok-small").as_bytes())
+    );
+    let google = |text: &str| {
+        json!({"model": "g", "request": {"contents": [{"parts": [{"text": text}]}]}}).to_string()
+    };
+    assert_ne!(
+        retry_fingerprint(google("a").as_bytes()),
+        retry_fingerprint(google("b").as_bytes())
+    );
+    assert_eq!(
+        retry_fingerprint(b"not json"),
+        retry_fingerprint(b"not json")
+    );
+    assert_ne!(
+        retry_fingerprint(b"not json"),
+        retry_fingerprint(b"not json!")
+    );
+    assert_eq!(retry_fingerprint(b"").len(), 64);
 }

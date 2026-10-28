@@ -2718,10 +2718,15 @@ impl ConnectionInjection {
     /// The session was just switched to `to`'s account by a fault to a
     /// pending request: ask the switch coordinator how the agent gets the
     /// new account (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`
-    /// § Sequence). `Some` is M1's answer for the request (the shim wrote the
-    /// new login); `None` serves the request by substitution. A session
-    /// without a shim is substituted without asking anything.
-    async fn coordinate_switch(&self, to: &UpstreamCredential) -> Option<LocalAnswer> {
+    /// § Sequence). `Some` is M1's retryable answer or M1′'s `401` for the
+    /// request (the shim acknowledged writing the new login); `None` serves
+    /// the request by substitution. A session without a shim is substituted
+    /// without asking anything.
+    async fn coordinate_switch(
+        &self,
+        to: &UpstreamCredential,
+        retry_of: Option<&str>,
+    ) -> Option<LocalAnswer> {
         use super::switch_coordinator::SwitchAnswer;
         let coordinator = &self.accounts.coordinator;
         if !coordinator.has_shim(self.session.id()) {
@@ -2744,6 +2749,7 @@ impl ConnectionInjection {
                 self.session.agent(),
                 &account,
                 placeholder.as_ref(),
+                retry_of,
                 chrono::Utc::now(),
             )
             .await
@@ -2751,6 +2757,44 @@ impl ConnectionInjection {
             SwitchAnswer::Retryable(answer) => {
                 self.session
                     .record_event(&self.event("switch_ordered", &account, "native_file"));
+                Some(LocalAnswer {
+                    status: answer.status,
+                    content_type: answer.content_type,
+                    body: answer.body,
+                })
+            }
+            // M1′ (decision Q1): the shim acknowledged the new login, so the
+            // request is answered with the measured `401`. It is this
+            // proxy's own answer, never an upstream status: it reaches no
+            // health record (decision Q95 counts provider `401`s, which only
+            // `decide_replay` and `observe_upstream_status` see).
+            SwitchAnswer::CredentialError(answer) => {
+                self.session.record_event(&self.event(
+                    "switch_ordered",
+                    &account,
+                    "native_file_credential_error",
+                ));
+                Some(LocalAnswer {
+                    status: answer.status,
+                    content_type: answer.content_type,
+                    body: answer.body,
+                })
+            }
+            // Another request pending on the old account met the same switch:
+            // answered as the first was, without a new order.
+            SwitchAnswer::Reanswer {
+                answer,
+                credential_error,
+            } => {
+                self.session.record_event(&self.event(
+                    "switch_answered",
+                    &account,
+                    if credential_error {
+                        "native_file_credential_error"
+                    } else {
+                        "native_file"
+                    },
+                ));
                 Some(LocalAnswer {
                     status: answer.status,
                     content_type: answer.content_type,
@@ -2775,9 +2819,9 @@ impl ConnectionInjection {
     /// from then on). Either way the request is sent with the session's
     /// current credential, so a request that kept the old identity is
     /// served by substitution.
-    fn observe_switch_adoption(&self, headers: &[(String, String)]) {
+    fn observe_switch_adoption(&self, headers: &[(String, String)], body: &[u8]) {
         use super::switch_coordinator::Adoption;
-        match self.accounts.coordinator.observe_request(self.session.id(), headers) {
+        match self.accounts.coordinator.observe_request(self.session.id(), headers, body) {
             Some(Adoption::Adopted { account }) => {
                 self.session
                     .record_event(&self.event("switch_adopted", &account, "native_file"));
@@ -3083,10 +3127,12 @@ impl ConnectionInjection {
                     },
                 );
                 // ACS-AREQ1: the coordinator decides how the new account
-                // reaches the agent. M1 answers this request itself, after
-                // the session's shim wrote the new account's native login;
+                // reaches the agent. M1 and M1′ answer this request themselves,
+                // once the session's shim acknowledged the new native login;
                 // anything else replays it with the new credential.
-                if let Some(answer) = self.coordinate_switch(&to).await {
+                if let Some(answer) =
+                    self.coordinate_switch(&to, history.request_fingerprint.as_deref()).await
+                {
                     return ReplayDecision::Answer(answer);
                 }
                 ReplayDecision::Replay {
@@ -3102,6 +3148,14 @@ impl ConnectionInjection {
 impl UpstreamRequestHooks for ConnectionInjection {
     fn rewrite_upstream_url(&self, url: &mut reqwest::Url) {
         strip_query_credentials(url);
+    }
+
+    /// Step 4 of the shim's sequence, once per request the agent sent (never
+    /// for a replay, a detour or an overload retry, which carry the headers
+    /// the agent sent before the switch): whether a switched session adopted
+    /// its new login.
+    fn observe_agent_request(&self, _origin_host: &str, headers: &[(String, String)], body: &[u8]) {
+        self.observe_switch_adoption(headers, body);
     }
 
     /// Decision Q42: a request outside its host's allowlist
@@ -3198,7 +3252,6 @@ impl UpstreamRequestHooks for ConnectionInjection {
                 body: serde_json::json!({ "error": error.code(), "message": error.to_string() })
                     .to_string(),
             })?;
-            self.observe_switch_adoption(headers);
             let current = self.current_credential().await.map_err(|error| self.refusal(&error))?;
             let current = self.skip_known_limited(current).await;
             self.headers_with(&current, origin_host, headers).await
@@ -4060,7 +4113,7 @@ mod tests {
         let events_text = || std::fs::read_to_string(&events).unwrap_or_default();
 
         assert_eq!(
-            injection.coordinate_switch(&credential("account-b", "acct-b")).await,
+            injection.coordinate_switch(&credential("account-b", "acct-b"), None).await,
             None
         );
         assert!(!events_text().contains("switch_"), "{}", events_text());
@@ -4092,7 +4145,7 @@ mod tests {
         ))));
 
         let answer = injection
-            .coordinate_switch(&credential("account-b", "acct-b"))
+            .coordinate_switch(&credential("account-b", "acct-b"), None)
             .await
             .expect("M1 answers the request");
         assert_eq!(answer.status, 503);
@@ -4108,7 +4161,7 @@ mod tests {
             events_text()
         );
 
-        injection.observe_switch_adoption(&headers(&[("ChatGPT-Account-Id", "acct-b")]));
+        injection.observe_switch_adoption(&headers(&[("ChatGPT-Account-Id", "acct-b")]), b"");
         assert!(
             events_text().contains("\"switch_adopted\""),
             "{}",

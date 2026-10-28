@@ -1358,7 +1358,7 @@ provider traffic goes.
        --remote-proxy-ca-sha256 HEX --remote-proxy-credential-fifo PATH \
        [--remote-proxy-dial IP:PORT] \
        [--remote-proxy-credential-shim-root DIR \
-        --remote-proxy-credential-shim-layout home|goose-path-root \
+        --remote-proxy-credential-shim-layout home|goose-path-root|grok-home|claude-secure-storage \
         --remote-proxy-credential-shim-agent AGENT \
         --remote-proxy-credential-shim-version VERSION] \
        [--inject-node-extra-ca] [--inject-curl-ca] [--inject-codex-ca] \

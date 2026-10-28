@@ -387,6 +387,10 @@ struct State {
     /// `usage_limit_reached`, with the seconds to the reset
     /// ([`RotatingProviderSim::limit_family`]).
     limited_families: HashMap<usize, u64>,
+    /// Of [`Self::limited_families`], those limited only for model requests
+    /// whose body contains the text
+    /// ([`RotatingProviderSim::limit_family_requests_containing`]).
+    limited_only_containing: HashMap<usize, String>,
 }
 
 /// One request to the simulated OpenCode gateway (`opencode.ai/zen/...`).
@@ -837,6 +841,21 @@ impl RotatingProviderSim {
     /// its plan's limit, until [`Self::unlimit_family`].
     pub fn limit_family(&self, family: usize, resets_in_seconds: u64) {
         State::lock(&self.state).limited_families.insert(family, resets_in_seconds);
+    }
+
+    /// [`Self::limit_family`] for the model requests whose body contains
+    /// `marker` only (an agent's turn, which carries its `"tools"`, not
+    /// the title request it sends beside it), so a check decides which
+    /// request meets the limit.
+    pub fn limit_family_requests_containing(
+        &self,
+        family: usize,
+        resets_in_seconds: u64,
+        marker: &str,
+    ) {
+        let mut state = State::lock(&self.state);
+        state.limited_families.insert(family, resets_in_seconds);
+        state.limited_only_containing.insert(family, marker.to_string());
     }
 
     /// Serve `family`'s model requests again.
@@ -1338,7 +1357,14 @@ impl RotatingProviderSim {
             .flatten();
         let limited = model_request
             .then(|| token_family.and_then(|family| state.limited_families.get(&family).copied()))
-            .flatten();
+            .flatten()
+            .filter(|_| {
+                token_family
+                    .and_then(|family| state.limited_only_containing.get(&family))
+                    .is_none_or(|marker| {
+                        String::from_utf8_lossy(&request.body).contains(marker.as_str())
+                    })
+            });
         let status = if upgrade {
             426
         } else if valid && forced.is_none() && limited.is_some() {

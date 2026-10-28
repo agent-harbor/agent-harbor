@@ -20,11 +20,16 @@
 # § Methods, as measured: "M1", "M1'", "M2", "M4" or "M6". `pending_turn` is
 # the method for the request that met the switch, `next_turn` the one for the
 # session's next turn. `retryable_status` is the agent's measured retryable
-# non-credential status (the protocol's fault).
+# non-credential status (the protocol's fault), and never a credential
+# status. `credential_status` is the status M1' answers the pending request
+# with: present on exactly the rows that select M1' (in either column), and
+# always `401`, the credential error those versions were measured re-reading
+# their login on.
 #
-# The rows record what the measurements select. Whether a selected M1' is
-# used is the operator's open decision (Credential-Switching.md Q1); the code
-# applies that decision, not this file.
+# M1' was approved by the operator on 2026-10-28 ("Approve M1'";
+# Credential-Switching.md Q1): the switch coordinator answers the pending
+# request with `credential_status` only after the shim acknowledged that the
+# new login is in place, and substitutes it otherwise.
 
 schema = "ah-agent-credential-switching-strategy/v1"
 measured = "2026-10-26"
@@ -54,6 +59,7 @@ last = "2.1.300"
 pending_turn = "M1'"
 next_turn = "M2"
 retryable_status = 529
+credential_status = 401
 spec = "specs/3rd-Party-Agents/Claude-Code.md#credential-switching"
 
 [[row]]
@@ -63,6 +69,7 @@ last = "1.0.52"
 pending_turn = "M1'"
 next_turn = "M1'"
 retryable_status = 503
+credential_status = 401
 spec = "specs/3rd-Party-Agents/Grok-Build.md#credential-switching"
 
 # From the next turn M4 applies only where Codex is embedded through

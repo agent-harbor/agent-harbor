@@ -27,13 +27,16 @@
 //!   stream (the session's Unix socket).
 //! - [`ShimChannel`] / [`LineShimChannel`]: the proxy side's end, which the
 //!   switch coordinator orders through.
-//! - [`placeholder_switch_files`]: the files of an order for the agents
-//!   whose strategy writes a login (OpenCode's and Goose's ChatGPT logins),
-//!   from the account's placeholder (remote mode; the device never holds a
-//!   real credential), in the format the held-login placeholders already
-//!   use.
-//! - [`retryable_answer`]: the answer M1 gives the pending request, in the
-//!   provider's error shape the measurements used.
+//! - [`placeholder_switch_login`] / [`placeholder_switch_files`]: the files
+//!   of an order for the agents whose strategy writes a login (OpenCode's
+//!   and Goose's ChatGPT logins, M1; Claude Code's claude.ai login and
+//!   grok's OIDC login, M1′), from the account's placeholder (remote mode;
+//!   the device never holds a real credential), in the format the held-login
+//!   placeholders already use, and the identity by which the agent's next
+//!   request shows whether it adopted them ([`SwitchIdentity`]).
+//! - [`retryable_answer`] / [`credential_error_answer`]: the answer M1 and
+//!   M1′ give the pending request, in the provider's error shape the
+//!   measurements used.
 //!
 //! Nothing here logs or formats a document or a key: `Debug` redacts both,
 //! and refusals name paths and codes only.
@@ -138,6 +141,14 @@ pub struct OrderFile {
     /// How the document is combined with the existing file.
     #[serde(default)]
     pub merge: FileMerge,
+    /// The agent's lock file beside the login file (a plain file name in the
+    /// same directory, grok's `auth.json.lock`), which the shim holds with
+    /// an exclusive `flock` while it reads, merges and replaces the file, as
+    /// the agent holds it while it reads its login before a refresh
+    /// (Credential-Switching-Shim.md § Writing a native login). `None`: the
+    /// agent takes no lock the shim knows of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock: Option<String>,
     /// The login document, in the agent's own format.
     pub document: Value,
 }
@@ -152,6 +163,7 @@ impl std::fmt::Debug for OrderFile {
             .field("path", &self.path)
             .field("mode", &self.mode)
             .field("merge", &self.merge)
+            .field("lock", &self.lock)
             .field("document", &"<redacted>")
             .finish()
     }
@@ -321,8 +333,78 @@ struct PreparedFile {
     /// on Unix only.
     #[cfg_attr(not(unix), allow(dead_code))]
     mode: u32,
+    /// The agent's lock file in the file's directory, held while the file
+    /// is merged and replaced.
+    lock: Option<String>,
+    /// How the document is combined with the file (merged again under the
+    /// lock, which may have changed it since it was checked).
+    merge: FileMerge,
+    document: Value,
     bytes: Vec<u8>,
 }
+
+/// How long the shim waits for the agent's lock on its login file. The
+/// agent holds it only while it reads its login and refreshes it; the
+/// order's deadline (2 s by default) bounds the whole order anyway.
+const LOCK_WAIT: Duration = Duration::from_millis(1500);
+
+/// The bytes the shim writes for `document` merged by `merge` into the file
+/// `name` of `dir` (`None`: its directory does not exist yet). An entries
+/// merge reads the existing file, which must be a JSON object.
+fn render_document(
+    dir: Option<&Dir>,
+    name: &str,
+    path: &str,
+    merge: FileMerge,
+    document: &Value,
+) -> Result<Vec<u8>, ShimRefusal> {
+    let document = match merge {
+        FileMerge::Replace => document.clone(),
+        FileMerge::Entries => {
+            let Some(entries) = document.as_object() else {
+                return Err(ShimRefusal::NotAnObject(path.to_string()));
+            };
+            let existing = match dir {
+                Some(dir) => match dir.symlink_metadata(name) {
+                    Ok(metadata) if metadata.is_file() => Some(read_regular_file(dir, name, path)?),
+                    Ok(_) => return Err(ShimRefusal::NotARegularFile(path.to_string())),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(ShimRefusal::io(path, &error)),
+                },
+                None => None,
+            };
+            let mut merged = match existing {
+                Some(text) => match serde_json::from_slice::<Value>(&text) {
+                    Ok(Value::Object(map)) => map,
+                    _ => return Err(ShimRefusal::NotAnObject(path.to_string())),
+                },
+                None => serde_json::Map::new(),
+            };
+            for (name, value) in entries {
+                merged.insert(name.clone(), value.clone());
+            }
+            Value::Object(merged)
+        }
+    };
+    let mut bytes = serde_json::to_vec_pretty(&document)
+        .map_err(|_| ShimRefusal::NotAnObject(path.to_string()))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// The agents' own login directories in the user's real home, relative to
+/// it, which are never a shim's root (nor contain one): Claude Code's
+/// `~/.claude`, grok's `~/.grok`, Codex's `~/.codex`, Gemini CLI's
+/// `~/.gemini`, Goose's and OpenCode's XDG directories.
+const REAL_LOGIN_DIRS: &[&str] = &[
+    ".claude",
+    ".grok",
+    ".codex",
+    ".gemini",
+    ".config/goose",
+    ".config/opencode",
+    ".local/share/opencode",
+];
 
 /// The shim's writer: applies orders inside one agent's configuration root
 /// for one capture session.
@@ -388,6 +470,17 @@ impl NativeLoginWriter {
                     io::ErrorKind::PermissionDenied,
                     "the configuration root is the user's real home or contains it; the \
                      credential shim writes only inside a session's isolated home",
+                ));
+            }
+            // A root that is (or is inside) one of the real home's own agent
+            // login directories: a `GROK_HOME` or Claude Code secure-storage
+            // root (M1′) pointed there would rewrite the user's real login.
+            if REAL_LOGIN_DIRS.iter().any(|dir| root.starts_with(home.join(dir))) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "the configuration root is one of the user's own agent login \
+                     directories; the credential shim writes only inside a session's \
+                     isolated home",
                 ));
             }
         }
@@ -505,38 +598,84 @@ impl NativeLoginWriter {
             Some(metadata) => file_mode(metadata),
             None => parse_mode(&file.mode)?,
         };
-        let document = match file.merge {
-            FileMerge::Replace => file.document.clone(),
-            FileMerge::Entries => {
-                let Some(entries) = file.document.as_object() else {
-                    return Err(ShimRefusal::NotAnObject(file.path.clone()));
-                };
-                let mut merged = match (&parent, &existing) {
-                    (Some(dir), Some(_)) => {
-                        let text = read_regular_file(dir, &name, &file.path)?;
-                        match serde_json::from_slice::<Value>(&text) {
-                            Ok(Value::Object(map)) => map,
-                            _ => return Err(ShimRefusal::NotAnObject(file.path.clone())),
-                        }
-                    }
-                    _ => serde_json::Map::new(),
-                };
-                for (name, value) in entries {
-                    merged.insert(name.clone(), value.clone());
-                }
-                Value::Object(merged)
+        // The lock is a plain name beside the file (never the file itself),
+        // and an existing one must be a regular file: a link or a FIFO there
+        // is refused before anything is written.
+        if let Some(lock) = &file.lock {
+            let (lock_dirs, lock_name) = split_order_path(lock)?;
+            if !lock_dirs.is_empty() || lock_name == name {
+                return Err(ShimRefusal::InvalidPath(lock.clone()));
             }
-        };
-        let mut bytes = serde_json::to_vec_pretty(&document)
-            .map_err(|_| ShimRefusal::NotAnObject(file.path.clone()))?;
-        bytes.push(b'\n');
+            if let Some(dir) = &parent {
+                match dir.symlink_metadata(&lock_name) {
+                    Ok(metadata) if metadata.is_file() => {}
+                    Ok(_) => return Err(ShimRefusal::NotARegularFile(lock.clone())),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(io_refusal(error)),
+                }
+            }
+        }
+        let bytes = render_document(
+            parent.as_ref().filter(|_| existing.is_some()),
+            &name,
+            &file.path,
+            file.merge,
+            &file.document,
+        )?;
         Ok(PreparedFile {
             path: file.path.clone(),
             dirs,
             name,
             mode,
+            lock: file.lock.clone(),
+            merge: file.merge,
+            document: file.document.clone(),
             bytes,
         })
+    }
+}
+
+/// Hold the agent's lock `name` of `dir` exclusively (`flock`, as grok
+/// takes `auth.json.lock`), creating it (mode `0600`, without following a
+/// link) when the agent has not yet, waiting up to [`LOCK_WAIT`]. The lock
+/// is released when the returned file is dropped.
+fn acquire_lock(dir: &Dir, name: &str, path: &str) -> Result<fs::File, ShimRefusal> {
+    use fs2::FileExt as _;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt as _;
+        // A FIFO swapped in must not block the shim before its type is
+        // checked on the open handle.
+        options.mode(0o600).custom_flags(libc::O_NONBLOCK);
+    }
+    let file = dir.open_with(name, &options).map_err(|error| {
+        #[cfg(unix)]
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return ShimRefusal::NotARegularFile(path.to_string());
+        }
+        ShimRefusal::io(path, &error)
+    })?;
+    if !file.metadata().map_err(|error| ShimRefusal::io(path, &error))?.is_file() {
+        return Err(ShimRefusal::NotARegularFile(path.to_string()));
+    }
+    let file = file.into_std();
+    let deadline = std::time::Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(file),
+            Err(error) if crate::storage::is_lock_contention(&error) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(ShimRefusal::io(
+                        path,
+                        &io::Error::new(io::ErrorKind::TimedOut, "the agent holds its lock"),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(ShimRefusal::io(path, &error)),
+        }
     }
 }
 
@@ -670,6 +809,26 @@ fn write_prepared(root: &Dir, file: &PreparedFile) -> Result<WrittenFile, ShimRe
             .open_dir_nofollow(component)
             .map_err(|error| refuse_open_dir(&file.path, &error))?;
     }
+    // Under the agent's lock the file is merged again: the agent may have
+    // rewritten it (a refresh) since the order was checked.
+    let _lock = match &file.lock {
+        Some(lock) => Some(acquire_lock(&dir, lock, &file.path)?),
+        None => None,
+    };
+    let relocked;
+    let bytes = match (&file.lock, file.merge) {
+        (Some(_), FileMerge::Entries) => {
+            relocked = render_document(
+                Some(&dir),
+                &file.name,
+                &file.path,
+                file.merge,
+                &file.document,
+            )?;
+            &relocked
+        }
+        _ => &file.bytes,
+    };
     let temp = format!(
         ".{}.ah-switch.{}.{:016x}.tmp",
         file.name,
@@ -692,7 +851,7 @@ fn write_prepared(root: &Dir, file: &PreparedFile) -> Result<WrittenFile, ShimRe
             use cap_std::fs::PermissionsExt as _;
             handle.set_permissions(cap_std::fs::Permissions::from_mode(file.mode))?;
         }
-        handle.write_all(&file.bytes)?;
+        handle.write_all(bytes)?;
         handle.sync_all()?;
         drop(handle);
         dir.rename(&temp, &dir, &file.name)
@@ -715,7 +874,7 @@ fn write_prepared(root: &Dir, file: &PreparedFile) -> Result<WrittenFile, ShimRe
     }
     Ok(WrittenFile {
         path: file.path.clone(),
-        sha256: hex::encode(Sha256::digest(&file.bytes)),
+        sha256: hex::encode(Sha256::digest(bytes)),
     })
 }
 
@@ -802,7 +961,17 @@ where
             }
         } else {
             match serde_json::from_slice::<ShimMessage>(&line) {
-                Ok(ShimMessage::Switch(order)) => writer.apply(&order),
+                // Applying may wait for the agent's lock (grok's, up to
+                // `LOCK_WAIT`): on a multi-threaded runtime (the device relay's)
+                // that wait must not hold up the other tasks of the worker.
+                Ok(ShimMessage::Switch(order)) => {
+                    match tokio::runtime::Handle::current().runtime_flavor() {
+                        tokio::runtime::RuntimeFlavor::MultiThread => {
+                            tokio::task::block_in_place(|| writer.apply(&order))
+                        }
+                        _ => writer.apply(&order),
+                    }
+                }
                 _ => ShimMessage::Failed {
                     session: writer.session.clone(),
                     generation: 0,
@@ -823,10 +992,19 @@ where
 #[serde(rename_all = "kebab-case")]
 pub enum ConfigRoot {
     /// The session home: OpenCode's `.local/share/opencode`, Goose's
-    /// `.config/goose`.
+    /// `.config/goose`, grok's `.grok`, Claude Code's `.claude`.
     Home,
     /// Goose's `GOOSE_PATH_ROOT` (`<root>/config`).
     GoosePathRoot,
+    /// grok's session-scoped `GROK_HOME` (`<root>/auth.json`), the
+    /// directory a remote-mode launch on a held `grok login` makes
+    /// (`specs/Remote-LLM-Proxy-Placeholder-Logins.md`).
+    GrokHome,
+    /// Claude Code's secure-storage directory,
+    /// `CLAUDE_SECURESTORAGE_CONFIG_DIR` (`<root>/.credentials.json`), the
+    /// directory a remote-mode launch on a held claude.ai login makes
+    /// (decisions Q40 and Q43 of `specs/Remote-LLM-Proxy-Placeholder-Logins.md`).
+    ClaudeSecureStorage,
 }
 
 /// What the proxy side knows about the shim of one session: established
@@ -947,26 +1125,268 @@ where
 /// A shared channel.
 pub type SharedShimChannel = Arc<dyn ShimChannel>;
 
-/// The files of an order that logs `agent` in as the account `descriptor`
+/// What the shim writes to log an agent in as a new account, and how that
+/// account shows in the agent's own requests.
+#[derive(Clone)]
+pub struct SwitchLogin {
+    /// The files of the order.
+    pub files: Vec<OrderFile>,
+    /// How the agent's next request shows whether it adopted them.
+    pub identity: SwitchIdentity,
+}
+
+impl std::fmt::Debug for SwitchLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwitchLogin")
+            .field("files", &self.files)
+            .field("identity", &self.identity)
+            .finish()
+    }
+}
+
+/// How a request of the agent shows which login it carries, by which the
+/// coordinator tells whether the agent adopted a switch
+/// (Credential-Switching-Shim.md § Sequence, step 4).
+#[derive(Clone, PartialEq, Eq)]
+pub enum SwitchIdentity {
+    /// A header naming the account: the `ChatGPT-Account-Id` OpenCode and
+    /// Goose send from their ChatGPT login. A request without the header
+    /// says nothing; the first one with it decides.
+    Header {
+        /// The header's name (lower case).
+        name: &'static str,
+        /// The new account's value.
+        value: String,
+    },
+    /// The placeholder access token the order wrote, which the agent sends
+    /// as `Authorization: Bearer <token>`: Claude Code's and grok's
+    /// placeholders name no account (decisions Q27 and Q40 of
+    /// `specs/Remote-LLM-Proxy-Placeholder-Logins.md`), so the fresh token
+    /// written for the switch (it carries a random `jti`) is what tells the
+    /// new login from the old one. The value is a placeholder, never a
+    /// credential, but `Debug` redacts it all the same.
+    Bearer(String),
+}
+
+impl std::fmt::Debug for SwitchIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Header { name, value } => {
+                f.debug_struct("Header").field("name", name).field("value", value).finish()
+            }
+            Self::Bearer(_) => f.write_str("Bearer(<placeholder>)"),
+        }
+    }
+}
+
+impl SwitchIdentity {
+    /// What `headers` (a request of the agent) say about the switch:
+    /// `Some(true)` when they carry the new login, `Some(false)` when they
+    /// carry another, `None` when they carry no identity of this kind.
+    pub fn carried_by(&self, headers: &[(String, String)]) -> Option<bool> {
+        match self {
+            Self::Header { name, value } => headers
+                .iter()
+                .find(|(header, _)| header.eq_ignore_ascii_case(name))
+                .map(|(_, carried)| carried.trim() == value),
+            Self::Bearer(token) => bearer_of(headers).map(|presented| presented == token),
+        }
+    }
+
+    /// SHA-256 (hex) of the bearer token `headers` carry in `Authorization`,
+    /// by which the coordinator remembers which logins a session's agent
+    /// presented without keeping the tokens themselves. `None` without a
+    /// bearer token.
+    pub fn bearer_digest(headers: &[(String, String)]) -> Option<String> {
+        bearer_of(headers).map(|token| hex::encode(Sha256::digest(token.as_bytes())))
+    }
+}
+
+/// The bearer token of the `Authorization` header in `headers`, if any.
+fn bearer_of(headers: &[(String, String)]) -> Option<&str> {
+    headers
+        .iter()
+        .find(|(header, _)| header.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, carried)| {
+            let (scheme, presented) = carried.trim().split_once(' ')?;
+            scheme.eq_ignore_ascii_case("bearer").then(|| presented.trim())
+        })
+}
+
+/// The fresh placeholder access token of a switch: a placeholder of
+/// [`crate::held_placeholder`] (the proxy injects the session's account's
+/// real token for any placeholder) with a random `jti`, so the agent's
+/// request shows whether it re-read the login the order wrote.
+fn switch_placeholder_token(now: DateTime<Utc>) -> String {
+    let nonce: [u8; 16] = rand::random();
+    crate::held_placeholder::placeholder_jwt(now, json!({ "jti": hex::encode(nonce) }))
+}
+
+/// The login an order writes to log `agent` in as the account `descriptor`
 /// describes, as its placeholder (remote mode), for the agents and logins
-/// whose native-file switch was measured: OpenCode's and Goose's ChatGPT
-/// login (`specs/3rd-Party-Agents/OpenCode.md`,
-/// `specs/3rd-Party-Agents/Goose.md` § Credential switching). `None` for any
-/// other agent or login, which then has no native-file switch.
+/// whose native-file switch was measured, and the identity by which the
+/// agent's next request shows that it adopted it. `None` for any other
+/// agent, login or layout, which then has no native-file switch.
 ///
-/// - **OpenCode**: the `openai` entry of `auth.json` in its data directory,
-///   merged by entry (the file's other providers are kept);
-/// - **Goose**: `chatgpt_codex/tokens.json` in its configuration directory,
-///   replaced whole.
+/// - **OpenCode** (M1): the `openai` entry of `auth.json` in its data
+///   directory, merged by entry (the file's other providers are kept);
+///   identity: the ChatGPT account id.
+/// - **Goose** (M1): `chatgpt_codex/tokens.json` in its configuration
+///   directory, replaced whole; identity: the ChatGPT account id.
+/// - **Claude Code** (M1′): the `claudeAiOauth` entry of `.credentials.json`
+///   in its secure-storage directory (`ConfigRoot::ClaudeSecureStorage`; in
+///   `.claude` of a home), merged by entry so its other entries (MCP server
+///   logins) are kept; identity: the fresh placeholder access token.
+///   Measured: on a `401` every version 2.1.140-2.1.300 re-read this file
+///   and retried once with it, whatever `~/.claude.json` said
+///   (`specs/3rd-Party-Agents/Claude-Code.md` § Credential switching). The
+///   placeholder names no account (Q40), so `oauthAccount` in
+///   `~/.claude.json` is not written: there is no account identity to put
+///   there.
+/// - **grok** (M1′): the `https://auth.x.ai::<client-id>` entry of
+///   `auth.json` in `GROK_HOME` (or `.grok` of a home), merged by entry (other
+///   clients' entries are kept), under grok's own `flock` on
+///   `auth.json.lock`; identity: the fresh placeholder token (`key`), since
+///   its `user_id` is a placeholder too (Q27). Measured: on a `401` every
+///   version 0.2.82-1.0.52 reloaded its login and retried with it
+///   (`specs/3rd-Party-Agents/Grok-Build.md` § Credential switching).
+pub fn placeholder_switch_login(
+    agent: AgentSoftware,
+    root: ConfigRoot,
+    descriptor: &PlaceholderDescriptor,
+    now: DateTime<Utc>,
+) -> Option<SwitchLogin> {
+    match (agent, descriptor) {
+        (
+            AgentSoftware::Opencode | AgentSoftware::Goose,
+            PlaceholderDescriptor::CodexChatgpt { .. },
+        ) => {
+            let identity = switch_identity(descriptor)
+                .map(|(name, value)| SwitchIdentity::Header { name, value });
+            let files = chatgpt_switch_files(agent, root, descriptor, now)?;
+            // A ChatGPT placeholder without an account id of its own names
+            // every account alike: no switch to it could be observed.
+            Some(SwitchLogin {
+                files,
+                identity: identity?,
+            })
+        }
+        (AgentSoftware::Claude, PlaceholderDescriptor::ClaudeAiOauth { .. }) => {
+            let path = match root {
+                ConfigRoot::ClaudeSecureStorage => ".credentials.json",
+                ConfigRoot::Home => ".claude/.credentials.json",
+                ConfigRoot::GoosePathRoot | ConfigRoot::GrokHome => return None,
+            };
+            let token = switch_placeholder_token(now);
+            let mut login = descriptor.native_login_expiring(now, PLACEHOLDER_LIFETIME);
+            let oauth = login.get_mut("claudeAiOauth")?.as_object_mut()?;
+            oauth.insert("accessToken".to_string(), Value::String(token.clone()));
+            Some(SwitchLogin {
+                files: vec![OrderFile {
+                    path: path.to_string(),
+                    mode: default_mode(),
+                    merge: FileMerge::Entries,
+                    lock: None,
+                    document: login,
+                }],
+                identity: SwitchIdentity::Bearer(token),
+            })
+        }
+        (AgentSoftware::Grok, PlaceholderDescriptor::GrokOidc { .. }) => {
+            let dir = match root {
+                ConfigRoot::GrokHome => "",
+                ConfigRoot::Home => ".grok/",
+                ConfigRoot::GoosePathRoot | ConfigRoot::ClaudeSecureStorage => return None,
+            };
+            let token = switch_placeholder_token(now);
+            let mut login = descriptor.native_login_expiring(now, PLACEHOLDER_LIFETIME);
+            let entries = login.as_object_mut()?;
+            if entries.len() != 1 {
+                return None;
+            }
+            let entry = entries.values_mut().next()?.as_object_mut()?;
+            entry.insert("key".to_string(), Value::String(token.clone()));
+            Some(SwitchLogin {
+                files: vec![OrderFile {
+                    path: format!("{dir}auth.json"),
+                    mode: default_mode(),
+                    merge: FileMerge::Entries,
+                    lock: Some(GROK_AUTH_LOCK.to_string()),
+                    document: login,
+                }],
+                identity: SwitchIdentity::Bearer(token),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// What identifies a model request apart from its retries, so that the
+/// coordinator judges a switch's adoption on the agent's retry of the
+/// request M1′ answered, not on a parallel side request (a title or status
+/// request, which grok 1.0.52 sends beside the turn and does not recover by
+/// re-reading its login). The same key as the measurement probe's
+/// (`scripts/probe_agent_credential_switch.py`, `body_key`): the model, the
+/// number of messages (`messages`, `input` or `contents`, also inside a
+/// `request` object) and the last one, but not the system prompt, which
+/// Claude Code signs per request (`cch=`) and so differs on a retry. A body
+/// that is not a JSON object is identified by its bytes. SHA-256, hex.
+pub fn retry_fingerprint(body: &[u8]) -> String {
+    let key = match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(value)) => {
+            let request = value.get("request").and_then(Value::as_object).unwrap_or(&value);
+            let model = value
+                .get("model")
+                .or_else(|| request.get("model"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let messages = ["messages", "input", "contents"]
+                .iter()
+                .find_map(|name| request.get(*name))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let (count, last) = match &messages {
+                Value::Array(items) => (items.len(), items.last().cloned().unwrap_or(Value::Null)),
+                Value::Null => (0, Value::Null),
+                other => (1, other.clone()),
+            };
+            serde_json::to_vec(&json!([model, count, last])).unwrap_or_default()
+        }
+        _ => body.to_vec(),
+    };
+    hex::encode(Sha256::digest(&key))
+}
+
+/// grok's lock beside `auth.json`: grok 1.0.52 holds a blocking `flock` on it
+/// while it re-reads its login before a refresh (the strings "auth lock:
+/// acquired via blocking flock" and `xai-grok-login/src/manager/lock/
+/// flock_wait.rs` in its binary), so the shim takes the same lock to write.
+pub const GROK_AUTH_LOCK: &str = "auth.json.lock";
+
+/// The files of [`placeholder_switch_login`], without the identity (the
+/// launch asks only whether the shim has a writer for a login).
 pub fn placeholder_switch_files(
     agent: AgentSoftware,
     root: ConfigRoot,
     descriptor: &PlaceholderDescriptor,
     now: DateTime<Utc>,
 ) -> Option<Vec<OrderFile>> {
-    if !matches!(descriptor, PlaceholderDescriptor::CodexChatgpt { .. }) {
-        return None;
+    match (agent, descriptor) {
+        (
+            AgentSoftware::Opencode | AgentSoftware::Goose,
+            PlaceholderDescriptor::CodexChatgpt { .. },
+        ) => chatgpt_switch_files(agent, root, descriptor, now),
+        _ => placeholder_switch_login(agent, root, descriptor, now).map(|login| login.files),
     }
+}
+
+/// OpenCode's and Goose's ChatGPT login files of [`placeholder_switch_login`].
+fn chatgpt_switch_files(
+    agent: AgentSoftware,
+    root: ConfigRoot,
+    descriptor: &PlaceholderDescriptor,
+    now: DateTime<Utc>,
+) -> Option<Vec<OrderFile>> {
     match (agent, root) {
         (AgentSoftware::Opencode, ConfigRoot::Home) => {
             let document = descriptor.opencode_auth_content_expiring(now, PLACEHOLDER_LIFETIME)?;
@@ -974,6 +1394,7 @@ pub fn placeholder_switch_files(
                 path: ".local/share/opencode/auth.json".to_string(),
                 mode: default_mode(),
                 merge: FileMerge::Entries,
+                lock: None,
                 document,
             }])
         }
@@ -982,11 +1403,13 @@ pub fn placeholder_switch_files(
             let dir = match root {
                 ConfigRoot::Home => ".config/goose",
                 ConfigRoot::GoosePathRoot => "config",
+                ConfigRoot::GrokHome | ConfigRoot::ClaudeSecureStorage => return None,
             };
             Some(vec![OrderFile {
                 path: format!("{dir}/{provider}/{}", crate::goose_login::TOKENS_FILE),
                 mode: default_mode(),
                 merge: FileMerge::Replace,
+                lock: None,
                 document: tokens,
             }])
         }
@@ -1012,12 +1435,12 @@ pub fn switch_identity(descriptor: &PlaceholderDescriptor) -> Option<(&'static s
     }
 }
 
-/// The answer M1 gives the request that met the switch: `status`, in the
-/// provider's error shape, without `Retry-After` (the agent's own back-off
-/// decides the delay). These are the bodies the measurements faulted with
-/// (`scripts/probe_agent_credential_switch.py`, `fault_exchange`):
-/// Anthropic's `overloaded_error` for Claude Code or a `529`; Google's
-/// `UNAVAILABLE` for Gemini CLI and agy; OpenAI's `server_error` otherwise.
+/// The answer M1 or M1′ gives the request that met the switch: `status`, in
+/// the provider's error shape, without `Retry-After` (the agent's own
+/// back-off decides the delay). These are the bodies the measurements
+/// faulted with (`scripts/probe_agent_credential_switch.py`,
+/// `fault_exchange`): see [`retryable_answer`] and
+/// [`credential_error_answer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetryableAnswer {
     /// The HTTP status.
@@ -1028,7 +1451,9 @@ pub struct RetryableAnswer {
     pub body: Vec<u8>,
 }
 
-/// The [`RetryableAnswer`] for `agent` with `status`.
+/// M1's [`RetryableAnswer`] for `agent` with `status`: Anthropic's
+/// `overloaded_error` for Claude Code or a `529`; Google's `UNAVAILABLE` for
+/// Gemini CLI and agy; OpenAI's `server_error` otherwise.
 pub fn retryable_answer(agent: AgentSoftware, status: u16) -> RetryableAnswer {
     let body = if agent == AgentSoftware::Claude || status == 529 {
         json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}})
@@ -1050,6 +1475,43 @@ pub fn retryable_answer(agent: AgentSoftware, status: u16) -> RetryableAnswer {
         content_type: "application/json",
         body: body.to_string().into_bytes(),
     }
+}
+
+/// M1′'s answer (decision Q1, 2026-10-28) for `agent` with `status` (the
+/// row's credential status, `401`): the credential error each M1′ agent was
+/// measured re-reading its login on, exactly as the probe faulted it
+/// (`scripts/probe_agent_credential_switch.py`, `fault_exchange` with
+/// `--fault-status 401`; records `agent-credential-switching/claude.jsonl`
+/// and `grok.jsonl`, `native-file` / `401`, "B on the 1st retry"):
+///
+/// - **Claude Code**: Anthropic's
+///   `{"type": "error", "error": {"type": "authentication_error", "message":
+///   "OAuth token has expired."}}`;
+/// - **grok**: the OpenAI-compatible
+///   `{"error": {"message": "Your authentication token has expired.", "type":
+///   "invalid_request_error", "code": "token_expired"}}` of xAI's API.
+///
+/// `None` for any other agent, whose reaction to a `401` was not measured to
+/// re-read its login (Codex, Gemini CLI and agy fail the turn): such an
+/// agent is never sent a credential error.
+pub fn credential_error_answer(agent: AgentSoftware, status: u16) -> Option<RetryableAnswer> {
+    let body = match agent {
+        AgentSoftware::Claude => json!({"type": "error", "error": {
+            "type": "authentication_error",
+            "message": "OAuth token has expired.",
+        }}),
+        AgentSoftware::Grok => json!({"error": {
+            "message": "Your authentication token has expired.",
+            "type": "invalid_request_error",
+            "code": "token_expired",
+        }}),
+        _ => return None,
+    };
+    Some(RetryableAnswer {
+        status,
+        content_type: "application/json",
+        body: body.to_string().into_bytes(),
+    })
 }
 
 // The tests drive Unix file modes, inodes, links and socket pairs.

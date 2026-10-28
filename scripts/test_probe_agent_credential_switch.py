@@ -218,6 +218,7 @@ last = "2.1.3"
 pending_turn = "M1'"
 next_turn = "M2"
 retryable_status = 529
+credential_status = 401
 spec = "x"
 """
 
@@ -362,6 +363,31 @@ spec = "x"
                 any("opencode 1.1.0: the records were faulted with retryable status 429" in p for p in problems),
                 problems,
             )
+
+            # Decision Q1: an M1' row names the credential status it answers
+            # with, which must be the one the 401 records were faulted with;
+            # no other row may name one.
+            for record_status, table, expected in (
+                (401, self.STRATEGY, None),
+                (403, self.STRATEGY, "claude 2.1.2: the records were faulted with credential status 403"),
+                (401, self.STRATEGY.replace("credential_status = 401\n", ""), "selects M1' but names no credential_status"),
+                (
+                    401,
+                    self.STRATEGY.replace('next_turn = "M1"\n', 'next_turn = "M1"\ncredential_status = 401\n'),
+                    "opencode 1.0.0: the row 1.0.0..1.2.0 names credential_status 401 without selecting M1'",
+                ),
+            ):
+                strategy.write_text(table)
+                probe.store_records(
+                    results / "claude.jsonl",
+                    [native("claude", "2.1.2", "401", switched, fault_status=record_status)],
+                )
+                problems = probe.strategy_problems(results, strategy, {"opencode": [], "claude": []})
+                if expected is None:
+                    self.assertFalse([p for p in problems if "credential" in p], problems)
+                else:
+                    self.assertTrue(any(expected in p for p in problems), (expected, problems))
+            strategy.write_text(self.STRATEGY)
 
             # A row of an unmeasured agent and an unreadable table fail too.
             strategy.write_text(self.STRATEGY + self.STRATEGY.split("\n\n", 1)[1].replace('"claude"', '"qwen"'))
