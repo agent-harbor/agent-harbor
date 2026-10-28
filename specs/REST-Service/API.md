@@ -1949,6 +1949,47 @@ them identically:
 
   The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured. An imported session's finalize carries `X-AH-Recording-Generation` as its appends do, with the same `400` and `409`.
 
+- `PUT /api/v1/sessions/{id}/direct`
+
+  Register, or update, a live session that runs on the calling machine and reports to that machine's local daemon (a direct launch such as `ah claude`, [Auto-Daemonization.md § AHR streaming upstream](../Auto-Daemonization.md#ahr-streaming-upstream), AD-AREQ1). The local daemon calls it over its connection to this server, with the catalog entry's credential, before the session's first `recording/append`, and again whenever the session's status changes. Served by a single-user server; a multi-tenant server answers `404`.
+
+  Required request header `X-AH-Device-Id`: the calling machine's device id (the one `ah` keeps for this machine, as for account-limit batches). It is the session's **origin**: the first registration of `{id}` records it, and every later registration and every `recording/append` and `recording/finalize` of the session must name the same one. The device id is a label the caller declares, not a credential: on a single-user server the credential already carries the user's whole authority, and the origin keeps the sessions of the user's machines apart (one machine's daemon does not overwrite or answer for another's); it does not authenticate the machine.
+
+  Request — only what the server needs to list the session; no working directory, prompt, repository or environment:
+
+  ```json
+  {
+    "agent": "claude-code",
+    "status": "running",
+    "startedAt": "2026-10-27T10:00:00Z",
+    "endedAt": null
+  }
+  ```
+
+  `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`); `status` is a session status; `endedAt` is set once the status is terminal. Response `201 Created` for a new registration, `200 OK` for an update, both `{ "sessionId": "…", "origin": "…" }`. Response `409 Conflict` (`{"code": "session_conflict"}`) when `{id}` is a session this server holds that was not registered by this origin — a session it placed itself, an imported one, or one another machine registered — and nothing changes. `400` for a missing device id or a malformed body.
+
+  The session's status is its origin's: the server records what a registration names and writes no event of its own into the session's recording (a server-written record would take the sequence number of the origin's next one), not on a status change and not when it restarts with the session still running.
+
+  For a registered direct session, `recording/append` and `recording/finalize` (above) without `X-AH-Device-Id`, or naming another origin, are `403 Forbidden` and write nothing. An append for an id the server does not hold stays `404`; the daemon then registers the session again.
+
+- `GET /api/v1/daemon-channel`
+
+  The reverse stream of a local daemon (Auto-Daemonization.md § Daemon as local proxy, item 6). The daemon holds it open on its connection to this server, with the catalog entry's credential and `X-AH-Device-Id`, so the server can reach the direct sessions of that machine without any inbound connection to it. `text/event-stream`; each event is named `request` and its data is one JSON object with an `id` the server chose and a `kind`:
+  - `attach`: `{"id", "kind": "attach", "sessionId", "attach": <AttachSessionTerminal>}` — the same request the enrollment channel carries ([Executor-Enrollment.md §6.3](../Executor-Enrollment.md), `AttachSessionTerminal`): mode, backlog and viewport. The daemon answers on `POST /api/v1/daemon-channel/{id}` below.
+  - `attachInput`: `{"id", "kind": "attachInput", "data": <base64>}` — follower-protocol bytes from the attached client (length-prefixed `InjectInput` / `PtyResize` frames), for the attachment `id`.
+  - `attachClose`: `{"id", "kind": "attachClose"}` — the attached client went away.
+  - `diff`: `{"id", "kind": "diff", "sessionId"}` — the session's diff, as `GET /api/v1/sessions/{id}/diff` would answer it on that machine.
+
+  One stream per origin is live; a newer one replaces the older. The server sends a keep-alive comment at least every 15 s. Served by a single-user server.
+
+- `POST /api/v1/daemon-channel/{requestId}`
+
+  The daemon's answer to one `request` of its reverse stream, with the same credential and `X-AH-Device-Id`; `404` for an id the server is not waiting for or that another origin's stream carried.
+  - For `diff`: `application/json` `{"status": <http status>, "body": <the diff response or the error body>}`.
+  - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
+
+  While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}`; `ah session list`, `show` and `logs` keep answering from what the daemon uploaded.
+
 - `POST /api/v1/sessions/import`
 
   Register an agent-native session that Agent Harbor never recorded, converted to AHR on the host that holds it, as an _imported_ session; its recording then uploads through the two routes above. The full contract — the key `(origin_node, agent, native_session_id)`, the native-file check and its actions, links between sessions and the credentials — is [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow).
