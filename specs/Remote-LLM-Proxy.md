@@ -413,6 +413,7 @@ in the file named.
 | Q95 | A `401` marks an account unhealthy only when it persists (3m, two or more) or a second channel confirms it; shown in `status`             | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q96 | The ACP client is served as the agent `--acp-agent-cmd` bridges to (Claude, Codex, OpenCode, grok); other bridges are refused             | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 | Q97 | Windows relays take the token on an owner-only named pipe `ah` serves once; `agy`, sandbox without `--allow-network` refused              | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q98 | A chosen account is never one at a limit while another is free (`--account` overrides); a one-shot launch moves on a limit at start       | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 
 ## Open Questions
 

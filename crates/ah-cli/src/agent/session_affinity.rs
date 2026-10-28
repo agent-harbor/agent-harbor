@@ -241,12 +241,22 @@ impl LaunchAccountAffinity {
             Ok(()) => registry.accounts_for_agent(agent).await,
             Err(_) => Vec::new(),
         };
+        // FC10: affinity does not keep a session on an account known to be at
+        // a limit while another active account is not: such an account is not
+        // usable for this re-binding, so the resume falls back (inside the
+        // persisted policy) and records the switch. When every active account
+        // is at a limit, none is free and the session keeps its own.
+        let now = chrono::Utc::now();
+        let active = |account: &Account| account.status == AccountStatus::Active;
+        let at_limit =
+            |account: &Account| limits.account_limits(account).limited_until(now).is_some();
+        let any_free = accounts.iter().any(|account| active(account) && !at_limit(account));
         let candidates: Vec<ResumeAccountCandidate> = accounts
             .iter()
             .map(|account| ResumeAccountCandidate {
                 account: account.name.clone(),
                 provider: provider_of(account),
-                usable: account.status == AccountStatus::Active,
+                usable: active(account) && !(any_free && at_limit(account)),
             })
             .collect();
         let rotation = ah_credentials::load_rotation_state(credentials_config)
@@ -566,6 +576,112 @@ mod tests {
             launch_refusal.to_string().contains("disjoint-data-source-policy"),
             "{launch_refusal}"
         );
+    }
+
+    /// FC10, requirement 3: a session's affinity does not keep it on an
+    /// account known to be at a limit while another account is free. The
+    /// continuation of a session bound to an account whose weekly limit is
+    /// reached (reset days ahead) re-binds to an account with no data, with
+    /// the switch recorded on the row; with every account at its limit it
+    /// keeps its own account rather than failing.
+    ///
+    /// No mocks: a real SQLite daemon database, the production store and
+    /// `resume_session_account_affinity`; invented accounts in a temporary
+    /// registry, and the limit reading seeded in memory.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_continuation_leaves_an_account_at_its_limit_for_a_free_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = CredentialsConfig {
+            ah_home_override: Some(dir.path().join("ah-home")),
+            ..CredentialsConfig::default()
+        };
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.ok();
+        for name in ["fc10-exhausted", "fc10-no-data"] {
+            registry
+                .add_account(Account::new(name.to_string(), AgentSoftware::Claude))
+                .await
+                .expect("add the account");
+        }
+        registry.save().await.expect("save the registry");
+
+        let path = dir.path().join("daemon.sqlite");
+        let db = Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("create the daemon database");
+        let store = SessionStore::for_database(&db, &TenantContext::default());
+        let bound = launch_affinity(
+            SessionAccountAffinity::default(),
+            &Account::new("fc10-exhausted".to_string(), AgentSoftware::Claude),
+            Some("anthropic".to_string()),
+            None,
+            10,
+        );
+        for id in ["fc10-one-free", "fc10-none-free"] {
+            store
+                .insert(&SessionRecord::new(id, "running", "2026-10-28T08:00:00Z"))
+                .await
+                .expect("insert the session row");
+            store.record_account_affinity(id, &bound).await.expect("bind the session");
+        }
+
+        let at_limit = |reset_in: chrono::Duration| ah_credentials::RateLimitInfo {
+            usage_percent: Some(100),
+            reset_at: Some(chrono::Utc::now() + reset_in),
+            window_seconds: Some(604_800),
+            observed_at: chrono::Utc::now() - chrono::Duration::minutes(12),
+            ..ah_credentials::RateLimitInfo::default()
+        };
+        let weekly = ah_credentials::account_limits::WindowKind::Weekly;
+        let one_held = ah_credentials::InMemoryLimitSnapshots::new().with_window(
+            AgentSoftware::Claude,
+            "fc10-exhausted",
+            weekly,
+            at_limit(chrono::Duration::days(2) + chrono::Duration::hours(22)),
+        );
+
+        let launch = LaunchAccountAffinity::open(Some(&path), Some("fc10-one-free")).await;
+        let record = launch.record().await.expect("the row");
+        let binding = launch
+            .rebind_continuation(
+                &record,
+                &config,
+                &AgentSoftware::Claude,
+                &LiveSessionCounts::new(),
+                &one_held,
+            )
+            .await
+            .expect("the continuation re-binds")
+            .expect("a binding");
+        assert_eq!(binding.account, "fc10-no-data");
+        assert_eq!(binding.switched_from.as_deref(), Some("fc10-exhausted"));
+        let row = store.get("fc10-one-free").await.unwrap().expect("row");
+        assert_eq!(row.associated_account.as_deref(), Some("fc10-no-data"));
+
+        // Both accounts at a limit: no account is free, so the session keeps
+        // the one it is bound to.
+        let both_held = one_held.with_window(
+            AgentSoftware::Claude,
+            "fc10-no-data",
+            weekly,
+            at_limit(chrono::Duration::days(1)),
+        );
+        let launch = LaunchAccountAffinity::open(Some(&path), Some("fc10-none-free")).await;
+        let record = launch.record().await.expect("the row");
+        let binding = launch
+            .rebind_continuation(
+                &record,
+                &config,
+                &AgentSoftware::Claude,
+                &LiveSessionCounts::new(),
+                &both_held,
+            )
+            .await
+            .expect("the continuation re-binds")
+            .expect("a binding");
+        assert_eq!(binding.account, "fc10-exhausted");
+        assert_eq!(binding.switched_from, None);
     }
 
     #[test]

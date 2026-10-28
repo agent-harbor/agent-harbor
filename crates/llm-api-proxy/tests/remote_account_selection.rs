@@ -1347,8 +1347,8 @@ async fn openai_limits_roll_over_the_same_way() {
 /// same six limited accounts at once; each is served by the free account and
 /// no account receives more than one attempt per request. Afterwards the
 /// marks keep every request off the limited accounts: the sessions' next
-/// requests, and a session bound to a limited account through its hint, are
-/// sent straight to the free account.
+/// requests are sent straight to the free account, and a session whose hint
+/// names a limited account is bound to the free one (decision Q98).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_requests_do_not_hammer_limited_accounts() {
     let mut log = TestLog::new("concurrent_requests_do_not_hammer_limited_accounts");
@@ -1423,10 +1423,12 @@ async fn concurrent_requests_do_not_hammer_limited_accounts() {
         ranked_session("burst-hinted", "claude", &all, &limited, Some("con-2")),
     )
     .await;
+    // Decision Q98: the hint is a preference that never binds a session to
+    // an account the limit book holds as limited while another is free.
     log.check(
-        hinted.account() == "con-2" && hinted.reason() == "associated_account",
+        hinted.account() == "zz-free" && hinted.reason() == "policy",
         format!(
-            "the hint binds the session to a limited account: {}",
+            "the hint does not bind the session to a limited account: {}",
             hinted.json
         ),
     );
@@ -1440,8 +1442,8 @@ async fn concurrent_requests_do_not_hammer_limited_accounts() {
         format!("later requests cost the limited accounts no attempt: {served:?}"),
     );
     log.check(
-        events_of(&setup, &hinted.id()).contains("\"known_limited\""),
-        "the switch before sending is logged",
+        !events_of(&setup, &hinted.id()).contains("\"known_limited\""),
+        "bound to the free account, the session needs no switch before sending",
     );
 }
 

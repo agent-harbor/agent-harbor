@@ -177,6 +177,12 @@ request substituted; grok: M6).
   own and is never evidence about an account's health. The device's local
   LLM API proxy applies the same rule to its own switching
   ([§ Local mode](../Remote-LLM-Proxy-Account-Selection.md#local-mode)).
+- **A limit met at start in local mode** (decision Q98) is not a switch of a
+  running agent and needs none of the methods above: a one-shot launch whose
+  agent exits after its first request was refused for a usage limit is made
+  again on the next account
+  ([Credentials-Management.md § A limit met at start](../Credentials-Management.md#a-limit-met-at-start)).
+  It stays the local answer until local mode has the shim.
 - The `apiKeyHelper` path for Claude Code was withdrawn on 2026-09-25
   ([Claude-Code.md § Credential switching](Claude-Code.md#credential-switching)); its
   2026-05-20 measurements are superseded because the helper made them measure
