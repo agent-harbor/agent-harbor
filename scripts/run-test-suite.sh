@@ -325,6 +325,13 @@ cleanup_test_suite() {
       status=1
     fi
   fi
+  if [[ -n "${_real_git_worktrees_state+set}" ]]; then
+    if ! printf '%s\n' "$_real_git_worktrees_state" |
+      "$(dirname "$0")/check-real-git-worktrees.sh" verify &&
+      [[ "$status" -eq 0 ]]; then
+      status=1
+    fi
+  fi
   exit "$status"
 }
 trap cleanup_test_suite EXIT
@@ -874,6 +881,12 @@ fi
 # See scripts/check-real-agent-homes.sh for why this is checked here, around
 # the whole run, rather than inside individual tests.
 _real_agent_homes_state="$("$(dirname "$0")/check-real-agent-homes.sh" snapshot)"
+
+# ── Real Git worktree cache ───────────────────────────────────────────────
+# Record the entries of the developer's real `~/.cache/ah/git-worktrees`
+# before the suite; `cleanup_test_suite` fails the run if a test of this run
+# left a new one there. See scripts/check-real-git-worktrees.sh.
+_real_git_worktrees_state="$("$(dirname "$0")/check-real-git-worktrees.sh" snapshot)"
 
 # ── Resource limits via cgroups ───────────────────────────────────────────
 # Wrap execution in a systemd transient scope to cap memory.  Gracefully

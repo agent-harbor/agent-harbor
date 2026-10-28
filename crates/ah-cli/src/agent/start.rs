@@ -4534,6 +4534,7 @@ impl AgentStartArgs {
         agent_home_cleanup: Option<(AgentSoftware, PathBuf)>,
         mut extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
         adopted_session_row: Option<&crate::session_priority::AdoptedRowLocation>,
+        git_worktree: Option<PreparedWorkspace>,
     ) -> anyhow::Result<()> {
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             cmd.env(ah_logging::AH_LOG_FILE_ENV, log_path);
@@ -4628,13 +4629,33 @@ impl AgentStartArgs {
         if let Some(guard) = extras_teardown_guard.as_mut() {
             guard.teardown_now();
         }
+        // The Git worktree this launch prepared ends with the session
+        // (specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup"), however the
+        // agent exited. `process::exit` skips the guard in `run`.
+        let worktree_removed = match git_worktree {
+            Some(workspace) => match cleanup_prepared_workspace(&workspace).await {
+                Ok(()) => true,
+                Err(error) => {
+                    tracing::error!(error = %format!("{error:#}"), "workspace cleanup remains retryable");
+                    false
+                }
+            },
+            None => true,
+        };
         if let Some(waited) = waited {
             // The row this launch registered is settled here because nothing
             // after `process::exit` runs (see `Self::adopted_session_row`).
             waited.settle(adopted_session_row).await;
+            if !worktree_removed {
+                std::process::exit(1);
+            }
             waited.exit()
         }
-        std::process::exit(code);
+        std::process::exit(if worktree_removed || code != 0 {
+            code
+        } else {
+            1
+        });
     }
 
     /// The scoped credential payload of a devcontainer or VM guest session,
@@ -4959,6 +4980,7 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
         extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
+        git_worktree: Option<PreparedWorkspace>,
     ) -> anyhow::Result<()> {
         let agent_home_cleanup = self
             .agent_home_session_cleanup_target(agent_software, &config.home_dir)
@@ -4970,10 +4992,13 @@ impl AgentStartArgs {
         // own session row: it must outlive the agent to settle it.
         let holds_host_home_projection =
             !host_home_projection::homes_held_by_this_process().is_empty();
+        // Nor does a launch in a Git worktree it prepared: it removes the
+        // worktree once the agent has exited.
         if !self.request_capture_should_wrap_agent(agent_software)
             && self.remote_llm_proxy.is_none()
             && !holds_host_home_projection
             && self.adopted_session_row.is_none()
+            && git_worktree.is_none()
         {
             // Raw `exec` replaces the process image, so the materialized Extra
             // artifacts must remain on disk for the agent to read them for the
@@ -5005,6 +5030,7 @@ impl AgentStartArgs {
             agent_home_cleanup,
             extras_teardown_guard,
             self.adopted_session_row.as_ref(),
+            git_worktree,
         )
         .await
     }
@@ -7824,6 +7850,13 @@ impl AgentStartArgs {
         let delegated_scope: Option<&Path> = None;
         let (prepared_workspace, handed_over_workspace) =
             self.settle_launch_workspace(attached_branch, delegated_scope).await?;
+        // A Git worktree this launch prepared is removed when the session
+        // ends (specs/FS-Snapshots/Git-Based-Snapshots.md § "Cleanup"). Every
+        // path below that runs the agent removes it itself; this guard
+        // removes it when `run` returns before that, on an error between the
+        // preparation and the agent's exit. Nothing else would: unlike a ZFS
+        // clone, a Git worktree has no owner-liveness reaper.
+        let _git_worktree_guard = GitWorktreeRemovedOnReturn::new(prepared_workspace.as_ref());
 
         // Remote LLM proxy (milestone M5), decided before any account is
         // resolved, a continuation's re-binding below included: in remote
@@ -10239,6 +10272,7 @@ impl AgentStartArgs {
                 agent_software,
                 config,
                 extras_teardown_guard.take(),
+                prepared_workspace.filter(is_launch_owned_git_worktree),
             )
             .await?;
             unreachable!("exec() should replace the current process")
@@ -17576,6 +17610,61 @@ async fn cleanup_prepared_workspace_with(
         workspace.exec_path.display()
     );
     Ok(())
+}
+
+/// Whether `workspace` is a Git worktree the launch prepared for itself (as
+/// opposed to a reused branch worktree, which outlives the session).
+fn is_launch_owned_git_worktree(workspace: &PreparedWorkspace) -> bool {
+    workspace.provider == ah_fs_snapshots::SnapshotProviderKind::Git
+        && (workspace.cleanup_token.starts_with("git:worktree:")
+            || workspace.cleanup_token.starts_with("git:branch:"))
+}
+
+/// Removes a Git worktree the launch prepared if it is still there when the
+/// guard drops: `AgentStartArgs::run` returned (an error after preparation)
+/// without reaching the cleanup of the path that runs the agent. A path that
+/// already removed it leaves nothing to do; `process::exit` and `exec` skip
+/// the guard, and those paths remove the worktree themselves (or, for `exec`,
+/// are not taken with one).
+struct GitWorktreeRemovedOnReturn {
+    worktree: Option<(String, PathBuf)>,
+}
+
+impl GitWorktreeRemovedOnReturn {
+    fn new(workspace: Option<&PreparedWorkspace>) -> Self {
+        Self {
+            worktree: workspace
+                .filter(|workspace| is_launch_owned_git_worktree(workspace))
+                .map(|workspace| (workspace.cleanup_token.clone(), workspace.exec_path.clone())),
+        }
+    }
+}
+
+impl Drop for GitWorktreeRemovedOnReturn {
+    fn drop(&mut self) {
+        let Some((token, path)) = self.worktree.take() else {
+            return;
+        };
+        if !path.exists() {
+            return;
+        }
+        // The same removal `ah agent fs workspace cleanup` runs for a `git:`
+        // token (`git worktree remove --force`, then `git worktree prune`).
+        match ah_fs_snapshots::FsSnapshotProvider::cleanup(
+            &ah_fs_snapshots::GitProvider::new(),
+            &token,
+        ) {
+            Ok(()) => tracing::info!(
+                worktree = %path.display(),
+                "removed the launch's Git worktree after an early return"
+            ),
+            Err(error) => tracing::warn!(
+                %error,
+                worktree = %path.display(),
+                "could not remove the launch's Git worktree after an early return"
+            ),
+        }
+    }
 }
 
 /// How a launch that removed the workspace it prepared ends.
