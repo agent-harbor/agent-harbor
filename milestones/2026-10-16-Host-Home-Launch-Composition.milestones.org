@@ -2515,6 +2515,19 @@
       =e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout=).
       Clippy (=-D warnings=, all targets) on ah-cli and cargo-test-catalog
       and rustfmt are clean.
+    - After rebasing on origin/agents 002ad8113c9 (upstream changed
+      =start.rs=, =remote_llm_proxy_e2e.rs=, =held_login_remote_launch_e2e.rs=
+      and =nextest_resource_config_tests.rs=): ah-cli
+      =account_selection_integration=, =integration_test_codex_*=,
+      =agent::start=, =remote_llm_proxy_e2e=, =account_limits_capture_launch=,
+      =agent_launch_developer_caches=, =held_login_remote_launch_e2e= 364/367:
+      the baseline capture-wrapper failure, and two goose cells added upstream
+      that day (=e2e_real_goose_runs_on_a_held_chatgpt_login_and_its_refresh_never_reaches_the_provider=,
+      the real goose exiting 2; =e2e_a_switched_goose_session_adopts_its_new_login_through_the_credential_shim=,
+      no =shim_attached= event), both failing again alone. Their launches use
+      =--fs-snapshots disable=, so no Git worktree is prepared and this
+      change's launch code is not reached. cargo-test-catalog
+      =run_test_suite_*= 9/9.
 
 *** Key Source Files
     - crates/ah-cli/src/agent/start.rs - The launch's worktree removal.
