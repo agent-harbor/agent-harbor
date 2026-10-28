@@ -836,6 +836,10 @@ async fn launch_with_agent_args(
 /// [`launch_with_agent_args`]; with `sandboxed_under`, through the direct
 /// launcher with its default Linux namespace sandbox (`ah <agent>` without
 /// `--no-sandbox`), `ah` running under that private name service.
+///
+/// With `agent` `"acp"` the launch is the ACP client
+/// (`ah agent start --agent acp`) bridged to `binary` run with `agent_args`
+/// (`--acp-agent-cmd "<binary> <agent_args>"`, decision Q96).
 #[allow(clippy::too_many_arguments)]
 async fn launch_as(
     device: &Device,
@@ -890,20 +894,39 @@ async fn launch_as(
             command.env_remove(name);
         }
     }
+    let acp = agent == "acp";
+    // The ACP client runs `binary` itself, from its bridged command.
     let binary_var = match agent {
-        "codex" => "AH_CODEX_BINARY",
-        "agy" => "AH_AGY_BINARY",
-        "gemini" => "AH_GEMINI_BINARY",
-        "opencode" => "AH_OPENCODE_BINARY",
-        "amp" => "AH_AMP_BINARY",
-        "claude" => "AH_CLAUDE_BINARY",
-        "cursor-cli" => "AH_CURSOR_BINARY",
-        "goose" => "AH_GOOSE_BINARY",
-        "qwen" => "AH_QWEN_BINARY",
-        "copilot" => "AH_COPILOT_BINARY",
-        _ => "AH_GROK_BINARY",
+        "acp" => None,
+        "codex" => Some("AH_CODEX_BINARY"),
+        "agy" => Some("AH_AGY_BINARY"),
+        "gemini" => Some("AH_GEMINI_BINARY"),
+        "opencode" => Some("AH_OPENCODE_BINARY"),
+        "amp" => Some("AH_AMP_BINARY"),
+        "claude" => Some("AH_CLAUDE_BINARY"),
+        "cursor-cli" => Some("AH_CURSOR_BINARY"),
+        "goose" => Some("AH_GOOSE_BINARY"),
+        "qwen" => Some("AH_QWEN_BINARY"),
+        "copilot" => Some("AH_COPILOT_BINARY"),
+        _ => Some("AH_GROK_BINARY"),
     };
-    if sandboxed_under.is_some() {
+    // Agent arguments go after `--` to the agent CLI, except the ACP
+    // client's, which are its bridged command's.
+    let passes_agent_args = !acp && !agent_args.is_empty();
+    if acp {
+        let bridge = shell_words::join(
+            std::iter::once(binary.to_string_lossy().into_owned())
+                .chain(agent_args.iter().map(|arg| arg.to_string())),
+        );
+        command.args([
+            "agent",
+            "start",
+            "--agent",
+            "acp",
+            "--acp-agent-cmd",
+            &bridge,
+        ]);
+    } else if sandboxed_under.is_some() {
         // The default launch: `ah <agent>` sandboxes by default on Linux.
         command.arg(agent).args(["--fs-snapshots", "disable"]);
     } else if agent_args.is_empty() {
@@ -946,7 +969,7 @@ async fn launch_as(
         })
         // Only `ah agent start` takes `--session-id` and `--prompt`; the
         // direct launcher takes the prompt as its positional argument.
-        .args(if sandboxed_under.is_none() && agent_args.is_empty() {
+        .args(if sandboxed_under.is_none() && !passes_agent_args {
             vec![
                 "--session-id".to_string(),
                 format!("ses-held-login-{run}"),
@@ -956,12 +979,16 @@ async fn launch_as(
             Vec::new()
         })
         .arg("Reply with one short sentence.")
-        .args(if agent_args.is_empty() {
-            &[][..]
-        } else {
+        .args(if passes_agent_args {
             &["--"][..]
+        } else {
+            &[][..]
         })
-        .args(agent_args)
+        .args(if passes_agent_args {
+            agent_args
+        } else {
+            &[][..]
+        })
         .current_dir(&device.work)
         .env("HOME", &device.home)
         .env("XDG_CONFIG_HOME", device.home.join(".config"))
@@ -969,7 +996,6 @@ async fn launch_as(
         .env("XDG_CACHE_HOME", device.home.join(".cache"))
         .env("XDG_STATE_HOME", &device.state)
         .env("AH_HOME", &device.ah_home)
-        .env(binary_var, binary)
         .env(
             "AH_LLM_API_PROXY_BIN",
             ah_test_paths::require_executable("llm-api-proxy"),
@@ -990,6 +1016,9 @@ async fn launch_as(
     // alone: the sandbox asks the user's systemd for its delegated cgroup
     // scope over the bus, and its environment allowlist does not pass the
     // address on to the agent.
+    if let Some(binary_var) = binary_var {
+        command.env(binary_var, binary);
+    }
     if sandboxed_under.is_none() {
         command.env_remove("DBUS_SESSION_BUS_ADDRESS");
     }
@@ -1891,6 +1920,98 @@ async fn real_grok_runs_on_a_held_login() {
                         > chrono::Utc::now() + chrono::Duration::days(300)
                 }),
         format!("grok stored the proxy's one-year answer and did not clear its login: {login}"),
+    );
+    assert_no_issued_token_on_device(
+        &mut log,
+        &sim,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+/// Decision Q96 (gap G10 of `specs/Remote-LLM-Proxy-Coverage.md`): the real
+/// grok CLI behind the ACP client (`ah agent start --agent acp
+/// --acp-agent-cmd "<grok> agent stdio"`) in remote mode is served as grok:
+/// the launch's capture session is grok's, so the proxy host serves it its
+/// held SuperGrok login, and grok, the ACP client's child, starts from the
+/// placeholder login in a session-scoped `GROK_HOME` it inherits from the
+/// relay. Its turn completes on the simulated xAI API with the proxy's
+/// current access token; grok never contacts `auth.x.ai`, nothing is
+/// tunnelled around the proxy, and no token the provider issued reaches the
+/// device.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_grok_behind_the_acp_client_runs_on_a_held_login() {
+    let (grok, version) = match real_agent("AH_GROK_BINARY", "grok") {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real grok CLI is unavailable: {reason}"));
+            return;
+        }
+    };
+    if major_version(&version).is_none_or(|major| major < 1) {
+        missing_agent(&format!(
+            "the grok CLI at {} is {version:?}; its ACP mode (`grok agent stdio`) was read from \
+             grok 1.0.52 (set AH_GROK_BINARY to a grok 1.x)",
+            grok.display()
+        ));
+        return;
+    }
+    let mut log = TestLog::new("e2e_real_grok_behind_the_acp_client_runs_on_a_held_login");
+    log.line(format!("grok: {} ({version})", grok.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+
+    let launched = launch_as(
+        &device,
+        "acp",
+        HELD_GROK,
+        &grok,
+        "grok-acp",
+        &[],
+        &["agent", "stdio"],
+        None,
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success(),
+        format!(
+            "the ACP client bridged to the real grok succeeded ({})",
+            launched.status
+        ),
+    );
+    log.check(
+        launched.stdout.contains(SIM_ANSWER_TEXT),
+        "the ACP client printed the simulated model's answer, which grok relayed",
+    );
+    assert_nothing_tunnelled_locally(&mut log, &launched);
+    let requests = model_requests(&sim, 0);
+    log.check(
+        requests.last().is_some_and(|(status, generation)| {
+            *status == 200 && generation.is_some_and(|(used, newest)| used == newest)
+        }),
+        format!("grok's model request carried the proxy's current access token: {requests:?}"),
+    );
+    let auth_requests = auth_host_requests(&proxy, "auth.x.ai", chrono::DateTime::UNIX_EPOCH);
+    log.check(
+        auth_requests.is_empty(),
+        format!("with the one-year placeholder grok never contacted auth.x.ai: {auth_requests:?}"),
+    );
+    let key = format!("https://auth.x.ai::{}", rotating_provider::GROK_CLIENT_ID);
+    let login = launched_placeholder_login(&device, &[], &mut log);
+    log.check(
+        login[&key]["refresh_token"] == PLACEHOLDER,
+        format!("grok ran on its placeholder login: {login}"),
     );
     assert_no_issued_token_on_device(
         &mut log,

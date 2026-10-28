@@ -86,7 +86,7 @@ which have not been run on a Mac yet.
 
 | Launch path                                        | Behaviour in remote mode                                                                                                                                                                                                                   | Evidence |
 | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------- |
-| ACP client (`--agent acp`)                         | **Refused**: it bridges to another agent whose provider traffic the relay cannot attribute                                                                                                                                                 | E10      |
+| ACP client (`--agent acp`)                         | Served on Linux as the agent `--acp-agent-cmd` bridges to (Claude Code, Codex, OpenCode, grok; Q96): its capture session, account, placeholders and trust; other bridges and guests refused, naming the served set                         | E35      |
 | Devcontainer executor                              | Served on the host's network (the default): a per-session guest relay on the host's loopback, the guest key in the guest's proxy URL, placeholders only (RLP-AREQ5, Q63-Q66); bridged networks refused; claude, codex, grok, opencode, amp | E14      |
 | VM executors                                       | Served for a local QEMU guest (user-mode networking, `10.0.2.2`), as the devcontainer executor; Tart, remote and cloud VMs refused (no channel to the host's loopback)                                                                     | E14      |
 | Sessions under a repository LLM policy             | Served: the capture session carries the portable policy and the proxy host selects, switches and waits out within it; refused only when no proxy-host account satisfies it (RLP-AREQ6, Q35-Q36)                                            | E15      |
@@ -472,9 +472,33 @@ rotate-ca`.
   of it, so remote mode refuses it (`agy` serves the same login; `direct-agents` launches the
   GUI directly). _Fix direction for the GUI:_ a separate application per session with its
   own `HOME`, wrapped in the relay, unverified.
-- **G10. ACP client.** Missing: refused (E10). _Fix direction:_ resolve the
-  bridged agent (`--acp-agent-cmd`) to an `AgentSoftware` and wrap that
-  agent's process in the relay as `ah <agent>` does.
+- **G10. ACP client.** 🚧 Implemented on Linux for bridges to Claude Code, Codex,
+  OpenCode and grok, verified end to end for Claude Code (a stand-in bridge) and grok
+  (the real grok) (decision Q96,
+  [Remote-LLM-Proxy-Launch.md § The ACP client](Remote-LLM-Proxy-Launch.md#the-acp-client-decision-q96),
+  E35). Before: `--agent acp` was refused, because the relay could not tell whose
+  provider traffic the bridge carried (E10). Now the bridged command
+  (`--acp-agent-cmd`) is resolved to the agent it runs, by name or path
+  (`claude-code-acp`, `claude-agent-acp`, `codex-acp`, `opencode acp`, `grok agent
+stdio`) or through a package runner (`npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`,
+  `npm exec`, `bun x`), and the launch is that agent's `ah <agent>` launch with the ACP
+  client in its place: the capture session, the proxy host's account and the
+  attribution are the bridged agent's, and the relay wraps the ACP client, whose
+  bridged agent inherits that agent's placeholders, trust variables and removals.
+  The credential shim follows the bridged agent's strategy at its version, asked only
+  of the agent's own CLI (an adapter's version is not the agent's, so behind
+  `codex-acp` and `claude-code-acp` the switches are substituted). Verified with a
+  stand-in bridge to Claude and the real grok 1.0.52 behind the ACP client on a held
+  login. _Still refused_, naming the command and the served bridges: an unknown
+  command, a nested `ah`, the agents whose remote-mode launch needs their own adapter
+  (Goose, Gemini CLI's `--experimental-acp`, Qwen Code, Copilot CLI, cursor-agent, agy),
+  and the ACP client in a devcontainer or VM guest. _Still open:_ macOS (G16 applies
+  as to every sandboxed launch); behind `claude-code-acp` a held claude.ai login needs
+  the adapter's bundled Claude Code to honour `CLAUDE_SECURESTORAGE_CONFIG_DIR`
+  (2.1.146+), and a project or local `apiKeyHelper` is not disabled (the empty
+  `--settings` of Q44 is the adapter's to pass), so its key reaches the proxy, which
+  replaces it; no real `claude-code-acp`, `codex-acp` or `opencode acp` has run through
+  the proxy.
 - **G11. Devcontainer and VM executors.** 🚧 Closed for a host-network
   devcontainer and a local QEMU VM
   ([RLP-AREQ5](Remote-LLM-Proxy.md#rlp-areq5-devcontainer-and-vm-guests-are-served-by-the-relay-on-the-host),
@@ -620,7 +644,7 @@ ip "localhost:PORT"))`), as the Linux sandbox admits its gateway port.
   `agy_google_login_is_served_and_refreshed_on_the_proxy_host`,
   `gemini_google_login_and_api_key_are_served_on_their_own_hosts`.
 - **E10** `ah-cli` `agent::remote_llm_proxy::unsupported_agent_reason` (agy
-  on macOS, the ACP client, `cloud-*`, the Cursor GUI since Q47, the Antigravity GUI since Q56); tests
+  on macOS, the ACP client until Q96 (E35), `cloud-*`, the Cursor GUI since Q47, the Antigravity GUI since Q56); tests
   `remote_mode_follows_q5_and_refuses_unsupported_agents` and
   `direct_agents_launch_directly_before_any_remote_refusal`.
 - **E11** Test `remote_injection_refuses_hosts_without_injection_rule`
@@ -967,3 +991,29 @@ ip "localhost:PORT"))`), as the Linux sandbox admits its gateway port.
   `test_egress_port_restrictions_narrow_an_admitted_address_to_its_ports` and
   `egress_port_restriction_tests` prove the port restriction itself. macOS (G16):
   `macos_seatbelt_refusal`, unit test `macos_seatbelt_refuses_only_a_sandboxed_launch_without_network`.
+- **E35** Q96 (G10, the ACP client): `ah-cli` `agent::remote_llm_proxy::acp_bridge::resolve`
+  (the bridged command to the served agent; `SERVED_BRIDGED_AGENTS`), `resolve_with` (the
+  bridge resolved once remote mode is on, `direct-agents` applied to `acp` and to the bridged
+  agent, the refusals), `RemoteLlmProxyLaunch::served_agent` (the capture session's agent
+  and the session's recorded account), `prepare_agent_command` (the bridged agent's
+  placeholders and trust variables on the relay that wraps `ah tui acp-client`, its
+  configuration located with the session home as `HOME`, `bridged_agent_view`, and its
+  version asked of its own CLI only), and `agent::start` (the socket-forwarding path not
+  taken in remote mode). Tests: unit tests `acp_bridge::tests` (every served form, package
+  runners, unknown and nested-`ah` commands, the agents refused behind the ACP client),
+  `the_acp_client_is_served_as_its_bridged_agent`,
+  `the_acp_client_without_a_served_bridge_is_refused`,
+  `direct_agents_apply_to_the_bridged_agent`, `the_acp_client_is_refused_in_a_guest`,
+  `the_bridged_agent_view_has_the_session_home`;
+  `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`
+  `e2e_remote_proxy_serves_the_acp_client_as_its_bridged_agent` (the real `ah agent start
+--agent acp`, relay, `serve-remote` and server, a stand-in `claude-code-acp` that sends one
+  request and speaks ACP: the provider sees the proxy host's key, the bridged agent holds
+  only the placeholder and the verified CA, and no secret is in its environment, argv,
+  ancestors or the device's files) and
+  `e2e_remote_proxy_refuses_an_acp_client_without_a_served_bridge` (an unknown command and
+  `goose acp`: refused before any capture session or provider connection);
+  `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
+  `e2e_real_grok_behind_the_acp_client_runs_on_a_held_login` (the real grok 1.0.52 in its
+  ACP mode on the proxy host's held SuperGrok login; `AH_TEST_REQUIRE_REAL_AGENTS=1` turns a
+  missing grok into a failure).

@@ -4705,7 +4705,11 @@ impl AgentStartArgs {
         // wrapper with an `--out-dir` like the capture wrapper, which the
         // sandbox arms make visible to it.
         if let Some(remote) = &self.remote_llm_proxy {
-            let command = super::remote_llm_proxy::prepare_agent_command(
+            // Boxed: this future is inlined into every caller of this function
+            // and from there into `ah`'s entry future, whose debug-build frame
+            // sits within a few kilobytes of the entrypoint stack
+            // (`ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES`).
+            let command = Box::pin(super::remote_llm_proxy::prepare_agent_command(
                 remote,
                 agent,
                 agent_software,
@@ -4724,7 +4728,7 @@ impl AgentStartArgs {
                     (true, true) => super::remote_llm_proxy::RelayPlacement::LinuxNamespaceSandbox,
                     (true, false) => super::remote_llm_proxy::RelayPlacement::OtherSandbox,
                 },
-            )
+            ))
             .await?;
             return Ok((command, true));
         }
@@ -7832,10 +7836,15 @@ impl AgentStartArgs {
         // Decision Q31: an agent listed in `llm-proxy.direct-agents`, and with
         // `llm-proxy.unserved-agents = "direct"` an agent the proxy serves no
         // account of, launch directly instead; both print a line saying so.
+        //
+        // Decision Q96: the ACP client is served as the agent its
+        // `--acp-agent-cmd` bridges to; that agent's capture session and
+        // account are the launch's.
         let remote_launch = super::remote_llm_proxy::resolve_for_launch(
             self.cwd.as_deref(),
             self.llm_api_proxy_url.as_deref(),
             self.agent,
+            self.acp_agent_cmd.as_deref(),
             self.guest_network().as_ref(),
             true,
         )?;
@@ -7891,7 +7900,6 @@ impl AgentStartArgs {
                 let hint = persisted.and_then(|persisted| persisted.associated_account);
                 let opened = super::remote_llm_proxy::open_capture_session(
                     launch.with_session_context(llm_policy, hint),
-                    self.agent,
                     self.session_id.as_deref(),
                     self.account.as_deref(),
                     true,
@@ -7957,7 +7965,7 @@ impl AgentStartArgs {
                             .record_remote_launch(
                                 record,
                                 account,
-                                self.agent,
+                                remote.served_agent(),
                                 &self.directory_exposure.governance,
                             )
                             .await
@@ -8080,11 +8088,17 @@ impl AgentStartArgs {
         // forwarding. Recorded sessions usually inherit AH_TASK_MANAGER_SOCKET
         // from the outer recorder; those should keep the daemon-mediated event
         // path unless a harness opts into direct forwarding.
+        //
+        // Remote LLM proxy (decision Q96): that path runs the bridged agent in
+        // this process, outside the device relay, so a remote-mode launch takes
+        // the standard path instead, whose `ah tui acp-client` runs under the
+        // relay and carries the same direct route itself
+        // (`ah_agents::acp::AcpAgent::prepare_launch`).
         let is_acp_with_socket = should_use_acp_socket_forwarding(
             agent_software,
             self.task_manager_socket.is_some(),
             self.sandbox,
-        );
+        ) && self.remote_llm_proxy.is_none();
 
         let phase_clock = std::time::Instant::now();
         tracing::info!(

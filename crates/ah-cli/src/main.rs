@@ -703,7 +703,11 @@ async fn run() -> Result<()> {
                 // when this launch has no session record to store it on.
                 let adopted = args.settle_local_session_priority().await?;
                 adopted.hand_to(&mut args);
-                let result = args.run().await;
+                // Boxed: the launch future is the largest of this dispatch, and
+                // inline it set the debug-build frame of every `ah` command
+                // within kilobytes of the entrypoint stack
+                // (`ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES`).
+                let result = Box::pin(args.run()).await;
                 adopted.settle(&result).await;
                 result
             }

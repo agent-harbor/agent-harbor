@@ -4013,3 +4013,313 @@ async fn e2e_remote_proxy_serves_real_claude_code_in_a_devcontainer_guest() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Decision Q96: the ACP client is served as its bridged agent
+// ---------------------------------------------------------------------------
+
+/// The prompt the ACP launches send and the `acp_echo` scenario's answer.
+const ACP_PROMPT: &str = "Hello from Scenario";
+const ACP_REPLY: &str = "Echo: Hello from Scenario";
+
+/// Write a stand-in bridged agent named `name` into `dir`: it sends one
+/// provider request the way the agent it stands in for would (the probe,
+/// whose own output goes to stderr so the ACP stream stays clean), then
+/// speaks ACP on its stdio as the repository's `mock-agent` with the
+/// `acp_echo` scenario. Returns its path and its probe report's path.
+fn write_stand_in_bridge(
+    dir: &Path,
+    name: &str,
+    provider: &Provider,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    std::fs::create_dir_all(dir)?;
+    let report = dir.join(format!("{name}-report.json"));
+    let scenario = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/scenarios/basic/acp_echo.yaml")
+        .canonicalize()?;
+    let quote = |path: &Path| shell_words::quote(&path.to_string_lossy()).into_owned();
+    let path = dir.join(name);
+    ah_test_process_tree::write_executable(
+        &path,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version) echo '0.0.1'; exit 0 ;; esac\n\
+             {probe} --report {report} --direct-addr 127.0.0.1:{port} -- \"$@\" 1>&2\n\
+             exec {mock} --disable-follower --scenario {scenario}\n",
+            probe = quote(&ah_test_paths::require_executable(
+                "remote-proxy-probe-agent"
+            )),
+            report = quote(&report),
+            port = provider.addr.port(),
+            mock = quote(&ah_test_paths::require_executable("mock-agent")),
+            scenario = quote(&scenario),
+        ),
+    )?;
+    Ok((path, report))
+}
+
+/// Run `ah agent start --agent acp --acp-agent-cmd <bridge>` on `device`,
+/// with the operator's own Anthropic key exported (remote mode removes it).
+async fn launch_acp(device: &Device, bridge: &str, log: &mut TestLog) -> Launch {
+    let mut command = device_ah(device);
+    command
+        .args([
+            "agent",
+            "start",
+            "--agent",
+            "acp",
+            "--acp-agent-cmd",
+            bridge,
+            "--no-record",
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+        ])
+        .arg(&device.work)
+        .args(["--session-id", "ses-remote-e2e-acp", "--prompt", ACP_PROMPT])
+        .env(
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_executable("llm-api-proxy"),
+        )
+        .env("AH_REQUEST_CAPTURE_OUT_DIR", &device.relay_out)
+        .env("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "60000")
+        .env("ANTHROPIC_API_KEY", OPERATOR_KEY)
+        .env("AH_LOG_LEVEL", "info")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().expect("spawn ah agent start --agent acp");
+    let output = timeout(LAUNCH_DEADLINE, child.wait_with_output())
+        .await
+        .unwrap_or_else(|_| panic!("the ACP launch did not finish (log {})", log.path.display()))
+        .expect("wait for ah");
+    let launch = Launch {
+        status: output.status,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        report_path: PathBuf::new(),
+        report: None,
+    };
+    log.line(format!(
+        "acp launch `{bridge}`: {}\nstdout:\n{}\nstderr:\n{}",
+        launch.status, launch.stdout, launch.stderr
+    ));
+    launch
+}
+
+/// Decision Q96 (gap G10): `ah agent start --agent acp` in remote mode is
+/// served as the agent its `--acp-agent-cmd` bridges to. The real `ah`, the
+/// real relay, `serve-remote` and server; a stand-in `claude-code-acp` that
+/// makes one provider request and then speaks ACP:
+///
+/// - the ACP session completes (the bridged agent answered the client);
+/// - the bridged agent's request reached the provider through the loopback
+///   relay carrying the proxy host's Claude key: the capture session was
+///   Claude's (the proxy host has Claude accounts only, so a session opened
+///   for any other agent would have been refused);
+/// - the bridged agent ran under the ACP client under the relay, and held
+///   only the placeholder (`ANTHROPIC_AUTH_TOKEN`) and the verified CA;
+/// - neither the device token, the proxy host's key nor the operator's
+///   exported key is in its environment, argv, its ancestors' `/proc`, the
+///   files of the device or `ah`'s output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_serves_the_acp_client_as_its_bridged_agent() {
+    let mut log = TestLog::new("e2e_remote_proxy_serves_the_acp_client_as_its_bridged_agent");
+    let (_work, _server, mut provider, proxy, device) = topology(&mut log).await;
+    let (bridge, report_path) = write_stand_in_bridge(
+        &device.dir.path().join("acp-bridge"),
+        "claude-code-acp",
+        &provider,
+    )
+    .expect("stand-in bridge");
+
+    let run = launch_acp(&device, &bridge.to_string_lossy(), &mut log).await;
+    log.check(
+        run.status.success(),
+        format!("the ACP launch succeeds: {}", run.describe()),
+    );
+    log.check(
+        run.stdout.contains(ACP_REPLY),
+        "the bridged agent answered the ACP client",
+    );
+    let report: Value = std::fs::read_to_string(&report_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    log.line(format!("bridged agent report: {}", {
+        let mut shown = report.clone();
+        if let Some(object) = shown.as_object_mut() {
+            object.remove("ancestors");
+        }
+        shown
+    }));
+    log.check(
+        report["request"]["status"] == 200
+            && report["request"]["body"]
+                .as_str()
+                .is_some_and(|body| body.contains(PROVIDER_BODY)),
+        format!(
+            "the bridged agent's request reached the provider: {}",
+            report["request"]
+        ),
+    );
+    log.check(
+        report["request"]["route"]
+            .as_str()
+            .is_some_and(|route| route.starts_with("proxy http://127.0.0.1:")),
+        "the bridged agent went through the loopback relay",
+    );
+    let seen: Vec<Vec<String>> =
+        provider.seen().iter().map(|seen| seen.header_values("x-api-key")).collect();
+    log.check(
+        seen == vec![vec![HOST_CLAUDE_KEY.to_string()]],
+        format!("the provider received exactly one request, carrying the proxy-host key: {seen:?}"),
+    );
+    log.check(
+        capture_session_count(&proxy) == 1,
+        "the launch opened exactly one capture session",
+    );
+
+    // ---- where the bridged agent ran, and what it held ----
+    let ancestors = report["ancestors"].as_array().cloned().unwrap_or_default();
+    let ancestor_running = |needles: &[&str]| {
+        ancestors.iter().any(|ancestor| {
+            let cmdline = ancestor["cmdline"].to_string();
+            needles.iter().all(|needle| cmdline.contains(needle))
+        })
+    };
+    log.check(
+        ancestor_running(&["tui", "acp-client"]),
+        "the bridged agent is the ACP client's child",
+    );
+    log.check(
+        ancestor_running(&["raw-tls-mitm-launch", "--remote-proxy"]),
+        "the ACP client runs under the device relay",
+    );
+    let env = report["env"].as_object().cloned().unwrap_or_default();
+    log.check(
+        env.get("ANTHROPIC_AUTH_TOKEN").and_then(Value::as_str) == Some(PLACEHOLDER)
+            && env.get("ANTHROPIC_API_KEY").is_none(),
+        "the bridged agent holds Claude's placeholder, not the operator's key",
+    );
+    for name in ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS {
+        if let Some(value) = env.get(*name) {
+            log.check(
+                value == PLACEHOLDER,
+                format!("credential variable {name} holds only the placeholder"),
+            );
+        }
+    }
+    let ca_env = env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str).unwrap_or_default();
+    log.check(
+        llm_api_proxy::remote::ca::inspect(&std::fs::read_to_string(ca_env).unwrap_or_default())
+            .ok()
+            .map(|ca| ca.sha256)
+            == Some(proxy.sha256()),
+        "the bridged agent's trust variable names the verified remote CA",
+    );
+    let token = device.cached_token().expect("ah cached a device token");
+    for (label, secret) in [
+        ("the device token", token.as_str()),
+        ("the proxy-host key", HOST_CLAUDE_KEY),
+        ("the operator's exported key", OPERATOR_KEY),
+    ] {
+        for (name, value) in &env {
+            log.check(
+                !value.as_str().unwrap_or_default().contains(secret),
+                format!("environment variable {name} does not carry {label}"),
+            );
+        }
+        log.check(
+            !report["argv"].to_string().contains(secret),
+            format!("the bridged agent's argv does not carry {label}"),
+        );
+        if secret != OPERATOR_KEY {
+            // `ah` itself was given the operator's key; its descendants
+            // below the relay were not.
+            for ancestor in &ancestors {
+                let text = format!("{}{}", ancestor["cmdline"], ancestor["environ"]);
+                log.check(
+                    !text.contains(secret),
+                    format!(
+                        "ancestor {} does not carry {label} in its /proc cmdline or environ",
+                        ancestor["pid"]
+                    ),
+                );
+            }
+        } else {
+            for ancestor in ancestors.iter().filter(|ancestor| {
+                let cmdline = ancestor["cmdline"].to_string();
+                cmdline.contains("acp-client") || cmdline.contains("raw-tls-mitm-launch")
+            }) {
+                log.check(
+                    !ancestor["environ"].to_string().contains(secret),
+                    format!(
+                        "the relay and the ACP client ({}) do not carry {label}",
+                        ancestor["pid"]
+                    ),
+                );
+            }
+        }
+        let scanned = files_under(&[&device.home, &device.work, &device.relay_out]);
+        for file in &scanned {
+            let text =
+                String::from_utf8_lossy(&std::fs::read(file).unwrap_or_default()).into_owned();
+            log.check(
+                !text.contains(secret),
+                format!("{} does not carry {label}", file.display()),
+            );
+        }
+        log.check(
+            !run.stdout.contains(secret) && !run.stderr.contains(secret),
+            format!("ah's output does not carry {label}"),
+        );
+    }
+}
+
+/// Decision Q96: an ACP client whose bridged command names no agent remote
+/// mode serves fails before anything starts, naming the command and the
+/// served bridges: an unknown command (the same stand-in under a name no
+/// agent has) and Goose's ACP mode, whose remote-mode launch needs Goose's
+/// own adapter. No capture session is opened and the provider is not
+/// contacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_refuses_an_acp_client_without_a_served_bridge() {
+    let mut log = TestLog::new("e2e_remote_proxy_refuses_an_acp_client_without_a_served_bridge");
+    let (_work, _server, provider, proxy, device) = topology(&mut log).await;
+    let dir = device.dir.path().join("acp-bridge");
+    let (unknown, unknown_report) =
+        write_stand_in_bridge(&dir, "my-acp-wrapper", &provider).expect("stand-in");
+    let (goose, goose_report) = write_stand_in_bridge(&dir, "goose", &provider).expect("goose");
+
+    let unknown_cmd = unknown.to_string_lossy().into_owned();
+    let goose_cmd = format!("{} acp", goose.display());
+    for (bridge, report, names) in [
+        (&unknown_cmd, &unknown_report, vec!["names no agent"]),
+        (&goose_cmd, &goose_report, vec!["`goose`", "`ah goose`"]),
+    ] {
+        let run = launch_acp(&device, bridge, &mut log).await;
+        log.check(
+            !run.status.success(),
+            format!(
+                "the ACP launch bridged to `{bridge}` fails: {}",
+                run.describe()
+            ),
+        );
+        log.check(
+            run.stderr.contains("cannot launch the ACP client")
+                && run.stderr.contains(bridge.as_str())
+                && run.stderr.contains("claude-code-acp")
+                && run.stderr.contains("llm-proxy.direct-agents")
+                && names.iter().all(|name| run.stderr.contains(name)),
+            format!("the refusal names `{bridge}`, why and the served bridges"),
+        );
+        log.check(!report.exists(), "the bridged agent never started");
+    }
+    log.check(
+        capture_session_count(&proxy) == 0,
+        "no capture session was opened",
+    );
+    log.check(provider.accepted() == 0, "the provider was never contacted");
+}

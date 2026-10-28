@@ -1436,8 +1436,12 @@ capture.
 to direct access: `agy` on macOS (its Go frontend ignores `SSL_CERT_FILE` there
 and would need the CA in the login keychain, which a launch never modifies;
 ☐ served once installation trusts the CA, RLP-AREQ2);
-the ACP client and the browser-automation agents (no local agent process the
-relay could attribute); devcontainer and VM executors (the guest starts the
+an ACP client whose bridged command names no agent remote mode serves (an
+ACP client bridged to Claude Code, Codex, OpenCode or grok is served as that
+agent, decision Q96,
+[Remote-LLM-Proxy-Launch.md § The ACP client](Remote-LLM-Proxy-Launch.md#the-acp-client-decision-q96))
+and the browser-automation agents (no local agent process the relay could
+attribute); devcontainer and VM executors (the guest starts the
 agent outside this device's relay) other than a host-network devcontainer
 and a local QEMU VM, which a guest relay on the host serves (RLP-AREQ5,
 [Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests)); non-Unix hosts (no credential pipe); and a launch whose

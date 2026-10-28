@@ -59,6 +59,7 @@ use anyhow::Context as _;
 use crate::llm_proxy_client::{CaptureSessionParams, RemoteProxyClient};
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
 
+pub mod acp_bridge;
 pub mod guest;
 mod held_placeholder;
 
@@ -71,6 +72,13 @@ mod held_placeholder;
 pub struct RemoteLlmProxyLaunch {
     /// The remote proxy (Q5).
     pub proxy: RemoteLlmProxy,
+    /// The agent whose provider traffic the launch carries: the launched
+    /// agent, or for the ACP client the agent it bridges to (decision Q96).
+    /// The capture session, the proxy host's account, the placeholders and
+    /// the trust variables are this agent's.
+    served_agent: AgentSoftware,
+    /// For the ACP client, the bridged agent it was resolved from.
+    bridge: Option<acp_bridge::AcpBridge>,
     config: std::sync::Arc<crate::config::ConfigResult>,
     /// `llm-proxy.unserved-agents` (decision Q31).
     unserved: UnservedAgents,
@@ -113,6 +121,35 @@ impl RemoteLlmProxyLaunch {
     /// to (`None` when it joined a session opened elsewhere).
     pub fn selected_account(&self) -> Option<&str> {
         self.selected.as_ref().map(|(account, _)| account.as_str())
+    }
+
+    /// The agent whose provider traffic the launch carries, and whose
+    /// account the proxy host selects: for the ACP client, the bridged agent
+    /// (decision Q96), otherwise the launched agent.
+    pub fn served_agent(&self) -> AgentSoftware {
+        self.served_agent
+    }
+
+    /// The agent [`prepare_agent_command`] prepares for `launched`: for the
+    /// ACP client, the bridged agent it was resolved with (decision Q96);
+    /// otherwise `launched` itself. The ACP client without a resolved
+    /// bridge, or a bridge resolved for another launch, is refused, never
+    /// served under another agent's capture session.
+    fn served_agent_for(&self, launched: AgentSoftware) -> anyhow::Result<AgentSoftware> {
+        match (&self.bridge, launched) {
+            (Some(bridge), AgentSoftware::Acp) => Ok(bridge.agent),
+            (None, AgentSoftware::Acp) => anyhow::bail!(
+                "remote LLM proxy mode cannot launch the ACP client without the agent it bridges \
+                 to; the launch is refused rather than sent to the provider directly"
+            ),
+            (Some(bridge), other) => anyhow::bail!(
+                "remote LLM proxy mode was resolved for the ACP client bridged to `{}` but asked \
+                 to launch `{}`; the launch is refused",
+                bridge.command,
+                other.cli_arg()
+            ),
+            (None, other) => Ok(other),
+        }
     }
 }
 
@@ -381,9 +418,10 @@ impl std::fmt::Debug for RemoteLlmProxyLaunch {
 
 /// Agents remote mode refuses, and why.
 ///
-/// - The ACP client: it bridges to another agent whose own provider and
-///   credential the relay cannot name, and its socket-forwarding launch path
-///   starts the agent outside the relay.
+/// - The ACP client as itself: since decision Q96 it is served as the agent
+///   it bridges to ([`acp_bridge`]), resolved before this is asked, and its
+///   socket-forwarding launch path (which starts the agent outside the
+///   relay) is not taken in remote mode.
 /// - The browser-automation agents (`cloud-*`): they have no local agent
 ///   process whose provider traffic could be routed.
 ///
@@ -392,10 +430,12 @@ impl std::fmt::Debug for RemoteLlmProxyLaunch {
 /// settings, and [`require_system_trust`] checks that trust at launch.
 fn unsupported_agent_reason(agent: AgentSoftware) -> Option<&'static str> {
     match agent {
-        AgentSoftware::Acp => Some(
-            "the ACP client bridges to another agent whose provider traffic the relay cannot \
-             attribute",
-        ),
+        // Decision Q96: the ACP client is served as the agent it bridges to
+        // (`acp_bridge`), never as itself; `resolve_with` resolves that agent
+        // first, so this arm only refuses a launch that skipped it.
+        AgentSoftware::Acp => {
+            Some("the ACP client is served only as the agent it bridges to, and none was resolved")
+        }
         AgentSoftware::CloudCodex
         | AgentSoftware::CloudCopilot
         | AgentSoftware::CloudCursor
@@ -498,10 +538,15 @@ pub(crate) fn require_system_trust(
 /// `None` for an agent on this host. A guest is served by a guest relay on
 /// this host (RLP-AREQ5, decisions Q63-Q66, [`guest`]); a guest that cannot
 /// reach it, or an agent the guest cannot yet be given, is refused here.
+///
+/// `acp_agent_cmd` is the ACP client's bridged command (`--acp-agent-cmd`),
+/// which names the agent an `acp` launch is served as (decision Q96,
+/// [`acp_bridge`]); other agents ignore it.
 pub fn resolve_for_launch(
     cwd: Option<&Path>,
     llm_api_proxy_url: Option<&str>,
     agent: AgentSoftware,
+    acp_agent_cmd: Option<&str>,
     guest: Option<&guest::GuestNetwork>,
     announce: bool,
 ) -> anyhow::Result<Option<RemoteLlmProxyLaunch>> {
@@ -526,8 +571,8 @@ pub fn resolve_for_launch(
         }
     };
     let section = config.config.llm_proxy();
-    let proxy = match resolve_with(section, llm_api_proxy_url, agent)? {
-        Resolution::Remote(proxy) => Some(proxy),
+    let resolved = match resolve_with(section, llm_api_proxy_url, agent, acp_agent_cmd)? {
+        Resolution::Remote(proxy, bridge) => Some((proxy, bridge)),
         Resolution::Direct(note) => {
             if announce {
                 announce_direct_launch(&note);
@@ -536,7 +581,7 @@ pub fn resolve_for_launch(
         }
         Resolution::NotRemote => None,
     };
-    let Some(proxy) = proxy else {
+    let Some((proxy, bridge)) = resolved else {
         if let Some(source) = unresolved_llm_proxy_source(cwd, Some(&config)) {
             anyhow::bail!(
                 "{source} could not be loaded and may set [llm-proxy]; the launch is refused \
@@ -546,6 +591,7 @@ pub fn resolve_for_launch(
         }
         return Ok(None);
     };
+    refuse_bridge_in_guest(guest.is_some(), bridge.as_ref())?;
     if let Some(network) = guest {
         let url = proxy.url.origin().to_string();
         network.require_reachable(&url)?;
@@ -558,6 +604,8 @@ pub fn resolve_for_launch(
     let unserved = section.map(|section| section.unserved_agents).unwrap_or_default();
     Ok(Some(RemoteLlmProxyLaunch {
         proxy,
+        served_agent: bridge.as_ref().map_or(agent, |bridge| bridge.agent),
+        bridge,
         config: std::sync::Arc::new(config),
         unserved,
         opened: None,
@@ -567,6 +615,26 @@ pub fn resolve_for_launch(
         #[cfg(target_os = "linux")]
         linux_sandbox_route: std::sync::OnceLock::new(),
     }))
+}
+
+/// Decision Q96: a devcontainer or VM guest's executor daemon builds the
+/// agent's launch itself, and its ACP client launch is not given the bridged
+/// agent's placeholders, so the ACP client is refused in a guest before the
+/// guest boots.
+fn refuse_bridge_in_guest(
+    in_guest: bool,
+    bridge: Option<&acp_bridge::AcpBridge>,
+) -> anyhow::Result<()> {
+    match bridge {
+        Some(bridge) if in_guest => anyhow::bail!(
+            "remote LLM proxy mode cannot yet serve the ACP client (bridged to `{}`) in a \
+             devcontainer or VM guest; the launch is refused rather than sent to the provider \
+             directly. Launch `ah {}` in the guest, or run the ACP client on this host",
+            bridge.command,
+            bridge.agent.cli_arg()
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Open the launch's capture session now, before the agent is prepared, so
@@ -588,11 +656,13 @@ pub fn resolve_for_launch(
 /// unchanged; it joins that session.
 pub async fn open_capture_session(
     mut launch: RemoteLlmProxyLaunch,
-    agent: AgentSoftware,
     session_id: Option<&str>,
     account: Option<&str>,
     announce: bool,
 ) -> anyhow::Result<Option<RemoteLlmProxyLaunch>> {
+    // The served agent: for the ACP client, the bridged one (decision Q96),
+    // whose account the proxy host selects and whose traffic it attributes.
+    let agent = launch.served_agent;
     let params = capture_params(
         &launch,
         agent,
@@ -651,36 +721,70 @@ enum Resolution {
     /// Remote mode is on, but `llm-proxy.direct-agents` lists the agent
     /// (decision Q31): it launches directly. The line to print.
     Direct(String),
-    /// Remote mode.
-    Remote(RemoteLlmProxy),
+    /// Remote mode, with the ACP client's bridged agent (decision Q96).
+    Remote(RemoteLlmProxy, Option<acp_bridge::AcpBridge>),
 }
 
 /// [`resolve_for_launch`] over an already-loaded section, for tests.
+///
+/// For the ACP client (decision Q96) the bridged agent is resolved from
+/// `acp_agent_cmd` once remote mode is on: `direct-agents` listing `acp`
+/// or the bridged agent launches it directly; an unresolvable bridge, or
+/// one remote mode does not serve, is refused naming the command and the
+/// served set; otherwise the bridged agent's own refusals apply.
 fn resolve_with(
     section: Option<&ah_config_types::llm_proxy::LlmProxyConfig>,
     llm_api_proxy_url: Option<&str>,
     agent: AgentSoftware,
+    acp_agent_cmd: Option<&str>,
 ) -> anyhow::Result<Resolution> {
     let mode = select_llm_proxy_mode(section, llm_api_proxy_url)
         .context("the [llm-proxy] configuration or --llm-api-proxy-url is invalid")?;
     let LlmProxyMode::Remote(proxy) = mode else {
         return Ok(Resolution::NotRemote);
     };
+    let launches_directly =
+        |agent: AgentSoftware| section.is_some_and(|section| section.launches_directly(agent));
     // Decision Q31: a listed agent is not routed, so none of the refusals of
     // routed launches below applies to it.
-    if section.is_some_and(|section| section.launches_directly(agent)) {
+    if launches_directly(agent) {
         return Ok(Resolution::Direct(direct_agent_note(agent, &proxy)));
     }
-    if let Some(reason) = unsupported_agent_reason(agent) {
+    let bridge = match agent {
+        AgentSoftware::Acp => {
+            let bridge = acp_bridge::resolve(acp_agent_cmd).map_err(|refusal| {
+                anyhow::anyhow!(
+                    "remote LLM proxy mode ([llm-proxy] url {}) cannot launch the ACP client: {}. \
+                     The launch is refused rather than sent to the provider directly; list `acp` \
+                     in llm-proxy.direct-agents to run it with this device's own login.",
+                    proxy.url,
+                    refusal.reason()
+                )
+            })?;
+            // The bridged agent's traffic is that agent's: an operator who
+            // keeps the agent off the proxy keeps its ACP bridge off too.
+            if launches_directly(bridge.agent) {
+                return Ok(Resolution::Direct(format!(
+                    "{} (the ACP client bridges to it with `{}`)",
+                    direct_agent_note(bridge.agent, &proxy),
+                    bridge.command
+                )));
+            }
+            Some(bridge)
+        }
+        _ => None,
+    };
+    let served = bridge.as_ref().map_or(agent, |bridge| bridge.agent);
+    if let Some(reason) = unsupported_agent_reason(served) {
         anyhow::bail!(
             "remote LLM proxy mode ([llm-proxy] url {}) cannot launch `{}`: {reason}. The launch \
              is refused rather than sent to the provider directly; remove [llm-proxy] url from \
              the configuration to run this agent without the proxy.",
             proxy.url,
-            agent.cli_arg()
+            served.cli_arg()
         );
     }
-    Ok(Resolution::Remote(proxy))
+    Ok(Resolution::Remote(proxy, bridge))
 }
 
 /// The agent adapter's view of a remote-mode launch: the placeholder
@@ -922,25 +1026,38 @@ pub(crate) fn plan_credential_shim(
     })
 }
 
-/// [`plan_credential_shim`] for a launch, asking the agent its version only
-/// when the answer can matter; logs the decision.
+/// [`plan_credential_shim`] for a launch, asking `version_source` the agent's
+/// version only when the answer can matter; logs the decision. Without a
+/// version source (an ACP adapter that is not the agent's own CLI, decision
+/// Q96) the version is unknown and no shim runs.
 async fn credential_shim_for_launch(
-    agent: &dyn AgentExecutor,
+    version_source: Option<&dyn AgentExecutor>,
     agent_software: AgentSoftware,
     placement: RelayPlacement,
     login: Option<ShimLogin<'_>>,
 ) -> Option<llm_api_proxy::remote::shim_link::CredentialShimLaunch> {
     let version = if may_run_credential_shim(agent_software, placement, login.as_ref()) {
-        match agent.detect_version().await {
-            Ok(version) => Some(version.version),
-            Err(error) => {
+        match version_source {
+            None => {
                 tracing::info!(
                     agent = agent_software.cli_arg(),
-                    %error,
-                    "the agent's version is unknown, so no credential shim runs beside it"
+                    "the agent runs behind an adapter whose version is not the agent's, so no \
+                     credential shim runs beside it"
                 );
                 None
             }
+            Some(source) => source
+                .detect_version()
+                .await
+                .map_err(|error| {
+                    tracing::info!(
+                        agent = agent_software.cli_arg(),
+                        %error,
+                        "the agent's version is unknown, so no credential shim runs beside it"
+                    );
+                })
+                .ok()
+                .map(|version| version.version),
         }
     } else {
         None
@@ -1078,8 +1195,11 @@ pub async fn prepare_recorded_launch(
     account: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     // The launch the recorder runs makes the same decisions and prints the
-    // Q31 lines, so they are not printed here.
-    let Some(launch) = resolve_for_launch(cwd, llm_api_proxy_url, agent, guest, false)? else {
+    // Q31 lines, so they are not printed here. The recorded launchers are
+    // the direct launchers (`ah <agent>`), none of which is the ACP client,
+    // so no bridged command is resolved here.
+    let Some(launch) = resolve_for_launch(cwd, llm_api_proxy_url, agent, None, guest, false)?
+    else {
         return Ok(None);
     };
     // The session's repository LLM policy goes with the capture session the
@@ -1094,14 +1214,12 @@ pub async fn prepare_recorded_launch(
     )
     .await?;
     let launch = launch.with_session_context(llm_policy, None);
-    let Some(launch) =
-        open_capture_session(launch, agent, Some(session_id), account, false).await?
-    else {
+    let Some(launch) = open_capture_session(launch, Some(session_id), account, false).await? else {
         return Ok(None);
     };
     let prepared = prepare_relay(
         &launch,
-        &capture_params(&launch, agent, session_id, account),
+        &capture_params(&launch, launch.served_agent, session_id, account),
         launch.opened.clone(),
     )
     .await?;
@@ -1133,15 +1251,26 @@ pub async fn prepare_recorded_launch(
 /// `RemoteLlmProxyLaunch::resolve_linux_sandbox_route` says: a proxy on this
 /// host's loopback at the sandbox's gateway, one named by a host name at the
 /// address this host resolves it to (`LinuxSandboxRoute::dial`).
+///
+/// `launched_agent` is the agent `agent` launches. For the ACP client
+/// (decision Q96) the agent the launch is prepared as (its capture session,
+/// placeholders, trust variables and credential shim) is the bridged agent
+/// the launch was resolved with, which runs as the ACP client's child and
+/// inherits the relay's environment; `agent` still builds the ACP client's
+/// own command.
 pub async fn prepare_agent_command(
     launch: &RemoteLlmProxyLaunch,
     agent: &dyn AgentExecutor,
-    agent_software: AgentSoftware,
+    launched_agent: AgentSoftware,
     config: AgentLaunchConfig,
     session_id: Option<&str>,
     account: Option<&str>,
     placement: RelayPlacement,
 ) -> anyhow::Result<tokio::process::Command> {
+    // The served agent (decision Q96): the launched one, or the ACP client's
+    // bridged agent, refused when the launch was resolved for another.
+    let agent_software = launch.served_agent_for(launched_agent)?;
+    let bridge = launch.bridge.as_ref();
     let in_linux_namespace_sandbox = placement == RelayPlacement::LinuxNamespaceSandbox;
     let session_id = session_id
         .map(str::to_string)
@@ -1220,8 +1349,19 @@ pub async fn prepare_agent_command(
         }
         _ => None,
     };
+    // The ACP client (decision Q96) runs the bridged agent with the session
+    // home as its `HOME` (`--session-home`) and otherwise its own
+    // environment, which is the relay's: the bridged agent's configuration
+    // directories are found as they would be in that environment.
+    let bridged_home = bridge.map(|_| config.home_dir.clone());
     let mut prepared = agent.prepare_launch(config).await?;
     ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
+    let bridged_view =
+        bridged_home.as_deref().map(|home| bridged_agent_view(prepared.as_std(), home));
+    // The process whose environment locates the agent's configuration: the
+    // prepared agent, or the ACP client's bridged agent.
+    let agent_process: &std::process::Command =
+        bridged_view.as_ref().unwrap_or_else(|| prepared.as_std());
     // OpenCode reads its placeholder from `OPENCODE_AUTH_CONTENT`, so it
     // needs no session-scoped directory (G5); the other agents read theirs
     // from one.
@@ -1233,7 +1373,7 @@ pub async fn prepare_agent_command(
         ),
         Some(descriptor) => (
             Some(held_placeholder::write_placeholder_home(
-                prepared.as_std(),
+                agent_process,
                 agent_software,
                 descriptor,
                 &out_dir,
@@ -1244,8 +1384,18 @@ pub async fn prepare_agent_command(
         None => (None, Vec::new()),
     };
     // ACS-AREQ1: a shim beside the agent, when its strategy writes its login.
+    // The agent's version selects its strategy. The ACP client's own version
+    // is not the bridged agent's: that is asked of the agent's own CLI when
+    // the bridge runs it directly, and is otherwise unknown (no shim).
+    let bridged_version_source = bridge
+        .and_then(|bridge| bridge.agent_binary.clone())
+        .map(ah_agents::acp::AcpAgent::with_binary);
+    let version_source: Option<&dyn AgentExecutor> = match bridge {
+        Some(_) => bridged_version_source.as_ref().map(|source| source as &dyn AgentExecutor),
+        None => Some(agent),
+    };
     let credential_shim = credential_shim_for_launch(
-        agent,
+        version_source,
         agent_software,
         placement,
         shim_login(
@@ -1260,7 +1410,7 @@ pub async fn prepare_agent_command(
     // (decision Q45): a configuration directory of the session's own.
     let agent_env: Vec<(&'static str, std::ffi::OsString)> =
         if agent_software == AgentSoftware::CursorCli {
-            let dir = cursor_session_config_dir(prepared.as_std(), &out_dir)?;
+            let dir = cursor_session_config_dir(agent_process, &out_dir)?;
             vec![(CURSOR_CONFIG_DIR_ENV, dir.into_os_string())]
         } else {
             Vec::new()
@@ -1289,6 +1439,7 @@ pub async fn prepare_agent_command(
             env: &placeholder_env,
             agent_env: &agent_env,
             credential_shim: credential_shim.as_ref(),
+            bridged: bridge.is_some(),
         },
     )
 }
@@ -1375,6 +1526,26 @@ struct PlaceholderLaunch<'a> {
     /// The credential shim the relay runs beside the agent, if any
     /// ([`plan_credential_shim`]).
     credential_shim: Option<&'a llm_api_proxy::remote::shim_link::CredentialShimLaunch>,
+    /// Whether the prepared command is the ACP client bridging to the agent
+    /// (decision Q96), whose arguments are the client's, not the agent's.
+    bridged: bool,
+}
+
+/// The bridged agent of an ACP client launch (decision Q96) as the
+/// placeholder and configuration helpers must see it: the ACP client's
+/// prepared environment, with the session home `home` as its `HOME`, which
+/// `ah tui acp-client --session-home` gives the agent it spawns. Only its
+/// environment is read; it is never run.
+fn bridged_agent_view(prepared: &std::process::Command, home: &Path) -> std::process::Command {
+    let mut view = std::process::Command::new(prepared.get_program());
+    for (key, value) in prepared.get_envs() {
+        match value {
+            Some(value) => view.env(key, value),
+            None => view.env_remove(key),
+        };
+    }
+    view.env("HOME", home);
+    view
 }
 
 /// The session-scoped hosts ([`ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS`])
@@ -1706,6 +1877,7 @@ fn wrap_in_relay(
         env: placeholder_env,
         agent_env,
         credential_shim,
+        bridged,
     } = placeholder;
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("create the relay's directory {}", out_dir.display()))?;
@@ -1790,7 +1962,9 @@ fn wrap_in_relay(
     args.push("--".into());
     args.push(std_prepared.get_program().to_os_string());
     args.extend(std_prepared.get_args().map(std::ffi::OsStr::to_os_string));
-    if agent == AgentSoftware::Copilot {
+    // Copilot is never an ACP client's bridged agent (decision Q96), whose
+    // arguments would be the client's; the flag is the agent's own.
+    if agent == AgentSoftware::Copilot && !bridged {
         args.push(COPILOT_DISABLE_BUILTIN_MCPS.into());
     }
 
@@ -1959,8 +2133,8 @@ mod tests {
     #[serial_test::parallel(env)]
     fn remote_mode_follows_q5_and_refuses_unsupported_agents() {
         let config = section("https://proxy.example.com:18443");
-        let Resolution::Remote(launch) =
-            resolve_with(Some(&config), None, AgentSoftware::Claude).expect("resolves")
+        let Resolution::Remote(launch, None) =
+            resolve_with(Some(&config), None, AgentSoftware::Claude, None).expect("resolves")
         else {
             panic!("remote mode");
         };
@@ -1969,12 +2143,17 @@ mod tests {
 
         // No section: off; a bare flag: /prepare-session, both handled by the caller.
         assert_eq!(
-            resolve_with(None, None, AgentSoftware::Claude).expect("off"),
+            resolve_with(None, None, AgentSoftware::Claude, None).expect("off"),
             Resolution::NotRemote
         );
         assert_eq!(
-            resolve_with(None, Some("http://127.0.0.1:1"), AgentSoftware::Claude)
-                .expect("prepare-session"),
+            resolve_with(
+                None,
+                Some("http://127.0.0.1:1"),
+                AgentSoftware::Claude,
+                None
+            )
+            .expect("prepare-session"),
             Resolution::NotRemote
         );
         // A non-https flag under a configured section is refused (no fallback).
@@ -1982,7 +2161,8 @@ mod tests {
             resolve_with(
                 Some(&config),
                 Some("http://127.0.0.1:1"),
-                AgentSoftware::Claude
+                AgentSoftware::Claude,
+                None
             )
             .is_err()
         );
@@ -1991,15 +2171,15 @@ mod tests {
         // platform; on macOS the launch then requires the proxy CA's system
         // trust (`require_system_trust`).
         assert!(matches!(
-            resolve_with(Some(&config), None, AgentSoftware::AntiGravity).expect("agy"),
-            Resolution::Remote(_)
+            resolve_with(Some(&config), None, AgentSoftware::AntiGravity, None).expect("agy"),
+            Resolution::Remote(..)
         ));
         for agent in [AgentSoftware::Acp, AgentSoftware::CloudCodex] {
-            assert!(resolve_with(Some(&config), None, agent).is_err());
+            assert!(resolve_with(Some(&config), None, agent, None).is_err());
         }
         // Decision Q47: the Cursor GUI is refused, naming why and what to
         // use instead; the Cursor CLI is served.
-        let gui = resolve_with(Some(&config), None, AgentSoftware::Cursor)
+        let gui = resolve_with(Some(&config), None, AgentSoftware::Cursor, None)
             .expect_err("the Cursor GUI is refused")
             .to_string();
         assert!(
@@ -2007,12 +2187,12 @@ mod tests {
             "{gui}"
         );
         assert!(matches!(
-            resolve_with(Some(&config), None, AgentSoftware::CursorCli).expect("cursor-cli"),
-            Resolution::Remote(_)
+            resolve_with(Some(&config), None, AgentSoftware::CursorCli, None).expect("cursor-cli"),
+            Resolution::Remote(..)
         ));
         // Decision Q56: the Antigravity GUI is refused alike, naming why and
         // what to use instead; agy (the CLI) is served.
-        let gui = resolve_with(Some(&config), None, AgentSoftware::Antigravity)
+        let gui = resolve_with(Some(&config), None, AgentSoftware::Antigravity, None)
             .expect_err("the Antigravity GUI is refused")
             .to_string();
         assert!(
@@ -2023,9 +2203,9 @@ mod tests {
         );
     }
 
-    /// Decision Q31: a listed agent is not routed, so even the agents remote
-    /// mode refuses (the ACP client) launch directly, with the line naming
-    /// the agent, the key and the proxy.
+    /// Decision Q31: a listed agent is not routed, so even the launches remote
+    /// mode refuses (the ACP client without a bridge it serves) launch
+    /// directly, with the line naming the agent, the key and the proxy.
     #[test]
     #[serial_test::parallel(env)]
     fn direct_agents_launch_directly_before_any_remote_refusal() {
@@ -2033,7 +2213,7 @@ mod tests {
         config.direct_agents = vec!["agy".into(), "acp".into()];
         for agent in [AgentSoftware::AntiGravity, AgentSoftware::Acp] {
             let Resolution::Direct(note) =
-                resolve_with(Some(&config), None, agent).expect("not refused")
+                resolve_with(Some(&config), None, agent, None).expect("not refused")
             else {
                 panic!("{agent:?} launches directly");
             };
@@ -2042,11 +2222,181 @@ mod tests {
             assert!(note.contains("https://proxy.example.com:18443"), "{note}");
         }
         assert!(matches!(
-            resolve_with(Some(&config), None, AgentSoftware::Claude).expect("claude"),
-            Resolution::Remote(_)
+            resolve_with(Some(&config), None, AgentSoftware::Claude, None).expect("claude"),
+            Resolution::Remote(..)
         ));
     }
 
+    /// Decision Q96: the ACP client is served as the agent its
+    /// `--acp-agent-cmd` bridges to, in each form that names a served agent.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_acp_client_is_served_as_its_bridged_agent() {
+        let config = section("https://proxy.example.com:18443");
+        for (command, served) in [
+            ("claude-code-acp", AgentSoftware::Claude),
+            ("/opt/agents/bin/claude-agent-acp", AgentSoftware::Claude),
+            (
+                "npx -y @zed-industries/claude-code-acp",
+                AgentSoftware::Claude,
+            ),
+            ("codex-acp", AgentSoftware::Codex),
+            (
+                "bunx @zed-industries/codex-acp@latest",
+                AgentSoftware::Codex,
+            ),
+            ("opencode acp", AgentSoftware::Opencode),
+            ("grok agent stdio", AgentSoftware::Grok),
+        ] {
+            let resolved = resolve_with(Some(&config), None, AgentSoftware::Acp, Some(command))
+                .unwrap_or_else(|error| panic!("{command}: {error:#}"));
+            let Resolution::Remote(proxy, Some(bridge)) = resolved else {
+                panic!("{command}: remote mode with a bridge, got {resolved:?}");
+            };
+            assert_eq!(proxy.url.origin(), "https://proxy.example.com:18443");
+            assert_eq!(bridge.agent, served, "{command}");
+            assert_eq!(bridge.command, command);
+        }
+        // Another agent's launch is not given a bridge, whatever the flag.
+        assert!(matches!(
+            resolve_with(
+                Some(&config),
+                None,
+                AgentSoftware::Claude,
+                Some("codex-acp")
+            )
+            .expect("claude"),
+            Resolution::Remote(_, None)
+        ));
+    }
+
+    /// Decision Q96: an ACP client launch whose bridge names no served agent
+    /// is refused, naming the command, the served set and the way to run it
+    /// without the proxy; an agent remote mode does not serve behind the ACP
+    /// client is refused naming `ah <agent>`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_acp_client_without_a_served_bridge_is_refused() {
+        let config = section("https://proxy.example.com:18443");
+        for command in [
+            None,
+            Some("mock-agent --scenario s.yaml"),
+            Some("ah claude"),
+        ] {
+            let refusal = resolve_with(Some(&config), None, AgentSoftware::Acp, command)
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                refusal.contains("cannot launch the ACP client"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.contains("https://proxy.example.com:18443"),
+                "{refusal}"
+            );
+            assert!(refusal.contains("llm-proxy.direct-agents"), "{refusal}");
+            assert!(
+                refusal.contains("claude-code-acp")
+                    && refusal.contains("codex-acp")
+                    && refusal.contains("opencode acp")
+                    && refusal.contains("grok agent stdio"),
+                "{refusal}"
+            );
+            if let Some(command) = command.filter(|command| !command.starts_with("ah ")) {
+                assert!(refusal.contains(command), "{refusal}");
+            }
+        }
+        for (command, agent) in [
+            ("goose acp", "goose"),
+            ("gemini --experimental-acp", "gemini"),
+            ("copilot --acp", "copilot"),
+        ] {
+            let refusal = resolve_with(Some(&config), None, AgentSoftware::Acp, Some(command))
+                .expect_err(command)
+                .to_string();
+            assert!(
+                refusal.contains(command) && refusal.contains(&format!("`ah {agent}`")),
+                "{refusal}"
+            );
+        }
+    }
+
+    /// Decision Q96 with Q31: `direct-agents` listing the bridged agent keeps
+    /// its ACP bridge off the proxy too; listing `acp` keeps every bridge off,
+    /// resolvable or not.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn direct_agents_apply_to_the_bridged_agent() {
+        let mut config = section("https://proxy.example.com:18443");
+        config.direct_agents = vec!["codex".into()];
+        let Resolution::Direct(note) =
+            resolve_with(Some(&config), None, AgentSoftware::Acp, Some("codex-acp"))
+                .expect("not refused")
+        else {
+            panic!("the bridge to a listed agent launches directly");
+        };
+        assert!(
+            note.contains("codex is listed in llm-proxy.direct-agents")
+                && note.contains("codex-acp"),
+            "{note}"
+        );
+        assert!(matches!(
+            resolve_with(
+                Some(&config),
+                None,
+                AgentSoftware::Acp,
+                Some("claude-code-acp")
+            )
+            .expect("claude bridge"),
+            Resolution::Remote(_, Some(_))
+        ));
+        config.direct_agents = vec!["acp".into()];
+        for command in [Some("codex-acp"), Some("mock-agent"), None] {
+            assert!(matches!(
+                resolve_with(Some(&config), None, AgentSoftware::Acp, command)
+                    .expect("not refused"),
+                Resolution::Direct(_)
+            ));
+        }
+    }
+
+    /// Decision Q96: the ACP client is refused in a devcontainer or VM guest,
+    /// naming the bridge and `ah <agent>`; other guests are left to the guest
+    /// checks.
+    #[test]
+    fn the_acp_client_is_refused_in_a_guest() {
+        let bridge = acp_bridge::resolve(Some("codex-acp")).expect("bridge");
+        let refusal = refuse_bridge_in_guest(true, Some(&bridge)).expect_err("guest").to_string();
+        assert!(
+            refusal.contains("codex-acp") && refusal.contains("`ah codex`"),
+            "{refusal}"
+        );
+        refuse_bridge_in_guest(false, Some(&bridge)).expect("host");
+        refuse_bridge_in_guest(true, None).expect("no bridge");
+    }
+
+    /// Decision Q96: the bridged agent's configuration is located in the
+    /// ACP client's environment with the session home as `HOME`, as
+    /// `ah tui acp-client --session-home` runs it.
+    #[test]
+    fn the_bridged_agent_view_has_the_session_home() {
+        let mut prepared = std::process::Command::new("ah");
+        prepared
+            .env("HOME", "/caller-home")
+            .env("CODEX_HOME", "/session/.codex")
+            .env_remove("XAI_API_KEY");
+        let view = bridged_agent_view(&prepared, Path::new("/session"));
+        let envs: std::collections::BTreeMap<_, _> = view
+            .get_envs()
+            .map(|(key, value)| (key.to_os_string(), value.map(std::ffi::OsStr::to_os_string)))
+            .collect();
+        assert_eq!(envs[std::ffi::OsStr::new("HOME")], Some("/session".into()));
+        assert_eq!(
+            envs[std::ffi::OsStr::new("CODEX_HOME")],
+            Some("/session/.codex".into())
+        );
+        assert_eq!(envs[std::ffi::OsStr::new("XAI_API_KEY")], None);
+    }
     /// RLP-AREQ2 (Q11 as amended): on macOS, agy is launched only when the
     /// system trust settings trust the proxy's CA; otherwise the refusal
     /// names the repair command. Other agents and other platforms are not
