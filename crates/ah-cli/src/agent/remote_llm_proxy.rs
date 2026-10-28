@@ -26,6 +26,10 @@
 //!    the placeholder (Q12), and the device token goes to the relay on a
 //!    named pipe ([`llm_api_proxy::remote::relay::create_credential_fifo`]),
 //!    never in an argument or an environment variable (Q6).
+//!    When the agent's measured switching strategy writes its native login
+//!    (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`), the relay also
+//!    runs the session's credential shim ([`plan_credential_shim`]), with
+//!    its per-session key on the same pipe.
 //! 4. [`prepare_recorded_launch`] runs the same preparation for a recorded
 //!    launch before the recorder starts, so the recording's session metadata
 //!    names the proxy and the capture session (Q15); the inner launch joins
@@ -782,6 +786,186 @@ struct PreparedRelay {
     placeholder: Option<PlaceholderDescriptor>,
 }
 
+/// Where a remote-mode launch runs its relay, and so the credential shim the
+/// relay runs beside the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayPlacement {
+    /// On this host, without a sandbox.
+    Host,
+    /// Inside the Linux namespace sandbox, with the agent: the relay, and the
+    /// shim in it, see the agent's filesystem as the agent does.
+    LinuxNamespaceSandbox,
+    /// Inside another sandbox (macOS Seatbelt, a Windows job object), whose
+    /// placement of the shim is the open Q2 of
+    /// `specs/3rd-Party-Agents/Credential-Switching-Shim.md`: no shim, the
+    /// session's switches are substituted.
+    OtherSandbox,
+}
+
+/// How the agent of a session holds its placeholder login, as the
+/// credential shim would have to rewrite it.
+pub(crate) struct ShimLogin<'a> {
+    /// The login's placeholder descriptor.
+    pub(crate) descriptor: &'a PlaceholderDescriptor,
+    /// How the launch hands the login to the agent.
+    pub(crate) delivery: ah_credentials::switch_strategy::LoginDelivery,
+    /// The agent's configuration root holding the login file, when the
+    /// launch made one.
+    pub(crate) root: Option<(PathBuf, ah_credentials::switch_shim::ConfigRoot)>,
+}
+
+/// The [`ShimLogin`] of `agent`'s launch: Goose reads its ChatGPT login from
+/// the session's `GOOSE_PATH_ROOT`; OpenCode is handed its login in
+/// `OPENCODE_AUTH_CONTENT` (G5), which it prefers to its `auth.json`
+/// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` Q4, measured
+/// 2026-10-27); every other agent has no login the shim can write.
+fn shim_login<'a>(
+    agent: AgentSoftware,
+    descriptor: Option<&'a PlaceholderDescriptor>,
+    placeholder_home: Option<&held_placeholder::PlaceholderHome>,
+    session_home: Option<&Path>,
+) -> Option<ShimLogin<'a>> {
+    use ah_credentials::switch_shim::ConfigRoot;
+    use ah_credentials::switch_strategy::LoginDelivery;
+    let descriptor = descriptor?;
+    Some(match agent {
+        AgentSoftware::Goose => ShimLogin {
+            descriptor,
+            delivery: LoginDelivery::NativeFile,
+            root: placeholder_home.map(|home| (home.dir.clone(), ConfigRoot::GoosePathRoot)),
+        },
+        AgentSoftware::Opencode => ShimLogin {
+            descriptor,
+            delivery: LoginDelivery::Environment,
+            root: session_home.map(|home| (home.to_path_buf(), ConfigRoot::Home)),
+        },
+        _ => ShimLogin {
+            descriptor,
+            delivery: LoginDelivery::NativeFile,
+            root: None,
+        },
+    })
+}
+
+/// Whether `agent` gets a credential shim at all before its version is
+/// known: a strategy that may write its login, a placement the shim can
+/// run in, and a placeholder login. Only then is the agent asked its
+/// version.
+fn may_run_credential_shim(
+    agent: AgentSoftware,
+    placement: RelayPlacement,
+    login: Option<&ShimLogin<'_>>,
+) -> bool {
+    ah_credentials::switch_strategy::StrategyTable::measured().may_write_native_login(agent)
+        && placement != RelayPlacement::OtherSandbox
+        && login.is_some()
+}
+
+/// Decide whether the session runs a credential shim
+/// (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` § Components): only
+/// when the agent's measured strategy at `version`, with the way the launch
+/// delivers its login, writes a native login (M1; M2 once its writer
+/// exists), the shim can write this agent's login, and the relay runs where
+/// the shim may (`placement`). The reason, otherwise; the session's account
+/// switches are then substituted (M6), as without a shim.
+pub(crate) fn plan_credential_shim(
+    agent: AgentSoftware,
+    version: Option<&str>,
+    placement: RelayPlacement,
+    login: Option<ShimLogin<'_>>,
+) -> Result<llm_api_proxy::remote::shim_link::CredentialShimLaunch, &'static str> {
+    use ah_credentials::switch_strategy::{StrategySelection, StrategyTable};
+    let table = StrategyTable::measured();
+    if !table.may_write_native_login(agent) {
+        return Err("strategy_substitution");
+    }
+    if placement == RelayPlacement::OtherSandbox {
+        return Err("sandbox_placement_unsupported");
+    }
+    let login = login.ok_or("no_placeholder_login")?;
+    // The proxy accepts only 1-128 printable characters without whitespace
+    // as the attach request's version (`ShimAttachRequest::parse`) and
+    // refuses any other for good; a version it would refuse runs no shim
+    // rather than one whose link can never attach.
+    let version = version.map(str::trim).filter(|version| {
+        !version.is_empty()
+            && version.len() <= 128
+            && version.bytes().all(|byte| byte.is_ascii_graphic())
+    });
+    let version = version.ok_or("unknown_version")?;
+    let strategy = table.lookup_for_delivery(agent, Some(version), login.delivery);
+    if !strategy.writes_native_login() {
+        return Err(match strategy.selection {
+            StrategySelection::Measured => "strategy_substitution",
+            other => other.as_str(),
+        });
+    }
+    let (root, layout) = login.root.ok_or("no_configuration_root")?;
+    // The shim writes only the logins whose native-file switch was measured
+    // (OpenCode's and Goose's ChatGPT logins); Claude Code's M2 writer does
+    // not exist yet.
+    if ah_credentials::switch_shim::placeholder_switch_files(
+        agent,
+        layout,
+        login.descriptor,
+        chrono::Utc::now(),
+    )
+    .is_none()
+    {
+        return Err("no_native_login_writer");
+    }
+    Ok(llm_api_proxy::remote::shim_link::CredentialShimLaunch {
+        agent,
+        version: version.to_string(),
+        root,
+        layout,
+    })
+}
+
+/// [`plan_credential_shim`] for a launch, asking the agent its version only
+/// when the answer can matter; logs the decision.
+async fn credential_shim_for_launch(
+    agent: &dyn AgentExecutor,
+    agent_software: AgentSoftware,
+    placement: RelayPlacement,
+    login: Option<ShimLogin<'_>>,
+) -> Option<llm_api_proxy::remote::shim_link::CredentialShimLaunch> {
+    let version = if may_run_credential_shim(agent_software, placement, login.as_ref()) {
+        match agent.detect_version().await {
+            Ok(version) => Some(version.version),
+            Err(error) => {
+                tracing::info!(
+                    agent = agent_software.cli_arg(),
+                    %error,
+                    "the agent's version is unknown, so no credential shim runs beside it"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    match plan_credential_shim(agent_software, version.as_deref(), placement, login) {
+        Ok(launch) => {
+            tracing::info!(
+                agent = agent_software.cli_arg(),
+                version = %launch.version,
+                "the session's account switches reach the agent through its own login: a \
+                 credential shim runs beside it"
+            );
+            Some(launch)
+        }
+        Err(reason) => {
+            tracing::info!(
+                agent = agent_software.cli_arg(),
+                reason,
+                "no credential shim runs beside the agent; its account switches are substituted"
+            );
+            None
+        }
+    }
+}
+
 /// Obtain the verified CA, the device token and a capture session for
 /// `launch` — or join `joined`, a capture session the recorded launcher
 /// opened for the same proxy.
@@ -944,8 +1128,8 @@ pub async fn prepare_recorded_launch(
 /// launchers make visible to the relay; the credential FIFO lives there until
 /// the relay drains and unlinks it.
 ///
-/// `in_linux_namespace_sandbox` says the relay will run inside the Linux
-/// namespace sandbox with the agent; the relay then dials the proxy where
+/// `placement` says where the relay runs. Inside the Linux namespace sandbox
+/// with the agent, the relay dials the proxy where
 /// `RemoteLlmProxyLaunch::resolve_linux_sandbox_route` says: a proxy on this
 /// host's loopback at the sandbox's gateway, one named by a host name at the
 /// address this host resolves it to (`LinuxSandboxRoute::dial`).
@@ -956,8 +1140,9 @@ pub async fn prepare_agent_command(
     config: AgentLaunchConfig,
     session_id: Option<&str>,
     account: Option<&str>,
-    in_linux_namespace_sandbox: bool,
+    placement: RelayPlacement,
 ) -> anyhow::Result<tokio::process::Command> {
+    let in_linux_namespace_sandbox = placement == RelayPlacement::LinuxNamespaceSandbox;
     let session_id = session_id
         .map(str::to_string)
         .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
@@ -1008,6 +1193,8 @@ pub async fn prepare_agent_command(
     };
     let mut config = descriptor_config(agent_software, config, relay.placeholder.as_ref());
     let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
+    // The session home, for an agent whose login lives in it.
+    let session_home = config.uses_isolated_home().then(|| config.home_dir.clone());
     // Claude Code's placeholder lives in a directory of its own (its
     // secure-storage directory), which needs nothing from the prepared
     // command but the session `HOME`: it is written before the launch is
@@ -1056,6 +1243,19 @@ pub async fn prepare_agent_command(
         ),
         None => (None, Vec::new()),
     };
+    // ACS-AREQ1: a shim beside the agent, when its strategy writes its login.
+    let credential_shim = credential_shim_for_launch(
+        agent,
+        agent_software,
+        placement,
+        shim_login(
+            agent_software,
+            login_placeholder,
+            placeholder_home.as_ref(),
+            session_home.as_deref(),
+        ),
+    )
+    .await;
     // cursor-agent runs its agent turn over HTTP/1.1 through the proxy
     // (decision Q45): a configuration directory of the session's own.
     let agent_env: Vec<(&'static str, std::ffi::OsString)> =
@@ -1088,6 +1288,7 @@ pub async fn prepare_agent_command(
             home: placeholder_home.as_ref(),
             env: &placeholder_env,
             agent_env: &agent_env,
+            credential_shim: credential_shim.as_ref(),
         },
     )
 }
@@ -1171,6 +1372,9 @@ struct PlaceholderLaunch<'a> {
     /// Variables the agent needs in remote mode whatever its account
     /// (cursor-agent's session-scoped configuration directory, Q45).
     agent_env: &'a [(&'static str, std::ffi::OsString)],
+    /// The credential shim the relay runs beside the agent, if any
+    /// ([`plan_credential_shim`]).
+    credential_shim: Option<&'a llm_api_proxy::remote::shim_link::CredentialShimLaunch>,
 }
 
 /// The session-scoped hosts ([`ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS`])
@@ -1501,6 +1705,7 @@ fn wrap_in_relay(
         home: placeholder_home,
         env: placeholder_env,
         agent_env,
+        credential_shim,
     } = placeholder;
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("create the relay's directory {}", out_dir.display()))?;
@@ -1509,11 +1714,17 @@ fn wrap_in_relay(
     let ca_copy = out_dir.join("verified-proxy-ca.pem");
     std::fs::copy(&relay.ca_path, &ca_copy)
         .with_context(|| format!("copy the verified proxy CA to {}", ca_copy.display()))?;
+    // The shim's per-session key goes to the relay on the same pipe as the
+    // device token, never to the agent's environment; the relay hands it to
+    // the shim and, on its authenticated link, to the proxy.
     #[cfg(unix)]
-    let fifo = llm_api_proxy::remote::relay::create_credential_fifo(
+    let shim_key = credential_shim.map(|_| ah_credentials::switch_shim::ShimKey::generate());
+    #[cfg(unix)]
+    let fifo = llm_api_proxy::remote::relay::create_credential_fifo_with_shim_key(
         out_dir,
         &relay.capture_session_id,
         relay.token.expose(),
+        shim_key.as_ref(),
     )
     .context("hand the device token to the relay")?;
     #[cfg(not(unix))]
@@ -1551,6 +1762,16 @@ fn wrap_in_relay(
     for host in session_scoped_hosts(relay.placeholder.as_ref()) {
         args.push("--remote-proxy-session-host".into());
         args.push(host.into());
+    }
+    if let Some(shim) = credential_shim {
+        args.push("--remote-proxy-credential-shim-root".into());
+        args.push(shim.root.clone().into());
+        args.push("--remote-proxy-credential-shim-layout".into());
+        args.push(llm_api_proxy::remote::shim_link::layout_arg(shim.layout).into());
+        args.push("--remote-proxy-credential-shim-agent".into());
+        args.push(shim.agent.cli_arg().into());
+        args.push("--remote-proxy-credential-shim-version".into());
+        args.push(shim.version.clone().into());
     }
     // The same per-agent trust variables as the local launch.
     let trust = llm_api_proxy::trust_env::TrustEnvFlags::for_agent(agent);
@@ -2492,5 +2713,250 @@ mod tests {
             serde_json::json!({"ah_session_id": "s", "agent": "claude"}),
             "nothing restricting or named is sent"
         );
+    }
+
+    /// ACS-AREQ1 phase 2: which remote-mode launches run a credential shim
+    /// beside the agent, and why the others substitute.
+    mod credential_shim {
+        use super::*;
+        use ah_credentials::switch_shim::ConfigRoot;
+        use ah_credentials::switch_strategy::LoginDelivery;
+
+        fn chatgpt() -> PlaceholderDescriptor {
+            PlaceholderDescriptor::CodexChatgpt {
+                account_id: Some("acct-test".to_string()),
+                plan_type: None,
+            }
+        }
+
+        fn login(
+            descriptor: &PlaceholderDescriptor,
+            delivery: LoginDelivery,
+            layout: ConfigRoot,
+        ) -> ShimLogin<'_> {
+            ShimLogin {
+                descriptor,
+                delivery,
+                root: Some((PathBuf::from("/session/root"), layout)),
+            }
+        }
+
+        /// Goose on a held ChatGPT login is M1: unsandboxed and in the
+        /// Linux namespace sandbox (where the relay, and the shim in it,
+        /// share the agent's view of its files) the shim runs, rooted at
+        /// the session's `GOOSE_PATH_ROOT`.
+        #[test]
+        fn goose_on_a_chatgpt_login_runs_a_shim_where_its_relay_runs() {
+            let descriptor = chatgpt();
+            for placement in [RelayPlacement::Host, RelayPlacement::LinuxNamespaceSandbox] {
+                let launch = plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    placement,
+                    Some(login(
+                        &descriptor,
+                        LoginDelivery::NativeFile,
+                        ConfigRoot::GoosePathRoot,
+                    )),
+                )
+                .expect("a shim runs");
+                assert_eq!(launch.agent, AgentSoftware::Goose);
+                assert_eq!(launch.version, "1.50.1");
+                assert_eq!(launch.root, PathBuf::from("/session/root"));
+                assert_eq!(launch.layout, ConfigRoot::GoosePathRoot);
+            }
+        }
+
+        /// Q2 of the shim spec: a sandbox whose shim placement is not
+        /// settled (macOS Seatbelt, a Windows job object) runs no shim, and
+        /// the session is substituted, before the agent is even asked its
+        /// version.
+        #[test]
+        fn another_sandbox_falls_back_to_substitution() {
+            let descriptor = chatgpt();
+            let goose = login(
+                &descriptor,
+                LoginDelivery::NativeFile,
+                ConfigRoot::GoosePathRoot,
+            );
+            assert!(!may_run_credential_shim(
+                AgentSoftware::Goose,
+                RelayPlacement::OtherSandbox,
+                Some(&goose),
+            ));
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    RelayPlacement::OtherSandbox,
+                    Some(goose),
+                )
+                .unwrap_err(),
+                "sandbox_placement_unsupported"
+            );
+        }
+
+        /// Q4, measured 2026-10-27: a remote-mode OpenCode launch hands the
+        /// login in `OPENCODE_AUTH_CONTENT`, which OpenCode 1.19.0 prefers
+        /// to a rewritten `auth.json`, so it runs no shim (M6) and no `503`
+        /// is spent on a switch it would not see.
+        #[test]
+        fn opencode_with_its_login_in_the_environment_is_substituted() {
+            let descriptor = chatgpt();
+            let delivered = shim_login(
+                AgentSoftware::Opencode,
+                Some(&descriptor),
+                None,
+                Some(Path::new("/session/home")),
+            )
+            .expect("a login");
+            assert_eq!(delivered.delivery, LoginDelivery::Environment);
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Opencode,
+                    Some("1.19.0"),
+                    RelayPlacement::Host,
+                    Some(delivered),
+                )
+                .unwrap_err(),
+                "login_in_environment"
+            );
+        }
+
+        #[test]
+        fn agents_and_versions_without_a_native_login_plan_are_substituted() {
+            let descriptor = chatgpt();
+            let file = || login(&descriptor, LoginDelivery::NativeFile, ConfigRoot::Home);
+            // Measured M6, or M1' awaiting decision Q1 without an M2 turn.
+            for (agent, version) in [
+                (AgentSoftware::Codex, "0.162.1"),
+                (AgentSoftware::Grok, "1.0.52"),
+                (AgentSoftware::Gemini, "0.64.0"),
+            ] {
+                assert_eq!(
+                    plan_credential_shim(agent, Some(version), RelayPlacement::Host, Some(file()))
+                        .unwrap_err(),
+                    "strategy_substitution",
+                    "{agent:?}"
+                );
+            }
+            // An unmeasured or unknown Goose version.
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.99.0"),
+                    RelayPlacement::Host,
+                    Some(file()),
+                )
+                .unwrap_err(),
+                "unmeasured_version"
+            );
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    None,
+                    RelayPlacement::Host,
+                    Some(file())
+                )
+                .unwrap_err(),
+                "unknown_version"
+            );
+            // A version the proxy's attach request would refuse for good
+            // (whitespace inside, or too long) runs no shim either.
+            let long = "1".repeat(129);
+            for version in ["1.50.1 (build 7)", "1.50.1\tx", long.as_str()] {
+                assert_eq!(
+                    plan_credential_shim(
+                        AgentSoftware::Goose,
+                        Some(version),
+                        RelayPlacement::Host,
+                        Some(file()),
+                    )
+                    .unwrap_err(),
+                    "unknown_version",
+                    "{version:?}"
+                );
+            }
+            // No placeholder login (an API key account): nothing to write.
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    RelayPlacement::Host,
+                    None,
+                )
+                .unwrap_err(),
+                "no_placeholder_login"
+            );
+            // Goose on a held SuperGrok login: no measured native-file switch.
+            let grok = PlaceholderDescriptor::GrokOidc {
+                issuer: "https://auth.x.ai".to_string(),
+                client_id: "client".to_string(),
+            };
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    RelayPlacement::Host,
+                    Some(login(
+                        &grok,
+                        LoginDelivery::NativeFile,
+                        ConfigRoot::GoosePathRoot
+                    )),
+                )
+                .unwrap_err(),
+                "no_native_login_writer"
+            );
+            // Claude Code's M2 writer is deferred: no shim.
+            let claude = PlaceholderDescriptor::ClaudeAiOauth {
+                scopes: Vec::new(),
+                subscription_type: None,
+                rate_limit_tier: None,
+            };
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Claude,
+                    Some("2.1.300"),
+                    RelayPlacement::Host,
+                    Some(login(&claude, LoginDelivery::NativeFile, ConfigRoot::Home)),
+                )
+                .unwrap_err(),
+                "no_native_login_writer"
+            );
+        }
+
+        /// Goose's login lives in the session `GOOSE_PATH_ROOT` the launch
+        /// wrote; without one there is no root to write.
+        #[test]
+        fn goose_is_rooted_at_its_session_path_root() {
+            let descriptor = chatgpt();
+            let home = held_placeholder::PlaceholderHome {
+                dir: PathBuf::from("/session/goose-root"),
+                vars: Vec::new(),
+            };
+            let goose = shim_login(AgentSoftware::Goose, Some(&descriptor), Some(&home), None)
+                .expect("a login");
+            assert_eq!(goose.delivery, LoginDelivery::NativeFile);
+            assert_eq!(
+                goose.root,
+                Some((
+                    PathBuf::from("/session/goose-root"),
+                    ConfigRoot::GoosePathRoot
+                ))
+            );
+            let rootless =
+                shim_login(AgentSoftware::Goose, Some(&descriptor), None, None).expect("a login");
+            assert_eq!(
+                plan_credential_shim(
+                    AgentSoftware::Goose,
+                    Some("1.50.1"),
+                    RelayPlacement::Host,
+                    Some(rootless),
+                )
+                .unwrap_err(),
+                "no_configuration_root"
+            );
+            assert!(shim_login(AgentSoftware::Goose, None, Some(&home), None).is_none());
+        }
     }
 }

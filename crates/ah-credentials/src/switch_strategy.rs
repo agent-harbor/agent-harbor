@@ -3,9 +3,9 @@
 
 //! How a running agent session is moved to another account, per agent and
 //! version: the measured strategy table of
-//! `specs/3rd-Party-Agents/Credential-Switching.md` Â§ Selected strategy
+//! `specs/3rd-Party-Agents/Credential-Switching.md` § Selected strategy
 //! (ACS-AREQ1), and the plan the switch coordinator follows for it
-//! (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` Â§ Sequence).
+//! (`specs/3rd-Party-Agents/Credential-Switching-Shim.md` § Sequence).
 //!
 //! The table is data: `agent-credential-switching/strategy.toml`, embedded
 //! here and checked against the measurement records by
@@ -14,7 +14,7 @@
 //! measurements select; [`StrategyTable::lookup`] turns it into what Agent
 //! Harbor does, which differs from the row in two ways:
 //!
-//! - **M1â² is not used.** Answering the pending request with a `401` after
+//! - **M1′ is not used.** Answering the pending request with a `401` after
 //!   rewriting the login (Claude Code, grok) is the operator's open decision
 //!   (Credential-Switching.md Q1). Until it is decided the selection falls to
 //!   the next decision rule: M2 with substitution for the pending request
@@ -24,6 +24,17 @@
 //! - **An unmeasured agent or version is substituted (M6)**, as a session
 //!   without a shim is today: nothing is known about how it re-reads its
 //!   login, and substitution keeps every request served.
+//!
+//! The rows were measured with the agent reading its login from its native
+//! file. A launch that hands the agent its login some other way changes
+//! what a rewritten file does, so the launch looks its plan up with how it
+//! delivers the login ([`StrategyTable::lookup_for_delivery`],
+//! [`LoginDelivery`]): a login in the environment (OpenCode's
+//! `OPENCODE_AUTH_CONTENT`, which a remote-mode launch uses) outranks the
+//! file, measured for OpenCode 1.19.0 on 2026-10-27
+//! (`specs/3rd-Party-Agents/Credential-Switching-Measurement.md` § Login
+//! delivered in the environment), so such a launch is substituted and no
+//! retryable answer is spent on a switch the agent cannot see.
 
 use std::cmp::Ordering;
 use std::sync::OnceLock;
@@ -38,12 +49,12 @@ const STRATEGY_TOML: &str = include_str!("../../../agent-credential-switching/st
 /// The schema the table declares.
 pub const STRATEGY_SCHEMA: &str = "ah-agent-credential-switching-strategy/v1";
 
-/// Whether the operator approved M1â² (Credential-Switching.md Q1). Not
-/// approved: no code path sends the `401` of M1â², and this constant only
+/// Whether the operator approved M1′ (Credential-Switching.md Q1). Not
+/// approved: no code path sends the `401` of M1′, and this constant only
 /// records why a row that selects it is planned differently.
 pub const M1_PRIME_APPROVED: bool = false;
 
-/// A method of Credential-Switching.md Â§ Methods, as a row names it.
+/// A method of Credential-Switching.md § Methods, as a row names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SwitchMethod {
     /// Rewrite the native login, answer the pending request with a retryable
@@ -237,9 +248,25 @@ pub fn probe_agent_name(agent: AgentSoftware) -> Option<&'static str> {
     })
 }
 
+/// How a launch hands the agent its login, which decides whether a
+/// rewritten native login file can reach the agent at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginDelivery {
+    /// The agent reads its login from its native login file: the delivery
+    /// every row of the table was measured with.
+    NativeFile,
+    /// The agent is handed its login in its environment (OpenCode's
+    /// `OPENCODE_AUTH_CONTENT`), which it reads in place of the file for the
+    /// whole session: a rewritten file is not read. Measured for OpenCode
+    /// 1.19.0 (2026-10-27: four retries after the rewrite, all on the login
+    /// of the environment); assumed for every other agent and version, since
+    /// no record measures otherwise.
+    Environment,
+}
+
 /// What the coordinator does with the request that met the switch.
 ///
-/// There is deliberately no variant for M1â² (a `401` to the agent): see the
+/// There is deliberately no variant for M1′ (a `401` to the agent): see the
 /// module documentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PendingTurnPlan {
@@ -263,7 +290,7 @@ pub enum PendingTurnPlan {
 pub enum StrategySelection {
     /// The row's measured selection is used as it is.
     Measured,
-    /// The row selects M1â², which awaits the operator's decision Q1; the
+    /// The row selects M1′, which awaits the operator's decision Q1; the
     /// next decision rule's method is used instead.
     AwaitingM1PrimeDecision,
     /// The agent is measured, but no row covers this version (or the version
@@ -271,6 +298,10 @@ pub enum StrategySelection {
     UnmeasuredVersion,
     /// The agent is not measured: substitution.
     UnmeasuredAgent,
+    /// The launch hands the agent its login in its environment
+    /// ([`LoginDelivery::Environment`]), which the agent prefers to a
+    /// rewritten login file: substitution.
+    LoginInEnvironment,
 }
 
 impl StrategySelection {
@@ -281,6 +312,7 @@ impl StrategySelection {
             Self::AwaitingM1PrimeDecision => "m1_prime_awaiting_decision",
             Self::UnmeasuredVersion => "unmeasured_version",
             Self::UnmeasuredAgent => "unmeasured_agent",
+            Self::LoginInEnvironment => "login_in_environment",
         }
     }
 }
@@ -296,6 +328,14 @@ pub struct SelectedStrategy {
     pub pending_turn: PendingTurnPlan,
     /// The method the session's next turn is switched by.
     pub next_turn: SwitchMethod,
+}
+
+impl SelectedStrategy {
+    /// Whether the plan has the shim write the new account's native login
+    /// (M1 or M2): only then does a session need a shim beside its agent.
+    pub fn writes_native_login(&self) -> bool {
+        self.pending_turn != PendingTurnPlan::Substitute
+    }
 }
 
 /// The parsed table.
@@ -386,8 +426,45 @@ impl StrategyTable {
         &self.rows
     }
 
+    /// Whether some measured version of `agent` is switched by writing its
+    /// native login (M1 or M2): a launch asks the agent its version only
+    /// then.
+    pub fn may_write_native_login(&self, agent: AgentSoftware) -> bool {
+        let Some(name) = probe_agent_name(agent) else {
+            return false;
+        };
+        self.rows
+            .iter()
+            .filter(|row| row.agent == name)
+            .any(|row| plan_for_row(row).writes_native_login())
+    }
+
+    /// [`StrategyTable::lookup`] for a launch that hands the agent its login
+    /// by `delivery`. Every row was measured with the native file; a login
+    /// in the environment outranks a rewritten file
+    /// ([`LoginDelivery::Environment`]), so a plan that writes the file is
+    /// substituted instead ([`StrategySelection::LoginInEnvironment`]).
+    pub fn lookup_for_delivery(
+        &self,
+        agent: AgentSoftware,
+        version: Option<&str>,
+        delivery: LoginDelivery,
+    ) -> SelectedStrategy {
+        let selected = self.lookup(agent, version);
+        if delivery == LoginDelivery::Environment && selected.writes_native_login() {
+            return SelectedStrategy {
+                selection: StrategySelection::LoginInEnvironment,
+                pending_turn: PendingTurnPlan::Substitute,
+                next_turn: SwitchMethod::Substitution,
+                ..selected
+            };
+        }
+        selected
+    }
+
     /// The strategy for `agent` at `version` (the version the running agent
-    /// reports; `None` when the launch does not know it).
+    /// reports; `None` when the launch does not know it), for an agent that
+    /// reads its login from its native file.
     pub fn lookup(&self, agent: AgentSoftware, version: Option<&str>) -> SelectedStrategy {
         let substitute = |selection| SelectedStrategy {
             row: None,
@@ -412,7 +489,7 @@ impl StrategyTable {
     }
 }
 
-/// The plan for a measured row, applying decision Q1's absence to M1â².
+/// The plan for a measured row, applying decision Q1's absence to M1′.
 fn plan_for_row(row: &StrategyRow) -> SelectedStrategy {
     let planned = |selection, pending_turn, next_turn| SelectedStrategy {
         row: Some(row.clone()),
@@ -438,7 +515,7 @@ fn plan_for_row(row: &StrategyRow) -> SelectedStrategy {
             PendingTurnPlan::Substitute,
             SwitchMethod::Substitution,
         ),
-        // Decision rule 2 selected M1â², whose use awaits the operator
+        // Decision rule 2 selected M1′, whose use awaits the operator
         // (Credential-Switching.md Q1). Rule 3 applies where the next turn
         // adopts a rewritten login (M2, the pending request substituted);
         // rule 4 (M6) otherwise. `M1_PRIME_APPROVED` is false, and even an
@@ -557,7 +634,7 @@ mod tests {
         }
     }
 
-    /// Claude Code and grok are measured as M1â²; with decision Q1 open they
+    /// Claude Code and grok are measured as M1′; with decision Q1 open they
     /// get the next rule's method and never a plan that sends a `401`.
     #[test]
     fn claude_code_and_grok_never_get_m1_prime() {
@@ -579,7 +656,7 @@ mod tests {
 
         // Whatever version (measured or not), the plan is never a 401: a
         // retryable plan's status is never 401 for these agents, and the
-        // next turn is never M1â².
+        // next turn is never M1′.
         for agent in [AgentSoftware::Claude, AgentSoftware::Grok] {
             for version in [
                 None,
@@ -640,6 +717,81 @@ mod tests {
                 "{agent:?}"
             );
             assert_eq!(selected.pending_turn, PendingTurnPlan::Substitute);
+        }
+    }
+
+    /// Q4 of Credential-Switching-Shim.md, measured 2026-10-27: OpenCode
+    /// 1.19.0 handed its login in `OPENCODE_AUTH_CONTENT` keeps it through
+    /// every retry after `auth.json` is rewritten, so a remote-mode OpenCode
+    /// launch (which hands it that way) is substituted, and no `503` is
+    /// spent on a switch it cannot see. The native-file delivery keeps M1,
+    /// and a plan that writes nothing is unchanged by the delivery.
+    #[test]
+    fn a_login_in_the_environment_is_substituted() {
+        let env = table().lookup_for_delivery(
+            AgentSoftware::Opencode,
+            Some("1.19.0"),
+            LoginDelivery::Environment,
+        );
+        assert_eq!(env.selection, StrategySelection::LoginInEnvironment);
+        assert_eq!(env.pending_turn, PendingTurnPlan::Substitute);
+        assert_eq!(env.next_turn, SwitchMethod::Substitution);
+        assert!(!env.writes_native_login());
+        assert_eq!(env.selection.as_str(), "login_in_environment");
+        assert_eq!(
+            env.row.as_ref().map(|row| row.agent.as_str()),
+            Some("opencode"),
+            "the measured row is still named"
+        );
+        let file = table().lookup_for_delivery(
+            AgentSoftware::Opencode,
+            Some("1.19.0"),
+            LoginDelivery::NativeFile,
+        );
+        assert_eq!(
+            file,
+            table().lookup(AgentSoftware::Opencode, Some("1.19.0"))
+        );
+        assert_eq!(
+            file.pending_turn,
+            PendingTurnPlan::NativeFileRetryable { status: 503 }
+        );
+        assert!(file.writes_native_login());
+        // Goose reads its login from its file: M1 either way it is asked.
+        let goose = table().lookup_for_delivery(
+            AgentSoftware::Goose,
+            Some("1.50.1"),
+            LoginDelivery::NativeFile,
+        );
+        assert_eq!(
+            goose.pending_turn,
+            PendingTurnPlan::NativeFileRetryable { status: 503 }
+        );
+        // A substituted plan stays as it was.
+        for delivery in [LoginDelivery::NativeFile, LoginDelivery::Environment] {
+            let codex =
+                table().lookup_for_delivery(AgentSoftware::Codex, Some("0.162.1"), delivery);
+            assert_eq!(codex.selection, StrategySelection::Measured);
+            assert_eq!(codex.pending_turn, PendingTurnPlan::Substitute);
+        }
+    }
+
+    #[test]
+    fn only_agents_with_a_native_login_plan_are_asked_their_version() {
+        assert!(table().may_write_native_login(AgentSoftware::Opencode));
+        assert!(table().may_write_native_login(AgentSoftware::Goose));
+        // M2 (substitution until its writer exists, but a native-login plan).
+        assert!(table().may_write_native_login(AgentSoftware::Claude));
+        for agent in [
+            AgentSoftware::Grok,
+            AgentSoftware::Codex,
+            AgentSoftware::Gemini,
+            AgentSoftware::AntiGravity,
+            AgentSoftware::CursorCli,
+            AgentSoftware::Amp,
+            AgentSoftware::Qwen,
+        ] {
+            assert!(!table().may_write_native_login(agent), "{agent:?}");
         }
     }
 

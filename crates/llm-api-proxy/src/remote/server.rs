@@ -33,6 +33,10 @@
 //!    table is refused with `403`; a path without the prefix is `404`.
 //! 7. `POST /.well-known/agent-harbor/capture-sessions` (authenticated, no
 //!    upstream) issues a capture session ([`super::capture`]).
+//! 8. `POST /.well-known/agent-harbor/credential-shim` (authenticated, bound
+//!    to the capture session it names, no upstream) upgrades the connection
+//!    to the session's credential shim channel ([`super::shim_link`]),
+//!    attached to the session's switch coordinator until it closes.
 //!
 //! # Credential injection
 //!
@@ -859,6 +863,8 @@ async fn handle_connection(
     let request = request_read_step(&mut tls, read).await?;
     if request.target == WELL_KNOWN_CAPTURE_SESSIONS {
         serve_capture_session_request(&shared, &generation, tls, &request, &device).await
+    } else if request.target == super::shim_link::CREDENTIAL_SHIM_PATH {
+        serve_credential_shim(&shared, tls, &request, &device).await
     } else if request.method.eq_ignore_ascii_case("CONNECT") {
         serve_connect(&shared, &generation, tls, &request, &device).await
     } else {
@@ -1222,6 +1228,204 @@ where
         &body,
     )
     .await
+}
+
+/// How often an attached shim link checks that its capture session is still
+/// open (a revoked device token closes it).
+const SHIM_LINK_SESSION_CHECK: Duration = Duration::from_secs(5);
+
+/// A refusal of a shim link, with its code.
+fn shim_refusal(status: u16, reason: &'static str, code: &'static str, message: &str) -> Refusal {
+    Refusal {
+        status,
+        reason,
+        code,
+        message: message.to_string(),
+        retry_after_secs: None,
+    }
+}
+
+/// Answer `POST /.well-known/agent-harbor/credential-shim`
+/// ([`super::shim_link`]): check the request, answer `101`, attach the
+/// connection to the session's switch coordinator as its shim channel, and
+/// detach it when the connection ends or the session is closed.
+///
+/// Refused, with nothing attached: another method (`405`), no `Upgrade` to
+/// the shim protocol or a malformed body (`400`), a capture session not
+/// issued to this device and token (`403`, as every proxied request), an
+/// agent that is not the session's (`400`), and an agent version whose
+/// strategy writes no native login (`409`: the shim would only be asked to
+/// do nothing, and the device should not have started one).
+async fn serve_credential_shim<S>(
+    shared: &Shared,
+    mut stream: S,
+    request: &RawHttpRequest,
+    device: &AuthenticatedDevice,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin,
+{
+    use super::shim_link::{CREDENTIAL_SHIM_PROTOCOL, ShimAttachRequest};
+    use ah_credentials::switch_shim::{LineShimChannel, SharedShimChannel, ShimEndpoint};
+    use ah_credentials::switch_strategy::StrategyTable;
+
+    if !request.method.eq_ignore_ascii_case("POST") {
+        return respond(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            &[("allow", "POST")],
+            b"a credential shim link is opened with POST",
+        )
+        .await;
+    }
+    let header = |name: &str| {
+        request
+            .headers
+            .iter()
+            .find(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.trim())
+    };
+    if !header("upgrade").is_some_and(|value| value.eq_ignore_ascii_case(CREDENTIAL_SHIM_PROTOCOL))
+    {
+        return shim_refusal(
+            400,
+            "Bad Request",
+            "remote_proxy_shim_upgrade_required",
+            &format!("a credential shim link upgrades to {CREDENTIAL_SHIM_PROTOCOL}"),
+        )
+        .send(&mut stream)
+        .await;
+    }
+    let session = match bound_session(shared, device) {
+        Ok(session) => session,
+        Err(refusal) => return refusal.send(&mut stream).await,
+    };
+    let attach = match ShimAttachRequest::parse(&request.body) {
+        Ok(attach) => attach,
+        Err(message) => {
+            return shim_refusal(400, "Bad Request", "remote_proxy_shim_bad_request", message)
+                .send(&mut stream)
+                .await;
+        }
+    };
+    let agent = ah_domain_types::AgentSoftware::from_str(&attach.agent).ok();
+    if agent != Some(session.agent()) {
+        tracing::warn!(
+            device_id = %device.identity.device_id,
+            capture_session_id = %session.id(),
+            "refused a credential shim link for another agent than the session's"
+        );
+        return shim_refusal(
+            400,
+            "Bad Request",
+            "remote_proxy_shim_agent_mismatch",
+            "the credential shim runs beside another agent than the capture session's",
+        )
+        .send(&mut stream)
+        .await;
+    }
+    let agent = session.agent();
+    let strategy = StrategyTable::measured().lookup(agent, Some(&attach.version));
+    if !strategy.writes_native_login() {
+        return shim_refusal(
+            409,
+            "Conflict",
+            "remote_proxy_shim_not_needed",
+            &format!(
+                "{} {} is switched by substitution ({}); it needs no credential shim",
+                agent.cli_arg(),
+                attach.version,
+                strategy.selection.as_str()
+            ),
+        )
+        .send(&mut stream)
+        .await;
+    }
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: \
+                 {CREDENTIAL_SHIM_PROTOCOL}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .context("write the shim link's 101")?;
+    stream.flush().await.context("flush the shim link's 101")?;
+
+    // The channel the coordinator orders through is one end of an
+    // in-memory pipe; this task carries the pipe's bytes over the
+    // connection, so the connection's end is seen even while no order is
+    // pending.
+    let (proxy_end, mut link_end) =
+        tokio::io::duplex(super::shim_link::MAX_ATTACH_REQUEST_BYTES * 64);
+    let (reader, writer) = tokio::io::split(proxy_end);
+    let endpoint = ShimEndpoint {
+        session: session.id().to_string(),
+        key: attach.key.clone(),
+        agent,
+        version: Some(attach.version.clone()),
+        root: attach.root,
+    };
+    let channel: SharedShimChannel = Arc::new(LineShimChannel::new(endpoint, reader, writer));
+    let coordinator = &shared.accounts.coordinator;
+    let replaced = coordinator.attach(Arc::clone(&channel));
+    let account = session.binding().account.unwrap_or_default();
+    let event = |name: &str, reason: String| AccountEventLine {
+        at: chrono::Utc::now(),
+        event: name.to_string(),
+        account: account.clone(),
+        from_account: None,
+        reason,
+        reset_at_ms: None,
+        wait_seconds: None,
+    };
+    session.record_event(&event(
+        "shim_attached",
+        format!("{} {}", agent.cli_arg(), attach.version),
+    ));
+    tracing::info!(
+        device_id = %device.identity.device_id,
+        capture_session_id = %session.id(),
+        agent = agent.cli_arg(),
+        version = %attach.version,
+        replaced,
+        "credential shim attached"
+    );
+
+    let (mut link_read, mut link_write) = tokio::io::split(&mut link_end);
+    let (mut remote_read, mut remote_write) = tokio::io::split(stream);
+    let mut checks = tokio::time::interval(SHIM_LINK_SESSION_CHECK);
+    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let session_closed = async {
+        loop {
+            checks.tick().await;
+            if session.is_closed() {
+                return;
+            }
+        }
+    };
+    let ended = tokio::select! {
+        result = tokio::io::copy(&mut remote_read, &mut link_write) => match result {
+            Ok(_) => "link_closed",
+            Err(_) => "link_failed",
+        },
+        _ = tokio::io::copy(&mut link_read, &mut remote_write) => "link_failed",
+        () = session_closed => "session_closed",
+    };
+    let _ = remote_write.shutdown().await;
+    let detached = coordinator.detach_channel(session.id(), &channel);
+    if detached {
+        session.record_event(&event("shim_detached", ended.to_string()));
+    }
+    tracing::info!(
+        capture_session_id = %session.id(),
+        reason = ended,
+        detached,
+        "credential shim link ended"
+    );
+    Ok(())
 }
 
 /// Unwrap one step of reading the proxy request, answering `400` for a

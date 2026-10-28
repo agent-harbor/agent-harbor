@@ -102,7 +102,11 @@ just check-agent-credential-switch-coverage                      # the merge gat
 
 `--binary` measures a binary outside the pinned window, `--keep-work` and
 `--dump-bodies` keep the evidence, and `--extra-env` adds a variable for a
-diagnosis (the record then says it is not vanilla). The probe's own tests:
+diagnosis (the record then says it is not vanilla). `--login-delivery env`
+also hands the agent account A's login in its environment, the way an Agent
+Harbor launch does (OpenCode's `OPENCODE_AUTH_CONTENT`); the result is not
+vanilla and names the variable, and it is a diagnosis, not a record of the
+coverage gate (`run` writes no record; only the matrix does). The probe's own tests:
 `python3 -m unittest scripts/test_probe_agent_credential_switch.py`.
 
 ## Re-running on a pinned-version change
@@ -189,6 +193,34 @@ Not measured:
   release ([GitHub-Copilot-CLI.md § Credential switching](GitHub-Copilot-CLI.md#credential-switching)).
 - **Goose's API-key providers** (keyring or `secrets.yaml`): only its ChatGPT
   login, a native login file, was measured.
+
+### Login delivered in the environment
+
+Credential-Switching-Shim.md Q4 asks whether OpenCode, handed its login in
+`OPENCODE_AUTH_CONTENT` (as a remote-mode Agent Harbor launch hands it its
+placeholder, G5), still adopts a rewritten `auth.json`. Measured 2026-10-27
+with the host's OpenCode 1.19.0, the protocol above (a temporary `HOME` with
+no `XDG_*` variables, vanilla settings otherwise, `unshare -rnm` with only
+loopback up and an inner `unshare -U` mapping back to the caller's ids):
+
+```bash
+python3 scripts/probe_agent_credential_switch.py run opencode --binary "$(readlink -f "$(command -v opencode)")" --login-delivery env
+python3 scripts/probe_agent_credential_switch.py run opencode --binary "$(readlink -f "$(command -v opencode)")"
+```
+
+| Delivery                                    | `auth.json` rewritten with B, `503` | Retries                 |
+| ------------------------------------------- | ----------------------------------- | ----------------------- |
+| `auth.json` only (vanilla)                  | B on the 1st retry                  | B                       |
+| `auth.json` and `OPENCODE_AUTH_CONTENT` (A) | kept A (4 retries)                  | A, A, A, A; then served |
+
+OpenCode reads `OPENCODE_AUTH_CONTENT` in place of its file for the whole
+session: a rewritten `auth.json` is not read, so an M1 order would spend the
+`503` and be `switch_not_adopted`. The strategy lookup therefore takes the
+launch's delivery (`switch_strategy::LoginDelivery`): a login in the
+environment is substituted (`login_in_environment`), and a remote-mode
+OpenCode launch runs no shim until Q4 is decided. The real-agent checks of
+Credential-Switching-Shim.md § Implementation (Phase 2) repeat both rows
+through the real relay, shim and proxy.
 
 ## Implementation
 

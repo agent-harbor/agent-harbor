@@ -4713,8 +4713,17 @@ impl AgentStartArgs {
                 self.session_id.as_deref(),
                 self.account.as_deref(),
                 // The Linux sandbox arm runs this command (the relay) inside
-                // the namespace sandbox.
-                cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local",
+                // the namespace sandbox; the macOS and Windows sandbox arms
+                // run it inside theirs, where no credential shim runs
+                // (Credential-Switching-Shim.md Q2).
+                match (
+                    self.sandbox,
+                    cfg!(target_os = "linux") && self.sandbox_type == "local",
+                ) {
+                    (false, _) => super::remote_llm_proxy::RelayPlacement::Host,
+                    (true, true) => super::remote_llm_proxy::RelayPlacement::LinuxNamespaceSandbox,
+                    (true, false) => super::remote_llm_proxy::RelayPlacement::OtherSandbox,
+                },
             )
             .await?;
             return Ok((command, true));

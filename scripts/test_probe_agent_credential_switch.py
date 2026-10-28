@@ -459,6 +459,20 @@ class IsolationTests(unittest.TestCase):
             probe.os.environ.update(saved)
 
 
+class LoginDeliveryTests(unittest.TestCase):
+    def test_opencode_hands_the_same_login_in_its_environment(self) -> None:
+        account = probe.make_account("A")
+        profile = probe.PROFILES["opencode"]
+        self.assertIsNotNone(profile.login_env)
+        env = profile.login_env(None, account)  # type: ignore[misc,arg-type]
+        self.assertEqual(list(env), ["OPENCODE_AUTH_CONTENT"])
+        self.assertEqual(json.loads(env["OPENCODE_AUTH_CONTENT"]), probe.opencode_login_document(account))
+
+    def test_the_delivery_defaults_to_the_native_file(self) -> None:
+        self.assertEqual(probe.parse_args(["run", "opencode"]).login_delivery, "file")
+        self.assertEqual(probe.parse_args(["run", "opencode", "--login-delivery", "env"]).login_delivery, "env")
+
+
 class BackendTests(unittest.TestCase):
     def test_a_probe_error_is_answered_500(self) -> None:
         # The agent's request must get an answer when the probe's own

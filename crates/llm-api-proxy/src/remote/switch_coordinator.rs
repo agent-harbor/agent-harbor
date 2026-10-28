@@ -182,6 +182,20 @@ impl SwitchCoordinator {
         lock(&self.shims).remove(session).is_some()
     }
 
+    /// Detach `channel` from `session` if it is still the session's shim
+    /// (a newer channel that replaced it stays). Returns whether it was
+    /// detached.
+    pub(crate) fn detach_channel(&self, session: &str, channel: &SharedShimChannel) -> bool {
+        let mut shims = lock(&self.shims);
+        let current = shims
+            .get(session)
+            .is_some_and(|attached| Arc::ptr_eq(&attached.channel, channel));
+        if current {
+            shims.remove(session);
+        }
+        current
+    }
+
     /// Whether `session` has a shim attached.
     pub(crate) fn has_shim(&self, session: &str) -> bool {
         lock(&self.shims).contains_key(session)
@@ -644,6 +658,29 @@ mod tests {
                 futures::future::pending().await
             })
         }
+    }
+
+    /// A link that ends detaches only its own channel: a newer channel of
+    /// the session that replaced it stays attached.
+    #[test]
+    fn a_replaced_channel_detaches_nothing() {
+        let coordinator = SwitchCoordinator::default();
+        let key = ShimKey::generate();
+        let older: SharedShimChannel = Arc::new(SilentShim {
+            endpoint: endpoint(AgentSoftware::Goose, "1.50.1", &key),
+            fail: false,
+        });
+        let newer: SharedShimChannel = Arc::new(SilentShim {
+            endpoint: endpoint(AgentSoftware::Goose, "1.50.1", &key),
+            fail: false,
+        });
+        assert!(!coordinator.attach(Arc::clone(&older)));
+        assert!(coordinator.attach(Arc::clone(&newer)));
+        assert!(!coordinator.detach_channel(SESSION, &older));
+        assert!(coordinator.has_shim(SESSION));
+        assert!(coordinator.detach_channel(SESSION, &newer));
+        assert!(!coordinator.has_shim(SESSION));
+        assert!(!coordinator.detach_channel(SESSION, &newer));
     }
 
     #[tokio::test]

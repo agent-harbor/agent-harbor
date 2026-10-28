@@ -8,8 +8,12 @@
 > [Credential-Switching-Shim.md](Credential-Switching-Shim.md): phase 1 (the
 > strategy table below as data in `agent-credential-switching/strategy.toml`,
 > the shim's writer and protocol, the remote proxy's switch coordinator with
-> M1 for OpenCode and Goose) is implemented; until phase 2 starts a shim beside
-> the agent, every switch is still substituted (M6).
+> M1 for OpenCode and Goose) and phase 2 for remote mode (the shim in the
+> device relay `ah agent start` runs, its key and link) are implemented:
+> a remote-mode Goose session on a held ChatGPT login is switched by M1;
+> OpenCode stays substituted in remote mode because the launch hands it its
+> login in `OPENCODE_AUTH_CONTENT` (Credential-Switching-Shim.md Q4); local
+> mode, Claude Code's M2 writer and M1′ are deferred.
 >
 > Namespace `ACS` (agent credential switching): requirements `ACS-AREQn`,
 > milestones `ACS-Mn`.
@@ -188,7 +192,7 @@ request substituted; grok: M6).
 | Document                                                                   | Contents                                                                                                   |
 | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md) | The measurement protocol, the probe, the record format, the re-run on a pinned-version change, the results |
-| [Credential-Switching-Shim.md](Credential-Switching-Shim.md)               | ◐ The in-agent shim and its channel to the proxy (phase 1 implemented)                                     |
+| [Credential-Switching-Shim.md](Credential-Switching-Shim.md)               | ◐ The in-agent shim and its channel to the proxy (phases 1 and 2 implemented; local mode deferred)         |
 | [CLIProxyAPI-Comparison.md](CLIProxyAPI-Comparison.md)                     | How CLIProxyAPI impersonates and rotates each agent, compared with this design                             |
 | Each agent's `Credential switching` section                                | Measured results per version range, method by method, and the strategy selected for each range             |
 

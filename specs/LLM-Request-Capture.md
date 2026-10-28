@@ -961,6 +961,14 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 "selection_reason", "created_at"}`, `account` naming the bound account.
   The id is a UUIDv7. The session is bound to the device and to the token it
   was opened with.
+- `POST /.well-known/agent-harbor/credential-shim` (token-authenticated,
+  bound to the capture session it names, never forwarded), with
+  `Upgrade: agent-harbor-credential-shim/1` and the body
+  `{"agent", "version", "root", "key"}`, is a device relay's credential shim
+  link: answered `101` and attached to the session's switch coordinator
+  until it closes, or refused (`400`, `403`, `405`, `409`) with nothing
+  attached
+  ([3rd-Party-Agents/Credential-Switching-Shim.md § Remote-mode link](3rd-Party-Agents/Credential-Switching-Shim.md#remote-mode-link)).
 - Every `CONNECT` tunnel and base-URL request must name a capture session in
   the `Basic` user-name part. No session is answered `403`
   `remote_proxy_capture_session_required`. An unknown session, or one bound to
@@ -1332,6 +1340,10 @@ provider traffic goes.
        --remote-proxy https://HOST:PORT --remote-proxy-ca PEM \
        --remote-proxy-ca-sha256 HEX --remote-proxy-credential-fifo PATH \
        [--remote-proxy-dial IP:PORT] \
+       [--remote-proxy-credential-shim-root DIR \
+        --remote-proxy-credential-shim-layout home|goose-path-root \
+        --remote-proxy-credential-shim-agent AGENT \
+        --remote-proxy-credential-shim-version VERSION] \
        [--inject-node-extra-ca] [--inject-curl-ca] [--inject-codex-ca] \
        [--strip-cmdtrace-skip-guard] -- AGENT ARGS...
    ```
@@ -1366,6 +1378,15 @@ provider traffic goes.
    agent presents
    ([Credentials-Management.md](Credentials-Management.md) § Remote proxy
    accounts).
+7. When the agent's measured switching strategy writes its native login
+   (ACS-AREQ1; a Goose on a held ChatGPT login), the relay also runs the
+   session's **credential shim** (`--remote-proxy-credential-shim-*`, its
+   key on the credential pipe): as the agent starts it opens its own
+   link to the proxy (`POST /.well-known/agent-harbor/credential-shim`,
+   upgraded to the shim protocol), on which the proxy orders the new
+   account's placeholder login written when it switches the session; the
+   link ends with the agent
+   ([3rd-Party-Agents/Credential-Switching-Shim.md § Remote-mode link](3rd-Party-Agents/Credential-Switching-Shim.md#remote-mode-link)).
 
 **The device token never reaches the agent.** It is not in the relay's or the
 agent's argv or environment, which every process of the same user can read

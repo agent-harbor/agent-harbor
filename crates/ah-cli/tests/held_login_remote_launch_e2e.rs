@@ -249,6 +249,25 @@ impl Server {
 // Proxy host
 // ---------------------------------------------------------------------------
 
+/// The vault of the simulated proxy host in `credentials_dir`: its device id
+/// ([`THIS_DEVICE`], the holder of its held logins) and the vault identity
+/// the registration's `vault_fingerprint` is the hash of (an enrolled vault
+/// device always has one; a fake key).
+fn write_proxy_host_vault(credentials_dir: &Path) {
+    let vault = credentials_dir.join("vault");
+    std::fs::create_dir_all(&vault).expect("vault dir");
+    std::fs::write(
+        vault.join("this-device.json"),
+        json!({ "version": 1, "id": THIS_DEVICE }).to_string(),
+    )
+    .expect("this-device.json");
+    std::fs::write(
+        vault.join("umk.json"),
+        json!({ "ed25519_public": "11".repeat(32) }).to_string(),
+    )
+    .expect("umk.json");
+}
+
 struct Proxy {
     child: Option<Child>,
     port: u16,
@@ -321,20 +340,7 @@ impl Proxy {
         log: &mut TestLog,
     ) -> Self {
         let credentials_dir = work.join("proxy-host-credentials");
-        let vault = credentials_dir.join("vault");
-        std::fs::create_dir_all(&vault).expect("vault dir");
-        std::fs::write(
-            vault.join("this-device.json"),
-            json!({ "version": 1, "id": THIS_DEVICE }).to_string(),
-        )
-        .expect("this-device.json");
-        // The vault identity the registration's `vault_fingerprint` is the
-        // hash of (an enrolled vault device always has one; a fake key).
-        std::fs::write(
-            vault.join("umk.json"),
-            json!({ "ed25519_public": "11".repeat(32) }).to_string(),
-        )
-        .expect("umk.json");
+        write_proxy_host_vault(&credentials_dir);
         let config = ah_credentials::CredentialsConfig {
             storage_path: Some(credentials_dir.clone()),
             ..Default::default()
@@ -517,7 +523,39 @@ impl Proxy {
             }
             std::fs::write(&upstream_ca, bundle).expect("upstream CA bundle");
         }
+        let extra_routes: Vec<String> = cursor
+            .map(|(cursor, _)| cursor.route_args())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(keyed.map(KeyedProvider::route_args).unwrap_or_default())
+            .collect();
+        Self::spawn(
+            server,
+            sim,
+            credentials_dir,
+            &upstream_ca,
+            &extra_routes,
+            public_name,
+            work,
+            log,
+        )
+        .await
+    }
 
+    /// Start `serve-remote` on the registry in `credentials_dir`, routed to
+    /// `sim` (and `extra_routes`), trusting `upstream_ca` upstream, and wait
+    /// until the server reports its CA.
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn(
+        server: &Server,
+        sim: &RotatingProviderSim,
+        credentials_dir: PathBuf,
+        upstream_ca: &Path,
+        extra_routes: &[String],
+        public_name: &'static str,
+        work: &Path,
+        log: &mut TestLog,
+    ) -> Self {
         let service_file = work.join("service-token");
         std::fs::write(&service_file, format!("{}\n", server.service_token)).expect("token file");
         {
@@ -548,7 +586,7 @@ impl Proxy {
             .arg("--credentials-dir")
             .arg(&credentials_dir)
             .arg("--upstream-ca-cert")
-            .arg(&upstream_ca);
+            .arg(upstream_ca);
         // OpenCode's gateway, and `api.openai.com`, which an OpenCode request
         // the ChatGPT plugin does not rewrite would reach: both stay on the
         // simulator, never the internet.
@@ -562,8 +600,7 @@ impl Proxy {
             .chain(sim.amp_route_args())
             .chain(sim.claude_route_args())
             .chain([openai])
-            .chain(cursor.map(|(cursor, _)| cursor.route_args()).unwrap_or_default())
-            .chain(keyed.map(KeyedProvider::route_args).unwrap_or_default())
+            .chain(extra_routes.iter().cloned())
         {
             command.args(["--route", &route]);
         }
@@ -885,7 +922,13 @@ async fn launch_as(
             "--cwd",
         ])
         .arg(&device.work)
-        .args(["--account", account])
+        // An empty account leaves the capture session unnamed: the proxy
+        // selects its account, and may switch it.
+        .args(if account.is_empty() {
+            Vec::new()
+        } else {
+            vec!["--account", account]
+        })
         // agy selects its model from the Cloud Code catalog; the test
         // server lists its deterministic fixture model.
         .args(match (agent, account) {
@@ -893,7 +936,9 @@ async fn launch_as(
             // OpenCode on a held ChatGPT login runs an `openai/` model (its
             // ChatGPT plugin rewrites the request to chatgpt.com); on a Zen
             // key an `opencode/` one (the gateway's Responses endpoint).
-            ("opencode", HELD_CODEX) => &["--model", "openai/gpt-5.5"][..],
+            // An unnamed session of the credential-shim checks runs on held
+            // ChatGPT logins too.
+            ("opencode", HELD_CODEX | "") => &["--model", "openai/gpt-5.5"][..],
             ("opencode", _) => &["--model", "opencode/gpt-5.5"][..],
             // Copilot CLI picks its model from the simulated `/models` (G9).
             ("copilot", _) => &["--model", KEYED_MODEL][..],
@@ -4886,4 +4931,579 @@ async fn e2e_real_goose_runs_on_a_held_chatgpt_login_and_its_refresh_never_reach
         ],
         &format!("{}\n{}", launched.stdout, launched.stderr),
     );
+}
+
+// ---------------------------------------------------------------------------
+// The credential switching shim (`specs/3rd-Party-Agents/Credential-Switching-Shim.md`,
+// ACS-AREQ1, phase 2)
+// ---------------------------------------------------------------------------
+
+/// Two ChatGPT logins the proxy host holds, and their ChatGPT account ids.
+const SWITCH_CHATGPT: [(&str, &str); 2] = [
+    ("switch-chatgpt-a", "acct-switch-a"),
+    ("switch-chatgpt-b", "acct-switch-b"),
+];
+
+impl Proxy {
+    /// A proxy host whose registry holds only `logins` (agent, name, stored
+    /// login), each held by this host, routed to `sim`.
+    async fn start_with_held(
+        server: &Server,
+        sim: &RotatingProviderSim,
+        logins: &[(ah_credentials::AgentSoftware, String, Value)],
+        work: &Path,
+        log: &mut TestLog,
+    ) -> Self {
+        let credentials_dir = work.join("proxy-host-credentials");
+        write_proxy_host_vault(&credentials_dir);
+        let config = ah_credentials::CredentialsConfig {
+            storage_path: Some(credentials_dir.clone()),
+            ..Default::default()
+        };
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.expect("load registry");
+        for (agent, name, login) in logins {
+            let account = ah_credentials::Account::new(name.clone(), *agent);
+            registry.add_account(account.clone()).await.expect("add account");
+            registry.save().await.expect("save registry");
+            ah_credentials::storage::write_account_credentials(
+                &config, &account, login, None, None,
+            )
+            .await
+            .expect("write account credentials");
+        }
+        let mut stored = ah_credentials::storage::load_registry(&config).await.expect("registry");
+        for entry in &mut stored.accounts {
+            entry.credential_kind = Some(ah_credentials::CredentialKind::RotatingToken);
+            entry.holder = Some(ah_credentials::HolderRecord::new(THIS_DEVICE, ""));
+        }
+        ah_credentials::storage::save_registry(&config, &stored)
+            .await
+            .expect("save registry");
+        Self::spawn(
+            server,
+            sim,
+            credentials_dir,
+            &sim.ca_path,
+            &[],
+            PUBLIC_NAME,
+            work,
+            log,
+        )
+        .await
+    }
+
+    /// Every capture session's account events (`events.jsonl`), by session.
+    fn session_events(&self) -> Vec<(String, Vec<Value>)> {
+        let root = self.work.join("proxy-state").join("capture-sessions");
+        std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let text = std::fs::read_to_string(entry.path().join("events.jsonl")).ok()?;
+                Some((
+                    entry.file_name().to_string_lossy().into_owned(),
+                    text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect(),
+                ))
+            })
+            .collect()
+    }
+
+    /// The events of the one capture session that recorded `event`.
+    fn session_with_event(&self, event: &str) -> Option<(String, Vec<Value>)> {
+        self.session_events()
+            .into_iter()
+            .find(|(_, events)| events.iter().any(|line| line["event"] == event))
+    }
+}
+
+/// Held logins to seed a proxy host with: each login's agent, account name
+/// and login document.
+type HeldLogins = Vec<(ah_credentials::AgentSoftware, String, Value)>;
+
+/// Two held ChatGPT logins issued by `sim` with the ids of [`SWITCH_CHATGPT`]
+/// (as Codex accounts, which serve Goose and OpenCode sessions), and their
+/// login families by account name.
+fn switch_chatgpt_logins(sim: &RotatingProviderSim) -> (HeldLogins, HashMap<String, usize>) {
+    let mut logins = Vec::new();
+    let mut families = HashMap::new();
+    for (name, account_id) in SWITCH_CHATGPT {
+        let issued = sim.new_login(Style::Codex);
+        let mut login = issued.codex_auth_json();
+        login["tokens"]["account_id"] = Value::String(account_id.to_string());
+        logins.push((
+            ah_credentials::AgentSoftware::Codex,
+            name.to_string(),
+            login,
+        ));
+        families.insert(name.to_string(), issued.family);
+    }
+    (logins, families)
+}
+
+/// Run beside a launch: once one of the proxy's capture sessions has its
+/// credential shim attached (`with_shim`) — or, without one, once a session
+/// was opened — limit the session's account at the provider (an hour away,
+/// beyond the wait-out threshold), then create `release`, which lets the
+/// agent send its first request. The session id and its first account.
+/// `release` is created whatever happens, so a failed wait never holds the
+/// agent until its own deadline.
+async fn limit_the_sessions_account(
+    proxy: &Proxy,
+    sim: &RotatingProviderSim,
+    families: &HashMap<String, usize>,
+    with_shim: bool,
+    release: &Path,
+) -> Result<(String, String), String> {
+    let wanted = if with_shim {
+        "shim_attached"
+    } else {
+        "account_selected"
+    };
+    let deadline = tokio::time::Instant::now() + LAUNCH_DEADLINE;
+    let found = loop {
+        if let Some(found) = proxy.session_with_event(wanted) {
+            break Ok(found);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break Err(format!(
+                "no capture session recorded {wanted}: {:?}",
+                proxy.session_events()
+            ));
+        }
+        sleep(Duration::from_millis(100)).await;
+    };
+    let result = found.and_then(|(session, events)| {
+        let account = events
+            .iter()
+            .find(|line| line["event"] == "account_selected")
+            .and_then(|line| line["account"].as_str())
+            .ok_or_else(|| format!("no account_selected event: {events:?}"))?
+            .to_string();
+        let family = families.get(&account).ok_or_else(|| format!("unknown account {account}"))?;
+        sim.limit_family(*family, 3600);
+        Ok((session, account))
+    });
+    std::fs::write(release, b"go").expect("release file");
+    result
+}
+
+/// Wait until `session` records `event`.
+async fn wait_for_session_event(proxy: &Proxy, session: &str, event: &str) -> bool {
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
+        if proxy
+            .session_events()
+            .iter()
+            .any(|(id, events)| id == session && events.iter().any(|line| line["event"] == event))
+        {
+            return true;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// The events of `session`.
+fn events_of(proxy: &Proxy, session: &str) -> Vec<Value> {
+    proxy
+        .session_events()
+        .into_iter()
+        .find(|(id, _)| id == session)
+        .map(|(_, events)| events)
+        .unwrap_or_default()
+}
+
+/// A Goose stand-in whose version (1.50.1) the measured strategy switches by
+/// M1. It waits for `release`, then runs the probe agent as Goose's
+/// `chatgpt_codex` provider sends its model requests: the placeholder bearer
+/// and `ChatGPT-Account-Id` of its `tokens.json` under `GOOSE_PATH_ROOT`,
+/// re-read before every attempt, a `503` retried (up to three attempts).
+/// Returns the stand-in, its report and the release file.
+fn goose_switch_stand_in(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let probe = ah_test_paths::require_executable("remote-proxy-probe-agent");
+    let report = dir.join("goose-switch-report.json");
+    let release = dir.join("goose-switch-release");
+    let script = dir.join("goose-switch-stand-in");
+    ah_test_process_tree::write_executable(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version|-V) echo 'goose 1.50.1'; exit 0 ;; esac\n\
+             exec {probe} --report {report} --host chatgpt.com \
+             --path /backend-api/codex/responses --api-key-header authorization \
+             --login-file \"$GOOSE_PATH_ROOT/config/chatgpt_codex/tokens.json\" \
+             --account-id-header chatgpt-account-id --retry-status 503 --max-attempts 3 \
+             --wait-for {release} -- \"$@\"\n",
+            probe = shell_words::quote(&probe.to_string_lossy()),
+            report = shell_words::quote(&report.to_string_lossy()),
+            release = shell_words::quote(&release.to_string_lossy()),
+        ),
+    )
+    .expect("goose stand-in");
+    (script, report, release)
+}
+
+/// The account id a ChatGPT account of [`SWITCH_CHATGPT`] carries.
+fn switch_account_id(account: &str) -> &'static str {
+    SWITCH_CHATGPT
+        .iter()
+        .find(|(name, _)| *name == account)
+        .map(|(_, id)| *id)
+        .expect("a switch account")
+}
+
+/// Every `launcher.json` the device relay wrote under `dir`.
+fn relay_launchers(dir: &Path) -> Vec<Value> {
+    files_under(&[dir])
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "launcher.json"))
+        .filter_map(|path| serde_json::from_slice(&std::fs::read(path).ok()?).ok())
+        .collect()
+}
+
+/// ACS-AREQ1 phase 2 (Credential-Switching-Shim.md § Verification 1 and 4,
+/// remote mode, M1): `ah agent start` launches a Goose (a stand-in reporting
+/// 1.50.1, whose measured strategy is M1) on an unnamed session over two
+/// held ChatGPT logins. The launch runs a credential shim in the device
+/// relay, rooted at the session's `GOOSE_PATH_ROOT`, with its key handed
+/// over on the credential pipe (never in an argument, the agent's
+/// environment or a file). The session's account hits its usage limit; the
+/// proxy switches it, the shim rewrites Goose's `tokens.json` with the new
+/// account's placeholder, the agent's pending request is answered `503`, and
+/// its retry, from the re-read file, carries the new account id and is
+/// recorded as adopted. When the agent exits, the shim's link closes and the
+/// proxy detaches it. No token the provider issued reaches the device.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_switched_goose_session_adopts_its_new_login_through_the_credential_shim() {
+    let mut log = TestLog::new("e2e_credential_shim_goose_m1");
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(3600)).await;
+    let (logins, families) = switch_chatgpt_logins(&sim);
+    let proxy = Proxy::start_with_held(&server, &sim, &logins, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let (stand_in, report_path, release) = goose_switch_stand_in(device.dir.path());
+
+    let (launched, driven) = tokio::join!(
+        launch(
+            &device,
+            "goose",
+            "",
+            &stand_in,
+            "goose-shim",
+            &[("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1")],
+            &mut log,
+        ),
+        limit_the_sessions_account(&proxy, &sim, &families, true, &release),
+    );
+    let (session, first) = match driven {
+        Ok(driven) => driven,
+        Err(error) => log.fail(format!("{error}\nproxy output:\n{}", proxy.output())),
+    };
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(&report_path).expect("report")).expect("report JSON");
+    log.line(format!("agent attempts: {}", report["attempts"]));
+    log.line(format!("session events: {:?}", events_of(&proxy, &session)));
+    log.check(
+        launched.status.success(),
+        format!("the launch succeeded ({})", launched.status),
+    );
+    let second = SWITCH_CHATGPT
+        .iter()
+        .map(|(name, _)| *name)
+        .find(|name| *name != first)
+        .expect("the other account");
+    let attempts: Vec<(Option<u64>, Option<String>)> = report["attempts"]
+        .as_array()
+        .expect("attempts")
+        .iter()
+        .map(|attempt| {
+            (
+                attempt["status"].as_u64(),
+                attempt["account_id"].as_str().map(str::to_string),
+            )
+        })
+        .collect();
+    log.check(
+        attempts
+            == vec![
+                (Some(503), Some(switch_account_id(&first).to_string())),
+                (Some(200), Some(switch_account_id(second).to_string())),
+            ],
+        format!("the pending request got 503 and the retry carried the new account: {attempts:?}"),
+    );
+    let events = events_of(&proxy, &session);
+    let has = |name: &str| events.iter().any(|line| line["event"] == name);
+    log.check(
+        has("shim_attached")
+            && has("account_switched")
+            && has("switch_ordered")
+            && has("switch_adopted")
+            && !has("switch_not_adopted"),
+        "the switch was ordered through the shim and adopted",
+    );
+    log.check(
+        wait_for_session_event(&proxy, &session, "shim_detached").await,
+        "the shim was detached once the agent exited",
+    );
+    // The relay ran the shim beside this agent and version, at a
+    // session-scoped Goose root, and recorded no key.
+    let launchers = relay_launchers(&device.relay_out);
+    log.line(format!("relay launchers: {launchers:?}"));
+    let shim = launchers.iter().find_map(|launcher| {
+        let shim = &launcher["credential_shim"];
+        (!shim.is_null()).then_some(shim)
+    });
+    log.check(
+        shim.is_some_and(|shim| {
+            shim["agent"] == "goose"
+                && shim["version"] == "1.50.1"
+                && shim["layout"] == "goose-path-root"
+                && shim["root"].as_str().is_some_and(|root| root.contains("held-login-"))
+        }),
+        "the relay ran the shim at the session's Goose root",
+    );
+    let env = report["env"].as_object().expect("env");
+    log.check(
+        !env.keys().any(|name| name.to_ascii_uppercase().contains("SHIM"))
+            && !report["argv"].to_string().contains("credential_shim_key"),
+        "the shim key is not in the agent's environment or argv",
+    );
+    for file in files_under(&[&device.relay_out, device.dir.path()]) {
+        let text = std::fs::read(&file).unwrap_or_default();
+        if String::from_utf8_lossy(&text).contains("credential_shim_key") {
+            log.fail(format!(
+                "the shim key's payload is on disk in {}",
+                file.display()
+            ));
+        }
+    }
+    // The provider saw the new account's id as the agent sent it.
+    let served: Vec<_> = sim
+        .inferences()
+        .into_iter()
+        .filter(|record| record.method == "POST" && record.path == "/backend-api/codex/responses")
+        .map(|record| (record.status, record.chatgpt_account_id))
+        .collect();
+    log.check(
+        served.last() == Some(&(200, Some(switch_account_id(second).to_string()))),
+        format!("the provider served the retry on the new account: {served:?}"),
+    );
+    assert_no_issued_token_on_device(
+        &mut log,
+        &sim,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+/// The real-agent checks of the credential shim run only on request
+/// (`AH_TEST_REQUIRE_REAL_AGENTS=1`) and in a network namespace that has
+/// only a loopback interface (`unshare -rn sh -c 'ip link set lo up && exec
+/// unshare -U --map-user=$(id -u) --map-group=$(id -g) -- <test command>'`).
+/// The real `name` (`binary_var`, else `PATH`) and its version, or `None`
+/// after recording why the check is skipped; with the variable set, a
+/// missing agent or namespace fails instead.
+fn shim_real_agent(binary_var: &str, name: &str) -> Option<(PathBuf, String)> {
+    if std::env::var(REQUIRE_REAL_AGENTS_ENV).as_deref() != Ok("1") {
+        let test = ci_skip_tracker::current_test_name();
+        let reason = "the credential shim's real-agent checks run only on request, in an \
+                      isolated network namespace";
+        println!("SKIPPED {test}: {reason}. Set {REQUIRE_REAL_AGENTS_ENV}=1 to run it.");
+        ci_skip_tracker::record_skipped_test(&test, reason);
+        return None;
+    }
+    let interfaces: Vec<String> = std::fs::read_to_string("/proc/self/net/dev")
+        .unwrap_or_default()
+        .lines()
+        .skip(2)
+        .filter_map(|line| line.split(':').next().map(|name| name.trim().to_string()))
+        .collect();
+    assert_eq!(
+        interfaces,
+        ["lo"],
+        "{REQUIRE_REAL_AGENTS_ENV}=1 but this network namespace is not isolated (run inside \
+         `unshare -rn sh -c 'ip link set lo up && exec unshare -U --map-user=$(id -u) \
+         --map-group=$(id -g) -- …'`)"
+    );
+    match real_agent(binary_var, name) {
+        Ok(found) => Some(found),
+        Err(reason) => {
+            missing_agent(&reason);
+            None
+        }
+    }
+}
+
+/// The statuses the proxy passed to the agent for its model requests
+/// (`requests.jsonl`).
+fn model_statuses_to_agent(proxy: &Proxy) -> Vec<u64> {
+    proxy
+        .capture_log()
+        .into_iter()
+        .filter(|line| {
+            line["method"] == "POST"
+                && line["path"].as_str().is_some_and(|path| path.ends_with("/responses"))
+        })
+        .filter_map(|line| line["status"].as_u64())
+        .collect()
+}
+
+/// ACS-AREQ1, Q4: the real OpenCode (1.19.0 measured) launched in remote
+/// mode by `ah agent start` is handed its login in `OPENCODE_AUTH_CONTENT`,
+/// which it prefers to a rewritten `auth.json`, so the launch runs no
+/// credential shim (`login_in_environment`) and its switch is substituted
+/// (M6): the session's limited account is switched, OpenCode's pending
+/// request is replayed on the new account rather than answered with a `503`
+/// it would retry on the old login, and the turn completes.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_opencode_remote_launch_is_switched_by_substitution_without_a_wasted_503() {
+    let Some((opencode, version)) = shim_real_agent("AH_OPENCODE_BINARY", "opencode") else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_opencode_switch_by_substitution");
+    log.line(format!("opencode: {} ({version})", opencode.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(3600)).await;
+    let (logins, families) = switch_chatgpt_logins(&sim);
+    let proxy = Proxy::start_with_held(&server, &sim, &logins, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let release = device.dir.path().join("unused-release");
+    let (launched, driven) = tokio::join!(
+        launch(
+            &device,
+            "opencode",
+            "",
+            &opencode,
+            "opencode-switch",
+            OPENCODE_HERMETIC_ENV,
+            &mut log,
+        ),
+        limit_the_sessions_account(&proxy, &sim, &families, false, &release),
+    );
+    let (session, first) = match driven {
+        Ok(driven) => driven,
+        Err(error) => log.fail(format!("{error}\nproxy output:\n{}", proxy.output())),
+    };
+    let events = events_of(&proxy, &session);
+    log.line(format!("session events: {events:?}"));
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success() && launched.stdout.contains(SIM_ANSWER_TEXT),
+        format!("the real opencode completed its turn ({})", launched.status),
+    );
+    let has = |name: &str| events.iter().any(|line| line["event"] == name);
+    log.check(
+        has("account_switched") && !has("shim_attached") && !has("switch_ordered"),
+        "the session was switched by substitution, with no credential shim",
+    );
+    log.check(
+        relay_launchers(&device.relay_out)
+            .iter()
+            .all(|launcher| launcher["credential_shim"].is_null()),
+        "the relay ran no credential shim",
+    );
+    let statuses = model_statuses_to_agent(&proxy);
+    log.check(
+        !statuses.contains(&503) && statuses.contains(&200),
+        format!("no 503 was spent on the switch: {statuses:?}"),
+    );
+    let served: Vec<_> = sim
+        .inferences()
+        .into_iter()
+        .filter(|record| record.method == "POST" && record.path == "/backend-api/codex/responses")
+        .map(|record| (record.status, record.chatgpt_account_id))
+        .collect();
+    log.check(
+        served.first() == Some(&(429, Some(switch_account_id(&first).to_string())))
+            && served.last().is_some_and(|(status, _)| *status == 200),
+        format!("the limited account's 429 was replayed on the other account: {served:?}"),
+    );
+    let tunnelled = locally_tunnelled_hosts(&launched);
+    log.line(format!("refused local tunnels: {tunnelled:?}"));
+    log.check(
+        !tunnelled.iter().any(|host| opencode_login_host(host)),
+        "no host that carries the login was tunnelled around the proxy",
+    );
+}
+
+/// ACS-AREQ1, Q1: the real grok (1.0.52 measured: M1' in the table) is
+/// never answered with the `401` of M1' while the operator's decision is
+/// open; its plan is substitution. Launched in remote mode on an unnamed
+/// session over two held grok logins, its session's limited account is
+/// switched, no credential shim runs (`strategy_substitution`), grok gets
+/// neither a `401` nor a `503` for its model request, and the turn
+/// completes on the other account.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_grok_is_never_answered_with_m1_prime_on_a_switch() {
+    let Some((grok, version)) = shim_real_agent("AH_GROK_BINARY", "grok") else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_grok_never_m1_prime");
+    log.line(format!("grok: {} ({version})", grok.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(3600)).await;
+    let mut logins = Vec::new();
+    let mut families = HashMap::new();
+    for name in ["switch-grok-a", "switch-grok-b"] {
+        let issued = sim.new_login(Style::Grok);
+        logins.push((
+            ah_credentials::AgentSoftware::Grok,
+            name.to_string(),
+            issued.grok_auth_json(),
+        ));
+        families.insert(name.to_string(), issued.family);
+    }
+    let proxy = Proxy::start_with_held(&server, &sim, &logins, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let release = device.dir.path().join("unused-release");
+    let (launched, driven) = tokio::join!(
+        launch(&device, "grok", "", &grok, "grok-switch", &[], &mut log),
+        limit_the_sessions_account(&proxy, &sim, &families, false, &release),
+    );
+    let (session, _first) = match driven {
+        Ok(driven) => driven,
+        Err(error) => log.fail(format!("{error}\nproxy output:\n{}", proxy.output())),
+    };
+    let events = events_of(&proxy, &session);
+    log.line(format!("session events: {events:?}"));
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success() && launched.stdout.contains(SIM_ANSWER_TEXT),
+        format!("the real grok completed its turn ({})", launched.status),
+    );
+    let has = |name: &str| events.iter().any(|line| line["event"] == name);
+    log.check(
+        has("account_switched") && !has("shim_attached") && !has("switch_ordered"),
+        "the session was switched by substitution, with no credential shim",
+    );
+    log.check(
+        relay_launchers(&device.relay_out)
+            .iter()
+            .all(|launcher| launcher["credential_shim"].is_null()),
+        "the relay ran no credential shim",
+    );
+    let statuses = model_statuses_to_agent(&proxy);
+    log.check(
+        !statuses.contains(&401) && !statuses.contains(&503) && statuses.contains(&200),
+        format!("grok was never answered with a 401 (M1') or a 503: {statuses:?}"),
+    );
+    let requests = model_requests(&sim, 0);
+    log.check(
+        requests.first().is_some_and(|(status, _)| *status == 429)
+            && requests.last().is_some_and(|(status, _)| *status == 200),
+        format!("the limited account's 429 was replayed on the other account: {requests:?}"),
+    );
+    assert_nothing_tunnelled_locally(&mut log, &launched);
 }

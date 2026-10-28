@@ -31,6 +31,12 @@
 //!   traverse it.
 //! - **serves nothing else.** A request that is not `CONNECT` is answered
 //!   `405` (`remote_relay_connect_only`).
+//! - **runs the session's credential shim** when the launcher asks for one
+//!   (`--remote-proxy-credential-shim-*`, [`super::shim_link`]): a task of
+//!   this process, which `ah agent start` runs in the agent's place, so the
+//!   shim has the agent's user, sandbox and configuration root, starts
+//!   before the agent and ends with it. Its channel is a connection of its
+//!   own to the remote proxy ([`ShimLink`]); a guest relay has none.
 //!
 //! A **guest relay** ([`DeviceRelay::bind_for_guest`]; RLP-AREQ5,
 //! `specs/Remote-LLM-Proxy-Launch.md` § Devcontainer and VM guests, decisions
@@ -113,11 +119,14 @@ pub enum RelayError {
 }
 
 /// The device credential the relay presents: the capture session it opened
-/// and the device token. `Debug` never shows either value.
+/// and the device token, and, for a launch with a credential shim, the
+/// session's shim key ([`super::shim_link`]). `Debug` never shows any value.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RelayCredential {
     capture_session_id: String,
     token: String,
+    /// The shim key's text, when the launch runs a shim.
+    shim_key: Option<String>,
 }
 
 impl std::fmt::Debug for RelayCredential {
@@ -132,7 +141,13 @@ impl std::fmt::Debug for RelayCredential {
 struct CredentialPayload {
     capture_session_id: String,
     token: String,
+    #[serde(default)]
+    credential_shim_key: Option<String>,
 }
+
+/// The longest shim key accepted (`ShimKey::generate` makes 64 hex
+/// characters).
+const MAX_SHIM_KEY_BYTES: usize = 128;
 
 impl RelayCredential {
     /// A credential for `capture_session_id` and `token`.
@@ -166,7 +181,29 @@ impl RelayCredential {
         Ok(Self {
             capture_session_id,
             token,
+            shim_key: None,
         })
+    }
+
+    /// This credential with the session's shim key (1-128 printable
+    /// characters without whitespace).
+    pub fn with_shim_key(mut self, key: String) -> Result<Self, RelayError> {
+        let key_ok = !key.is_empty()
+            && key.len() <= MAX_SHIM_KEY_BYTES
+            && key.bytes().all(|byte| byte.is_ascii_graphic());
+        if !key_ok {
+            return Err(RelayError::Credential(
+                "the credential shim key must be 1-128 printable characters without whitespace"
+                    .to_string(),
+            ));
+        }
+        self.shim_key = Some(key);
+        Ok(self)
+    }
+
+    /// The session's shim key, when the launcher handed one.
+    pub fn shim_key(&self) -> Option<ah_credentials::switch_shim::ShimKey> {
+        self.shim_key.clone().map(ah_credentials::switch_shim::ShimKey::from_text)
     }
 
     /// Parse the credential pipe's payload:
@@ -183,7 +220,11 @@ impl RelayCredential {
                 "the payload is not {\"capture_session_id\", \"token\"} JSON".to_string(),
             )
         })?;
-        Self::new(parsed.capture_session_id, parsed.token)
+        let credential = Self::new(parsed.capture_session_id, parsed.token)?;
+        match parsed.credential_shim_key {
+            Some(key) => credential.with_shim_key(key),
+            None => Ok(credential),
+        }
     }
 
     /// The capture session id (not secret on its own: the proxy binds it to
@@ -249,16 +290,45 @@ pub fn create_credential_fifo(
     capture_session_id: &str,
     token: &str,
 ) -> std::io::Result<PathBuf> {
+    create_credential_fifo_with_shim_key(parent, capture_session_id, token, None)
+}
+
+/// [`create_credential_fifo`], also handing the relay the session's
+/// credential shim key ([`super::shim_link`]): the shim's end and the
+/// proxy's end of the shim channel both get it from the relay, and it is
+/// never in an argument or an environment variable either.
+#[cfg(unix)]
+pub fn create_credential_fifo_with_shim_key(
+    parent: &Path,
+    capture_session_id: &str,
+    token: &str,
+    shim_key: Option<&ah_credentials::switch_shim::ShimKey>,
+) -> std::io::Result<PathBuf> {
     use std::ffi::CString;
     use std::io::Write as _;
     use std::os::fd::{FromRawFd as _, IntoRawFd as _};
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::DirBuilderExt as _;
 
-    // Validate before anything is created.
-    RelayCredential::new(capture_session_id.to_string(), token.to_string()).map_err(|error| {
+    let invalid = |error: RelayError| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string())
-    })?;
+    };
+    // The key's text, as the payload carries it.
+    let shim_key = shim_key
+        .map(|key| match serde_json::to_value(key) {
+            Ok(serde_json::Value::String(text)) => Ok(text),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "the credential shim key is not text",
+            )),
+        })
+        .transpose()?;
+    // Validate before anything is created.
+    let credential =
+        RelayCredential::new(capture_session_id.to_string(), token.to_string()).map_err(invalid)?;
+    if let Some(key) = &shim_key {
+        credential.with_shim_key(key.clone()).map_err(invalid)?;
+    }
     std::fs::create_dir_all(parent)?;
     let dir = parent.join(format!(
         "{CREDENTIAL_FIFO_DIR_PREFIX}{}",
@@ -284,8 +354,15 @@ pub fn create_credential_fifo(
     }
     // SAFETY: `raw` was just opened and is owned here.
     let mut holder = unsafe { std::fs::File::from_raw_fd(raw) };
-    let mut payload =
-        serde_json::json!({ "capture_session_id": capture_session_id, "token": token }).to_string();
+    let mut payload_json =
+        serde_json::json!({ "capture_session_id": capture_session_id, "token": token });
+    if let Some(key) = shim_key {
+        payload_json["credential_shim_key"] = serde_json::Value::String(key);
+    }
+    let mut payload = payload_json.to_string();
+    // The JSON value held the secrets too; it is dropped here, and its
+    // rendering scrubbed below.
+    drop(payload_json);
     payload.push('\n');
     let written = holder.write_all(payload.as_bytes());
     // SAFETY: zeros keep the string valid UTF-8; this scrubs the copy of the
@@ -444,6 +521,11 @@ struct RelayInner {
     remote_authority: String,
     /// The `Proxy-Authorization` value. Secret: never logged.
     authorization: String,
+    /// The capture session the credential names (the shim's session).
+    capture_session_id: String,
+    /// The remote proxy's `host:port`, for the `Host` of the relay's own
+    /// requests.
+    proxy_authority: String,
     intercept_hosts: BTreeSet<String>,
     /// For a guest relay ([`DeviceRelay::bind_for_guest`]), the session's
     /// guest access key every request must present; `None` for the relay an
@@ -654,6 +736,8 @@ impl DeviceRelay {
                     None => format!("{}:{}", target.url.host(), target.url.port()),
                 },
                 authorization: target.credential.proxy_authorization(),
+                capture_session_id: target.credential.capture_session_id().to_string(),
+                proxy_authority: format!("{}:{}", target.url.host(), target.url.port()),
                 intercept_hosts: intercept_hosts
                     .into_iter()
                     .map(|host| host.to_ascii_lowercase())
@@ -666,6 +750,20 @@ impl DeviceRelay {
     /// The bound address.
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
         self.listener.local_addr()
+    }
+
+    /// The link a credential shim of this relay's session talks to the
+    /// remote proxy on ([`ShimLink`]). `None` for a guest relay: a
+    /// devcontainer or VM guest's login lives inside the guest, where no
+    /// shim of this host runs, so its switches are substituted, and its
+    /// relay exposes nothing more than the provider tunnels it always did.
+    pub fn credential_shim_link(&self) -> Option<ShimLink> {
+        if self.inner.guest_access.is_some() {
+            return None;
+        }
+        Some(ShimLink {
+            inner: Arc::clone(&self.inner),
+        })
     }
 
     /// Serve connections until the task is dropped. Connections are tasks of
@@ -911,6 +1009,225 @@ async fn tunnel_locally(
     Ok(())
 }
 
+/// Why a connection to the remote proxy could not be opened.
+enum RemoteDialError {
+    /// The TCP connection or the handshake did not complete in time, or the
+    /// connection was refused.
+    Unreachable,
+    /// The handshake failed (the certificate is not the verified CA's).
+    Tls(std::io::Error),
+}
+
+/// A TLS connection to the remote proxy, trusting only the verified CA.
+async fn dial_remote(
+    inner: &RelayInner,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, RemoteDialError> {
+    let tcp = match tokio::time::timeout(
+        STEP_TIMEOUT,
+        TcpStream::connect(inner.remote_authority.as_str()),
+    )
+    .await
+    {
+        Ok(Ok(tcp)) => tcp,
+        Ok(Err(_)) | Err(_) => return Err(RemoteDialError::Unreachable),
+    };
+    match tokio::time::timeout(
+        STEP_TIMEOUT,
+        inner.connector.connect(inner.server_name.clone(), tcp),
+    )
+    .await
+    {
+        Ok(Ok(tls)) => Ok(tls),
+        Ok(Err(error)) => Err(RemoteDialError::Tls(error)),
+        Err(_) => Err(RemoteDialError::Unreachable),
+    }
+}
+
+/// Why a credential shim link was not opened ([`ShimLink::open`]). No
+/// variant carries the token or the shim key.
+#[derive(Debug, thiserror::Error)]
+pub enum ShimLinkError {
+    /// The remote proxy could not be reached.
+    #[error("the remote LLM proxy could not be reached")]
+    Unreachable,
+    /// The TLS handshake with the remote proxy failed.
+    #[error("TLS to the remote LLM proxy failed: {0}")]
+    Tls(String),
+    /// The remote proxy refused the link.
+    #[error("the remote LLM proxy refused the credential shim link: {status} {code}")]
+    Refused {
+        /// The answer's status.
+        status: u16,
+        /// The answer's error code, when it carried one.
+        code: String,
+    },
+    /// The connection failed.
+    #[error("credential shim link I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl ShimLinkError {
+    /// Whether retrying cannot help: the proxy refused the link for a
+    /// reason it will give again ([`super::shim_link::refusal_is_final`]),
+    /// or its certificate is not the verified CA's.
+    pub fn is_final(&self) -> bool {
+        match self {
+            Self::Refused { status, .. } => super::shim_link::refusal_is_final(*status),
+            Self::Tls(_) => true,
+            Self::Unreachable | Self::Io(_) => false,
+        }
+    }
+}
+
+/// An open shim link: the TLS connection after the proxy's `101`, and any
+/// bytes of the shim protocol read past the `101`'s head.
+pub type OpenShimLink = (tokio_rustls::client::TlsStream<TcpStream>, Vec<u8>);
+
+/// The credential shim's link to the remote proxy
+/// ([`super::shim_link`]; [`DeviceRelay::credential_shim_link`]): one
+/// connection of the relay's own, on the relay's trust and credential,
+/// carrying the session's shim channel.
+pub struct ShimLink {
+    inner: Arc<RelayInner>,
+}
+
+/// The shortest and longest wait before a shim link is opened again.
+const SHIM_LINK_BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
+
+impl ShimLink {
+    /// The capture session the link is for.
+    pub fn capture_session_id(&self) -> &str {
+        &self.inner.capture_session_id
+    }
+
+    /// Open the link: `POST` the attach `request` to
+    /// [`super::shim_link::CREDENTIAL_SHIM_PATH`] with the relay's
+    /// `Proxy-Authorization` and an `Upgrade` to the shim protocol; the
+    /// connection, once the proxy answers `101`.
+    pub async fn open(
+        &self,
+        request: &super::shim_link::ShimAttachRequest,
+    ) -> Result<OpenShimLink, ShimLinkError> {
+        use super::shim_link::{CREDENTIAL_SHIM_PATH, CREDENTIAL_SHIM_PROTOCOL};
+        let mut remote = dial_remote(&self.inner).await.map_err(|error| match error {
+            RemoteDialError::Unreachable => ShimLinkError::Unreachable,
+            RemoteDialError::Tls(error) => ShimLinkError::Tls(error.to_string()),
+        })?;
+        let mut body = serde_json::to_vec(request).map_err(std::io::Error::other)?;
+        let head = format!(
+            "POST {CREDENTIAL_SHIM_PATH} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: \
+             {authorization}\r\nConnection: Upgrade\r\nUpgrade: {CREDENTIAL_SHIM_PROTOCOL}\r\n\
+             Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n",
+            authority = self.inner.proxy_authority,
+            authorization = self.inner.authorization,
+            length = body.len(),
+        );
+        let mut head = head.into_bytes();
+        let sent = async {
+            remote.write_all(&head).await?;
+            remote.write_all(&body).await?;
+            remote.flush().await
+        }
+        .await;
+        // Both held a secret (the token, the key); scrubbed before they are
+        // freed.
+        head.iter_mut().for_each(|byte| *byte = 0);
+        body.iter_mut().for_each(|byte| *byte = 0);
+        sent?;
+        let (answer, rest) = read_head(&mut remote).await?;
+        let status = std::str::from_utf8(&answer)
+            .ok()
+            .and_then(|text| text.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status == 101 {
+            return Ok((remote, rest));
+        }
+        // The refusal's JSON error code, from what fits in a small body.
+        let mut refusal = rest;
+        let _ = tokio::time::timeout(
+            STEP_TIMEOUT,
+            (&mut remote)
+                .take(MAX_ERROR_BODY_BYTES.saturating_sub(refusal.len()) as u64)
+                .read_to_end(&mut refusal),
+        )
+        .await;
+        let code = serde_json::from_slice::<serde_json::Value>(&refusal)
+            .ok()
+            .and_then(|value| value["error"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        Err(ShimLinkError::Refused { status, code })
+    }
+
+    /// Run the session's credential shim for `launch` with `key` until the
+    /// task is dropped: open the link, answer the proxy's orders with a
+    /// [`ah_credentials::switch_shim::NativeLoginWriter`] rooted at
+    /// `launch.root`, and open it again when it ends, until the proxy
+    /// refuses it for good ([`ShimLinkError::is_final`]). A root the writer
+    /// refuses (the user's real home or an ancestor of it) runs no shim, and
+    /// the session's switches are substituted.
+    ///
+    /// Each connection gets a fresh writer: the proxy numbers the orders of
+    /// each attached channel from 1, and no order of a closed connection can
+    /// arrive on a new one.
+    pub async fn serve(
+        self,
+        launch: super::shim_link::CredentialShimLaunch,
+        key: ah_credentials::switch_shim::ShimKey,
+    ) {
+        use ah_credentials::switch_shim::{NativeLoginWriter, serve_shim_channel};
+        use tokio::io::AsyncReadExt as _;
+        let writer =
+            || NativeLoginWriter::new(&launch.root, self.capture_session_id(), key.clone());
+        if let Err(error) = writer() {
+            tracing::warn!(
+                agent = launch.agent.cli_arg(),
+                %error,
+                "credential shim: its configuration root is refused; the session's account \
+                 switches are substituted"
+            );
+            return;
+        }
+        let request = launch.attach_request(key.clone());
+        let (first, longest) = SHIM_LINK_BACKOFF;
+        let mut backoff = first;
+        loop {
+            match self.open(&request).await {
+                Ok((stream, rest)) => {
+                    backoff = first;
+                    tracing::info!(
+                        agent = launch.agent.cli_arg(),
+                        version = %launch.version,
+                        "credential shim attached to the remote proxy"
+                    );
+                    let Ok(mut native) = writer() else {
+                        return;
+                    };
+                    let (reader, output) = tokio::io::split(stream);
+                    let reader = std::io::Cursor::new(rest).chain(reader);
+                    match serve_shim_channel(reader, output, &mut native).await {
+                        Ok(()) => tracing::info!("credential shim link closed by the proxy"),
+                        Err(error) => tracing::info!(%error, "credential shim link ended"),
+                    }
+                }
+                Err(error) if error.is_final() => {
+                    tracing::warn!(
+                        %error,
+                        "credential shim: the link is refused; the session's account switches \
+                         are substituted"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    tracing::info!(%error, "credential shim: the link failed; retrying");
+                }
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(longest);
+        }
+    }
+}
+
 /// A provider target goes to the remote proxy, over TLS trusting only the
 /// verified CA, with the relay's own `Proxy-Authorization`.
 async fn forward_to_remote(
@@ -920,31 +1237,9 @@ async fn forward_to_remote(
     early: Vec<u8>,
 ) -> std::io::Result<()> {
     let unreachable = "the remote LLM proxy could not be reached";
-    let tcp = match tokio::time::timeout(
-        STEP_TIMEOUT,
-        TcpStream::connect(inner.remote_authority.as_str()),
-    )
-    .await
-    {
-        Ok(Ok(tcp)) => tcp,
-        Ok(Err(_)) | Err(_) => {
-            return respond(
-                &mut agent,
-                "502 Bad Gateway",
-                "remote_relay_proxy_unreachable",
-                unreachable,
-            )
-            .await;
-        }
-    };
-    let mut remote = match tokio::time::timeout(
-        STEP_TIMEOUT,
-        inner.connector.connect(inner.server_name.clone(), tcp),
-    )
-    .await
-    {
-        Ok(Ok(tls)) => tls,
-        Ok(Err(error)) => {
+    let mut remote = match dial_remote(inner).await {
+        Ok(tls) => tls,
+        Err(RemoteDialError::Tls(error)) => {
             tracing::warn!(%error, "device relay: TLS to the remote proxy failed");
             return respond(
                 &mut agent,
@@ -954,7 +1249,7 @@ async fn forward_to_remote(
             )
             .await;
         }
-        Err(_) => {
+        Err(RemoteDialError::Unreachable) => {
             return respond(
                 &mut agent,
                 "502 Bad Gateway",
@@ -1091,6 +1386,10 @@ pub struct RelayLaunch {
     /// The session-scoped hosts the session's placeholder login needs
     /// (`--remote-proxy-session-host`; [`DeviceRelay::bind`]).
     pub session_hosts: Vec<String>,
+    /// The session's credential shim, when the launcher runs one
+    /// (`--remote-proxy-credential-shim-*`; its key is on the credential
+    /// pipe).
+    pub credential_shim: Option<super::shim_link::CredentialShimLaunch>,
     /// The agent command and its arguments.
     pub command: Vec<String>,
 }
@@ -1114,11 +1413,19 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         inherit_child_stdio,
         strip_cmdtrace_skip_guard,
         session_hosts,
+        credential_shim,
         command,
     } = launch;
     let Some(program) = command.first() else {
         return Err(RelayError::Invalid("child command is required".to_string()));
     };
+    let shim_key = credential.shim_key();
+    if credential_shim.is_some() && shim_key.is_none() {
+        return Err(RelayError::Credential(
+            "a credential shim was requested, but the credential pipe carried no shim key"
+                .to_string(),
+        ));
+    }
     let ca_pem = load_verified_ca(&ca_path, &ca_sha256, remote.bare_host())?;
     std::fs::create_dir_all(&out_dir)?;
     let trusted_ca = out_dir.join(REMOTE_CA_FILE_NAME);
@@ -1136,6 +1443,7 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     )
     .await?;
     let relay_addr = relay.local_addr()?;
+    let shim_link = relay.credential_shim_link();
     let relay_task = tokio::spawn(relay.run());
 
     let metadata = serde_json::json!({
@@ -1146,6 +1454,13 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         "ca_cert": trusted_ca,
         "ca_sha256": ca_sha256.trim().to_ascii_lowercase(),
         "inherit_child_stdio": inherit_child_stdio,
+        // What the session's credential shim runs beside (never its key).
+        "credential_shim": credential_shim.as_ref().map(|shim| serde_json::json!({
+            "agent": shim.agent.cli_arg(),
+            "version": shim.version,
+            "layout": super::shim_link::layout_arg(shim.layout),
+            "root": shim.root,
+        })),
     });
     std::fs::write(
         out_dir.join("launcher.json"),
@@ -1193,7 +1508,21 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
             );
         }
     }
+    // The shim starts just before the agent, so no step that can fail
+    // between them leaves it running without one, and ends with it.
+    let shim_task = match (&credential_shim, shim_key, shim_link) {
+        (Some(launch), Some(key), Some(link)) => {
+            Some(tokio::spawn(link.serve(launch.clone(), key)))
+        }
+        _ => None,
+    };
     let status = child.status().await;
+    // The agent is gone: its shim goes with it, which closes its link, and
+    // the proxy detaches the session's channel.
+    if let Some(shim_task) = shim_task {
+        shim_task.abort();
+        let _ = shim_task.await;
+    }
     relay_task.abort();
     let _ = relay_task.await;
     Ok(status?.code().unwrap_or(128))
@@ -1242,6 +1571,36 @@ mod tests {
         }
         let oversized = vec![b'a'; MAX_CREDENTIAL_BYTES + 1];
         assert!(RelayCredential::parse(&oversized).is_err());
+    }
+
+    /// The credential shim's key travels on the credential pipe beside the
+    /// token: parsed, redacted, and refused when malformed.
+    #[test]
+    fn credential_payload_carries_the_shim_key() {
+        let key = "ab12".repeat(16);
+        let payload = format!(
+            r#"{{"capture_session_id":"{ID}","token":"ahpx_fake_token","credential_shim_key":"{key}"}}"#
+        );
+        let credential = RelayCredential::parse(payload.as_bytes()).expect("valid payload");
+        let parsed = credential.shim_key().expect("a shim key");
+        assert!(
+            parsed.matches(&ah_credentials::switch_shim::ShimKey::from_text(
+                key.clone()
+            ))
+        );
+        assert!(!format!("{credential:?}").contains(&key));
+        // Without one, there is none.
+        let plain = format!(r#"{{"capture_session_id":"{ID}","token":"ahpx_fake_token"}}"#);
+        assert!(RelayCredential::parse(plain.as_bytes()).expect("plain").shim_key().is_none());
+        for bad in ["", "has space", &"k".repeat(MAX_SHIM_KEY_BYTES + 1)] {
+            let payload = format!(
+                r#"{{"capture_session_id":"{ID}","token":"t","credential_shim_key":"{bad}"}}"#
+            );
+            assert!(
+                RelayCredential::parse(payload.as_bytes()).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -1343,6 +1702,19 @@ mod tests {
         );
         // Nothing can read it a second time.
         assert!(read_credential_fifo(&fifo).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn credential_fifo_hands_over_the_shim_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = ah_credentials::switch_shim::ShimKey::generate();
+        let fifo = create_credential_fifo_with_shim_key(dir.path(), ID, "ahpx_fake", Some(&key))
+            .expect("create FIFO");
+        let credential = read_credential_fifo(&fifo).await.expect("read FIFO");
+        assert_eq!(credential.capture_session_id(), ID);
+        assert!(credential.shim_key().expect("the key").matches(&key));
+        assert!(!fifo.exists(), "the FIFO is unlinked once read");
     }
 
     #[cfg(unix)]

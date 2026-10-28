@@ -614,6 +614,10 @@ class Profile:
     # Launch-time environment a switch method needs (a documented hook it
     # drives); recorded with the result, which is then not vanilla.
     method_env: dict[str, Callable[[RunContext], dict[str, str]]] = field(default_factory=dict)
+    # `--login-delivery env`: the account-A login handed in the agent's
+    # environment as well as in its file (a launch-time delivery Agent
+    # Harbor uses; recorded with the result, which is then not vanilla).
+    login_env: Callable[[RunContext, Account], dict[str, str]] | None = None
     # The session the `programmatic` method needs: the agent's own embedding
     # interface (Codex's `app-server`, Claude Code's SDK stream).
     programmatic_session: str = "headless"
@@ -1095,19 +1099,29 @@ def grok_answer(probe: "Probe", request: Request) -> Exchange:
 # ---- OpenCode (ChatGPT login) ---------------------------------------------
 
 
+def opencode_login_document(account: Account) -> dict[str, object]:
+    """OpenCode's `auth.json` for `account`'s ChatGPT login, as
+    `opencode auth login` writes it."""
+    return {
+        "openai": {
+            "type": "oauth",
+            "refresh": account.refresh_token,
+            "access": account.access_token,
+            "expires": FAR_FUTURE * 1000,
+            "accountId": account.account_id,
+        }
+    }
+
+
 def opencode_write_login(ctx: RunContext, account: Account) -> None:
-    write_json(
-        ctx.home / ".local" / "share" / "opencode" / "auth.json",
-        {
-            "openai": {
-                "type": "oauth",
-                "refresh": account.refresh_token,
-                "access": account.access_token,
-                "expires": FAR_FUTURE * 1000,
-                "accountId": account.account_id,
-            }
-        },
-    )
+    write_json(ctx.home / ".local" / "share" / "opencode" / "auth.json", opencode_login_document(account))
+
+
+def opencode_login_env(_ctx: RunContext, account: Account) -> dict[str, str]:
+    """The same login in `OPENCODE_AUTH_CONTENT`, which OpenCode reads in
+    place of `auth.json`: how an Agent Harbor remote-mode launch hands
+    OpenCode its placeholder login (Credential-Switching-Shim.md Q4)."""
+    return {"OPENCODE_AUTH_CONTENT": json.dumps(opencode_login_document(account))}
 
 
 def opencode_is_inference(request: Request) -> bool:
@@ -2578,6 +2592,7 @@ register(
         hosts=profile_hosts("chatgpt.com", "auth.openai.com", "api.openai.com", "models.dev", "opencode.ai"),
         login_files=(".local/share/opencode/auth.json",),
         write_login=opencode_write_login,
+        login_env=opencode_login_env,
         unavailable_methods={
             "programmatic": "its server's `PUT /auth/:id` writes the same auth.json the native-file method rewrites",
         },
@@ -3051,6 +3066,10 @@ def run_inside(args: argparse.Namespace) -> int:
         method_env_factory = profile.method_env.get(args.method)
         if method_env_factory is not None:
             extra_env.update(method_env_factory(ctx))
+        if args.login_delivery == "env":
+            if profile.login_env is None:
+                raise RuntimeError(f"{profile.name}: no login delivery in the environment is defined")
+            extra_env.update(profile.login_env(ctx, accounts["A"]))
         env.update(extra_env)
 
         profile.write_login(ctx, accounts["A"])
@@ -3127,6 +3146,7 @@ def run_inside(args: argparse.Namespace) -> int:
             "max_faults": args.max_faults,
             "session": args.session,
             "write_mode": args.write_mode,
+            "login_delivery": args.login_delivery,
             "next_turn_delay": args.next_turn_delay,
             "network": "unshare -rn (loopback only)",
         },
@@ -3429,6 +3449,7 @@ def run(args: argparse.Namespace) -> int:
     argv += ["--max-faults", str(args.max_faults), "--timeout", str(args.timeout)]
     argv += ["--session", args.session, "--write-mode", args.write_mode]
     argv += ["--next-turn-delay", str(args.next_turn_delay)]
+    argv += ["--login-delivery", args.login_delivery]
     if args.binary:
         argv += ["--binary", str(Path(args.binary).resolve())]
     for item in args.extra_env or []:
@@ -4116,6 +4137,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         choices=("headless", "interactive", "app-server", "sdk"),
         default="headless",
         help="Headless one-shot run, or the agent's TUI driven through a private tmux server.",
+    )
+    run_parser.add_argument(
+        "--login-delivery",
+        choices=("file", "env"),
+        default="file",
+        help=(
+            "Diagnosis: `env` also hands the account-A login in the agent's environment "
+            "(OpenCode's OPENCODE_AUTH_CONTENT, as a remote-mode launch does); "
+            "the result is marked not vanilla."
+        ),
     )
     run_parser.add_argument(
         "--extra-env",
