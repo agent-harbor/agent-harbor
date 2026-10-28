@@ -25,9 +25,11 @@
 //!
 //! # Mocks
 //!
-//! None. Every account, device and credential is an invented fixture, and the
-//! "secrets" in the registry's credential files are marker strings that exist
-//! only to be searched for in the output.
+//! The provider, where a test needs one: `UsageProvider` and `HeldProvider`
+//! replace the provider APIs on loopback, each justified where it is defined.
+//! Nothing else. Every account, device and credential is an invented fixture,
+//! and the "secrets" in the registry's credential files are marker strings
+//! that exist only to be searched for in the output.
 
 #![cfg(unix)]
 
@@ -3034,4 +3036,137 @@ async fn e2e_account_limits_history_route_and_cli() {
             assert_no_token_shaped_word(&format!("--history {stream}"), text);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// A refresh in flight does not hold the status (milestone AL25, review R1)
+// ---------------------------------------------------------------------------
+
+/// A provider usage API that accepts each connection and never answers
+/// until released, so a refresh is held in flight for as long as the call's
+/// own timeout (`ah_account_limits::api_collectors::CALL_TIMEOUT`) allows.
+/// No fixture server can hold a call open deterministically; this one
+/// replaces `api.anthropic.com` on loopback for the same reasons as
+/// `UsageProvider` (no real accounts in CI, blast radius).
+struct HeldProvider {
+    url: String,
+    accepted: tokio::sync::mpsc::UnboundedReceiver<std::time::Instant>,
+    held: std::sync::Arc<std::sync::Mutex<Vec<tokio::net::TcpStream>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl HeldProvider {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind the held provider");
+        let url = format!("http://{}", listener.local_addr().expect("its address"));
+        let (sender, accepted) = tokio::sync::mpsc::unbounded_channel();
+        let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let task = tokio::spawn({
+            let held = held.clone();
+            async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    held.lock().expect("the held connections").push(stream);
+                    let _ = sender.send(std::time::Instant::now());
+                }
+            }
+        });
+        Self {
+            url,
+            accepted,
+            held,
+            task,
+        }
+    }
+
+    /// Close every held connection: each call held open fails at once.
+    fn release(&self) {
+        self.held.lock().expect("the held connections").clear();
+    }
+}
+
+impl Drop for HeldProvider {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.release();
+    }
+}
+
+/// Milestone AL25: plain `ah credentials status` (no `--refresh`) never waits
+/// for a refresh in flight. The daemon's staleness trigger refreshes the
+/// never-read `claude:work-a` through the usage API, which holds the call
+/// open; the command meanwhile prints the stored state at once, the account's
+/// AGE marked `refreshing…` (spec § Staleness-triggered refresh and the
+/// setup-token probe, "In-flight refreshes"). The trigger is off while the
+/// daemon starts and turned on after (the daemon re-reads its configuration
+/// every tick), so the held call starts while the test waits for it, and
+/// its call timeout cannot run out during the daemon's start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_plain_status_does_not_wait_for_a_refresh_in_flight() {
+    let mut log = TestLog::new("refresh_in_flight");
+    let mut provider = HeldProvider::start().await;
+    let fixture = Fixture::new("ah-al25-i-").await;
+    fixture.without_auto_refresh();
+    let start = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &[], Some(&provider.url)),
+            &[],
+            &mut log,
+        )
+        .await;
+    assert!(
+        start.success,
+        "the daemon's first status failed; see {}",
+        log.path.display()
+    );
+    assert!(
+        !row(&start.stdout, "claude:work-a").contains("refreshing"),
+        "no refresh while the trigger is off: {}",
+        start.stdout
+    );
+
+    // The trigger's default (on); the next tick (every 30 s) refreshes.
+    std::fs::remove_file(fixture.home().join("config.toml")).expect("drop the configuration");
+    let accepted_at = tokio::time::timeout(Duration::from_secs(120), provider.accepted.recv())
+        .await
+        .expect("the staleness trigger calls the usage API")
+        .expect("the held provider runs");
+    log.note(&format!(
+        "held call accepted {:?} ago",
+        accepted_at.elapsed()
+    ));
+
+    let started = std::time::Instant::now();
+    let status = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &[], Some(&provider.url)),
+            &[],
+            &mut log,
+        )
+        .await;
+    let took = started.elapsed();
+    log.note(&format!("plain status took {took:?}"));
+    assert!(
+        status.success,
+        "plain status failed; see {}",
+        log.path.display()
+    );
+    // The mark is the proof: a status that waited for the refresh would
+    // print the account after it ended, unmarked.
+    let work_a = row(&status.stdout, "claude:work-a");
+    assert!(
+        work_a.contains("refreshing…"),
+        "the held refresh is marked: {work_a}"
+    );
+    assert!(
+        took < ah_account_limits::api_collectors::CALL_TIMEOUT,
+        "the status did not wait out the held call ({took:?})"
+    );
+    assert!(
+        !row(&status.stdout, "codex:work-b").contains("refreshing"),
+        "an account no collector serves is not marked: {}",
+        status.stdout
+    );
+    provider.release();
 }
