@@ -32,11 +32,12 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 - `FM9`: Inbox CLI (`ah inbox list|watch|next|prev`), Server Cursors, Multiplexer Focus Cascade, Status-Line Inbox/Progress & Unified Task-Details Navigation (`FM-AREQ11`, `FM-AREQ16`, `FM-AREQ17`, `FM-AREQ18`, `FM-AREQ22`, `FM-AREQ23`)
 - `FM10`: Observed Session Tree (`ah session tree --observed`), Multiplexer Capability Tiers (`MuxCapabilities`), 3-Group Session Views & Fleet Overview (`FM-AREQ11`, `FM-AREQ20`, `FM-AREQ21`, `FM-AREQ25`)
 - `FM11`: Variant Sweeps (`--shared-context-fork`), Multi-Agent Variant Execution, Day-1 Engineering Starter Packs & Issue-Tracker Work Intake (`FM-AREQ9`, `FM-AREQ10`, `FM-AREQ26`, `FM-AREQ27`, `FM-AREQ28`)
+- `FM12`: Repeatable Empirical Upstream Prompt-Cache Validation Suite (`just probe-prompt-cache-expectations`) (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`)
 
 * Milestones
 
 - [X] FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
-- [ ] FM1: Workspace Index, Org-Mode Manager Journal Linter & Config
+- [ ] FM1: Workspace Index, Declarative Org-Mode Manager Journal Schema Enforcer & Config
 - [ ] FM2: File-Group Delta Watchers, Cross-Agent Context Cloning & Notification Routing
 - [ ] FM3: Two-Tier Persistent Manager, Initiative Pipeline, Conflict Detection & Reorganization
 - [ ] FM4: Fork-from-Main-Manager Execution (--loop smart) & Pre-Teardown Experience Preservation
@@ -47,6 +48,7 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 - [ ] FM9: Inbox CLI, Server Cursors, Multiplexer Focus Cascade, Status-Line Inbox & Unified Navigation
 - [ ] FM10: Observed Session Tree, Multiplexer Capability Tiers, 3-Group Session Views & Fleet Overview
 - [ ] FM11: Variant Sweeps (--shared-context-fork), Multi-Agent Variants, Starter Packs & Issue-Tracker Intake
+- [ ] FM12: Repeatable Empirical Upstream Prompt-Cache Validation Suite (just probe-prompt-cache-expectations)
 
 ** FM0: Specification and Prompt Alignment for Fleet & Campaign Manager
    :PROPERTIES:
@@ -80,14 +82,14 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
     - =ah-lib/agents/manager/Executive-Trajectory-Review.md= — Executive / CEO trajectory review prompt template
     - =ah-lib/roles/default-autonomy.md= — Built-in default autonomy guide
 
-** FM1: Workspace Index, Org-Mode Manager Journal Linter & Config
+** FM1: Workspace Index, Declarative Org-Mode Manager Journal Schema Enforcer & Config
    :PROPERTIES:
    :status: planned
    :depends_on: FM0
    :complexity: medium
    :END:
 
-   Implement the configuration schema, shared Org-mode Manager Journal parser/validator, `ah lint` rules, and `ah spec bootstrap-index` generator for the Three-Part Manager Context (`FM-AREQ12`, `FM-AREQ15`), plus the `ah lint` / `ah milestone validate` graduation gate ensuring `- [ ] FM0` / `- [ ] M0` is checked off when a milestone file has non-empty `*** Spec Changes`.
+   Implement the configuration schema, a hybrid declarative Org-mode schema (`ah-lib/specs/manager-journal.schema.toml` overridable via `--ah-lib-overlay` or `.ah/manager-journal.schema.toml`) backed by a fast generic Rust enforcer in `crates/ah-domain-types/src/manager_journal.rs` and `ah lint`, TypeScript journal helpers in `packages/workflow-sdk/src/manager-journal.ts` for `ah-lib` workflows, and the `ah spec bootstrap-index` generator (`FM-AREQ12`, `FM-AREQ15`), plus the `ah lint` / `ah milestone validate` graduation gate ensuring `- [ ] FM0` / `- [ ] M0` is checked off when a milestone file has non-empty `*** Spec Changes`.
 
 *** Spec Changes
     - =specs/Manager-Agent.md= (`§Three-Part Manager Context`, `§Configuration`)
@@ -101,13 +103,13 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
       - `[fleet_manager]`: `enabled = false`, `workspaces = ["*"]`, `context-token-budget = 200000`, `manager-journal-window-tokens = 40000`, `conversation-stickiness-secs = 1800`, `agent = "claude"`, `model = "opus"`.
       - `[manager_agent.campaign]`: `context-token-budget = 150000`, `manager-journal-window-tokens = 30000`, `conversation-stickiness-secs = 1800`.
       - `[manager_agent.distillation]`: `mode = "both"` (`"fork" | "inline" | "both" | "off"`), `approval = "post-hoc-review"` (`"post-hoc-review" | "require-approval"`).
-    - [ ] Implement a pure, reusable Org-mode Manager Journal parser and validator in `crates/ah-domain-types/src/manager_journal.rs` (new) so both `ah-cli` (`ah lint`) and `ah-notification-routing` (`FM2`) can parse and validate journal entries without circular crate dependencies:
-      - Validate entry files under `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` and `<manager-journal-dir>/standing-state.org`.
-      - Enforce that each entry has an Org heading, timestamp, `:PROPERTIES:` drawer (`:SESSION_ID:`, `:SCOPE:` with values `fleet | campaign | repo`, `:CAMPAIGN:` required when `:SCOPE: campaign`, `:REPOS:` required when `:SCOPE: repo`, `:CONFIDENCE:`, `:SUPERSEDES:`, and `:REFS:` with at least one concrete artifact pointer), and a concise 2–6 line body (rejecting raw transcript dumps > 12 lines).
+    - [ ] Author the declarative Manager Journal schema in `ah-lib/specs/manager-journal.schema.toml` (new, loaded via `ah-lib-loader` and overridable per workspace via `--ah-lib-overlay` or `.ah/manager-journal.schema.toml`) and implement a generic schema-driven Org validator in `crates/ah-domain-types/src/manager_journal.rs` (new) alongside TypeScript reader/writer helpers in `packages/workflow-sdk/src/manager-journal.ts` (new, reusing `js-libs/milestones-file/src/org-parse.ts`):
+      - The declarative schema defines required/optional `:PROPERTIES:` keys, allowed enums/patterns (`:SCOPE:` in `["fleet", "campaign", "repo"]`), conditional property rules (`:CAMPAIGN:` required when `:SCOPE: campaign`; `:REPOS:` required when `:SCOPE: repo`; `:REFS:` non-empty coordinate list), and body line limits (`max_lines = 12`, warning above `6`), while allowing workspaces to declare additional custom properties without recompiling Rust.
+      - Both `ah-cli` (`ah lint`) and `ah-notification-routing` (`FM2`) invoke the fast Rust enforcer (`ah_domain_types::manager_journal::validate_journal_entry`), while `ah-lib` TypeScript loops (`FM3`–`FM7`) use `packages/workflow-sdk/src/manager-journal.ts`.
     - [ ] Register two new lint rules in `ALL_RULES` (`crates/ah-cli/src/lint/rules.rs` and `crates/ah-cli/src/lint.rs`):
-      - `manager-journal-entry`: invokes `ah_domain_types::manager_journal::validate_journal_entry` on `.ah/manager-journal/**/*.org` files.
+      - `manager-journal-entry`: invokes `ah_domain_types::manager_journal::validate_journal_entry` (driven by `manager-journal.schema.toml`) on `.ah/manager-journal/**/*.org` files.
       - `unverified-m0-graduation`: rejects a `.milestones.org` file when any milestone has non-empty `*** Spec Changes` while `- [ ] M0` / `- [ ] FM0` remains unchecked (`[ ]`), and invoke the same check from `ah milestone validate` (`crates/ah-cli/src/milestone.rs`).
-    - [ ] Extend `crates/ah-cli/src/spec.rs` with `ah spec bootstrap-index [--workspace <path>] [--output <path>]` (handling `"bootstrap-index"` alongside `"status"` in `SpecArgs` while preserving positional `ah spec [<target>]`), which scans the workspace root repository and inner project repositories (`README*`, `specs/`, `ah-lib/specs/`) to deterministically generate or refresh `.ah/workspace-index.md` (`# Part 1 — Workspace & Project Overview` + `# Part 2 — Specification Index`) and `.ah/manager-journal/standing-state.org`.
+    - [ ] Extend `crates/ah-cli/src/spec.rs` and `ah-lib/workflows/spec.ts` with `ah spec bootstrap-index [--workspace <path>] [--output <path>]` (handling `"bootstrap-index"` alongside `"status"` in `SpecArgs` while preserving positional `ah spec [<target>]`), which scans the workspace root repository and inner project repositories (`README*`, `specs/`, `ah-lib/specs/`) to deterministically generate or refresh `.ah/workspace-index.md` (`# Part 1 — Workspace & Project Overview` + `# Part 2 — Specification Index`) and `.ah/manager-journal/standing-state.org`.
 
 *** Verification
     - test_name: test_manager_config_sections_deserialization_and_defaults
@@ -116,11 +118,11 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
       status: pending
       falsifying_mutation: Changing [fleet_manager] context-token-budget default from 200000 to 120000 fails the assertion
       negative_control: An unknown key under [manager_agent.context] is rejected by the config-core schema validator
-    - test_name: test_manager_journal_org_validator_accepts_fleet_campaign_and_repo_scopes
+    - test_name: test_declarative_manager_journal_schema_enforcer_and_custom_overlay
       file: crates/ah-domain-types/src/manager_journal.rs
-      description: Unit test verifying that valid .ah/manager-journal/YYYY/MM/DATETIME-slug.org entries across all three :SCOPE: values (fleet, campaign with :CAMPAIGN:, repo with :REPOS:) and standing-state.org pass validation.
+      description: Unit test verifying that the Rust generic schema enforcer loads `ah-lib/specs/manager-journal.schema.toml`, accepts valid entries across `fleet`, `campaign`, and `repo` scopes, and enforces a custom property rule (e.g. `:TICKET:`) when supplied via a workspace schema overlay without recompiling.
       status: pending
-      vacuity_guard: Asserts parsed properties match expected session_id, scope, campaign, repos, and refs list
+      vacuity_guard: Asserts parsed properties match expected session_id, scope, campaign, repos, refs, and custom overlay properties
     - test_name: test_manager_journal_org_validator_rejects_missing_refs_and_bloated_body
       file: crates/ah-domain-types/src/manager_journal.rs
       description: Rejection twin using the same entry fixture with one mutated property per case: missing :REFS:, :SCOPE: campaign without :CAMPAIGN:, :SCOPE: repo without :REPOS:, and a 20-line raw transcript body each fail with a specific diagnostic.
@@ -138,18 +140,21 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
 
 *** Modules to Study & Entry Points
     - =crates/ah-config-types/src/lib.rs= & =crates/config-core/src/schema.rs= — Configuration types and schema validation
-    - =crates/ah-domain-types/src/lib.rs= — Shared domain types crate (add `manager_journal.rs`)
+    - =crates/ah-domain-types/src/lib.rs= & =js-libs/milestones-file/src/org-parse.ts= — Shared domain types crate and TypeScript Org parser
     - =crates/ah-cli/src/lint/rules.rs= & =crates/ah-cli/src/lint/parser.rs= — `ALL_RULES` registry and Org milestone parser
     - =crates/ah-cli/src/milestone.rs= — `ah milestone validate` implementation
-    - =crates/ah-cli/src/spec.rs= — `ah spec` CLI subcommand entry point
+    - =crates/ah-cli/src/spec.rs= & =ah-lib/workflows/spec.ts= — `ah spec` CLI subcommand and workflow
 
 *** Key Source Files
+    - =ah-lib/specs/manager-journal.schema.toml= (new)
     - =crates/ah-config-types/src/lib.rs=
     - =crates/config-core/src/schema.rs=
     - =crates/ah-domain-types/src/manager_journal.rs= (new)
+    - =packages/workflow-sdk/src/manager-journal.ts= (new)
     - =crates/ah-cli/src/lint/rules.rs=
     - =crates/ah-cli/src/milestone.rs=
     - =crates/ah-cli/src/spec.rs=
+    - =ah-lib/workflows/spec.ts=
     - =crates/ah-cli/tests/spec_bootstrap_and_journal_lint.rs= (new)
 
 ** FM2: File-Group Delta Watchers, Cross-Agent Context Cloning & Notification Routing
@@ -852,3 +857,55 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
     - =ah-lib/templates/starter-packs/flake-and-ci-healer.toml= (new)
     - =ah-lib/templates/starter-packs/pr-triage-and-review-desk.toml= (new)
     - =crates/ah-cli/tests/starter_packs_and_connect.rs= (new)
+
+** FM12: Repeatable Empirical Upstream Prompt-Cache Validation Suite (just probe-prompt-cache-expectations)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: FM2, FM4, FM11
+   :external_prereqs: 2026-10-14-Inbox-Prioritization.milestones.org#M1, 2026-10-14-Inbox-Prioritization.milestones.org#M9
+   :complexity: medium
+   :END:
+
+   Build a repeatable, dual-mode empirical prompt-cache validation harness (`scripts/probe_prompt_cache_expectations.py` and `just probe-prompt-cache-expectations`, following `scripts/probe_account_cache_affinity.py`) that runs deterministically against `llm-api-proxy`'s virtual-clock cache simulator in CI (`--mode simulator`) and can be re-run on demand or on a periodic schedule with real provider accounts (`--mode real --confirm-real-spend`) to verify that upstream LLM caching behaviors across all surfaces in `crates/ah-llm-cost/data/cache-surfaces.toml` still match our architectural expectations (`FM-AREQ8`, `FM-AREQ9`, `FM-AREQ12`).
+
+*** Spec Changes
+    - =specs/3rd-Party-Agents/Prompt-Caching.md= (`§Keeping This Current`, `§Repeatable Empirical Cache-Expectation Probes`)
+    - =docs/research/Prompt-Cache-Lifetimes/README.md= (`§Automated Re-Verification Suite`)
+
+*** Deliverables
+    - [ ] Implement `scripts/probe_prompt_cache_expectations.py` (new) and register `just probe-prompt-cache-expectations *args` in `justfile` with two execution modes (`--mode simulator` for zero-cost virtual-clock CI verification and `--mode real --confirm-real-spend` for live upstream verification using the cheapest model per surface with per-arm unique nonces so concurrent/repeated runs never cross-contaminate cache entries):
+      - **Probe 1 (`surface-ttl-and-keep-warm`)**: Automates the 4-arm nonce experiment from `docs/research/Prompt-Cache-Lifetimes/` (`Arm W` warm resume at +15s, `Arm C` untouched control past catalog TTL, `Arm F` fork keep-warm turn at $\frac{1}{2}\text{TTL}$ followed by parent resume past original TTL with a distinct user prompt, `Arm D` default TTL write inspection) across every configured surface (`claude` subscription & API key, `codex` ChatGPT plan & OpenAI API, `gemini`, `antigravity`, `openrouter`, `xai`, `deepseek`, `kimi`, `zai`).
+      - **Probe 2 (`manager-fork-cache-hit`)**: Warms a Manager session holding the Three-Part Manager Context (`Workspace Index` + `Manager Behavior Files` + `Manager Journal`) and spawns a `--loop smart` Manager fork (`FM4`) and a `Fork-to-Distill` fork (`FM5`) via Agent Harbor's real `--seed-from` path, asserting that Turn 1 of each fork reads $\ge 90\%$ of the parent's cached prefix (`cache_read_input_tokens`) with zero prefix-breaking header, tool-list, or system-prompt drift.
+      - **Probe 3 (`manager-monitor-delta-stability`)**: Appends an `ah agent monitor --until-event` turn carrying a new `.ah/manager-journal/` entry and `workspace_index.delta` to the warm Manager session and asserts that the entire preceding prefix is a cache hit without rewriting earlier turns.
+      - **Probe 4 (`variant-sweep-fan-out`)**: Warms a base exploration session and launches $K=3$ concurrent specialist reviewers via `ah review --shared-context-fork` (`FM11`), asserting all $K$ reviewers hit the exploration session's cached prefix on Turn 1 without cross-fork invalidation.
+    - [ ] Implement catalog drift detection in `scripts/probe_prompt_cache_expectations.py --check-catalog`: compares the recorded JSONL probe ledger (`<out-dir>/cache-expectations-ledger.jsonl`) against `crates/ah-llm-cost/data/cache-surfaces.toml` (TTL window, sliding vs. fixed expiry, `fork_keep_warm` status, and minimum cacheable token floor), exits non-zero with a structured drift report when an upstream provider or agent CLI update changes behavior, and emits a Markdown summary table ready to paste into `docs/research/Prompt-Cache-Lifetimes/`.
+
+*** Verification
+    - test_name: test_cache_expectations_probe_simulator_all_four_families
+      file: crates/llm-api-proxy/src/mitm.rs
+      description: Automated CI test running `scripts/probe_prompt_cache_expectations.py --mode simulator` against `llm-api-proxy`'s virtual-clock cache simulator across all 4 probe families (`surface-ttl-and-keep-warm`, `manager-fork-cache-hit`, `manager-monitor-delta-stability`, `variant-sweep-fan-out`) and verifying the ledger classifier and `--check-catalog` pass.
+      status: pending
+      falsifying_mutation: Injecting a 1-byte system-prompt mutation on the fork path causes `manager-fork-cache-hit` to report a cold prefix rewrite and fail the probe
+      negative_control: Running `--check-catalog` against a synthetic ledger where `fork_keep_warm` missed at 0.5x TTL exits non-zero naming the drifted surface row
+    - test_name: e2e_agent_fork_and_shared_context_prefix_byte_identity
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs
+      description: Higher-layer E2E test extending `e2e_agent_fork_reproduces_parent_prefix` in `tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs` to assert byte-for-byte prefix reproduction across Three-Part Manager Context forks, `ah agent monitor` delta turns, and `--shared-context-fork` reviewer fan-out.
+      status: pending
+      allowed_mocks: LLM API Proxy scenario mock for the LLM only
+
+*** Manual steps required
+    - Re-run `just probe-prompt-cache-expectations --mode real --confirm-real-spend` periodically (and after major upstream agent CLI or provider releases) using live provider credentials to confirm that upstream caching behavior still matches `crates/ah-llm-cost/data/cache-surfaces.toml`.
+
+*** Modules to Study & Entry Points
+    - =scripts/probe_account_cache_affinity.py= — Existing dual-mode (`simulator` + `real`) MITM cache probe harness to model after
+    - =crates/llm-api-proxy/src/mitm.rs= — `test_mitm_two_account_cache_isolation_probe_end_to_end` and virtual-clock cache simulator
+    - =docs/research/Prompt-Cache-Lifetimes/Claude-Code-Fork-Keep-Warm-Experiment.md= & =Codex-Fork-Keep-Warm-Experiment.md= — Multi-arm nonce experiment design
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs= — `e2e_agent_fork_reproduces_parent_prefix`
+
+*** Key Source Files
+    - =scripts/probe_prompt_cache_expectations.py= (new)
+    - =justfile=
+    - =crates/llm-api-proxy/src/mitm.rs=
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs=
+    - =specs/3rd-Party-Agents/Prompt-Caching.md=
+    - =docs/research/Prompt-Cache-Lifetimes/README.md=

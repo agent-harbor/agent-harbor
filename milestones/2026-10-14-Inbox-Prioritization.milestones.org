@@ -450,7 +450,7 @@
       status: pending
 
 *** Manual steps required
-    - Repeat the live fork keep-warm experiment (docs/research/Prompt-Cache-Lifetimes/Claude-Code-Fork-Keep-Warm-Experiment.md) through Agent Harbor's fork path on a Claude Code subscription, and record the result in the catalog's evidence.
+    - Repeat the live fork keep-warm experiment (docs/research/Prompt-Cache-Lifetimes/Claude-Code-Fork-Keep-Warm-Experiment.md) through Agent Harbor's fork path on a Claude Code subscription via the automated `just probe-prompt-cache-expectations --mode real --confirm-real-spend` suite ([[file:2026-10-28-Fleet-and-Campaign-Manager.milestones.org][2026-10-28-Fleet-and-Campaign-Manager.milestones.org]]#FM12), and record the result in the catalog's evidence.
     - Check each subscription provider's terms for automated keep-warm traffic, record the outcome in specs/Inbox-Prioritization.md, and enable auto per provider only where it is acceptable.
 
 *** Modules to Study & Entry Points
