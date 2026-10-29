@@ -94,10 +94,18 @@
      issuance binds the SVID to the real session and to the lease by id, so
      K2b's deadline should key on the lease id, not on the lease's
      =session_id=.
-   - Also not changed: the operations worker does not re-read the lease's
-     goal before a create, so a teardown that lands between a launch's
-     reservation check and the worker's claim still gets its resource
-     created and then deleted (the pre-existing window between enqueue and
-     claim; K2a refuses a launch whose reservation was already released).
+   - Found in review and fixed: reserving the lease before the token lets a
+     concurrent stop find it, flip its goal and run its delete op (which
+     finds no resource) /before/ a launch that had already passed its
+     reservation check enqueues the create; the launch's own second teardown
+     is the same, already finished delete op, so the worker created a VM
+     nothing deleted until the reconciler's next pass. The operations worker
+     now refuses a create op whose lease is no longer =creating= with goal
+     =running= (=operations_worker::process_create=), which also closes the
+     older window between enqueue and claim. What remains is a stop that
+     lands while the provider create itself is in flight, which the
+     reconciler reaps by tag (=desired = terminated=). Regression test:
+     =ah-cli= =cloud_vm_session_launcher_m2=
+     =a_create_op_never_runs_under_a_lease_torn_down_before_its_claim=.
    - Gap 3 (renewing SVIDs the daemon did not redeem) is unchanged and stays
      with K3.

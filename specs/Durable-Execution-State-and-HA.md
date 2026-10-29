@@ -379,7 +379,9 @@ provisioned-but-stopped host, so the lease carries a `lease_kind`:
   the lease, and the issuance records it (`issued_svids.lease_id`). The
   create op that follows reuses the reserved intent, and a reservation that
   was torn down before its launch never gets a substrate resource
-  (`CloudLaunchError::LeaseNotCreatable`). A reservation that is never
+  (`CloudLaunchError::LeaseNotCreatable`), nor does one torn down after the
+  launch enqueued its create: the operations worker runs a create op only
+  while its lease is still `creating` with goal `running`. A reservation that is never
   launched is the crash-after-intent case: `creating` with nothing on the
   substrate, resolved by the reconciler's tagged `list`.
   **Pending (K2b, owner decision D5 of 2026-10-28):** a `session_instance`

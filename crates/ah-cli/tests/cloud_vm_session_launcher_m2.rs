@@ -944,3 +944,120 @@ async fn an_unrouted_launch_reserves_nothing_and_fails_at_launch() {
     assert_eq!(daemon.reserve_instance_lease(&not_cloud).await, Ok(None));
     assert!(daemon.launch(&spec("tart", "k2a-unresolved-jti")).await.is_err());
 }
+
+/// K2a review: a stop that lands between a launch's reservation check and the
+/// worker's claim of its create op must never get a substrate resource. The
+/// handler reserves a session's lease before the token, so such a stop finds
+/// the lease, flips its goal to `terminated` and enqueues its delete; the
+/// worker then refuses the create, whichever of the two ops runs first.
+///
+/// Case A: the launch enqueued its create before the stop (the claim order
+/// of the outbox). Case B, the race the reservation opened: the stop's delete
+/// ran (finding no resource) before the launch, which had already passed its
+/// reservation check, enqueued the create; the launch's own second teardown
+/// is the same, already finished delete op, so a resource created then would
+/// be left behind.
+#[tokio::test]
+async fn a_create_op_never_runs_under_a_lease_torn_down_before_its_claim() {
+    use ah_local_db::{DEFAULT_CELL_ID, EnqueueOp, IdentityTuple, OperationsStore, ShardStore};
+
+    // ---- Case A: create enqueued, then the stop, then the worker. ----
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2a-review-stop-before-claim";
+    let lease_id = format!("lease-{jti}");
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let router: Arc<dyn VmSessionLauncher> = RoutingVmSessionLauncher::with_cloud(
+        RecordingLauncher::new("vm") as Arc<dyn VmSessionLauncher>,
+        None,
+        Some(
+            CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+                as Arc<dyn VmSessionLauncher>,
+        ),
+    );
+    let mut unminted = spec("aws-ec2", jti);
+    unminted.bootstrap_jwt = String::new();
+    router.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    router
+        .launch(&spec("aws-ec2", jti))
+        .await
+        .expect("launch under the reservation");
+    router.teardown(&spec("aws-ec2", jti)).await.expect("the concurrent stop");
+    let mut orchs: std::collections::BTreeMap<String, Arc<dyn CloudOrchestrator>> =
+        std::collections::BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+    assert!(
+        !mock.calls().iter().any(|c| c == "create_vm_with_bootstrap"),
+        "case A: nothing may be created under a torn-down lease: {:?}",
+        mock.calls()
+    );
+
+    // ---- Case B: the stop's delete runs before the create is enqueued. ----
+    let db = Database::open_in_memory().await.expect("in-memory db");
+    let pool = db.pool().clone();
+    let jti = "k2a-review-delete-before-create";
+    let lease_id = format!("lease-{jti}");
+    let mock = MockCloudOrchestrator::new("aws-ec2", pool.clone(), lease_id.clone());
+    let router: Arc<dyn VmSessionLauncher> = RoutingVmSessionLauncher::with_cloud(
+        RecordingLauncher::new("vm") as Arc<dyn VmSessionLauncher>,
+        None,
+        Some(
+            CloudVmSessionLauncher::new(mock.clone(), pool.clone(), identity())
+                as Arc<dyn VmSessionLauncher>,
+        ),
+    );
+    let mut unminted = spec("aws-ec2", jti);
+    unminted.bootstrap_jwt = String::new();
+    router.reserve_instance_lease(&unminted).await.expect("reserve the lease");
+    router.teardown(&unminted).await.expect("the concurrent stop");
+    let mut orchs: std::collections::BTreeMap<String, Arc<dyn CloudOrchestrator>> =
+        std::collections::BTreeMap::new();
+    orchs.insert("aws-ec2".to_string(), mock.clone());
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+    // The launch had passed its reservation check: its create op lands now,
+    // stamped with the live shard epoch exactly as `launch_via_outbox` does.
+    let shard_id = LeaseStore::new(&pool)
+        .get(&lease_id)
+        .await
+        .unwrap()
+        .expect("the reserved lease")
+        .shard_id
+        .expect("the reservation records its shard");
+    let epoch = ShardStore::new(&pool)
+        .current_epoch(DEFAULT_CELL_ID, &shard_id)
+        .await
+        .unwrap()
+        .unwrap_or(0);
+    let create_op = format!("op-create-{jti}");
+    OperationsStore::new(&pool)
+        .enqueue(&EnqueueOp {
+            identity: IdentityTuple::new(
+                DEFAULT_CELL_ID,
+                identity().team_id,
+                shard_id,
+                epoch,
+                create_op.clone(),
+            ),
+            lease_id: Some(lease_id.clone()),
+            op_type: "create".to_string(),
+            payload: None,
+        })
+        .await
+        .expect("the late create op");
+    ah_cli::agent::operations_worker::drain_once(&pool, &orchs, "node-a", "deploy-test").await;
+    assert!(
+        !mock.calls().iter().any(|c| c == "create_vm_with_bootstrap"),
+        "case B: a create enqueued after the lease was torn down must not run: {:?}",
+        mock.calls()
+    );
+    assert_eq!(
+        OperationsStore::new(&pool)
+            .state_of(&create_op)
+            .await
+            .unwrap()
+            .map(|s| s.as_str().to_string()),
+        Some("failed".to_string()),
+        "the refused create is failed, not left queued"
+    );
+}
