@@ -1,0 +1,62 @@
+#+TITLE: Sandbox Git-dir tests snapshot the real /home dataset through the system daemon
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-29
+  :observed_in: agent-harbor agents @ 7e5191d87 plus uncommitted GW4 work; a `just test-rust` run on 2026-10-27, from about 01:13 EET (23:13Z on 2026-10-26)
+  :area: crates/ah-cli/tests/sandbox_external_git_dir.rs, crates/ah-cli/tests/sandbox_repository_boundary.rs, crates/ah-cli/src/sandbox.rs (ZFS workspace cleanup), crates/ah-cli/src/gc.rs
+  :END:
+
+* Observed
+
+  During a =just test-rust= run, =ah-cli::sandbox_external_git_dir
+  sandbox_keeps_symlink_git_dir_isolated= ran =ah sandbox --fs-snapshots zfs=
+  on a fixture in =CARGO_TARGET_TMPDIR=, which is on =zfs_root/root/home=.
+  The test's =AH_FS_SNAPSHOTS_DAEMON_SOCKET= was unset, so it fell back to the
+  machine-wide =/run/agentharborfsd= socket
+  (=sandbox_external_git_dir.rs:216-218=). That daemon allows
+  =zfs_root/root/home=, so it snapshotted and cloned the whole dataset
+  (=home@ah_snapshot_branch-77afbafb…= and
+  =home-ah_branch_branch-77afbafb…=).
+
+  The clone was unmounted, but =zfs destroy= failed with "dataset is busy".
+  The test failed (=sandbox_external_git_dir.rs:231=), and =ah= exited with
+  status 1. The pair pinned 1.06 TB, and /home filled until the next full
+  test run could no longer compile.
+
+  The test's =AH_HOME= tempdir held the resource-intent ledger, and it was
+  deleted when the test ended, so no ledger recorded the pair.
+  The host reaper (=ah gc zfs-snapshots --min-age-hours 72=) treats the pair
+  as protected for 72 hours, although its 24-hour lease had expired.
+  Two older /home snapshots from 2026-10-09 whose clones are already gone are
+  reported "incomplete or mixed ephemeral closure" on every pass and are
+  never reaped.
+
+  =sandbox_repository_boundary.rs:1138= and =:1223= have the same fallback.
+  The resolved =sandbox_jobs_rest.rs= issue
+  (2026-10-25-sandbox-job-launchers-fell-back-…) fixed the same class of
+  defect for that suite only.
+
+* Expected
+
+  - Tests never reach the machine-wide snapshot daemon, and put ZFS fixtures
+    on the test dataset (=specs/Test-Filesystem.md=).
+  - Sandbox teardown waits out a busy clone, as
+    =specs/Task-Resource-Management.md= § "Processes a session leaves behind"
+    requires. =sandbox.rs:116-124= uses =WorkspaceCleanupArgs::run(None)=
+    rather than =run_after_session()=, which calls
+    =ZfsProvider::waiting_out_busy_teardown()=.
+  - An orphaned origin snapshot whose ephemeral clone is gone can be reaped.
+    This is item 2 of 2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.
+
+* Fix outline
+
+  1. Both suites resolve the checkout's own snapshot socket the way
+     =sandbox_jobs_rest.rs::isolated_snapshots_socket= does, and refuse
+     =/run/agentharborfsd=. Their ZFS fixtures go on the test dataset. Each
+     test ends by checking that no new =ah_snapshot_branch= snapshot
+     appeared on the host.
+  2. =ah sandbox= ZFS cleanup uses the busy-teardown wait.
+  3. =ah gc zfs-snapshots= reaps an expired ephemeral origin snapshot whose
+     clone is gone, keeping its existing identity checks.
