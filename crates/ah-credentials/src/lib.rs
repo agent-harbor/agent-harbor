@@ -11,6 +11,7 @@
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
 pub mod account_limits;
+pub mod account_policy;
 pub mod amp_login;
 pub mod cdp_enrollment;
 pub mod cdp_login;

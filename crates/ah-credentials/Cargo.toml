@@ -50,6 +50,7 @@ base64 = "0.22"
 # Time handling
 chrono = { workspace = true }
 config-core = { path = "../config-core" }
+proptest = "1.6"
 
 # System interfaces
 dirs = { workspace = true }
@@ -116,6 +117,7 @@ ah-cred-test-server = { path = "../ah-cred-test-server" }
 # The crate's own integration tests use the in-memory test support.
 ah-credentials = { path = ".", features = ["test-support"] }
 config-core = { path = "../config-core" }
+proptest = "1.6"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net"] }
 which = { workspace = true }

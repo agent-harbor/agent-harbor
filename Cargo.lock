@@ -1912,6 +1912,7 @@ dependencies = [
  "libc",
  "mail-parser",
  "password-hash",
+ "proptest",
  "rand 0.8.6",
  "regex",
  "reqwest 0.12.28",

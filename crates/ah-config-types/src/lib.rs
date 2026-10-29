@@ -11,6 +11,7 @@
 //! like `RepoConfig` remain as nested sections.
 
 pub mod account_limits;
+pub mod account_policy;
 pub mod ask;
 pub mod branch;
 pub mod breakage_reports;

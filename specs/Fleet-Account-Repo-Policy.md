@@ -7,7 +7,7 @@ last_updated: 2026-10-28
 # Fleet Account↔Repository-Class Policy — Account-Centric Sugar over RAR
 
 An operator fleet wants account↔repository assignments stated **once, fleet-wide**, by repository
-*attribute*: "this account only in open-source repositories". The machinery for that exists: the
+_attribute_: "this account only in open-source repositories". The machinery for that exists: the
 repository-scoped routing of RAR1–RAR6 ([Credentials-Management.md](Credentials-Management.md),
 §"Repository-Scoped Provider and Account Routing & Restrictions"), the trusted configuration layers
 (DB Org, DB Team, DB Workspace, DB Repo, User, System, enrolled workspace manifest), and the
@@ -45,10 +45,10 @@ widen any access RAR already denies. Mechanism proposals that change the RAR sch
 - **Account label.** The stable name of an AH credential account (`work`, `personal`, `company-a`).
   It is a policy key: the sugar writes it, RAR matches on it, and it must not be renamed casually.
 - **Repository class.** The effective `classification` of a repository, one of `open-source`,
-  `personal`, `proprietary`, or *unclassified* when no trusted source gives one.
+  `personal`, `proprietary`, or _unclassified_ when no trusted source gives one.
 - **Deny-elsewhere.** An account policy that admits the account only where its stated attributes
-  match. Every other governed repository is excluded for that account, *including unclassified
-  repositories*. "Allowed in open-source" is not the same statement; the sugar must not produce it.
+  match. Every other governed repository is excluded for that account, _including unclassified
+  repositories_. "Allowed in open-source" is not the same statement; the sugar must not produce it.
 - **Admission.** `Admitted(X, r)`: account `X` may see code from repository `r`.
 
 ## Semantics (the single source of truth for the compiler)
@@ -242,16 +242,28 @@ The RAR owner's reply is recorded here as their view. It is not operator approva
 
 ## Milestones
 
-| ID | Deliverable | Verification (hermetic) |
-|---|---|---|
-| FP0 | This spec; coordination message sent | Spec committed; open questions answered or recorded as open |
-| FP1 | Pure compiler: `P(X)` + trusted attributes → `Admitted(X, r)`; property test for INV-1 | Unit and property tests; no I/O |
-| FP2 | Classification derivation with TTL and fail-closed staleness | Tests with a loopback host-API fixture standing in for GitHub/GitLab |
-| FP3 | `ah policy` CLI with required `--scope`, `--json`, idempotence | CLI tests on a real temp checkout and a real temp layer store |
-| FP4 | DB Org/Team storage served from HMS, admin authorization, audit | Integration test against a real HMS test server; non-admin refused |
-| FP5 | `resolve --explain` provenance | Tests on each provenance source |
+| ID  | Deliverable                                                                            | Verification (hermetic)                                              |
+| --- | -------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| FP0 | This spec; coordination message sent                                                   | Spec committed; open questions answered or recorded as open          |
+| FP1 | Pure compiler: `P(X)` + trusted attributes → `Admitted(X, r)`; property test for INV-1 | Unit and property tests; no I/O                                      |
+| FP2 | Classification derivation with TTL and fail-closed staleness                           | Tests with a loopback host-API fixture standing in for GitHub/GitLab |
+| FP3 | `ah policy` CLI with required `--scope`, `--json`, idempotence                         | CLI tests on a real temp checkout and a real temp layer store        |
+| FP4 | DB Org/Team storage served from HMS, admin authorization, audit                        | Integration test against a real HMS test server; non-admin refused   |
+| FP5 | `resolve --explain` provenance                                                         | Tests on each provenance source                                      |
 
 FP1 and FP2 do not need the RAR owner's answer for their pure parts. FP3 and later depend on P1.
+
+**Status.** FP1 is implemented (2026-10-29). The stored form is `AccountRepoPolicy` and
+`AccountPolicyTable` (`crates/ah-config-types/src/account_policy.rs`, the P1
+`[credentials.account-policy.<token>]` table, unknown dimensions refused). The compiler is
+`crates/ah-credentials/src/account_policy.rs`: `policy_admits`, the P2 materialization
+`denied_accounts` (union across layers, with the excluding layer and a reason code such as
+`repo_unclassified`), and the stage-2 filter `filter_candidates`. It reuses RAR's
+`RepoMatchSubject` (trusted attributes only), its comparison rules (organization without regard
+to case), and the `allowed-accounts` token grammar (`ConfiguredAccount::matches_token`). Property
+tests cover INV-1 (filtering never admits a non-candidate; an added layer never widens) and the
+classification equation. Nothing calls it yet: wiring into resolution waits for FP3 and the RAR
+owner's P2 text.
 
 ## Open questions
 
