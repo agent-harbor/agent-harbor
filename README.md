@@ -37,9 +37,11 @@ Even in the largest monorepos, tasks start sub-second while **saving substantial
 
 ### Build agentic companies with Executive Agents, scheduled tasks, email, and chat presence
 
-Talking to Agent Harbor is like talking to a **C-suite of executives**. Instead of micromanaging individual terminal tabs, you brief the **Manager Agent** — or specialized executive roles across development, marketing, finance, and legal — on high-level objectives, and the manager agents coordinate the execution of those goals by orchestrating subagents working across your entire fleet of computers.
+Talking to Agent Harbor is like talking to a **C-suite of executives**. Instead of micromanaging individual terminal tabs, you brief a **Two-Tier Persistent Manager Hierarchy** — one **`@fleet-manager`** overseeing cross-campaign priorities, conflicts, and fleet health across your entire workspace, and dedicated **`@<plan-slug>` Campaign Managers** driving individual milestone plans (`Specify → Approve → Plan → Assign`) alongside specialist roles across development, marketing, finance, and legal.
 
-Agent Harbor supports **scheduled recurring tasks**, equips agents with their own **email addresses**, and gives them native presence in your communication systems (**Slack**, **Telegram**, **WhatsApp**, **Matrix**, **Zulip**, **IRC**, and **real-time voice**). One human can own what previously required an entire department, collaborating asynchronously through durable textual artifacts that agents summarize and report on demand.
+Manager Agents automatically **self-adjust their autonomy** to match your live bandwidth (asking for collaborative input when you are actively watching 1–3 sessions and responding in minutes, and shifting to high-autonomy fleet-shepherd mode when you step away or run 50–100+ concurrent sessions), and **distill every durable statement you make** into project `AREQs` or workspace behavior files so you never repeat yourself twice.
+
+Agent Harbor supports **scheduled recurring tasks** (including periodic **Executive / CEO Trajectory Reviews** that weigh external market, issue, and telemetry inflows against internal campaign velocity), equips agents with their own **email addresses**, and gives them native presence in your communication systems (**Slack**, **Telegram**, **WhatsApp**, **Matrix**, **Zulip**, **IRC**, and **real-time voice**). One human can own what previously required an entire department, collaborating asynchronously through durable textual artifacts that agents summarize and report on demand.
 
 ### Isolate concurrent sessions across all OSes with a custom sandbox
 
@@ -65,9 +67,21 @@ Agent Harbor separates coordination, sandboxed execution, and human control surf
   <img src="./docs/assets/architecture.svg" alt="Agent Harbor Three-Pillar Architecture" width="100%" />
 </p>
 
-1. **The Central Hub (`agent-harbor.com` or Self-Hosted)**: Coordinates multi-milestone campaigns, runs the Executive Manager Agent and scheduled tasks, bridges online web LLM services (ChatGPT Pro & Deep Research, Gemini Deep Think & Deep Research), routes async input requests to the Smart Inbox, synchronizes the zero-knowledge encrypted credential vault, and indexes `.ahr` session recordings.
+1. **The Central Hub (`agent-harbor.com` or Self-Hosted)**: Coordinates multi-milestone campaigns, runs the Two-Tier Persistent Manager Hierarchy (`@fleet-manager` and `@<plan-slug>` Campaign Managers) and scheduled tasks, bridges online web LLM services (ChatGPT Pro & Deep Research, Gemini Deep Think & Deep Research), routes async input requests to the Smart Inbox, synchronizes the zero-knowledge encrypted credential vault, and indexes `.ahr` session recordings.
 2. **Enlisted Executors (Workstations, Bare-Metal Servers & Cloud VMs)**: Any machine where you run `ah login` dials outbound to the hub over mutually authenticated **SPIFFE/SVID QUIC**. Executors run specialist agents inside Agent Harbor's **custom cross-platform sandbox** (providing Linux-namespace-like session isolation across Linux, macOS, and Windows), **sub-second copy-on-write filesystem snapshots** (`AgentHarborFS`, `ZFS`, `Btrfs`, `APFS`, `ReFS`), **live anti-halting diagnostics**, and **Outbound Secret Shielding**.
 3. **Personal Devices as Control Surfaces**: Every enlisted executor and running session is controllable in real time from the **Web UI (`agent-harbor.com`)**, **Native Desktop App** (macOS, Linux, Windows), **Terminal TUI (`ah` / `ah tui`)**, **Editor Plugins** (CodeTracer, Neovim/Vim, VS Code, Emacs, JetBrains), **Mobile PWA**, **Chat & Email Bridges**, and **Real-Time Voice (`ah voice`)**.
+
+### How the Manager Scales to 100+ Concurrent Agents (Warm-Cache Fork-to-Act)
+
+A single stateless supervisor or a long-lived chat session that relies on lossy `/compact` summarization quickly loses track when coordinating dozens of repositories and concurrent campaigns. Agent Harbor's **Manager Architecture** separates breadth from depth and pairs a **persistent warm-cache receiver** with **ephemeral action forks**:
+
+<p align="center">
+  <img src="./docs/assets/manager-architecture.svg" alt="Agent Harbor Two-Tier Manager and Warm-Cache Fork Architecture" width="100%" />
+</p>
+
+- **Two-Tier Persistent Hierarchy (`@fleet-manager` + `@<plan-slug>` Campaign Managers)**: One **`@fleet-manager`** per operator oversees the initiative pipeline (`Specify → Approve → Plan → Assign`), detects cross-campaign conflicts across repositories, remediates fleet capacity or account-quota issues, and guards your Smart Inbox. Dedicated **`@<plan-slug>` Campaign Managers** own individual milestone plans (`ah implement --loop smart`), driving deliverables, multi-vendor code reviews, and verification gates to completion.
+- **Three-Part Warm Prefix & Zero-Compaction Rollover**: Each canonical Manager session holds a byte-stable cached prefix composed of (1) the **Workspace Index** (`.ah/workspace-index.md` — repository boundaries plus a 1-line-per-spec discovery map), (2) **Manager Behavior & Autonomy Files** (`AGENTS.md`, `.ah/manager/*.md`, `.ah/autonomy.md`), and (3) a windowed **Org-Mode Manager Journal** (`.ah/manager-journal/`), kept continuously up to date in-context via `ah agent monitor` live deltas. When the session reaches its token budget, it performs a **Zero-Compaction Rolling Restart** over the newest journal window — never spending tokens on or losing ground-truth facts to `/compact`.
+- **Ephemeral Warm-Cache Forks (`Fork-to-Act` & `Fork-to-Distill`)**: Every wake-up evaluation, stalled-worker diagnosis, `ah session rewind` intervention, or post-message **`Fork-to-Distill`** turn **forks the canonical Manager's warm prefix** (achieving a **~90% cheaper cached input read**). Heavy intermediate tool calls (`ah session transcript`, `ah session diff`, spec reads) stay inside the disposable fork and are discarded on exit after writing a 2–6 line pointer-rich `.org` entry back to `.ah/manager-journal/`. Every operator message is also evaluated in a background fork that distills durable requirements into **Project `AREQs`**, **Manager Behavior Files**, or **Host Memory** — highlighted at a glance in the Review Sidebar with **1-click `[Undo / Revert]`**.
 
 ---
 

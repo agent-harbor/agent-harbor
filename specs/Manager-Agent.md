@@ -529,9 +529,10 @@ Cross-refs; Keywords`), superseding the separate `@spec-index` session.
      resolved blocker. Just like `.milestones.org` files (`ah-lib/specs/milestones-file.schema.toml`),
      the structural schema for Manager Journal entries is declared in
      `ah-lib/specs/manager-journal.schema.toml` (loaded via `ah-lib-loader` and
-     overridable via `--ah-lib-overlay`) and enforced by the shared generic Rust
-     Org-document schema engine (`crates/ah-domain-types/src/org_schema.rs`) in `ah lint`
-     and `ah-notification-routing`.
+     overridable via `--ah-lib-overlay`) and validated/queried by **`oq`** (`oq` CLI /
+     `oq-core` library crate, the standalone `jq`/`yq`-style query, mutation, and schema
+     validation tool for Org-mode) in `ah lint`, `ah-notification-routing`, and agent
+     shell workflows.
 
 #### Live Delta Delivery via `ah agent monitor` and Scoped Routing (`FM-AREQ23`)
 

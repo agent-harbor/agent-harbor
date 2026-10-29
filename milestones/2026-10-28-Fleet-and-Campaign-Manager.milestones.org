@@ -82,19 +82,19 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
     - =ah-lib/agents/manager/Executive-Trajectory-Review.md= — Executive / CEO trajectory review prompt template
     - =ah-lib/roles/default-autonomy.md= — Built-in default autonomy guide
 
-** FM1: Workspace Index, Unified Declarative Org-Document Schema Engine & Config
+** FM1: Workspace Index, Standalone `oq` Org Query/Schema Tool Integration & Config
    :PROPERTIES:
    :status: planned
    :depends_on: FM0
    :complexity: medium
    :END:
 
-   Implement the configuration schema, a unified declarative Org-document schema engine in `crates/ah-domain-types/src/org_schema.rs` driving both `ah-lib/specs/milestones-file.schema.toml` (for `.milestones.org`, `.plan.org`, split wiki detail pages, and refinement ledgers — replacing hardcoded rule arrays in `crates/ah-cli/src/lint/rules.rs` and `js-libs/milestones-file/src/parser.ts`) and `ah-lib/specs/manager-journal.schema.toml` (for `.ah/manager-journal/**/*.org` and `standing-state.org`), TypeScript journal helpers in `packages/workflow-sdk/src/manager-journal.ts` for `ah-lib` workflows, and the `ah spec bootstrap-index` generator (`FM-AREQ12`, `FM-AREQ15`), plus the `ah lint` / `ah milestone validate` graduation gate ensuring `- [ ] FM0` / `- [ ] M0` is checked off when a milestone file has non-empty `*** Spec Changes`.
+   Implement the configuration schema, create/integrate **`oq`** (`oq` CLI and `oq-core` library crate + WASM bindings — a standalone, general-purpose `jq`/`yq`-style query, lossless mutation, and declarative schema validation tool for Org-mode documents so general Org machinery lives cleanly outside Agent Harbor's domain crates), author both declarative schema files (`ah-lib/specs/milestones-file.schema.toml` and `ah-lib/specs/manager-journal.schema.toml`) consumed by `oq`, `ah lint`, and `@agent-harbor/milestones-file`, provide TypeScript journal helpers in `packages/workflow-sdk/src/manager-journal.ts`, and implement the `ah spec bootstrap-index` generator (`FM-AREQ12`, `FM-AREQ15`) plus the `ah lint` / `ah milestone validate` graduation gate ensuring `- [ ] FM0` / `- [ ] M0` is checked off when a milestone file has non-empty `*** Spec Changes`.
 
 *** Spec Changes
     - =specs/Manager-Agent.md= (`§Three-Part Manager Context`, `§Configuration`)
     - =specs/Spec-Index-Agent.md= (`§Workspace Index`)
-    - =ah-lib/specs/Milestones-Files.md= (`§Declarative Org-Document Schema (ah-lib/specs/milestones-file.schema.toml)`, `§M0 Spec Graduation Gate`)
+    - =ah-lib/specs/Milestones-Files.md= (`§Declarative Org-Document Schema & oq (ah-lib/specs/milestones-file.schema.toml)`, `§M0 Spec Graduation Gate`)
     - =specs/Repository-Layout.md= (`ah-lib/specs/{milestones-file,manager-journal}.schema.toml`)
 
 *** Deliverables
@@ -104,12 +104,12 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
       - `[fleet_manager]`: `enabled = false`, `workspaces = ["*"]`, `context-token-budget = 200000`, `manager-journal-window-tokens = 40000`, `conversation-stickiness-secs = 1800`, `agent = "claude"`, `model = "opus"`.
       - `[manager_agent.campaign]`: `context-token-budget = 150000`, `manager-journal-window-tokens = 30000`, `conversation-stickiness-secs = 1800`.
       - `[manager_agent.distillation]`: `mode = "both"` (`"fork" | "inline" | "both" | "off"`), `approval = "post-hoc-review"` (`"post-hoc-review" | "require-approval"`).
-    - [ ] Implement the unified declarative Org-document schema engine in `crates/ah-domain-types/src/org_schema.rs` (new) and `crates/ah-domain-types/src/manager_journal.rs` (new), author both declarative schema files in `ah-lib/specs/milestones-file.schema.toml` (new) and `ah-lib/specs/manager-journal.schema.toml` (new, loaded via `ah-lib-loader` and overridable via `--ah-lib-overlay`), and wire both Rust and TypeScript consumers to them:
-      - `ah-lib/specs/milestones-file.schema.toml`: declaratively specifies document modes (inline `.milestones.org`, indexed wiki root, split detail page, refinement ledger), title suffixes, required/allowed top-level sections, `* Document` and `* Introduction` `:PROPERTIES:` keys, milestone `:status:` enum, required subsections (`Deliverables`, `Verification`), allowed subsection prefixes (`Spec Changes`, `Implementation Details`, `Key Source Files`, `Outstanding Tasks`, `Modules to Study`, etc.), prohibited section names (`Overview`, `Approach`, `Timeline`, `Dependencies`, `Future Work`), and structured list-item schemas (`*** Verification` and `*** Spec Changes`). Refactor `crates/ah-cli/src/lint/rules.rs` (`check_title`, `check_required_sections`, `check_document_properties`, `check_introduction_properties`, `check_milestones`, `check_no_prohibited_sections`) and `js-libs/milestones-file/src/parser.ts` to read `milestones-file.schema.toml` instead of maintaining duplicate hardcoded arrays in Rust and TypeScript.
-      - `ah-lib/specs/manager-journal.schema.toml`: declaratively specifies required/optional `:PROPERTIES:` keys, allowed enums/patterns (`:SCOPE:` in `["fleet", "campaign", "repo"]`), conditional property rules (`:CAMPAIGN:` required when `:SCOPE: campaign`; `:REPOS:` required when `:SCOPE: repo`; `:REFS:` non-empty coordinate list), and body line limits (`max_lines = 12`, warning above `6`).
-      - Both `ah-cli` (`ah lint`) and `ah-notification-routing` (`FM2`) invoke the fast Rust enforcer (`ah_domain_types::org_schema` / `ah_domain_types::manager_journal::validate_journal_entry`), while `ah-lib` TypeScript loops (`FM3`–`FM7`) use `packages/workflow-sdk/src/manager-journal.ts` (new, reusing `js-libs/milestones-file/src/org-parse.ts`).
+    - [ ] Build/integrate **`oq`** (`oq-core` library crate + `oq` CLI binary + WASM/TS bindings, packaged as a standalone general-purpose Org-mode query, lossless AST mutation, and declarative schema validation tool) and author Agent Harbor's two declarative Org schemas in `ah-lib/specs/milestones-file.schema.toml` (new) and `ah-lib/specs/manager-journal.schema.toml` (new, loaded via `ah-lib-loader` and overridable via `--ah-lib-overlay`):
+      - `oq` core capabilities: `oq query <expr> <file.org>` (selecting sections, `:PROPERTIES:` drawers, checkboxes, Org tables, and YAML-like description list items), `oq set -i <expr> <file.org>` (lossless in-place edits preserving surrounding formatting), and `oq validate --schema <schema.toml> <file.org>`.
+      - `ah-lib/specs/milestones-file.schema.toml`: declaratively specifies document modes (inline `.milestones.org`, indexed wiki root, split detail page, refinement ledger), title suffixes, required/allowed top-level sections, `* Document` and `* Introduction` `:PROPERTIES:` keys, milestone `:status:` enum, required subsections (`Deliverables`, `Verification`), allowed subsection prefixes (`Spec Changes`, `Implementation Details`, `Key Source Files`, `Outstanding Tasks`, `Modules to Study`, etc.), prohibited section names (`Overview`, `Approach`, `Timeline`, `Dependencies`, `Future Work`), and structured list-item schemas (`*** Verification` and `*** Spec Changes`). Refactor `crates/ah-cli/src/lint/rules.rs` (`check_title`, `check_required_sections`, `check_document_properties`, `check_introduction_properties`, `check_milestones`, `check_no_prohibited_sections`) and `js-libs/milestones-file/src/parser.ts` to delegate structural validation and parsing to `oq-core` + `milestones-file.schema.toml` instead of maintaining duplicate custom Org parsers and hardcoded rule arrays inside Agent Harbor.
+      - `ah-lib/specs/manager-journal.schema.toml`: declaratively specifies required/optional `:PROPERTIES:` keys, allowed enums/patterns (`:SCOPE:` in `["fleet", "campaign", "repo"]`), conditional property rules (`:CAMPAIGN:` required when `:SCOPE: campaign`; `:REPOS:` required when `:SCOPE: repo`; `:REFS:` non-empty coordinate list), and body line limits (`max_lines = 12`, warning above `6`), wrapped in `crates/ah-domain-types/src/manager_journal.rs` (new) and `packages/workflow-sdk/src/manager-journal.ts` (new).
     - [ ] Register two new lint rules in `ALL_RULES` (`crates/ah-cli/src/lint/rules.rs` and `crates/ah-cli/src/lint.rs`):
-      - `manager-journal-entry`: invokes `ah_domain_types::manager_journal::validate_journal_entry` (driven by `manager-journal.schema.toml`) on `.ah/manager-journal/**/*.org` files.
+      - `manager-journal-entry`: invokes `oq_core::validate` via `ah_domain_types::manager_journal::validate_journal_entry` (driven by `manager-journal.schema.toml`) on `.ah/manager-journal/**/*.org` files.
       - `unverified-m0-graduation`: rejects a `.milestones.org` file when any milestone has non-empty `*** Spec Changes` while `- [ ] M0` / `- [ ] FM0` remains unchecked (`[ ]`), and invoke the same check from `ah milestone validate` (`crates/ah-cli/src/milestone.rs`).
     - [ ] Extend `crates/ah-cli/src/spec.rs` and `ah-lib/workflows/spec.ts` with `ah spec bootstrap-index [--workspace <path>] [--output <path>]` (handling `"bootstrap-index"` alongside `"status"` in `SpecArgs` while preserving positional `ah spec [<target>]`), which scans the workspace root repository and inner project repositories (`README*`, `specs/`, `ah-lib/specs/`) to deterministically generate or refresh `.ah/workspace-index.md` (`# Part 1 — Workspace & Project Overview` + `# Part 2 — Specification Index`) and `.ah/manager-journal/standing-state.org`.
 
@@ -120,9 +120,9 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
       status: pending
       falsifying_mutation: Changing [fleet_manager] context-token-budget default from 200000 to 120000 fails the assertion
       negative_control: An unknown key under [manager_agent.context] is rejected by the config-core schema validator
-    - test_name: test_declarative_milestones_and_journal_org_schema_engine_parity_and_overlay
-      file: crates/ah-domain-types/src/org_schema.rs
-      description: Unit test verifying that `org_schema` loads both `ah-lib/specs/milestones-file.schema.toml` and `ah-lib/specs/manager-journal.schema.toml`, produces 100% identical diagnostics to the existing `.milestones.org` lint suite across inline, wiki-root, split-page, and refinement-ledger fixtures, accepts valid journal entries across `fleet`, `campaign`, and `repo` scopes, and enforces custom property/subsection rules when supplied via an `--ah-lib-overlay` schema without recompiling Rust.
+    - test_name: test_oq_declarative_milestones_and_journal_schema_parity_and_overlay
+      file: crates/ah-domain-types/src/manager_journal.rs
+      description: Unit test verifying that `oq_core` loads both `ah-lib/specs/milestones-file.schema.toml` and `ah-lib/specs/manager-journal.schema.toml`, supports `oq` query/mutation expressions on `.milestones.org` and `.ah/manager-journal/*.org` fixtures, produces 100% identical diagnostics to the existing `.milestones.org` lint suite across inline, wiki-root, split-page, and refinement-ledger fixtures, and enforces custom property/subsection rules when supplied via an `--ah-lib-overlay` schema without recompiling Rust.
       status: pending
       vacuity_guard: Asserts exact rule IDs, line numbers, and parsed properties across both `.milestones.org` and `.ah/manager-journal/*.org` fixtures
     - test_name: test_manager_journal_org_validator_rejects_missing_refs_and_bloated_body
@@ -152,7 +152,6 @@ Every authoritative requirement in `specs/Manager-Agent.md` (`FM-AREQ1` through 
     - =ah-lib/specs/manager-journal.schema.toml= (new)
     - =crates/ah-config-types/src/lib.rs=
     - =crates/config-core/src/schema.rs=
-    - =crates/ah-domain-types/src/org_schema.rs= (new)
     - =crates/ah-domain-types/src/manager_journal.rs= (new)
     - =js-libs/milestones-file/src/parser.ts=
     - =packages/workflow-sdk/src/manager-journal.ts= (new)
