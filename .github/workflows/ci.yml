@@ -1727,6 +1727,61 @@ jobs:
           env-flavor: reprobuild
           gh-token: ${{ secrets.GITHUB_TOKEN }}
 
+      # Diagnostic only. Reads; never fails the job.
+      #
+      # All three shards have been ending in the step above on a `claude-code`
+      # provisioning-contribution interface-fingerprint mismatch, and the pin
+      # it rejects is CORRECT: `f002b7ee` is what the catalog's own fingerprint
+      # tool prints, what the catalog's own test suite asserts, and what
+      # agent-harbor's real `repro.nim` computes under both reprobuild 0.2.6
+      # and the v0.2.3 pinned above. Writing the runner's `31fbc6e0` into the
+      # catalog would break the catalog and every non-Windows consumer, so the
+      # divergence is in what THIS runner computes. Eight hypotheses are
+      # eliminated with evidence in
+      # `issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org`,
+      # and every one reachable from a developer machine is now spent.
+      #
+      # One question is left: whether the fingerprint is computed differently
+      # here, or the comparison is handed a different interface. The
+      # extractor's own artifact distinguishes those and survives the failure --
+      # the error message names its path -- so read it rather than guess again.
+      # Without this step the next Windows run repeats the same opaque line and
+      # the next reader starts from nothing.
+      - name: Why the dev environment refused the contribution (diagnostic)
+        if: failure()
+        shell: bash
+        run: |
+          set -uo pipefail
+          sib="$(dirname "$GITHUB_WORKSPACE")/reprobuild-llm-agent-packages"
+          echo "::group::sibling catalog ($sib)"
+          if [ -d "$sib/.git" ]; then
+            git -C "$sib" --no-pager log -1 --format='revision %H%n%ci %s' || true
+            echo "-- the fingerprint it publishes for claude-code --"
+            grep -n 'interfaceFingerprint' \
+              "$sib/packages/vendor/claude-code/repro.nim" || true
+          else
+            echo "absent: the sibling was never synced into this workspace"
+          fi
+          echo "::endgroup::"
+          echo "::group::repro"
+          repro --version 2>&1 | head -2 || true
+          echo "::endgroup::"
+          art=".repro/dev-env/default/project-interface.rbsz"
+          echo "::group::extractor artifact ($art)"
+          if [ -f "$art" ]; then
+            repro debug artifact "$art" --format=json >/tmp/iface.json 2>/tmp/iface.err || true
+            echo "bytes read: $(wc -c </tmp/iface.json 2>/dev/null || echo 0)"
+            sed -n '1,5p' /tmp/iface.err 2>/dev/null || true
+            echo "-- every 64-hex fingerprint in it, deduplicated --"
+            grep -oE '[0-9a-f]{64}' /tmp/iface.json 2>/dev/null | sort -u | head -40 || true
+            echo "-- claude-code mentions --"
+            grep -oE 'claude-code[^"]{0,120}' /tmp/iface.json 2>/dev/null | head -20 || true
+          else
+            echo "absent: the extractor failed before writing it"
+          fi
+          echo "::endgroup::"
+          echo "diagnostic complete"
+
       - name: Ensure sibling repos are junctioned to parent directory
         shell: pwsh
         run: |
