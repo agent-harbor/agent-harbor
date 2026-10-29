@@ -4131,3 +4131,135 @@ async fn launch_allows_single_user_parent_backed_only_by_recording_events() {
         "legacy recording parent launch must reach the VM launcher"
     );
 }
+
+// ===========================================================================
+// K2a: the session's instance lease is recorded before its token is minted
+// ===========================================================================
+
+/// Durable-Execution-State-and-HA §2 I1 and Executor-Enrollment §3.1.1: a
+/// launcher that keeps a `session_instance` lease records its intent
+/// **before** the bootstrap token is minted, and the token, then the SVID the
+/// VM redeems with it (`issued_svids.lease_id`), name that lease.
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_endpoint_names_the_reserved_instance_lease_in_the_token_and_the_svid() {
+    let mut log = TestLog::new("k2a-reserved-instance-lease");
+    let harness = spawn_server(Duration::from_millis(50)).await;
+    harness.launcher.set_instance_lease(Some(Ok(()))).await;
+
+    let vm_name = format!("k2a-lease-vm-{}", Uuid::new_v4().simple());
+    let body = json!({
+        "vm_orchestrator": "tart",
+        "vm_name": vm_name,
+        "agent": "claude",
+        "server_url": "https://127.0.0.1:9443",
+        "server_ca_pin_sha256": "0123456789abcdef",
+        "enrollment_timeout_ms": 5_000,
+    });
+    let client = Client::new();
+    let response = client
+        .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+        .json(&body)
+        .send()
+        .await
+        .expect("post launch");
+    assert_eq!(response.status(), 200, "the launch is answered");
+    let payload: Value = response.json().await.expect("json");
+    log.record(format!("launch response: {payload}"));
+    let session_id = payload["session_id"].as_str().expect("session_id").to_string();
+    let jti = payload["bootstrap_jti"].as_str().expect("bootstrap_jti").to_string();
+    let lease_id = format!("lease-{jti}");
+
+    // The lease was reserved once, for this launch, while the launch still
+    // had no token: the intent precedes the mint.
+    let reservations = harness.launcher.recorded_reservation_calls().await;
+    log.record(format!("reservations: {reservations:?}"));
+    assert_eq!(
+        reservations,
+        vec![(jti.clone(), String::new())],
+        "the lease must be reserved exactly once, before the token exists. log={}",
+        log.path().display()
+    );
+
+    // The token the launcher booted the VM with names the lease.
+    let launches = harness.launcher.recorded_launch_calls().await;
+    assert_eq!(launches.len(), 1, "the launcher booted the VM once");
+    let token = launches[0].bootstrap_jwt.clone();
+    let claims = harness.issuer.validate(&token).expect("the live issuer's token");
+    assert_eq!(
+        claims.session_scope().expect("a known scope"),
+        Some(ah_local_db::SvidSessionScope {
+            session_id: session_id.clone(),
+            lease_id: Some(lease_id.clone()),
+        }),
+        "the per-session VM's token must name its session and its instance lease"
+    );
+
+    // The VM redeems it: the issuance records the lease.
+    let enrolled = client
+        .post(format!("{}/api/v1/executors/enroll", harness.base_url))
+        .json(&json!({
+            "method": "jwt_token",
+            "proof": { "token": token },
+            "vm_id": vm_name,
+        }))
+        .send()
+        .await
+        .expect("post enroll");
+    let status = enrolled.status();
+    let enrolled_body = enrolled.text().await.unwrap_or_default();
+    log.record(format!("enroll {status}: {enrolled_body}"));
+    assert_eq!(status, 200, "the VM redeems its token: {enrolled_body}");
+    let issued = ah_local_db::IssuedSvidStore::new(harness.db.pool())
+        .latest_active_for_vm(&vm_name)
+        .await
+        .expect("read the issuance")
+        .expect("the VM's SVID is recorded");
+    assert_eq!(
+        issued.session,
+        Some(ah_local_db::SvidSessionScope {
+            session_id,
+            lease_id: Some(lease_id),
+        }),
+        "issued_svids must bind the per-session VM's SVID to its instance lease"
+    );
+
+    harness.handle.abort();
+}
+
+/// A launch whose instance lease cannot be recorded mints no token and boots
+/// nothing (Durable-Execution-State-and-HA §2 I1).
+#[tokio::test(flavor = "multi_thread")]
+async fn rest_endpoint_boots_nothing_when_the_instance_lease_cannot_be_recorded() {
+    let harness = spawn_server(Duration::from_millis(0)).await;
+    harness
+        .launcher
+        .set_instance_lease(Some(Err("injected lease store outage".to_string())))
+        .await;
+
+    let response = Client::new()
+        .post(format!("{}/api/v1/vm-sessions/launch", harness.base_url))
+        .json(&json!({
+            "vm_orchestrator": "tart",
+            "vm_name": "k2a-lease-refused",
+            "agent": "claude",
+            "server_url": "https://127.0.0.1:9443",
+            "server_ca_pin_sha256": "0123456789abcdef",
+            "enrollment_timeout_ms": 1_000,
+        }))
+        .send()
+        .await
+        .expect("post launch");
+    assert_eq!(response.status(), 503, "no lease intent, no launch");
+    let payload: Value = response.json().await.expect("json");
+    assert_eq!(
+        payload["error"].as_str(),
+        Some("lease_intent_failed"),
+        "{payload}"
+    );
+    assert!(
+        harness.launcher.recorded_launch_calls().await.is_empty(),
+        "nothing may boot without its lease"
+    );
+
+    harness.handle.abort();
+}
