@@ -1713,6 +1713,7 @@ async fn record_vm_session_state(
                     .filter_map(|message| vm_session_log_event(message, timestamp)),
             );
             let session = InternalSession {
+                extras_request: None,
                 session: Session {
                     id: session_id.to_string(),
                     org_id: tenant_id_for_session_metadata(org_id),

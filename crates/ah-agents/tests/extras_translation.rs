@@ -456,3 +456,74 @@ fn verify_unsupported_pieces_reported_honestly() {
         );
     }
 }
+
+/// A local Claude launch takes an Extension's MCP servers through the session's
+/// own `--mcp-config` (`McpDelivery::SessionLaunchConfig`): materializing writes
+/// no `.mcp.json` into the work root and teardown leaves a repository's tracked
+/// one alone, while the servers still reach the launch configuration
+/// (issues/2026-10-01-extension-mcp-materialization-overwrites-and-then-deletes-the-workspace-mcp-json.org).
+/// Agents whose launcher does not read the launch configuration's servers keep
+/// the native file.
+#[test]
+fn verify_a_claude_launch_takes_extension_mcp_servers_through_its_own_config() {
+    use ah_agents::{McpDelivery, launch_mcp_delivery};
+
+    assert_eq!(
+        launch_mcp_delivery(AgentSoftware::Claude),
+        McpDelivery::SessionLaunchConfig
+    );
+    assert_eq!(
+        launch_mcp_delivery(AgentSoftware::CursorCli),
+        McpDelivery::NativeFile
+    );
+    assert_eq!(
+        launch_mcp_delivery(AgentSoftware::Codex),
+        McpDelivery::NativeFile
+    );
+
+    let dir = figma_fixture_dir();
+    let extra = load_extra(&dir).expect("figma-wireframing fixture loads");
+    let sources = [ExtraSource::new(&extra, &dir)];
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    let tracked = "{\"mcpServers\":{\"repo-server\":{\"type\":\"stdio\",\"command\":\"repo\"}}}\n";
+    std::fs::write(root.join(".mcp.json"), tracked).unwrap();
+
+    let outcome = translate(&sources, AgentSoftware::Claude, "Claude Code 2.1.137")
+        .unwrap()
+        .for_launch();
+    assert_eq!(outcome.mcp_delivery, McpDelivery::SessionLaunchConfig);
+    let artifacts = materialize(&outcome, root).unwrap();
+    assert!(
+        artifacts.iter().all(|a| a.kind != ArtifactKind::McpConfig),
+        "no MCP file was materialized: {artifacts:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+        tracked
+    );
+
+    let mut config = AgentLaunchConfig::new(root);
+    apply_to_launch_config(&outcome, &mut config);
+    assert_eq!(
+        config.mcp_servers.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        vec!["figma"],
+        "the server reaches the launch configuration under its own name"
+    );
+
+    teardown(&outcome, root).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(".mcp.json")).unwrap(),
+        tracked,
+        "teardown leaves the repository's .mcp.json alone"
+    );
+
+    // The same outcome for a remote executor or a role root (the default)
+    // still writes the native file.
+    let native = translate(&sources, AgentSoftware::Claude, "Claude Code 2.1.137").unwrap();
+    assert_eq!(native.mcp_delivery, McpDelivery::NativeFile);
+    let other = tempfile::tempdir().unwrap();
+    let written = materialize(&native, other.path()).unwrap();
+    assert!(written.iter().any(|a| a.kind == ArtifactKind::McpConfig));
+    assert!(other.path().join(".mcp.json").is_file());
+}

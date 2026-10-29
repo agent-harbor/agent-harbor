@@ -2662,6 +2662,7 @@ fn legacy_internal_session_from_summary(
     };
 
     let mut internal = InternalSession {
+        extras_request: None,
         session: Session {
             id: session_id.to_string(),
             org_id: Some(tenant_id_string(tenant_ctx)),
@@ -3826,6 +3827,7 @@ pub async fn create_session(
 
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
+        extras_request: None,
         session: Session {
             id: session_id.clone(),
             org_id: Some(tenant_id_string(&tenant_ctx)),
@@ -4983,6 +4985,7 @@ async fn create_hosted_session_branch(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        extras_request: None,
         session: child_session,
         logs: vec![],
         events: child_events,
@@ -5516,6 +5519,7 @@ async fn create_session_branch_from_request(
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        extras_request: None,
         session: child_session,
         logs: vec![],
         events: child_events,
@@ -14089,6 +14093,7 @@ mod tests {
         ));
 
         let parent = InternalSession {
+            extras_request: None,
             session: parent_session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -14539,6 +14544,7 @@ mod tests {
         session.ended_at = Some(completed_at);
         session.updated_at = completed_at;
         let internal = InternalSession {
+            extras_request: None,
             session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -14689,6 +14695,7 @@ mod tests {
         session.ended_at = Some(stopped_at);
         session.updated_at = stopped_at;
         let internal = InternalSession {
+            extras_request: None,
             session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -15031,6 +15038,7 @@ mod tests {
         let event_timestamp = started_at.timestamp() as u64;
         let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
         let internal_session = InternalSession {
+            extras_request: None,
             session: test_session(
                 "second-precision-live-timeline",
                 SessionStatus::Running,

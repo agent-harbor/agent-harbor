@@ -1234,6 +1234,14 @@ fn large_prompt_file(
                 .with_context(|| format!("remove the stale prompt file {}", path.display()));
         }
     }
+    write_new_private_file(&path, prompt.as_bytes(), "the prompt file")?;
+    Ok(Some(path))
+}
+
+/// Create `path` fresh (`O_EXCL`, never following a symlink) with mode `0600`
+/// and write `bytes`. The caller has checked its directory with
+/// [`ensure_private_dir`] and removed any previous copy.
+fn write_new_private_file(path: &Path, bytes: &[u8], what: &str) -> Result<()> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1242,11 +1250,89 @@ fn large_prompt_file(
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let mut file = options
-        .open(&path)
-        .with_context(|| format!("create the prompt file {}", path.display()))?;
-    std::io::Write::write_all(&mut file, prompt.as_bytes())
-        .with_context(|| format!("write the prompt file {}", path.display()))?;
+        .open(path)
+        .with_context(|| format!("create {what} {}", path.display()))?;
+    std::io::Write::write_all(&mut file, bytes)
+        .with_context(|| format!("write {what} {}", path.display()))?;
+    Ok(())
+}
+
+/// The file name of a session's Extension MCP configuration, in its private
+/// directory ([`rest_child_socket_dir`]).
+const EXTENSION_MCP_CONFIG_FILE_NAME: &str = "extension-mcp.json";
+
+/// Write the MCP servers a session's Extensions deliver through its launch
+/// (Claude Code; [`crate::extras_consume::ConsumedExtras::launch_mcp_servers`])
+/// into an owner-only file in the session's private directory, for
+/// `ah agent start --mcp-config`. The launcher merges it into the session's own
+/// `--mcp-config` under the agent's home, so the servers reach the agent
+/// without a file in the workspace: a repository's own `.mcp.json` is left
+/// alone, and a session under a tool allow-list (which loads no project file)
+/// still gets them. With no servers, a file a previous launch of the session
+/// left is removed and `None` is returned.
+///
+/// Every launch writes it afresh from the request stored with the session
+/// ([`stored_task_extras_request`]): the first launch, and a relaunch, which
+/// cannot reuse the first launch's file because a park removes it
+/// ([`TaskExecutor::cleanup_session_socket`]) and a restarted server may run
+/// with another private directory.
+fn session_extension_mcp_config(
+    session_id: &str,
+    servers: &[ah_agents::mcp_config::McpServerConfig],
+) -> Result<Option<PathBuf>> {
+    let dir = rest_child_socket_dir(session_id);
+    let path = dir.join(EXTENSION_MCP_CONFIG_FILE_NAME);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "remove the stale Extension MCP configuration {}",
+                    path.display()
+                )
+            });
+        }
+    }
+    if servers.is_empty() {
+        return Ok(None);
+    }
+    ensure_private_dir(&dir).with_context(|| {
+        format!(
+            "prepare {} for the Extension MCP configuration",
+            dir.display()
+        )
+    })?;
+    let config = ah_domain_types::mcp::McpServersConfig {
+        mcp_servers: servers
+            .iter()
+            .map(|server| (server.name.clone(), server.to_entry()))
+            .collect(),
+    };
+    let bytes = serde_json::to_vec_pretty(&config)
+        .context("serialize the session's Extension MCP configuration")?;
+    write_new_private_file(&path, &bytes, "the Extension MCP configuration")?;
     Ok(Some(path))
+}
+
+/// The Extensions request stored with a session
+/// ([`crate::models::InternalSession::extras_request`]): `None` when its task
+/// named no Extension, an error naming the reason when one was stored but
+/// cannot be read. Every launch of the session reads it from there (the first,
+/// and a relaunch after a park or a server restart), so none of them runs
+/// without the Extensions its task asked for.
+fn stored_task_extras_request(
+    internal_session: &crate::models::InternalSession,
+    session_id: &str,
+) -> Result<Option<ah_rest_api_contract::ExtrasRequest>> {
+    match internal_session.extras_request.as_ref() {
+        None => Ok(None),
+        Some(crate::models::StoredExtrasRequest::Request { request }) => Ok(Some(request.clone())),
+        Some(crate::models::StoredExtrasRequest::Unreadable { error }) => Err(anyhow::anyhow!(
+            "refusing to launch session {session_id}: its task named Extensions, and the \
+             stored request cannot be read ({error})"
+        )),
+    }
 }
 
 fn ensure_fs_snapshots_arg(extra_cli_args: &mut Vec<String>, provider: &str) {
@@ -3020,6 +3106,12 @@ impl TaskExecutor {
         // (a review's whole diff), so it does not outlive the session.
         let _ =
             std::fs::remove_file(rest_child_socket_dir(session_id).join(LARGE_PROMPT_FILE_NAME));
+        // The session's Extension MCP configuration (`session_extension_mcp_config`)
+        // names its Extensions' servers; it goes with the agent process, a park
+        // included, and a relaunch rebuilds it from the stored request.
+        let _ = std::fs::remove_file(
+            rest_child_socket_dir(session_id).join(EXTENSION_MCP_CONFIG_FILE_NAME),
+        );
     }
 
     /// Reserve one complete resume recipe before any filesystem allocation.
@@ -3678,6 +3770,22 @@ impl TaskExecutor {
         let mut extra_cli_args = sandbox_extra_cli_args_for_session(&session.session);
         extra_cli_args.extend(envelope.args);
         extra_cli_args.extend(allowed_tools_cli_args(&session.session));
+        // The task's Extensions reach the relaunched agent as on its first
+        // launch: their MCP configuration is rebuilt from the request stored with
+        // the session (`stored_task_extras_request`), because the file the first
+        // launch wrote does not survive a park (`cleanup_session_socket`) or a
+        // server restart. A request that cannot be read, or Extensions that can
+        // no longer be resolved or materialized, refuse the relaunch.
+        if let Some(extras_request) = stored_task_extras_request(&session, session_id)? {
+            let mcp_config = self
+                .consume_task_extras(session_id, &session, None, &extras_request)
+                .await
+                .with_context(|| format!("refusing to relaunch session {session_id}"))?;
+            if let Some(mcp_config) = mcp_config {
+                extra_cli_args.push("--mcp-config".to_string());
+                extra_cli_args.push(mcp_config.to_string_lossy().into_owned());
+            }
+        }
         // SDS5: a relaunched session gets a fresh capability token (SDS7: listing
         // its contract's `data-sources` grant).
         self.push_session_capability_env(
@@ -4208,20 +4316,26 @@ impl TaskExecutor {
 
     /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
-    /// ([`crate::extras_consume::consume_task_extras`]). Best-effort — a
-    /// materialization failure is logged and never fails the task (no
-    /// credentials are injected here) — with one exception: an Extension set
-    /// that fails the **final enablement-resolution step** is a configuration
-    /// error that refuses the session's launch (`specs/Extensions.md`
-    /// §"Slots"; Enabled-Practices EP1), returned as `Err` with the explained
-    /// failure.
+    /// ([`crate::extras_consume::consume_task_extras`]).
+    ///
+    /// Fail-closed: an Extension set the final enablement-resolution step
+    /// refuses (`specs/Extensions.md` §"Slots"; Enabled-Practices EP1), or one
+    /// that cannot be resolved, loaded or materialized, refuses the session's
+    /// launch with the explained failure. A task that names an Extension runs
+    /// with it or not at all; it never runs as if the Extension had not been
+    /// asked for.
+    ///
+    /// Returns the session's Extension MCP configuration file when the set's
+    /// MCP servers reach the agent through its launch (Claude Code), for the
+    /// caller to pass as `--mcp-config`
+    /// ([`session_extension_mcp_config`]).
     async fn consume_task_extras(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         provisioned_workspace: Option<&std::path::Path>,
         request: &ah_rest_api_contract::ExtrasRequest,
-    ) -> Result<()> {
+    ) -> Result<Option<PathBuf>> {
         let workspace_root: PathBuf = provisioned_workspace
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&internal_session.session.workspace.mount_path));
@@ -4302,22 +4416,19 @@ impl TaskExecutor {
                     extras = ?consumed.session_extras,
                     roles = consumed.roles.len(),
                     artifacts = consumed.artifacts.len(),
+                    launch_mcp_servers = consumed.launch_mcp_servers.len(),
                     "Consumed structured ExtrasRequest into task workspace"
                 );
+                session_extension_mcp_config(session_id, &consumed.launch_mcp_servers)
+                    .with_context(|| format!("refusing to launch session {session_id}"))
             }
-            Ok(None) => {}
-            Err(err) if crate::extras_consume::is_enablement_refusal(&err) => {
-                return Err(err.context(format!("refusing to launch session {session_id}")));
-            }
-            Err(err) => {
-                warn!(
-                    session_id = %session_id,
-                    error = %format!("{err:#}"),
-                    "Failed to consume structured ExtrasRequest for task; continuing without Extras"
-                );
-            }
+            Ok(None) => session_extension_mcp_config(session_id, &[])
+                .with_context(|| format!("refusing to launch session {session_id}")),
+            Err(err) => Err(err.context(format!(
+                "refusing to launch session {session_id}: its Extensions could not be resolved \
+                 or materialized"
+            ))),
         }
-        Ok(())
     }
 
     /// Read what `session`'s task contributes to its launch: the plan its
@@ -5001,40 +5112,54 @@ impl TaskExecutor {
         // skill/MCP artifacts), except a set the final enablement step refuses,
         // which refuses the launch. A disabled `affects_sessions = true` Extra is
         // excluded by the resolver (EX16 fail-safe).
-        let task_extras_request = crate::extras_consume::take_task_extras(session_id);
-        if let Some(extras_request) = task_extras_request.as_ref() {
-            if let Err(error) = self
-                .consume_task_extras(
+        // The request is the one stored with the session
+        // (`InternalSession::extras_request`), so a relaunch reads the same one;
+        // one stored but unreadable refuses the launch.
+        let stored_extras = stored_task_extras_request(&internal_session, session_id);
+        let task_extras_request = stored_extras.as_ref().ok().cloned().flatten();
+        let consumed = match (&stored_extras, task_extras_request.as_ref()) {
+            (Err(error), _) => Some(Err(anyhow::anyhow!("{error:#}"))),
+            (Ok(_), Some(extras_request)) => Some(
+                self.consume_task_extras(
                     session_id,
                     &internal_session,
                     provisioned_workspace.as_deref(),
                     extras_request,
                 )
-                .await
-            {
-                // The final enablement step refused the task's Extensions: the
-                // agent does not start, and the session's own record says why.
-                // `start_task` releases the workspace provisioned above.
-                error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
-                let _ = self
-                    .session_store
-                    .add_session_event(
+                .await,
+            ),
+            (Ok(_), None) => None,
+        };
+        let mut extension_mcp_config: Option<PathBuf> = None;
+        if let Some(consumed) = consumed {
+            match consumed {
+                Ok(mcp_config) => extension_mcp_config = mcp_config,
+                Err(error) => {
+                    // The task's Extensions were refused, or could not be resolved or
+                    // materialized: the agent does not start, and the session's own
+                    // record says why.
+                    // `start_task` releases the workspace provisioned above.
+                    error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+                    let _ = self
+                        .session_store
+                        .add_session_event(
+                            session_id,
+                            SessionEvent::error(
+                                format!("{error:#}"),
+                                chrono::Utc::now().timestamp_millis() as u64,
+                            ),
+                        )
+                        .await;
+                    self.fail_task_start_after_workspace_error(
                         session_id,
-                        SessionEvent::error(
-                            format!("{error:#}"),
-                            chrono::Utc::now().timestamp_millis() as u64,
-                        ),
+                        &mut internal_session,
+                        &working_copy_mode_str,
+                        false,
+                        &error,
                     )
-                    .await;
-                self.fail_task_start_after_workspace_error(
-                    session_id,
-                    &mut internal_session,
-                    &working_copy_mode_str,
-                    false,
-                    &error,
-                )
-                .await?;
-                return Err(error);
+                    .await?;
+                    return Err(error);
+                }
             }
         }
 
@@ -5206,6 +5331,13 @@ impl TaskExecutor {
         // have sandbox enabled by default and use --no-sandbox to disable.
         let mut extra_cli_args = sandbox_extra_cli_args_for_session(&internal_session.session);
         extra_cli_args.extend(allowed_tools_cli_args(&internal_session.session));
+        // The Extension MCP servers the agent takes through its launch
+        // (`session_extension_mcp_config`): the launcher merges them into the
+        // session's own `--mcp-config`, never into a file in the workspace.
+        if let Some(mcp_config) = &extension_mcp_config {
+            extra_cli_args.push("--mcp-config".to_string());
+            extra_cli_args.push(mcp_config.to_string_lossy().into_owned());
+        }
         let mut env_vars = self.agent_env_overrides.clone();
         // The task's launch envelope, rendered from the copy stored on the task
         // row (`crate::sub_session_workspace`): its launcher flags, its
@@ -12602,6 +12734,70 @@ mod tests {
         assert!(!std::fs::symlink_metadata(&file).expect("meta").file_type().is_symlink());
     }
 
+    /// The MCP servers a session's Extensions deliver through its launch are
+    /// written to an owner-only file in the session's private directory, in the
+    /// form `ah agent start --mcp-config` reads, keyed by each server's own
+    /// name (which the allow-list's `mcp__<server>__<tool>` entries name); a
+    /// second launch writes it afresh, replacing a symbolic link planted in its
+    /// place without following it; a launch with none removes a stale copy.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_sessions_extension_mcp_servers_are_written_to_a_private_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let session_id = format!("extmcp{}", uuid::Uuid::new_v4().as_simple());
+        let server = ah_agents::mcp_config::McpServerConfig {
+            name: "probe".to_string(),
+            transport_type: ah_agents::mcp_config::McpTransportType::Stdio,
+            command: Some("/usr/bin/env".to_string()),
+            args: Some(vec!["true".to_string()]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        };
+
+        let path = session_extension_mcp_config(&session_id, std::slice::from_ref(&server))
+            .expect("written")
+            .expect("a file for a session with servers");
+        assert_eq!(
+            path.parent(),
+            Some(rest_child_socket_dir(&session_id).as_path())
+        );
+        assert_eq!(
+            std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777,
+            0o600
+        );
+        let read =
+            ah_agents::mcp_config::load_mcp_config_file(&path).expect("readable as --mcp-config");
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].name, "probe");
+        assert_eq!(read[0].command.as_deref(), Some("/usr/bin/env"));
+        // A symbolic link planted in the file's place is replaced, not followed.
+        std::fs::remove_file(&path).expect("remove");
+        let elsewhere = tempfile::NamedTempFile::new().expect("tempfile");
+        std::fs::write(elsewhere.path(), "untouched").expect("write");
+        std::os::unix::fs::symlink(elsewhere.path(), &path).expect("symlink");
+        let again = session_extension_mcp_config(&session_id, &[server])
+            .expect("rewritten")
+            .expect("a file");
+        assert_eq!(again, path);
+        assert!(!std::fs::symlink_metadata(&path).expect("meta").file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(elsewhere.path()).expect("target"),
+            "untouched"
+        );
+
+        // A launch with no Extension MCP server removes a stale copy.
+        assert_eq!(
+            session_extension_mcp_config(&session_id, &[]).expect("cleared"),
+            None
+        );
+        assert!(!path.exists(), "the stale file was removed");
+        let _ = std::fs::remove_dir_all(rest_child_socket_dir(&session_id));
+    }
+
     /// The session's child socket directory has a predictable name under
     /// `/tmp`. A directory planted there by someone else — a symlink, or one
     /// readable or writable beyond its owner — is refused, never used.
@@ -15541,6 +15737,218 @@ mod tests {
             "{args:?}"
         );
         assert_eq!(value_of("--allow-network").as_deref(), Some("false"));
+        Ok(())
+    }
+
+    /// An Extension store under a fresh `AH_HOME` holding one Extension whose
+    /// one stdio MCP server is named `probe`; `missing` names none.
+    fn extension_mcp_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().expect("tempdir");
+        let dir = home.path().join("extensions").join("relaunch-probe");
+        std::fs::create_dir_all(&dir).expect("extension dir");
+        std::fs::write(
+            dir.join("extension.toml"),
+            "name = \"relaunch-probe\"\nversion = \"1.0.0\"\ndescription = \"probe\"\n\n\
+             [[mcp_servers]]\nname = \"probe\"\ntype = \"stdio\"\ncommand = \"/usr/bin/env\"\n\
+             args = [\"true\"]\n\n[requires]\nmcp = true\n",
+        )
+        .expect("manifest");
+        home
+    }
+
+    fn extension_request(name: &str) -> CreateTaskRequest {
+        let mut request = make_request();
+        request.extras = Some(ah_rest_api_contract::ExtrasRequest {
+            with: vec![ah_rest_api_contract::ExtrasWithEntry::name(name)],
+            ..ah_rest_api_contract::ExtrasRequest::default()
+        });
+        request
+    }
+
+    fn claude_relaunch_config() -> ah_core::AgentLaunchConfig {
+        ah_core::AgentLaunchConfig::for_resumed_fork(
+            AgentType::ClaudeCode,
+            "/workspace/resumed".into(),
+            "/workspace/resumed/session.jsonl".into(),
+            Some("0199f1c2-0000-7000-8000-000000000003".to_string()),
+        )
+    }
+
+    /// The `--mcp-config` file a relaunch passes, read back: its server names.
+    fn relaunch_mcp_servers(args: &[String]) -> Vec<String> {
+        let path = args
+            .windows(2)
+            .find(|pair| pair[0] == "--mcp-config")
+            .map(|pair| PathBuf::from(&pair[1]))
+            .unwrap_or_else(|| panic!("the relaunch carries no --mcp-config: {args:?}"));
+        let mut names: Vec<String> = ah_agents::mcp_config::load_mcp_config_file(&path)
+            .expect("the relaunch's --mcp-config is readable")
+            .into_iter()
+            .map(|server| server.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A session parked while its agent ran (a rate-limit wait parks it, and
+    /// parking removes the session's private files, the Extension MCP
+    /// configuration among them) relaunches with its Extensions' MCP servers:
+    /// the configuration is rebuilt from the request stored with the session.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_relaunch_after_a_park_keeps_the_extensions_mcp_servers() -> anyhow::Result<()> {
+        let home = extension_mcp_home();
+        let _home = EnvVarGuard::set("AH_HOME", home.path());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let id = store
+            .create_session(&extension_request("relaunch-probe"))
+            .await?
+            .pop()
+            .expect("session");
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+
+        // The first launch's file, then the park that removes it.
+        let server = ah_agents::mcp_config::McpServerConfig {
+            name: "probe".to_string(),
+            transport_type: ah_agents::mcp_config::McpTransportType::Stdio,
+            command: Some("/usr/bin/env".to_string()),
+            args: Some(vec!["true".to_string()]),
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        };
+        let first = session_extension_mcp_config(&id, &[server])?.expect("a first-launch file");
+        executor.cleanup_session_socket(&id).await;
+        assert!(!first.exists(), "parking removed the first launch's file");
+
+        let inputs = executor.resumed_launch_inputs(&id, &claude_relaunch_config()).await?;
+        assert_eq!(
+            relaunch_mcp_servers(&inputs.extra_cli_args),
+            vec!["probe".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(rest_child_socket_dir(&id));
+        Ok(())
+    }
+
+    /// After the server restarts, a relaunch of a session whose task named an
+    /// Extension still carries its MCP servers: the request is read back from
+    /// the session's stored record by a new store and a new executor.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_relaunch_after_a_server_restart_keeps_the_extensions_mcp_servers()
+    -> anyhow::Result<()> {
+        let home = extension_mcp_home();
+        let _home = EnvVarGuard::set("AH_HOME", home.path());
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("restart.sqlite");
+        let id = {
+            let db = Arc::new(
+                Database::open(
+                    &format!("sqlite:{}", db_path.display()),
+                    &Default::default(),
+                )
+                .await?,
+            );
+            let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+            store
+                .create_session(&extension_request("relaunch-probe"))
+                .await?
+                .pop()
+                .expect("session")
+        };
+
+        // The restarted server: a new database handle, store and executor.
+        let db = Arc::new(
+            Database::open(
+                &format!("sqlite:{}", db_path.display()),
+                &Default::default(),
+            )
+            .await?,
+        );
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        assert!(
+            matches!(
+                store.get_session(&id).await?.expect("session").extras_request,
+                Some(crate::models::StoredExtrasRequest::Request { .. })
+            ),
+            "the request was read back from the stored record"
+        );
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        let inputs = executor.resumed_launch_inputs(&id, &claude_relaunch_config()).await?;
+        assert_eq!(
+            relaunch_mcp_servers(&inputs.extra_cli_args),
+            vec!["probe".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(rest_child_socket_dir(&id));
+        Ok(())
+    }
+
+    /// A relaunch of a session whose task named Extensions is refused, with
+    /// the reason, when they cannot be delivered: an Extension no longer
+    /// installed, or a stored request that cannot be read. A session whose
+    /// task named none relaunches with no `--mcp-config`.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn a_relaunch_without_its_extensions_is_refused() -> anyhow::Result<()> {
+        let home = extension_mcp_home();
+        let _home = EnvVarGuard::set("AH_HOME", home.path());
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+
+        let missing = store
+            .create_session(&extension_request("no-such-extension"))
+            .await?
+            .pop()
+            .expect("session");
+        let error = format!(
+            "{:#}",
+            executor
+                .resumed_launch_inputs(&missing, &claude_relaunch_config())
+                .await
+                .expect_err("a relaunch whose Extension is gone is refused")
+        );
+        assert!(
+            error.contains(&format!("refusing to relaunch session {missing}")),
+            "{error}"
+        );
+        assert!(error.contains("no-such-extension"), "{error}");
+
+        let unreadable = store
+            .create_session(&extension_request("relaunch-probe"))
+            .await?
+            .pop()
+            .expect("session");
+        let mut internal = store.get_session(&unreadable).await?.expect("session");
+        internal.extras_request = Some(crate::models::StoredExtrasRequest::Unreadable {
+            error: "planted".to_string(),
+        });
+        store.update_session(&unreadable, &internal).await?;
+        let error = format!(
+            "{:#}",
+            executor
+                .resumed_launch_inputs(&unreadable, &claude_relaunch_config())
+                .await
+                .expect_err("a relaunch whose stored request cannot be read is refused")
+        );
+        assert!(
+            error.contains("the stored request cannot be read (planted)"),
+            "{error}"
+        );
+
+        let plain = store.create_session(&make_request()).await?.pop().expect("session");
+        let inputs = executor.resumed_launch_inputs(&plain, &claude_relaunch_config()).await?;
+        assert!(
+            !inputs.extra_cli_args.iter().any(|arg| arg == "--mcp-config"),
+            "{:?}",
+            inputs.extra_cli_args
+        );
+        for id in [missing, unreadable, plain] {
+            let _ = std::fs::remove_dir_all(rest_child_socket_dir(&id));
+        }
         Ok(())
     }
 

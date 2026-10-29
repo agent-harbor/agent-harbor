@@ -1146,12 +1146,13 @@ For **Claude Code** an entry is a built-in tool name (`Read`, `Grep`, `Glob`,
 options at once, because none of them alone bounds a session
 ([Claude Code permissions](https://docs.claude.com/en/docs/claude-code/iam#configuring-permissions)):
 
-| Claude Code option                                                                      | Set to                                                                             | Why                                                                                                                                                                             |
-| --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--tools`                                                                               | the built-in names the list mentions; an `Edit(...)` rule also makes `Write` exist | a built-in not named is not offered to the model at all                                                                                                                         |
-| `permissions.allow` in the process `--settings` document, with `defaultMode: "dontAsk"` | every entry, verbatim                                                              | which calls are allowed; a rule's specifier scopes it (Claude Code checks `Write` against `Edit` rules)                                                                         |
-| `--permission-mode dontAsk`                                                             |                                                                                    | a call no rule allows is refused, never prompted                                                                                                                                |
-| `--setting-sources ""`                                                                  |                                                                                    | no settings file is loaded, so a user or project `permissions.allow` (a developer's home, a `.claude/settings.json` in the repository the agent works on) cannot widen the list |
+| Claude Code option                                                                      | Set to                                                                             | Why                                                                                                                                                                                                        |
+| --------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--tools`                                                                               | the built-in names the list mentions; an `Edit(...)` rule also makes `Write` exist | a built-in not named is not offered to the model at all                                                                                                                                                    |
+| `permissions.allow` in the process `--settings` document, with `defaultMode: "dontAsk"` | every entry, verbatim                                                              | which calls are allowed; a rule's specifier scopes it (Claude Code checks `Write` against `Edit` rules)                                                                                                    |
+| `--permission-mode dontAsk`                                                             |                                                                                    | a call no rule allows is refused, never prompted                                                                                                                                                           |
+| `--setting-sources ""`                                                                  |                                                                                    | no settings file is loaded, so a user or project `permissions.allow` (a developer's home, a `.claude/settings.json` in the repository the agent works on) cannot widen the list                            |
+| `--strict-mcp-config`                                                                   |                                                                                    | MCP servers come only from the session's own `--mcp-config` (below), not from a user-scope `.claude.json` or a repository's `.mcp.json`, so an `mcp__<server>__<tool>` entry names a server the task chose |
 
 Operator passthrough after `--` that could widen the list
 (`--dangerously-skip-permissions`, `--permission-mode`, `--allowedTools`,
@@ -1161,6 +1162,45 @@ scripted model: with `["Read","Grep","Glob","Edit(//<report dir>/**)"]` and a wr
 workspace, a scripted model's `Write` outside the report directory and into
 the workspace was refused, `Bash` answered "No such tool available", and the
 report was written.
+
+**MCP tools on the list come from the task's Extensions.** An Extension's MCP
+servers (`extras.with`) reach a Claude Code session through the session's own
+MCP configuration: the server writes them into an owner-only file in the
+session's private directory, passes it to the launch as `--mcp-config`, and the
+launcher merges it with Agent Harbor's own servers into the `--mcp-config` file
+it writes under the agent's home. The task's `extras` are stored with the
+session, and every launch builds that file from them: the first launch, and a
+relaunch after the session was parked (a rate-limit wait parks it and removes
+the file) or after the server restarted. A relaunch whose Extensions cannot be
+delivered (one is no longer installed, or the stored request cannot be read) is
+refused with that reason rather than run without them. A relaunch resolves the
+stored request again against the Extension store of that moment. The store
+holds one installed copy of each Extension and a request resolves to it by name
+(`load_resolved`), so a relaunch loads whatever copy is installed then: an
+Extension updated between a session's launches is relaunched at its new
+version, and one removed refuses the relaunch. A session recorded before its
+task's `extras` were stored with it has no stored request and relaunches without
+Extensions. A branch or fork of a session does not inherit its parent's
+Extensions (`issues/2026-10-29-a-branch-or-fork-of-a-session-does-not-inherit-its-parents-extensions.org`).
+Nothing is written into the workspace, so a repository's own `.mcp.json` is never
+rewritten or removed, and a session under a list, which loads no project file,
+still has the Extension's tools. Each server keeps the name its manifest gives
+it, so `mcp__<that name>__<tool>` names its tools on the list. Measured with
+Claude Code 2.1.310 against a real `ah server` and through `ah agent start`,
+with a scripted model (`just t_only_the_sessions_mcp_servers_reach_an_allow_listed_agent`): under
+`["Read","mcp__probe__probe"]` the Extension's `probe` answered, its unlisted
+tool was refused without asking, and no server planted in the operator's user
+configuration, the repository's `.mcp.json` or the session home started or was
+offered, while each planted server Claude Code reads did reach the same launch
+without a list. `--setting-sources ""` and `--strict-mcp-config` each keep those
+servers out alone (removing either one left the result unchanged; removing both
+let the user configuration's and the repository's servers start and be offered).
+
+**A task's Extensions are delivered or the task is refused.** A task whose
+`extras` name an Extension that cannot be resolved, loaded or materialized is
+not started: the session fails with that reason (`failure_reason`, and an
+`error` event), and its agent never runs. The server no longer starts such a
+task without the Extension.
 
 #### List Tasks
 
