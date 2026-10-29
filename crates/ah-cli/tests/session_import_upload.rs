@@ -54,9 +54,9 @@
 //! None of the components is mocked: the server, the CLI, the recorder's
 //! watcher, the hub and the enrollment daemon are the production code. Two
 //! deliberate test seams: a killed run is produced by the import's own fault
-//! injection (`AH_SESSION_IMPORT_FAULT=abort-after-appends:1`, which aborts
-//! the process the way a `SIGKILL` ends it, at a deterministic point instead
-//! of a timing-dependent one), and the stale generation by a registration the
+//! injection (`AH_SESSION_IMPORT_FAULT=abort-after-appends:1`, which ends
+//! the process with `SIGKILL`, at a deterministic point instead of a
+//! timing-dependent one), and the stale generation by a registration the
 //! test sends from the upload's `registered` hook. One stand-in: the `403`
 //! fallback test answers the enrollment daemon's control protocol itself, on
 //! the real control socket, because the open-source hub cannot run
@@ -754,6 +754,19 @@ async fn a_killed_run_resumes_without_duplicating_events() {
         )
         .await;
     assert!(!killed.status.success(), "the run was aborted");
+    // Killed as a `SIGKILL` ends it, not aborted: a `SIGABRT` dumps core, and
+    // a host whose core helper symbolizes the debug binary keeps the dying
+    // process for over a minute.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        assert_eq!(
+            killed.status.signal(),
+            Some(libc::SIGKILL),
+            "the fault ends the run with SIGKILL: {:?}",
+            killed.status
+        );
+    }
 
     let resumed = host.upload(&mut log, &[]).await;
     log.note(&format!("resumed run: {resumed:#}"));
@@ -803,6 +816,122 @@ async fn a_dry_run_uploads_nothing_and_then_reports_nothing_left() {
     let after = host.upload(&mut log, &["--all", "--dry-run"]).await;
     assert_eq!(count(&after, "actions", "would-upload"), 0, "{after:#}");
     assert_eq!(result_for(&after, &session)["action"], "unchanged");
+}
+
+/// FSA8: a session with nothing to import is excluded as `empty`, never
+/// reported `unconvertible` (Native-Session-Migration.md R2;
+/// Fleet-Session-Archive.md §3 "Exclusions"). The fixtures are the structural
+/// signatures of the FSA8 dry run's classes: a Codex rollout of its header
+/// and the injected instructions and environment context of a session that
+/// never got a prompt, and a Claude Code transcript of state records. A real
+/// run registers neither, and a dry run after it reports nothing left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_with_nothing_to_import_is_excluded_as_empty() {
+    let mut log = FailureLog::new(SUITE, "empty_sessions");
+    let server = TestServer::start().await;
+    let host = Host::new();
+    host.configure(&server.base_url, Some(OWNER_KEY), "");
+    let conversation = host.claude("eeeeeeee-5555-4555-8555-555555555555", "/home/dev/fsa6", 1);
+
+    let codex_id = "eeeeeeee-6666-4666-8666-666666666666";
+    let codex = host.home.join(format!(
+        ".codex/sessions/2026/10/02/rollout-2026-10-02T08-00-00-{codex_id}.jsonl"
+    ));
+    let injected = |second: usize, text: &str| {
+        json!({"timestamp": timestamp(second), "type": "response_item",
+               "payload": {"type": "message", "role": "user",
+                           "content": [{"type": "input_text", "text": text}]}})
+        .to_string()
+    };
+    write_lines(
+        &codex,
+        &[
+            json!({"timestamp": timestamp(0), "type": "session_meta", "payload": {
+                "id": codex_id, "timestamp": timestamp(0), "cwd": "/home/dev/fsa6-codex",
+                "originator": "codex_cli_rs", "cli_version": "0.0.0", "source": "unknown"}})
+            .to_string(),
+            injected(
+                1,
+                "# AGENTS.md instructions for /home/dev/fsa6-codex\n\n<INSTRUCTIONS>\nBe brief.\n</INSTRUCTIONS>",
+            ),
+            injected(
+                2,
+                "<environment_context>\n  <cwd>/home/dev/fsa6-codex</cwd>\n</environment_context>",
+            ),
+        ],
+    );
+    quiet(&codex);
+
+    let claude_id = "eeeeeeee-7777-4777-8777-777777777777";
+    let claude = host.claude_dir().join(format!("{claude_id}.jsonl"));
+    write_lines(
+        &claude,
+        &[
+            json!({"type": "mode", "mode": "default", "sessionId": claude_id}).to_string(),
+            json!({"type": "permission-mode", "permissionMode": "default",
+                   "sessionId": claude_id})
+            .to_string(),
+            claude_record(
+                claude_id,
+                "/home/dev/fsa6",
+                json!({"type": "system", "subtype": "informational",
+                                 "content": "note", "uuid": "s1",
+                                 "timestamp": timestamp(0)}),
+            ),
+            json!({"type": "cost-state", "sessionId": claude_id, "totalCostUSD": 0}).to_string(),
+        ],
+    );
+    quiet(&claude);
+
+    let dry = host.upload(&mut log, &["--all", "--dry-run"]).await;
+    for empty in [&codex, &claude] {
+        let result = result_for(&dry, empty);
+        assert_eq!(result["action"], "excluded", "{dry:#}");
+        assert_eq!(result["detail"], "empty", "{dry:#}");
+    }
+    assert_eq!(count(&dry, "excluded", "empty"), 2, "{dry:#}");
+    assert_eq!(count(&dry, "actions", "unconvertible"), 0, "{dry:#}");
+    assert_eq!(result_for(&dry, &conversation)["action"], "would-upload");
+
+    let run = host.upload(&mut log, &[]).await;
+    assert_eq!(
+        count(&run, "actions", "created"),
+        1,
+        "only the conversation: {run:#}"
+    );
+    assert_eq!(count(&run, "excluded", "empty"), 2, "{run:#}");
+    assert_eq!(count(&run, "actions", "unconvertible"), 0, "{run:#}");
+    let (status, sessions) = server.get("/api/v1/sessions").await;
+    assert_eq!(status, StatusCode::OK);
+    let sessions = serde_json::to_string(&sessions).expect("json");
+    assert!(
+        !sessions.contains(codex_id) && !sessions.contains(claude_id),
+        "an empty session is never registered: {sessions}"
+    );
+
+    let after = host.upload(&mut log, &["--all", "--dry-run"]).await;
+    assert_eq!(count(&after, "actions", "would-upload"), 0, "{after:#}");
+    assert_eq!(count(&after, "actions", "unconvertible"), 0, "{after:#}");
+
+    // No state is kept for an empty session: once the Codex session gets a
+    // prompt, the next default run imports it. Its mtime is past the quiet
+    // period and inside the window that run looks at (since the last run's
+    // start, less the quiet period and a minute).
+    append_lines(
+        &codex,
+        &[json!({"timestamp": timestamp(3), "type": "response_item",
+                 "payload": {"type": "message", "role": "user",
+                             "content": [{"type": "input_text", "text": "Synthetic question."}]}})
+        .to_string()],
+    );
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&codex)
+        .expect("open")
+        .set_modified(SystemTime::now() - Duration::from_secs(90))
+        .expect("set mtime");
+    let next = host.upload(&mut log, &[]).await;
+    assert_eq!(result_for(&next, &codex)["action"], "created", "{next:#}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

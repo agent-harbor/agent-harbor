@@ -282,16 +282,51 @@ records are all the agent's own non-conversational ones has nothing to
 convert, which is not an error: it reads as an empty session, with its
 records counted and no conversation events. Telling such a file from the
 wrong file, or the wrong `--agent`, takes the format's record vocabulary.
-Today that vocabulary is pinned for Claude Code only: its top-level `type`
-values, listed in
-[docs/research/Claude-Session-File-Format.md](../docs/research/Claude-Session-File-Format.md)
-under "Non-message records". So a Claude Code transcript of only `mode`,
-`permission-mode`, `cost-state`, `last-prompt`, `file-history-snapshot`,
-`agent-setting` or `system` records is an empty session (Claude Code 2.1.280
-writes one of each but the snapshot for a session that never got a prompt). A file of records Claude Code does not
-write is still refused. For every other agent, zero conversation events
-remains a refusal until fixtures pin that agent's non-conversational records
-too. Example: an AntiGravity transcript of only `SYSTEM_MESSAGE` scaffolding.
+That vocabulary is pinned for three agents:
+
+- **Claude Code:** its top-level `type` values, listed in
+  [docs/research/Claude-Session-File-Format.md](../docs/research/Claude-Session-File-Format.md)
+  under "Non-message records". So a Claude Code transcript of only `mode`,
+  `permission-mode`, `cost-state`, `last-prompt`, `file-history-snapshot`,
+  `agent-setting` or `system` records is an empty session (Claude Code
+  2.1.280 writes one of each but the snapshot for a session that never got a
+  prompt).
+- **Codex:** the records listed in
+  [docs/research/Codex-Session-File-Format.md](../docs/research/Codex-Session-File-Format.md)
+  under "Records that convert to no event", and the records it carries raw by
+  design (`task_complete`, `thread_rolled_back`, `error`, `<turn_aborted>`).
+  The rollout must also hold its `session_meta` header, which is what says
+  the file is a Codex rollout. So a rollout of its header and the injected
+  `AGENTS.md` instructions and environment context, which Codex writes for a
+  session that never got a prompt, is an empty session (FSA8: 1,863 such
+  rollouts of `cli_version` 0.0.0 on one host). A record of the user's
+  input is never in that vocabulary, even when it converts to no event: an
+  `event_msg/user_message` (the UI copy of a prompt, which converts from the
+  `response_item` Codex persists before it) or a user message that is not
+  only injected context (a prompt of images only). A rollout with no
+  conversation event that holds one has lost or could not convert a prompt,
+  and is refused.
+- **Muse:** its reader names a reason for every record it knows and does not
+  convert, and hands on any other as an `Unknown` event
+  ([docs/research/Muse-Session-File-Format.md](../docs/research/Muse-Session-File-Format.md)).
+  So a log whose only event is its `runtime.session.metadata` header (a
+  session opened, named and closed without a turn) is an empty session.
+
+A file of records the agent does not write is still refused. For every other
+agent, zero conversation events remains a refusal until fixtures pin that
+agent's non-conversational records too. Example: an AntiGravity transcript of
+only `SYSTEM_MESSAGE` scaffolding.
+
+A session of a store, which the store itself identifies (an AntiGravity
+trajectory store, a Goose or OpenCode session row), and whose store holds no
+record of it, is an empty session too: an AntiGravity conversation whose
+trajectory never got a step holds its `trajectory_meta` row and no `steps`.
+
+An empty session has nothing to import. `ah session import <file>` refuses it
+with a message that says so (not "is this the right file"), and
+`ah session import --upload` reports it `excluded` with the reason `empty`
+(Fleet-Session-Archive.md §3 "Exclusions"); the import audit counts it
+`empty`.
 
 A read of a native file is deterministic: the same file always yields the
 same events, however loaded the host is. The parser reads the file once, to
