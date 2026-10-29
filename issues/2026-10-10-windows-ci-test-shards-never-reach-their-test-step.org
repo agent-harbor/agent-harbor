@@ -283,6 +283,11 @@
 
 * 2026-10-29: SOLVED, and one of yesterday's eliminations was wrong
 
+  *The MECHANISM below is wrong; the measurements are not.* The envelope
+  table, the fingerprint arithmetic and "the pin was never the defect" all
+  stand. "The pin is INERT" and "no repository change can fix this" do not.
+  See the 2026-10-30 section.
+
   :PROPERTIES:
   :recorded: 2026-10-29
   :observed_in: PR #663, run 40825415863 (windows-x64 1/3, job 123287832457)
@@ -363,3 +368,111 @@
    =The pinned repro CLI is the one that will run= step fails this job in
    seconds with the cause named, instead of 16 minutes later with a hash --
    `install-source == path` is exactly what the action exposes that output for.
+
+* 2026-10-30: the mechanism was wrong -- the pin is OVERWRITTEN, not ignored
+
+  :PROPERTIES:
+  :recorded: 2026-10-30
+  :observed_in: run 40853255413, job 123391610927 (windows-x64 1/3)
+  :END:
+
+  Yesterday's section concluded that =repro-version: v0.2.3= is inert because
+  the runner already ships a =repro=, and therefore that only a runner-image
+  change or a catalog re-pin -- both outside this repository -- could fix the
+  gate. The log of the next run says otherwise. *Two* installs, in one job:
+
+  #+begin_example
+  516: setup-reprobuild: installed repro 0.2.3 from release v0.2.3
+       (id=repro-cli.release)
+  580: install-source: release
+  581: repro 0.2.3
+  781: setup-reprobuild: installed repro 0.2.17 from release v0.2.17
+       (id=__metacraft-labs_metacraft-github-actions.repro-cli.release)
+  #+end_example
+
+  Line 516 is ci.yml's own pinned step: =install-source: release=, not =path=.
+  The pin was honoured. Line 581 is the fail-fast step added yesterday,
+  printing =repro 0.2.3= -- the pinned CLI was on PATH and working. Line 781
+  is a *nested* =setup-reprobuild= inside =setup-dev-env=, installing 0.2.17
+  over it.
+
+** Why the two installers disagree: they are the same action at two revisions
+
+   | Call site                           | Revision   | PATH probe | Honours an explicit version |
+   |-------------------------------------+------------+------------+-----------------------------|
+   | ci.yml's =Install the pinned repro CLI= | =32f11f83= | yes        | only when PATH is empty     |
+   | =setup-dev-env@dev='s nested call   | =@dev=     | *none*     | *always*                    |
+
+   The pinned revision =32f11f83= opens with an "Idempotency probe": if
+   =command -v repro= succeeds it writes =already-present=true=, every install
+   step is skipped by =if: already-present != 'true'=, and =install-source= is
+   =path=. Its =repro-version= is documented as "Ignored when =from-source= is
+   true, *or when a =repro= is already on PATH*". That sentence is what
+   yesterday's reasoning and the ci.yml comment were built on, and it is true
+   of that revision.
+
+   =setup-reprobuild@dev= has deleted the probe. There is no =already-present=
+   output, =install-source= can only be =release= or =source=, and the input
+   now reads "An unrelated CLI on PATH *never* overrides this selection". So
+   the nested call installs whatever version it is given -- and
+   =setup-dev-env='s own =repro-version= input, which ci.yml never passed,
+   defaults to:
+
+   #+begin_src yaml
+   repro-version:
+     description: >
+       Reprobuild release tag or latest, forwarded to setup-reprobuild when the
+       reprobuild flavor or repro-lock strategy installs the CLI. An unrelated
+       CLI on PATH does not override it. Ignored when repro-from-source is true.
+     required: false
+     default: "latest"
+   #+end_src
+
+   =latest= was 0.2.17. Envelope 29. =31fbc6e0=. The rest of yesterday's
+   arithmetic then follows exactly as recorded.
+
+** The fix is in this repository, one line per call site
+
+   Forward the pin. Five =setup-dev-env= call sites:
+
+   | File        | Job                         | Forwarded                            |
+   |-------------+-----------------------------+--------------------------------------|
+   | ci.yml      | =build-electron-windows=    | =v0.2.3=                             |
+   | ci.yml      | =test-rust-windows=         | =v0.2.3= (the required gate)         |
+   | ci.yml      | =cache-substitution-windows= | =${{ env.CACHE_CHECK_REPRO_VERSION }}= |
+   | release.yml | =build-windows-x64=         | =v0.2.3=                             |
+   | release.yml | =build-windows-arm64=       | =v0.2.3=                             |
+
+   =cache-substitution-windows= keeps its own value: it downloads
+   =CACHE_CHECK_REPRO_VERSION= (=v0.2.10=) by hand and needs >= v0.2.7 for
+   portable roots, so forwarding =v0.2.3= there would fight its own step.
+
+   Neither remedy from yesterday is needed. Dropping the baked-in =repro= from
+   the runner image would not have helped at all: the nested =@dev= installer
+   does not consult PATH, so =latest= would still have won on a clean runner.
+
+** The assertion was green while the premise was false
+
+   Yesterday's fail-fast step asserted
+   =steps.repro-cli.outputs.install-source != 'path'=. It passed, on the run
+   quoted above, in a job that then ran 0.2.17 -- twice wrong:
+
+   - it asked about the *mechanism* (how this one installer resolved) rather
+     than the *post-condition* (which CLI the suite will invoke);
+   - it ran *before* =setup-dev-env=, and the overwrite happens after it. The
+     value it feared, =path=, does not even exist at =@dev=.
+
+   Replaced by an assertion of the post-condition, placed after
+   =setup-dev-env=: =repro --version= must report the pinned release.
+   Exercised both ways against a stub (0.2.3 passes, 0.2.17 fails). The
+   general lesson is the cheap one: a CI guard that asserts a mechanism can
+   report success while the thing it guards is broken. Assert the state the
+   next step depends on, where it is finally true.
+
+** Still open
+
+   The cross-repo defect yesterday's section names is untouched by this: a
+   published interface fingerprint silently rebinds on an envelope bump with
+   no version recorded beside it, and the catalog has no CI to notice. Pinning
+   the consumer side, which is what this fix does, is the containment, not the
+   cure.
