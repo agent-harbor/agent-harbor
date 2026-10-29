@@ -29,6 +29,7 @@ import type {
 } from '@agent-harbor/rest-client';
 
 import {
+  accountGuidance,
   accountIdFromHash,
   accountLimitsCardHref,
   applyCredentialsUpdated,
@@ -2296,5 +2297,77 @@ describe('account-limits view model sorts by 5h underutilization and draws the i
     expect(formatCompactDuration(2 * HOUR + 5 * MINUTE)).toBe('2h05m');
     expect(formatCompactDuration(3 * DAY + 6 * HOUR + 59 * MINUTE)).toBe('3d6h');
     expect(formatCompactDuration(-5)).toBe('0s');
+  });
+});
+
+// =============================================================================
+// G3: user-facing guidance (re-authenticate, update, no limit source)
+// =============================================================================
+
+describe('account-limits view model tells the user what to do about an account (G3)', () => {
+  const collector = (last_outcome: string | null) => ({
+    collector: 'minimax.remains',
+    last_outcome,
+    last_success_at_ms: NOW - HOUR,
+    next_due_at_ms: NOW + HOUR,
+    backoff_until_ms: null,
+  });
+
+  it('shows nothing for a known-good account', () => {
+    expect(accountGuidance(account('claude:work'))).toBeNull();
+    expect(toAccountCardModel(account('claude:work'), NOW).guidance).toBeNull();
+    expect(accountGuidance(account('opencode:mm', { collectors: [collector('ok')] }))).toBeNull();
+  });
+
+  it('asks to re-authenticate an account whose credential the provider refused', () => {
+    for (const overrides of [
+      { signed_in: 'invalid' },
+      { signed_in: 'signed_out' },
+      { collectors: [collector('invalid')] },
+    ] as Partial<AccountLimits>[]) {
+      const guidance = accountGuidance(account('claude:work', overrides));
+      expect(guidance?.kind).toBe('reauth');
+      expect(guidance?.tone).toBe('error');
+      expect(guidance?.title).toBe('Re-authenticate work');
+      expect(guidance?.command).toBe('ah credentials reauth work');
+      expect(guidance?.href).toBeNull();
+    }
+    // A coding-plan key is re-minted on its dashboard and added again.
+    const minimax = accountGuidance(
+      account('opencode:mm', { limit_provider: 'minimax', collectors: [collector('invalid')] }),
+    );
+    expect(minimax?.command).toBe('ah accounts add minimax --label mm --replace');
+    expect(minimax?.href).toBe('https://platform.minimax.io');
+  });
+
+  it('asks to update Agent Harbor after drift, without hiding the readings', () => {
+    const drifted = account('opencode:mm', {
+      limit_provider: 'minimax',
+      collectors: [collector('drift')],
+    });
+    const card = toAccountCardModel(drifted, NOW);
+    expect(card.guidance?.kind).toBe('update');
+    expect(card.guidance?.tone).toBe('warning');
+    expect(card.guidance?.text).toContain('MiniMax changed how it reports usage');
+    expect(card.meters.length).toBe(1);
+  });
+
+  it('puts re-authentication before an update', () => {
+    const both = account('opencode:mm', {
+      signed_in: 'invalid',
+      collectors: [collector('drift')],
+    });
+    expect(accountGuidance(both)?.kind).toBe('reauth');
+  });
+
+  it('explains an account of an unknown provider instead of a bare id', () => {
+    const amp = account('amp:me', { limit_provider: 'unknown', no_limit_source: true }, []);
+    const guidance = accountGuidance(amp);
+    expect(guidance?.kind).toBe('no_source');
+    expect(guidance?.tone).toBe('info');
+    // A known provider with no limit source (a Gemini API key) is not "unknown".
+    expect(
+      accountGuidance(account('gemini:k', { limit_provider: 'google-api', no_limit_source: true })),
+    ).toBeNull();
   });
 });

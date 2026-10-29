@@ -678,3 +678,60 @@ describe('AccountLimitsDashboard dense table (AL28)', () => {
     );
   });
 });
+
+describe('AccountLimitsDashboard guidance (G3)', () => {
+  const collector = (last_outcome: string) => ({
+    collector: 'minimax.remains',
+    last_outcome,
+    last_success_at_ms: NOW - HOUR,
+    next_due_at_ms: NOW + HOUR,
+    backoff_until_ms: null,
+  });
+
+  afterEach(() => {
+    try {
+      globalThis.localStorage?.clear();
+    } catch {
+      // No storage in this environment: nothing to clear.
+    }
+  });
+
+  it('renders the update CTA for drift, the re-auth CTA for a refused credential, and none for a known-good account', () => {
+    const accounts = [
+      account('opencode:drifted', {
+        limit_provider: 'minimax',
+        collectors: [collector('drift')],
+      }),
+      account('opencode:refused', {
+        limit_provider: 'minimax',
+        signed_in: 'invalid',
+      }),
+      account('claude:good'),
+    ];
+    renderDashboard(toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, NOW, UTC));
+
+    const drift = screen.getByTestId('account-limits-guidance-opencode-drifted');
+    expect(drift.getAttribute('data-kind')).toBe('update');
+    expect(drift.textContent).toContain('Update Agent Harbor to keep these limits accurate');
+    // The CTA augments the row: its readings are still drawn.
+    expect(screen.getByTestId('account-limits-5h-opencode-drifted')).toBeTruthy();
+
+    const reauth = screen.getByTestId('account-limits-guidance-opencode-refused');
+    expect(reauth.getAttribute('data-kind')).toBe('reauth');
+    expect(reauth.textContent).toContain('Re-authenticate refused');
+    expect(screen.getByTestId('account-limits-guidance-command-opencode-refused').textContent).toBe(
+      'ah accounts add minimax --label refused --replace',
+    );
+
+    expect(screen.queryByTestId('account-limits-guidance-claude-good')).toBeNull();
+  });
+
+  it('is dismissible', () => {
+    const accounts = [
+      account('opencode:drifted', { limit_provider: 'minimax', collectors: [collector('drift')] }),
+    ];
+    renderDashboard(toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, NOW, UTC));
+    fireEvent.click(screen.getByTestId('account-limits-guidance-dismiss-opencode-drifted'));
+    expect(screen.queryByTestId('account-limits-guidance-opencode-drifted')).toBeNull();
+  });
+});

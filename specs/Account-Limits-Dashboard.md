@@ -2,7 +2,7 @@
 
 # Account Limits Dashboard
 
-> **Status:** ☐ Planned. Milestones AL1-AL29 in
+> **Status:** ☐ Planned. Milestones AL1-AL30 in
 > [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The
 > current state of the code is described in [Current state](#current-state),
@@ -3722,6 +3722,30 @@ window, label, confirmed, stale, age, source}`, or `null` when the provider or a
 data-auth-required`) shows the same notice that the history sidebar shows
   (naming `ah webui --open`), not an empty list.
 
+#### Upgrade and re-authentication guidance
+
+Milestone AL30. The signals that an account needs the user (a refused credential, a collector's
+drift, a provider with no limit source) reach the user as one plain note on the account's row,
+not only as the detail's operator notes (`collectorNote`). The view model's `accountGuidance`
+picks at most one, most urgent first:
+
+1. **Re-authenticate** (`reauth`, error tone): the account's `signed_in` is `invalid` or
+   `signed_out`, or a collector's last outcome is `invalid` or `signed_out` (401/403, revoked,
+   expired). The note names the account and the command that fixes it: `ah credentials reauth
+<name>`, or for a coding-plan key (Kimi, Z.ai, MiniMax) `ah accounts add <provider> --label
+<name> --replace` with a link to the provider's key dashboard
+   ([Account-Onboarding.md](Account-Onboarding.md)).
+2. **Update Agent Harbor** (`update`, warning tone): a collector's last outcome is `drift`. The note
+   says the provider changed how it reports usage and that the readings shown are the last ones
+   this version understood (AL-AREQ9).
+3. **No usage limits** (`no_source`, info tone): the limit provider is `unknown`, so the row
+   explains instead of showing a bare id. A known provider without a source (a Gemini API key)
+   gets no note.
+
+The note augments the row and never replaces its readings. It is dismissible per viewer: the
+dismissal is kept in the browser's storage per account and kind, so a different problem on the
+same account shows again, and the page works without storage. A known-good account shows none.
+
 ### Electron app
 
 Serves: AL-AREQ4.
@@ -4113,7 +4137,7 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
 
 ## Planned Changes
 
-All of this document is planned work. Milestones AL1-AL29 in
+All of this document is planned work. Milestones AL1-AL30 in
 [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
 implement it in dependency order. A read-only dashboard lands first, and
 the collectors follow:
@@ -4191,6 +4215,14 @@ The dashboard's order and density (milestone AL28):
   ([Pacing and the underutilization score](#pacing-and-the-underutilization-score)). `ah
 credentials status` keeps its own `--sort` (availability, provider); ordering it by the score
   is not part of AL28.
+
+User-facing guidance (milestone AL30):
+
+- ⚠ **Re-authenticate, update and no-source notes (AL30).** Implemented (2026-10-31); see
+  [Upgrade and re-authentication guidance](#upgrade-and-re-authentication-guidance). View model
+  and component tests pass (drift renders the update note, a refused credential the re-auth note
+  with its command, a known-good account none, dismissal hides it). The visual check on the
+  operator's dashboard is pending.
 
 MiniMax as a limit provider (milestone AL29; [Account-Onboarding.md](Account-Onboarding.md) OB2):
 

@@ -1197,6 +1197,8 @@ export interface AccountCardModel {
   otherDevices: CredentialDeviceModel[];
   /** Collector problems: `Backoff until 14:20 (provider throttled)`. */
   collectorNotes: string[];
+  /** What the user should do about the account (AL30), or `null`. */
+  guidance: AccountGuidanceModel | null;
   /**
    * A refresh in flight (AL25): `Refreshing… (started 12s ago)`; `null` when
    * none runs. The stored reading stays on the card meanwhile.
@@ -1701,6 +1703,105 @@ export function collectorNote(
   return null;
 }
 
+/**
+ * What a user should do about an account, shown on its row and dismissible
+ * (spec § WebUI dashboard, "Upgrade and re-authentication guidance";
+ * milestone AL30). It augments the row: the stored
+ * readings stay as they are. At most one per account, the most urgent first.
+ */
+export interface AccountGuidanceModel {
+  /**
+   * `reauth`: the provider refused the credential (401/403, revoked,
+   * expired); `update`: a collector's provider changed its answer's shape
+   * (drift), so Agent Harbor needs an update; `no_source`: Agent Harbor reads
+   * no limits for this kind of account.
+   */
+  kind: 'reauth' | 'update' | 'no_source';
+  /** `error` for reauth, `warning` for update, `info` for no_source. */
+  tone: 'error' | 'warning' | 'info';
+  /** The headline, naming the account. */
+  title: string;
+  /** One sentence: what happened and what it means for the readings. */
+  text: string;
+  /** The command that fixes it, shown as code; `null` when none applies. */
+  command: string | null;
+  /** A page that helps (the provider's key dashboard); `null` when none. */
+  href: string | null;
+  /** The link's text. */
+  hrefLabel: string | null;
+}
+
+/**
+ * Coding-plan providers re-authenticate by minting a new key on their
+ * dashboard and adding it again (`specs/Account-Onboarding.md`); the provider
+ * key `ah accounts add` takes and the dashboard, as
+ * `ah_subscriptions::coding_plan` records them.
+ */
+const KEY_PLAN_REAUTH: Record<string, { provider: string; dashboard: string }> = {
+  moonshot: { provider: 'kimi', dashboard: 'https://platform.moonshot.ai' },
+  zai: { provider: 'zai', dashboard: 'https://z.ai' },
+  minimax: { provider: 'minimax', dashboard: 'https://platform.minimax.io' },
+};
+
+/** Collector outcomes that mean the provider refused the credential. */
+const REFUSED_OUTCOMES = new Set(['invalid', 'signed_out']);
+
+/**
+ * The guidance `account` warrants, or `null` for an account that needs
+ * nothing. Re-authentication outranks an update, which outranks the
+ * no-limit-source note. Built from fields the row already has; it never
+ * reads or shows a credential.
+ */
+export function accountGuidance(account: AccountLimits): AccountGuidanceModel | null {
+  const refused =
+    account.signed_in === 'invalid' ||
+    account.signed_in === 'signed_out' ||
+    account.collectors.some(collector => REFUSED_OUTCOMES.has(collector.last_outcome ?? ''));
+  if (refused) {
+    const plan = KEY_PLAN_REAUTH[account.limit_provider];
+    return {
+      kind: 'reauth',
+      tone: 'error',
+      title: `Re-authenticate ${account.name}`,
+      text:
+        'The provider no longer accepts this account’s credential (it expired or was revoked). ' +
+        'Its limits stop updating until you sign in again; the readings below are the last ones.',
+      command: plan
+        ? `ah accounts add ${plan.provider} --label ${account.name} --replace`
+        : `ah credentials reauth ${account.name}`,
+      href: plan?.dashboard ?? null,
+      hrefLabel: plan ? 'Create a new API key' : null,
+    };
+  }
+  if (account.collectors.some(collector => collector.last_outcome === 'drift')) {
+    return {
+      kind: 'update',
+      tone: 'warning',
+      title: 'Update Agent Harbor to keep these limits accurate',
+      text:
+        `${providerLabel(account.limit_provider)} changed how it reports usage, and this ` +
+        'version cannot read the new answer. The readings below are the last ones it understood.',
+      command: null,
+      href: null,
+      hrefLabel: null,
+    };
+  }
+  if (account.no_limit_source && account.limit_provider === 'unknown') {
+    return {
+      kind: 'no_source',
+      tone: 'info',
+      title: 'No usage limits for this account',
+      text:
+        'Agent Harbor does not read usage limits for this kind of account yet, so none are ' +
+        'shown. The account still works.',
+      command: null,
+      href: null,
+      hrefLabel: null,
+    };
+  }
+  return null;
+}
+
 /** One path of a refresh record, for the card's details (AL26; AL-WEBUI-DENSE's rows). */
 export interface RefreshAttemptModel {
   collector: string;
@@ -1851,6 +1952,7 @@ export function toAccountCardModel(
     credential: devices[0] ?? null,
     otherDevices: devices.slice(1),
     collectorNotes,
+    guidance: accountGuidance(account),
     refreshing:
       account.refreshing === undefined
         ? null

@@ -7312,6 +7312,49 @@
     3. Repeat the secret grep of AL12: =ah credentials status --json | grep
        -ciE 'bearer|sk-|ya29|eyJ|gho_'= prints =0=.
 
+** AL30: User-facing re-authentication and update guidance
+   :PROPERTIES:
+   :status: partially_completed
+   :depends_on: AL5 AL24 AL28
+   :complexity: small
+   :END:
+
+*** Goal
+    Turn the operator-facing signals (a refused credential, collector drift,
+    no limit source) into one plain, dismissible note on the account's row
+    that tells the user what to do, without replacing the readings. Accepted
+    when drift renders the update note, a refused credential the re-auth note,
+    and a known-good account neither.
+
+*** Status
+    Partially completed (2026-10-31). The view model's =accountGuidance= and
+    the dashboard's =GuidanceRow= are in; the view model and component tests
+    pass under vitest. Pending: the visual check on the operator's dashboard.
+
+*** Deliverables
+    - *View model.* =AccountGuidanceModel= and =accountGuidance= in
+      =webui/shared/src/viewmodel/account-limits-vm.ts=, on the card as
+      =guidance=: =reauth= (signed in =invalid= / =signed_out=, or a collector
+      outcome =invalid= / =signed_out=) with =ah credentials reauth <name>= or,
+      for Kimi, Z.ai and MiniMax, =ah accounts add <provider> --label <name>
+      --replace= and the key dashboard; =update= (a collector outcome =drift=);
+      =no_source= (limit provider =unknown=). Re-authentication outranks an
+      update, which outranks the no-source note.
+    - *Component.* =GuidanceRow= in =AccountLimitsDashboard.tsx=: a row under
+      the account's row, =role=alert= for the error tone, the command as code,
+      the dashboard link, and a dismiss button whose choice is kept per account
+      and kind in =localStorage= (every access guarded).
+
+*** Verification
+    - =webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts= (G3
+      block) and =webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx=
+      (guidance block): 113 of 113 pass.
+
+*** Manual steps required
+    NEEDS-LIVE: on the operator's dashboard, check that an account with a
+    refused credential and one with a drifted collector show their notes, and
+    that dismissing one keeps it hidden after a reload.
+
 * References
   - [[file:../specs/Account-Limits-Dashboard.md][specs/Account-Limits-Dashboard.md]]: the specification this plan implements, including the per-provider source table with confirmed and unconfirmed marks.
   - [[file:Credential-Automation.milestones.org][Credential-Automation.milestones.org]] M11, M12, M13: capacity planning, the local credentials REST API and the WebUI Credentials page this plan builds on.
