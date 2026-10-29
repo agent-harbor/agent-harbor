@@ -222,6 +222,10 @@ pub enum OnboardError {
         /// The label.
         label: String,
     },
+    /// The caller's pre-seal step (an initial account policy, OB4) failed;
+    /// nothing was sealed.
+    #[error("{0}; the key was not stored")]
+    BeforeSeal(String),
     /// Reading or writing the registry or the credential file failed.
     #[error(transparent)]
     Credentials(#[from] crate::error::Error),
@@ -359,12 +363,33 @@ fn probe_status(
     }
 }
 
+/// A step [`onboard_key_with`] runs after the provider accepted the key and
+/// before it is sealed, given the account's policy token
+/// (`opencode:<label>`). An error stops the seal.
+pub type BeforeSeal<'a> = &'a (dyn Fn(&str) -> Result<(), String> + Send + Sync);
+
 /// Probe, then seal (module docs). `now_ms` is the probe's clock.
 pub async fn onboard_key(
     config: &CredentialsConfig,
     submission: &KeySubmission,
     prober: &dyn KeyProbe,
     now_ms: i64,
+) -> Result<OnboardOutcome, OnboardError> {
+    onboard_key_with(config, submission, prober, now_ms, None).await
+}
+
+/// [`onboard_key`] with a pre-seal step (`specs/Account-Onboarding.md`
+/// §"Initial policy", OB4): `ah accounts add --only` writes the account's
+/// policy here, so the account never exists without its restriction, and a
+/// key the provider refused leaves no policy behind. The step also runs when
+/// the same key is already stored, so re-running the command applies a
+/// policy it did not have.
+pub async fn onboard_key_with(
+    config: &CredentialsConfig,
+    submission: &KeySubmission,
+    prober: &dyn KeyProbe,
+    now_ms: i64,
+    before_seal: Option<BeforeSeal<'_>>,
 ) -> Result<OnboardOutcome, OnboardError> {
     let plan = submission.plan;
     let provider = plan.provider();
@@ -407,6 +432,10 @@ pub async fn onboard_key(
     if let Some(account) = &existing {
         let stored = crate::storage::read_account_credentials(config, account, None).await.ok();
         if stored.as_ref() == Some(&payload) {
+            if let Some(step) = before_seal {
+                step(&format!("{}:{label}", AgentSoftware::Opencode.cli_arg()))
+                    .map_err(OnboardError::BeforeSeal)?;
+            }
             return Ok(outcome(ProbeStatus::Unchanged, false));
         }
         if !submission.replace {
@@ -440,7 +469,11 @@ pub async fn onboard_key(
         ProbeStatus::Unverified
     };
 
-    // 4. The seal.
+    // 4. The caller's pre-seal step, then the seal.
+    if let Some(step) = before_seal {
+        step(&format!("{}:{label}", AgentSoftware::Opencode.cli_arg()))
+            .map_err(OnboardError::BeforeSeal)?;
+    }
     let mut account =
         existing.unwrap_or_else(|| Account::new(label.clone(), AgentSoftware::Opencode));
     account.status = AccountStatus::Active;
@@ -726,6 +759,81 @@ mod tests {
                 windows: 0,
                 limits_known: false
             }
+        );
+    }
+
+    /// OB4: the pre-seal step runs after the provider accepted the key and
+    /// before the seal (it sees no account yet), never for a refused key, and
+    /// again for an unchanged key; a failing step stores nothing.
+    #[tokio::test]
+    async fn the_pre_seal_step_runs_between_probe_and_seal() {
+        use std::sync::Mutex;
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let fixture = Fixture::start().await;
+        let seen: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+        let sealed_path =
+            crate::storage::credential_file_path(&config, "kimi", &AgentSoftware::Opencode, false)
+                .expect("path");
+        let step = |token: &str| -> Result<(), String> {
+            // Whether the key was already sealed when the step ran.
+            seen.lock().expect("lock").push((token.to_string(), sealed_path.exists()));
+            Ok(())
+        };
+
+        let sub = submission(KeyPlan::Kimi, "kimi", &[]);
+        onboard_key_with(&config, &sub, &fixture.probe, NOW_MS, Some(&step))
+            .await
+            .expect("sealed");
+        assert_eq!(
+            *seen.lock().expect("lock"),
+            vec![("opencode:kimi".to_string(), false)],
+            "the step ran before the seal"
+        );
+        assert!(sealed_path.exists(), "and the seal followed");
+
+        // Unchanged: the step runs again (a policy can be added later).
+        onboard_key_with(&config, &sub, &fixture.probe, NOW_MS, Some(&step))
+            .await
+            .expect("again");
+        assert_eq!(seen.lock().expect("lock").len(), 2);
+
+        // A refused key never reaches the step.
+        fixture.state.set_usage_script(UsageScript::default().with(
+            UsageFixture::Zai,
+            UsageReply {
+                status: 401,
+                ..UsageReply::json(serde_json::json!({}))
+            },
+        ));
+        let refused = submission(KeyPlan::Zai, "glm", &[]);
+        assert!(
+            onboard_key_with(&config, &refused, &fixture.probe, NOW_MS, Some(&step))
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            seen.lock().expect("lock").len(),
+            2,
+            "no step for a refused key"
+        );
+
+        // A failing step stores nothing.
+        let failing =
+            |_: &str| -> Result<(), String> { Err("the policy layer is read-only".into()) };
+        let mm = submission(KeyPlan::Minimax, "mm", &[("group_id", "g")]);
+        let error = onboard_key_with(&config, &mm, &fixture.probe, NOW_MS, Some(&failing))
+            .await
+            .expect_err("step failed");
+        assert!(matches!(error, OnboardError::BeforeSeal(_)), "{error:?}");
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry");
+        assert!(
+            registry
+                .find_account_by_name_and_agent("mm", &AgentSoftware::Opencode)
+                .await
+                .is_none(),
+            "nothing sealed"
         );
     }
 

@@ -284,6 +284,8 @@ fn map_add_account_error(err: crate::credentials_provider::AddAccountError) -> S
                 OnboardError::LabelTaken { .. } | OnboardError::AliasTaken { .. } => {
                     ServerError::Conflict(message)
                 }
+                // The endpoint passes no pre-seal step; one failing is a server fault.
+                OnboardError::BeforeSeal(_) => ServerError::Internal(message),
                 // Storage errors can name paths; the detail goes to the log only.
                 OnboardError::Credentials(_) => {
                     tracing::warn!("POST /api/v1/accounts: storing the account failed");

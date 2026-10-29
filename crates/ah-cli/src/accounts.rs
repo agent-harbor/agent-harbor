@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 
-use ah_credentials::onboarding::{CollectorProbe, onboard_key};
+use ah_credentials::onboarding::{CollectorProbe, onboard_key_with};
 use ah_credentials::registry::AccountRegistry;
 use ah_rest_api_contract::OnboardingMethodKind;
 use anyhow::{Context, Result, bail};
@@ -97,6 +97,16 @@ struct AddArgs {
     /// Replace a different key already stored under the label.
     #[arg(long)]
     replace: bool,
+    /// Restrict the account to these repository classifications in the same
+    /// step (`open-source`, `personal`, `proprietary`): the policy is written
+    /// after the provider accepts the key and before it is stored. Needs
+    /// --scope.
+    #[arg(long, value_delimiter = ',', requires = "scope")]
+    only: Vec<String>,
+    /// The policy layer for --only: org, team, workspace, repo or user.
+    /// Required with --only; there is no default.
+    #[arg(long, requires = "only")]
+    scope: Option<String>,
     /// Print one JSON object and nothing else on stdout.
     #[arg(long)]
     json: bool,
@@ -163,16 +173,57 @@ async fn add(config: &ConfigResult, args: AddArgs) -> Result<()> {
         !args.no_probe,
         args.replace,
     )?;
+    // The initial policy (OB4): resolve the layer before anything is probed,
+    // so a scope that cannot be written is refused first.
+    let policy = match &args.scope {
+        Some(scope) => Some((
+            scope.clone(),
+            crate::policy::layer_path(scope)?,
+            ah_config_types::account_policy::AccountRepoPolicy {
+                allowed_classifications: Some(
+                    args.only.iter().map(|class| class.trim().to_string()).collect(),
+                ),
+                ..Default::default()
+            },
+        )),
+        None => None,
+    };
+    let policy_changed = std::sync::Mutex::new(None::<bool>);
+    let write_policy = |token: &str| -> std::result::Result<(), String> {
+        let Some((_, path, restriction)) = &policy else {
+            return Ok(());
+        };
+        let changed = config_core::account_policy_store::set_policy(path, token, restriction)
+            .map_err(|error| format!("{error:#}"))?;
+        if let Ok(mut slot) = policy_changed.lock() {
+            *slot = Some(changed);
+        }
+        Ok(())
+    };
+
     let credentials = credentials_config_for(config)?;
-    let outcome = onboard_key(
+    let outcome = onboard_key_with(
         &credentials,
         &submission,
         &CollectorProbe::new(),
         chrono::Utc::now().timestamp_millis(),
+        Some(&write_policy),
     )
     .await?;
+    let policy_view = policy.as_ref().map(|(scope, _, restriction)| {
+        serde_json::json!({
+            "scope": scope,
+            "account": outcome.account_id,
+            "allowedClassifications": restriction.allowed_classifications,
+            "changed": policy_changed.lock().ok().and_then(|slot| *slot),
+        })
+    });
     if args.json {
-        writeln!(std::io::stdout(), "{}", serde_json::to_string(&outcome)?)?;
+        let mut view = serde_json::to_value(&outcome)?;
+        if let (Some(object), Some(policy)) = (view.as_object_mut(), policy_view) {
+            object.insert("policy".into(), policy);
+        }
+        writeln!(std::io::stdout(), "{view}")?;
     } else {
         let checked = match &outcome.probe {
             ah_credentials::onboarding::ProbeStatus::Verified {
@@ -191,6 +242,18 @@ async fn add(config: &ConfigResult, args: AddArgs) -> Result<()> {
             outcome.label,
             outcome.account_id
         )?;
+        if let Some((scope, _, restriction)) = &policy {
+            writeln!(
+                std::io::stdout(),
+                "restricted to {} repositories in the {scope} layer{}",
+                restriction.allowed_classifications.clone().unwrap_or_default().join(", "),
+                if scope == "user" {
+                    " (this device only)"
+                } else {
+                    ""
+                }
+            )?;
+        }
     }
     Ok(())
 }

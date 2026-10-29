@@ -275,6 +275,17 @@ probe-then-seal table above has one implementation.
   organization); a storage failure answers 500 without its detail. The request's `Debug` prints
   field names only. Tests: the provider path against the loopback provider (stored, then listed
   without the key; a refused key and a foreign owner store nothing) and the status mapping.
+- **OB4** implemented (2026-10-31): `ah accounts add <provider> --only <class,…> --scope <S>`.
+  `--only` and `--scope` require each other, so there is no default scope. The policy is written
+  through `config_core::account_policy_store` (Fleet-Account-Repo-Policy FP3) for the account
+  token `opencode:<label>`. It is written by `ah_credentials::onboarding::onboard_key_with`'s
+  pre-seal step: after the provider accepted the key and before the seal, so a refused key leaves
+  no policy, and a failed policy write stores no key. The step also runs for an unchanged key, so
+  re-running adds a policy. As for `ah policy`, only `--scope user` is writable until FP4; the
+  database scopes are refused before anything is probed. `--json` adds a `policy` object. Tests:
+  the step runs between probe and seal (it sees no sealed key), never for a refused key, again for
+  an unchanged one, and a failing step stores nothing. The clap flag rules are type-checked but
+  not yet executed by a CLI-level test.
 - **NEEDS-LIVE (operator workstation).** Whether a Kimi Code key is accepted by the Kimi
   platform's balance endpoint (`api.moonshot.ai`) is unconfirmed: if the coding-plan key is
   served only by the coding endpoint, the probe would refuse a valid key, and `--no-probe` is the

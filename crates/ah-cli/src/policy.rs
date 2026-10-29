@@ -99,7 +99,7 @@ enum AccountAction {
 
 /// The configuration file of a writable scope, or why the scope cannot be
 /// written from this command.
-fn layer_path(scope: &str) -> Result<std::path::PathBuf> {
+pub(crate) fn layer_path(scope: &str) -> Result<std::path::PathBuf> {
     match scope {
         "user" => Ok(config_core::paths::discover_paths(None).user),
         "org" | "team" | "workspace" | "repo" => bail!(
