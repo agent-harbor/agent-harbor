@@ -6401,6 +6401,69 @@ export interface LoginCapabilitiesResponse {
   notice?: string;
   /** The autonomy level applied when "keep signed in" is checked. */
   defaultAutonomy: LoginAutonomy;
+  /**
+   * The ways to add an account, most preferred first. Absent from an older
+   * server: read absence as an empty list (specs/Account-Onboarding.md).
+   */
+  onboardingMethods?: OnboardingMethod[];
+}
+
+/**
+ * How an onboarding method obtains a credential. Mirrors the Rust
+ * `OnboardingMethodKind`; a kind the server does not know arrives as
+ * `unsupported`. A client must also treat any other string as unsupported,
+ * because a newer server may add kinds.
+ */
+export type OnboardingMethodKind =
+  | 'api_key'
+  | 'setup_token'
+  | 'oauth_device'
+  | 'cli_login'
+  | 'browser_session'
+  | 'unsupported';
+
+/** The credential kind a method produces. Mirrors `ah_credentials::CredentialKind`. */
+export type OnboardingCredentialKind =
+  | 'static-key'
+  | 'long-lived-issued-token'
+  | 'rotating-token'
+  | 'browser-session';
+
+/** Where the sealed credential lives; derived from the credential kind. */
+export type OnboardingCustody = 'shared' | 'executor-scoped';
+
+/** One input an onboarding method collects. */
+export interface OnboardingField {
+  /** Stable field name sent back in the submission (`api_key`, `group_id`). */
+  name: string;
+  /** Human label. */
+  label: string;
+  /** Whether the submission must carry a non-blank value. */
+  required: boolean;
+  /** A secret is never rendered, logged or returned. */
+  secret: boolean;
+  /** Advisory client-side sanity pattern; the server's probe is the real check. */
+  pattern?: string;
+  /** Where the user finds this value on the provider's dashboard. */
+  helpUrl?: string;
+}
+
+/** One way to add an account for a provider. Mirrors the Rust `OnboardingMethod`. */
+export interface OnboardingMethod {
+  /** How the credential is obtained. */
+  kind: OnboardingMethodKind;
+  /** The credential kind this method produces. */
+  credentialKind: OnboardingCredentialKind;
+  /** Where the credential is sealed. */
+  custody: OnboardingCustody;
+  /** Whether front ends default to this method (exactly one per provider). */
+  preferred?: boolean;
+  /** What the provider's dashboard calls the credential. */
+  label: string;
+  /** The page that mints the credential (re-mint and upgrade guidance). */
+  helpUrl?: string;
+  /** The inputs to collect, in display order. */
+  fields?: OnboardingField[];
 }
 
 /** Response body for `POST /api/v1/login-requests`. */

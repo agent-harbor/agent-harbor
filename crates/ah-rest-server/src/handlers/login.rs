@@ -44,6 +44,9 @@ use tracing::warn;
 /// (spawn / liveness / reap) — Login-Surface-Lifecycle.
 mod surface_process;
 
+/// The `onboardingMethods` catalog (specs/Account-Onboarding.md).
+mod onboarding;
+
 // =============================================================================
 // Type conversions between ah_rest_api_contract and ah_local_db
 // =============================================================================
@@ -967,6 +970,11 @@ fn canonical_provider(provider: &str) -> &'static str {
         "gemini" | "google" => "gemini",
         "cursor" => "cursor",
         "grok" | "xai" => "grok",
+        // Coding-plan providers (specs/Account-Onboarding.md §"Provider
+        // catalog"); `moonshotai` and `zai-coding-plan` are models.dev ids.
+        "kimi" | "moonshot" | "moonshotai" => "kimi",
+        "zai" | "z.ai" | "glm" | "zai-coding-plan" => "zai",
+        "minimax" => "minimax",
         _ => "unknown",
     }
 }
@@ -980,7 +988,7 @@ fn canonical_provider(provider: &str) -> &'static str {
 pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
     let key = canonical_provider(provider);
     let bullets = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-    match key {
+    let mut caps = match key {
         "chatgpt" => LoginCapabilitiesResponse {
             provider: "chatgpt".into(),
             display_name: "ChatGPT".into(),
@@ -1007,6 +1015,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
             },
             notice: None,
             default_autonomy: LoginAutonomy::StoredFactors,
+            onboarding_methods: Vec::new(),
         },
         "claude" => LoginCapabilitiesResponse {
             provider: "claude".into(),
@@ -1029,6 +1038,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
             },
             notice: None,
             default_autonomy: LoginAutonomy::PlusEmail,
+            onboarding_methods: Vec::new(),
         },
         "cursor" => LoginCapabilitiesResponse {
             provider: "cursor".into(),
@@ -1047,6 +1057,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
             },
             notice: None,
             default_autonomy: LoginAutonomy::StoredFactors,
+            onboarding_methods: Vec::new(),
         },
         "grok" => LoginCapabilitiesResponse {
             provider: "grok".into(),
@@ -1065,6 +1076,7 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
             },
             notice: None,
             default_autonomy: LoginAutonomy::StoredFactors,
+            onboarding_methods: Vec::new(),
         },
         "gemini" => LoginCapabilitiesResponse {
             provider: "gemini".into(),
@@ -1087,6 +1099,42 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
                     .into(),
             ),
             default_autonomy: LoginAutonomy::HumanAlways,
+            onboarding_methods: Vec::new(),
+        },
+        // Coding plans are key-first (specs/Subscription-Model.md §"Coding-plan
+        // providers"): the account was created through a Google sign-in this
+        // product never automates, so there is no sign-in grant to offer.
+        "kimi" | "zai" | "minimax" => LoginCapabilitiesResponse {
+            provider: key.into(),
+            display_name: match key {
+                "kimi" => "Kimi",
+                "zai" => "Z.ai GLM",
+                _ => "MiniMax",
+            }
+            .into(),
+            benefits: bullets(&[match key {
+                "kimi" => "Kimi Code coding plan",
+                "zai" => "GLM Coding Plan",
+                _ => "MiniMax Token Plan",
+            }]),
+            keep_signed_in: KeepSignedInCapability {
+                available: false,
+                methods: vec![],
+                default: None,
+            },
+            issued_token: IssuedTokenCapability {
+                available: false,
+                label: None,
+                lifetime: None,
+                recommended: false,
+            },
+            notice: Some(
+                "Add this plan with an API key from its dashboard. Agent Harbor never automates \
+                 the sign-in you used to create the account."
+                    .into(),
+            ),
+            default_autonomy: LoginAutonomy::HumanAlways,
+            onboarding_methods: Vec::new(),
         },
         _ => LoginCapabilitiesResponse {
             provider: provider.to_string(),
@@ -1108,8 +1156,11 @@ pub fn login_capabilities_for(provider: &str) -> LoginCapabilitiesResponse {
                     .into(),
             ),
             default_autonomy: LoginAutonomy::HumanAlways,
+            onboarding_methods: Vec::new(),
         },
-    }
+    };
+    caps.onboarding_methods = onboarding::onboarding_methods_for(key);
+    caps
 }
 
 /// GET /api/v1/login-capabilities/{provider}
@@ -1179,6 +1230,33 @@ mod login_capabilities_tests {
         assert_eq!(login_capabilities_for("anthropic").provider, "claude");
         assert_eq!(login_capabilities_for("google").provider, "gemini");
         assert_eq!(login_capabilities_for("xai").provider, "grok");
+        assert_eq!(login_capabilities_for("moonshotai").provider, "kimi");
+        assert_eq!(login_capabilities_for("Moonshot").provider, "kimi");
+        assert_eq!(login_capabilities_for("glm").provider, "zai");
+        assert_eq!(login_capabilities_for("zai-coding-plan").provider, "zai");
+        assert_eq!(login_capabilities_for("MiniMax").provider, "minimax");
+    }
+
+    /// specs/Account-Onboarding.md OB1: every catalogued provider's descriptor
+    /// carries its onboarding methods; the coding plans offer no sign-in grant
+    /// and say why.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn descriptors_carry_onboarding_methods() {
+        for p in [
+            "chatgpt", "claude", "cursor", "grok", "gemini", "kimi", "zai", "minimax",
+        ] {
+            assert!(
+                !login_capabilities_for(p).onboarding_methods.is_empty(),
+                "{p} descriptor has no onboarding methods"
+            );
+        }
+        for p in ["kimi", "zai", "minimax"] {
+            let caps = login_capabilities_for(p);
+            assert!(!caps.keep_signed_in.available);
+            assert!(caps.notice.is_some());
+            assert_eq!(caps.default_autonomy, LoginAutonomy::HumanAlways);
+        }
     }
 
     #[test]
@@ -1186,6 +1264,7 @@ mod login_capabilities_tests {
     fn unknown_provider_is_human_always() {
         let caps = login_capabilities_for("some-new-service");
         assert!(!caps.keep_signed_in.available);
+        assert!(caps.onboarding_methods.is_empty());
         assert_eq!(caps.default_autonomy, LoginAutonomy::HumanAlways);
     }
 }

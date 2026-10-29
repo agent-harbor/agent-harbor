@@ -3591,6 +3591,7 @@ dependencies = [
  "ah-semantic-index",
  "ah-snapshot-service",
  "ah-starting-point",
+ "ah-subscriptions",
  "ah-sudo-broker",
  "ah-test-paths",
  "ah-test-process-tree",

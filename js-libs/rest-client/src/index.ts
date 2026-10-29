@@ -384,6 +384,11 @@ export type {
   KeepSignedInCapability,
   IssuedTokenCapability,
   LoginCapabilitiesResponse,
+  OnboardingMethodKind,
+  OnboardingCredentialKind,
+  OnboardingCustody,
+  OnboardingField,
+  OnboardingMethod,
   // Session-Sharing M9 moderated-driving (suggest-and-approve) types
   SuggestionStatus,
   Suggestion,

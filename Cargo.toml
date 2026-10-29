@@ -35,7 +35,6 @@ members = [
   # Account limits dashboard pure model (Account-Limits-Dashboard.md, AL1).
   # It must never depend on ah-credentials, which holds the login drivers.
   "crates/ah-account-limits",
-  "crates/ah-subscriptions",
   "crates/ah-acp-bridge",
   "crates/ah-activation-store",
   # Active Proxy provider-neutral logical items and the item-scoped JSON/SSE
@@ -305,6 +304,7 @@ members = [
   "crates/ah-stall-detector",
   "crates/ah-starting-point",
   "crates/ah-static-inject",
+  "crates/ah-subscriptions",
   # Configurable sudo broker — policy engine + transport (Sudo-Broker spec)
   "crates/ah-sudo-broker",
   # Shared resolution of built test artifacts; honors CARGO_TARGET_DIR
@@ -606,6 +606,7 @@ ah-ssh-bridge = { path = "./crates/ah-ssh-bridge" }
 ah-stall-detector = { path = "./crates/ah-stall-detector" }
 ah-starting-point = { path = "./crates/ah-starting-point" }
 ah-static-inject = { path = "./crates/ah-static-inject" }
+ah-subscriptions = { path = "./crates/ah-subscriptions" }
 ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-paths = { path = "./crates/ah-test-paths" }
 ah-test-process-tree = { path = "./crates/ah-test-process-tree" }

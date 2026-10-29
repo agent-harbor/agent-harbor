@@ -388,6 +388,11 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             KeepSignedInCapability,
             IssuedTokenCapability,
             LoginCapabilitiesResponse,
+            OnboardingMethodKind,
+            OnboardingCredentialKind,
+            OnboardingCustody,
+            OnboardingField,
+            OnboardingMethod,
             // Fleet shape types
             FleetMode,
             OsRequirement,

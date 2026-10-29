@@ -3099,6 +3099,7 @@
           "Goose",
           "Grok",
           "Amp",
+          "Muse",
           "AntiGravity",
           "Antigravity",
           "Acp",
@@ -10729,7 +10730,7 @@
       },
       "LoginCapabilitiesResponse": {
         "type": "object",
-        "description": "Per-provider login capabilities that drive the Add-account consent UX.\n\n`GET /api/v1/login-capabilities/{provider}`. See\n`specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2.",
+        "description": "Per-provider login capabilities that drive the Add-account consent UX.\n\n`GET /api/v1/login-capabilities/{provider}`. See\n`specs/Hard-Credential-Enrollment-and-Transfer.md` §1.2, and\n`specs/Account-Onboarding.md` for `onboardingMethods`.",
         "required": [
           "provider",
           "displayName",
@@ -10767,6 +10768,13 @@
               "null"
             ],
             "description": "Plain-language notice shown when a grant is unavailable (e.g. Google/DBSC)."
+          },
+          "onboardingMethods": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OnboardingMethod"
+            },
+            "description": "The ways to add an account, most preferred first. Absent from an older\nserver; a client reads absence as an empty list."
           },
           "provider": {
             "type": "string",
@@ -11508,6 +11516,124 @@
           }
         ],
         "description": "Node.js interpreter selection for API requests.\n\nWhen using the `agent-harbor` task executor, a Node.js runtime is required\nto execute the TypeScript loop driver.\n\n- `auto`: Automatically detect the best available interpreter (Electron > node)\n- `electron`: Use the Electron binary bundled with the GUI application\n- Custom path: Use a specific Node.js executable at the given path"
+      },
+      "OnboardingCredentialKind": {
+        "type": "string",
+        "description": "The credential kind an onboarding method produces. Mirrors\n`ah_credentials::CredentialKind` (same kebab-case spelling); the contract\ncrate does not depend on `ah-credentials`, so the server maps between them.",
+        "enum": [
+          "static-key",
+          "long-lived-issued-token",
+          "rotating-token",
+          "browser-session"
+        ]
+      },
+      "OnboardingCustody": {
+        "type": "string",
+        "description": "Where a sealed credential lives. Derived from the credential kind\n(`ah_credentials::CredentialKind::scope`), never chosen independently.",
+        "enum": [
+          "shared",
+          "executor-scoped"
+        ]
+      },
+      "OnboardingField": {
+        "type": "object",
+        "description": "One input an onboarding method collects.",
+        "required": [
+          "name",
+          "label",
+          "required",
+          "secret"
+        ],
+        "properties": {
+          "helpUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the user finds this value on the provider's dashboard."
+          },
+          "label": {
+            "type": "string",
+            "description": "Human label."
+          },
+          "name": {
+            "type": "string",
+            "description": "Stable field name, sent back in the submission (`api_key`, `group_id`)."
+          },
+          "pattern": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional client-side sanity pattern. Advisory only: the probe is the\nreal check."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "Whether the submission must carry a non-blank value."
+          },
+          "secret": {
+            "type": "boolean",
+            "description": "Whether the value is a secret: read without echo, never rendered,\nlogged or returned."
+          }
+        }
+      },
+      "OnboardingMethod": {
+        "type": "object",
+        "description": "One way to add an account for a provider.",
+        "required": [
+          "kind",
+          "credentialKind",
+          "custody",
+          "label"
+        ],
+        "properties": {
+          "credentialKind": {
+            "$ref": "#/components/schemas/OnboardingCredentialKind",
+            "description": "The credential kind this method produces."
+          },
+          "custody": {
+            "$ref": "#/components/schemas/OnboardingCustody",
+            "description": "Where the credential is sealed; derived from `credential_kind`."
+          },
+          "fields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OnboardingField"
+            },
+            "description": "The inputs to collect, in display order. Empty for flow-driven methods\n(`cli_login`, `browser_session`)."
+          },
+          "helpUrl": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The page that mints the credential; the target of re-mint and upgrade\nguidance."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/OnboardingMethodKind",
+            "description": "How the credential is obtained."
+          },
+          "label": {
+            "type": "string",
+            "description": "What the provider's dashboard calls the credential."
+          },
+          "preferred": {
+            "type": "boolean",
+            "description": "Whether front ends default to this method. Exactly one per provider."
+          }
+        }
+      },
+      "OnboardingMethodKind": {
+        "type": "string",
+        "description": "How an onboarding method obtains a credential\n(`specs/Account-Onboarding.md` §\"The descriptor extension\").\n\nA kind this build does not know deserializes as\n[`OnboardingMethodKind::Unsupported`], so an older client renders \"not\nsupported by this version\" rather than failing to parse the descriptor.",
+        "enum": [
+          "api_key",
+          "setup_token",
+          "oauth_device",
+          "cli_login",
+          "browser_session",
+          "unsupported"
+        ]
       },
       "OpenIdePreference": {
         "type": "string",
