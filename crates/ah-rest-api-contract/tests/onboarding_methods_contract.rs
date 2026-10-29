@@ -101,3 +101,46 @@ fn credential_kind_spelling_matches_ah_credentials() {
         );
     }
 }
+
+#[test]
+fn method_choice_is_wanted_then_preferred_then_first() {
+    let mut wire = legacy_descriptor();
+    wire["onboardingMethods"] = json!([
+        {"kind": "browser_session", "credentialKind": "browser-session",
+         "custody": "executor-scoped", "label": "Browser sign-in"},
+        {"kind": "setup_token", "credentialKind": "long-lived-issued-token",
+         "custody": "shared", "preferred": true, "label": "setup-token"},
+        {"kind": "quantum_handshake", "credentialKind": "rotating-token",
+         "custody": "executor-scoped", "label": "Something newer"}
+    ]);
+    let caps: LoginCapabilitiesResponse = serde_json::from_value(wire).expect("parses");
+    let kind = |wanted| caps.onboarding_method(wanted).map(|method| method.kind);
+    assert_eq!(
+        kind(None),
+        Some(OnboardingMethodKind::SetupToken),
+        "the preferred one"
+    );
+    assert_eq!(
+        kind(Some("browser-session")),
+        Some(OnboardingMethodKind::BrowserSession)
+    );
+    assert_eq!(
+        kind(Some("browser_session")),
+        Some(OnboardingMethodKind::BrowserSession)
+    );
+    assert_eq!(kind(Some("api-key")), None, "not offered");
+    assert_eq!(
+        kind(Some("unsupported")),
+        None,
+        "an unknown kind is never chosen by name"
+    );
+    let mut none_preferred = caps.clone();
+    for method in &mut none_preferred.onboarding_methods {
+        method.preferred = false;
+    }
+    assert_eq!(
+        none_preferred.onboarding_method(None).map(|method| method.kind),
+        Some(OnboardingMethodKind::BrowserSession),
+        "the first when none is preferred"
+    );
+}

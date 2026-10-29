@@ -27,6 +27,9 @@ ah-account-limits = { workspace = true }
 # Configuration integration
 ah-config-types = { path = "../ah-config-types" }
 ah-domain-types = { path = "../ah-domain-types" }
+# Account onboarding (specs/Account-Onboarding.md OB3): the coding-plan recipes
+# (companion fields, dashboard URLs) are the single source of what a key needs.
+ah-subscriptions = { workspace = true }
 
 # M3: unattended-auth factors. Reuse the authenticator primitives (RFC 6238 TOTP,
 # ES256 soft-token WebAuthn signer, mandatory 2FA-secret decryption audit, and

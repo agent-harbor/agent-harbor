@@ -251,6 +251,26 @@ probe-then-seal table above has one implementation.
 | OB5 | `POST /api/v1/accounts`                                                                                                       | Contract and handler tests; the response and errors never contain the key                                                                                                                                                                     |
 | OB6 | WebUI api-key control, de-hardcoded provider list                                                                             | Component and view-model tests; a secret is never rendered back                                                                                                                                                                               |
 
+### Status
+
+- **OB1** implemented (2026-10-29): the contract, the catalog (`handlers/login/onboarding.rs`), and
+  the shared choice rule `LoginCapabilitiesResponse::onboarding_method`.
+- **OB3** implemented (2026-10-29) for the `api_key` methods of Kimi, Z.ai and MiniMax. The library
+  is `ah_credentials::onboarding` (`onboard_key`, `KeyProbe`/`CollectorProbe`); its tests run
+  against the loopback provider (MiniMax key and group sealed where the collector reads them, a
+  refused key not sealed, a missing group refused before any request, idempotence and `--replace`,
+  unreachable versus `--no-probe`, drift sealed with unknown limits, no key in any output; the
+  refused-key test fails under a mutation that seals on 401). `ah accounts add|list|show|remove`
+  is the thin CLI over it, type-checked; no CLI-level test has run yet (an `ah-cli` test build
+  does not fit this host's disk). Login-shaped methods (`setup_token`, `cli_login`,
+  `browser_session`) point to `ah credentials add` / `import` until `ah accounts add` drives
+  them. `--only` is OB4.
+- **NEEDS-LIVE (operator workstation).** Whether a Kimi Code key is accepted by the Kimi
+  platform's balance endpoint (`api.moonshot.ai`) is unconfirmed: if the coding-plan key is
+  served only by the coding endpoint, the probe would refuse a valid key, and `--no-probe` is the
+  workaround until the probe targets the right endpoint. The MiniMax probe inherits AL29's open
+  questions (origin, `GroupId`, how a refused key answers).
+
 ## Verification
 
 The provider endpoint is the only mock: a loopback HTTP server stands in for it, because provider

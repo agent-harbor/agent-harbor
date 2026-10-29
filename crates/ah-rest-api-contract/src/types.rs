@@ -10856,6 +10856,43 @@ pub struct LoginCapabilitiesResponse {
     pub onboarding_methods: Vec<OnboardingMethod>,
 }
 
+impl OnboardingMethodKind {
+    /// The wire spelling (`api_key`, …); `unsupported` for an unknown kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OnboardingMethodKind::ApiKey => "api_key",
+            OnboardingMethodKind::SetupToken => "setup_token",
+            OnboardingMethodKind::OauthDevice => "oauth_device",
+            OnboardingMethodKind::CliLogin => "cli_login",
+            OnboardingMethodKind::BrowserSession => "browser_session",
+            OnboardingMethodKind::Unsupported => "unsupported",
+        }
+    }
+}
+
+impl LoginCapabilitiesResponse {
+    /// The method a front end uses: the one `wanted` names (the wire spelling
+    /// or its kebab form, `api-key`), else the preferred one, else the first.
+    /// `None` when nothing matches. One rule for the CLI and the WebUI
+    /// (`specs/Account-Onboarding.md`).
+    pub fn onboarding_method(&self, wanted: Option<&str>) -> Option<&OnboardingMethod> {
+        match wanted {
+            Some(wanted) => {
+                let wanted = wanted.trim().replace('-', "_");
+                self.onboarding_methods.iter().find(|method| {
+                    method.kind != OnboardingMethodKind::Unsupported
+                        && method.kind.as_str() == wanted
+                })
+            }
+            None => self
+                .onboarding_methods
+                .iter()
+                .find(|method| method.preferred)
+                .or(self.onboarding_methods.first()),
+        }
+    }
+}
+
 /// Links for login request resources.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

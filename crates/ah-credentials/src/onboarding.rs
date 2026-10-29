@@ -1,0 +1,741 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Key-shaped account onboarding: probe, then seal
+//! (`specs/Account-Onboarding.md` §"Probe-then-seal", milestone OB3).
+//!
+//! The library behind `ah accounts add <provider>` for the coding-plan
+//! providers (Kimi, Z.ai GLM, MiniMax), whose durable credential is a
+//! dashboard-minted API key (`specs/Subscription-Model.md` §"Coding-plan
+//! providers"). One call ([`onboard_key`]):
+//!
+//! 1. checks the submission against the plan's recipe (the key, then every
+//!    required companion such as MiniMax's `group_id`) and refuses a missing
+//!    field **before any request**, naming the dashboard to mint it from;
+//! 2. refuses a label already holding a different key unless the caller asks
+//!    to replace it, and is a no-op (`changed: false`) for the same key;
+//! 3. **probes** the provider once with the key, through the provider's
+//!    Rank-2 limit collector (`ah_account_limits::api_collectors`), so the
+//!    endpoint, the auth header and the parser have one implementation;
+//! 4. seals the key only if the provider accepted it: as an OpenCode account
+//!    payload keyed by the models.dev provider id, the shape the collectors
+//!    already read (`crate::account_limits::account_ref`).
+//!
+//! A refused key (401/403) is **never** sealed. A provider that cannot be
+//! reached refuses the import too, unless the caller opted out of the probe
+//! (`--no-probe`, sealed as unverified). A 2xx answer the parser does not
+//! know (shape drift) means the key was accepted: it is sealed, and the
+//! limits are reported unknown.
+//!
+//! No error, outcome or `Debug` output carries the key.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use ah_account_limits::{
+    AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
+    CollectedLimits, LimitProvider, MinimaxRemainsCollector, MoonshotBalanceCollector,
+    WindowStatus, ZaiQuotaLimitCollector, model::CredentialKindFact,
+};
+use ah_domain_types::AgentSoftware;
+use ah_subscriptions::ProviderFamily;
+use ah_subscriptions::coding_plan::{CodingPlanRecipe, recipe_for, validate_companions};
+use async_trait::async_trait;
+use chrono::Utc;
+use serde::Serialize;
+
+use crate::config::CredentialsConfig;
+use crate::kind::CredentialKind;
+use crate::registry::AccountRegistry;
+use crate::types::{Account, AccountStatus};
+
+/// The coding-plan providers `ah accounts add` onboards with a pasted key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyPlan {
+    /// Kimi Code (Moonshot).
+    Kimi,
+    /// Z.ai GLM Coding Plan.
+    Zai,
+    /// MiniMax Token Plan (key plus `group_id`).
+    Minimax,
+}
+
+impl KeyPlan {
+    /// Every plan.
+    pub const ALL: [KeyPlan; 3] = [KeyPlan::Kimi, KeyPlan::Zai, KeyPlan::Minimax];
+
+    /// The plan of a canonical descriptor provider key (`kimi`, `zai`,
+    /// `minimax`, as `GET /api/v1/login-capabilities/{provider}` names them).
+    pub fn from_provider(key: &str) -> Option<Self> {
+        match key {
+            "kimi" => Some(KeyPlan::Kimi),
+            "zai" => Some(KeyPlan::Zai),
+            "minimax" => Some(KeyPlan::Minimax),
+            _ => None,
+        }
+    }
+
+    /// The canonical provider key.
+    pub fn provider(self) -> &'static str {
+        match self {
+            KeyPlan::Kimi => "kimi",
+            KeyPlan::Zai => "zai",
+            KeyPlan::Minimax => "minimax",
+        }
+    }
+
+    /// The OpenCode `auth.json` member the key is sealed under: the models.dev
+    /// provider id, which `account_ref_for` reads for the collectors.
+    pub fn opencode_member(self) -> &'static str {
+        match self {
+            KeyPlan::Kimi => "moonshotai",
+            KeyPlan::Zai => "zai-coding-plan",
+            KeyPlan::Minimax => "minimax",
+        }
+    }
+
+    /// The limit provider whose collector probes the key.
+    pub fn limit_provider(self) -> LimitProvider {
+        match self {
+            KeyPlan::Kimi => LimitProvider::Moonshot,
+            KeyPlan::Zai => LimitProvider::Zai,
+            KeyPlan::Minimax => LimitProvider::Minimax,
+        }
+    }
+
+    /// The plan's recipe: companions and dashboards.
+    pub fn recipe(self) -> &'static CodingPlanRecipe {
+        let family = match self {
+            KeyPlan::Kimi => ProviderFamily::Moonshot,
+            KeyPlan::Zai => ProviderFamily::Zai,
+            KeyPlan::Minimax => ProviderFamily::MiniMax,
+        };
+        recipe_for(family).expect("every KeyPlan has a coding-plan recipe")
+    }
+
+    /// The dashboard where the key is minted (re-mint and upgrade guidance).
+    pub fn dashboard(self) -> &'static str {
+        self.recipe().dashboard_urls.first().copied().unwrap_or_default()
+    }
+}
+
+/// What the operator (or an agent) submitted. The key is held only here and
+/// never printed: `Debug` redacts it.
+#[derive(Clone)]
+pub struct KeySubmission {
+    /// The plan.
+    pub plan: KeyPlan,
+    /// The account label (a policy key; keep it stable).
+    pub label: String,
+    /// The API key.
+    pub api_key: String,
+    /// Companion fields (`group_id`), by descriptor field name.
+    pub companions: BTreeMap<String, String>,
+    /// Whether to probe the provider before sealing (`--no-probe` clears it).
+    pub probe: bool,
+    /// Whether a different key already under `label` may be replaced.
+    pub replace: bool,
+}
+
+impl fmt::Debug for KeySubmission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeySubmission")
+            .field("plan", &self.plan)
+            .field("label", &self.label)
+            .field("api_key", &"<redacted>")
+            .field("companions", &self.companions)
+            .field("probe", &self.probe)
+            .field("replace", &self.replace)
+            .finish()
+    }
+}
+
+/// How the key was checked.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum ProbeStatus {
+    /// The provider accepted the key. `limits_known` is false when the answer
+    /// did not parse (shape drift) or states no reading (MiniMax today).
+    Verified {
+        /// Windows the probe read.
+        windows: usize,
+        /// Whether any window carries a known status.
+        limits_known: bool,
+    },
+    /// Sealed without a probe (`--no-probe`); the first use or the limits
+    /// sweep verifies it.
+    Unverified,
+    /// The same key was already sealed under the label; nothing was done.
+    Unchanged,
+}
+
+/// Why onboarding refused. The messages name the dashboard to act on and
+/// never contain the key.
+#[derive(Debug, thiserror::Error)]
+pub enum OnboardError {
+    /// A required field is missing or blank; no request was made.
+    #[error("{field} is required for {provider}; find it at {help_url}")]
+    MissingField {
+        /// The provider key.
+        provider: &'static str,
+        /// The descriptor field name.
+        field: String,
+        /// Where to find it.
+        help_url: &'static str,
+    },
+    /// The provider refused the key; nothing was sealed.
+    #[error(
+        "{provider} refused this key; nothing was stored. Create a new API key at {help_url} \
+         and add it again. Your plan itself is unchanged."
+    )]
+    KeyRefused {
+        /// The provider key.
+        provider: &'static str,
+        /// The dashboard to re-mint at.
+        help_url: &'static str,
+    },
+    /// The provider could not be asked; nothing was sealed.
+    #[error(
+        "could not check the key with {provider} ({detail}); nothing was stored. Retry, or pass \
+         --no-probe to store it unverified"
+    )]
+    ProbeUnavailable {
+        /// The provider key.
+        provider: &'static str,
+        /// What failed (no response text).
+        detail: String,
+    },
+    /// The label already holds a different key.
+    #[error(
+        "account '{label}' already holds a different {provider} key; pass --replace to replace it"
+    )]
+    LabelTaken {
+        /// The provider key.
+        provider: &'static str,
+        /// The label.
+        label: String,
+    },
+    /// The label is an alias of another account.
+    #[error("'{label}' is already used as an account alias")]
+    AliasTaken {
+        /// The label.
+        label: String,
+    },
+    /// Reading or writing the registry or the credential file failed.
+    #[error(transparent)]
+    Credentials(#[from] crate::error::Error),
+}
+
+/// What [`onboard_key`] did.
+#[derive(Clone, Debug, Serialize)]
+pub struct OnboardOutcome {
+    /// The account label.
+    pub label: String,
+    /// The provider key.
+    pub provider: &'static str,
+    /// The registry identifier (`opencode:<label>`).
+    pub account_id: String,
+    /// Always `api_key` here.
+    pub method: &'static str,
+    /// Always `static-key`.
+    pub credential_kind: &'static str,
+    /// How the key was checked.
+    pub probe: ProbeStatus,
+    /// Whether anything was written.
+    pub changed: bool,
+}
+
+/// The one request the probe makes. A trait so the CLI uses the production
+/// collectors and the tests a loopback provider.
+#[async_trait]
+pub trait KeyProbe: Send + Sync {
+    /// Ask the provider about `account`, whose only header is the key as the
+    /// bearer.
+    async fn probe(
+        &self,
+        plan: KeyPlan,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError>;
+}
+
+/// The production probe: the plan's Rank-2 collector against the provider's
+/// origin, or against `base_url` (a test fixture).
+#[derive(Clone, Debug, Default)]
+pub struct CollectorProbe {
+    base_url: Option<String>,
+}
+
+impl CollectorProbe {
+    /// Against the providers' origins (the daemon's collectors, including
+    /// their `test-support` loopback overrides).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Against `base_url` for every plan.
+    pub fn with_base_url(base_url: impl Into<String>) -> Self {
+        Self {
+            base_url: Some(base_url.into()),
+        }
+    }
+}
+
+#[async_trait]
+impl KeyProbe for CollectorProbe {
+    async fn probe(
+        &self,
+        plan: KeyPlan,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        let base = self.base_url.as_deref();
+        match plan {
+            KeyPlan::Kimi => {
+                let collector = base
+                    .map(MoonshotBalanceCollector::with_base_url)
+                    .unwrap_or_else(MoonshotBalanceCollector::for_daemon);
+                collector.collect(account, ctx).await
+            }
+            KeyPlan::Zai => {
+                let collector = base
+                    .map(ZaiQuotaLimitCollector::with_base_url)
+                    .unwrap_or_else(ZaiQuotaLimitCollector::for_daemon);
+                collector.collect(account, ctx).await
+            }
+            KeyPlan::Minimax => {
+                let collector = base
+                    .map(MinimaxRemainsCollector::with_base_url)
+                    .unwrap_or_else(MinimaxRemainsCollector::for_daemon);
+                collector.collect(account, ctx).await
+            }
+        }
+    }
+}
+
+/// The OpenCode payload member of a key and its companions.
+fn payload_member(submission: &KeySubmission) -> serde_json::Value {
+    let mut member = serde_json::Map::new();
+    member.insert("type".into(), "api".into());
+    member.insert("key".into(), submission.api_key.trim().into());
+    for (name, value) in &submission.companions {
+        member.insert(name.clone(), value.trim().into());
+    }
+    serde_json::json!({ submission.plan.opencode_member(): member })
+}
+
+/// Map a probe's answer to a status, or the refusal it means.
+fn probe_status(
+    plan: KeyPlan,
+    answer: Result<CollectedLimits, CollectError>,
+) -> Result<ProbeStatus, OnboardError> {
+    let provider = plan.provider();
+    match answer {
+        Ok(collected) => Ok(ProbeStatus::Verified {
+            windows: collected.windows.len(),
+            limits_known: collected
+                .windows
+                .iter()
+                .any(|window| window.values.status != WindowStatus::Unknown),
+        }),
+        // The provider authenticated the key but answered a shape the parser
+        // does not know: the key is good, the limits are unknown.
+        Err(CollectError::Drift { .. }) => Ok(ProbeStatus::Verified {
+            windows: 0,
+            limits_known: false,
+        }),
+        Err(
+            CollectError::Invalid { .. } | CollectError::SignedOut | CollectError::NoUsageScope,
+        ) => Err(OnboardError::KeyRefused {
+            provider,
+            help_url: plan.dashboard(),
+        }),
+        Err(other) => Err(OnboardError::ProbeUnavailable {
+            provider,
+            // The collector's errors carry no key or body text (AL20/AL29).
+            detail: other.to_string(),
+        }),
+    }
+}
+
+/// Probe, then seal (module docs). `now_ms` is the probe's clock.
+pub async fn onboard_key(
+    config: &CredentialsConfig,
+    submission: &KeySubmission,
+    prober: &dyn KeyProbe,
+    now_ms: i64,
+) -> Result<OnboardOutcome, OnboardError> {
+    let plan = submission.plan;
+    let provider = plan.provider();
+    let recipe = plan.recipe();
+    let label = submission.label.trim().to_string();
+
+    // 1. Fields, before any request.
+    if submission.api_key.trim().is_empty() {
+        return Err(OnboardError::MissingField {
+            provider,
+            field: "api_key".into(),
+            help_url: plan.dashboard(),
+        });
+    }
+    validate_companions(recipe, &submission.companions).map_err(|missing| {
+        OnboardError::MissingField {
+            provider,
+            field: missing.field.to_string(),
+            help_url: missing.dashboard_url,
+        }
+    })?;
+    let payload = payload_member(submission);
+
+    // 2. The label.
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    let existing = registry.find_account_by_name_and_agent(&label, &AgentSoftware::Opencode).await;
+    if existing.is_none() && registry.is_alias_taken(&label).await {
+        return Err(OnboardError::AliasTaken { label });
+    }
+    let outcome = |probe: ProbeStatus, changed: bool| OnboardOutcome {
+        label: label.clone(),
+        provider,
+        account_id: format!("{}:{label}", AgentSoftware::Opencode.cli_arg()),
+        method: "api_key",
+        credential_kind: "static-key",
+        probe,
+        changed,
+    };
+    if let Some(account) = &existing {
+        let stored = crate::storage::read_account_credentials(config, account, None).await.ok();
+        if stored.as_ref() == Some(&payload) {
+            return Ok(outcome(ProbeStatus::Unchanged, false));
+        }
+        if !submission.replace {
+            return Err(OnboardError::LabelTaken { provider, label });
+        }
+    }
+
+    // 3. The probe.
+    let probe = if submission.probe {
+        let reference = AccountRef {
+            account_id: format!("opencode:{label}"),
+            agent: AgentSoftware::Opencode,
+            account_name: label.clone(),
+            limit_provider: plan.limit_provider(),
+            credential_kind: Some(CredentialKindFact::StaticKey),
+            headers: AccountHeaders::new([(
+                "authorization".to_string(),
+                format!("Bearer {}", submission.api_key.trim()),
+            )]),
+            access_expires_at_ms: None,
+            oauth_scopes: None,
+            google_cloud_project: None,
+            browser_profile: None,
+        };
+        let ctx = CollectContext {
+            device_id: "ah-accounts-add".into(),
+            now_ms,
+        };
+        probe_status(plan, prober.probe(plan, &reference, &ctx).await)?
+    } else {
+        ProbeStatus::Unverified
+    };
+
+    // 4. The seal.
+    let mut account =
+        existing.unwrap_or_else(|| Account::new(label.clone(), AgentSoftware::Opencode));
+    account.status = AccountStatus::Active;
+    account.last_used = Utc::now();
+    account.credential_kind = Some(CredentialKind::StaticKey);
+    let kdf = if account.encrypted {
+        // An encrypted account cannot be re-sealed without its passphrase;
+        // the CLI does not offer encryption for keys yet.
+        return Err(crate::error::Error::Encryption(
+            "this account is encrypted; replace it with `ah credentials` instead".into(),
+        )
+        .into());
+    } else {
+        None
+    };
+    crate::storage::write_account_credentials(config, &account, &payload, None, kdf).await?;
+    // Replacing keeps the account's identity (created time, aliases) and
+    // refreshes its entry.
+    registry
+        .remove_account_by_name_and_agent(&label, &AgentSoftware::Opencode)
+        .await?;
+    registry.add_account(account).await?;
+    registry.save().await?;
+    Ok(outcome(probe, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_cred_test_server::usage::{UsageFixture, UsageReply, UsageScript};
+    use ah_cred_test_server::{AppState, ServerConfig};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    const NOW_MS: i64 = 1_800_000_000_000;
+    const KEY: &str = "OB3MARKER-token-plan-key-71fd";
+
+    struct Fixture {
+        state: AppState,
+        probe: CollectorProbe,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Fixture {
+        async fn start() -> Self {
+            let state = AppState::new(ServerConfig::default());
+            let (addr, task) = ah_cred_test_server::serve(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                state.clone(),
+            )
+            .await
+            .expect("serve the fixture provider");
+            Self {
+                state,
+                probe: CollectorProbe::with_base_url(format!("http://{addr}")),
+                task,
+            }
+        }
+
+        fn calls(&self, key: &str) -> u64 {
+            self.state.usage_calls().get(key).copied().unwrap_or(0)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn config(root: &std::path::Path) -> CredentialsConfig {
+        CredentialsConfig {
+            ah_home_override: Some(root.to_path_buf()),
+            ..CredentialsConfig::default()
+        }
+    }
+
+    fn submission(plan: KeyPlan, label: &str, companions: &[(&str, &str)]) -> KeySubmission {
+        KeySubmission {
+            plan,
+            label: label.into(),
+            api_key: KEY.into(),
+            companions: companions.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            probe: true,
+            replace: false,
+        }
+    }
+
+    fn assert_no_key(text: &str) {
+        assert!(!text.contains("OB3MARKER"), "the key leaked: {text}");
+    }
+
+    /// OB3: a MiniMax key with its group id is probed once and sealed as an
+    /// OpenCode `minimax` member, which the limits collector then reads back
+    /// with the limit provider `minimax`; the outcome (and its JSON) carries
+    /// no key.
+    #[tokio::test]
+    async fn minimax_key_and_group_are_probed_then_sealed_where_the_collector_reads_them() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let fixture = Fixture::start().await;
+        let sub = submission(KeyPlan::Minimax, "minimax", &[("group_id", "OB3-group-1")]);
+
+        let outcome = onboard_key(&config, &sub, &fixture.probe, NOW_MS).await.expect("sealed");
+        assert_eq!(fixture.calls("minimax"), 1, "one probe");
+        assert!(outcome.changed);
+        assert_eq!(outcome.account_id, "opencode:minimax");
+        // MiniMax states no used share yet (AL29), so its limits are unknown.
+        assert_eq!(
+            outcome.probe,
+            ProbeStatus::Verified {
+                windows: 2,
+                limits_known: false
+            }
+        );
+        let json = serde_json::to_string(&outcome).expect("json");
+        assert_no_key(&json);
+        assert_no_key(&format!("{outcome:?} {sub:?}"));
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry");
+        let account = registry
+            .find_account_by_name_and_agent("minimax", &AgentSoftware::Opencode)
+            .await
+            .expect("registered");
+        assert_eq!(account.credential_kind, Some(CredentialKind::StaticKey));
+        let stored = crate::storage::read_account_credentials(&config, &account, None)
+            .await
+            .expect("stored");
+        assert_eq!(stored["minimax"]["key"], KEY);
+        assert_eq!(stored["minimax"]["group_id"], "OB3-group-1");
+        let reference = crate::account_limits::account_ref::account_ref_for(&config, &account)
+            .await
+            .expect("a collector reference");
+        assert_eq!(reference.limit_provider, LimitProvider::Minimax);
+    }
+
+    /// A key the provider refuses (401, and 403) is not sealed, and the error
+    /// names the dashboard to re-mint at.
+    #[tokio::test]
+    async fn a_refused_key_is_never_sealed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let fixture = Fixture::start().await;
+        for status in [401, 403] {
+            fixture.state.set_usage_script(UsageScript::default().with(
+                UsageFixture::Moonshot,
+                UsageReply {
+                    status,
+                    ..UsageReply::json(serde_json::json!({"error": "invalid"}))
+                },
+            ));
+            let error = onboard_key(
+                &config,
+                &submission(KeyPlan::Kimi, "kimi", &[]),
+                &fixture.probe,
+                NOW_MS,
+            )
+            .await
+            .expect_err("refused");
+            assert!(
+                matches!(error, OnboardError::KeyRefused { .. }),
+                "{status}: {error:?}"
+            );
+            let text = error.to_string();
+            assert!(text.contains("https://platform.moonshot.ai"), "{text}");
+            assert_no_key(&text);
+        }
+        let registry = AccountRegistry::new(config);
+        registry.load().await.expect("registry");
+        assert!(registry.all_accounts().await.is_empty(), "nothing sealed");
+    }
+
+    /// A missing companion is refused before any request; so is a blank key.
+    #[tokio::test]
+    async fn a_missing_group_id_is_refused_before_any_request() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let fixture = Fixture::start().await;
+        let error = onboard_key(
+            &config,
+            &submission(KeyPlan::Minimax, "m", &[]),
+            &fixture.probe,
+            NOW_MS,
+        )
+        .await
+        .expect_err("no group id");
+        assert!(
+            matches!(&error, OnboardError::MissingField { field, .. } if field == "group_id"),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("platform.minimax.io"));
+        let mut blank = submission(KeyPlan::Zai, "z", &[]);
+        blank.api_key = "  ".into();
+        let error = onboard_key(&config, &blank, &fixture.probe, NOW_MS).await.expect_err("blank");
+        assert!(matches!(&error, OnboardError::MissingField { field, .. } if field == "api_key"));
+        assert!(fixture.state.usage_calls().is_empty(), "no request at all");
+    }
+
+    /// Idempotence: the same key again is `changed: false` with no probe; a
+    /// different key is refused without `replace` and stored with it.
+    #[tokio::test]
+    async fn re_adding_is_idempotent_and_replacing_needs_consent() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let fixture = Fixture::start().await;
+        let first = submission(KeyPlan::Zai, "glm", &[]);
+        onboard_key(&config, &first, &fixture.probe, NOW_MS).await.expect("first");
+        assert_eq!(fixture.calls("zai"), 1);
+
+        let again = onboard_key(&config, &first, &fixture.probe, NOW_MS).await.expect("again");
+        assert!(!again.changed);
+        assert_eq!(again.probe, ProbeStatus::Unchanged);
+        assert_eq!(fixture.calls("zai"), 1, "no probe for an unchanged key");
+
+        let mut other = first.clone();
+        other.api_key = "OB3MARKER-second-key".into();
+        let error = onboard_key(&config, &other, &fixture.probe, NOW_MS).await.expect_err("taken");
+        assert!(
+            matches!(error, OnboardError::LabelTaken { .. }),
+            "{error:?}"
+        );
+        assert_no_key(&error.to_string());
+
+        other.replace = true;
+        let replaced =
+            onboard_key(&config, &other, &fixture.probe, NOW_MS).await.expect("replaced");
+        assert!(replaced.changed);
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry");
+        let account = registry
+            .find_account_by_name_and_agent("glm", &AgentSoftware::Opencode)
+            .await
+            .expect("still one account");
+        let stored = crate::storage::read_account_credentials(&config, &account, None)
+            .await
+            .expect("stored");
+        assert_eq!(stored["zai-coding-plan"]["key"], "OB3MARKER-second-key");
+        assert_eq!(registry.all_accounts().await.len(), 1);
+    }
+
+    /// An unreachable provider refuses the import unless the probe is
+    /// skipped, which seals it unverified; a drifted answer is an accepted
+    /// key with unknown limits.
+    #[tokio::test]
+    async fn unreachable_needs_no_probe_and_drift_still_seals() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let nowhere = CollectorProbe::with_base_url("http://127.0.0.1:9");
+        let error = onboard_key(
+            &config,
+            &submission(KeyPlan::Kimi, "k", &[]),
+            &nowhere,
+            NOW_MS,
+        )
+        .await
+        .expect_err("unreachable");
+        assert!(
+            matches!(error, OnboardError::ProbeUnavailable { .. }),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("--no-probe"));
+
+        let mut offline = submission(KeyPlan::Kimi, "k", &[]);
+        offline.probe = false;
+        let outcome = onboard_key(&config, &offline, &nowhere, NOW_MS).await.expect("unverified");
+        assert_eq!(outcome.probe, ProbeStatus::Unverified);
+
+        let fixture = Fixture::start().await;
+        fixture.state.set_usage_script(
+            UsageScript::default().with(UsageFixture::Zai, UsageReply::drifted()),
+        );
+        let outcome = onboard_key(
+            &config,
+            &submission(KeyPlan::Zai, "z", &[]),
+            &fixture.probe,
+            NOW_MS,
+        )
+        .await
+        .expect("drift is an accepted key");
+        assert_eq!(
+            outcome.probe,
+            ProbeStatus::Verified {
+                windows: 0,
+                limits_known: false
+            }
+        );
+    }
+
+    #[test]
+    fn every_plan_maps_to_a_recipe_member_and_provider() {
+        for plan in KeyPlan::ALL {
+            assert_eq!(KeyPlan::from_provider(plan.provider()), Some(plan));
+            assert!(plan.dashboard().starts_with("https://"));
+            assert!(!plan.opencode_member().is_empty());
+        }
+        assert_eq!(KeyPlan::from_provider("claude"), None);
+    }
+}
