@@ -19,11 +19,21 @@
 //!   watchdog, modelling a predecessor build without one (84e80e76d and the
 //!   releases before it);
 //! - `AH_DAEMON_TEST_UPGRADE_PREPARE_DELAY_MS` delays the successor before
-//!   commit, modelling a slow cold start.
+//!   commit, modelling a slow cold start;
+//! - `AH_DAEMON_UPGRADE_FAULT=drain-signal` makes the successor's drain signal
+//!   fail as `kill()` does with `EPERM`, the predecessor still alive;
+//! - `AH_DAEMON_UPGRADE_FAULT=commit-unrecorded` makes every hand-over record
+//!   the successor writes after a delivered drain signal fail, so the record
+//!   stays `signalling` (in doubt).
 //!
 //! Every test runs in its own short `/tmp` root (Unix socket paths must stay
 //! under `SUN_LEN`) with `HOME`, `AH_HOME` and every XDG directory redirected
-//! into it, writes its own log there, and prints that path on failure. Only
+//! into it, writes its own log there, and prints that path on failure. Every
+//! `ah` process it starts (the daemons, the coordinator and the successor the
+//! coordinator spawns) logs to `daemon.log` in that root through `AH_LOG_FILE`,
+//! which the test sets itself: the test-suite wrapper exports a run-wide
+//! `AH_LOG_FILE` (`scripts/run-test-suite.sh`), and an inherited value would
+//! send the daemon log to a file shared by every test of the run. Only
 //! processes the test started (directly, or through the activation command it
 //! ran) are ever signalled.
 
@@ -48,6 +58,8 @@ struct Env {
     acp_sock: PathBuf,
     activation_store: PathBuf,
     ah_bin: PathBuf,
+    /// The log every `ah` process of this test writes (`AH_LOG_FILE`).
+    daemon_log: PathBuf,
     log_path: PathBuf,
     log: std::fs::File,
 }
@@ -83,6 +95,7 @@ impl Env {
             acp_sock: root.join("run").join("acp.sock"),
             activation_store: root.join("activation-store"),
             ah_bin: assert_cmd::cargo::cargo_bin!("ah").to_path_buf(),
+            daemon_log: root.join("daemon.log"),
             root,
             log_path,
             log,
@@ -107,6 +120,12 @@ impl Env {
             .env("AH_DAEMON_PID_FILE", &self.pid_file)
             .env("AH_DAEMON_CONTROL_SOCK", &self.control_sock)
             .env("AH_ACTIVATION_STORE", &self.activation_store)
+            // The daemon log, private to this test. `AH_LOG_FILE` overrides
+            // the standard log path (`ah_logging::AH_LOG_FILE_ENV`), and the
+            // test-suite wrapper sets a run-wide one that every test would
+            // otherwise share. A hot-upgrade successor gets this same path as
+            // its `--log-file` (`daemon::upgrade::successor_log_path`).
+            .env("AH_LOG_FILE", &self.daemon_log)
             // Keep the daemon away from host-wide resources.
             .env("AH_FS_RECONCILE_ENABLED", "0")
             .env("AH_LEAK_GC_ENABLED", "0")
@@ -123,8 +142,9 @@ impl Env {
     fn hint(&self) -> String {
         let size = std::fs::metadata(&self.log_path).map(|m| m.len()).unwrap_or(0);
         format!(
-            "log: {} ({size} bytes); evidence dir: {}",
+            "log: {} ({size} bytes); daemon log: {}; evidence dir: {}",
             self.log_path.display(),
+            self.daemon_log.display(),
             self.root.display()
         )
     }
@@ -624,6 +644,119 @@ fn slow_successor_prepare_rolls_back_with_the_predecessor_untouched() -> Result<
     Ok(())
 }
 
+/// The successor's drain signal fails (`kill()` returning `EPERM`) while the
+/// predecessor is alive. The predecessor was never asked to drain, so the
+/// hand-over must end before commit: the predecessor keeps its PID file and
+/// keeps serving, the activation pointer stays on N, and the coordinator says
+/// so. Before the fix the successor recorded `committed` before signalling,
+/// so the coordinator, polling the record, published N+1 while N went on
+/// serving and reported that N "was told to drain". The fault holds the
+/// window open for a second so that it is observed deterministically.
+#[test]
+#[serial_test::serial(daemon_hot_upgrade_handover)]
+fn failed_drain_signal_leaves_the_predecessor_serving_and_the_pointer_unchanged() -> Result<()> {
+    let mut s = start_scenario(
+        "failed_drain_signal_leaves_the_predecessor_serving_and_the_pointer_unchanged",
+        &[],
+    )?;
+    let (root_np1, version_np1) = (s.root_np1.clone(), s.version_np1.clone());
+    let (output, elapsed) = run_activation(
+        &mut s.env,
+        &root_np1,
+        &version_np1,
+        &[("AH_DAEMON_UPGRADE_FAULT", "drain-signal")],
+        "activation",
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success(),
+        "activation unexpectedly succeeded; {}",
+        s.env.hint()
+    );
+    assert!(
+        elapsed < Duration::from_secs(60),
+        "a failed signal should end the activation promptly (took {elapsed:?}); {}",
+        s.env.hint()
+    );
+    let predecessor_intact = format!(
+        "predecessor daemon pid {} still owns the PID file",
+        s.pid_n.pid
+    );
+    for needed in [
+        "the predecessor was never signalled",
+        "last phase failed-before-commit",
+        "signalling old daemon pid",
+        predecessor_intact.as_str(),
+        "the activation pointer was not changed",
+    ] {
+        assert!(
+            stderr.contains(needed),
+            "the report should say {needed:?}: {}; {}",
+            tail(&stderr, 2000),
+            s.env.hint()
+        );
+    }
+    for falsehood in [
+        "was told to drain",
+        "already names",
+        "committed the hand-over",
+    ] {
+        assert!(
+            !stderr.contains(falsehood),
+            "the report must not claim {falsehood:?} for a predecessor that was never signalled: {}; {}",
+            tail(&stderr, 2000),
+            s.env.hint()
+        );
+    }
+    if let Some(successor_pid) = successor_pid_from(&stderr) {
+        assert!(
+            !pid_running(successor_pid),
+            "the successor should have exited; {}",
+            s.env.hint()
+        );
+    }
+    // The predecessor was never signalled: it keeps its PID file and serves.
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(
+        s.daemon_n.running(),
+        "predecessor stopped; {}",
+        s.env.hint()
+    );
+    let after = read_pid_file_opt(&s.env.pid_file)?
+        .with_context(|| format!("PID file missing after a failed signal; {}", s.env.hint()))?;
+    assert_eq!(after.pid, s.pid_n.pid, "{}", s.env.hint());
+    assert_eq!(after.version, "N", "{}", s.env.hint());
+    std::os::unix::net::UnixStream::connect(&s.env.control_sock).with_context(|| {
+        format!(
+            "the predecessor's control socket should still accept; {}",
+            s.env.hint()
+        )
+    })?;
+    assert_eq!(
+        s.store.current_version()?.as_ref(),
+        Some(&s.version_n),
+        "the activation pointer must stay on N when the predecessor was never signalled; {}",
+        s.env.hint()
+    );
+    assert_eq!(
+        s.store.current_root()?.as_ref(),
+        Some(&s.root_n),
+        "{}",
+        s.env.hint()
+    );
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        s.env.pid_file.with_extension("pid.handover"),
+    )?)?;
+    assert_eq!(
+        record["phase"],
+        "failed-before-commit",
+        "hand-over record: {record}; {}",
+        s.env.hint()
+    );
+    assert_pid_file_invariant(&s.env, &mut [&mut s.daemon_n], &[]);
+    Ok(())
+}
+
 /// The predecessor's own SIGTERM drain is bounded and reported: a stalled
 /// shutdown step is cut off at the watchdog deadline, the PID file and sockets
 /// are released, and the stalled phase is named in the daemon log.
@@ -666,8 +799,7 @@ fn sigterm_drain_is_bounded_by_the_shutdown_watchdog() -> Result<()> {
         "control socket left behind; {}",
         env.hint()
     );
-    // The report goes to stderr directly and to the daemon log (under the
-    // isolated XDG data dir).
+    // The report goes to stderr directly and to the daemon log.
     let stderr = std::fs::read_to_string(env.root.join("daemon-N.stderr.log")).unwrap_or_default();
     assert!(
         stderr.contains("exceeded its drain deadline")
@@ -675,9 +807,7 @@ fn sigterm_drain_is_bounded_by_the_shutdown_watchdog() -> Result<()> {
         "the watchdog should report the stalled phase on stderr; {}",
         env.hint()
     );
-    let daemon_log =
-        std::fs::read_to_string(env.root.join("xdg-data/agent-harbor/acp-access-point.log"))
-            .unwrap_or_default();
+    let daemon_log = std::fs::read_to_string(&env.daemon_log).unwrap_or_default();
     assert!(
         daemon_log.contains("exceeded its drain deadline")
             && daemon_log.contains("stalled_phase")
@@ -1050,6 +1180,111 @@ fn committed_successor_still_starting_at_the_backstop_is_reported_and_owns_the_a
         s.env.hint()
     );
     // The successor finishes on its own and agrees with the pointer.
+    let successor = wait_for_pid_file(&s.env, Duration::from_secs(90), |pf| {
+        pf.pid == successor_pid
+    })?;
+    assert_eq!(successor.version, "N-plus-1", "{}", s.env.hint());
+    assert_eq!(
+        s.store.current_version()?.as_ref(),
+        Some(&s.version_np1),
+        "{}",
+        s.env.hint()
+    );
+    assert_pid_file_invariant(&s.env, &mut [&mut s.daemon_n], &[successor.pid]);
+    stop_successor(&s.env, successor.pid);
+    Ok(())
+}
+
+/// The drain signal is delivered but the successor cannot record `committed`
+/// (nor any later phase), so the hand-over record stays `signalling` while
+/// the predecessor drains and the successor takes over. The coordinator must
+/// read the predecessor letting go of its PID file as proof that the signal
+/// was delivered: it publishes the activation pointer and reports the
+/// still-starting successor as committed. Otherwise, at its backstop, it
+/// reported the hand-over as undecided with the pointer still on N while N
+/// had exited and N+1 was taking over — the running daemon and the pointer
+/// naming different versions, which c3a569ec1 had ruled out.
+#[test]
+#[serial_test::serial(daemon_hot_upgrade_handover)]
+fn unrecorded_commit_is_proven_by_the_predecessor_letting_go() -> Result<()> {
+    let mut s = start_scenario(
+        "unrecorded_commit_is_proven_by_the_predecessor_letting_go",
+        &[],
+    )?;
+    let (root_np1, version_np1) = (s.root_np1.clone(), s.version_np1.clone());
+    let (output, elapsed) = run_activation(
+        &mut s.env,
+        &root_np1,
+        &version_np1,
+        &[
+            ("AH_DAEMON_UPGRADE_FAULT", "commit-unrecorded"),
+            ("AH_DAEMON_ACTIVATION_PREPARE_TIMEOUT_SECS", "6"),
+            ("AH_DAEMON_ACTIVATION_TAKEOVER_TIMEOUT_SECS", "6"),
+            // Keeps the successor starting past the backstop, so the
+            // coordinator has to decide from the record and the predecessor
+            // alone, not from a completed takeover.
+            ("AH_DAEMON_UPGRADE_REBIND_DELAY_MS", "25000"),
+        ],
+        "activation",
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success(),
+        "the activation should report the backstop; {}",
+        s.env.hint()
+    );
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "the coordinator should stop waiting at its 6 s backstop (took {elapsed:?}); {}",
+        s.env.hint()
+    );
+    let successor_pid = successor_pid_from(&stderr).with_context(|| {
+        format!(
+            "no successor pid in: {}; {}",
+            tail(&stderr, 2000),
+            s.env.hint()
+        )
+    })?;
+    for needed in [
+        "It was left running to finish the takeover",
+        "last phase signalling",
+        "the activation pointer already names",
+    ] {
+        assert!(
+            stderr.contains(needed),
+            "the report should say {needed:?}: {}; {}",
+            tail(&stderr, 2000),
+            s.env.hint()
+        );
+    }
+    for contradiction in [
+        "has not recorded whether its drain signal",
+        "activation pointer was not changed",
+        "no daemon is running",
+    ] {
+        assert!(
+            !stderr.contains(contradiction),
+            "the report must not claim {contradiction:?} once the predecessor let go: {}; {}",
+            tail(&stderr, 2000),
+            s.env.hint()
+        );
+    }
+    assert_eq!(
+        s.store.current_version()?.as_ref(),
+        Some(&s.version_np1),
+        "the predecessor let go, so the activation is the successor's and the pointer must name N+1; {}",
+        s.env.hint()
+    );
+    // The fault really kept the record in doubt throughout.
+    let record: serde_json::Value = serde_json::from_slice(&std::fs::read(
+        s.env.pid_file.with_extension("pid.handover"),
+    )?)?;
+    assert_eq!(
+        record["phase"],
+        "signalling",
+        "hand-over record: {record}; {}",
+        s.env.hint()
+    );
     let successor = wait_for_pid_file(&s.env, Duration::from_secs(90), |pf| {
         pf.pid == successor_pid
     })?;

@@ -883,10 +883,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     return Err(err);
                 }
 
-                // Phase 2 — commit: record it and ask the predecessor to drain,
-                // atomically with respect to a coordinator abort. From here on
-                // this process must take over; it never gives up on a
-                // predecessor that is already shutting down.
+                // Phase 2 — commit: ask the predecessor to drain and record
+                // the outcome (`committed` only once the signal was delivered),
+                // atomically with respect to a coordinator abort. A failed
+                // signal fails the hand-over before commit and the predecessor
+                // keeps serving. From here on this process must take over; it
+                // never gives up on a predecessor that is already shutting
+                // down.
                 handover.commit(|| send_drain_signal(existing.pid))?;
                 handover_failure_guard = Some(scopeguard::guard(
                     handover.clone(),

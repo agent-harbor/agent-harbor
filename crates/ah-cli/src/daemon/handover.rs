@@ -31,6 +31,14 @@
 //! other: either the successor signals the predecessor, or the coordinator's
 //! abort is recorded first and the successor never does.
 //!
+//! `committed` is recorded only *after* the drain signal was delivered. While
+//! the signal is being sent the record reads `signalling`: a coordinator that
+//! reads it without the lock neither publishes the activation pointer (the
+//! predecessor may not have been asked to drain) nor kills the successor (it
+//! may have been). If the signal fails (`kill()` returning `EPERM`, say) the
+//! successor records `failed-before-commit` under the same lock, so no reader
+//! ever sees `committed` for a predecessor that keeps serving.
+//!
 //! The record names the successor pid. A coordinator only acts on a record
 //! naming the successor it spawned, so a stale record from an earlier
 //! hand-over is ignored. A successor that predates this protocol never writes
@@ -62,9 +70,19 @@ pub(crate) enum HandoverPhase {
     /// the predecessor, which keeps serving.
     Aborted,
     /// The successor failed before commit (for example adoption validation)
-    /// and exits; the predecessor was never signalled.
+    /// and exits; the predecessor was never signalled. Also recorded when the
+    /// drain signal itself failed.
     FailedBeforeCommit,
-    /// The predecessor has been asked to drain. Point of no return.
+    /// In doubt: the successor, holding the hand-over lock, is sending the
+    /// drain signal. It records `committed` once the signal was delivered and
+    /// `failed-before-commit` if it failed, under the same lock, so a record
+    /// stays here only if the successor died in between, or could not record
+    /// the outcome. A coordinator must neither kill the successor (the signal
+    /// may have been delivered) nor treat the hand-over as committed (it may
+    /// not have been) while it reads this.
+    Signalling,
+    /// The predecessor has been asked to drain (the signal was delivered).
+    /// Point of no return.
     Committed,
     /// The successor is waiting for the predecessor to release the PID file,
     /// the instance lock and its listeners.
@@ -79,7 +97,8 @@ pub(crate) enum HandoverPhase {
 }
 
 impl HandoverPhase {
-    /// Whether the predecessor has been (or may have been) asked to drain.
+    /// Whether the predecessor has been asked to drain: the signal was
+    /// delivered. `signalling` is not committed (see [`Self::Signalling`]).
     pub(crate) fn is_committed(self) -> bool {
         matches!(
             self,
@@ -96,6 +115,7 @@ impl HandoverPhase {
             Self::Preparing => "preparing",
             Self::Aborted => "aborted",
             Self::FailedBeforeCommit => "failed-before-commit",
+            Self::Signalling => "signalling",
             Self::Committed => "committed",
             Self::Draining => "draining",
             Self::Starting => "starting",
@@ -212,6 +232,19 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// Test hook (`AH_DAEMON_UPGRADE_FAULT=commit-unrecorded`): once the drain
+/// signal was delivered, every record the successor writes fails, as it would
+/// if the record became unwritable mid-hand-over (a full disk, say). The
+/// record then stays `signalling` while the successor takes over regardless:
+/// the in-doubt state the coordinator resolves by observing the predecessor
+/// let go (`daemon::upgrade`).
+fn should_fail_records_after_signal() -> bool {
+    matches!(
+        std::env::var("AH_DAEMON_UPGRADE_FAULT").ok().as_deref(),
+        Some("commit-unrecorded")
+    )
+}
+
 /// The successor's handle on the record.
 #[derive(Debug, Clone)]
 pub(crate) struct SuccessorHandover {
@@ -245,6 +278,9 @@ impl SuccessorHandover {
             if self.aborted_by_coordinator() {
                 return Ok(());
             }
+            if phase.is_committed() && should_fail_records_after_signal() {
+                bail!("test hook: the hand-over record cannot be written after the drain signal");
+            }
             write_handover_record(&self.pid_file, &self.make(phase, detail))
         })();
         if let Err(err) = result {
@@ -252,10 +288,26 @@ impl SuccessorHandover {
         }
     }
 
-    /// The point of no return. Under the lock: refuse if the coordinator has
-    /// aborted this successor, otherwise record `committed` and run `signal`
-    /// (which asks the predecessor to drain). If `signal` fails the record is
-    /// put back to `failed-before-commit`: the predecessor was not signalled.
+    /// The point of no return. Under the lock, held throughout:
+    ///
+    /// 1. refuse if the coordinator has aborted this successor;
+    /// 2. record `signalling` (in doubt), so that a coordinator reading the
+    ///    record, or one that finds it after this process died mid-way, never
+    ///    kills a successor whose signal may have been delivered;
+    /// 3. run `signal` (which asks the predecessor to drain);
+    /// 4. record `committed` if it was delivered, `failed-before-commit` if it
+    ///    failed: the predecessor was not asked to drain and keeps serving.
+    ///
+    /// `committed` is therefore never visible for a predecessor that was not
+    /// signalled, so the coordinator cannot publish the activation pointer
+    /// while the old daemon goes on serving.
+    ///
+    /// Once the signal was delivered this returns `Ok` even if `committed`
+    /// cannot be recorded: the predecessor is draining, so this process must
+    /// take over regardless. The coordinator then reads `signalling` until the
+    /// successor records a later phase (`draining`, `starting`, `serving`), and
+    /// treats the predecessor letting go of its PID file meanwhile as proof
+    /// that the signal was delivered (`daemon::upgrade`).
     pub(crate) fn commit(&self, signal: impl FnOnce() -> Result<()>) -> Result<()> {
         let _lock = acquire_handover_lock(&self.pid_file)
             .context("taking the hand-over lock to commit the hot upgrade")?;
@@ -265,14 +317,42 @@ impl SuccessorHandover {
                 self.predecessor_pid
             );
         }
-        write_handover_record(&self.pid_file, &self.make(HandoverPhase::Committed, None))
-            .context("recording the hand-over commit")?;
+        // Not signalled yet: failing to record the attempt fails the hand-over
+        // before commit, with the predecessor untouched.
+        write_handover_record(&self.pid_file, &self.make(HandoverPhase::Signalling, None))
+            .context("recording that the successor is asking the predecessor to drain")?;
         if let Err(err) = signal() {
-            let _ = write_handover_record(
-                &self.pid_file,
-                &self.make(HandoverPhase::FailedBeforeCommit, Some(format!("{err:#}"))),
+            let detail = format!(
+                "asking predecessor daemon pid {} to drain failed, so it was not signalled and keeps serving: {err:#}",
+                self.predecessor_pid
             );
+            if let Err(write_err) = write_handover_record(
+                &self.pid_file,
+                &self.make(HandoverPhase::FailedBeforeCommit, Some(detail)),
+            ) {
+                // The record stays `signalling`: in doubt, which the
+                // coordinator reads as neither committed nor abortable, and
+                // resolves when this process exits.
+                warn!(
+                    error = %format!("{write_err:#}"),
+                    "could not record the failed drain signal in the hand-over record"
+                );
+            }
             return Err(err);
+        }
+        let recorded = if should_fail_records_after_signal() {
+            Err(anyhow::anyhow!(
+                "test hook: the hand-over record cannot be written after the drain signal"
+            ))
+        } else {
+            write_handover_record(&self.pid_file, &self.make(HandoverPhase::Committed, None))
+        };
+        if let Err(write_err) = recorded {
+            warn!(
+                error = %format!("{write_err:#}"),
+                predecessor_pid = self.predecessor_pid,
+                "the predecessor was asked to drain but the commit could not be recorded; taking over regardless"
+            );
         }
         Ok(())
     }
@@ -303,10 +383,15 @@ pub(crate) enum AbortOutcome {
     Aborted { last: Option<HandoverRecord> },
     /// The successor committed first; it must be left to finish.
     AlreadyCommitted(HandoverRecord),
+    /// The record reads `signalling`: the successor died while sending the
+    /// drain signal, or could not record its outcome. Neither aborted (the
+    /// signal may have been delivered, so the successor is not killed) nor
+    /// known to be committed.
+    InDoubt(HandoverRecord),
 }
 
 /// Coordinator side: atomically abort the hand-over unless `successor_pid` has
-/// already committed. `on_abort` runs while the lock is still held, so the
+/// already committed or its record is in doubt (`signalling`). `on_abort` runs while the lock is still held, so the
 /// successor cannot commit between the decision and it (it kills the
 /// successor).
 pub(crate) fn abort_unless_committed(
@@ -322,6 +407,9 @@ pub(crate) fn abort_unless_committed(
     if let Some(record) = last.as_ref() {
         if record.phase.is_committed() {
             return Ok(AbortOutcome::AlreadyCommitted(record.clone()));
+        }
+        if record.phase == HandoverPhase::Signalling {
+            return Ok(AbortOutcome::InDoubt(record.clone()));
         }
     }
     write_handover_record(
@@ -453,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_signal_reverts_to_failed_before_commit() {
+    fn failed_signal_records_failed_before_commit() {
         let dir = tempfile::tempdir().unwrap();
         let pid_file = pid_file(&dir);
         let handover = SuccessorHandover::new(&pid_file, 4242);
@@ -462,6 +550,89 @@ mod tests {
         let record = read_handover_record(&pid_file).unwrap();
         assert_eq!(record.phase, HandoverPhase::FailedBeforeCommit);
         assert!(!record.phase.is_committed());
+        let detail = record.detail.unwrap();
+        assert!(detail.contains("kill refused") && detail.contains("keeps serving"));
+    }
+
+    /// The window between recording and signalling: whoever reads the record
+    /// while the signal is being sent — the coordinator polls it without the
+    /// lock — must not see `committed`, or it would publish the activation
+    /// pointer for a predecessor that the failing signal leaves serving.
+    #[test]
+    fn the_record_is_not_committed_until_the_signal_was_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = pid_file(&dir);
+        let handover = SuccessorHandover::new(&pid_file, 4242);
+        handover.begin();
+        let mut seen = None;
+        let _ = handover.commit(|| {
+            seen = read_handover_record(&pid_file).map(|r| r.phase);
+            bail!("kill refused")
+        });
+        assert_eq!(seen, Some(HandoverPhase::Signalling));
+        assert!(!HandoverPhase::Signalling.is_committed());
+
+        let mut seen = None;
+        handover
+            .commit(|| {
+                seen = read_handover_record(&pid_file).map(|r| r.phase);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, Some(HandoverPhase::Signalling));
+        assert_eq!(
+            read_handover_record(&pid_file).unwrap().phase,
+            HandoverPhase::Committed
+        );
+    }
+
+    /// Compatibility across builds: a phase this build does not know (one a
+    /// newer successor writes, as `signalling` is to builds before it) reads
+    /// as no record, which every decision treats conservatively; and this
+    /// build's `signalling` round-trips as written.
+    #[test]
+    fn unknown_phase_reads_as_absent_and_signalling_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = pid_file(&dir);
+        fs::write(
+            handover_record_path(&pid_file),
+            br#"{"successor_pid":2,"predecessor_pid":1,"phase":"some-future-phase","updated_at_ms":0}"#,
+        )
+        .unwrap();
+        assert_eq!(read_handover_record(&pid_file), None);
+        let handover = SuccessorHandover::new(&pid_file, 4242);
+        write_handover_record(&pid_file, &handover.make(HandoverPhase::Signalling, None)).unwrap();
+        let raw = fs::read_to_string(handover_record_path(&pid_file)).unwrap();
+        assert!(raw.contains(r#""phase":"signalling""#), "{raw}");
+        assert_eq!(
+            read_handover_record(&pid_file).map(|r| r.phase),
+            Some(HandoverPhase::Signalling)
+        );
+    }
+
+    /// A record left `signalling` (the successor died mid-signal, or could
+    /// not record the outcome) is in doubt: the coordinator must not kill the
+    /// successor, nor record an abort over it.
+    #[test]
+    fn abort_of_a_signalling_successor_is_in_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = pid_file(&dir);
+        let handover = SuccessorHandover::new(&pid_file, 4242);
+        write_handover_record(&pid_file, &handover.make(HandoverPhase::Signalling, None)).unwrap();
+        let mut killed = false;
+        let outcome =
+            abort_unless_committed(&pid_file, std::process::id(), 4242, || killed = true).unwrap();
+        assert!(
+            !killed,
+            "a successor that may have signalled must not be killed"
+        );
+        assert!(
+            matches!(outcome, AbortOutcome::InDoubt(ref r) if r.phase == HandoverPhase::Signalling)
+        );
+        assert_eq!(
+            read_handover_record(&pid_file).unwrap().phase,
+            HandoverPhase::Signalling
+        );
     }
 
     #[test]
