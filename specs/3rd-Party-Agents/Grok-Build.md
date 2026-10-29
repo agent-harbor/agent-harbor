@@ -149,6 +149,64 @@ Hooks are shell commands or HTTP endpoints invoked at key session events. Releva
 
 ---
 
+### Path-triggered instruction rules
+
+**Partial.** Grok Build has no rule syntax whose predicate is a path or a directory.
+
+Instruction files (`Agents.md`, `AGENTS.md`, `CLAUDE.md`, and top-level `*.md` under `.grok/rules/`) are loaded as context the model is asked to follow. They are not a gate. At session start Grok reads the instruction files from the git root down to the working directory. A later read outside that set can discover an instruction file in a directory the session touched and read it when it applies. `[paths] extra_rule_dirs` loads top-level `*.md` from absolute directories (and `~/…`) for every session; a relative path loads nothing, and subdirectories are not scanned. None of these are "when path Y or directory Z is entered, read file X".
+
+Hooks are the closest enforcement point, and they do not do that either:
+
+| Mechanism                    | What it matches                          | What it can do                                                                                                                                                                            |
+| ---------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PreToolUse` / `PostToolUse` | A tool name or regex, not a path glob    | `PreToolUse` can deny the call. Either event can return `additionalContext`, a note to the model (clipped, and dropped if the tool is denied). The hook does not itself call `read_file`. |
+| Hook `if` (Claude-style)     | Unsupported                              | The handler is skipped. An enforced or managed hook still runs.                                                                                                                           |
+| Skills                       | The skill description against the prompt | Not the path of the tool call.                                                                                                                                                            |
+
+Hooks fail open: a crash, a timeout, or a non-zero exit does not block the tool, except an explicit `PreToolUse` deny. `PostToolUse` cannot deny; the tool has already run. So a hook can remind the model to read file X, or refuse a call, and it cannot make the read happen.
+
+Documented in `~/.grok/docs/user-guide/12-project-rules.md`, `10-hooks.md`, and `26-config-reference.md` (read 2026-10-29). The empirical sections below were recorded against v0.2.73; this answer follows the user guide shipped with the CLI.
+
+---
+
+### Shorthand instructions and slash commands
+
+**Yes.** Shorthand is a context load or a real command, not macro expansion.
+
+| Kind                | Where it lives                                                                                                                             | Invocation                                                                                                                   |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| Skill               | `<scope>/.grok/skills/<name>/SKILL.md`, plus `~/.grok/skills/`, `.claude/skills/`, `.cursor/skills/`, `.agents/skills/`, and plugin skills | `user-invocable` defaults to true, so it appears as `/name`. The body is loaded into context. Trailing text is the argument. |
+| Legacy command file | Flat `*.md` in `.grok/commands/`, `.claude/commands/`, `~/.grok/commands/`, and plugin `commands/`                                         | `/stem`, same load-into-context behavior.                                                                                    |
+| Workflow            | `.grok/workflows/*.js` or `.rhai`                                                                                                          | `/name` launches the workflow. This is a real command, not prompt shorthand.                                                 |
+
+A skill that reuses a built-in name does not replace it. The built-in keeps `/name` and the skill is offered as `/local:name`, `/user:name`, or `/plugin:name`. `/m` is a fixed alias of `/model`, not a user alias. `disable-model-invocation: true` stops the model from auto-invoking the skill. `argument-hint` is autocomplete only. The guide does not document `$ARGUMENTS` substitution, and a shell snippet written in the skill body is literal text, not something the harness executes.
+
+Documented in `08-skills.md`, `04-slash-commands.md`, and `09-plugins.md` (read 2026-10-29).
+
+---
+
+### Modifying the built-in tool list
+
+**Yes.** Built-in tools and MCP tools are separate lists.
+
+Built-ins (`read_file`, `search_replace`, `grep`, `list_dir`, `run_terminal_command`, and the others the session advertises) are changed with:
+
+| Control                              | Effect                                                                                                                                                                 |
+| ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--tools`                            | Allowlist. A name that is not a built-in grants nothing. Always-on MCP meta-tools stay.                                                                                |
+| `--disallowed-tools`                 | Removes those names. `Agent` or `Agent(explore)` blocks subagents. When both flags are set, the denylist wins.                                                         |
+| Config feature flags                 | `disable_web_search`, `features.web_fetch`, `features.write_file`, `features.lsp_tools`, `features.image_gen` / `video_gen`, `subagents.enabled`, `workflows.enabled`. |
+| Permissions `allow` / `ask` / `deny` | Leaves the tool on the list and gates the call (`Read(glob)`, `Edit(glob)`, `Bash(…)`, `MCPTool(server__*)`). Deny wins.                                               |
+| `PreToolUse` deny                    | Blocks that call. Fails open if the hook errors.                                                                                                                       |
+
+`--allowed-tools` and `--disallowedTools` are aliases of the permission flags `--allow` / `--deny`. They do not change the offered tool list. `[toolset.*]` does not add or remove tools.
+
+MCP servers are configured under `[mcp_servers.<name>]` and called through `search_tool` / `use_tool` as `server__tool`. They are not added by `--tools`. Turn one off with `enabled = false`, `grok mcp disable`, `disabled_mcp_servers`, `disabled_mcp_tools`, or an org allow/deny list. `--disallowed-tools CallMcpTool` removes the MCP call tool for that turn.
+
+Documented in `14-headless-mode.md`, `22-permissions-and-safety.md`, `07-mcp-servers.md`, `05-configuration.md`, and `26-config-reference.md` (read 2026-10-29).
+
+---
+
 ### How to skip the initial onboarding screens on first launch?
 
 Grok Build v0.2.73 presents several interactive gates on first launch. Agent Harbor
