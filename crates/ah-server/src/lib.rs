@@ -21,6 +21,7 @@ pub mod recorder;
 pub mod rpc;
 pub mod server_pool;
 pub mod session_index;
+pub mod session_router;
 pub mod spawn;
 #[cfg(feature = "test-support")]
 pub mod test_support;

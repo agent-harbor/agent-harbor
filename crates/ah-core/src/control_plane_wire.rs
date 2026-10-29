@@ -403,6 +403,88 @@ pub struct GetRemoteSessionsResponse {
     pub result_json: Vec<u8>,
 }
 
+/// Federated-Remote-Daemon M3: read one session wherever it runs
+/// (`specs/Remote-Mode.md` §3.5, "Transparent CLI Brokering").
+///
+/// This and the four requests after it share the daemon's session routing
+/// table: a session this daemon holds answers `local` (the caller uses its
+/// local path), one on a connected server is proxied over that server's pooled
+/// connection, and the reply is a [`SessionRouteResponse`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetSessionRequest {
+    pub request_id: u64,
+    /// The session's id, UTF-8.
+    pub session_id: Vec<u8>,
+    /// The catalog name of its server, UTF-8; empty: the routing table
+    /// decides (local, the index of remote sessions, else a lookup on every
+    /// online server).
+    pub server: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: gracefully stop a session wherever it runs
+/// (`POST /api/v1/sessions/{id}/stop` on its server).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct StopSessionRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+    /// The stop reason, UTF-8; empty: none.
+    pub reason: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: deliver a prompt to a session wherever it runs
+/// (`POST /api/v1/sessions/{id}/prompt`). Named `SendSessionPrompt` on the
+/// wire because `SendPrompt` is the task manager's follow-up prompt, which
+/// keeps its meaning.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SendSessionPromptRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+    /// JSON-encoded `SessionPromptRequest` (`ah-rest-api-contract`).
+    pub prompt_json: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: a session's whole diff, or one file's diff,
+/// wherever it runs (`GET /api/v1/sessions/{id}/diff[/{path}]`).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetSessionDiffRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+    /// The file to diff, UTF-8; empty: the whole session.
+    pub path: Vec<u8>,
+    /// JSON-encoded `SessionFileDiffQuery` for a file diff; empty: none.
+    pub query_json: Vec<u8>,
+}
+
+/// Federated-Remote-Daemon M3: a session's timeline wherever it runs
+/// (`GET /api/v1/sessions/{id}/timeline`).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetSessionTimelineRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    /// See [`GetSessionRequest::server`].
+    pub server: Vec<u8>,
+}
+
+/// Reply to the five routed session requests above.
+///
+/// `result_json` is a JSON-encoded `Result<SessionRouteReply, String>` (the
+/// type lives in `ah-server`, which owns the routing table): `local`,
+/// `remote` with the server's JSON answer, `remote_failed` with its error,
+/// `server_offline` with the server's `GetServerConnections` row, or
+/// `not_found` with the servers that were asked. A daemon with no connection
+/// pool answers `Err(...)`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SessionRouteResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
 /// [`MintUiCredentialRequest::kind`]: a single-use WebUI login code.
 pub const UI_CREDENTIAL_LOGIN_CODE: u8 = 1;
 /// [`MintUiCredentialRequest::kind`]: the Electron GUI's bearer token. It
@@ -561,6 +643,13 @@ pub enum ControlRequest {
     SubscribeSessionEvents(SubscribeSessionEventsRequest),
     UnsubscribeSessionEvents(UnsubscribeSessionEventsRequest),
     GetRemoteSessions(GetRemoteSessionsRequest),
+    // Federated-Remote-Daemon M3: routed session operations. Appended, so
+    // every earlier variant keeps its union tag.
+    GetSession(GetSessionRequest),
+    StopSession(StopSessionRequest),
+    SendSessionPrompt(SendSessionPromptRequest),
+    GetSessionDiff(GetSessionDiffRequest),
+    GetSessionTimeline(GetSessionTimelineRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -598,6 +687,13 @@ pub enum ControlResponse {
     SessionStreamFrame(SessionStreamFramePush),
     UnsubscribeSessionEvents(UnsubscribeSessionEventsResponse),
     GetRemoteSessions(GetRemoteSessionsResponse),
+    // Federated-Remote-Daemon M3: one reply per routed session request, in
+    // the same order as the requests.
+    GetSession(SessionRouteResponse),
+    StopSession(SessionRouteResponse),
+    SendSessionPrompt(SessionRouteResponse),
+    GetSessionDiff(SessionRouteResponse),
+    GetSessionTimeline(SessionRouteResponse),
 }
 
 impl ControlRequest {
@@ -626,6 +722,11 @@ impl ControlRequest {
             ControlRequest::SubscribeSessionEvents(r) => r.request_id,
             ControlRequest::UnsubscribeSessionEvents(r) => r.request_id,
             ControlRequest::GetRemoteSessions(r) => r.request_id,
+            ControlRequest::GetSession(r) => r.request_id,
+            ControlRequest::StopSession(r) => r.request_id,
+            ControlRequest::SendSessionPrompt(r) => r.request_id,
+            ControlRequest::GetSessionDiff(r) => r.request_id,
+            ControlRequest::GetSessionTimeline(r) => r.request_id,
         }
     }
 
@@ -900,6 +1001,74 @@ mod tests {
             }),
         ];
         let previous = ControlResponse::GetServerConnections(GetServerConnectionsResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        for (offset, reply) in replies.into_iter().enumerate() {
+            assert_eq!(reply.as_ssz_bytes()[0], previous + 1 + offset as u8);
+            round_trip_response(reply).await;
+        }
+    }
+
+    /// Federated-Remote-Daemon M3: the routed session requests and their
+    /// replies round-trip and are appended after `GetRemoteSessions`, so every
+    /// earlier variant keeps its union tag.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn routed_session_variants_round_trip_after_get_remote_sessions() {
+        let requests = [
+            ControlRequest::GetSession(GetSessionRequest {
+                request_id: 21,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+            }),
+            ControlRequest::StopSession(StopSessionRequest {
+                request_id: 22,
+                session_id: b"s-1".to_vec(),
+                server: b"hub".to_vec(),
+                reason: b"done".to_vec(),
+            }),
+            ControlRequest::SendSessionPrompt(SendSessionPromptRequest {
+                request_id: 23,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+                prompt_json: br#"{"prompt":"hi"}"#.to_vec(),
+            }),
+            ControlRequest::GetSessionDiff(GetSessionDiffRequest {
+                request_id: 24,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+                path: b"src/a.rs".to_vec(),
+                query_json: br#"{"context":3}"#.to_vec(),
+            }),
+            ControlRequest::GetSessionTimeline(GetSessionTimelineRequest {
+                request_id: 25,
+                session_id: b"s-1".to_vec(),
+                server: Vec::new(),
+            }),
+        ];
+        let previous =
+            ControlRequest::GetRemoteSessions(GetRemoteSessionsRequest { request_id: 1 })
+                .as_ssz_bytes()[0];
+        for (offset, request) in requests.into_iter().enumerate() {
+            assert_eq!(request.request_id(), 21 + offset as u64);
+            assert_eq!(request.as_ssz_bytes()[0], previous + 1 + offset as u8);
+            round_trip_request(request).await;
+        }
+
+        let reply = |request_id| SessionRouteResponse {
+            request_id,
+            result_json: br#"{"Ok":{"route":"local"}}"#.to_vec(),
+        };
+        let replies = [
+            ControlResponse::GetSession(reply(21)),
+            ControlResponse::StopSession(reply(22)),
+            ControlResponse::SendSessionPrompt(reply(23)),
+            ControlResponse::GetSessionDiff(reply(24)),
+            ControlResponse::GetSessionTimeline(reply(25)),
+        ];
+        let previous = ControlResponse::GetRemoteSessions(GetRemoteSessionsResponse {
             request_id: 1,
             result_json: Vec::new(),
         })

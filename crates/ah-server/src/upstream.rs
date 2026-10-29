@@ -1,13 +1,15 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The daemon's upstream broker (Federated-Remote-Daemon M1 and M2): the
+//! The daemon's upstream broker (Federated-Remote-Daemon M1–M3): the
 //! connection pool together with what rides it — the coarse lifecycle sync
-//! that keeps the index of remote sessions, and the on-demand elevated
-//! streams of individual sessions. The control socket serves all three from
-//! one [`UpstreamBroker`]; M3's session routing resolves remote sessions
-//! through [`UpstreamBroker::index`] and proxies over
-//! [`UpstreamBroker::pool`].
+//! that keeps the index of remote sessions, the on-demand elevated streams of
+//! individual sessions, and M3's session routing table, which resolves a
+//! session through this daemon's own store and [`UpstreamBroker::index`] and
+//! proxies remote operations over [`UpstreamBroker::pool`]. The control
+//! socket serves all of them from one [`UpstreamBroker`].
+
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +17,7 @@ use crate::adaptive_stream::{AdaptiveStreamConfig, AdaptiveStreamManager, Elevat
 use crate::lifecycle_sync::{LifecycleSync, LifecycleSyncConfig};
 use crate::server_pool::ServerConnectionPool;
 use crate::session_index::{RemoteSessionEntry, RemoteSessionIndex, ServerSyncStatus};
+use crate::session_router::{LocalSessionLookup, SessionRouterConfig, SessionRoutingTable};
 
 /// The daemon's index of remote sessions as the control socket's
 /// `GetRemoteSessions` reports it.
@@ -27,13 +30,14 @@ pub struct RemoteSessionsSnapshot {
     pub elevations: Vec<ElevationStatus>,
 }
 
-/// The pool, the lifecycle sync and the elevation manager. Cheap to clone;
-/// clones share everything.
+/// The pool, the lifecycle sync, the elevation manager and the session
+/// routing table. Cheap to clone; clones share everything.
 #[derive(Clone)]
 pub struct UpstreamBroker {
     pool: ServerConnectionPool,
     sync: LifecycleSync,
     streams: AdaptiveStreamManager,
+    router: SessionRoutingTable,
 }
 
 impl UpstreamBroker {
@@ -55,12 +59,39 @@ impl UpstreamBroker {
     ) -> Self {
         let index = RemoteSessionIndex::new();
         let sync = LifecycleSync::start(&pool, index.clone(), sync);
-        let streams = AdaptiveStreamManager::new(pool.downgrade(), index, streams);
+        let streams = AdaptiveStreamManager::new(pool.downgrade(), index.clone(), streams);
+        let router = SessionRoutingTable::new(
+            pool.downgrade(),
+            index,
+            None,
+            SessionRouterConfig::default(),
+        );
         Self {
             pool,
             sync,
             streams,
+            router,
         }
+    }
+
+    /// This broker with its routing table answering local sessions from
+    /// `local` (the daemon's own session store); without it nothing is local.
+    pub fn with_local_sessions(mut self, local: Arc<dyn LocalSessionLookup>) -> Self {
+        self.router = self.router.with_local_sessions(Some(local));
+        self
+    }
+
+    /// This broker with the routing table's timeouts replaced.
+    pub fn with_router_config(mut self, config: SessionRouterConfig) -> Self {
+        self.router =
+            SessionRoutingTable::new(self.pool.downgrade(), self.index().clone(), None, config)
+                .with_local_sessions(self.router.local_sessions());
+        self
+    }
+
+    /// The session routing table (Federated-Remote-Daemon M3).
+    pub fn router(&self) -> &SessionRoutingTable {
+        &self.router
     }
 
     pub fn pool(&self) -> &ServerConnectionPool {

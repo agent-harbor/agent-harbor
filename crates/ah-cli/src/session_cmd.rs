@@ -1071,7 +1071,7 @@ pub async fn handle_session_command(
                 let merged = crate::config::load_config(repo_path, cli_config, None)?;
                 args.common.model = configured_session_model(agent, &merged.resolved_json);
             }
-            crate::agent_launchers::AgentLaunch {
+            let launch = crate::agent_launchers::AgentLaunch {
                 agent,
                 prompt: args.prompt,
                 prompt_file: args.prompt_file,
@@ -1082,9 +1082,12 @@ pub async fn handle_session_command(
                 // `--no-record` goes after `new` and not between `session` and
                 // `new`.
                 subcommand_words: 2,
-            }
-            .run(json)
-            .await
+            };
+            // Boxed, like `ah agent start`'s launch: inline, the launch future
+            // set the debug-build frame of this dispatch within reach of the
+            // 16 MiB entrypoint stack (`ah_core::async_entrypoint`), and the
+            // detached `ah session new` child overflowed it.
+            Box::pin(launch.run(json)).await
         }
         SessionCommands::List(args) => {
             let filters = session_list_filters(&args);
@@ -1204,20 +1207,36 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Prompt(args) => {
-            let target = args.rest.client_or_observe_local_daemon(config).await?;
             let prompt = read_prompt(args.message_text(), args.message_file.as_ref())?;
             let from = prompt_from_args(args.as_kind.as_deref(), args.on_behalf_of.as_deref());
-            let response = target
-                .rest_client()
-                .prompt_session(
-                    &args.session_id,
-                    &SessionPromptRequest {
-                        prompt,
-                        from,
-                        operation_id: args.operation_id,
-                    },
-                )
-                .await?;
+            let request = SessionPromptRequest {
+                prompt,
+                from,
+                operation_id: args.operation_id,
+            };
+            // Federated-Remote-Daemon M3: a session on a connected server is
+            // prompted through the local daemon's pooled connection.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Prompt(request.clone()),
+            ))
+            .await?;
+            let response: SessionPromptResponse = match brokered {
+                crate::session_broker::Brokered::Remote { server, body } => {
+                    crate::session_broker::decode_body(&server, body)?
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => {
+                    let usual = async {
+                        let target = args.rest.client_or_observe_local_daemon(config).await?;
+                        anyhow::Ok(
+                            target.rest_client().prompt_session(&args.session_id, &request).await?,
+                        )
+                    };
+                    crate::session_broker::with_unknown_note(Box::pin(usual).await, unknown)?
+                }
+            };
             if json {
                 print_json(&response)?;
             } else if response.accepted {
@@ -1245,7 +1264,30 @@ pub async fn handle_session_command(
         }
         SessionCommands::Share(args) => handle_session_share(config, json, args).await,
         SessionCommands::Pause(args) => post_session_control(config, json, args, "pause").await,
-        SessionCommands::Stop(args) => post_session_control(config, json, args, "stop").await,
+        SessionCommands::Stop(args) => {
+            // Federated-Remote-Daemon M3: a session on a connected server is
+            // stopped through the local daemon's pooled connection.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Stop {
+                    reason: args.reason.clone(),
+                },
+            ))
+            .await?;
+            match brokered {
+                crate::session_broker::Brokered::Remote { body, .. } => {
+                    print_session_control(json, "stop", &args.session_id, body)
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => {
+                    crate::session_broker::with_unknown_note(
+                        Box::pin(post_session_control(config, json, args, "stop")).await,
+                        unknown,
+                    )
+                }
+            }
+        }
         SessionCommands::Cancel(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response =
@@ -1391,15 +1433,55 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Diff(args) => {
+            // Federated-Remote-Daemon M3: a session on a connected server is
+            // diffed through the local daemon's pooled connection.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Diff {
+                    path: args.path.clone(),
+                    query: session_file_diff_query(&args),
+                },
+            ))
+            .await?;
+            let unknown = match brokered {
+                crate::session_broker::Brokered::Remote { server, body } => {
+                    return if args.path.is_some() {
+                        let response: SessionFileDiffResponse =
+                            crate::session_broker::decode_body(&server, body)?;
+                        if json {
+                            print_json(&response)
+                        } else {
+                            write_stdout(response.diff)
+                        }
+                    } else {
+                        let response: SessionDiffResponse =
+                            crate::session_broker::decode_body(&server, body)?;
+                        if json {
+                            print_json(&response)
+                        } else {
+                            write_stdout(response.diff)
+                        }
+                    };
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => unknown,
+            };
             if args.path.is_some() {
-                let response = fetch_session_file_diff(config, &args).await?;
+                let response = crate::session_broker::with_unknown_note(
+                    Box::pin(fetch_session_file_diff(config, &args)).await,
+                    unknown,
+                )?;
                 if json {
                     print_json(&response)
                 } else {
                     write_stdout(response.diff)
                 }
             } else {
-                let response = fetch_session_diff(config, &args).await?;
+                let response = crate::session_broker::with_unknown_note(
+                    Box::pin(fetch_session_diff(config, &args)).await,
+                    unknown,
+                )?;
                 if json {
                     print_json(&response)
                 } else {
@@ -1408,8 +1490,28 @@ pub async fn handle_session_command(
             }
         }
         SessionCommands::Timeline(args) => {
-            let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let response = target.rest_client().get_session_timeline(&args.session_id).await?;
+            // Federated-Remote-Daemon M3: brokered like `diff`.
+            let brokered = Box::pin(crate::session_broker::broker_session_operation(
+                config,
+                &args.rest,
+                &args.session_id,
+                ah_server::session_router::SessionOperation::Timeline,
+            ))
+            .await?;
+            let response: SessionTimelineResponse = match brokered {
+                crate::session_broker::Brokered::Remote { server, body } => {
+                    crate::session_broker::decode_body(&server, body)?
+                }
+                crate::session_broker::Brokered::UsualPath { unknown } => {
+                    let usual = async {
+                        let target = args.rest.client_or_observe_local_daemon(config).await?;
+                        anyhow::Ok(
+                            target.rest_client().get_session_timeline(&args.session_id).await?,
+                        )
+                    };
+                    crate::session_broker::with_unknown_note(Box::pin(usual).await, unknown)?
+                }
+            };
             if json {
                 print_json(&response)
             } else {
@@ -2801,6 +2903,44 @@ fn describe_share_error(err: &ah_rest_client::RestClientError) -> anyhow::Error 
 /// `ah daemon`'s control socket; otherwise a direct session-socket UDS is used
 /// (explicit `--session-socket` or discovered under `ah-sess/<short-id>/`).
 async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<()> {
+    // Federated-Remote-Daemon M3: local-first as before — an explicit
+    // transport or a session socket on this machine is used with no network
+    // call. Otherwise the local daemon is asked where the session runs; a
+    // session on a connected server is viewed through the daemon's elevated
+    // stream of it (one more stream on its pooled connection).
+    if args.session_socket.is_none()
+        && !args.remote_via_daemon
+        && discover_session_socket(&args.session_id, args.id.as_deref()).is_err()
+    {
+        let brokered = Box::pin(crate::session_broker::broker_session_operation(
+            config,
+            &args.rest,
+            &args.session_id,
+            ah_server::session_router::SessionOperation::Get,
+        ))
+        .await?;
+        match brokered {
+            crate::session_broker::Brokered::Remote { server, .. } => {
+                return Box::pin(crate::session_broker::view_remote_session(
+                    &args.session_id,
+                    &server,
+                ))
+                .await;
+            }
+            crate::session_broker::Brokered::UsualPath { unknown } => {
+                return crate::session_broker::with_unknown_note(
+                    Box::pin(handle_session_view_usual(config, args)).await,
+                    unknown,
+                );
+            }
+        }
+    }
+    Box::pin(handle_session_view_usual(config, args)).await
+}
+
+/// `ah session view` over a session socket, the daemon tunnel, or the REST
+/// target's terminal WebSocket (the pre-M3 path, unchanged).
+async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Result<()> {
     use std::sync::Arc;
 
     let target = args.rest.client_or_observe_local_daemon(config).await?;
@@ -3891,10 +4031,22 @@ async fn post_session_control(
     } else {
         target.post_empty(&path).await?
     };
+    print_session_control(json, operation, &args.session_id, response)
+}
+
+/// Print a session control command's outcome: the server's answer under
+/// `--json`, `<operation> <id>` otherwise. One function for the local and the
+/// daemon-brokered path, so both print the same.
+fn print_session_control(
+    json: bool,
+    operation: &str,
+    session_id: &str,
+    response: serde_json::Value,
+) -> Result<()> {
     if json {
         print_json_value(response)
     } else {
-        write_stdout_line(format!("{operation} {}", args.session_id))
+        write_stdout_line(format!("{operation} {session_id}"))
     }
 }
 

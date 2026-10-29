@@ -792,7 +792,17 @@ h2 = "0.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper-util = { version = "0.1", features = ["client"] }
+# `client` for the hyper client tests; the server features serve the
+# recording proxy of the Federated-Remote-Daemon M3 brokering tests one
+# accepted connection at a time (crates/ah-server/tests/common/recording_proxy.rs).
+hyper-util = { version = "0.1", features = [
+  "client",
+  "server-auto",
+  "tokio",
+  "service",
+  "http1",
+  "http2",
+] }
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
 ] }

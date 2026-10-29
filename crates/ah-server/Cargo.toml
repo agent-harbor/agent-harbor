@@ -83,6 +83,9 @@ hyper-util = { version = "0.1", features = [
 ] }
 quinn = { workspace = true }
 rcgen = { workspace = true }
+# Federated-Remote-Daemon M3 routing tests: the recording proxy in
+# tests/common/recording_proxy.rs forwards each request to the real server.
+reqwest = { workspace = true }
 rustls = { workspace = true, features = ["std", "tls12", "aws-lc-rs"] }
 serde_json = { workspace = true }
 serial_test = "3"

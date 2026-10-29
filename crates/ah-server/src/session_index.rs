@@ -283,6 +283,24 @@ impl RemoteSessionIndex {
         }
     }
 
+    /// Add a session that Federated-Remote-Daemon M3's routing table found on
+    /// `entry.server` by asking it directly, before the lifecycle feed listed
+    /// it. An entry the index already holds is kept as it is: the feed is the
+    /// authority on a session's state, and the lookup only fills a gap.
+    /// Returns whether the entry was added.
+    pub(crate) fn insert_discovered(&self, entry: RemoteSessionEntry) -> bool {
+        let key = (entry.server.clone(), entry.session_id.clone());
+        {
+            let mut state = self.write();
+            if state.entries.contains_key(&key) {
+                return false;
+            }
+            state.entries.insert(key, entry.clone());
+        }
+        let _ = self.inner.changes.send(IndexChange::Upserted { entry, kind: None });
+        true
+    }
+
     /// Drop `server` and its sessions (it left the catalog).
     pub(crate) fn drop_server(&self, server: &str) {
         {
@@ -435,5 +453,36 @@ mod tests {
         assert_eq!(index.server_of("c"), None);
         assert_eq!(index.sync_status_of("lab"), None);
         assert_eq!(index.len(), 2);
+    }
+
+    #[test]
+    fn a_discovered_session_fills_a_gap_but_never_overrides_the_feed() {
+        let index = RemoteSessionIndex::new();
+        let mut changes = index.subscribe();
+        assert!(index.insert_discovered(entry("hub", "s-1", SessionStatus::Running)));
+        assert_eq!(index.server_of("s-1").as_deref(), Some("hub"));
+        index.apply(
+            "hub",
+            &event(
+                SessionLifecycleKind::SessionCompleted,
+                "s-1",
+                SessionStatus::Completed,
+            ),
+        );
+        // A later lookup that saw the older state does not roll it back.
+        assert!(!index.insert_discovered(entry("hub", "s-1", SessionStatus::Running)));
+        assert_eq!(
+            index.get("s-1").map(|e| e.status),
+            Some(SessionStatus::Completed)
+        );
+        let mut seen = Vec::new();
+        while let Ok(change) = changes.try_recv() {
+            seen.push(change);
+        }
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(matches!(
+            &seen[0],
+            IndexChange::Upserted { kind: None, entry } if entry.session_id == "s-1"
+        ));
     }
 }

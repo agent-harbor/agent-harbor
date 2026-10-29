@@ -175,14 +175,8 @@ impl ServersArgs {
 /// spawns one: a status query must not bring up the thing it reports on.
 async fn running_daemon_server_connections()
 -> Result<Option<Vec<ah_server::server_pool::ServerConnectionStatus>>> {
-    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
-    let control_sock = match crate::daemon::read_pid_file_opt(&pid_file_path) {
-        Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid.control_sock,
-        _ => return Ok(None),
-    };
-    let mut stream: ah_ipc::BoxedIpcStream = match ah_ipc::connect(&control_sock).await {
-        Ok(stream) => Box::new(stream),
-        Err(_) => return Ok(None),
+    let Some(mut stream) = crate::session_broker::running_daemon_control_stream().await else {
+        return Ok(None);
     };
     let rows = ah_server::rpc::client::server_connections_on_stream(&mut stream)
         .await

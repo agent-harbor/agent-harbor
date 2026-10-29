@@ -1371,6 +1371,12 @@ Transport selection:
   follower protocol verbatim. This is the route to a session launched directly
   from a terminal, whose recorder serves no session socket.
 
+- **Through the local daemon (remote sessions).** With no explicit target and
+  no session socket on this machine, a running daemon is asked where the
+  session runs; a session on a connected server is viewed read-only through
+  the daemon's elevated stream of it (its PTY frames; typed keys are dropped).
+  See [Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering).
+
 If no transport reaches the session, `ah session view` exits with an error that
 names each route it tried, before opening the viewer.
 
@@ -1452,6 +1458,14 @@ ah session diff <SESSION_ID> [PATH] [--snapshot <SNAPSHOT_ID>] [--context <N>] [
 
 These commands use snapshot-backed REST file and diff endpoints. The CLI prints
 server unified diffs; split and HTML renderers remain planned UI work.
+
+**Brokering.** With no `--server`, `--remote-server` or `--api-base-url` (and no
+configured `remote-server`), `ah session diff`, `stop`, `prompt` and `timeline`
+first ask a running local daemon where the session runs; a session on a
+connected server is served over the daemon's pooled connection to it and printed
+exactly as a local one, a session on an offline server fails with that server's
+connection state, and everything else takes the path described here
+([Remote-Mode.md §3.5](../Remote-Mode.md#35-transparent-cli-brokering)).
 
 For local Git fallback inspection, each session records its working-tree baseline
 at launch and freezes its endpoint before terminal status publication. Repositories

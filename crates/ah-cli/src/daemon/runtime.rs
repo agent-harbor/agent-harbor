@@ -1136,6 +1136,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // Detached: the task ends with the runtime when the daemon exits.
         let _sender = crate::breakage_reports_cmd::spawn_daemon_sender(Arc::clone(service));
     }
+    // Federated-Remote-Daemon M3: the session routing table calls a session
+    // local when the store behind this daemon's REST API holds it — the store
+    // the CLI's local path reads. `None` without a REST server.
+    let mut local_session_store: Option<Arc<dyn ah_rest_server::models::SessionStore>> = None;
     startup.step("binding the REST listener and building the REST stack");
     let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
@@ -2314,6 +2318,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // Self-Hosted-Fleet M20: the daemon serves its sessions to every
         // connected server from this same state (`direct_upstream`).
         direct_upstream_state = Some(state.clone());
+        local_session_store = Some(Arc::clone(&state.session_store));
         startup.step("constructing the REST server");
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
@@ -2500,7 +2505,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // into the index of remote sessions, and elevate a remote session to its
     // full event and PTY streams while a local surface subscribes to it. Both
     // ride the pool's one connection per server.
-    let upstream = ah_server::upstream::UpstreamBroker::start(server_pool.clone());
+    let mut upstream = ah_server::upstream::UpstreamBroker::start(server_pool.clone());
+    // Federated-Remote-Daemon M3: route session commands — local when this
+    // daemon's REST store holds the session, else to its connected server.
+    if let Some(store) = local_session_store {
+        upstream = upstream.with_local_sessions(Arc::new(
+            ah_server::session_router::StoreSessionLookup(store),
+        ));
+    }
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();

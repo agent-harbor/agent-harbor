@@ -1,7 +1,7 @@
 ---
 title: Remote Mode Architecture
 status: Implemented
-last_updated: 2026-09-23
+last_updated: 2026-10-28
 ---
 
 # Remote Mode Architecture
@@ -147,6 +147,14 @@ All session inspection and control commands (`ah session list`, `ah session view
    - If `<id>` belongs to a remote server (`Server A`), the daemon transparently proxies the command over its persistent connection to `Server A`.
 3. **Zero Locality Friction**: The user does not need to know which server or machine is running a session. Running `ah session attach session-xyz` or `ah session stop session-xyz` works immediately from any terminal on the workstation.
 
+**As implemented (Federated-Remote-Daemon M3).**
+
+- **Routing table (daemon).** `ah_server::session_router::SessionRoutingTable`, held by the `UpstreamBroker`, maps a session id to `Locality::Local` or `Locality::Remote(<server>)`, in this order: a session the daemon's own session store holds (the store behind its loopback REST API, which the CLI's local path reads) is local; otherwise the M2 index of remote sessions (`RemoteSessionIndex::server_of`) names its server; a session the index does not list yet is asked for on every online server (`GET /api/v1/sessions/{id}`, in parallel, 5 s per server) before the call fails, and a hit is added to the index. Local first means a session that both this daemon and a server know is handled here.
+- **Proxying.** A remote operation goes through the session's server's pooled client (`ServerConnectionPool::client`, taken per operation): one more HTTP/2 stream on the daemon's one connection to it, 60 s at most. A server that is not online is never dialled for it; the answer is its `GetServerConnections` row. The routing table does not run local operations: it answers `local` and the caller keeps its local path, so local sessions behave exactly as before.
+- **Control socket.** Five requests appended after M2's (`GetSession`, `StopSession`, `SendSessionPrompt` — `SendPrompt` remains the task manager's follow-up prompt —, `GetSessionDiff` with an optional file path and `SessionFileDiffQuery`, `GetSessionTimeline`), each with an optional server name, all answered with a JSON `Result<SessionRouteReply, String>`: `local`; `remote` with the server's JSON answer; `remote_failed` with its HTTP status and problem detail; `server_offline` with the status row; `not_found` with the servers asked and those that could not be (offline ones, with their state). `Err` is a daemon without a pool or a malformed session id. Replies never carry a credential.
+- **CLI.** `ah session view`, `stop`, `prompt`, `diff` and `timeline` with no explicit target first ask a running daemon. A remote session's answer is printed exactly as the local one is (same text, same `--json` document, same exit status). `view` stays local-first (an explicit `--session-socket` / `--remote-via-daemon`, or a session socket on this machine, is used with no daemon call); a remote session is viewed read-only through the daemon's M2 elevation of it (`SubscribeSessionEvents`, rendering its PTY frames; typed keys are dropped and the log says so; the Share popup points at `ah session share --server`), and leaving the viewer releases the elevation. A session on an offline server fails with that server's state, last error and next retry. A session nobody knows takes the local path, whose error then names the servers that were asked.
+- **Fallback.** The pre-M3 behaviour is kept, unchanged, when the command names a target (`--server`, `--remote-server`, `--api-base-url` or their environment variables, or a configured `remote-server`), when no daemon is running (brokering never starts one; the local path decides that as before), and when the running daemon cannot broker (no pool, or a daemon that predates these requests, which closes the connection on a request it cannot decode). Brokering takes full session ids; prefix expansion still lists the local target's sessions.
+
 ### 3.6 Federated Search Across Upstream Servers & Enrolled Executors
 
 The search function across all UI surfaces (the TUI filter bar search input, WebUI search bar, `ah tasks --search <query>`, `ah search --sessions <query>`, and `ah session search <query>`) is federated across a two-tier topology:
@@ -281,16 +289,16 @@ Implementation tracking and verification criteria for Remote Mode live in:
 - [`milestones/2026-09-24-Remote-Mode.milestones.org`](../milestones/2026-09-24-Remote-Mode.milestones.org) (Core CLI flags & tray rollup)
 - [`milestones/2026-09-25-Federated-Remote-Daemon.milestones.org`](../milestones/2026-09-25-Federated-Remote-Daemon.milestones.org) (Persistent connection pool, adaptive throttling, federated dashboard, CLI brokering, federated search)
 
-| Feature / Component                             | Status | Description                                                                                                              |
-| :---------------------------------------------- | :----: | :----------------------------------------------------------------------------------------------------------------------- |
-| **Direct API Base URL Flag (`--api-base-url`)** |   🚧   | Implement canonical `--api-base-url` (bypass local daemon; env: `AH_API_BASE_URL`).                                      |
-| **`[servers]` Configuration**                   |   ☐    | Add multi-server TOML schema (`[servers.<name>]`) to `config.toml`, deprecating scalar `remote-server`.                  |
-| **Persistent Upstream Connection Pool**         |   🚧   | Done (FRD M1, M2): 1 persistent connection per server, probes, jittered backoff reconnect, status RPC, diff recovery.    |
-| **Adaptive Event Streaming**                    |   ✅   | Done (FRD M2): lifecycle feed with resume cursor, daemon session index, on-demand elevation and downgrade over the pool. |
-| **Federated TUI Dashboard**                     |   ☐    | Multi-dashboard support; unified task card list with origin badges; multiplexer-aware local vs remote attach.            |
-| **Transparent CLI Brokering**                   |   ☐    | Route `ah session view/attach/stop/prompt` through local daemon to correct remote server via session routing table.      |
-| **Federated Search**                            |   ☐    | Parallel search broadcast across connected upstream servers and local database with merged results.                      |
-| **Multi-Server Tray Aggregator**                |   ☐    | Update `TokenRateAggregator` in `tray_metrics.rs` to subscribe to $N$ connected servers and merge activity snapshots.    |
+| Feature / Component                             | Status | Description                                                                                                                      |
+| :---------------------------------------------- | :----: | :------------------------------------------------------------------------------------------------------------------------------- |
+| **Direct API Base URL Flag (`--api-base-url`)** |   🚧   | Implement canonical `--api-base-url` (bypass local daemon; env: `AH_API_BASE_URL`).                                              |
+| **`[servers]` Configuration**                   |   ☐    | Add multi-server TOML schema (`[servers.<name>]`) to `config.toml`, deprecating scalar `remote-server`.                          |
+| **Persistent Upstream Connection Pool**         |   🚧   | Done (FRD M1, M2): 1 persistent connection per server, probes, jittered backoff reconnect, status RPC, diff recovery.            |
+| **Adaptive Event Streaming**                    |   ✅   | Done (FRD M2): lifecycle feed with resume cursor, daemon session index, on-demand elevation and downgrade over the pool.         |
+| **Federated TUI Dashboard**                     |   ☐    | Multi-dashboard support; unified task card list with origin badges; multiplexer-aware local vs remote attach.                    |
+| **Transparent CLI Brokering**                   |   🚧   | Done (FRD M3): `ah session view/stop/prompt/diff/timeline` routed through the daemon's session routing table; `attach` in M5/M7. |
+| **Federated Search**                            |   ☐    | Parallel search broadcast across connected upstream servers and local database with merged results.                              |
+| **Multi-Server Tray Aggregator**                |   ☐    | Update `TokenRateAggregator` in `tray_metrics.rs` to subscribe to $N$ connected servers and merge activity snapshots.            |
 
 ---
 
