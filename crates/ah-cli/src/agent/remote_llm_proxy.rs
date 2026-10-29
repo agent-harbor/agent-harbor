@@ -2571,20 +2571,25 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn agy_on_macos_requires_the_system_trust_of_the_proxy_ca() {
-        use crate::health::proxy_trust::system_trust::{SystemTrust, TrustState};
+        use crate::health::proxy_trust::system_trust::{
+            SessionSignals, SystemTrust, TrustCallError, TrustState,
+        };
 
         struct Fixed(Result<TrustState, String>, std::sync::Mutex<usize>);
         impl SystemTrust for Fixed {
             fn state(&self, _der: &[u8]) -> Result<TrustState, String> {
                 self.0.clone()
             }
-            fn trust(&self, _pem: &str, _sha: &str) -> Result<(), String> {
+            fn trust(&self, _pem: &str, _sha: &str) -> Result<(), TrustCallError> {
                 *self.1.lock().expect("lock") += 1;
                 Ok(())
             }
-            fn untrust(&self, _pem: &str, _sha: &str) -> Result<(), String> {
+            fn untrust(&self, _pem: &str, _sha: &str) -> Result<(), TrustCallError> {
                 *self.1.lock().expect("lock") += 1;
                 Ok(())
+            }
+            fn session(&self) -> SessionSignals {
+                SessionSignals::default()
             }
         }
         let names: Vec<llm_api_proxy::remote::ca::PublicName> =

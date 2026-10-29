@@ -90,6 +90,11 @@ pub fn production_context(
     interaction: KeystoreInteraction,
     serve_remote_dir: Option<PathBuf>,
 ) -> anyhow::Result<ProxyTrustContext> {
+    // The CLI tests' fakes; a release build has no such seam.
+    #[cfg(debug_assertions)]
+    if let Some(ctx) = super::test_seam::context_from_env(serve_remote_dir.clone())? {
+        return Ok(ctx);
+    }
     let proxy_bin: Vec<PathBuf> = crate::agent_launchers::find_llm_api_proxy_bin()
         .into_iter()
         .map(PathBuf::from)
@@ -204,6 +209,12 @@ fn emit(
         }
     } else {
         conversation.say(super::format_human(&report.checks).trim_end());
+        // A trust change that failed for a known cause (decision Q102) is
+        // repeated last, where an operator reading the end of the output, or
+        // a rollout's log tail, sees it.
+        for explanation in report.failure_explanations() {
+            conversation.say(&format!("\nProxy trust not established: {explanation}"));
+        }
     }
     Ok(())
 }

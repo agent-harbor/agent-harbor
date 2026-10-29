@@ -235,9 +235,18 @@ and only then changes it:
    only when it reads the credential itself and it holds the key
    ([§ A headless Linux proxy host](#a-headless-linux-proxy-host));
 3. on macOS, trusts each current CA and removes the trust of the stale ones
-   Agent Harbor added. These changes need administrator rights, obtained
-   through the macOS authorization prompt in a graphical session and through
-   `sudo` on a terminal without one.
+   Agent Harbor added. These changes need administrator rights and an
+   interactive authorization that macOS shows on the Mac's own screen, even
+   for root. The repair obtains administrator rights through the macOS
+   authorization prompt in a graphical session that is not an SSH session,
+   and through `sudo` otherwise (🚧 this mechanism is being replaced; see
+   [§ A session that cannot answer the authorization prompt](#a-session-that-cannot-answer-the-authorization-prompt)).
+   A session that cannot answer the authorization gets no change and a
+   message naming the Mac's screen and Screen Sharing.
+
+A run that leaves a check failing, or in which a change failed or was
+declined, exits `1`: a repair that did not repair never reports success to
+a script or a rollout.
 
 It never trusts a CA that lacks the name constraints or whose fingerprint
 differs from the server's report, and it never turns off certificate
@@ -317,6 +326,139 @@ verification.
   trust of the verified remote CA (admin, then user trust domain) after the
   CA is verified and before the agent starts, and fails naming
   `ah health fix-proxy-trust` unless it is trusted for SSL.
+
+### A session that cannot answer the authorization prompt
+
+_Decision Q102 (2026-10-29)._ 🚧 Implemented, unverified on a Mac. The
+mechanism that obtains administrator rights is being replaced (see "The
+mechanism" below).
+
+Fleet hosts are usually reached over SSH. An operator once ran
+`ah health fix-proxy-trust` on a fleet Mac from a terminal attached over
+SSH, with nobody at the Mac's screen. Neither CA became trusted, yet the
+operator saw exit status `0` beside a `Proxy trust: WARNING` summary.
+
+**macOS requires an interactive authorization.** Since macOS 11 a change
+of the admin trust settings (`SecTrustSettingsSetTrustSettings`, which
+`security add-trusted-cert -d` and `remove-trusted-cert -d` call) needs an
+interactive authorization even when it runs as root. Where it cannot be
+shown, the call fails with "The authorization was denied since no user
+interaction was possible" (`errAuthorizationInteractionNotAllowed`,
+`-60007`). See
+[Apple Developer Forums 686068](https://developer.apple.com/forums/thread/686068)
+and [671582](https://developer.apple.com/forums/thread/671582). `sudo`
+over SSH with nobody at the Mac's screen therefore cannot make the change.
+The repair names no non-interactive alternative. The workarounds reported
+elsewhere are a configuration profile pushed by MDM, which this spec does
+not cover, and loosening the `com.apple.trust-settings.admin`
+authorization right, which weakens the host and is reported not to work on
+recent releases.
+
+**The mechanism (🚧 being replaced).** The repair keeps its earlier
+selection: in a graphical (Aqua) session that is not an SSH session it runs
+`security` as root through the macOS authorization prompt (`osascript`,
+`do shell script … with administrator privileges`). Otherwise it runs
+`security` through `sudo`, which asks for the password on the terminal.
+Fleet evidence shows that the `osascript` path is not a working path. On
+one fleet Mac it failed on every attempt with the operator at the Mac's
+screen:
+`execution error: SecTrustSettingsSetTrustSettings: The authorization was
+denied since no user interaction was possible. (1)`, the `-60007` failure.
+The root context of `do shell script` evidently cannot present the second
+authorization that macOS requires for the admin trust settings. On another
+Mac the same path succeeded. On the failing Mac, `sudo security
+add-trusted-cert -d -r trustRoot -p ssl -k
+/Library/Keychains/System.keychain` from a terminal in the graphical
+session at the screen (iTerm2) did trust the CAs. The replacement will
+authorize interactively in the user's graphical session, running
+`security` from the user's own terminal so that macOS shows its own
+trust-settings dialog.
+
+**What the repair reads before a trust change.** These are signals, not
+proof, and one that cannot be read never blocks a change. A probe that runs
+a command (`launchctl`, `tmux`) gets three seconds and is otherwise killed
+and treated as unread. The `tmux` client reaches only the server `$TMUX`
+names:
+
+| Signal                                             | Source                                                                                                                                                                                                                             |
+| -------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The process is in a graphical (Aqua) login session | `launchctl managername` answers `Aqua` (`man launchctl`)                                                                                                                                                                           |
+| The user at the Mac's screen                       | the owner of `/dev/console`, which `SCDynamicStoreCopyConsoleUser` also reports ([docs](https://developer.apple.com/documentation/systemconfiguration/1517123-scdynamicstorecopyconsoleuser)); `root` while the login window shows |
+| The user the command acts for                      | the real uid, or `SUDO_UID` under `sudo`                                                                                                                                                                                           |
+| An SSH terminal                                    | `SSH_CONNECTION`, `SSH_CLIENT` or `SSH_TTY`                                                                                                                                                                                        |
+| A tmux session last attached over SSH              | `tmux show-environment SSH_CONNECTION` (tmux's `update-environment`)                                                                                                                                                               |
+
+- **Refused up front:** when the process is outside every graphical login
+  session, the login window is on the screen, or another user is at it.
+  Then no trust change is asked about or attempted, and the remote CA is
+  not fetched. Each change is `failed` with `reason: needs-console-user`.
+  The message is printed before the changes and again as the last line.
+  It says that the trust settings change only after an administrator
+  authorization is approved on the Mac's own screen, and gives the reason.
+  It says to run `ah health fix-proxy-trust` again from a terminal on the
+  Mac itself, at its screen or over Screen Sharing, as this user. It also
+  says that `sudo` over SSH while nobody is at the screen does not help.
+- **Attempted, with a notice:** when the session looks remote (an SSH
+  terminal or a tmux session attached over SSH) but stays in this user's
+  graphical session while this user is at the screen. Someone may be
+  there. Before the first change the notice says that the authorization
+  appears on the Mac's own screen and that the changes fail if nobody can
+  answer it.
+- **After a failed change** the error code of the call decides the cause.
+  The session only chooses the wording. The code is the one at the end of
+  `osascript`'s error. When `security`'s message carries no code (the
+  `(1)` that ends the fleet report is the shell's exit status), the message
+  decides:
+
+| Code                                                                                                                         | Cause                                    | `reason`                                                                                |
+| ---------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------- |
+| `-60007` `errAuthorizationInteractionNotAllowed`, `-25308` `errSecInteractionNotAllowed`, "no user interaction was possible" | the authorization could not be presented | `interaction-not-possible` (see below)                                                  |
+| `-60006` `errAuthorizationCanceled`, `-128` AppleScript `userCanceledErr`                                                    | cancelled                                | `authorization-canceled` (and when the session looks remote, where the prompt appeared) |
+| `-60005` `errAuthorizationDenied`, `-25293` `errSecAuthFailed`                                                               | not an administrator                     | `authorization-denied`                                                                  |
+| other                                                                                                                        | `security`'s own output                  | none                                                                                    |
+
+`interaction-not-possible` does not say that nobody was at the screen,
+because the fleet Mac above produced it with the operator there. The
+message says that the privileged `security` call could not present the
+macOS trust-settings authorization, and that nothing was changed. When
+the session is in the graphical session of the user at the screen, with
+no SSH or tmux-over-SSH signal, the message also says that an absent user
+is not the cause, since the mechanism could not show the authorization
+from there. It then says to run `ah health fix-proxy-trust` from a
+terminal on the Mac itself. Otherwise it says that the failure happens
+when nobody is at the screen, giving the session's reason when there is
+one, and that it has also been seen with the user at the screen. It then
+says to run the command from a terminal on the Mac itself, at its screen
+or over Screen Sharing.
+
+**Exit status.** A run exits `1` when a check still fails, and also when a
+change failed or was declined, even if the checks read afterwards pass.
+`Proxy trust: WARNING` and exit `1` always go together. The scheme needs
+no new exit code: the JSON `reason` tells a Mac that needs someone at its
+screen, or whose authorization could not be presented, from one that
+failed otherwise.
+
+Which code path produced the reported exit `0` is not established. The
+command's code derives the exit status and the summary from the same
+checks, at the release pin and now. `std::process::exit` carries that
+status out of every branch, `--json` and `--yes` included. The macOS
+app's `ah-launcher` `exec`s `ah`, so it passes the status through. One
+path does report success over a failed step: the Homebrew cask's
+`postflight` runs `fix-proxy-trust --yes` with `must_succeed: false`, so
+`brew install` or `brew upgrade` exits `0` after printing the summary. That
+is by design ([§ Installation hooks](#installation-hooks)), and it is not
+known to be what the operator ran. The fix is that every outcome
+described here exits `1`, together with tests of the exit status through
+the real binary.
+
+**Tests.** The session assessment, the diagnosis and the exit status are
+pure functions, tested on every host. The repair is tested against a fake
+trust store and a scripted session. The real `ah` is tested through a
+debug-build-only seam, `AH_TEST_PROXY_TRUST_FAKE_MACOS`, which names a
+script of the session and of the trust call's error. It replaces the
+host's context with a macOS-shaped one made of an in-memory key store and
+scripted trust settings. A release build does not contain the seam. The
+probe of a real Mac's session runs only on macOS.
 
 ### A headless Linux proxy host
 

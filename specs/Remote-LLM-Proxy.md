@@ -417,6 +417,7 @@ in the file named.
 | Q99  | A Claude setup-token account is presented to the device's Claude Code as a placeholder `CLAUDE_CODE_OAUTH_TOKEN` (subscription mode)      | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
 | Q100 | grok's session reports (`cli-chat-proxy`) and `api.x.ai/v1/tokenize-text` carry the held login; a refusal names its request               | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
 | Q101 | Codex's session-scoped directory carries the user's hook trust, re-keyed with hashes unchanged, as `-c` state (no hooks review)           | [Placeholder logins § Decisions](Remote-LLM-Proxy-Placeholder-Logins.md#decisions)               |
+| Q102 | A macOS trust change nobody can approve the prompt for is refused up front, naming the Mac's screen; a failed change exits `1`            | [Trust](Remote-LLM-Proxy-Trust.md#a-session-that-cannot-answer-the-authorization-prompt)         |
 
 ## Open Questions
 

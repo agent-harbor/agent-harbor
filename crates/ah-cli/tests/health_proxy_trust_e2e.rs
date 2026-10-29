@@ -62,6 +62,17 @@ impl Device {
     }
 
     fn run(&self, log: &mut FailureLog, label: &str, args: &[&str]) -> Output {
+        self.run_with(log, label, args, &[])
+    }
+
+    /// [`Device::run`] with `env` set besides.
+    fn run_with(
+        &self,
+        log: &mut FailureLog,
+        label: &str,
+        args: &[&str],
+        env: &[(&str, &std::path::Path)],
+    ) -> Output {
         let home = self.home();
         let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
             .args(args)
@@ -77,6 +88,7 @@ impl Device {
             .env("NO_COLOR", "1")
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
+            .envs(env.iter().copied())
             .stdin(std::process::Stdio::null())
             .output()
             .expect("spawn ah");
@@ -281,4 +293,96 @@ fn health_reports_a_serve_remote_key_in_a_systemd_credential() {
         !String::from_utf8_lossy(&output.stdout).contains("PRIVATE KEY"),
         "no key material is printed"
     );
+}
+
+/// Decision Q102, through the real binary: `fix-proxy-trust --yes` against
+/// the debug build's fake macOS context (`AH_TEST_PROXY_TRUST_FAKE_MACOS`:
+/// an in-memory key store and scripted trust settings, so nothing reaches
+/// this host's keychain, Secret Service or trust store). A trust change
+/// nobody can answer the authorization prompt for, or whose prompt is
+/// cancelled, exits `1` and says why; a successful one exits `0`.
+#[test]
+fn fix_proxy_trust_exits_non_zero_when_the_trust_change_fails() {
+    let mut log = FailureLog::new(SUITE, "fix_proxy_trust_trust_change_fails");
+    let cases = [
+        (
+            "ssh, another user at the screen",
+            r#"{ "session": { "ssh_env": true, "gui_session": false, "console_uid": 502, "user_uid": 501 } }"#,
+            Some(1),
+            Some("needs-console-user"),
+            "the Mac's own screen",
+        ),
+        (
+            "prompt cancelled",
+            r#"{ "session": { "gui_session": true, "console_uid": 501, "user_uid": 501 },
+                 "trust_error": { "code": -128, "output": "0:180: execution error: User canceled. (-128)" } }"#,
+            Some(1),
+            Some("authorization-canceled"),
+            "was cancelled",
+        ),
+        (
+            "trusted",
+            r#"{ "session": { "gui_session": true, "console_uid": 501, "user_uid": 501 } }"#,
+            Some(0),
+            None,
+            "Proxy trust: OK",
+        ),
+    ];
+    for (label, script, code, reason, needle) in cases {
+        let device = Device::new();
+        let script_path = device.root.path().join("fake-macos-trust.json");
+        std::fs::write(&script_path, script).expect("write the script");
+        let env = [("AH_TEST_PROXY_TRUST_FAKE_MACOS", script_path.as_path())];
+
+        let human = device.run_with(
+            &mut log,
+            label,
+            &["health", "fix-proxy-trust", "--yes"],
+            &env,
+        );
+        assert_eq!(human.status.code(), code, "{label} (see the test log)");
+        let stdout = String::from_utf8_lossy(&human.stdout);
+        assert!(stdout.contains(needle), "{label}: see the test log");
+        if code == Some(1) {
+            assert!(
+                stdout.contains("Proxy trust: WARNING"),
+                "{label}: see the test log"
+            );
+            // The reason is the last thing said.
+            let last = stdout.trim_end().lines().last().unwrap_or_default();
+            assert!(
+                last.starts_with("Proxy trust not established:") && last.contains(needle),
+                "{label}: see the test log"
+            );
+        }
+
+        // Again, now with the device CA created by the first run.
+        let json = device.run_with(
+            &mut log,
+            &format!("{label} --json"),
+            &["health", "fix-proxy-trust", "--yes", "--json"],
+            &env,
+        );
+        assert_eq!(
+            json.status.code(),
+            code,
+            "{label} --json (see the test log)"
+        );
+        let report: Value = serde_json::from_slice(&json.stdout).expect("JSON on stdout");
+        let changes = report["changes"].as_array().expect("changes");
+        let trust = changes
+            .iter()
+            .find(|change| change["action"] == "trust-ca")
+            .unwrap_or_else(|| panic!("{label}: a trust-ca change: {changes:?}"));
+        match reason {
+            Some(reason) => {
+                assert_eq!(trust["outcome"], "failed", "{label}: {trust}");
+                assert_eq!(trust["reason"], reason, "{label}: {trust}");
+            }
+            None => {
+                assert_eq!(trust["outcome"], "done", "{label}: {trust}");
+                assert!(trust.get("reason").is_none(), "{label}: {trust}");
+            }
+        }
+    }
 }

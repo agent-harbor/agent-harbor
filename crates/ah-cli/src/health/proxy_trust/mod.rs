@@ -24,7 +24,9 @@
 //! - [`repair`]: the plan of changes, the explain-then-confirm conversation
 //!   and their execution, over a [`ProxyTrustContext`] and a
 //!   [`repair::Conversation`] that tests replace with fakes;
-//! - [`production`]: the context of this device and the CLI entry points.
+//! - [`production`]: the context of this device and the CLI entry points;
+//! - `test_seam` (debug builds only): the fakes the CLI tests point the
+//!   command at.
 //!
 //! No key material is ever printed: a check carries fingerprints, paths and
 //! storage kinds only.
@@ -33,6 +35,8 @@ pub mod production;
 pub mod record;
 pub mod repair;
 pub mod system_trust;
+#[cfg(debug_assertions)]
+pub mod test_seam;
 #[cfg(test)]
 mod tests;
 
