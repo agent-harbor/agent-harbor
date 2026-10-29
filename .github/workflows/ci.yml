@@ -74,10 +74,23 @@ jobs:
     # serves. `sandbox-isolation` keeps `ephemeral` deliberately -- it needs a
     # fresh guest for cgroup delegation, and the branch contract pins it.
     runs-on: [self-hosted, linux, x64, bare-metal]
-    # Warm persistent runners finish in 14-45 min; a cold ephemeral guest
-    # substitutes the devshell and builds the release binaries from scratch
-    # and hit 60 min in "Build release binaries" (2026-09-28).
-    timeout-minutes: 120
+    # The 14-45 min this said was measured before the job grew its Nix-output
+    # and contract steps. Every `lint` that has gone GREEN on bare-metal since
+    # then ran far longer, and the 120 it was given was within minutes of
+    # cancelling a passing run:
+    #
+    #   40337148530  gpu-server-001-agent-harbor-001   76m  success
+    #   40068765958  gpu-server-001-agent-harbor-002  113m  success  (of 120)
+    #   40853255413  gpu-server-002-agent-harbor-002  120m  CANCELLED
+    #
+    # The cancelled one spent 75 of its 120 minutes in "Verify executable Nix
+    # flake outputs" alone, because the platform pin had moved and those
+    # outputs had to be rebuilt -- a cost every platform bump pays once. A
+    # budget with 7 minutes of headroom reports a slow run as a cancelled
+    # required gate, which reads as flake rather than as "nobody got to
+    # speak"; that already cost this campaign a day once (see above). 240 is
+    # twice the longest success, and matches what the Windows shards get.
+    timeout-minutes: 240
     permissions:
       contents: write
       pull-requests: write
@@ -774,7 +787,17 @@ jobs:
     # label set with an empty target dir and rebuild the whole tree, which
     # exceeds this job's timeout-minutes. Ten other jobs pin the same way.
     runs-on: [self-hosted, linux, x64, bare-metal]
-    timeout-minutes: 45
+    # The 45 was sized when this job died at step 9 after about nine minutes,
+    # and was never resized for the steps beyond it. In run 40853255413 it got
+    # past them for the first time -- `test-platform` 6m24s and
+    # `test-migration-policy-pg` 3m27s both green, steps 1-11 in 13m27s -- and
+    # was then CANCELLED at the budget with step 12
+    # (`test-hosted-serving-split-pg`) 31m45s in and unfinished. So the real
+    # cost of the second half of this job has never been observed at all.
+    # 180 is what the other two Linux cargo suites (`test`, `sandbox-isolation`)
+    # get, and they are the right comparison: same bare-metal class, same warm
+    # CARGO_TARGET_DIR, comparable suite sizes.
+    timeout-minutes: 180
 
     steps:
       # The platform submodule is a private cross-repository checkout; the
