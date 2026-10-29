@@ -182,11 +182,16 @@ fn classify_sudo_rule(entry: &str, no_authentication: bool) -> RuleReach {
         None => true,
         Some(runas) => {
             // `(users : groups)`: only the user list decides the target uid.
-            let users = runas.split(':').next().unwrap_or_default();
-            users
-                .split(',')
-                .map(str::trim)
-                .any(|user| user == "ALL" || user == "root" || user == "#0")
+            // A negated entry (`(ALL, !root)`, sudoers(5) "Runas_List")
+            // excludes that target, so a list that negates root does not run
+            // as root however broad the rest of it is.
+            let users: Vec<&str> =
+                runas.split(':').next().unwrap_or_default().split(',').map(str::trim).collect();
+            let is_root = |user: &str| user == "root" || user == "#0";
+            users.iter().any(|user| *user == "ALL" || is_root(user))
+                && !users
+                    .iter()
+                    .any(|user| user.strip_prefix('!').map(str::trim).is_some_and(is_root))
         }
     };
     if !as_root {
@@ -665,6 +670,29 @@ mod tests {
         assert_eq!(
             classify_sudo_listing(true, "User dev is not allowed to run sudo on h.\n", "").access,
             SessionRootAccess::No
+        );
+    }
+
+    /// A run-as list that negates root (`(ALL, !root)`) does not run as root,
+    /// so even a passwordless rule for every command is no path to it.
+    #[test]
+    fn a_run_as_list_that_excludes_root_is_not_root() {
+        let header = "User dev may run the following commands on h:\n";
+        let excluded = format!("{header}    (ALL, !root) NOPASSWD: ALL\n");
+        assert_eq!(
+            classify_sudo_listing(true, &excluded, "").access,
+            SessionRootAccess::No
+        );
+        let by_uid = format!("{header}    (ALL, ! #0) NOPASSWD: ALL\n");
+        assert_eq!(
+            classify_sudo_listing(true, &by_uid, "").access,
+            SessionRootAccess::No
+        );
+        let other_excluded = format!("{header}    (ALL, !builder) NOPASSWD: ALL\n");
+        assert_eq!(
+            classify_sudo_listing(true, &other_excluded, "").access,
+            SessionRootAccess::Yes,
+            "excluding another account still runs as root"
         );
     }
 
