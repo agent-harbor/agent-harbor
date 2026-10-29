@@ -182,12 +182,32 @@ fn build_no_record_command_from_args_at(
     // The fallback — the subcommand path as the leading words, clamped —
     // only applies to an argv this command was not parsed from (e.g. a
     // unit test's synthetic argv), where there is nothing better to go on.
-    let at = subcommand_path_end(
-        &<crate::Cli as clap::CommandFactory>::command(),
-        &env_args,
-        subcommand_words,
-    )
-    .unwrap_or_else(|| subcommand_words.clamp(1, env_args.len().max(1)));
+    //
+    // The command is built on a thread of its own. This runs deep inside the
+    // launch's future, and building the whole `Cli` command tree takes more
+    // stack than is left there: a detached `ah session new --agent claude`
+    // child aborted with `thread 'ah-main' has overflowed its stack` in
+    // `CredentialCommands::augment_subcommands` before its agent started. A
+    // fresh thread with the entrypoint's stack gives the build the same room
+    // `main` has when it builds this command first.
+    let parsed_end = std::thread::scope(|scope| -> anyhow::Result<Option<usize>> {
+        let handle = std::thread::Builder::new()
+            .name("ah-argv-path".to_string())
+            .stack_size(ah_core::async_entrypoint::ENTRYPOINT_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                subcommand_path_end(
+                    &<crate::Cli as clap::CommandFactory>::command(),
+                    &env_args,
+                    subcommand_words,
+                )
+            })
+            .map_err(|error| anyhow::anyhow!("spawn the argv parsing thread: {error}"))?;
+        match handle.join() {
+            Ok(end) => Ok(end),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })?;
+    let at = parsed_end.unwrap_or_else(|| subcommand_words.clamp(1, env_args.len().max(1)));
     let at = at.min(env_args.len());
     env_args.insert(at, "--no-record".to_string());
 
