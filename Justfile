@@ -3266,9 +3266,21 @@ build-network-tests: build-sbx-helper build-network-test-binaries
 
 # Build every binary the Linux sandbox isolation suites drive: sbx-helper, the
 # debugging/overlay/network orchestrators and their probes, and `ah`.
+# `{{CARGO_DEBUG_ENV}}` (`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`), which
+# this recipe and `test-sandbox-isolation` below were the only cargo
+# invocations in the `Sandbox isolation` job to go without. Full debuginfo plus
+# an incremental session is what fills a disk: run 40853255413 cleared its
+# target root to 60 GiB free, passed the 20 GiB pre-flight, and then died
+# compiling `ah-rest-server` with
+#
+#   error: failed to write file .../debug/incremental/ah_rest_server-.../
+#   dep-graph.part.bin: No space left on device (os error 28)
+#
+# while `test-plugin-host-namespaces` and
+# `test-delegated-session-native-sandbox`, in the same job, carried it.
 build-sandbox-isolation-tests:
-    cargo build -p sbx-helper -p debugging-enforcement -p overlay-enforcement-tests -p network-enforcement-tests --bins
-    cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
+    {{CARGO_DEBUG_ENV}} cargo build -p sbx-helper -p debugging-enforcement -p overlay-enforcement-tests -p network-enforcement-tests --bins
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_AH_CLI}} --bin ah
 
 # Mutation-test the sandbox isolation modules (AH4 part 2). Mutates the
 # filesystem write-policy planner and executor, the mount-API wrappers and the
@@ -3307,8 +3319,8 @@ mutants-sandbox-isolation *args:
 # docs/Sandbox-Isolation-Testing.md.
 [positional-arguments]
 test-sandbox-isolation *args: build-sandbox-isolation-tests
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
 
 # Build debugging enforcement test binaries (debugging_test_orchestrator, ptrace_tester, process_visibility_tester, mount_test)
 build-debugging-test-binaries:
