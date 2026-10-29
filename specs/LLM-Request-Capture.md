@@ -1065,8 +1065,8 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   (`llm_api_proxy::remote::path_policy`), and the evidence they rest on
   (the real binaries' code and the requests the real-binary checks
   recorded):
-  - `api.anthropic.com` (Claude Code 2.1.300; OpenCode 1.19.0's Anthropic
-    provider):
+  - `api.anthropic.com` (Claude Code 2.1.300 and 2.1.312; OpenCode
+    1.19.0's Anthropic provider):
     - Inference: `POST /v1/messages`, `/v1/messages/count_tokens` and
       `/v1/messages/cache_touch`; `GET /v1/models` and `/v1/models/*`.
     - Session: `GET /v1/me`, `GET /v1/mcp_servers`, `GET /api/oauth/profile`,
@@ -1083,9 +1083,19 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
       `/api/event_logging/v2/batch`; `GET|POST /api/eval/*` and
       `/api/eval-authed/*` (GrowthBook).
     - No credential needed: `GET /api/hello` and `GET /api/web/domain_info`.
+    - claude.ai connectors of a subscription (Claude Code 2.1.312, Q104):
+      the built-in `claude-artifacts` MCP server,
+      `GET|POST|DELETE /api/artifacts/mcp` (one MCP Streamable HTTP
+      endpoint); its frame contract, `GET /api/frame/contract/latest`; the
+      MCP registry listing, `GET /mcp-registry/v0/servers` (which Claude
+      Code sends without a credential); and
+      `GET /api/oauth/organizations/*/referral/eligibility`. Nothing else
+      under those prefixes.
     - Observed: `POST /v1/messages`, `GET /api/oauth/profile`,
       `GET /v1/mcp_servers`, `GET /api/claude_code/settings`,
-      `GET /api/claude_code/policy_limits`.
+      `GET /api/claude_code/policy_limits`; with 2.1.312 also
+      `POST /api/artifacts/mcp`, `GET /api/frame/contract/latest`,
+      `GET /mcp-registry/v0/servers` and the referral eligibility read.
     - Refused, among others: `/api/oauth/claude_cli/create_api_key` (mints
       an API key), `/api/oauth/claude_cli/roles`, `/api/auth/trusted_devices`
       (issues a device token), the billing, overage, prepaid-credit and
@@ -1392,7 +1402,11 @@ provider traffic goes.
    refusal (`401`, `403`, `407`, …) is passed back to the agent verbatim. A
    `CONNECT` to any other host is tunnelled from the device directly, because
    the remote proxy refuses non-provider targets. Any other request is
-   answered `405` (`remote_relay_connect_only`).
+   answered `405` (`remote_relay_connect_only`). Every request the relay
+   answers, a refusal above all, is recorded in `relay-tunnels.jsonl` of the
+   launch's directory with its target, route, status and code, and the
+   refusals are named on the relay's stderr once the agent exits (Q104,
+   [Remote-LLM-Proxy-Launch.md § The relay's tunnel log](Remote-LLM-Proxy-Launch.md#the-relays-tunnel-log-decision-q104)).
 6. Every provider credential the operator exported
    (`ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS`) is removed from
    the agent's environment and the agent's own credential variables are set

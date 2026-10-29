@@ -76,6 +76,7 @@ use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use super::ca::{self, PublicName};
 #[cfg(windows)]
 pub use super::credential_pipe::{create_credential_pipe, read_credential_pipe};
+use super::relay_log::{TunnelEvent, TunnelLog, TunnelRoute};
 
 /// The largest credential payload accepted on the credential pipe.
 pub const MAX_CREDENTIAL_BYTES: usize = 4096;
@@ -587,6 +588,9 @@ struct RelayInner {
     /// guest access key every request must present; `None` for the relay an
     /// agent on this device is started under.
     guest_access: Option<GuestAccessKey>,
+    /// Every request the relay answers, refusals above all (decision Q104,
+    /// [`super::relay_log`]).
+    tunnel_log: Arc<TunnelLog>,
 }
 
 /// The `Proxy-Authorization` user name a guest presents to its guest relay,
@@ -799,8 +803,15 @@ impl DeviceRelay {
                     .map(|host| host.to_ascii_lowercase())
                     .collect(),
                 guest_access,
+                tunnel_log: Arc::new(TunnelLog::default()),
             }),
         })
+    }
+
+    /// The relay's tunnel log (decision Q104): what it answered, refusals
+    /// above all. [`TunnelLog::open_file`] adds a file to it.
+    pub fn tunnel_log(&self) -> Arc<TunnelLog> {
+        Arc::clone(&self.inner.tunnel_log)
     }
 
     /// The bound address.
@@ -937,16 +948,8 @@ fn split_authority(target: &str) -> Option<(String, u16)> {
     Some((host, port))
 }
 
-async fn respond<S: AsyncWrite + Unpin>(
-    stream: &mut S,
-    status: &str,
-    code: &str,
-    message: &str,
-) -> std::io::Result<()> {
-    respond_with_headers(stream, status, "", code, message).await
-}
-
-/// [`respond`] with extra header lines, each ending in CRLF.
+/// Answer `status` with the relay's JSON error body `{"error": code, "message"}`
+/// and `extra_headers` (header lines, each ending in CRLF).
 async fn respond_with_headers<S: AsyncWrite + Unpin>(
     stream: &mut S,
     status: &str,
@@ -964,57 +967,94 @@ async fn respond_with_headers<S: AsyncWrite + Unpin>(
     stream.flush().await
 }
 
+/// Answer the agent a refusal and record it in the tunnel log (decision
+/// Q104): every request the relay refuses is logged once, here, with its
+/// method, target, route and code.
+async fn refuse<S: AsyncWrite + Unpin>(
+    inner: &RelayInner,
+    stream: &mut S,
+    event: TunnelEvent,
+    status: &str,
+    extra_headers: &str,
+    message: &str,
+) -> std::io::Result<()> {
+    inner.tunnel_log.record(&event);
+    let code = event.code.as_deref().unwrap_or("remote_relay_refused");
+    respond_with_headers(stream, status, extra_headers, code, message).await
+}
+
+/// The numeric status of a status line such as `"502 Bad Gateway"`.
+fn status_code(status: &str) -> u16 {
+    status.split_whitespace().next().and_then(|code| code.parse().ok()).unwrap_or(0)
+}
+
 async fn handle_connection(inner: &RelayInner, mut agent: TcpStream) -> std::io::Result<()> {
     let (head, early) = read_head(&mut agent).await?;
     let Some(request) = parse_request_head(&head) else {
-        return respond(
+        let status = "400 Bad Request";
+        let event = TunnelEvent::new("", "", TunnelRoute::None, status_code(status))
+            .code("remote_relay_bad_request")
+            .detail("not an HTTP/1.1 request head");
+        return refuse(
+            inner,
             &mut agent,
-            "400 Bad Request",
-            "remote_relay_bad_request",
+            event,
+            status,
+            "",
             "not an HTTP/1.1 request",
         )
         .await;
+    };
+    let event = |route: TunnelRoute, status: &str| {
+        TunnelEvent::new(&request.method, &request.target, route, status_code(status))
     };
     // Decision Q64: a guest relay serves only the guest holding its session's
     // key, checked before anything else is answered. The guest's header is
     // never forwarded: the relay builds its own `CONNECT` to the proxy.
     if let Some(key) = &inner.guest_access {
         if !header_value(&head, "proxy-authorization").is_some_and(|value| key.admits(value)) {
-            tracing::warn!("guest relay: refused a request without the session's guest key");
-            return respond_with_headers(
+            let status = "407 Proxy Authentication Required";
+            return refuse(
+                inner,
                 &mut agent,
-                "407 Proxy Authentication Required",
+                event(TunnelRoute::None, status).code("remote_relay_guest_access_required"),
+                status,
                 "proxy-authenticate: Basic realm=\"agent-harbor-guest-relay\"\r\n",
-                "remote_relay_guest_access_required",
                 "this relay serves one guest session; the session's proxy URL carries its key",
             )
             .await;
         }
     }
     if !request.method.eq_ignore_ascii_case("CONNECT") {
-        return respond(
+        let status = "405 Method Not Allowed";
+        return refuse(
+            inner,
             &mut agent,
-            "405 Method Not Allowed",
-            "remote_relay_connect_only",
+            event(TunnelRoute::None, status).code("remote_relay_connect_only"),
+            status,
+            "",
             "the device relay serves CONNECT only; point the agent at it with HTTPS_PROXY",
         )
         .await;
     }
     let Some((host, port)) = split_authority(&request.target) else {
-        return respond(
+        let status = "400 Bad Request";
+        return refuse(
+            inner,
             &mut agent,
-            "400 Bad Request",
-            "remote_relay_bad_request",
+            event(TunnelRoute::None, status).code("remote_relay_bad_request"),
+            status,
+            "",
             "CONNECT needs a host:port target",
         )
         .await;
     };
     if inner.intercept_hosts.contains(&host) {
         tracing::debug!(target_host = %host, "device relay: forwarding to the remote proxy");
-        forward_to_remote(inner, agent, &request.target, early).await
+        forward_to_remote(inner, agent, &request.target, &host, early).await
     } else {
         tracing::debug!(target_host = %host, "device relay: tunnelling locally");
-        tunnel_locally(agent, &host, port, early).await
+        tunnel_locally(inner, agent, &request.target, &host, port, early).await
     }
 }
 
@@ -1024,21 +1064,28 @@ async fn handle_connection(inner: &RelayInner, mut agent: TcpStream) -> std::io:
 /// checks set it so an agent's background traffic to hosts the remote proxy
 /// does not intercept (agy's feature catalog, telemetry and updater) never
 /// leaves the test host. It is not a setting: it only removes a capability,
-/// and the relay still logs every such target ("tunnelling locally").
+/// and the relay still records every such target in its tunnel log.
 pub const REFUSE_LOCAL_TUNNELS_TEST_ENV: &str = "_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS";
 
 /// Q8: a non-provider target is tunnelled from this device directly.
 async fn tunnel_locally(
+    inner: &RelayInner,
     mut agent: TcpStream,
+    target: &str,
     host: &str,
     port: u16,
     early: Vec<u8>,
 ) -> std::io::Result<()> {
+    let event =
+        |status: u16| TunnelEvent::new("CONNECT", target, TunnelRoute::Device, status).host(host);
+    let refused = "502 Bad Gateway";
     if std::env::var_os(REFUSE_LOCAL_TUNNELS_TEST_ENV).is_some_and(|value| value == "1") {
-        return respond(
+        return refuse(
+            inner,
             &mut agent,
-            "502 Bad Gateway",
-            "remote_relay_tunnel_refused",
+            event(502).code("remote_relay_tunnel_refused"),
+            refused,
+            "",
             "this relay tunnels nothing from the device directly (test seam)",
         )
         .await;
@@ -1046,16 +1093,41 @@ async fn tunnel_locally(
     let dial = tokio::time::timeout(STEP_TIMEOUT, TcpStream::connect((host, port))).await;
     let mut upstream = match dial {
         Ok(Ok(stream)) => stream,
-        Ok(Err(_)) | Err(_) => {
-            return respond(
+        Ok(Err(error)) => {
+            return refuse(
+                inner,
                 &mut agent,
-                "502 Bad Gateway",
-                "remote_relay_tunnel_failed",
-                "the CONNECT target could not be reached",
+                event(502).code("remote_relay_tunnel_failed").detail(error.to_string()),
+                refused,
+                "",
+                &format!(
+                    "the device relay could not reach {host}:{port} from this device ({error}); \
+                     hosts other than the providers' are reached directly, not through the \
+                     remote LLM proxy"
+                ),
+            )
+            .await;
+        }
+        Err(_) => {
+            return refuse(
+                inner,
+                &mut agent,
+                event(502).code("remote_relay_tunnel_failed").detail(format!(
+                    "no connection within {} seconds",
+                    STEP_TIMEOUT.as_secs()
+                )),
+                refused,
+                "",
+                &format!(
+                    "the device relay could not reach {host}:{port} from this device (timed \
+                     out); hosts other than the providers' are reached directly, not through \
+                     the remote LLM proxy"
+                ),
             )
             .await;
         }
     };
+    inner.tunnel_log.record(&event(200));
     agent.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     agent.flush().await?;
     if !early.is_empty() {
@@ -1290,26 +1362,36 @@ async fn forward_to_remote(
     inner: &RelayInner,
     mut agent: TcpStream,
     target: &str,
+    host: &str,
     early: Vec<u8>,
 ) -> std::io::Result<()> {
+    let event = |status: u16| {
+        TunnelEvent::new("CONNECT", target, TunnelRoute::RemoteProxy, status).host(host)
+    };
+    let bad_gateway = "502 Bad Gateway";
     let unreachable = "the remote LLM proxy could not be reached";
     let mut remote = match dial_remote(inner).await {
         Ok(tls) => tls,
         Err(RemoteDialError::Tls(error)) => {
-            tracing::warn!(%error, "device relay: TLS to the remote proxy failed");
-            return respond(
+            return refuse(
+                inner,
                 &mut agent,
-                "502 Bad Gateway",
-                "remote_relay_proxy_tls_failed",
+                event(502).code("remote_relay_proxy_tls_failed").detail(error.to_string()),
+                bad_gateway,
+                "",
                 "the remote LLM proxy's certificate is not trusted",
             )
             .await;
         }
         Err(RemoteDialError::Unreachable) => {
-            return respond(
+            return refuse(
+                inner,
                 &mut agent,
-                "502 Bad Gateway",
-                "remote_relay_proxy_unreachable",
+                event(502)
+                    .code("remote_relay_proxy_unreachable")
+                    .detail(format!("no connection to {}", inner.remote_authority)),
+                bad_gateway,
+                "",
                 unreachable,
             )
             .await;
@@ -1323,11 +1405,15 @@ async fn forward_to_remote(
     remote.flush().await?;
     let (head, rest) = match read_head(&mut remote).await {
         Ok(read) => read,
-        Err(_) => {
-            return respond(
+        Err(error) => {
+            return refuse(
+                inner,
                 &mut agent,
-                "502 Bad Gateway",
-                "remote_relay_proxy_unreachable",
+                event(502)
+                    .code("remote_relay_proxy_unreachable")
+                    .detail(format!("the proxy answered no CONNECT head: {error}")),
+                bad_gateway,
+                "",
                 "the remote LLM proxy closed the connection",
             )
             .await;
@@ -1339,24 +1425,33 @@ async fn forward_to_remote(
         .and_then(|code| code.parse::<u16>().ok())
         .unwrap_or(0);
     if status != 200 {
-        tracing::warn!(status, "device relay: the remote proxy refused the tunnel");
         // Relay the refusal (status and the proxy's JSON error) verbatim, so
         // the agent's diagnostic names the proxy's reason. Nothing in it is
-        // secret: the proxy never echoes the token.
-        agent.write_all(&head).await?;
-        agent.write_all(&rest).await?;
-        let mut body = Vec::new();
+        // secret: the proxy never echoes the token. The body is read first
+        // so the log names the proxy's code.
+        let mut body = rest;
         let _ = tokio::time::timeout(
             STEP_TIMEOUT,
             (&mut remote)
-                .take((MAX_ERROR_BODY_BYTES.saturating_sub(rest.len())) as u64)
+                .take((MAX_ERROR_BODY_BYTES.saturating_sub(body.len())) as u64)
                 .read_to_end(&mut body),
         )
         .await;
+        let code = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|value| value.get("error").and_then(|code| code.as_str()).map(str::to_string))
+            .unwrap_or_else(|| "remote_proxy_refused".to_string());
+        inner.tunnel_log.record(
+            &event(status)
+                .code(&code)
+                .detail("the remote LLM proxy refused the tunnel; its log names the reason"),
+        );
+        agent.write_all(&head).await?;
         agent.write_all(&body).await?;
         agent.flush().await?;
         return Ok(());
     }
+    inner.tunnel_log.record(&event(200));
     agent.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     if !rest.is_empty() {
         agent.write_all(&rest).await?;
@@ -1498,6 +1593,13 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         &session_hosts,
     )
     .await?;
+    // Decision Q104: every request the relay answers is logged in the
+    // launch's directory, refusals above all.
+    let tunnel_log = relay.tunnel_log();
+    let tunnel_log_path = out_dir.join(super::relay_log::TUNNEL_LOG_FILE_NAME);
+    if let Err(error) = tunnel_log.open_file(&tunnel_log_path) {
+        tracing::warn!(path = %tunnel_log_path.display(), %error, "device relay: cannot open the tunnel log");
+    }
     let relay_addr = relay.local_addr()?;
     let shim_link = relay.credential_shim_link();
     let relay_task = tokio::spawn(relay.run());
@@ -1510,6 +1612,8 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         "ca_cert": trusted_ca,
         "ca_sha256": ca_sha256.trim().to_ascii_lowercase(),
         "inherit_child_stdio": inherit_child_stdio,
+        // Every request the relay answered (decision Q104).
+        "tunnel_log": tunnel_log_path,
         // What the session's credential shim runs beside (never its key).
         "credential_shim": credential_shim.as_ref().map(|shim| serde_json::json!({
             "agent": shim.agent.cli_arg(),
@@ -1581,6 +1685,14 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     }
     relay_task.abort();
     let _ = relay_task.await;
+    // The agent has exited, so the terminal is the operator's again: say
+    // what the relay refused (decision Q104).
+    if let Some(line) = tunnel_log.summary_line() {
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprintln!("{line}");
+        }
+    }
     Ok(status?.code().unwrap_or(128))
 }
 

@@ -1703,6 +1703,22 @@ fn session_scoped_hosts(placeholder: Option<&PlaceholderDescriptor>) -> Vec<&'st
         .collect()
 }
 
+/// Decision Q104: a remote-mode Claude Code does not update itself.
+/// `DISABLE_AUTOUPDATER=1` is Claude Code's documented switch
+/// (<https://code.claude.com/docs/en/settings#environment-variables>; read
+/// from the bundle of 2.1.312, where it outranks `autoUpdates` in
+/// `~/.claude.json`, which a native install ignores when
+/// `autoUpdatesProtectedForNative` is set). It is set in the launch's
+/// environment only, never in the user's settings. The proxy's handling of a
+/// Claude Code session (its placeholder logins, the path allowlist, the
+/// credential-switching strategy, which is measured per version) is known for
+/// the versions it was read from and measured on; an update the agent
+/// installs mid-session, or for the next session, moves it to a version
+/// nobody checked, outside the fleet's pin. Updating stays the operator's
+/// decision (`claude update`, the package manager, the fleet pin).
+pub(crate) const CLAUDE_AUTOUPDATER_DISABLED: (&str, Option<&str>) =
+    ("DISABLE_AUTOUPDATER", Some("1"));
+
 /// The variables every remote-mode Claude Code launch removes besides the
 /// credential variables (decision Q44, read from Claude Code 2.1.300): each
 /// takes Claude Code's requests somewhere other than `api.anthropic.com`
@@ -2212,6 +2228,9 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
     // proxy or off the account it serves.
     if agent == AgentSoftware::Claude {
         overrides.extend(CLAUDE_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+        // Decision Q104: the session keeps the version it was launched at
+        // (`CLAUDE_AUTOUPDATER_DISABLED`).
+        overrides.push(CLAUDE_AUTOUPDATER_DISABLED);
     }
     // cursor-agent (decision Q45): its endpoint variables would take it
     // around the proxy, and its credential store is the in-memory one, so it
@@ -2835,6 +2854,34 @@ mod tests {
             !codex.iter().any(|(name, _)| *name == "AGENT_CLI_CREDENTIAL_STORE"),
             "only cursor-agent's launch selects its credential store"
         );
+    }
+
+    /// Decision Q104: a remote-mode Claude Code launch disables Claude Code's
+    /// auto-updater in its own environment (the last word, so an exported
+    /// `DISABLE_AUTOUPDATER=0` cannot turn it back on), and no other agent's
+    /// launch sets Claude Code's variable.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn claude_remote_launch_disables_the_auto_updater() {
+        let overrides = agent_environment_overrides(AgentSoftware::Claude);
+        let last = overrides
+            .iter()
+            .rev()
+            .find(|(name, _)| *name == "DISABLE_AUTOUPDATER")
+            .expect("DISABLE_AUTOUPDATER is set");
+        assert_eq!(last.1, Some("1"));
+        for agent in [
+            AgentSoftware::Codex,
+            AgentSoftware::Grok,
+            AgentSoftware::Opencode,
+        ] {
+            assert!(
+                !agent_environment_overrides(agent)
+                    .iter()
+                    .any(|(name, _)| *name == "DISABLE_AUTOUPDATER"),
+                "{agent:?}"
+            );
+        }
     }
 
     /// G9 (decisions Q53-Q55): a remote Goose launch carries the placeholder

@@ -403,6 +403,29 @@ refresh token. When the session is not a subscriber but a stored claude.ai login
 or another auth source is set and takes precedence over your claude.ai login" and loads none. A
 subscriber whose token lacks `user:mcp_servers` (a setup token) loads none either, and shows nothing.
 
+**Through the remote LLM proxy, 2.1.312** (run with the real binary, decision Q104 of
+[Remote-LLM-Proxy-Launch.md](../Remote-LLM-Proxy-Launch.md#decisions)):
+
+- _The banner._ On the proxy host's setup token the banner reads `<model> · Claude API`: a login from
+  `CLAUDE_CODE_OAUTH_TOKEN` has no plan unless `CLAUDE_CODE_SUBSCRIPTION_TYPE` names one, and the
+  label falls back to `Claude API` (2.1.312 as 2.1.300). It is still a subscription session (no
+  `API Usage Billing`, Q99). A held claude.ai login shows its plan (`Claude Max`) from the
+  placeholder's `subscriptionType`, which is the held login's own; a held login stored without one
+  shows `Claude API` too.
+- _Its requests._ Besides inference and the session requests of 2.1.300, 2.1.312 on a subscription
+  sends `POST /api/artifacts/mcp` (the built-in `claude-artifacts` MCP server, retried several times
+  when refused), `GET /api/frame/contract/latest`, `GET /mcp-registry/v0/servers` (without a
+  credential) and, on a held login, `GET /api/oauth/organizations/<org>/referral/eligibility`, all
+  to `api.anthropic.com`; the proxy forwards them since Q104 (before, `remote_proxy_path_refused`).
+  Every other host it reached in the run was tunnelled from the device by the relay
+  (`downloads.claude.ai`, `github.com`, `raw.githubusercontent.com`). It reports any non-`200`
+  answer to its `CONNECT` as `Couldn't connect through your proxy (ERR_PROXY_TUNNEL) — the proxy
+refused the tunnel: check its credentials and that it allows this host`, whichever hop refused;
+  the device relay's tunnel log names the hop, host and reason.
+- _Updates._ A remote-mode launch sets `DISABLE_AUTOUPDATER=1` (read from the 2.1.312 bundle: it
+  outranks `autoUpdates` in `~/.claude.json`, which a native install ignores when
+  `autoUpdatesProtectedForNative` is set), so a session keeps the version it was launched at.
+
 **Subscription-backed headless credential (AH).** `claude setup-token` mints a **~1-year**
 `CLAUDE_CODE_OAUTH_TOKEN` on a Pro/Max/Team/Enterprise subscription — the reference case for AH's
 [long-lived issued-token](../Credential-Automation.md) path: minted by one interactive login, then

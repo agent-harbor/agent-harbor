@@ -925,7 +925,10 @@ fn device_ah_with(device: &Device, host_names: Option<&HostNames>) -> tokio::pro
             .iter()
             .any(|prefix| name.starts_with(prefix))
             || name.to_ascii_lowercase().ends_with("_proxy")
-            || name == "LLM_API_PROXY";
+            || name == "LLM_API_PROXY"
+            // Claude Code's auto-updater switch: a remote-mode launch sets
+            // it itself (decision Q104), which a test must see.
+            || name == "DISABLE_AUTOUPDATER";
         if ambient && !["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"].contains(&name) {
             command.env_remove(name);
         }
@@ -1189,6 +1192,12 @@ async fn e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated(
             );
         }
     }
+    // Decision Q104: the launch keeps Claude Code at the version it
+    // started (the device's environment does not set the switch).
+    log.check(
+        env.get("DISABLE_AUTOUPDATER").and_then(Value::as_str) == Some("1"),
+        "Claude Code runs with its auto-updater disabled (DISABLE_AUTOUPDATER=1)",
+    );
     let ca_env = env.get("NODE_EXTRA_CA_CERTS").and_then(Value::as_str).unwrap_or_default();
     let trusted = std::fs::read_to_string(ca_env).unwrap_or_default();
     log.check(

@@ -148,6 +148,13 @@ use crate::mitm::{
     read_http11_body, read_http11_head, tunnel_unconfigured_connect, write_error_response,
 };
 
+/// Error code of a `CONNECT` to a host this proxy does not route (its JSON
+/// refusal body; decision Q104).
+pub const CONNECT_UNROUTED: &str = "remote_proxy_connect_unrouted";
+
+/// Error code of a `CONNECT` whose target is not `host:port` (decision Q104).
+pub const CONNECT_BAD_TARGET: &str = "remote_proxy_connect_bad_target";
+
 /// Path of the published CA certificate (PEM).
 pub const WELL_KNOWN_CA_PEM: &str = "/.well-known/agent-harbor/proxy-ca.pem";
 /// Path of the published CA metadata ([`CaMetadata`] as JSON).
@@ -998,6 +1005,11 @@ fn bound_session(
     device: &AuthenticatedDevice,
 ) -> Result<Arc<super::capture::CaptureSession>, Refusal> {
     let Some(session_id) = device.capture_session_id.as_deref() else {
+        tracing::info!(
+            device_id = %device.identity.device_id,
+            code = "remote_proxy_capture_session_required",
+            "refused a request that names no capture session"
+        );
         return Err(Refusal {
             status: 403,
             reason: "Forbidden",
@@ -1467,6 +1479,14 @@ where
     if let Some(host) =
         connect_authority_host(&request.target).filter(|host| !generation.host_permitted(host))
     {
+        // Decision Q104: every CONNECT refusal is logged with its host and
+        // reason.
+        tracing::info!(
+            device_id = %device.identity.device_id,
+            host = %host,
+            code = CA_ROTATION_REQUIRED,
+            "refused CONNECT: the CA does not permit the host"
+        );
         return ca_rotation_required(&host).send(&mut stream).await;
     }
     let decision = decide_connect(
@@ -1502,25 +1522,34 @@ where
             tracing::info!(
                 device_id = %device.identity.device_id,
                 target = %request.target,
+                code = CONNECT_UNROUTED,
                 "refused CONNECT to an unrouted host"
             );
-            respond(
-                &mut stream,
-                403,
-                "Forbidden",
-                &[],
-                b"CONNECT target is not a provider host routed by this proxy",
-            )
+            Refusal {
+                status: 403,
+                reason: "Forbidden",
+                code: CONNECT_UNROUTED,
+                message: "CONNECT target is not a provider host routed by this proxy".to_string(),
+                retry_after_secs: None,
+            }
+            .send(&mut stream)
             .await
         }
         Err(_) => {
-            respond(
-                &mut stream,
-                400,
-                "Bad Request",
-                &[],
-                b"CONNECT target is not host:port",
-            )
+            tracing::info!(
+                device_id = %device.identity.device_id,
+                target = %request.target,
+                code = CONNECT_BAD_TARGET,
+                "refused CONNECT: the target is not host:port"
+            );
+            Refusal {
+                status: 400,
+                reason: "Bad Request",
+                code: CONNECT_BAD_TARGET,
+                message: "CONNECT target is not host:port".to_string(),
+                retry_after_secs: None,
+            }
+            .send(&mut stream)
             .await
         }
     }

@@ -1428,8 +1428,21 @@ fn real_agent(override_var: &str, name: &str) -> Result<(PathBuf, String), Strin
         None => which::which(name)
             .map_err(|_| format!("`{name}` is not on PATH and {override_var} is unset"))?,
     };
+    // The version probe runs the real agent too: with a cleared environment
+    // and a temporary HOME, so it can read no login or configuration of the
+    // operator's (`~/.claude.json`, `~/.codex`, ...) and has no route to a
+    // provider credential.
+    let home = tempfile::tempdir().map_err(|error| format!("version probe HOME: {error}"))?;
     let output = Command::new(&path)
         .arg("--version")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .env("XDG_DATA_HOME", home.path().join(".local/share"))
+        .env("XDG_CACHE_HOME", home.path().join(".cache"))
+        .env("XDG_STATE_HOME", home.path().join(".local/state"))
+        .env("DISABLE_AUTOUPDATER", "1")
         .stdin(Stdio::null())
         .output()
         .map_err(|error| format!("{} does not run: {error}", path.display()))?;
@@ -4029,12 +4042,34 @@ fn claude_env_reporter(dir: &Path, claude: &Path) -> (PathBuf, PathBuf) {
             report = shell_words::quote(&report.to_string_lossy())
         ));
     }
+    // Claude Code's auto-updater switch (decision Q104), apart from the
+    // credential variables: [`updater_report`].
+    lines.push_str(&format!(
+        "echo \"DISABLE_AUTOUPDATER=${{DISABLE_AUTOUPDATER-unset}}\" >> {updater}\n",
+        updater = shell_words::quote(&updater_report(&report).to_string_lossy())
+    ));
     lines.push_str(&format!(
         "exec {claude} \"$@\"\n",
         claude = shell_words::quote(&claude.to_string_lossy())
     ));
     ah_test_process_tree::write_executable(&script, lines).expect("claude wrapper");
     (script, report)
+}
+
+/// Where [`claude_env_reporter`] records, per run, the value of
+/// `DISABLE_AUTOUPDATER` (or `unset`).
+fn updater_report(report: &Path) -> PathBuf {
+    report.with_extension("updater")
+}
+
+/// Whether the last run [`claude_env_reporter`] recorded had Claude Code's
+/// auto-updater disabled (`DISABLE_AUTOUPDATER=1`).
+fn reported_updater_disabled(report: &Path) -> bool {
+    std::fs::read_to_string(updater_report(report))
+        .unwrap_or_default()
+        .lines()
+        .last()
+        == Some("DISABLE_AUTOUPDATER=1")
 }
 
 /// The credential variables of the last run [`claude_env_reporter`]
@@ -4366,6 +4401,7 @@ fn host_home_tui_script(
     claude: &Path,
     account: &str,
     runtime: &Path,
+    claude_env: &[(&str, &str)],
 ) -> PathBuf {
     let quote = |value: &str| shell_words::quote(value).into_owned();
     let path = |value: &Path| quote(&value.to_string_lossy());
@@ -4409,7 +4445,7 @@ fn host_home_tui_script(
         vars.push(("AH_CMDTRACE_SHIM_PATH".into(), shim.display().to_string()));
     }
     vars.extend(
-        CLAUDE_HERMETIC_ENV
+        claude_env
             .iter()
             .map(|(name, value)| ((*name).to_string(), (*value).to_string())),
     );
@@ -4438,6 +4474,11 @@ struct TuiRun {
     seen: String,
     /// The credential variables Claude Code ran with.
     agent_env: HashMap<String, String>,
+    /// The relay's tunnel log (decision Q104): one JSON line per request it
+    /// answered.
+    tunnels: Vec<Value>,
+    /// Whether Claude Code ran with `DISABLE_AUTOUPDATER=1`.
+    updater_disabled: bool,
 }
 
 /// Run the real Claude Code TUI through `ah claude` (the `ai --ah-lite`
@@ -4454,14 +4495,25 @@ async fn run_real_claude_tui(
     proxy: &Proxy,
     account: &str,
     prompt: Option<&str>,
+    claude_env: &[(&str, &str)],
 ) -> TuiRun {
     let device = Device::new(server, proxy);
+    // The real Claude Code runs with `--home-isolation host`, so its HOME is
+    // the device's: a temporary directory, never the operator's home, whose
+    // `~/.claude` and `~/.claude.json` it would otherwise read and write.
+    let operator_home = std::env::var_os("HOME").map(PathBuf::from);
+    assert!(
+        device.home.starts_with(std::env::temp_dir())
+            && operator_home.as_deref().is_none_or(|home| !home.starts_with(&device.home)),
+        "the real Claude Code's HOME must be a temporary directory: {}",
+        device.home.display()
+    );
     seed_device_claude_login(&device);
     let root = work.join(format!("tui-{account}"));
     std::fs::create_dir_all(&root).expect("tui root");
     let (claude, env_report) = claude_env_reporter(&root, real);
     let runtime = tempfile::Builder::new().prefix("ahq98").tempdir_in("/tmp").expect("runtime");
-    let script = host_home_tui_script(&device, &root, &claude, account, runtime.path());
+    let script = host_home_tui_script(&device, &root, &claude, account, runtime.path(), claude_env);
     let tmux = PrivateTmux::start(runtime.path(), &script);
     let mut seen = String::new();
     let composer =
@@ -4503,10 +4555,15 @@ async fn run_real_claude_tui(
     log.line(format!(
         "{account}: Claude Code's credential variables: {agent_env:?}"
     ));
+    let tunnels = relay_tunnel_log(&device);
+    let updater_disabled = reported_updater_disabled(&env_report);
+    log.line(format!("{account}: the relay's tunnel log: {tunnels:?}"));
     TuiRun {
         banner,
         seen,
         agent_env,
+        tunnels,
+        updater_disabled,
     }
 }
 
@@ -4562,6 +4619,7 @@ async fn e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session
         &proxy,
         CLAUDE_SETUP_ACCOUNT,
         Some("Reply with one short sentence."),
+        CLAUDE_HERMETIC_ENV,
     )
     .await;
     log.check(
@@ -4612,6 +4670,7 @@ async fn e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session
         &proxy,
         CLAUDE_KEY_ACCOUNT,
         None,
+        CLAUDE_HERMETIC_ENV,
     )
     .await;
     log.check(
@@ -7272,4 +7331,185 @@ async fn e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner
             requests.iter().map(|record| &record.authorization).collect::<Vec<_>>()
         ),
     );
+}
+
+/// The requests Claude Code 2.1.312 makes on a claude.ai subscription that
+/// the proxy refused before decision Q104 (`remote_proxy_path_refused`), as
+/// `(method, path)`.
+const CLAUDE_Q104_CONNECTOR_REQUESTS: &[(&str, &str)] = &[
+    ("POST", "/api/artifacts/mcp"),
+    ("GET", "/mcp-registry/v0/servers"),
+    ("GET", "/api/frame/contract/latest"),
+];
+
+/// Decision Q104, with the real Claude Code TUI in the fleet's environment:
+/// `ah claude --no-sandbox --working-copy in-place --fs-snapshots disable
+/// --home-isolation host` (the `ai --ah-lite claude` composition) on the
+/// proxy host's held claude.ai login and on its setup token, without the
+/// hermetic switches that turn Claude Code's non-essential traffic,
+/// telemetry and auto-updater off (only the relay's local-tunnel seam keeps
+/// the run off the network). For each account:
+///
+/// - a submitted prompt is answered through the proxy, whose model requests
+///   upstream carry the account's credential, never a placeholder or the
+///   user's own login;
+/// - none of the claude.ai connector requests Claude Code makes on a
+///   subscription ([`CLAUDE_Q104_CONNECTOR_REQUESTS`]) is refused
+///   `remote_proxy_path_refused`, and those it made were forwarded;
+/// - the relay's tunnel log (`relay-tunnels.jsonl`) records every request
+///   Claude Code made through it: every provider tunnel opened, and the only
+///   refusals the hosts the test seam keeps off the network, each with its
+///   host and code;
+/// - Claude Code runs with its auto-updater disabled by the launch itself
+///   (`DISABLE_AUTOUPDATER=1`), which the environment given to `ah` does not
+///   set.
+///
+/// `AH_CLAUDE_BINARY` picks the Claude Code (the fleet's 2.1.312 reproduces
+/// the operator's report); `AH_TEST_REQUIRE_REAL_AGENTS=1` turns a missing
+/// binary into a failure. Mocks: the rotating provider and the test server
+/// behind it, as for every test of this file; the agent and `ah` are real.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_claude_tui_in_the_fleet_environment_reaches_its_connectors_and_logs_every_refusal()
+ {
+    let name = "e2e_real_claude_tui_in_the_fleet_environment";
+    let Some((real, version)) = real_claude() else {
+        return;
+    };
+    if !Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        missing_agent(&format!("{name}: tmux is not installed"));
+        return;
+    }
+    let mut log = TestLog::new(name);
+    log.line(format!("claude: {} ({version})", real.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let backend =
+        CloudCodeBackend::start_for(work.path(), &mut log, "claude", CLAUDE_ANSWER_TEXT, 8).await;
+    sim.set_anthropic_backend(&backend.url());
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    // The fleet's environment: no `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`,
+    // `DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING` or `DISABLE_AUTOUPDATER`.
+    let fleet_env: &[(&str, &str)] = &[
+        (
+            llm_api_proxy::remote::relay::REFUSE_LOCAL_TUNNELS_TEST_ENV,
+            "1",
+        ),
+        ("AH_DISABLE_KEYCHAIN_FALLBACK", "1"),
+    ];
+    for account in [HELD_CLAUDE, CLAUDE_SETUP_ACCOUNT] {
+        let sent = sim.inferences().len();
+        let refused_before = path_refusals(&proxy).len();
+        let run = run_real_claude_tui(
+            &mut log,
+            work.path(),
+            &real,
+            &server,
+            &proxy,
+            account,
+            Some("Reply with one short sentence."),
+            fleet_env,
+        )
+        .await;
+        log_records(&mut log, &sim, &proxy);
+        let requests = claude_model_requests(&sim, sent);
+        log.check(
+            requests.iter().any(|(status, _, _)| *status == 200)
+                && requests.iter().all(|(_, _, authorization)| {
+                    !authorization.contains(PLACEHOLDER)
+                        && !authorization.contains("fake-device-users-own-login")
+                }),
+            format!("{account}: the model requests reached the provider with the account's credential: {requests:?}"),
+        );
+        let refused: Vec<String> = path_refusals(&proxy).into_iter().skip(refused_before).collect();
+        log.line(format!("{account}: paths the proxy refused: {refused:?}"));
+        for (method, path) in CLAUDE_Q104_CONNECTOR_REQUESTS {
+            log.check(
+                !refused.iter().any(|line| {
+                    line.contains(&format!("method={method}"))
+                        && line.contains(&format!("path={path}"))
+                }),
+                format!("{account}: {method} {path} is not refused"),
+            );
+        }
+        let tunnels = &run.tunnels;
+        log.check(
+            tunnels
+                .iter()
+                .any(|line| line["host"] == "api.anthropic.com" && line["outcome"] == "tunnelled"),
+            format!("{account}: the relay's tunnel log records the provider tunnels"),
+        );
+        log.check(
+            tunnels.iter().all(|line| {
+                line["outcome"] == "tunnelled"
+                    || (line["route"] == "device"
+                        && line["code"] == "remote_relay_tunnel_refused"
+                        && line["host"].as_str().is_some_and(|host| !host.is_empty()))
+            }),
+            format!(
+                "{account}: the relay refused nothing but the hosts the test seam keeps off the \
+                 network, each logged with its host and code: {tunnels:?}"
+            ),
+        );
+        log.check(
+            run.updater_disabled,
+            format!("{account}: Claude Code ran with DISABLE_AUTOUPDATER=1, set by the launch"),
+        );
+    }
+    // The forwarded connector requests (vacuity: the TUI did make them).
+    let forwarded: Vec<String> = proxy
+        .capture_log()
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} {}",
+                entry["method"].as_str().unwrap_or(""),
+                entry["path"].as_str().unwrap_or("")
+            )
+        })
+        .filter(|request| {
+            CLAUDE_Q104_CONNECTOR_REQUESTS
+                .iter()
+                .any(|(method, path)| request == &format!("{method} {path}"))
+        })
+        .collect();
+    log.line(format!("forwarded connector requests: {forwarded:?}"));
+    log.check(
+        !forwarded.is_empty(),
+        "Claude Code made at least one of the connector requests, and the proxy forwarded it",
+    );
+}
+
+/// The proxy's `remote_proxy_path_refused` log lines, without colour.
+fn path_refusals(proxy: &Proxy) -> Vec<String> {
+    proxy
+        .output()
+        .lines()
+        .map(strip_ansi)
+        .filter(|line| line.contains("remote_proxy_path_refused"))
+        .collect()
+}
+
+/// Every line of the relay tunnel logs (decision Q104) under `device`'s
+/// relay output directory.
+fn relay_tunnel_log(device: &Device) -> Vec<Value> {
+    files_under(&[device.relay_out.as_path()])
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name == llm_api_proxy::remote::relay_log::TUNNEL_LOG_FILE_NAME)
+        })
+        .flat_map(|path| {
+            std::fs::read_to_string(path)
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
