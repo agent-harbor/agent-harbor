@@ -816,7 +816,7 @@ impl MitmInterceptor {
                 upstream_hooks: None,
                 collection_mode: config.collection_mode,
                 overload_policy: crate::overload::OverloadPolicy::default(),
-                llm_traffic: None,
+                monitors: crate::traffic_capture::ExchangeMonitors::default(),
             },
         })
     }
@@ -836,13 +836,14 @@ impl MitmInterceptor {
         self
     }
 
-    /// Capture the session's full LLM traffic into `capture` (HD-AREQ5).
+    /// Observe every exchange of this listener with `monitors` (the AHR
+    /// traffic capture, HD-AREQ5, and the session-silence watch, HD-AREQ2).
     #[must_use]
-    pub(crate) fn with_llm_traffic_capture(
+    pub(crate) fn with_exchange_monitors(
         mut self,
-        capture: Arc<crate::traffic_capture::LlmTrafficCapture>,
+        monitors: crate::traffic_capture::ExchangeMonitors,
     ) -> Self {
-        self.context.llm_traffic = Some(capture);
+        self.context.monitors = monitors;
         self
     }
 
@@ -969,16 +970,17 @@ impl TlsMitmProxy {
         self
     }
 
-    /// Publish every exchange of this listener, redacted, as LLM traffic for
-    /// the session's AHR file (`specs/Halt-Discovery.md` § "LLM traffic
-    /// capture in AHR"). Needs the notification socket's event channel; without
-    /// one there is nobody to publish to and nothing is captured.
+    /// Observe every exchange of this listener: publish it, redacted, as LLM
+    /// traffic for the session's AHR file (`specs/Halt-Discovery.md` § "LLM
+    /// traffic capture in AHR"), and/or watch the session for silence
+    /// (§ "Session silence detection"). Both need the notification socket's
+    /// event channel; without one there is nobody to publish to.
     #[must_use]
-    pub fn with_llm_traffic_capture(
+    pub fn with_exchange_monitors(
         mut self,
-        capture: Arc<crate::traffic_capture::LlmTrafficCapture>,
+        monitors: crate::traffic_capture::ExchangeMonitors,
     ) -> Self {
-        self.interceptor = self.interceptor.with_llm_traffic_capture(capture);
+        self.interceptor = self.interceptor.with_exchange_monitors(monitors);
         self
     }
 
@@ -1281,10 +1283,12 @@ struct MitmProxyContext {
     /// ([`crate::overload`]; `specs/Halt-Discovery.md` § "Provider overload
     /// absorption").
     overload_policy: crate::overload::OverloadPolicy,
-    /// The session's full LLM traffic capture (HD-AREQ5,
-    /// `specs/Halt-Discovery.md` § "LLM traffic capture in AHR"). `None` unless
-    /// `[monitoring] record-llm-traffic-in-ahr` is on for a trusted session.
-    llm_traffic: Option<Arc<crate::traffic_capture::LlmTrafficCapture>>,
+    /// What observes every exchange of this listener: the session's full LLM
+    /// traffic capture (HD-AREQ5, `[monitoring] record-llm-traffic-in-ahr`)
+    /// and the session-silence watch (HD-AREQ2,
+    /// `[anti_halting.proxy_silence]`). Two independent opt-ins, so the
+    /// monitors may hold either, both or neither.
+    monitors: crate::traffic_capture::ExchangeMonitors,
 }
 
 /// Per-connection rewriting of what an intercepted request presents upstream,
@@ -2377,10 +2381,11 @@ async fn observe_upstream_status(
     }
 }
 
-/// Open the AHR traffic capture of one exchange (HD-AREQ5), when the session
-/// captures its LLM traffic and a recorder can be told. `body` is the request
-/// as it goes upstream, after the proxy's own request stages (a shielded body
-/// is captured shielded).
+/// Open the observation of one exchange — the AHR traffic capture (HD-AREQ5)
+/// and the session-silence watch (HD-AREQ2) — when either is on for this
+/// session and a recorder can be told. `body` is the request as it goes
+/// upstream, after the proxy's own request stages (a shielded body is
+/// captured shielded).
 #[allow(clippy::too_many_arguments)]
 fn begin_traffic_exchange(
     context: &MitmProxyContext,
@@ -2391,10 +2396,9 @@ fn begin_traffic_exchange(
     inference: bool,
     headers: &[(String, String)],
     body: &[u8],
-) -> Option<crate::traffic_capture::TrafficExchange> {
-    let capture = context.llm_traffic.as_ref()?;
+) -> Option<crate::traffic_capture::ObservedExchange> {
     let tx = context.event_tx.as_ref()?;
-    capture.begin(
+    context.monitors.begin(
         tx,
         crate::traffic_capture::ExchangeStart {
             transport,
@@ -2410,7 +2414,7 @@ fn begin_traffic_exchange(
 
 /// The response head of a reqwest response, for the traffic capture.
 fn traffic_response_head(
-    traffic: &mut Option<crate::traffic_capture::TrafficExchange>,
+    traffic: &mut Option<crate::traffic_capture::ObservedExchange>,
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
 ) {
@@ -2791,7 +2795,9 @@ where
             &request_body,
             &response_summary,
             Some(&context.cost_capture),
-            traffic.as_ref().map(crate::traffic_capture::TrafficExchange::exchange_id),
+            traffic
+                .as_ref()
+                .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id),
         );
     }
     record_account_cache_exchange(
@@ -3154,7 +3160,9 @@ async fn handle_h2_request(
             &request_body,
             &response_summary,
             Some(&context.cost_capture),
-            traffic.as_ref().map(crate::traffic_capture::TrafficExchange::exchange_id),
+            traffic
+                .as_ref()
+                .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id),
         );
     }
     record_account_cache_exchange(
@@ -3375,7 +3383,7 @@ where
     let mut ws_waited = std::time::Duration::ZERO;
     // HD-AREQ5: the turn in flight, captured as one exchange (its
     // `response.create` and the server frames up to its terminal event).
-    let mut ws_traffic: Option<crate::traffic_capture::TrafficExchange> = None;
+    let mut ws_traffic: Option<crate::traffic_capture::ObservedExchange> = None;
 
     'relay: loop {
         tokio::select! {
@@ -3617,7 +3625,7 @@ where
                                 Some(&context.cost_capture),
                                 ws_traffic
                                     .as_ref()
-                                    .map(crate::traffic_capture::TrafficExchange::exchange_id),
+                                    .and_then(crate::traffic_capture::ObservedExchange::captured_exchange_id),
                             );
                             // One `response.completed` is one served turn: ledger
                             // it as a 200 exchange of this socket.
@@ -4536,7 +4544,7 @@ async fn write_http11_upstream_response_stream<W>(
     headers: &reqwest::header::HeaderMap,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
-    mut traffic: Option<&mut crate::traffic_capture::TrafficExchange>,
+    mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
@@ -4624,7 +4632,7 @@ async fn send_h2_upstream_response_stream(
     send_stream: &mut h2::SendStream<Bytes>,
     response: reqwest::Response,
     mut plaintext_body: Option<&mut tokio::fs::File>,
-    mut traffic: Option<&mut crate::traffic_capture::TrafficExchange>,
+    mut traffic: Option<&mut crate::traffic_capture::ObservedExchange>,
     note_stage: Option<ResponseNoteStage>,
     terminate_on_sse_terminal: bool,
     rehydrator: Option<&ResponseRehydrator>,
@@ -7853,7 +7861,7 @@ mod tests {
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
-            llm_traffic: None,
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -8093,7 +8101,7 @@ mod tests {
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
-            llm_traffic: None,
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -10537,7 +10545,7 @@ data: [DONE]
             upstream_hooks: None,
             collection_mode: None,
             overload_policy: crate::overload::OverloadPolicy::default(),
-            llm_traffic: None,
+            monitors: crate::traffic_capture::ExchangeMonitors::default(),
         }
     }
 

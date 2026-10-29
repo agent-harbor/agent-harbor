@@ -1240,6 +1240,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::PriorityChanged(_) => "priority_changed",
         SessionEvent::LlmTraffic(_) => "llm_traffic",
         SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
+        SessionEvent::ProxySilence(_) => "proxy_silence",
     }
 }
 
@@ -1408,6 +1409,12 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::LlmTrafficCapReached(event) => format!(
             "LLM traffic capture stopped at its cap ({} of {} bytes)",
             event.captured_bytes, event.max_bytes
+        ),
+        SessionEvent::ProxySilence(event) => format!(
+            "Session silence {}: {} after {} ms",
+            String::from_utf8_lossy(&event.state),
+            String::from_utf8_lossy(&event.class),
+            event.silent_ms
         ),
     }
 }

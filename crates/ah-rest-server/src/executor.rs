@@ -1000,6 +1000,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::PriorityChanged(_) => "priority_changed",
         SessionEvent::LlmTraffic(_) => "llm_traffic",
         SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
+        SessionEvent::ProxySilence(_) => "proxy_silence",
     }
 }
 
@@ -8077,6 +8078,7 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::QuestionAsked(_))
                             | Ok(ExpectedEventRequest::RateLimitAbsorbed(_))
                             | Ok(ExpectedEventRequest::LlmTraffic(_))
+                            | Ok(ExpectedEventRequest::ProxySilence(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are
