@@ -876,15 +876,6 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         ],
     },
     CoveredPtySource {
-        // Only the passthrough variant launches `ah agent record --passthrough`,
-        // which allocates the recorder PTY.
-        path: "crates/ah-cli/tests/direct_session_activity.rs",
-        filter_fragments: &[
-            "package(ah-cli)",
-            "binary(direct_session_activity) & test(passthrough_claude_stop_hook_projects_awaiting_input_into_session_show)",
-        ],
-    },
-    CoveredPtySource {
         // `run_ah_on_pty` drives the held-login prompts on an openpty pair.
         path: "crates/ah-cli/tests/held_login_custody_e2e.rs",
         filter_fragments: &[
@@ -898,6 +889,21 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &[
             "package(ah-cli)",
             "binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)",
+        ],
+    },
+    CoveredPtySource {
+        // The private tmux server the real-TUI tests type into; the only
+        // binary that uses it whole is `codex_hook_trust_e2e`.
+        path: "crates/ah-cli/tests/common/private_tmux.rs",
+        filter_fragments: &["package(ah-cli) & binary(codex_hook_trust_e2e)"],
+    },
+    CoveredPtySource {
+        // Three real-TUI tests (Codex on a held login, agy and Claude on
+        // proxy logins) run in private tmux servers; the rest of the binary
+        // drives no terminal.
+        path: "crates/ah-cli/tests/held_login_remote_launch_e2e.rs",
+        filter_fragments: &[
+            "package(ah-cli) & binary(held_login_remote_launch_e2e) & test(/^(e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review|e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner|e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session)$/)",
         ],
     },
     CoveredPtySource {
@@ -937,11 +943,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
 /// other than [`PTY_GROUP`], chosen for it on purpose and sized there.
 ///
 /// These run real coding agents for tens of minutes (or the launcher's tmux
-/// sessions next to its proxy/agent fork tree), and their overrides already
-/// serialize them under `acp-spawn-heavy` (max-threads = 1) with a budget
-/// derived from measured runs. Moving them into the two-slot PTY pool would
+/// sessions next to its proxy/agent fork tree, or a private daemon per case),
+/// and their overrides already serialize them under `acp-spawn-heavy` or
+/// `daemon-spawn-heavy` (max-threads = 1) with a budget derived from measured
+/// runs. Moving them into the two-slot PTY pool would
 /// hold one of its slots for up to 80 minutes. A serialized group still bounds
-/// the PTY load they add: at most one of them runs beside the pool's two.
+/// the PTY load they add: at most one per such group runs beside the pool's two.
 #[derive(Debug)]
 struct SerializedPtySource {
     path: &'static str,
@@ -950,6 +957,14 @@ struct SerializedPtySource {
 }
 
 const PTY_SOURCES_IN_SERIALIZED_GROUPS: &[SerializedPtySource] = &[
+    SerializedPtySource {
+        // Its passthrough case launches `ah agent record --passthrough`,
+        // which allocates the recorder PTY; every case cold-starts a private
+        // daemon, which is why the whole binary is in `daemon-spawn-heavy`.
+        path: "crates/ah-cli/tests/direct_session_activity.rs",
+        group: "daemon-spawn-heavy",
+        filter_fragments: &["direct_session_activity"],
+    },
     SerializedPtySource {
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs",
         group: "acp-spawn-heavy",
@@ -9657,8 +9672,11 @@ fn nested_cargo(root: &Path) -> Command {
 #[ignore = "run by the prebuild-nested-cargo-catalog-targets nextest setup script"]
 fn prebuild_nested_cargo_catalog_targets() {
     let root = workspace_root();
+    let started = std::time::Instant::now();
     let check = |what: &str, result: io::Result<Output>| {
         let output = result.unwrap_or_else(|err| panic!("{what}: failed to start: {err}"));
+        // The setup script's log names how long each stage took.
+        eprintln!("prebuild: {what} done at {:?}", started.elapsed());
         assert!(
             output.status.success(),
             "{what}: {}\n--- stderr ---\n{}",
@@ -9687,6 +9705,10 @@ fn prebuild_nested_cargo_catalog_targets() {
     );
     // Panics with its own log on failure.
     pgcrypto_resolution_metadata(&root);
+    eprintln!(
+        "prebuild: shared-pgcrypto targets done at {:?}",
+        started.elapsed()
+    );
 }
 
 fn run_nextest_list_for_layer4_budget_test(root: &Path) -> io::Result<Output> {

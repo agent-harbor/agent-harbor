@@ -645,11 +645,21 @@ probe_agent_binary() {
   fi
 }
 
-probe_agent_binary opencode-local AH_TEST_OPENCODE_INCOMPATIBLE \
-  "OpenCode binary pre-flight"
+# A wrapper started from inside a run (the cargo-test-catalog checks start
+# dozens) inherits the outer run's results: each incompatibility variable the
+# outer probe set, and this marker that it probed. `opencode-local --version`
+# alone took 3s of a bare 7.4s wrapper run on hms (2026-10-29, load ~65), and
+# up to its 5s bound under load. Measured on the ten wrapper-spawning checks in
+# nextest_resource_config_tests at load 60-68: without this, three of them hit
+# their 60s budget; with it, the slowest took 41s.
+if [[ -z "${AH_TEST_AGENT_BINARY_PROBES_DONE:-}" ]]; then
+  probe_agent_binary opencode-local AH_TEST_OPENCODE_INCOMPATIBLE \
+    "OpenCode binary pre-flight"
 
-probe_agent_binary grok AH_TEST_GROK_INCOMPATIBLE \
-  "Grok Build CLI binary pre-flight"
+  probe_agent_binary grok AH_TEST_GROK_INCOMPATIBLE \
+    "Grok Build CLI binary pre-flight"
+  export AH_TEST_AGENT_BINARY_PROBES_DONE=1
+fi
 
 # ── Pre-flight: FUSE runtime availability ────────────────────────────────
 # Most macOS developers do NOT have macFUSE installed (it needs a system

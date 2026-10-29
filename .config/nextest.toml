@@ -170,11 +170,14 @@ setup = 'build-standalone-cli-binaries'
 # cold `ah-cli` test build then ran inside one test's budget (two were killed
 # at 600s on 2026-10-27, load ~140). Built here instead, by running the same
 # invocations once in the setup phase. A cold build of these targets is real
-# work, so the budget is 120s x 30 = 60 minutes; a warm one is a fingerprint
-# check of a few seconds per invocation.
+# work: 46 minutes at load ~120, over an hour at load ~190; warm, about two
+# minutes of fingerprint checks. nextest cancels the whole run when a setup
+# script fails or is killed, so nextest does not kill this one: the script
+# bounds itself (2h) and exits 0 on failure, leaving the four checks to build
+# for themselves.
 [scripts.setup.prebuild-nested-cargo-catalog-targets]
 command = ['bash', 'scripts/prebuild-nested-cargo-catalog-targets-for-tests.sh']
-slow-timeout = { period = "120s", terminate-after = 30 }
+slow-timeout = { period = "300s" }
 
 [[profile.default.scripts]]
 filter = 'package(cargo-test-catalog) & test(/^e2e_/)'
@@ -1377,11 +1380,11 @@ slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 # launch waits up to 60s per screen in the test itself, and the held-login
 # test drives two interactive launches through a real REST server and remote
 # proxy, so the default 60-second budget would kill them before their own
-# diagnostics.
+# diagnostics. The real agy and Claude TUIs on proxy logins run in private
+# tmux servers too, so they share the pool and the budget.
 filter = '''
 package(ah-cli) & binary(codex_hook_trust_e2e)
-| package(ah-cli) & binary(held_login_remote_launch_e2e) & test(e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review)
-| package(ah-cli) & binary(held_login_remote_launch_e2e) & test(e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner)
+| package(ah-cli) & binary(held_login_remote_launch_e2e) & test(/^(e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review|e2e_real_agy_tui_on_a_proxy_google_login_leaves_no_not_signed_in_banner|e2e_real_claude_tui_on_a_proxy_setup_token_shows_a_subscription_session)$/)
 '''
 test-group = 'host-interactive-e2e'
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
@@ -1883,7 +1886,6 @@ package(ah-mux) & (
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
   | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
-  | binary(direct_session_activity) & test(passthrough_claude_stop_hook_projects_awaiting_input_into_session_show)
   | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
 | package(ah-cli) & binary(remote_agent_matrix)
@@ -2344,7 +2346,6 @@ package(ah-mux) & (
   | test(repo_init_dry_run_uses_ah_lib_prompt_fragments)
   | test(/server::in_vm_local_services::tests::/)
   | binary(/^(credentials_email_forwarding|held_login_custody_e2e|recorder_terminal_input_e2e|vault_account_credentials_e2e)$/)
-  | binary(direct_session_activity) & test(passthrough_claude_stop_hook_projects_awaiting_input_into_session_show)
   | binary(sub_session_reporting) & test(/recorder_observation_survives_teardown_and_outer_settlement$/)
 )
 | package(ah-cli) & binary(remote_agent_matrix)

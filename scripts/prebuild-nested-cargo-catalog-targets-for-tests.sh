@@ -38,21 +38,30 @@ status=0
 cargo nextest list --cargo-quiet --offline --list-type binaries-only --message-format json \
   -p cargo-test-catalog --test nextest_resource_config_tests >"$log.json" 2>"$log" || status=$?
 if [[ $status -ne 0 ]]; then
-  echo "ERROR: cargo nextest list for nextest_resource_config_tests failed (exit $status)." >&2
-  echo "       log: $log ($(wc -c <"$log") bytes)" >&2
-  exit "$status"
+  echo "WARNING: cargo nextest list for nextest_resource_config_tests failed (exit $status);" \
+    "skipping the prebuild. log: $log" >&2
+  exit 0
 fi
 binary=$(grep -o '"binary-path":"[^"]*"' "$log.json" | sed 's/^"binary-path":"//; s/"$//' |
   grep -E '/nextest_resource_config_tests-[^/]*$' | tail -n 1)
 if [[ -z "$binary" || ! -x "$binary" ]]; then
-  echo "ERROR: no nextest_resource_config_tests binary in $log.json." >&2
-  exit 1
+  echo "WARNING: no nextest_resource_config_tests binary in $log.json; skipping the prebuild." >&2
+  exit 0
 fi
 
-"$binary" --ignored --exact prebuild_nested_cargo_catalog_targets >>"$log" 2>&1 || status=$?
+# Never fail the run. nextest cancels EVERY test when a setup script fails, so
+# a prebuild that cannot finish (a cold build at load ~190 took longer than an
+# hour on 2026-10-29) must not take the other 65 checks with it. On failure the
+# four checks build what they need themselves, as they did before this script.
+# The bound stops a wedged build; `timeout` signals its whole process group, so
+# the nested cargo goes with the test binary.
+bound="${AH_PREBUILD_NESTED_CARGO_BOUND:-2h}"
+timeout "$bound" "$binary" --ignored --exact --nocapture prebuild_nested_cargo_catalog_targets >>"$log" 2>&1 ||
+  status=$?
 if [[ $status -ne 0 ]]; then
-  echo "ERROR: prebuilding the nested-cargo catalog targets failed (exit $status)." >&2
-  echo "       log: $log ($(wc -c <"$log") bytes)" >&2
+  echo "WARNING: prebuilding the nested-cargo catalog targets failed (exit $status;" \
+    "124 is the $bound bound); the e2e_* checks will build them themselves." >&2
+  echo "         log: $log ($(wc -c <"$log") bytes)" >&2
   tail -n 40 "$log" >&2
-  exit "$status"
 fi
+exit 0
