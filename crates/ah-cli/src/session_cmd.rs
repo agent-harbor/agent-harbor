@@ -4850,20 +4850,38 @@ fn format_session_list_row(session: &Session) -> String {
             .as_deref()
             .map(|outcome| format!("\toutcome: {}", crate::session_report::inert_text(outcome)))
             .unwrap_or_default(),
-        if session.activity.awaiting_input
-            && session
-                .activity
-                .awaiting_input_source
-                .as_deref()
-                .is_some_and(|source| source.starts_with("settle-heuristic:"))
-        {
-            "\tawaiting input (estimated)"
-        } else if session.activity.awaiting_input {
-            "\tawaiting input"
-        } else {
-            ""
-        }
+        format_awaiting_input(session)
+            .map(|phrase| format!("\t{phrase}"))
+            .unwrap_or_default()
     )
+}
+
+/// The words for a session that awaits input, or `None` when it does not:
+/// the one phrase `ah session list` appends as a column and `ah session show`
+/// prints as its `Input:` line, so the two cannot drift.
+///
+/// The wire carries the wait's source as a label (`awaiting_input_source`:
+/// "explicit hook/request identity or a clearly labelled heuristic", per
+/// `specs/Session-Analytics.md` § "Native CLI turn boundaries" — a Claude
+/// wait is the `claude-stop-hook`, a Codex one `codex-task-complete`). A
+/// `settle-heuristic:` label is a recorder's estimate rather than evidence
+/// that the turn ended, so it reads `awaiting input (estimated)`. The label
+/// is an implementation detail: it stays on `--json` and on `show`'s
+/// secondary `signal:` line, and this is the only place that interprets it.
+fn format_awaiting_input(session: &Session) -> Option<&'static str> {
+    if !session.activity.awaiting_input {
+        return None;
+    }
+    let estimated = session
+        .activity
+        .awaiting_input_source
+        .as_deref()
+        .is_some_and(|source| source.starts_with("settle-heuristic:"));
+    Some(if estimated {
+        "awaiting input (estimated)"
+    } else {
+        "awaiting input"
+    })
 }
 
 /// Render a session detail block for `ah session show`.
@@ -4879,12 +4897,18 @@ fn format_session_detail(session: &Session) -> String {
     // The user-set priority (`specs/Inbox-Prioritization.md`), shown for every
     // level so `ah session show` answers what `ah session priority` changed.
     out.push_str(&format!("Priority:  {}\n", session.priority));
-    out.push_str(&format!(
-        "Awaiting input: {}\n",
-        session.activity.awaiting_input
-    ));
+    // The awaiting-input state in the words `ah session list` uses. The raw
+    // label behind it used to be the only thing shown (`Input signal:
+    // settle-heuristic:codex`); it is kept for debugging on a secondary line
+    // under the phrase, never as the state itself.
+    if let Some(phrase) = format_awaiting_input(session) {
+        out.push_str(&format!("Input:     {phrase}\n"));
+    }
     if let Some(source) = &session.activity.awaiting_input_source {
-        out.push_str(&format!("Input signal: {source}\n"));
+        out.push_str(&format!(
+            "           signal: {}\n",
+            crate::session_report::inert_text(source)
+        ));
     }
     if let Some(reason) = &session.activity.failure_reason {
         out.push_str(&format!("Failure:   {reason}\n"));
@@ -5618,6 +5642,63 @@ mod tests {
         }
     }
 
+    /// `ah session list` and `ah session show` say that a session awaits
+    /// input in one human phrase, and a recorder's estimate (a
+    /// `settle-heuristic:` source) is marked `(estimated)` in both. `show`
+    /// used to print `Awaiting input: true` and then the raw label as the
+    /// state (`Input signal: settle-heuristic:codex`); the label now follows
+    /// the phrase on a secondary `signal:` line, and `--json` still carries
+    /// it verbatim.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_and_show_render_awaiting_input_with_one_phrase() {
+        for (source, phrase) in [
+            ("claude-stop-hook", "awaiting input"),
+            ("codex-task-complete", "awaiting input"),
+            ("settle-heuristic:codex", "awaiting input (estimated)"),
+        ] {
+            let mut session = sample_session();
+            session.activity.awaiting_input = true;
+            session.activity.awaiting_input_source = Some(source.to_string());
+
+            let row = format_session_list_row(&session);
+            let listed = row.split('\t').nth(2).expect("the row has an awaiting-input column");
+            assert_eq!(listed, phrase, "{row}");
+
+            let detail = format_session_detail(&session);
+            let shown = detail
+                .lines()
+                .find_map(|line| line.strip_prefix("Input:"))
+                .map(str::trim)
+                .expect("the detail has an Input: line");
+            assert_eq!(listed, shown, "list and show disagree:\n{row}\n{detail}");
+
+            // The raw label is secondary: it never stands as the state, it
+            // follows the phrase, and the line carrying it is labelled.
+            assert!(!detail.contains("Input signal:"), "{detail}");
+            assert!(!detail.contains("Awaiting input: true"), "{detail}");
+            let phrase_at = detail.find(phrase).unwrap();
+            let source_at = detail.find(source).expect("show keeps the source for debugging");
+            assert!(phrase_at < source_at, "{detail}");
+            let source_line = detail.lines().find(|line| line.contains(source)).unwrap();
+            assert!(
+                source_line.trim_start().starts_with("signal:"),
+                "{source_line:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(&session.activity).unwrap()["awaiting_input_source"],
+                serde_json::Value::String(source.to_string()),
+                "the wire keeps the raw label"
+            );
+        }
+
+        // A session that does not await input says nothing about it in either.
+        let session = sample_session();
+        assert!(!format_session_list_row(&session).contains("awaiting input"));
+        assert!(!format_session_detail(&session).contains("awaiting input"));
+        assert!(!format_session_detail(&session).contains("Awaiting input:"));
+    }
+
     /// `ah session show` surfaces a restore by prompt replay with its
     /// warning (`specs/Agent-Time-Travel.md`); a resumed session shows none.
     #[test]
@@ -5997,6 +6078,14 @@ mod tests {
             // "running" appears; the serde value matches, so the omit-list
             // only documents that fact.
             ("/status", "asserted via lower-case 'running'"),
+            // The flag renders as the shared awaiting-input phrase when true
+            // (`Input:     awaiting input`) and as no line at all when
+            // false, exactly as `ah session list` prints no column; the
+            // literal `false` is not user-facing text.
+            (
+                "/awaiting_input",
+                "false renders as the absence of the Input: line",
+            ),
         ];
 
         let mut missing = Vec::new();
