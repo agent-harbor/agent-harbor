@@ -1,0 +1,232 @@
+#+TITLE: A read-only investigation trips =thinking.stall= as =analysis_paralysis=: the agent's =Read=, =Grep= and =Glob= tool calls never move the detector's baseline, while the same reads issued through a shell command do
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-29
+  :observed_in: agent-harbor @ 6fd66f201d0 (code read there; the running build was =ah 0.6.16-dev=, checkout =dd58b402a338=)
+  :area: crates/ah-stall-detector/src/detector.rs, crates/ah-command-trace-server/src/anti_halting/monitor.rs, crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs, crates/ah-notification-routing/src/agent_session_anti_halting.rs, specs/Agent-Anti-Halting.md
+  :END:
+
+* Observed
+
+  During a managed dogfood wave the class-1 =thinking.stall= notification was
+  published, at severity =warning=, for sessions that were reading specs and
+  code to decide *whether* a change was needed. The line each agent was made
+  to read is the one =behaviour_summary=
+  (=crates/ah-notification-routing/src/agent_session_anti_halting.rs=)
+  composes for a stall:
+
+  #+begin_example
+  the agent in session <S> has made no meaningful progress for 10m0s: model turns
+  without any workspace change (analysis_paralysis) — no file written, no output
+  produced and no new command run in that time
+  #+end_example
+
+  In several of those sessions the line was retracted a few minutes later, the
+  moment the agent wrote its first file. The agents were not stuck: they were
+  investigating and then decided. (The session ids and the verbatim lines were
+  not kept with this record; the text above is the format the code produces.)
+
+  *Why it fires.* The chain, read at =6fd66f201d0=:
+
+  - =StallDetector::detect_stall= (=crates/ah-stall-detector/src/detector.rs=)
+    concludes once =time_since_meaningful_change()= reaches =stall_timeout= —
+    10 minutes by default (=ThinkingStallSettings::default= in
+    =crates/ah-command-trace-server/src/anti_halting/config.rs=). It then
+    classifies in a fixed order: thrashing; then =analysis_paralysis= when
+    =api_calls_since_baseline >= analysis_paralysis_threshold= (default 10);
+    then =research_loop= when =file_reads_since_baseline >=
+    research_loop_threshold= (default 5); otherwise =complete_stall=. A
+    session with ten or more tool calls is therefore always
+    =analysis_paralysis=, whatever those tool calls were.
+  - The baseline moves only in =StallDetector::update=, when
+    =WorkspaceState::has_meaningful_change_from= is true: a changed files
+    hash or write count, more than 100 new bytes of output, or a changed
+    =last_action=. =AntiHaltingMonitor::update_workspace_progress=
+    (=crates/ah-command-trace-server/src/anti_halting/monitor.rs=) builds that
+    state from exactly three session counters — files written, output bytes,
+    last command — and its documentation says why: "Deliberation on its own —
+    model turns and file reads — changes none of them, which is what lets the
+    timeout run out." =AntiHaltingMonitor::record_api_call= and
+    =record_file_read= only *count*; they never move the baseline.
+  - =LiveAntiHalting::agent_activity=
+    (=crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs=) feeds
+    the agent's own tool calls from its native session file: every
+    =AgentActivity::ToolCall= is =record_api_call= ("deliberately not counted
+    as progress — asking for a tool is not making a change"), and a
+    successful read-tool call is additionally =record_file_read=. Only the
+    names =reads_files= recognises — =Read=, =read_file=, =view=, =cat= and
+    their notebook cousins — are file reads at all; =Grep=, =Glob=, =WebFetch=
+    and =WebSearch= are plain model turns to the detector.
+  - A command the shim traces is treated differently. When a command starts,
+    =LiveAntiHalting= calls =record_command_action= and sets =last_command=
+    ("a new command is meaningful progress for the thinking-stall detector's
+    baseline"), and every byte it prints is added to =session_output_bytes=
+    ("Output is progress"). So =Bash: grep -rn foo crates/= resets the clock
+    and the =Grep= tool does not; =Bash: cat specs/X.md= resets it and
+    =Read specs/X.md= does not.
+  - =AntiHaltingMonitor::check_stall_detection= publishes only while the agent
+    is "still working" (a model turn or read within =warning_timeout=, 5
+    minutes), and retracts the standing line (=StallCleared=) when
+    =detect_stall= stops answering: the baseline moved (a write, output, a
+    new command, a new human instruction) or the agent went quiet for
+    =warning_timeout=. That is the retraction the wave saw: the first write.
+  - =behaviour_event= publishes both =loop.detected= and =thinking.stall= at
+    =EventSeverity::Warning=, =trust: substrate=. Nothing distinguishes a
+    stall made of reads from one made of turns with no tool calls at all.
+
+  The tests pin this as intended:
+  =test_loop_and_stall_detectors_publish_interventions_in_live_session=
+  (=live_anti_halting.rs=) feeds five successful read-tool calls and no
+  write, expects a published =research_loop=, and expects the retraction on
+  the first =file_written=; =only_meaningful_progress_moves_the_thinking_stall_baseline=
+  (=crates/ah-command-trace-server/src/anti_halting/tests.rs=) pins the
+  three-counter baseline.
+
+  So for an investigate-then-decide task the sequence is: the agent reads the
+  spec and the code with =Read=/=Grep=/=Glob= for ten minutes with ten or more
+  tool calls and no shell command; a =warning= telling it that it "has made no
+  meaningful progress" is injected into its context; it reaches a decision and
+  writes a file; the warning is retracted.
+
+* Expected
+
+  The firing is *specified*, and this record attributes it before proposing a
+  change. =specs/Agent-Anti-Halting.md= § "How it is wired, and what
+  'meaningful progress' means here":
+
+  #+begin_quote
+  What deliberately does *not* move it: model turns and file reads. Those are
+  counted instead, and they are what the classification is made of —
+  =analysis_paralysis= (turns without a change, =track_tool_call_rate = false=
+  stops counting them), =research_loop= (reads without a write), =thrashing=
+  (write/delete cycles on the same files).
+  #+end_quote
+
+  #+begin_quote
+  What the two rules leave is the case worth reporting: the agent is doing
+  things and none of them changes anything.
+  #+end_quote
+
+  and the same section's sample re-anchor message describes exactly a
+  read-only stretch — "STALL TYPE: analysis_paralysis / You appear to be
+  gathering information without taking action … Read src/auth/refresh.rs (3
+  times) … No edits attempted" — with the forced action for
+  =analysis_paralysis= being "Make smallest possible edit and run tests".
+  =specs/Agent-Notification-Channel.md= § "The two behavioural detectors
+  (M12)" adds the retraction contract that was honoured: "the pattern
+  stopping — the agent runs something else, writes a file, or is given a new
+  instruction — *retracts* it".
+
+  A read-only investigation is therefore in scope by design, and the detector
+  is conformant. Two things are nonetheless at odds with the specification's
+  own line, and they are what this issue records:
+
+  1. *The boundary is drawn by transport, not by what the agent did.* The
+     spec says "a new command was run" is progress and "file reads" are not.
+     It does not say that a file read through a shell is progress and the
+     same read through the agent's read tool is not, yet that is the
+     observable rule: =cat=/=grep= under =Bash= move the baseline and
+     =Read=/=Grep= do not. The same investigation concludes or does not
+     depending on which tool the agent reached for, and an agent without a
+     recorder session watcher (the spec names nine that have one) is seen
+     only through its commands, so it can never reach =analysis_paralysis= at
+     all. Not specified. Proposed: the spec states which of the two rules is
+     meant, and the detector follows it either way.
+
+  2. *The design's cost for investigate-then-decide work is not stated.* The
+     section is written around a task whose deliverable is an edit; its only
+     remedy is an edit. For a review, a triage, or an investigation whose
+     correct outcome may be "no change" (or an issue filed in a different
+     tree), a reads-only stall is a false positive delivered as a
+     =trust: substrate= =warning= into the agent's own context, with advice
+     that nudges toward an unnecessary write. The retraction a few minutes
+     later is the evidence that nothing was wrong. Not specified. Proposed:
+     either a distinct read-only tool call defers the stall the way a distinct
+     shell command does, or a stall that rests on reads is published below
+     =warning=, with =warning= kept for turns that call no tool at all; and
+     whichever is chosen, § "How it is wired" names the trade-off.
+
+* Evidence
+
+  Code read at =6fd66f201d0= (branch =land/pushegress=, of which the local
+  =dev= is an ancestor): =StallDetector::detect_stall= and =StallDetector::update=
+  in =crates/ah-stall-detector/src/detector.rs=;
+  =WorkspaceState::has_meaningful_change_from= in
+  =crates/ah-stall-detector/src/state.rs=;
+  =AntiHaltingMonitor::{record_api_call, record_file_read,
+  update_workspace_progress, check_stall_detection}= in
+  =crates/ah-command-trace-server/src/anti_halting/monitor.rs=;
+  =ThinkingStallSettings::default= (=stall_timeout= 10m, =warning_timeout=
+  5m) and =StallDetectorConfig::default= (=analysis_paralysis_threshold= 10,
+  =research_loop_threshold= 5); =LiveAntiHalting::agent_activity=, the
+  command-start path that sets =last_command=, the output path that grows
+  =session_output_bytes=, and =reads_files= in
+  =crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs=;
+  =behaviour_event= and =behaviour_summary= in
+  =crates/ah-notification-routing/src/agent_session_anti_halting.rs=. The
+  dogfood sessions themselves were not re-examined; the trigger is inferred
+  from the code and from the shape of what was observed (a =warning= after
+  ten minutes of reading, retracted on the first write), not measured in a
+  session log.
+
+  Search before filing: the mainline could not be fetched from inside this
+  session (=git fetch origin dev= → =CONNECT tunnel failed, response 502=,
+  the failure recorded in
+  [[file:2026-10-29-a-sandboxed-session-cannot-push-or-fetch-its-branch-because-git-egress-has-no-sanctioned-route.org]]);
+  the tree is =land/pushegress= @ =6fd66f201d0=, which contains the local
+  =dev=. =git log -i -S'<term>' -- issues/= for =thinking.stall=,
+  =analysis_paralysis= and =research_loop= finds no record, live or deleted;
+  =git log --all -- 'issues/*stall*'= finds only command-stall (hang ladder)
+  records. =milestones/Agent-Anti-Halting.status.md= marks M30 "Agent
+  Thinking Stall Detector" completed as wired above, and
+  =milestones/2026-09-26-Agent-Notification-Channel.milestones.org= (M12)
+  plans no change to what counts as progress.
+
+* Suggested direction
+
+  Three shapes, in rising order of behaviour change; the first two are
+  mutually exclusive, the third goes with either.
+
+  1. *Severity by what the stall is made of.* Keep the conclusion and its
+     retraction exactly as they are, and in =behaviour_event= publish a
+     =thinking.stall= whose conclusion rests on reads (=research_loop=, or
+     =analysis_paralysis= with reads since the baseline) at =info=, reserving
+     =warning= for model turns with no tool call at all. Cost: the
+     =BehaviourConclusion= would need to carry whether reads were seen, and
+     the spec's forced-action table would need an =info= row; a genuine
+     information-gathering loop is still told, just more quietly.
+
+  2. *A distinct read is progress; a repeated read is the loop detector's.*
+     Let a successful read-tool call with a path (or a =Grep=/=Glob= with a
+     new query) move =last_action= the way a new shell command does, so an
+     investigation that keeps opening *different* files never concludes,
+     while the loop detector's =read_loop= still catches the same file read
+     again and again. This makes the two transports agree. Cost: it removes
+     =research_loop= in practice (reads without a write cannot accumulate
+     across a moving baseline), and an agent reading a hundred different
+     files for an hour is never told, which the current spec explicitly wants
+     told.
+
+  3. *Say it in the spec.* Whichever rule is kept, § "How it is wired, and
+     what 'meaningful progress' means here" states that a read through a
+     traced command is progress while a read through a read tool is not (or
+     that both are, or neither), and names the investigate-then-decide cost.
+     This alone changes no behaviour and is the cheapest honest outcome.
+
+  A hypothesis worth testing on the next wave before choosing: if the
+  agents that tripped had also been running read-only shell commands they
+  would not have concluded, so the asymmetry (1) describes may be the whole
+  of the false-positive rate, in which case (2) or (3) is enough.
+
+* Related
+
+  - =specs/Agent-Anti-Halting.md= § "Agent Thinking Stall Detector" and
+    § "How it is wired, and what 'meaningful progress' means here".
+  - =specs/Agent-Notification-Channel.md= § "The two behavioural detectors
+    (M12)" — the once-and-retracted contract, which was honoured.
+  - [[file:2026-10-29-a-sandboxed-session-cannot-push-or-fetch-its-branch-because-git-egress-has-no-sanctioned-route.org]]
+    — why the mainline sync before filing could not be done from here.
+  - =milestones/Agent-Anti-Halting.status.md= M30; the live wiring is Agent
+    Notification Channel M12.
