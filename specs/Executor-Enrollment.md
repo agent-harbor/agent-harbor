@@ -740,7 +740,11 @@ inventory and an executor that predates it, which advertises no such feature,
 reads as `unknown`. `GET /api/v1/executors` reports it as `sessionRoot`,
 `ah executor list` as a `session-root=` column, and `ah health` prints it for
 the host it runs on. It is a label only: no placement rule reads it and
-nothing is refused because of it.
+nothing is refused because of it. It is also the executor's own claim, and
+nothing checks it: an executor can report any value, so the label tells an
+operator about a host they trust, never the server about one it does not.
+Trusting what a host says about how it runs sessions is decision D4 below
+(K2b), and only for a platform-minted managed-class issuance.
 
 **The phased plan** (tracked in
 `issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`):
@@ -751,8 +755,8 @@ nothing is refused because of it.
 2. **K2**: on managed hosts, every session runs in a guest VM of its own while
    the host keeps the identity; the platform `ProvisioningBackend` that
    creates them. The owner settled its design on 2026-10-28:
-   - **D1. A QEMU/KVM guest counts as a microVM** (`IsolationBoundary::MicroVm`
-     in the platform orchestrator): each session gets its own kernel, which is
+   - **D1. A QEMU/KVM guest counts as a microVM** (`IsolationMechanism::MicroVm`
+     in the platform orchestrator's `IsolationBoundary`): each session gets its own kernel, which is
      the boundary that matters. A managed Linux host therefore needs
      `/dev/kvm`; Firecracker and Cloud Hypervisor stay optional.
    - **D2. The host reaches the guest; the guest never reaches the host.** The
