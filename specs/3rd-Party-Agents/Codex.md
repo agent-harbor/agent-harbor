@@ -89,6 +89,35 @@ together with their trust state (`ah_agents::agent_compaction::launch`), rather
 than `--dangerously-bypass-hook-trust`, which would also run any hook a repository
 ships. `PreCompact` and `PostCompact` carry `trigger` (`manual` / `auto`).
 
+### Hook trust follows a relocated `CODEX_HOME`
+
+The user's own hooks (`$CODEX_HOME/hooks.json`, `[hooks]` in
+`$CODEX_HOME/config.toml`) are trusted under keys naming those files by
+absolute path, `CODEX_HOME` canonicalized (`codex-rs/utils/home-dir`). When
+Agent Harbor runs Codex with a `CODEX_HOME` other than the one the user
+reviewed their hooks in, holding the same files, every trusted hook would
+have a new key and no state: Codex 0.165 then opens "Hooks need review" at
+the start of an interactive session (`codex-rs/tui/src/startup_hooks_review.rs`)
+and a non-interactive one skips the hooks. Two launches do this: an isolated
+session home, which copies the user's `config.toml` into its `.codex`, and a
+remote-mode launch on a held login, whose session-scoped `held-login-<id>/`
+links every entry of the prepared directory
+([Placeholder logins](../Remote-LLM-Proxy-Placeholder-Logins.md), decision
+Q101).
+
+Both carry the user's trust with them (`ah_agents::codex_hook_trust`): each
+`hooks.state` entry of the relocated `config.toml` whose source is
+`config.toml` or `hooks.json` directly in the directory the files came from
+(the prepared directory, the user's `~/.codex` or an explicit `CODEX_HOME`)
+is re-keyed onto the same file in the relocated home, its recorded hash
+unchanged, and handed to Codex in the session-flags layer, merged into the
+launch's one `-c hooks={…}` override. Nothing is written, and only a hook
+whose identity is exactly the one the user trusted runs; a new or changed
+hook, and every hook a repository ships, still needs review. A host-home
+launch on the caller's own `CODEX_HOME` needs no carry. Agent Harbor's own
+`-c` hooks are trusted as described above, and on Codex 0.165 a plain
+launch installs none (the notification hook is verified for 0.162.1 only).
+
 Compaction is triggered by `/compact` in the TUI or `thread/compact/start` on the
 app-server, and is reported as a `contextCompaction` thread item. `compact_prompt`
 replaces the summarization prompt of a **local** compaction; with a provider that

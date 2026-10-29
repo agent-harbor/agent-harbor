@@ -411,6 +411,39 @@ pub(crate) fn write_placeholder_home(
     })
 }
 
+/// The Codex arguments `args` of `prepared`, with the user's hook trust
+/// carried into the session-scoped directory `home` (decision Q101).
+///
+/// Codex keys a hook's trust by the path of the file declaring it
+/// (`$CODEX_HOME/hooks.json`, `$CODEX_HOME/config.toml`), and the linked
+/// files of `home` are new paths, so without this every hook the user
+/// trusted would be "new" and an interactive Codex would open its hooks
+/// review at start ([`ah_agents::codex_hook_trust`]). The trust recorded for
+/// the directory the links point into (the prepared configuration
+/// directory) and for the user's own `~/.codex` (whose `config.toml` an
+/// isolated session home copies) is re-keyed onto `home`, hashes unchanged,
+/// and travels in the session-flags layer; nothing is written.
+pub(crate) fn codex_args_with_carried_hook_trust(
+    prepared: &std::process::Command,
+    home: &PlaceholderHome,
+    args: Vec<std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    #[cfg(unix)]
+    let origins: Vec<PathBuf> = prepared_config_dir(prepared, AgentSoftware::Codex)
+        .into_iter()
+        .chain(ah_core::resolve_real_user_home().map(|real| real.join(".codex")))
+        .collect();
+    // Nothing is linked into the directory on other platforms (see
+    // `write_placeholder_home`), so it holds no configuration to re-key.
+    #[cfg(not(unix))]
+    let origins: Vec<PathBuf> = {
+        let _ = prepared;
+        Vec::new()
+    };
+    let carried = ah_agents::codex_hook_trust::relocated_hook_states(&home.dir, &origins);
+    ah_agents::codex_hook_trust::merge_hook_states_into_args(args, &carried)
+}
+
 /// Goose's variable relocating its configuration, data and state directories
 /// to `<root>/config`, `<root>/data` and `<root>/state` (Goose 1.50.1
 /// `config/paths.rs`).

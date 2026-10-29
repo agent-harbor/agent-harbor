@@ -1337,6 +1337,20 @@ test-group = 'agentharborfs-interpose-singleton'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 
 [[profile.default.overrides]]
+# Real Codex TUIs in private tmux panes (FC4 UXFIX 5, HL18 of
+# milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org). Each
+# launch waits up to 60s per screen in the test itself, and the held-login
+# test drives two interactive launches through a real REST server and remote
+# proxy, so the default 60-second budget would kill them before their own
+# diagnostics.
+filter = '''
+package(ah-cli) & binary(codex_hook_trust_e2e)
+| package(ah-cli) & binary(held_login_remote_launch_e2e) & test(e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review)
+'''
+test-group = 'host-interactive-e2e'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # `repo_init_runs_agent_session_with_mock_provider` drives three pseudo-terminal
 # matrix cells, each with its own 90-second harness timeout before the test can
 # write per-cell log-path diagnostics. Keep nextest's default profile outside

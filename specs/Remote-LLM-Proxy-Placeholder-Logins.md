@@ -23,7 +23,11 @@ alias) for a `CODEX_HOME` under the system temporary directory
 (`codex-rs/arg0/src/lib.rs`), where the relay directory usually is; it
 links every other entry of the agent's own configuration directory, so
 settings, skills and session history stay the usual ones, and directories
-of sessions older than a week are removed by later launches. (A launch in
+of sessions older than a week are removed by later launches. Codex keys
+the trust of a hook by the path of the file declaring it, so the linked
+`hooks.json` and `config.toml` would make every hook the user trusted "new"
+and an interactive Codex would open "Hooks need review" at start; the
+user's trust is carried into the directory instead (decision Q101). (A launch in
 the caller's own home uses the relay directory instead.) The agent's
 credential variables are removed rather than set to the placeholder,
 because Codex prefers `CODEX_API_KEY` over `auth.json` and an API-key
@@ -341,7 +345,7 @@ simulated providers these tests share.
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q100) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q101) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **What the device's agent sees.**
 
@@ -468,3 +472,41 @@ JSON>` under the session `HOME`'s `.agent-harbor/held-login/`), so the
   a device older than this decision cannot read the new shape and fails the
   capture session, so the fleet updates devices before (or with) the proxy
   host.
+
+- **The user's Codex hooks in the session-scoped directory.** Codex 0.154
+  and later run a hook the user (not an administrator) configured only when
+  `hooks.state."<source>:<event>:<group>:<handler>".trusted_hash` in the
+  user's or the session-flags layer equals the hook's identity hash, and
+  `<source>` is the absolute path of the file declaring the hook,
+  `$CODEX_HOME/hooks.json` or `$CODEX_HOME/config.toml`
+  (`codex-rs/hooks/src/engine/discovery.rs`, `hook_key` in
+  `codex-rs/hooks/src/lib.rs`). In `held-login-<id>/` the linked files are
+  new paths, so every hook the user had trusted came up as new: Codex 0.165
+  opened "Hooks need review / N hooks are new or changed" at the start of
+  every interactive held-login session, and a non-interactive one skipped
+  the hooks. Answering the review would have written trust for the
+  throwaway path through the link into the user's real `config.toml`.
+
+  _Resolved (Q101, 2026-10-29):_ the launch reads the `hooks.state` table of
+  the linked `config.toml` and re-keys each entry whose source is
+  `config.toml` or `hooks.json` directly in the prepared configuration
+  directory or in the user's own `~/.codex` onto the same file in
+  `held-login-<id>/`, with its value (the recorded hash) unchanged. The
+  entries travel to Codex in its session-flags layer, merged into the one
+  `-c hooks={…}` override the launch already carries (a second one would
+  replace Agent Harbor's own hooks and their trust, because Codex replaces
+  the value at an override's path), or as `-c hooks={state={…}}` when there
+  is none. Nothing is written. The protection stays Codex's: a hook runs
+  only when its identity is exactly the one the user trusted, a hook the
+  user never trusted or changed since still needs review, and a
+  repository's hooks (the project layer, keyed by their own path) are never
+  re-keyed. The same carry applies when an isolated session home copies the
+  user's `config.toml` (`specs/3rd-Party-Agents/Codex.md` § "Hook trust
+  follows a relocated `CODEX_HOME`"). Rejected:
+  `--dangerously-bypass-hook-trust`, which would also run hooks nobody
+  reviewed; copying the user's trust into `config.toml`, which is the
+  user's file (and, in this directory, a link to it); and linking the
+  directory's configuration under its original path, which Codex cannot do
+  because it reads both the login and the configuration from one
+  `CODEX_HOME`. An ACP client's bridged Codex (decision Q96) is launched by
+  the client with arguments of its own and is not covered.

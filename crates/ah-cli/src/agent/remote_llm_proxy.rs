@@ -2116,7 +2116,19 @@ fn wrap_in_relay(
     args.push("--strip-cmdtrace-skip-guard".into());
     args.push("--".into());
     args.push(std_prepared.get_program().to_os_string());
-    args.extend(std_prepared.get_args().map(std::ffi::OsStr::to_os_string));
+    let agent_args: Vec<std::ffi::OsString> =
+        std_prepared.get_args().map(std::ffi::OsStr::to_os_string).collect();
+    // Codex on a held login runs in the session-scoped directory, whose
+    // linked `hooks.json` / `config.toml` are new paths to Codex's hook
+    // trust: the user's trust is carried there (decision Q101). An ACP
+    // client's arguments are the client's own, never Codex's.
+    let agent_args = match placeholder_home {
+        Some(home) if agent == AgentSoftware::Codex && !bridged => {
+            held_placeholder::codex_args_with_carried_hook_trust(std_prepared, home, agent_args)
+        }
+        _ => agent_args,
+    };
+    args.extend(agent_args);
     // Copilot is never an ACP client's bridged agent (decision Q96), whose
     // arguments would be the client's; the flag is the agent's own.
     if agent == AgentSoftware::Copilot && !bridged {

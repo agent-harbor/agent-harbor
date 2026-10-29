@@ -1950,13 +1950,30 @@ impl AgentExecutor for CodexAgent {
         // only for a Codex version its contract was verified against. Both
         // sets of hooks travel in ONE `hooks={…}` override, because a second
         // `-c hooks=` would replace the first.
+        //
+        // An isolated session home runs Codex with a copy of the user's
+        // `config.toml`, so every hook the user trusted has a new trust key
+        // there and Codex would ask to review it at start. The user's own
+        // trust travels in the same override, re-keyed onto the session home
+        // with its hash unchanged (`crate::codex_hook_trust`).
         let notification_hooks = codex_notification_hook_entries(&config);
-        if config.compaction.is_some() || !notification_hooks.is_empty() {
-            cmd.args(crate::agent_compaction::launch::codex_launch_overrides(
-                config.compaction.as_ref(),
-                &notification_hooks,
-            ));
-        }
+        let carried_trust = if using_custom_home {
+            let origins: Vec<PathBuf> = explicit_codex_home()
+                .into_iter()
+                .chain(ah_core::resolve_real_user_home().map(|home| home.join(".codex")))
+                .collect();
+            crate::codex_hook_trust::relocated_hook_states(&codex_home, &origins)
+        } else {
+            toml::Table::new()
+        };
+        let hook_overrides = crate::agent_compaction::launch::codex_launch_overrides(
+            config.compaction.as_ref(),
+            &notification_hooks,
+        );
+        cmd.args(crate::codex_hook_trust::merge_hook_states_into_args(
+            hook_overrides.into_iter().map(std::ffi::OsString::from).collect(),
+            &carried_trust,
+        ));
 
         // Add custom API server if specified, including the legacy environment
         // variables used by older Agent Harbor test harnesses and user shells.

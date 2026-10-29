@@ -75,6 +75,8 @@
 mod cursor_provider;
 #[path = "common/host_names.rs"]
 mod host_names;
+#[path = "common/private_tmux.rs"]
+mod private_tmux;
 #[path = "../../llm-api-proxy/tests/support/rotating_provider.rs"]
 mod rotating_provider;
 #[path = "../../llm-api-proxy/tests/support/remote_proxy.rs"]
@@ -6721,4 +6723,274 @@ async fn e2e_real_grok_is_switched_by_m1_prime() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_claude_code_is_switched_by_m1_prime() {
     real_agent_is_switched_by_m1_prime("claude", "AH_CLAUDE_BINARY", CLAUDE_HERMETIC_ENV).await;
+}
+
+// ---------------------------------------------------------------------------
+// The interactive Codex TUI on a held login: the user's hook trust
+// ---------------------------------------------------------------------------
+
+/// The user's own Codex hooks in the Codex configuration directory
+/// `codex_dir`, trusted the way Codex records the trust (keyed by each
+/// declaring file's path): a `UserPromptSubmit` hook in `config.toml` and
+/// another in `hooks.json`, each appending a line to its marker in
+/// `device`'s directory. Returns the markers (`config.toml`'s,
+/// `hooks.json`'s).
+fn write_trusted_user_codex_hooks(device: &Device, codex_dir: &Path) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(codex_dir).expect("codex configuration directory");
+    let codex_dir = codex_dir.canonicalize().expect("canonical codex directory");
+    let hook = |marker: &Path| {
+        format!(
+            "cat > /dev/null; echo ran >> {}",
+            private_tmux::shell_quote(&marker.display().to_string())
+        )
+    };
+    let config_marker = device.dir.path().join("config-hook.log");
+    let json_marker = device.dir.path().join("hooks-json-hook.log");
+    let trust = |file: &str, marker: &Path| {
+        format!(
+            "[hooks.state.{}]\ntrusted_hash = {}\n",
+            toml::Value::String(format!(
+                "{}:user_prompt_submit:0:0",
+                codex_dir.join(file).display()
+            )),
+            toml::Value::String(ah_agents::agent_compaction::launch::codex_hook_trust_hash(
+                "user_prompt_submit",
+                &hook(marker),
+            )),
+        )
+    };
+    // No analytics and no update check: nothing the relay would tunnel.
+    std::fs::write(
+        codex_dir.join("config.toml"),
+        format!(
+            "check_for_update_on_startup = false\n\n[analytics]\nenabled = false\n\n\
+             [[hooks.UserPromptSubmit]]\n[[hooks.UserPromptSubmit.hooks]]\ntype = \"command\"\n\
+             command = {}\n\n{}\n{}",
+            toml::Value::String(hook(&config_marker)),
+            trust("config.toml", &config_marker),
+            trust("hooks.json", &json_marker),
+        ),
+    )
+    .expect("user config.toml");
+    std::fs::write(
+        codex_dir.join("hooks.json"),
+        serde_json::to_vec_pretty(&json!({"hooks": {"UserPromptSubmit": [
+            {"hooks": [{"type": "command", "command": hook(&json_marker)}]}
+        ]}}))
+        .expect("hooks.json"),
+    )
+    .expect("user hooks.json");
+    (config_marker, json_marker)
+}
+
+/// The keys of the `hooks.state` table in `codex_dir`'s `config.toml`.
+fn user_hook_state_keys(codex_dir: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(codex_dir.join("config.toml")).unwrap_or_default();
+    let config: toml::Table = toml::from_str(&text).unwrap_or_default();
+    let mut keys: Vec<String> = config
+        .get("hooks")
+        .and_then(|hooks| hooks.get("state"))
+        .and_then(toml::Value::as_table)
+        .map(|state| state.keys().cloned().collect())
+        .unwrap_or_default();
+    keys.sort();
+    keys
+}
+
+/// A shell command running `ah codex` interactively on `device` as `ai
+/// --ah-lite codex` does (`--no-sandbox --working-copy in-place
+/// --fs-snapshots disable --home-isolation <home_isolation>`), the proxy
+/// choosing the account, with only the device's environment; it then prints
+/// `AH-EXITED <status>` and keeps the pane open.
+fn interactive_codex_script(device: &Device, codex: &Path, home_isolation: &str) -> String {
+    let quote = private_tmux::shell_quote;
+    let mut vars: Vec<(&str, String)> = vec![
+        ("PATH", std::env::var("PATH").unwrap_or_default()),
+        ("HOME", device.home.display().to_string()),
+        // `_AH_TEST_HOME` makes the device's HOME the caller's own home, so
+        // a host-home launch runs there and never in the real one.
+        ("_AH_TEST_HOME", device.home.display().to_string()),
+        (
+            "XDG_CONFIG_HOME",
+            device.home.join(".config").display().to_string(),
+        ),
+        (
+            "XDG_DATA_HOME",
+            device.home.join(".local/share").display().to_string(),
+        ),
+        (
+            "XDG_CACHE_HOME",
+            device.home.join(".cache").display().to_string(),
+        ),
+        ("XDG_STATE_HOME", device.state.display().to_string()),
+        ("AH_HOME", device.ah_home.display().to_string()),
+        (
+            "AH_LLM_API_PROXY_BIN",
+            ah_test_paths::require_executable("llm-api-proxy").display().to_string(),
+        ),
+        (
+            "AH_REQUEST_CAPTURE_OUT_DIR",
+            device.relay_out.display().to_string(),
+        ),
+        ("AH_CODEX_BINARY", codex.display().to_string()),
+        ("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1".to_string()),
+        ("TERM", "xterm-256color".to_string()),
+    ];
+    for keep in ["AH_DEV_MODE", "AH_SANDBOX_TOOLS_DIR"] {
+        if let Ok(value) = std::env::var(keep) {
+            vars.push((keep, value));
+        }
+    }
+    if let Some(shim) = ah_test_paths::find_shared_library("ah_command_trace_shim") {
+        vars.push(("AH_CMDTRACE_SHIM_PATH", shim.display().to_string()));
+    }
+    let env: Vec<String> =
+        vars.iter().map(|(key, value)| format!("{key}={}", quote(value))).collect();
+    format!(
+        "cd {work} && env -i {env} {ah} codex --no-sandbox --working-copy in-place \
+         --fs-snapshots disable --home-isolation {home_isolation} -- \
+         --dangerously-bypass-approvals-and-sandbox; echo AH-EXITED $?; sleep 600",
+        work = quote(&device.work.display().to_string()),
+        env = env.join(" "),
+        ah = quote(env!("CARGO_BIN_EXE_ah")),
+    )
+}
+
+/// Drive one interactive launch in a private tmux pane: reach the composer
+/// (confirming folder trust on the way), submit a prompt, wait for the
+/// simulated answer, quit. `Err` names what failed, with the screen. Every
+/// screen polled is checked for Codex's hooks review, which fails the run.
+fn drive_interactive_codex(
+    script: &str,
+    tmux_dir: &Path,
+    label: &str,
+) -> Result<Vec<String>, String> {
+    use private_tmux::{CODEX_HOOKS_REVIEW, CodexStart};
+    let tmux = private_tmux::PrivateTmux::start(tmux_dir, label, script, 160, 45);
+    let mut screens: Vec<String> = Vec::new();
+    let review: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+    let watch = |screen: &str| {
+        let mut review = review.borrow_mut();
+        if review.is_none() && screen.contains(CODEX_HOOKS_REVIEW) {
+            *review = Some(screen.to_string());
+        }
+    };
+    let timeout = STEP_TIMEOUT * 2;
+    match private_tmux::start_codex(&tmux, timeout)? {
+        CodexStart::Composer(screen) => screens.push(screen),
+        CodexStart::HooksReview(screen) => {
+            return Err(format!("Codex opened its hooks review; screen:\n{screen}"));
+        }
+    }
+    tmux.type_text("Reply with one short sentence.");
+    std::thread::sleep(Duration::from_millis(500));
+    tmux.keys(&["Enter"]);
+    let answered = tmux
+        .wait_until(timeout, &watch, |screen| screen.contains(SIM_ANSWER_TEXT))
+        .map_err(|screen| format!("no simulated answer on the screen; screen:\n{screen}"))?;
+    screens.push(answered);
+    if let Some(screen) = review.borrow_mut().take() {
+        return Err(format!("Codex opened its hooks review; screen:\n{screen}"));
+    }
+    // Quit, so the relay and Codex end with the launch.
+    tmux.type_text("/quit");
+    std::thread::sleep(Duration::from_millis(500));
+    tmux.keys(&["Enter"]);
+    let exited = tmux.wait_until(STEP_TIMEOUT, |_| {}, |screen| screen.contains("AH-EXITED"));
+    screens.push(exited.unwrap_or_else(|screen| format!("(did not exit)\n{screen}")));
+    Ok(screens)
+}
+
+/// FC4 UXFIX 5 (HL18 of
+/// `milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org`,
+/// decision Q101): the real Codex TUI, launched interactively in remote mode
+/// on a held login, starts without "Hooks need review" although its
+/// `CODEX_HOME` is the session-scoped `held-login-<id>/`, and the user's own
+/// trusted hooks run when a prompt is submitted; nothing adds trust state to
+/// the user's `config.toml`.
+///
+/// - **Host home** (`--home-isolation host`, the `ai --ah-lite` launch): the
+///   directory links the user's `~/.codex/config.toml` and `hooks.json`.
+/// - **Isolated home**: the directory links the managed home's
+///   `.codex/config.toml` and `hooks.json` (a held-login launch copies
+///   nothing of the caller's `~/.codex` into it), whose hooks the user
+///   trusted there.
+///
+/// In both, the `config.toml` hook and the `hooks.json` hook run.
+///
+/// That a changed or never-trusted hook is still reviewed is shown by
+/// `codex_hook_trust_e2e.rs` (`real_codex_isolated_home_still_reviews_a_changed_hook`)
+/// and the unit tests of `ah_agents::codex_hook_trust`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review() {
+    if !private_tmux::tmux_available() {
+        missing_agent("tmux is not installed");
+        return;
+    }
+    let (codex, version) = match real_agent("AH_CODEX_BINARY", "codex") {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real Codex CLI is unavailable: {reason}"));
+            return;
+        }
+    };
+    let mut log = TestLog::new("e2e_real_codex_tui_on_a_held_login_asks_no_hooks_review");
+    log.line(format!("codex: {} ({version})", codex.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(60)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    // A short directory for the tmux socket.
+    let tmux_dir = tempfile::Builder::new().prefix("ahux").tempdir_in("/tmp").expect("tmux dir");
+
+    for home_isolation in ["host", "isolated"] {
+        let device = Device::new(&server, &proxy);
+        // The directory the session-scoped one links.
+        let codex_dir = match home_isolation {
+            "host" => device.home.join(".codex"),
+            _ => device.ah_home.join("agents/codex/.codex"),
+        };
+        let (config_marker, json_marker) = write_trusted_user_codex_hooks(&device, &codex_dir);
+        let trust_before = user_hook_state_keys(&codex_dir);
+        let script = interactive_codex_script(&device, &codex, home_isolation);
+        let tmux_path = tmux_dir.path().join(home_isolation);
+        let label = format!("held-{home_isolation}");
+        let driven = tokio::task::spawn_blocking(move || {
+            drive_interactive_codex(&script, &tmux_path, &label)
+        })
+        .await
+        .expect("drive the TUI");
+        log_records(&mut log, &sim, &proxy);
+        let screens = match driven {
+            Ok(screens) => screens,
+            Err(failure) => log.fail(format!("{home_isolation} home: {failure}")),
+        };
+        for screen in &screens {
+            log.line(format!("== {home_isolation} home screen\n{screen}"));
+        }
+        log.check(
+            sim.inferences()
+                .iter()
+                .any(|record| record.path.starts_with("/backend-api/codex/")),
+            format!("{home_isolation} home: codex ran on the held login (ChatGPT mode)"),
+        );
+        log.check(
+            std::fs::read_to_string(&config_marker).is_ok_and(|text| text.contains("ran")),
+            format!("{home_isolation} home: the user's config.toml hook ran"),
+        );
+        log.check(
+            std::fs::read_to_string(&json_marker).is_ok_and(|text| text.contains("ran")),
+            format!("{home_isolation} home: the user's hooks.json hook ran"),
+        );
+        log.check(
+            user_hook_state_keys(&codex_dir) == trust_before,
+            format!(
+                "{home_isolation} home: no hook trust was written to the user's config.toml: {:?}",
+                user_hook_state_keys(&codex_dir)
+            ),
+        );
+        let _ = std::fs::remove_file(&config_marker);
+        let _ = std::fs::remove_file(&json_marker);
+    }
 }

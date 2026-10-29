@@ -245,6 +245,7 @@ pub mod claude;
 
 #[cfg(feature = "codex")]
 pub mod codex;
+pub mod codex_hook_trust;
 
 #[cfg(feature = "cursor-cli")]
 pub mod cursor;
