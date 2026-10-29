@@ -36,8 +36,9 @@ pub struct AccountsArgs {
 
 #[derive(Subcommand, Debug)]
 enum AccountsCommand {
-    /// Add an account for a provider (`kimi`, `zai`, `minimax`, …): the
-    /// provider's preferred method, its fields, a live check, then storage.
+    /// Add an account for a provider (`kimi`, `kimi-platform`, `zai`,
+    /// `minimax`, …): the provider's preferred method, its fields, a live
+    /// check, then storage.
     Add(AddArgs),
     /// List the accounts on this device.
     List {
@@ -68,7 +69,9 @@ enum AccountsCommand {
 
 #[derive(Args, Debug)]
 struct AddArgs {
-    /// The provider (`kimi`, `zai`/`glm`, `minimax`, …).
+    /// The provider: `kimi` (the Kimi Code membership), `kimi-platform`
+    /// (the pay-as-you-go Kimi API Platform, also `moonshot`), `zai`/`glm`,
+    /// `minimax`, ….
     provider: String,
     /// The account label (a policy key: keep it stable). Defaults to the
     /// provider.
